@@ -147,11 +147,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
             title: if collapsed {
                 format!("{name} · not in orchestra")
             } else {
-                if backend == Backend::Pi {
-                    format!("{name} · not in orchestra — enter adopts")
-                } else {
-                    format!("{name} · not in orchestra — enter adopts, ctrl+f forks into pi")
-                }
+                format!("{name} · not in orchestra — enter adopts, ctrl+f forks")
             },
             rows: if collapsed { Vec::new() } else { ext_rows.remove(&backend).unwrap_or_default() },
             collapsible: total > 0,
@@ -194,7 +190,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         Some(Overlay::Help) => Some(agent_view::Overlay::Help(
             [
                 ("enter", "open / adopt"), ("ctrl+s", "switch agent or model"),
-                ("ctrl+f", "fork into pi"), ("ctrl+x ×2", "delete session"),
+                ("ctrl+f", "fork to another agent/model"), ("ctrl+x ×2", "delete session"),
                 ("/import all", "all directories"), ("ctrl+r", "rename session"),
                 ("ctrl+p", "pin / unpin"),
                 ("← → on a group", "collapse / expand"),
@@ -238,6 +234,14 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
                 PickPurpose::Switch(name) => (
                     format!("Switch {name}"),
                     "Moves this conversation to another agent or model. History and tool calls carry over.".to_string(),
+                ),
+                PickPurpose::ForkSession(name) => (
+                    format!("Fork {name}"),
+                    "Starts a new session with a copy of this conversation and work on the chosen agent or model.".to_string(),
+                ),
+                PickPurpose::ForkExternal { title, .. } => (
+                    format!("Fork {title}"),
+                    "Starts a new session with a copy of this conversation on the chosen agent or model.".to_string(),
                 ),
                 PickPurpose::Default => (
                     "Select agent and model".to_string(),

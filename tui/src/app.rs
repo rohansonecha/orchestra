@@ -99,6 +99,10 @@ pub(crate) struct PickOption {
 pub(crate) enum PickPurpose {
     /// Move this session (by name) to the picked agent/model.
     Switch(String),
+    /// Fork this orchestra session (by name) onto the picked agent/model.
+    ForkSession(String),
+    /// Fork this external session (by id) onto the picked agent/model.
+    ForkExternal { id: String, title: String },
     /// Default agent/model for new sessions.
     Default,
 }
@@ -839,15 +843,24 @@ impl App {
         Ok(carried)
     }
 
-    /// Ctrl+F on one of your Claude Code or Codex sessions: a branch of it
-    /// (conversation and work) that runs on pi. The original keeps running.
-    pub(crate) fn fork_session_to_pi(&mut self, i: usize) {
-        let src = self.sessions[i].clone_for_read();
-        if src.backend == Backend::Pi {
-            self.status_message = "That is already a pi session — /branch makes a copy of it".into();
-            return;
+    /// Ctrl+F: pick an agent/model to fork the selected session into.
+    pub(crate) fn open_fork_picker(&mut self) {
+        if let Some(ext) = self.selected_external() {
+            self.open_picker(PickPurpose::ForkExternal { id: ext.id, title: ext.title });
+        } else if let Some(i) = self.selected() {
+            let name = self.sessions[i].name.clone();
+            self.open_picker(PickPurpose::ForkSession(name));
+        } else {
+            self.status_message = "Select a session to fork".into();
         }
-        let name = format!("pi-{}", src.name.chars().take(28).collect::<String>());
+    }
+
+    /// Ctrl+F on one of your sessions: a branch of it (conversation and work)
+    /// that runs on `target`. The original keeps running.
+    pub(crate) fn fork_session(&mut self, i: usize, target: &switch::Target) {
+        let src = self.sessions[i].clone_for_read();
+        let prefix = target.backend.as_str();
+        let name = format!("{prefix}-{}", src.name.chars().take(28).collect::<String>());
         let name = if self.sessions.iter().any(|s| s.name == name) {
             format!("{name}-{}", tree_store::unix_now() % 1000)
         } else {
@@ -855,7 +868,7 @@ impl App {
         };
         let mut dst = Session::new(name.clone(), src.prompt.clone(), String::new(), src.backend);
         dst.model = src.model.clone();
-        dst.title = Some(format!("{} (pi)", src.display_title()));
+        dst.title = Some(format!("{} ({prefix})", src.display_title()));
         dst.segments = src.segments.clone();
         let carried = match Self::branch_worktree(&src, &mut dst) {
             Ok(c) => c,
@@ -871,11 +884,12 @@ impl App {
             self.status_message = format!("Fork failed: {e}");
             return;
         }
-        let target = switch::Target { backend: Backend::Pi, model: self.config.model_for(Backend::Pi) };
-        let msg = format!("Forked {} into pi{carried}", src.display_title());
+        let target = target.clone();
+        let label = target.label();
+        let msg = format!("Forked {} into {label}{carried}", src.display_title());
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, target.label());
-        self.status_message = format!("Forking {} into pi — converting its transcript…", src.display_title());
+        self.switching.insert(name, label.clone());
+        self.status_message = format!("Forking {} into {label}…", src.display_title());
         std::thread::spawn(move || {
             let result = switch::switch(&mut dst, &target);
             let _ = tx.send(SwitchDone { session: dst, result, fork: Some((msg, Vec::new())) });
@@ -930,9 +944,13 @@ impl App {
 
     pub(crate) fn picker_current(&self, purpose: &PickPurpose, options: &[PickOption]) -> Option<usize> {
         let (b, m) = match purpose {
-            PickPurpose::Switch(name) => {
+            PickPurpose::Switch(name) | PickPurpose::ForkSession(name) => {
                 let s = self.sessions.iter().find(|s| &s.name == name)?;
                 (s.backend, s.model.clone())
+            }
+            PickPurpose::ForkExternal { id, .. } => {
+                let e = self.import.items.iter().find(|e| &e.id == id)?;
+                (e.backend, None)
             }
             PickPurpose::Default => (self.config.default_backend, self.config.model_for(self.config.default_backend)),
         };
@@ -948,6 +966,14 @@ impl App {
             PickPurpose::Switch(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
                 self.status_message = self.switch_session(idx, &opt.target);
+            }
+            PickPurpose::ForkSession(name) => {
+                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
+                self.fork_session(idx, &opt.target);
+            }
+            PickPurpose::ForkExternal { id, .. } => {
+                let Some(ext) = self.import.items.iter().find(|e| e.id == id).cloned() else { return };
+                self.import_fork(ext, &opt.target);
             }
             PickPurpose::Default => {
                 self.config.default_backend = opt.target.backend;
@@ -1369,27 +1395,22 @@ impl App {
         self.start_session(sess, format!("Adopted pi session \"{}\" as {name}", ext.title), Vec::new());
     }
 
-    /// `p` in Import View: convert the transcript into a pi session in a
+    /// Ctrl+F on an external session: fork the transcript into `target` in a
     /// fresh worktree (or its original directory outside a repo).
-    pub(crate) fn import_fork(&mut self) {
-        let Some(ext) = self.selected_external() else {
-            return;
+    pub(crate) fn import_fork(&mut self, ext: ExternalSession, target: &switch::Target) {
+        let prefix = target.backend.as_str();
+        let base_name = format!("{prefix}-{}", Self::imported_name(&ext));
+        let name = if self.sessions.iter().any(|s| s.name == base_name) {
+            format!("{base_name}-{}", tree_store::unix_now() % 1000)
+        } else {
+            base_name
         };
-        let name = format!("pi-{}", Self::imported_name(&ext));
-        // Adopt it as it is, then switch the copy to pi: the same path as
-        // switching a running session (switch.rs), so tool calls carry over.
         let mut sess = Session::new(name.clone(), ext.title.clone(), String::new(), ext.backend);
-        sess.title = Some(format!("{} (pi)", ext.title));
+        sess.title = Some(format!("{} ({prefix})", ext.title));
         sess.origin = Origin::Resumed;
         sess.external_id = Some(ext.id.clone());
-        sess.segments.push(session::Segment {
-            backend: ext.backend,
-            model: None,
-            path: ext.path.to_string_lossy().to_string(),
-            seed: 0,
-        });
         // Fork into a worktree of the repo the session belonged to, so the
-        // pi copy can't step on the original's files. Sessions from outside
+        // copy can't step on the original's files. Sessions from outside
         // any repo run in their original directory.
         // Start from the commit the source session is on, so the code
         // matches the conversation (uncommitted edits don't carry over).
@@ -1413,17 +1434,31 @@ impl App {
             },
             None => sess.worktree_path = ext.cwd.clone(),
         }
-        let target = switch::Target { backend: Backend::Pi, model: self.config.model_for(Backend::Pi) };
+        let target = target.clone();
+        let label = target.label();
         let from = match (&ext.git_branch, &src_head) {
             (Some(b), Some(_)) if sess.branch.is_some() => format!(", worktree from {b} HEAD"),
             _ => String::new(),
         };
-        let msg = format!("Forked \"{}\" into pi{from}", ext.title);
+        let msg = format!("Forked \"{}\" into {label}{from}", ext.title);
         let tx = self.switch_tx.clone();
-        self.switching.insert(name.clone(), target.label());
-        self.status_message = format!("Forking \"{}\" into pi — converting its transcript…", ext.title);
+        self.switching.insert(name, label.clone());
+        self.status_message = format!("Forking \"{}\" into {label}…", ext.title);
         std::thread::spawn(move || {
-            let result = switch::switch(&mut sess, &target);
+            let result = if target.backend == ext.backend {
+                switch::branch_from_path(ext.backend, &ext.path, &mut sess).map(|_| {
+                    sess.model = target.model.clone();
+                    format!("forked into {label}")
+                })
+            } else {
+                sess.segments.push(session::Segment {
+                    backend: ext.backend,
+                    model: None,
+                    path: ext.path.to_string_lossy().to_string(),
+                    seed: 0,
+                });
+                switch::switch(&mut sess, &target)
+            };
             let _ = tx.send(SwitchDone { session: sess, result, fork: Some((msg, warnings)) });
         });
     }

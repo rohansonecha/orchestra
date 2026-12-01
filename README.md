@@ -38,7 +38,7 @@ Run `orchestra` inside any git repo. It opens on the session list:
  ✻ Add rate limiting to /login    Ready · Added a token bucket per IP and tests; ready for…   Claude Code      14m
  ✻ Review: Add rate limiting      Ready · 2 findings: the bucket map is never pruned, and…    Codex             9m
 
- ▾ Claude Code · not in orchestra — enter adopts, ctrl+f forks into pi
+ ▾ Claude Code · not in orchestra — enter adopts, ctrl+f forks
  ∙ Migrate payments to v2 API     Done with the client; the webhook handler still uses v1…    ⎇ payments-v2     1d
 
 ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -63,7 +63,7 @@ Press Enter on a session to open it full screen. It looks exactly like the agent
 
 ### 4. Pick up work from another agent
 
-Select a session under "Claude Code · not in orchestra" (or Codex, or pi) and press Enter. It resumes in its own agent and its own directory, and is now one of your sessions. Press Ctrl+F instead to fork a copy into pi, in a new worktree started from the commit the original is on. You continue the same conversation on another model while the original stays untouched. Ctrl+F also works on your own Claude Code and Codex sessions: it makes a branch of the session, with its conversation and uncommitted work, that runs on pi.
+Select a session under "Claude Code · not in orchestra" (or Codex, or pi) and press Enter. It resumes in its own agent and its own directory, and is now one of your sessions. Press Ctrl+F instead to pick any agent or model (Claude Code, Codex, or any pi model) and fork a copy into a new worktree started from the commit the original is on. You continue the same conversation on another model while the original stays untouched. Ctrl+F also works on any of your own sessions: it makes a branch of the session, with its conversation and uncommitted work, running on the agent or model you pick.
 
 ### 5. Move a session to another agent or model
 
@@ -124,7 +124,7 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | Enter | Open the selected session, adopt an outside one, or resume a stopped one |
 | ← (inside a session, on an empty prompt) | Back to the list |
 | Ctrl+S | Switch the selected session to another agent or model |
-| Ctrl+F | Fork a Claude Code or Codex session into pi (yours or one not in orchestra) |
+| Ctrl+F | Fork the selected session to another agent or model (yours or one not in orchestra) |
 | Ctrl+P | Pin the selected session to the Pinned group at the top, or unpin it |
 | Ctrl+R | Rename the selected session |
 | Ctrl+X twice | Delete the selected session |

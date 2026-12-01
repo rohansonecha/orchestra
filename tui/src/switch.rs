@@ -219,25 +219,39 @@ pub fn conversation(sess: &Session) -> std::io::Result<Vec<Msg>> {
 /// the agent's own transcript; Codex a rewritten one.
 pub fn branch_conversation(src: &Session, dst: &mut Session) -> Result<usize, String> {
     let native = native_transcript(src).ok_or("the session has no conversation yet")?;
+    if src.backend == Backend::Codex {
+        dst.origin = Origin::Resumed;
+        let msgs = history::normalize(conversation(src).map_err(|e| e.to_string())?);
+        let n = msgs.len();
+        let (id, _) = history::write_codex(&msgs, &dst.worktree_path).map_err(|e| e.to_string())?;
+        dst.external_id = Some(id);
+        return Ok(n);
+    }
+    branch_from_path(src.backend, &native, dst)
+}
+
+/// Fork a single transcript file at `native` into `dst` on the same agent.
+pub fn branch_from_path(backend: Backend, native: &Path, dst: &mut Session) -> Result<usize, String> {
     dst.origin = Origin::Resumed;
-    match src.backend {
+    match backend {
         Backend::Pi => {
             let dir = dst.pi_session_dir();
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let file = dir.join(native.file_name().ok_or("bad transcript path")?);
-            std::fs::copy(&native, &file).map_err(|e| e.to_string())?;
+            std::fs::copy(native, &file).map_err(|e| e.to_string())?;
             dst.external_id = None;
             Ok(history::pi_entry_count(&file))
         }
         Backend::Claude => {
             let id = uuid::Uuid::new_v4().to_string();
             let file = history::claude_project_dir(&dst.worktree_path).join(format!("{id}.jsonl"));
-            history::fork_claude(&native, &file, &id).map_err(|e| e.to_string())?;
+            history::fork_claude(native, &file, &id).map_err(|e| e.to_string())?;
             dst.external_id = Some(id);
             Ok(history::line_count(&file))
         }
         Backend::Codex => {
-            let msgs = history::normalize(conversation(src).map_err(|e| e.to_string())?);
+            let seg = Segment { backend: Backend::Codex, model: None, path: native.to_string_lossy().to_string(), seed: 0 };
+            let msgs = history::normalize(gather(&[seg]).map_err(|e| e.to_string())?);
             let n = msgs.len();
             let (id, _) = history::write_codex(&msgs, &dst.worktree_path).map_err(|e| e.to_string())?;
             dst.external_id = Some(id);

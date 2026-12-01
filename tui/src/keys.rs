@@ -11,7 +11,7 @@ use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, disable_raw_mo
 use crate::app::*;
 use crate::line_edit;
 use crate::commands;
-use crate::session::{self, Backend, SessionState};
+use crate::session::{self, SessionState};
 use crate::tree_store;
 
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
@@ -191,15 +191,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
                 return false;
             }
             KeyCode::Char('f') => {
-                if app.selected_external().is_some_and(|e| e.backend == Backend::Pi) {
-                    app.status_message = "That is already a pi session — Enter adopts it".into();
-                } else if matches!(app.selected_row(), Some(RowRef::External(_))) {
-                    app.import_fork();
-                } else if let Some(i) = app.selected() {
-                    app.fork_session_to_pi(i);
-                } else {
-                    app.status_message = "Ctrl+F forks a Claude Code or Codex session into pi — select one first".into();
-                }
+                app.open_fork_picker();
                 return false;
             }
             KeyCode::Char('x') => {
