@@ -214,7 +214,7 @@ Global instructions can be shared across agents: pi reads `~/.pi/agent/AGENTS.md
 curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install.sh | bash
 ```
 
-This installs the dependencies (Node, Rust, tmux, pi, and the OpenClaw and SkyPilot CLIs for the optional main box), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` and `~/orchestra/private` is never overwritten.
+This installs the dependencies (Node, Rust, tmux, pi, and the OpenClaw and SkyPilot CLIs for the optional main box), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. pi needs Node 22.19 or newer (24 recommended); the installer stops with a message if your Node is older. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` and `~/orchestra/private` is never overwritten.
 
 ## Optional: an always-on box with SkyPilot
 

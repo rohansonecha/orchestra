@@ -97,6 +97,14 @@ npm_global() {
   fi
 }
 
+# pi requires Node >=22.19.
+node_ok_for_pi() {
+  local major minor
+  major="$(node -p 'process.versions.node.split(".")[0]')"
+  minor="$(node -p 'process.versions.node.split(".")[1]')"
+  [ "$major" -gt 22 ] || { [ "$major" = "22" ] && [ "$minor" -ge 19 ]; }
+}
+
 # OpenClaw requires Node >=24.16 <25 || >=26.1.
 node_ok_for_openclaw() {
   local major minor
@@ -118,9 +126,11 @@ if [ "$SKIP_DEPS" != "1" ]; then
   ok "git"
 
   if ! need_cmd node; then
-    info "Installing Node.js 22..."
+    info "Installing Node.js 24..."
     install_node
   fi
+  node_ok_for_pi \
+    || die "Node $(node --version) is too old: pi needs Node 22.19 or newer (24 recommended). Upgrade Node, then re-run this installer."
   ok "node $(node --version)"
 
   if ! need_cmd tmux; then
