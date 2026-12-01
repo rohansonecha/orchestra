@@ -448,7 +448,7 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
         let ph = if vm.rhs_focused {
             "reply to assistant… (Enter send · Esc back)"
         } else {
-            "click here or press r to reply…"
+            "click here to reply…"
         };
         Paragraph::new(Line::from(vec![
             Span::styled(" ❯ ", prompt_style),

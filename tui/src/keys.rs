@@ -125,14 +125,9 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.start_rhs_reply();
                 return;
             }
-            if col >= lay.board_area.x
-                && col < lay.board_area.right()
-                && row >= lay.board_area.y
-                && row < lay.board_area.bottom()
-            {
-                app.input_mode = InputMode::Dispatch;
-                return;
-            }
+            // Clicking anywhere outside the RHS panel returns focus to the bottom box.
+            app.input_mode = InputMode::Dispatch;
+            return;
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if app.dragging_divider && lay.total_area.width > 0 {
@@ -295,10 +290,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.start_new_project();
                 return false;
             }
-            KeyCode::Char('e') => {
-                app.start_rhs_reply();
-                return false;
-            }
             KeyCode::Char('r') => {
                 app.start_session_rename();
                 return false;
@@ -322,10 +313,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
         match key.code {
             KeyCode::Char('?') => {
                 app.overlay = Some(Overlay::Help);
-                return false;
-            }
-            KeyCode::Char('r') => {
-                app.start_rhs_reply();
                 return false;
             }
             KeyCode::Char('M') => {
