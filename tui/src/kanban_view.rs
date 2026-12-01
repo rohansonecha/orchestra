@@ -143,7 +143,6 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         layout.project_tabs.push((Rect::new(tx, y, tw, 1), proj_opt));
         tx += tw + 1;
     }
-    tab_spans.push(Span::styled(" [+P]", Style::default().fg(dim())));
     Paragraph::new(Line::from(tab_spans)).render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
@@ -214,11 +213,13 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         Paragraph::new(line).render(Rect::new(area.x, py, area.width, 1), buf);
         py += 1;
     } else {
+        let chars: Vec<char> = vm.input.chars().collect();
         for (i, &(a, b)) in prompt_lines[first..first + shown].iter().enumerate() {
             let prefix = if first + i == 0 { "❯ " } else { "  " };
+            let text_part: String = chars[a..b].iter().collect();
             let line = Line::from(vec![
                 Span::styled(prefix, Style::default().fg(accent())),
-                Span::styled(vm.input[a..b].to_string(), Style::default().fg(text())),
+                Span::styled(text_part, Style::default().fg(text())),
             ]);
             Paragraph::new(line).render(Rect::new(area.x, py, area.width, 1), buf);
             py += 1;
@@ -607,5 +608,15 @@ mod tests {
     fn wrap_text_handles_long_words_and_lines() {
         let lines = wrap_text("hello world foo bar", 10);
         assert_eq!(lines, vec!["hello", "world foo", "bar"]);
+    }
+
+    #[test]
+    fn prompt_with_multibyte_utf8_does_not_panic() {
+        let mut vm = sample_vm();
+        vm.input = "take over /home/sky/gpu-auto-remediation-design.md and finish…".into();
+        vm.cursor = vm.input.chars().count();
+        let area = Rect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        let _ = render(&mut buf, area, &vm);
     }
 }

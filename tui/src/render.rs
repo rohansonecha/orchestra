@@ -435,7 +435,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · H/L move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · ? help".into()
+        "↑↓←→ nav · Enter open · H/L phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · 1–9 filter · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
