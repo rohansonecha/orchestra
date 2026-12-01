@@ -247,7 +247,7 @@ impl App {
             cursor_pos: 0,
             status_message: String::new(),
             needs_clear: false,
-            mode: ViewMode::Agent,
+            mode: ViewMode::Kanban,
             input_mode: InputMode::Dispatch,
             rename_session: None,
             pending_delete: None,
