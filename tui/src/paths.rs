@@ -9,7 +9,7 @@ pub fn home() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/home/sky"))
 }
 
-/// ~/.orchestra — per-user state (sessions, tree store, skills, config).
+/// ~/.orchestra — per-user state (sessions, skills, config).
 pub fn state_dir() -> PathBuf {
     home().join(".orchestra")
 }
@@ -41,8 +41,8 @@ pub fn config_file() -> PathBuf {
     state_dir().join("config.json")
 }
 
-pub fn tree_store_dir() -> PathBuf {
-    state_dir().join("tree")
+pub fn db_file() -> PathBuf {
+    state_dir().join("orchestra.db")
 }
 
 /// ~/orchestra — the orchestra checkout itself (used by `orchestra upgrade`).

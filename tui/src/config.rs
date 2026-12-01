@@ -34,6 +34,9 @@ pub struct Config {
     /// stays pinned once adopted, since the session keeps that id).
     #[serde(default)]
     pub pinned: Vec<String>,
+    /// Width of the Kanban RHS conversation pane in percent (20..=75).
+    #[serde(default)]
+    pub kanban_rhs_pct: Option<u16>,
 }
 
 impl Config {
@@ -72,6 +75,10 @@ impl Config {
             Some(m) => self.models.insert(b.as_str().to_string(), m),
             None => self.models.remove(b.as_str()),
         };
+    }
+
+    pub fn kanban_rhs_pct(&self) -> u16 {
+        self.kanban_rhs_pct.unwrap_or(42).clamp(20, 75)
     }
 }
 

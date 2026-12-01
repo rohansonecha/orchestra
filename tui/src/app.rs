@@ -12,28 +12,28 @@ use ratatui::widgets::ListState;
 
 use crate::agent_view;
 use crate::command;
-use crate::history;
-use crate::keys::attach_to_session;
-use crate::rename;
-use crate::tree_view;
-use crate::worktree;
 use crate::commands;
 use crate::config::{self, Config};
+use crate::db::{Db, TaskRecord};
+use crate::history;
 use crate::import::{self, ExternalSession};
+use crate::kanban_view::{self, KanbanLayout, PreviewLine};
+use crate::keys::attach_to_session;
 use crate::paths;
+use crate::rename;
 use crate::repo::{self, Repo};
-use crate::session::{self, Backend, Origin, Session, SessionState};
+use crate::session::{self, Backend, Origin, Phase, Session, SessionState};
 use crate::switch;
 use crate::teleport;
-use crate::tree_store::{self, Node, NodeKind, NodeState, NodeView, Tree, TreeStore};
+use crate::worktree;
 
-pub(crate) const ROOT_AGENT_ID: &str = "agent-main-box";
-
-/// Which TUI level is active.
+/// Which TUI view is active (toggled with Tab).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewMode {
-    Tree,
+    /// Main sessions list (quick questions & ad-hoc sessions).
     Agent,
+    /// Kanban board for projects & tasks (Plan / Implementation / Testing / Review).
+    Kanban,
 }
 
 /// Claude Code / Codex sessions found on disk, listed under orchestra's
@@ -103,6 +103,10 @@ pub(crate) enum PickPurpose {
     ForkSession(String),
     /// Fork this external session (by id) onto the picked agent/model.
     ForkExternal { id: String, title: String },
+    /// Set the default agent/model for a Kanban phase.
+    PhaseDefault(Phase),
+    /// Move a Kanban task (by session name) to another project.
+    MoveProject(String),
     /// Default agent/model for new sessions.
     Default,
 }
@@ -145,6 +149,8 @@ pub(crate) struct SwitchDone {
     pub(crate) result: Result<String, String>,
     /// A fork (new session to start) rather than a switch of an existing one.
     pub(crate) fork: Option<(String, Vec<String>)>,
+    /// If the forked session belongs to Kanban: `(project, phase, model_override)`.
+    pub(crate) kanban_meta: Option<(String, Phase, bool)>,
 }
 
 /// A finished /btw or /recap, from the worker thread.
@@ -160,8 +166,10 @@ pub(crate) struct SideAnswer {
 pub(crate) enum InputMode {
     /// Normal: typing a prompt or /command.
     Dispatch,
-    /// Renaming the selected tree node (n was pressed).
+    /// Renaming the selected session/task.
     Rename,
+    /// Creating a new Kanban project.
+    NewProject,
 }
 
 pub(crate) struct App {
@@ -171,25 +179,14 @@ pub(crate) struct App {
     pub(crate) cursor_pos: usize,
     pub(crate) status_message: String,
     pub(crate) needs_clear: bool,
-    // --- Tree View state ---
     pub(crate) mode: ViewMode,
-    /// The agent node id that Agent View is currently scoped to. `None`
-    /// means the root (Main Agent) — the classic list view.
-    pub(crate) agent_view_scope: Option<String>,
-    pub(crate) tree: Tree,
-    pub(crate) selected_node_id: Option<String>,
-    pub(crate) show_detail: bool,
     pub(crate) input_mode: InputMode,
-    /// When in Rename mode, the id of the node being renamed.
-    pub(crate) rename_target: Option<String>,
-    /// Agent View: the session (by name) whose display name is being edited.
+    /// The session (by name) whose display name is being edited.
     pub(crate) rename_session: Option<String>,
-    /// Pending delete confirmation: first `x` press sets this to the
-    /// selected session index; second `x` confirms + executes. Any other
-    /// key clears it. Prevents accidental full-cleanup deletion.
+    /// Pending delete confirmation: first `Ctrl+X` press sets this to the
+    /// selected session index; second confirms + executes. Any other key
+    /// clears it.
     pub(crate) pending_delete: Option<usize>,
-    /// Same for `x` in Tree View: the node id armed for teardown.
-    pub(crate) pending_tree_delete: Option<String>,
     /// Repo orchestra was launched in; None outside git (no worktrees).
     pub(crate) repo: Option<Repo>,
     pub(crate) launch_dir: std::path::PathBuf,
@@ -215,6 +212,23 @@ pub(crate) struct App {
     pub(crate) switching: HashMap<String, String>,
     /// When each running session was last in use (open, working, looping).
     pub(crate) last_used: HashMap<String, Instant>,
+    // --- Kanban state (backed by SQLite ~/.orchestra/orchestra.db) ---
+    pub(crate) db: Db,
+    pub(crate) tasks: HashMap<String, TaskRecord>,
+    pub(crate) projects: Vec<String>,
+    /// Active project filter in Kanban: `None` = All projects, `Some(p)` = one project.
+    pub(crate) kanban_project: Option<String>,
+    /// Currently focused phase column in Kanban.
+    pub(crate) kanban_phase: Phase,
+    /// Selected card index within each of the 4 phase columns.
+    pub(crate) kanban_col_sel: [usize; 4],
+    /// Last rendered Kanban layout for mouse click / divider drag hit-testing.
+    pub(crate) kanban_layout: KanbanLayout,
+    pub(crate) dragging_divider: bool,
+    /// Cached RHS conversation preview: session_id → (transcript mtime, lines).
+    pub(crate) preview_cache: HashMap<String, (Option<SystemTime>, Vec<PreviewLine>)>,
+    /// Lines scrolled UP from the bottom of the RHS conversation viewer.
+    pub(crate) preview_scroll: usize,
 }
 
 impl App {
@@ -223,6 +237,9 @@ impl App {
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
+        let db = Db::open_default();
+        let tasks = db.load_tasks();
+        let projects = db.list_projects();
         let mut app = Self {
             sessions,
             list_state: ListState::default(),
@@ -231,15 +248,9 @@ impl App {
             status_message: String::new(),
             needs_clear: false,
             mode: ViewMode::Agent,
-            agent_view_scope: None,
-            tree: Tree::default(),
-            selected_node_id: None,
-            show_detail: false,
             input_mode: InputMode::Dispatch,
-            rename_target: None,
             rename_session: None,
             pending_delete: None,
-            pending_tree_delete: None,
             repo,
             launch_dir,
             config: Config::load(),
@@ -263,33 +274,296 @@ impl App {
             switch_rx,
             switching: HashMap::new(),
             last_used: HashMap::new(),
+            db,
+            tasks,
+            projects,
+            kanban_project: None,
+            kanban_phase: Phase::Plan,
+            kanban_col_sel: [0; 4],
+            kanban_layout: KanbanLayout::default(),
+            dragging_divider: false,
+            preview_cache: HashMap::new(),
+            preview_scroll: 0,
         };
         app.rescan_import();
         // Start on the first session rather than a group heading.
         app.sel = app.rows().iter().position(|r| !matches!(r, RowRef::Group(_))).unwrap_or(0);
         agent_view::set_light(app.config.light());
-        app.reload_tree();
-        app.selected_node_id = tree_view::default_selection(&app.tree, None);
         if !app.sessions.is_empty() {
             app.list_state.select(Some(0));
         }
         app
     }
 
-    /// Reload the tree from the on-disk store. If the store is absent
-    /// (collector not running yet), synthesize a tree in memory from the
-    /// session list so Tree View is never empty. The in-memory synthesis
-    /// is a read-time fallback — it never writes to disk.
-    pub(crate) fn reload_tree(&mut self) {
-        let store = TreeStore::default_dir();
-        let disk_tree = store.load_tree();
-        if disk_tree.has_root() {
-            self.tree = disk_tree;
-        } else {
-            self.tree = synthesize_tree_from_sessions(&self.sessions);
+    pub(crate) fn is_task(&self, s: &Session) -> bool {
+        self.tasks.contains_key(&s.id)
+    }
+
+    pub(crate) fn task_of(&self, s: &Session) -> Option<&TaskRecord> {
+        self.tasks.get(&s.id)
+    }
+
+    /// Default agent/model for a Kanban phase (SQLite phase_defaults, else global default).
+    pub(crate) fn phase_target(&self, phase: Phase) -> switch::Target {
+        self.db.phase_target(phase).unwrap_or_else(|| switch::Target {
+            backend: self.config.default_backend,
+            model: self.config.model_for(self.config.default_backend),
+        })
+    }
+
+    /// Indices into `self.sessions` for tasks in `phase` matching the active project filter.
+    pub(crate) fn kanban_column_indices(&self, phase: Phase) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let t = self.tasks.get(&s.id)?;
+                if t.phase != phase {
+                    return None;
+                }
+                if let Some(proj) = &self.kanban_project {
+                    if &t.project != proj {
+                        return None;
+                    }
+                }
+                Some(i)
+            })
+            .collect()
+    }
+
+    /// Currently selected Kanban task's session index, if any.
+    pub(crate) fn kanban_selected(&self) -> Option<usize> {
+        let col = self.kanban_column_indices(self.kanban_phase);
+        if col.is_empty() {
+            return None;
         }
-        // Keep selection valid.
-        self.selected_node_id = tree_view::default_selection(&self.tree, self.selected_node_id.as_deref());
+        let idx = self.kanban_col_sel[self.kanban_phase.index()].min(col.len() - 1);
+        Some(col[idx])
+    }
+
+    pub(crate) fn kanban_move_col(&mut self, delta: isize) {
+        let cur = self.kanban_phase.index() as isize;
+        let next = (cur + delta).clamp(0, 3) as usize;
+        if next != self.kanban_phase.index() {
+            self.kanban_phase = Phase::from_index(next);
+            let len = self.kanban_column_indices(self.kanban_phase).len();
+            if len > 0 {
+                self.kanban_col_sel[next] = self.kanban_col_sel[next].min(len - 1);
+            } else {
+                self.kanban_col_sel[next] = 0;
+            }
+            self.preview_scroll = 0;
+        }
+    }
+
+    pub(crate) fn kanban_move_row(&mut self, delta: isize) {
+        let ci = self.kanban_phase.index();
+        let len = self.kanban_column_indices(self.kanban_phase).len();
+        if len == 0 {
+            self.kanban_col_sel[ci] = 0;
+            return;
+        }
+        let cur = self.kanban_col_sel[ci].min(len - 1) as isize;
+        let next = (cur + delta).rem_euclid(len as isize) as usize;
+        if next != self.kanban_col_sel[ci] {
+            self.kanban_col_sel[ci] = next;
+            self.preview_scroll = 0;
+        }
+    }
+
+    /// Move the selected Kanban task to the previous (-1) or next (+1) phase.
+    /// Records the transition in SQLite and auto-switches to the new phase's
+    /// default model unless this task has an explicit model override.
+    pub(crate) fn kanban_move_task_phase(&mut self, delta: isize) {
+        let Some(idx) = self.kanban_selected() else {
+            self.status_message = "No task selected to move".into();
+            return;
+        };
+        let sess_id = self.sessions[idx].id.clone();
+        let Some(task) = self.tasks.get(&sess_id).cloned() else { return };
+        let target_phase = if delta < 0 { task.phase.prev() } else { task.phase.next() };
+        let Some(to_phase) = target_phase else {
+            self.status_message = format!("Already in {}", task.phase.label());
+            return;
+        };
+        let phase_default = self.phase_target(to_phase);
+        let will_switch = !task.model_override
+            && (phase_default.backend != self.sessions[idx].backend
+                || phase_default.model != self.sessions[idx].model);
+        let model_label = if will_switch {
+            phase_default.label()
+        } else {
+            switch::Target { backend: self.sessions[idx].backend, model: self.sessions[idx].model.clone() }.label()
+        };
+        if let Err(e) = self.db.move_phase(&sess_id, task.phase, to_phase, Some(&model_label)) {
+            self.status_message = format!("Phase move failed: {e}");
+            return;
+        }
+        if let Some(t) = self.tasks.get_mut(&sess_id) {
+            t.phase = to_phase;
+            t.updated_at = session::unix_now();
+        }
+        // Follow the task into its new column.
+        self.kanban_phase = to_phase;
+        let new_col = self.kanban_column_indices(to_phase);
+        if let Some(pos) = new_col.iter().position(|&i| i == idx) {
+            self.kanban_col_sel[to_phase.index()] = pos;
+        }
+        self.preview_scroll = 0;
+        if will_switch {
+            let sw = self.switch_session(idx, &phase_default);
+            self.status_message = format!("Moved to {} · {sw}", to_phase.label());
+        } else {
+            self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
+        }
+    }
+
+    /// Open picker to configure the default model for the currently focused phase.
+    pub(crate) fn open_phase_model_picker(&mut self) {
+        self.open_picker(PickPurpose::PhaseDefault(self.kanban_phase));
+    }
+
+    /// Open picker to move the selected task to another project.
+    pub(crate) fn open_move_project_picker(&mut self) {
+        let Some(idx) = self.kanban_selected() else {
+            self.status_message = "Select a task to move to another project".into();
+            return;
+        };
+        let name = self.sessions[idx].name.clone();
+        let current_proj = self.tasks.get(&self.sessions[idx].id).map(|t| t.project.as_str()).unwrap_or("default");
+        let dummy = switch::Target { backend: Backend::Pi, model: None };
+        let options: Vec<PickOption> = self
+            .projects
+            .iter()
+            .map(|p| PickOption {
+                name: p.clone(),
+                desc: if p == current_proj { "current project".into() } else { "move task here".into() },
+                target: dummy.clone(),
+            })
+            .collect();
+        let selected = options.iter().position(|o| o.name == current_proj).unwrap_or(0);
+        self.overlay = Some(Overlay::Picker(Picker {
+            purpose: PickPurpose::MoveProject(name),
+            options,
+            selected,
+            filter: String::new(),
+        }));
+    }
+
+    pub(crate) fn start_new_project(&mut self) {
+        self.input_mode = InputMode::NewProject;
+        self.clear_input();
+        self.status_message = "New project — type a name and press Enter (Esc to cancel)".into();
+    }
+
+    pub(crate) fn commit_new_project(&mut self) {
+        let name = self.input.trim().to_string();
+        self.input_mode = InputMode::Dispatch;
+        self.clear_input();
+        if name.is_empty() {
+            self.status_message = "New project cancelled".into();
+            return;
+        }
+        match self.db.ensure_project(&name) {
+            Ok(p) => {
+                self.projects = self.db.list_projects();
+                self.kanban_project = Some(p.clone());
+                self.kanban_col_sel = [0; 4];
+                self.preview_scroll = 0;
+                self.status_message = format!("Project '{p}' ready");
+            }
+            Err(e) => self.status_message = format!("Could not create project: {e}"),
+        }
+    }
+
+    /// Create a new Kanban task in the active project (or "default" if viewing All)
+    /// and the currently focused phase, using that phase's default model.
+    pub(crate) fn dispatch_task(&mut self, prompt: &str) {
+        let phase = self.kanban_phase;
+        let project = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
+        let target = self.phase_target(phase);
+        let name = session::generate_name(prompt);
+        let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
+        sess.model = target.model.clone();
+        let mut warnings = Vec::new();
+        match &self.repo {
+            Some(repo) => match worktree::create_worktree(repo, &name) {
+                Ok(wt) => {
+                    sess.worktree_path = wt.path.to_string_lossy().to_string();
+                    sess.repo_root = Some(repo.root.to_string_lossy().to_string());
+                    sess.base_ref = Some(repo.base_ref.clone());
+                    sess.branch = Some(wt.branch);
+                    warnings = wt.warnings;
+                }
+                Err(e) => {
+                    self.status_message = format!("Worktree failed: {e}");
+                    return;
+                }
+            },
+            None => sess.worktree_path = self.launch_dir.to_string_lossy().to_string(),
+        }
+        let sess_id = sess.id.clone();
+        let label = target.label();
+        if let Err(e) = session::spawn(&sess) {
+            self.status_message = format!("{} spawn failed: {e}", sess.backend.as_str());
+            return;
+        }
+        session::save_session(&sess);
+        match self.db.create_task(&sess_id, &project, phase, Some(&label)) {
+            Ok(rec) => {
+                self.tasks.insert(sess_id, rec);
+                self.projects = self.db.list_projects();
+            }
+            Err(e) => {
+                self.status_message = format!("Task DB write failed: {e}");
+            }
+        }
+        self.sessions.push(sess);
+        let new_idx = self.sessions.len() - 1;
+        let col = self.kanban_column_indices(phase);
+        if let Some(pos) = col.iter().position(|&i| i == new_idx) {
+            self.kanban_col_sel[phase.index()] = pos;
+        }
+        self.preview_scroll = 0;
+        self.clear_input();
+        self.activity_scanned = None;
+        let warn = if warnings.is_empty() { String::new() } else { format!(" — {}", warnings.join("; ")) };
+        self.status_message = format!("Created task {name} in {project} · {} [{label}]{warn}", phase.label());
+    }
+
+    /// Cached formatted conversation lines for a session (for the Kanban RHS viewer).
+    pub(crate) fn preview_lines_for(&mut self, idx: usize) -> Vec<PreviewLine> {
+        let sess = &self.sessions[idx];
+        let id = sess.id.clone();
+        let mtime = switch::native_transcript(sess)
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        if let Some((cached_mtime, lines)) = self.preview_cache.get(&id) {
+            if *cached_mtime == mtime {
+                return lines.clone();
+            }
+        }
+        let lines = match switch::conversation(sess) {
+            Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
+            _ => {
+                let mut v = Vec::new();
+                if !sess.prompt.trim().is_empty() {
+                    v.push(PreviewLine { kind: kanban_view::PreviewKind::UserHeader, text: "You".into() });
+                    v.push(PreviewLine { kind: kanban_view::PreviewKind::Body, text: sess.prompt.trim().to_string() });
+                }
+                v
+            }
+        };
+        self.preview_cache.insert(id, (mtime, lines.clone()));
+        lines
+    }
+
+    pub(crate) fn resize_kanban_rhs(&mut self, delta_pct: i16) {
+        let cur = self.config.kanban_rhs_pct() as i16;
+        let next = (cur + delta_pct).clamp(20, 75) as u16;
+        if next != self.config.kanban_rhs_pct() {
+            self.config.kanban_rhs_pct = Some(next);
+            self.config.save();
+        }
     }
 
     /// Rows of the main list: orchestra sessions, then Claude Code and
@@ -307,15 +581,20 @@ impl App {
                 }
             }
         };
-        let mut pinned: Vec<RowRef> =
-            (0..self.sessions.len()).filter(|&i| self.session_pinned(&self.sessions[i])).map(RowRef::Session).collect();
+        let mut pinned: Vec<RowRef> = (0..self.sessions.len())
+            .filter(|&i| !self.is_task(&self.sessions[i]) && self.session_pinned(&self.sessions[i]))
+            .map(RowRef::Session)
+            .collect();
         pinned.extend(
             self.import.items.iter().enumerate().filter(|(_, e)| outside(e) && self.external_pinned(e)).map(|(i, _)| RowRef::External(i)),
         );
         group(GroupKey::Pinned, pinned);
         group(
             GroupKey::Sessions,
-            (0..self.sessions.len()).filter(|&i| !self.session_pinned(&self.sessions[i])).map(RowRef::Session).collect(),
+            (0..self.sessions.len())
+                .filter(|&i| !self.is_task(&self.sessions[i]) && !self.session_pinned(&self.sessions[i]))
+                .map(RowRef::Session)
+                .collect(),
         );
         for backend in [Backend::Claude, Backend::Codex, Backend::Pi] {
             let items: Vec<RowRef> = self
@@ -398,8 +677,12 @@ impl App {
         rows.get(self.sel.min(rows.len().saturating_sub(1))).copied()
     }
 
-    /// Selected orchestra session, if the selection is one.
+    /// Selected orchestra session (from the list in Agent view, or the
+    /// highlighted task card in Kanban view).
     pub(crate) fn selected(&self) -> Option<usize> {
+        if self.mode == ViewMode::Kanban {
+            return self.kanban_selected();
+        }
         match self.selected_row() {
             Some(RowRef::Session(i)) => Some(i),
             _ => None,
@@ -527,18 +810,12 @@ impl App {
 
         // Slash-commands take precedence over a plain prompt.
         match command::parse(&prompt) {
-            command::DispatchCommand::Rename { new_name } if self.mode == ViewMode::Agent => {
+            command::DispatchCommand::Rename { new_name } => {
                 self.clear_input();
                 self.status_message = match self.selected() {
                     Some(i) => self.set_title(i, &new_name),
                     None => "Select a session to rename".into(),
                 };
-            }
-            command::DispatchCommand::Rename { new_name } => {
-                self.status_message = self.rename_selected(&new_name);
-                self.reload_tree();
-                self.input.clear();
-                self.cursor_pos = 0;
             }
             command::DispatchCommand::Unknown { raw } => {
                 self.status_message = format!("Unknown command: {raw}");
@@ -606,7 +883,11 @@ impl App {
                 };
             }
             command::DispatchCommand::PlainPrompt { text } => {
-                self.dispatch_session(&text, self.config.default_backend);
+                if self.mode == ViewMode::Kanban {
+                    self.dispatch_task(&text);
+                } else {
+                    self.dispatch_session(&text, self.config.default_backend);
+                }
             }
         }
     }
@@ -633,7 +914,7 @@ impl App {
                     ),
                 };
                 let backend = self.config.default_backend;
-                let rname = format!("review-{}-{}", label.chars().take(24).collect::<String>(), tree_store::unix_now() % 1000);
+                let rname = format!("review-{}-{}", label.chars().take(24).collect::<String>(), session::unix_now() % 1000);
                 let mut sess = Session::new(rname.clone(), commands::review_prompt(args), cwd, backend);
                 sess.title = Some(match selected {
                     Some(i) => format!("Review: {}", self.sessions[i].display_title()),
@@ -794,7 +1075,7 @@ impl App {
     pub(crate) fn branch_session(&mut self, i: usize, name: &str) -> String {
         let src = self.sessions[i].clone_for_read();
         let new_name = if name.is_empty() {
-            format!("{}-b{}", src.name.chars().take(28).collect::<String>(), tree_store::unix_now() % 1000)
+            format!("{}-b{}", src.name.chars().take(28).collect::<String>(), session::unix_now() % 1000)
         } else {
             rename::sanitize_name(name)
         };
@@ -845,9 +1126,13 @@ impl App {
 
     /// Ctrl+F: pick an agent/model to fork the selected session into.
     pub(crate) fn open_fork_picker(&mut self) {
-        if let Some(ext) = self.selected_external() {
-            self.open_picker(PickPurpose::ForkExternal { id: ext.id, title: ext.title });
-        } else if let Some(i) = self.selected() {
+        if self.mode == ViewMode::Agent {
+            if let Some(ext) = self.selected_external() {
+                self.open_picker(PickPurpose::ForkExternal { id: ext.id, title: ext.title });
+                return;
+            }
+        }
+        if let Some(i) = self.selected() {
             let name = self.sessions[i].name.clone();
             self.open_picker(PickPurpose::ForkSession(name));
         } else {
@@ -859,10 +1144,11 @@ impl App {
     /// that runs on `target`. The original keeps running.
     pub(crate) fn fork_session(&mut self, i: usize, target: &switch::Target) {
         let src = self.sessions[i].clone_for_read();
+        let kanban_meta = self.tasks.get(&src.id).map(|t| (t.project.clone(), t.phase, true));
         let prefix = target.backend.as_str();
         let name = format!("{prefix}-{}", src.name.chars().take(28).collect::<String>());
         let name = if self.sessions.iter().any(|s| s.name == name) {
-            format!("{name}-{}", tree_store::unix_now() % 1000)
+            format!("{name}-{}", session::unix_now() % 1000)
         } else {
             name
         };
@@ -892,7 +1178,7 @@ impl App {
         self.status_message = format!("Forking {} into {label}…", src.display_title());
         std::thread::spawn(move || {
             let result = switch::switch(&mut dst, &target);
-            let _ = tx.send(SwitchDone { session: dst, result, fork: Some((msg, Vec::new())) });
+            let _ = tx.send(SwitchDone { session: dst, result, fork: Some((msg, Vec::new())), kanban_meta });
         });
     }
 
@@ -943,6 +1229,15 @@ impl App {
     }
 
     pub(crate) fn picker_current(&self, purpose: &PickPurpose, options: &[PickOption]) -> Option<usize> {
+        if let PickPurpose::MoveProject(name) = purpose {
+            let cur_proj = self
+                .sessions
+                .iter()
+                .find(|s| &s.name == name)
+                .and_then(|s| self.tasks.get(&s.id))
+                .map(|t| t.project.as_str())?;
+            return options.iter().position(|o| o.name == cur_proj);
+        }
         let (b, m) = match purpose {
             PickPurpose::Switch(name) | PickPurpose::ForkSession(name) => {
                 let s = self.sessions.iter().find(|s| &s.name == name)?;
@@ -952,6 +1247,11 @@ impl App {
                 let e = self.import.items.iter().find(|e| &e.id == id)?;
                 (e.backend, None)
             }
+            PickPurpose::PhaseDefault(phase) => {
+                let t = self.phase_target(*phase);
+                (t.backend, t.model)
+            }
+            PickPurpose::MoveProject(_) => unreachable!(),
             PickPurpose::Default => (self.config.default_backend, self.config.model_for(self.config.default_backend)),
         };
         options.iter().position(|o| o.target.backend == b && o.target.model == m)
@@ -965,6 +1265,11 @@ impl App {
         match picker.purpose {
             PickPurpose::Switch(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
+                let sid = self.sessions[idx].id.clone();
+                if let Some(t) = self.tasks.get_mut(&sid) {
+                    t.model_override = true;
+                    let _ = self.db.set_model_override(&sid, true);
+                }
                 self.status_message = self.switch_session(idx, &opt.target);
             }
             PickPurpose::ForkSession(name) => {
@@ -974,6 +1279,25 @@ impl App {
             PickPurpose::ForkExternal { id, .. } => {
                 let Some(ext) = self.import.items.iter().find(|e| e.id == id).cloned() else { return };
                 self.import_fork(ext, &opt.target);
+            }
+            PickPurpose::PhaseDefault(phase) => {
+                let _ = self.db.set_phase_target(phase, &opt.target);
+                self.status_message = format!("Default model for {} set to {}", phase.label(), opt.target.label());
+            }
+            PickPurpose::MoveProject(name) => {
+                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
+                let sid = self.sessions[idx].id.clone();
+                match self.db.move_project(&sid, &opt.name) {
+                    Ok(proj) => {
+                        if let Some(t) = self.tasks.get_mut(&sid) {
+                            t.project = proj.clone();
+                            t.updated_at = session::unix_now();
+                        }
+                        self.projects = self.db.list_projects();
+                        self.status_message = format!("Moved '{}' to project '{proj}'", self.sessions[idx].display_title());
+                    }
+                    Err(e) => self.status_message = format!("Move project failed: {e}"),
+                }
             }
             PickPurpose::Default => {
                 self.config.default_backend = opt.target.backend;
@@ -1007,7 +1331,7 @@ impl App {
     /// resumes it.
     pub(crate) fn suspend_idle(&mut self) {
         let Some(after) = self.config.suspend_after() else { return };
-        let now = tree_store::unix_now();
+        let now = session::unix_now();
         let idle: Vec<usize> = (0..self.sessions.len())
             .filter(|&i| {
                 let s = &self.sessions[i];
@@ -1089,7 +1413,7 @@ impl App {
         self.switching.insert(name, target.label());
         std::thread::spawn(move || {
             let result = switch::switch(&mut copy, &target);
-            let _ = tx.send(SwitchDone { session: copy, result, fork: None });
+            let _ = tx.send(SwitchDone { session: copy, result, fork: None, kanban_meta: None });
         });
         format!("Switching {} to {} — it keeps running until the switch is ready", self.sessions[idx].display_title(), self.switching[&self.sessions[idx].name])
     }
@@ -1101,6 +1425,20 @@ impl App {
             self.switching.remove(&name);
             match (done.result, done.fork) {
                 (Ok(summary), Some((msg, warnings))) => {
+                    if let Some((project, phase, overrode)) = done.kanban_meta {
+                        let label = switch::Target {
+                            backend: done.session.backend,
+                            model: done.session.model.clone(),
+                        }
+                        .label();
+                        if let Ok(mut rec) = self.db.create_task(&done.session.id, &project, phase, Some(&label)) {
+                            if overrode {
+                                let _ = self.db.set_model_override(&done.session.id, true);
+                                rec.model_override = true;
+                            }
+                            self.tasks.insert(done.session.id.clone(), rec);
+                        }
+                    }
                     self.start_session(done.session, format!("{msg}: {summary}"), warnings);
                 }
                 (Err(e), Some(_)) => {
@@ -1122,7 +1460,6 @@ impl App {
                     };
                     session::save_session(sess);
                     self.activity_scanned = None;
-                    self.reload_tree();
                 }
                 (Err(e), None) => self.status_message = format!("Switch failed, nothing changed: {e}"),
             }
@@ -1146,7 +1483,7 @@ impl App {
             app.input.insert_str(at, t);
             app.cursor_pos += t.chars().count();
         };
-        if self.input_mode == InputMode::Rename || self.mode != ViewMode::Agent {
+        if self.input_mode != InputMode::Dispatch {
             let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             insert(self, &flat);
             return;
@@ -1257,8 +1594,6 @@ impl App {
         self.list_state.select(Some(self.sessions.len() - 1));
         self.select_session(self.sessions.len() - 1);
         self.activity_scanned = None;
-        // Refresh the tree so the new session appears.
-        self.reload_tree();
     }
 
     // --- Import View ---
@@ -1401,7 +1736,7 @@ impl App {
         let prefix = target.backend.as_str();
         let base_name = format!("{prefix}-{}", Self::imported_name(&ext));
         let name = if self.sessions.iter().any(|s| s.name == base_name) {
-            format!("{base_name}-{}", tree_store::unix_now() % 1000)
+            format!("{base_name}-{}", session::unix_now() % 1000)
         } else {
             base_name
         };
@@ -1459,113 +1794,8 @@ impl App {
                 });
                 switch::switch(&mut sess, &target)
             };
-            let _ = tx.send(SwitchDone { session: sess, result, fork: Some((msg, warnings)) });
+            let _ = tx.send(SwitchDone { session: sess, result, fork: Some((msg, warnings)), kanban_meta: None });
         });
-    }
-
-    // --- Tree View navigation ---
-
-    pub(crate) fn tree_left(&mut self) {
-        // Move selection to parent (depth − 1).
-        let Some(id) = self.selected_node_id.clone() else {
-            return;
-        };
-        if let Some(parent) = tree_view::parent_of(&self.tree, &id) {
-            self.selected_node_id = Some(parent);
-        } else {
-            self.status_message = "Already at root".to_string();
-        }
-    }
-
-    pub(crate) fn tree_right(&mut self) {
-        // Move selection to nearest child (depth + 1).
-        let Some(id) = self.selected_node_id.clone() else {
-            return;
-        };
-        if let Some(child) = tree_view::first_child(&self.tree, &id) {
-            self.selected_node_id = Some(child);
-        } else {
-            self.status_message = format!("{} has no children", id);
-        }
-    }
-
-    pub(crate) fn tree_up(&mut self) {
-        self.move_within_depth(-1);
-    }
-
-    pub(crate) fn tree_down(&mut self) {
-        self.move_within_depth(1);
-    }
-
-    /// Move to the nearest node at the same depth, in the given direction.
-    /// `dir` is -1 (up) or +1 (down). Picks the nearest by y-coordinate.
-    pub(crate) fn move_within_depth(&mut self, dir: i32) {
-        let Some(id) = self.selected_node_id.clone() else {
-            return;
-        };
-        let candidates = tree_view::nodes_at_depth(&self.tree, &id);
-        if candidates.len() <= 1 {
-            return;
-        }
-        // Find current index in the candidate list, then step by dir.
-        let cur_idx = candidates.iter().position(|c| c == &id).unwrap_or(0);
-        let next_idx = (cur_idx as i32 + dir)
-            .rem_euclid(candidates.len() as i32) as usize;
-        // nearest_by_y would be better for spatial layouts, but for same-depth
-        // DFS-ordered siblings, stepping the index is the intuitive behavior.
-        let _ = tree_view::nearest_by_y; // referenced for completeness
-        self.selected_node_id = Some(candidates[next_idx].clone());
-    }
-
-    pub(crate) fn enter_node(&mut self) {
-        let Some(id) = self.selected_node_id.clone() else {
-            return;
-        };
-        let Some(node) = self.tree.get(&id) else {
-            return;
-        };
-        match node.raw.kind {
-            NodeKind::Agent => {
-                // Enter Agent View scoped to this agent.
-                self.agent_view_scope = if id == ROOT_AGENT_ID { None } else { Some(id.clone()) };
-                self.mode = ViewMode::Agent;
-                self.input.clear();
-                self.cursor_pos = 0;
-                self.input_mode = InputMode::Dispatch;
-            }
-            NodeKind::Session => {
-                // Attach directly via tmux. The session's tmux name is its id
-                // (or tmux_session field if set).
-                let tmux_name = node
-                    .raw
-                    .tmux_session
-                    .clone()
-                    .unwrap_or_else(|| id.clone());
-                attach_to_session(&tmux_name, &mut self.status_message);
-                self.needs_clear = true;
-            }
-        }
-    }
-
-    pub(crate) fn toggle_detail(&mut self) {
-        self.show_detail = !self.show_detail;
-    }
-
-    pub(crate) fn start_rename(&mut self) {
-        if self.selected_node_id.is_some() {
-            self.input_mode = InputMode::Rename;
-            self.rename_target = self.selected_node_id.clone();
-            // Pre-fill with the current label.
-            let label = self
-                .selected_node_id
-                .as_ref()
-                .and_then(|id| self.tree.get(id))
-                .map(|n| n.raw.label().to_string())
-                .unwrap_or_default();
-            self.input = label;
-            self.cursor_pos = self.input.chars().count();
-            self.status_message = "Rename — Enter to commit, Esc to cancel".to_string();
-        }
     }
 
     /// Set a session's display name. Only the name shown changes; its
@@ -1577,7 +1807,6 @@ impl App {
         let old = s.display_title();
         s.title = if title.is_empty() { None } else { Some(title.to_string()) };
         session::save_session(s);
-        self.reload_tree();
         let s = &self.sessions[idx];
         if title.is_empty() {
             format!("Name reset to '{}'", s.display_title())
@@ -1608,119 +1837,15 @@ impl App {
             }
             return;
         }
-        let new_name = self.input.trim().to_string();
-        if new_name.is_empty() {
-            self.status_message = "Rename cancelled (empty name)".to_string();
-        } else {
-            // Rename the node the rename was started on (selection can't
-            // move while in Rename mode, but be explicit).
-            self.selected_node_id = self.rename_target.take();
-            self.status_message = self.rename_selected(&new_name);
-            self.reload_tree();
-        }
         self.input_mode = InputMode::Dispatch;
-        self.input.clear();
-        self.cursor_pos = 0;
-    }
-
-    /// Rename the selected node. Agents get a display-label change only
-    /// (renaming a SkyPilot cluster is far more invasive); sessions get a
-    /// full rename: tmux + worktree + branch + state dir + tree-store node.
-    /// Returns a status message.
-    pub(crate) fn rename_selected(&mut self, new_name: &str) -> String {
-        let Some(id) = self.selected_node_id.clone() else {
-            return "No node selected to rename".to_string();
-        };
-        let Some(node) = self.tree.get(&id).map(|n| n.raw.clone()) else {
-            return "Node not found".to_string();
-        };
-        let display = new_name.trim().to_string();
-        if display.is_empty() {
-            return "Rename cancelled (empty name)".to_string();
-        }
-        match node.kind {
-            NodeKind::Agent => {
-                rename::set_display_name(&id, &display, &rename::paths_for_session(""));
-                format!("Renamed to '{display}'")
-            }
-            NodeKind::Session => {
-                // Display name only (see set_title); `orchestra rename`
-                // on the command line still renames tmux/worktree/branch.
-                let tmux = node.tmux_session.clone().unwrap_or_else(|| node.name.clone());
-                match self.sessions.iter().position(|s| s.name == tmux) {
-                    Some(i) => self.set_title(i, &display),
-                    None => format!("{tmux} is not one of this window's sessions"),
-                }
-            }
-        }
+        self.clear_input();
     }
 
     pub(crate) fn cancel_rename(&mut self) {
         self.input_mode = InputMode::Dispatch;
-        self.rename_target = None;
         self.rename_session = None;
-        self.input.clear();
-        self.cursor_pos = 0;
-        self.status_message = "Rename cancelled".to_string();
-    }
-
-    /// `x` in Tree View. Like Agent View, the first press only arms: a
-    /// stray `x` must not `sky down` a cluster or delete a worktree.
-    pub(crate) fn teardown_selected(&mut self) {
-        let Some(id) = self.selected_node_id.clone() else {
-            return;
-        };
-        let Some(node) = self.tree.get(&id) else {
-            return;
-        };
-        if self.pending_tree_delete.as_deref() != Some(id.as_str()) {
-            let what = match node.raw.kind {
-                NodeKind::Agent => format!(
-                    "TEAR DOWN agent cluster '{}' (sky down)",
-                    node.raw.sky_cluster.clone().unwrap_or_else(|| id.clone())
-                ),
-                NodeKind::Session => format!("DELETE session '{}'", node.raw.label()),
-            };
-            self.pending_tree_delete = Some(id);
-            self.status_message = format!("Press x again to {what}. Any other key cancels.");
-            return;
-        }
-        self.pending_tree_delete = None;
-        match node.raw.kind {
-            NodeKind::Agent => {
-                let cluster = node.raw.sky_cluster.clone().unwrap_or_else(|| id.clone());
-                self.status_message = format!("Tearing down agent '{cluster}' (sky down)...");
-                // stdin closed: sky must never block the TUI on a prompt
-                // (e.g. its client-version switch question).
-                let status = Command::new("sky")
-                    .args(["down", "-y", &cluster])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
-                match status {
-                    Ok(s) if s.success() => {
-                        self.status_message = format!("Agent '{cluster}' torn down");
-                    }
-                    Ok(_) => {
-                        self.status_message = format!("sky down failed for '{cluster}'");
-                    }
-                    Err(e) => {
-                        self.status_message = format!("sky down not available: {e}");
-                    }
-                }
-                self.reload_tree();
-            }
-            NodeKind::Session => {
-                // Full cleanup: tmux + worktree + state files.
-                let tmux_name = node
-                    .raw
-                    .tmux_session
-                    .clone()
-                    .unwrap_or_else(|| id.clone());
-                self.delete_session(&tmux_name);
-            }
-        }
+        self.clear_input();
+        self.status_message = "Cancelled".to_string();
     }
 
     /// Full cleanup for a session: tmux kill-session + git worktree remove +
@@ -1764,6 +1889,9 @@ impl App {
         // The pi conversation (~/.orchestra/pi-sessions/<id>) is kept.
         if let Some(s) = self.sessions.iter().find(|s| s.name == name) {
             let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", s.id)));
+            let _ = self.db.delete_task(&s.id);
+            self.tasks.remove(&s.id);
+            self.preview_cache.remove(&s.id);
         }
 
         // 4. Remove from the in-memory session list.
@@ -1783,7 +1911,6 @@ impl App {
             }
         }
 
-        self.reload_tree();
         self.status_message = format!("Deleted '{name}' ({})", logs.join(", "));
         removed
     }
@@ -1825,77 +1952,6 @@ impl App {
                     format!("Press Ctrl+X again to DELETE '{}' ({what}). Any other key cancels.", s.display_title());
             }
         }
-    }
-}
-
-/// Synthesize a Tree in memory from the session list. Used when the disk
-/// store is absent (collector not running) so Tree View is never empty.
-/// The root is the Main Agent; each session becomes a leaf Session node.
-pub(crate) fn synthesize_tree_from_sessions(sessions: &[Session]) -> Tree {
-    let now = tree_store::unix_now();
-    let mut nodes = HashMap::new();
-
-    let root = Node {
-        id: ROOT_AGENT_ID.to_string(),
-        kind: NodeKind::Agent,
-        parent_id: None,
-        name: "main-box".to_string(),
-        display_name: None,
-        sky_cluster: Some(ROOT_AGENT_ID.to_string()),
-        tmux_session: None,
-        box_host: Some(ROOT_AGENT_ID.to_string()),
-        bridge_url: None,
-        gateway_url: Some("ws://localhost:18789".to_string()),
-        state: NodeState::Idle,
-        config: tree_store::Config::default(),
-        openclaw_sessions: Vec::new(),
-        pi_sessions: sessions.iter().map(|s| s.name.clone()).collect(),
-        created_at: now,
-        last_pulled: now,
-        children: sessions.iter().map(|s| format!("session-{}", s.name)).collect(),
-    };
-    let root_id = root.id.clone();
-    nodes.insert(
-        root.id.clone(),
-        NodeView { raw: root, effective: NodeState::Idle },
-    );
-
-    for s in sessions {
-        let id = format!("session-{}", s.name);
-        let state = match s.state {
-            SessionState::Initializing => NodeState::Initializing,
-            SessionState::Working => NodeState::Working,
-            SessionState::NeedsInput => NodeState::NeedsInput,
-            SessionState::Idle => NodeState::Idle,
-            SessionState::Completed => NodeState::Completed,
-            SessionState::Failed => NodeState::Failed,
-        };
-        let n = Node {
-            id: id.clone(),
-            kind: NodeKind::Session,
-            parent_id: Some(ROOT_AGENT_ID.to_string()),
-            name: s.name.clone(),
-            display_name: Some(s.display_title()),
-            sky_cluster: None,
-            tmux_session: Some(s.name.clone()),
-            box_host: None,
-            bridge_url: None,
-            gateway_url: None,
-            state,
-            config: tree_store::Config::default(),
-            openclaw_sessions: Vec::new(),
-            pi_sessions: Vec::new(),
-            created_at: s.created_at,
-            last_pulled: now,
-            children: Vec::new(),
-        };
-        nodes.insert(id, NodeView { raw: n, effective: state });
-    }
-
-    Tree {
-        root_id: Some(root_id),
-        nodes,
-        updated_at: now,
     }
 }
 
@@ -2004,7 +2060,6 @@ pub(crate) fn resolve_pi_model(pattern: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tree_layout;
 
     fn session(name: &str, state: SessionState) -> Session {
         let mut s = Session::new(
@@ -2028,62 +2083,6 @@ mod tests {
         assert_eq!(t2, "[Pasted text #2, 900 chars]");
         let input = format!("review this {t1} and {t2}");
         assert_eq!(expand_pastes(&input, &pastes), format!("review this {} and {}", pastes[0], pastes[1]));
-    }
-
-    #[test]
-    fn synthesize_tree_has_root_and_sessions() {
-        let sessions = vec![
-            session("fix-login", SessionState::Working),
-            session("write-tests", SessionState::Idle),
-        ];
-        let tree = synthesize_tree_from_sessions(&sessions);
-        assert!(tree.has_root());
-        assert_eq!(tree.root_id.as_deref(), Some(ROOT_AGENT_ID));
-        assert_eq!(tree.nodes.len(), 3); // root + 2 sessions
-        let root = tree.get(ROOT_AGENT_ID).unwrap();
-        assert_eq!(root.raw.children.len(), 2);
-        assert!(root.raw.children.contains(&"session-fix-login".to_string()));
-        let s = tree.get("session-fix-login").unwrap();
-        assert_eq!(s.raw.parent_id.as_deref(), Some(ROOT_AGENT_ID));
-        assert_eq!(s.raw.kind, NodeKind::Session);
-        assert_eq!(s.raw.tmux_session.as_deref(), Some("fix-login"));
-    }
-
-    #[test]
-    fn synthesize_maps_session_states() {
-        for (ss, expected) in [
-            (SessionState::Initializing, NodeState::Initializing),
-            (SessionState::Working, NodeState::Working),
-            (SessionState::NeedsInput, NodeState::NeedsInput),
-            (SessionState::Idle, NodeState::Idle),
-            (SessionState::Completed, NodeState::Completed),
-            (SessionState::Failed, NodeState::Failed),
-        ] {
-            let tree = synthesize_tree_from_sessions(&[session("s", ss)]);
-            let node = tree.get("session-s").unwrap();
-            assert_eq!(node.effective, expected, "state mismatch for {ss:?}");
-        }
-    }
-
-    #[test]
-    fn synthesize_empty_sessions_just_root() {
-        let tree = synthesize_tree_from_sessions(&[]);
-        assert!(tree.has_root());
-        assert_eq!(tree.nodes.len(), 1);
-        assert!(tree.get(ROOT_AGENT_ID).unwrap().raw.children.is_empty());
-    }
-
-    #[test]
-    fn synthesize_tree_lays_out_cleanly() {
-        let sessions = vec![
-            session("a", SessionState::Working),
-            session("b", SessionState::Idle),
-            session("c", SessionState::Completed),
-        ];
-        let tree = synthesize_tree_from_sessions(&sessions);
-        let lay = tree_layout::layout(&tree);
-        assert!(!lay.is_empty());
-        assert_eq!(lay.positions.len(), 4);
     }
 
     #[test]

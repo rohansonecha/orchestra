@@ -61,9 +61,11 @@ mod command;
 mod commands;
 mod config;
 mod coverage;
+mod db;
 mod health;
 mod history;
 mod import;
+mod kanban_view;
 mod keys;
 mod line_edit;
 mod paths;
@@ -73,14 +75,11 @@ mod repo;
 mod session;
 mod switch;
 mod teleport;
-mod tree_layout;
-mod tree_store;
-mod tree_view;
 mod worktree;
 
-use app::{pane_working, App, InputMode, ViewMode};
+use app::{pane_working, App, InputMode};
 use session::Session;
-use keys::handle_key;
+use keys::{handle_key, handle_mouse};
 use render::ui;
 
 
@@ -230,9 +229,8 @@ fn main() -> anyhow::Result<()> {
     }));
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    // Bracketed paste: a paste arrives as one event instead of keystrokes,
-    // so its newlines don't each submit the prompt.
-    execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste)?;
+    // Bracketed paste + mouse capture (Kanban divider drag-to-resize, clicks, scroll).
+    execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste, event::EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -255,7 +253,6 @@ fn main() -> anyhow::Result<()> {
             for sess in &mut app.sessions {
                 sess.refresh_state(&live);
             }
-            app.reload_tree();
             last_refresh = Some(Instant::now());
         }
         health::phase(health::ACTIVITY);
@@ -273,6 +270,9 @@ fn main() -> anyhow::Result<()> {
                 if let Event::Paste(text) = &ev {
                     app.paste(text);
                 }
+                if let Event::Mouse(mouse) = ev {
+                    handle_mouse(&mut app, mouse);
+                }
                 if let Event::Key(key) = ev {
                     health::key(format!("{:?} {:?} {:?}", key.code, key.modifiers, key.kind));
                     health::phase(health::KEY);
@@ -281,7 +281,6 @@ fn main() -> anyhow::Result<()> {
                     // newline instead of submitting each line.
                     let more = key.code == KeyCode::Enter
                         && key.modifiers.is_empty()
-                        && app.mode == ViewMode::Agent
                         && app.input_mode == InputMode::Dispatch
                         && !app.input.is_empty()
                         && event::poll(std::time::Duration::ZERO)?;
@@ -321,13 +320,12 @@ fn describe_view(app: &App) -> String {
         Some(app::Overlay::Teleport { .. }) => "teleport",
     };
     format!(
-        "{:?} view, input mode {:?}, overlay {overlay}, row {} of {}, prompt {} chars, scope {:?}",
+        "{:?} view, input mode {:?}, overlay {overlay}, row {} of {}, prompt {} chars",
         app.mode,
         app.input_mode,
         app.sel,
         app.rows().len(),
         app.input.chars().count(),
-        app.agent_view_scope,
     )
 }
 
@@ -335,7 +333,14 @@ fn describe_view(app: &App) -> String {
 /// the shell is exactly as it was before orchestra started.
 fn restore_terminal() {
     disable_raw_mode().ok();
-    execute!(io::stdout(), event::DisableBracketedPaste, LeaveAlternateScreen, crossterm::cursor::Show).ok();
+    execute!(
+        io::stdout(),
+        event::DisableMouseCapture,
+        event::DisableBracketedPaste,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    )
+    .ok();
 }
 
 /// Pull latest code and rebuild the TUI binary. tmux sessions are

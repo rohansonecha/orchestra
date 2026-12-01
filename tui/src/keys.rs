@@ -1,40 +1,46 @@
-// keys.rs — key handling for every view (Agent View, Tree View, Import)
-// and input mode (dispatch, rename), plus tmux attach.
+// keys.rs — key & mouse handling for Agent View and Kanban View,
+// inline input modes (dispatch, rename, new project), plus tmux attach.
 
 use std::io;
 use std::process::Command;
 
-use crossterm::event::{self, KeyCode, KeyModifiers};
+use crossterm::event::{self, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::execute;
 use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, disable_raw_mode, enable_raw_mode};
 
 use crate::app::*;
-use crate::line_edit;
 use crate::commands;
+use crate::line_edit;
 use crate::session::{self, SessionState};
-use crate::tree_store;
 
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     // Clear status message on any key press — it's transient.
     app.status_message.clear();
 
-    // --- Rename mode captures all keys ---
+    // --- Inline modal input modes capture all keys ---
     if app.input_mode == InputMode::Rename {
-        return handle_rename_key(app, key);
+        return handle_inline_key(app, key, |a| a.commit_rename(), |a| a.cancel_rename());
+    }
+    if app.input_mode == InputMode::NewProject {
+        return handle_inline_key(app, key, |a| a.commit_new_project(), |a| a.cancel_rename());
     }
 
-
     match app.mode {
-        ViewMode::Tree => handle_tree_key(app, key),
         ViewMode::Agent => handle_agent_key(app, key),
+        ViewMode::Kanban => handle_kanban_key(app, key),
     }
 }
 
-pub(crate) fn handle_rename_key(app: &mut App, key: event::KeyEvent) -> bool {
+fn handle_inline_key(
+    app: &mut App,
+    key: event::KeyEvent,
+    commit: impl FnOnce(&mut App),
+    cancel: impl FnOnce(&mut App),
+) -> bool {
     match key.code {
-        KeyCode::Enter => app.commit_rename(),
-        KeyCode::Esc => app.cancel_rename(),
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => app.cancel_rename(),
+        KeyCode::Enter => commit(app),
+        KeyCode::Esc => cancel(app),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => cancel(app),
         _ => {
             if line_edit::apply(&mut app.input, &mut app.cursor_pos, key) == line_edit::Edit::NotHandled {
                 match key.code {
@@ -48,39 +54,77 @@ pub(crate) fn handle_rename_key(app: &mut App, key: event::KeyEvent) -> bool {
     false
 }
 
-pub(crate) fn handle_tree_key(app: &mut App, key: event::KeyEvent) -> bool {
-    if key.code != KeyCode::Char('x') {
-        app.pending_tree_delete = None;
+/// Mouse handling (Kanban divider drag-to-resize, card/tab click, RHS scroll).
+pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    if app.mode != ViewMode::Kanban || app.overlay.is_some() {
+        app.dragging_divider = false;
+        return;
     }
-    match key.code {
-        KeyCode::Char('q') => return true,
-        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
-        KeyCode::Tab => {
-            // Switch to Agent View scoped to the selected agent (or root).
-            app.mode = ViewMode::Agent;
-            app.input.clear();
-            app.cursor_pos = 0;
-            app.input_mode = InputMode::Dispatch;
+    let col = mouse.column;
+    let row = mouse.row;
+    let lay = app.kanban_layout.clone();
+
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            if let Some(dx) = lay.divider_x {
+                if (col as i32 - dx as i32).abs() <= 1
+                    && row >= lay.board_area.y
+                    && row < lay.board_area.bottom()
+                {
+                    app.dragging_divider = true;
+                    return;
+                }
+            }
+            for (rect, proj) in &lay.project_tabs {
+                if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                    app.kanban_project = proj.clone();
+                    app.kanban_col_sel = [0; 4];
+                    app.preview_scroll = 0;
+                    return;
+                }
+            }
+            for (rect, phase, idx) in &lay.cards {
+                if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                    app.kanban_phase = *phase;
+                    app.kanban_col_sel[phase.index()] = *idx;
+                    app.preview_scroll = 0;
+                    return;
+                }
+            }
         }
-        KeyCode::Left => app.tree_left(),
-        KeyCode::Right => app.tree_right(),
-        KeyCode::Up => app.tree_up(),
-        KeyCode::Down => app.tree_down(),
-        KeyCode::Enter => app.enter_node(),
-        KeyCode::Char('d') => app.toggle_detail(),
-        KeyCode::Char('n') => app.start_rename(),
-        KeyCode::Char('r') => {
-            app.reload_tree();
-            app.status_message = format!(
-                "Tree reloaded ({} nodes, updated {}s ago)",
-                app.tree.nodes.len(),
-                tree_store::unix_now().saturating_sub(app.tree.updated_at)
-            );
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if app.dragging_divider && lay.total_area.width > 0 {
+                let rhs_w = lay.total_area.right().saturating_sub(col);
+                let pct = ((rhs_w as u32 * 100) / lay.total_area.width as u32).clamp(20, 75) as u16;
+                app.config.kanban_rhs_pct = Some(pct);
+            }
         }
-        KeyCode::Char('x') => app.teardown_selected(),
+        MouseEventKind::Up(MouseButton::Left) => {
+            if app.dragging_divider {
+                app.dragging_divider = false;
+                app.config.save();
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if col >= lay.rhs_area.x
+                && col < lay.rhs_area.right()
+                && row >= lay.rhs_area.y
+                && row < lay.rhs_area.bottom()
+            {
+                app.preview_scroll = app.preview_scroll.saturating_add(3);
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if col >= lay.rhs_area.x
+                && col < lay.rhs_area.right()
+                && row >= lay.rhs_area.y
+                && row < lay.rhs_area.bottom()
+            {
+                app.preview_scroll = app.preview_scroll.saturating_sub(3);
+            }
+        }
         _ => {}
     }
-    false
 }
 
 /// Keys while the picker or shortcut list is open. Returns true if the
@@ -143,21 +187,22 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
     true
 }
 
+fn open_session_idx(app: &mut App, idx: usize) {
+    if matches!(app.sessions[idx].state, SessionState::Completed | SessionState::Failed) {
+        app.status_message = app.resume_session(idx);
+    } else if app.sessions[idx].state == SessionState::Initializing {
+        app.status_message = format!("{} is still starting…", app.sessions[idx].name);
+    } else {
+        let name = app.sessions[idx].name.clone();
+        attach_to_session(&name, &mut app.status_message);
+        app.needs_clear = true;
+        app.activity_scanned = None;
+    }
+}
+
 pub(crate) fn open_selected(app: &mut App) {
     match app.selected_row() {
-        Some(RowRef::Session(idx)) if matches!(app.sessions[idx].state, SessionState::Completed | SessionState::Failed) => {
-            app.status_message = app.resume_session(idx);
-        }
-        Some(RowRef::Session(idx)) => {
-            if app.sessions[idx].state == SessionState::Initializing {
-                app.status_message = format!("{} is still starting…", app.sessions[idx].name);
-            } else {
-                let name = app.sessions[idx].name.clone();
-                attach_to_session(&name, &mut app.status_message);
-                app.needs_clear = true;
-                app.activity_scanned = None;
-            }
-        }
+        Some(RowRef::Session(idx)) => open_session_idx(app, idx),
         Some(RowRef::External(_)) => app.import_resume(),
         Some(RowRef::Group(b)) => {
             let c = app.is_collapsed(b);
@@ -167,8 +212,158 @@ pub(crate) fn open_selected(app: &mut App) {
     }
 }
 
+pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
+    if handle_overlay_key(app, key) {
+        return false;
+    }
+    let empty = app.input.is_empty();
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+    if ctrl {
+        if key.code != KeyCode::Char('x') {
+            app.pending_delete = None;
+        }
+        match key.code {
+            KeyCode::Char('c') => return true,
+            KeyCode::Left => {
+                app.kanban_move_task_phase(-1);
+                return false;
+            }
+            KeyCode::Right => {
+                app.kanban_move_task_phase(1);
+                return false;
+            }
+            KeyCode::Char('s') => {
+                app.open_switch_picker();
+                return false;
+            }
+            KeyCode::Char('m') => {
+                app.open_phase_model_picker();
+                return false;
+            }
+            KeyCode::Char('f') => {
+                app.open_fork_picker();
+                return false;
+            }
+            KeyCode::Char('p') => {
+                app.open_move_project_picker();
+                return false;
+            }
+            KeyCode::Char('n') => {
+                app.start_new_project();
+                return false;
+            }
+            KeyCode::Char('r') => {
+                app.start_session_rename();
+                return false;
+            }
+            KeyCode::Char('x') => {
+                if app.selected().is_some() {
+                    app.handle_delete_key_agent();
+                } else {
+                    app.status_message = "Select a task to delete".into();
+                }
+                return false;
+            }
+            _ => {}
+        }
+    }
+
+    app.pending_delete = None;
+
+    // Single-key shortcuts when the prompt is empty.
+    if empty && !ctrl {
+        match key.code {
+            KeyCode::Char('?') => {
+                app.overlay = Some(Overlay::Help);
+                return false;
+            }
+            KeyCode::Char('H') => {
+                app.kanban_move_task_phase(-1);
+                return false;
+            }
+            KeyCode::Char('L') => {
+                app.kanban_move_task_phase(1);
+                return false;
+            }
+            KeyCode::Char('M') => {
+                app.open_phase_model_picker();
+                return false;
+            }
+            KeyCode::Char('P') => {
+                app.start_new_project();
+                return false;
+            }
+            KeyCode::Char('[') => {
+                app.resize_kanban_rhs(4);
+                return false;
+            }
+            KeyCode::Char(']') => {
+                app.resize_kanban_rhs(-4);
+                return false;
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = (c as usize) - ('1' as usize);
+                if idx == 0 {
+                    app.kanban_project = None;
+                    app.kanban_col_sel = [0; 4];
+                    app.preview_scroll = 0;
+                    return false;
+                } else if let Some(proj) = app.projects.get(idx - 1).cloned() {
+                    app.kanban_project = Some(proj);
+                    app.kanban_col_sel = [0; 4];
+                    app.preview_scroll = 0;
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if line_edit::apply(&mut app.input, &mut app.cursor_pos, key) != line_edit::Edit::NotHandled {
+        return false;
+    }
+
+    match key.code {
+        KeyCode::Esc => app.clear_input(),
+        KeyCode::Tab => {
+            app.mode = ViewMode::Agent;
+            app.clear_input();
+        }
+        KeyCode::Up => app.kanban_move_row(-1),
+        KeyCode::Down => app.kanban_move_row(1),
+        KeyCode::Left => {
+            if empty {
+                app.kanban_move_col(-1);
+            } else if app.cursor_pos > 0 {
+                app.cursor_pos -= 1;
+            }
+        }
+        KeyCode::Right => {
+            if empty {
+                app.kanban_move_col(1);
+            } else if app.cursor_pos < app.input.chars().count() {
+                app.cursor_pos += 1;
+            }
+        }
+        KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_add(8),
+        KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_sub(8),
+        KeyCode::Enter => {
+            if app.input.trim().is_empty() {
+                if let Some(idx) = app.kanban_selected() {
+                    open_session_idx(app, idx);
+                }
+            } else {
+                app.dispatch_new();
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
 pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
-    if app.agent_view_scope.is_none() && handle_overlay_key(app, key) {
+    if handle_overlay_key(app, key) {
         return false;
     }
     // Letters always go into the prompt (a prompt may start with any
@@ -176,7 +371,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
     // exception is `?` on an empty prompt.
     let empty = app.input.is_empty();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if app.agent_view_scope.is_none() && ctrl {
+    if ctrl {
         match key.code {
             KeyCode::Char('r') => {
                 app.start_session_rename();
@@ -205,7 +400,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
             _ => {}
         }
     }
-    if let (true, true, Some(RowRef::Group(b))) = (app.agent_view_scope.is_none(), empty, app.selected_row()) {
+    if let (true, Some(RowRef::Group(b))) = (empty, app.selected_row()) {
         match key.code {
             KeyCode::Left => {
                 app.set_collapsed(b, true);
@@ -218,7 +413,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
             _ => {}
         }
     }
-    if app.agent_view_scope.is_none() && empty {
+    if empty {
         if let KeyCode::Char('?') = key.code {
             app.overlay = Some(Overlay::Help);
             return false;
@@ -260,14 +455,10 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
         return false;
     }
     match key.code {
-        // Esc clears what you typed (it used to jump to Tree View).
         KeyCode::Esc => app.clear_input(),
         KeyCode::Tab => {
-            // Return to Tree View.
-            app.mode = ViewMode::Tree;
-            app.input.clear();
-            app.cursor_pos = 0;
-            app.input_mode = InputMode::Dispatch;
+            app.mode = ViewMode::Kanban;
+            app.clear_input();
         }
         KeyCode::Up => app.move_up(),
         KeyCode::Down => app.move_down(),
@@ -296,17 +487,10 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
 }
 
 pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
-    // tmux draws on the alternate screen and switches back to the normal
-    // screen when the client detaches, so orchestra re-enters it below.
+    // Disable mouse capture while tmux owns the terminal; re-enable on return.
+    execute!(io::stdout(), event::DisableMouseCapture).ok();
     disable_raw_mode().ok();
 
-    // The main-box has TERM=dumb (set by SkyPilot/SSH), but the actual
-    // terminal emulator supports 256 colors. Without overriding TERM,
-    // tmux renders pi's 256-color output incorrectly — dark green/blue
-    // backgrounds appear as grey highlighting on normal text.
-    // Re-apply the per-session look on every attach, so sessions started
-    // by an older orchestra (before these were set at spawn) get it too:
-    // no tmux status bar, mouse wheel scrolls the conversation.
     session::session_look(name);
     crate::health::phase(crate::health::ATTACHED);
     let status = Command::new("tmux")
@@ -317,10 +501,14 @@ pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
         .status();
 
     enable_raw_mode().ok();
-    // tmux's detach left the alternate screen. Without re-entering it,
-    // orchestra would keep drawing on the shell's normal screen and leave
-    // its last frame there on quit.
-    execute!(io::stdout(), EnterAlternateScreen, event::EnableBracketedPaste, Clear(ClearType::All)).ok();
+    execute!(
+        io::stdout(),
+        EnterAlternateScreen,
+        event::EnableBracketedPaste,
+        event::EnableMouseCapture,
+        Clear(ClearType::All)
+    )
+    .ok();
 
     match status {
         Ok(s) if !s.success() => {

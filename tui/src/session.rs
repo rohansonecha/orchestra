@@ -49,6 +49,69 @@ impl Backend {
     }
 }
 
+/// Kanban phase for a project task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Phase {
+    Plan,
+    Implementation,
+    Testing,
+    Review,
+}
+
+impl Phase {
+    pub const ALL: [Phase; 4] = [Phase::Plan, Phase::Implementation, Phase::Testing, Phase::Review];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Implementation => "implementation",
+            Self::Testing => "testing",
+            Self::Review => "review",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "Plan",
+            Self::Implementation => "Implementation",
+            Self::Testing => "Testing",
+            Self::Review => "Review",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Plan => 0,
+            Self::Implementation => 1,
+            Self::Testing => 2,
+            Self::Review => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Self {
+        Self::ALL[i.min(Self::ALL.len() - 1)]
+    }
+
+    pub fn next(self) -> Option<Self> {
+        Self::ALL.get(self.index() + 1).copied()
+    }
+
+    pub fn prev(self) -> Option<Self> {
+        self.index().checked_sub(1).map(|i| Self::ALL[i])
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" | "planning" => Some(Self::Plan),
+            "impl" | "implementation" | "implement" => Some(Self::Implementation),
+            "test" | "testing" => Some(Self::Testing),
+            "review" | "reviewing" => Some(Self::Review),
+            _ => None,
+        }
+    }
+}
+
 /// How a session's conversation starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase", tag = "kind")]
@@ -891,7 +954,7 @@ pub fn generate_name(prompt: &str) -> String {
     format!("{base}-{suffix}")
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(0))
@@ -916,6 +979,16 @@ mod tests {
         assert_eq!(s.backend, Backend::Pi);
         assert_eq!(s.origin, Origin::New);
         assert!(s.branch.is_none());
+    }
+
+    #[test]
+    fn phase_transitions_and_parsing() {
+        assert_eq!(Phase::Plan.next(), Some(Phase::Implementation));
+        assert_eq!(Phase::Plan.prev(), None);
+        assert_eq!(Phase::Review.next(), None);
+        assert_eq!(Phase::Review.prev(), Some(Phase::Testing));
+        assert_eq!(Phase::parse("impl"), Some(Phase::Implementation));
+        assert_eq!(Phase::parse("Planning"), Some(Phase::Plan));
     }
 
     #[test]

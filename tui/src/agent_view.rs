@@ -26,17 +26,17 @@ fn pick(dark: Color, light: Color) -> Color {
 
 // Claude Code's palettes: muted text, color only for status. Primary text
 // is the terminal's own foreground so it reads on any background.
-fn grey() -> Color { pick(Color::Indexed(246), Color::Rgb(102, 102, 102)) }
-fn dim() -> Color { pick(Color::Indexed(240), Color::Rgb(153, 153, 153)) }
-fn text() -> Color { Color::Reset }
-fn bright() -> Color { Color::Reset }
-fn accent() -> Color { pick(Color::Indexed(110), Color::Rgb(215, 119, 87)) }
-fn green() -> Color { pick(Color::Indexed(114), Color::Rgb(44, 122, 57)) }
-fn yellow() -> Color { pick(Color::Indexed(220), Color::Rgb(150, 108, 30)) }
+pub(crate) fn grey() -> Color { pick(Color::Indexed(246), Color::Rgb(102, 102, 102)) }
+pub(crate) fn dim() -> Color { pick(Color::Indexed(240), Color::Rgb(153, 153, 153)) }
+pub(crate) fn text() -> Color { Color::Reset }
+pub(crate) fn bright() -> Color { Color::Reset }
+pub(crate) fn accent() -> Color { pick(Color::Indexed(110), Color::Rgb(215, 119, 87)) }
+pub(crate) fn green() -> Color { pick(Color::Indexed(114), Color::Rgb(44, 122, 57)) }
+pub(crate) fn yellow() -> Color { pick(Color::Indexed(220), Color::Rgb(150, 108, 30)) }
 /// Dialog titles (Claude Code's pickers use light blue on dark, its
 /// permission blue on light).
-fn title_color() -> Color { pick(Color::Indexed(153), Color::Rgb(87, 105, 247)) }
-fn selected_bg() -> Color { pick(Color::Indexed(236), Color::Rgb(240, 240, 240)) }
+pub(crate) fn title_color() -> Color { pick(Color::Indexed(153), Color::Rgb(87, 105, 247)) }
+pub(crate) fn selected_bg() -> Color { pick(Color::Indexed(236), Color::Rgb(240, 240, 240)) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -50,7 +50,7 @@ pub enum Status {
 }
 
 impl Status {
-    fn glyph(self) -> (&'static str, Color) {
+    pub(crate) fn glyph(self) -> (&'static str, Color) {
         match self {
             Status::Working => ("●", yellow()),
             Status::Ready => ("✻", green()),
@@ -277,7 +277,7 @@ pub fn wrap(text: &str, w: usize) -> Vec<String> {
     out
 }
 
-fn rule(w: u16) -> Line<'static> {
+pub(crate) fn rule(w: u16) -> Line<'static> {
     Line::from(Span::styled("─".repeat(w as usize), Style::default().fg(dim())))
 }
 
@@ -414,7 +414,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
     (area.x + 2 + cur_col as u16, py + 1 + (cur_line - first) as u16)
 }
 
-fn render_overlay(buf: &mut Buffer, area: Rect, o: &Overlay) {
+pub(crate) fn render_overlay(buf: &mut Buffer, area: Rect, o: &Overlay) {
     let w = area.width as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
     match o {

@@ -42,8 +42,8 @@ pub fn paths_for_session(name: &str) -> Paths {
         repo: String::new(),
         worktrees: String::new(),
         sessions: paths::sessions_dir().to_string_lossy().to_string(),
-        store: paths::tree_store_dir().to_string_lossy().to_string(),
-        root_id: "agent-main-box".to_string(),
+        store: String::new(),
+        root_id: String::new(),
     };
     let state = paths::sessions_dir().join(name).join("state.json");
     let sess = std::fs::read_to_string(state)
@@ -251,6 +251,7 @@ fn rename_node_file(old: &str, new: &str, display: &str, p: &Paths) -> bool {
 
 /// Set only the display label of a node (used for agents, and for sessions
 /// whose sanitized name is unchanged).
+#[allow(dead_code)]
 pub fn set_display_name(id: &str, display: &str, p: &Paths) -> bool {
     let path = Path::new(&p.store).join("nodes").join(format!("{id}.json"));
     let Ok(content) = std::fs::read_to_string(&path) else {
