@@ -195,8 +195,10 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
                     app.status_message = "That is already a pi session — Enter adopts it".into();
                 } else if matches!(app.selected_row(), Some(RowRef::External(_))) {
                     app.import_fork();
+                } else if let Some(i) = app.selected() {
+                    app.fork_session_to_pi(i);
                 } else {
-                    app.status_message = "Ctrl+F forks a Claude Code or Codex session into pi — select one below".into();
+                    app.status_message = "Ctrl+F forks a Claude Code or Codex session into pi — select one first".into();
                 }
                 return false;
             }

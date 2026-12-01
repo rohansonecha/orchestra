@@ -797,28 +797,10 @@ impl App {
         let mut dst = Session::new(new_name.clone(), src.prompt.clone(), String::new(), src.backend);
         dst.model = src.model.clone();
         dst.title = Some(if name.is_empty() { format!("{} (branch)", src.display_title()) } else { name.to_string() });
-        let mut carried = String::new();
-        let src_dir = std::path::Path::new(&src.worktree_path);
-        match repo::detect(src_dir) {
-            Some(r) => {
-                let head = repo::git(src_dir, &["rev-parse", "HEAD"]);
-                match worktree::create_worktree_from(&r, &new_name, head.as_deref()) {
-                    Ok(wt) => {
-                        match worktree::carry_changes(src_dir, &wt.path) {
-                            Ok(n) if n > 0 => carried = " with its uncommitted work".into(),
-                            Ok(_) => {}
-                            Err(e) => carried = format!(" (uncommitted work not copied: {e})"),
-                        }
-                        dst.worktree_path = wt.path.to_string_lossy().to_string();
-                        dst.repo_root = Some(r.root.to_string_lossy().to_string());
-                        dst.base_ref = head.or(Some(r.base_ref.clone()));
-                        dst.branch = Some(wt.branch);
-                    }
-                    Err(e) => return format!("Branch failed: {e}"),
-                }
-            }
-            None => dst.worktree_path = src.worktree_path.clone(),
-        }
+        let carried = match Self::branch_worktree(&src, &mut dst) {
+            Ok(c) => c,
+            Err(e) => return format!("Branch failed: {e}"),
+        };
         match switch::branch_conversation(&src, &mut dst) {
             Ok(_) => {
                 let msg = format!("Branched {} into {new_name}{carried}", src.name);
@@ -832,6 +814,72 @@ impl App {
                 format!("Branch failed: {e}")
             }
         }
+    }
+
+    /// Give `dst` its own worktree at `src`'s HEAD with `src`'s uncommitted
+    /// work copied in (or `src`'s directory when it is not in a repo).
+    /// Returns a note about the carried work for the status line.
+    fn branch_worktree(src: &Session, dst: &mut Session) -> Result<String, String> {
+        let src_dir = std::path::Path::new(&src.worktree_path);
+        let Some(r) = repo::detect(src_dir) else {
+            dst.worktree_path = src.worktree_path.clone();
+            return Ok(String::new());
+        };
+        let head = repo::git(src_dir, &["rev-parse", "HEAD"]);
+        let wt = worktree::create_worktree_from(&r, &dst.name, head.as_deref()).map_err(|e| e.to_string())?;
+        let carried = match worktree::carry_changes(src_dir, &wt.path) {
+            Ok(n) if n > 0 => " with its uncommitted work".into(),
+            Ok(_) => String::new(),
+            Err(e) => format!(" (uncommitted work not copied: {e})"),
+        };
+        dst.worktree_path = wt.path.to_string_lossy().to_string();
+        dst.repo_root = Some(r.root.to_string_lossy().to_string());
+        dst.base_ref = head.or(Some(r.base_ref.clone()));
+        dst.branch = Some(wt.branch);
+        Ok(carried)
+    }
+
+    /// Ctrl+F on one of your Claude Code or Codex sessions: a branch of it
+    /// (conversation and work) that runs on pi. The original keeps running.
+    pub(crate) fn fork_session_to_pi(&mut self, i: usize) {
+        let src = self.sessions[i].clone_for_read();
+        if src.backend == Backend::Pi {
+            self.status_message = "That is already a pi session — /branch makes a copy of it".into();
+            return;
+        }
+        let name = format!("pi-{}", src.name.chars().take(28).collect::<String>());
+        let name = if self.sessions.iter().any(|s| s.name == name) {
+            format!("{name}-{}", tree_store::unix_now() % 1000)
+        } else {
+            name
+        };
+        let mut dst = Session::new(name.clone(), src.prompt.clone(), String::new(), src.backend);
+        dst.model = src.model.clone();
+        dst.title = Some(format!("{} (pi)", src.display_title()));
+        dst.segments = src.segments.clone();
+        let carried = match Self::branch_worktree(&src, &mut dst) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status_message = format!("Fork failed: {e}");
+                return;
+            }
+        };
+        if let Err(e) = switch::branch_conversation(&src, &mut dst) {
+            if let Some((repo, wt, branch)) = dst.owned_worktree() {
+                let _ = worktree::remove_worktree(&repo, &wt, &branch);
+            }
+            self.status_message = format!("Fork failed: {e}");
+            return;
+        }
+        let target = switch::Target { backend: Backend::Pi, model: self.config.model_for(Backend::Pi) };
+        let msg = format!("Forked {} into pi{carried}", src.display_title());
+        let tx = self.switch_tx.clone();
+        self.switching.insert(name, target.label());
+        self.status_message = format!("Forking {} into pi — converting its transcript…", src.display_title());
+        std::thread::spawn(move || {
+            let result = switch::switch(&mut dst, &target);
+            let _ = tx.send(SwitchDone { session: dst, result, fork: Some((msg, Vec::new())) });
+        });
     }
 
     pub(crate) fn open_switch_picker(&mut self) {
