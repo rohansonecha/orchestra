@@ -99,17 +99,47 @@ pub fn detect_for_launch(launch_dir: &Path) -> Option<Repo> {
 
 /// `KEY=value` lookup in a shell env file (optional `export`, quotes).
 fn env_file_value(content: &str, key: &str) -> Option<String> {
-    content.lines().rev().find_map(|l| {
-        let l = l.trim();
-        let l = l.strip_prefix("export ").unwrap_or(l);
-        let v = l.strip_prefix(key)?.strip_prefix('=')?;
-        let v = v.trim().trim_matches('"').trim_matches('\'');
-        let v = match v.strip_prefix("$HOME") {
-            Some(rest) => format!("{}{rest}", crate::paths::home().display()),
-            None => v.to_string(),
-        };
-        (!v.is_empty()).then_some(v)
-    })
+    env_file_entries(content).into_iter().rev().find_map(|(k, v)| (k == key).then_some(v))
+}
+
+/// Every non-empty `KEY=value` in a shell env file, in file order
+/// (optional `export`, quotes, a leading `$HOME`; comments skipped).
+fn env_file_entries(content: &str) -> Vec<(String, String)> {
+    content
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim();
+            if l.starts_with('#') {
+                return None;
+            }
+            let l = l.strip_prefix("export ").unwrap_or(l);
+            let (k, v) = l.split_once('=')?;
+            let k = k.trim();
+            if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            let v = match v.strip_prefix("$HOME") {
+                Some(rest) => format!("{}{rest}", crate::paths::home().display()),
+                None => v.to_string(),
+            };
+            (!v.is_empty()).then(|| (k.to_string(), v))
+        })
+        .collect()
+}
+
+/// Load ~/.orchestra/env into this process, without overriding variables
+/// already set. Session panes source the file themselves; this gives the
+/// TUI's own child processes (e.g. `pi --list-models` for the /model
+/// picker) the same provider settings, so pi lists the same models here as
+/// inside a session.
+pub fn load_env_file() {
+    let Ok(content) = std::fs::read_to_string(crate::paths::env_file()) else { return };
+    for (k, v) in env_file_entries(&content) {
+        if std::env::var_os(&k).is_none() {
+            std::env::set_var(k, v);
+        }
+    }
 }
 
 /// Parse `ref: refs/heads/main\tHEAD` from `git ls-remote --symref`.
@@ -161,6 +191,14 @@ pub(crate) mod tests {
             Some("main".to_string())
         );
         assert_eq!(parse_ls_remote_head("abc\tHEAD"), None);
+    }
+
+    #[test]
+    fn env_file_entries_parse() {
+        let env = "# c\nexport A=\"1\"\nB='two'\n\nC=\nbad line\nD-E=x\nA=3\n";
+        let e = env_file_entries(env);
+        assert_eq!(e, vec![("A".into(), "1".into()), ("B".into(), "two".into()), ("A".into(), "3".into())]);
+        assert_eq!(env_file_value(env, "A").as_deref(), Some("3"));
     }
 
     #[test]

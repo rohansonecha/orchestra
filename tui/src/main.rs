@@ -166,6 +166,7 @@ fn codex_open_cli() -> anyhow::Result<()> {
 }
 
 fn main() -> anyhow::Result<()> {
+    repo::load_env_file();
     // Subcommands
     if let Some(cmd) = std::env::args().nth(1) {
         match cmd.as_str() {
