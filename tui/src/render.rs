@@ -44,7 +44,8 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
             let items: &[(&str, &str)] = if app.mode == ViewMode::Kanban {
                 &[
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
-                    ("enter", "open selected task"),
+                    ("enter", "open selected task full-screen"),
+                    ("r / click RHS", "reply to selected task inline"),
                     ("ctrl+← / ctrl+→", "move task to prev / next phase"),
                     ("ctrl+s", "override model for selected task"),
                     ("M / ctrl+m", "set default model for focused phase"),
@@ -419,7 +420,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let placeholder = match app.input_mode {
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
-        InputMode::Dispatch => format!(
+        InputMode::Dispatch | InputMode::RhsReply => format!(
             "new task in {} · {} ({})",
             active_proj_label,
             app.kanban_phase.label(),
@@ -432,10 +433,12 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         "rename — enter to save · esc to cancel".into()
     } else if app.input_mode == InputMode::NewProject {
         "new project — enter to create · esc to cancel".into()
+    } else if app.input_mode == InputMode::RhsReply {
+        "replying to task — enter to send · PgUp/PgDn scroll · esc back to board".into()
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · ctrl+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · 1–9 filter · ? help".into()
+        "↑↓←→ nav · Enter open · r reply · ctrl+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
@@ -450,6 +453,9 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         dragging_divider: app.dragging_divider,
         preview,
         preview_scroll: app.preview_scroll,
+        rhs_focused: app.input_mode == InputMode::RhsReply,
+        rhs_input: app.rhs_input.replace('\n', "↵"),
+        rhs_cursor: app.rhs_cursor,
         overlay: build_overlay(app),
         input: app.input.replace('\n', "↵"),
         cursor: app.cursor_pos,

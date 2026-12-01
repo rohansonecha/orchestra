@@ -24,6 +24,9 @@ pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     if app.input_mode == InputMode::NewProject {
         return handle_inline_key(app, key, |a| a.commit_new_project(), |a| a.cancel_rename());
     }
+    if app.input_mode == InputMode::RhsReply {
+        return handle_rhs_reply_key(app, key);
+    }
 
     match app.mode {
         ViewMode::Agent => handle_agent_key(app, key),
@@ -54,7 +57,28 @@ fn handle_inline_key(
     false
 }
 
-/// Mouse handling (Kanban divider drag-to-resize, card/tab click, RHS scroll).
+fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Esc => app.cancel_rhs_reply(),
+        KeyCode::Char('c') if ctrl => return true,
+        KeyCode::Enter => app.send_rhs_reply(),
+        KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_add(8),
+        KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_sub(8),
+        _ => {
+            if line_edit::apply(&mut app.rhs_input, &mut app.rhs_cursor, key) == line_edit::Edit::NotHandled {
+                match key.code {
+                    KeyCode::Left => app.rhs_cursor = app.rhs_cursor.saturating_sub(1),
+                    KeyCode::Right => app.rhs_cursor = (app.rhs_cursor + 1).min(app.rhs_input.chars().count()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Mouse handling (Kanban divider drag-to-resize, card/tab click, RHS focus & scroll).
 pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     if app.mode != ViewMode::Kanban || app.overlay.is_some() {
         app.dragging_divider = false;
@@ -77,6 +101,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             for (rect, proj) in &lay.project_tabs {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                    app.input_mode = InputMode::Dispatch;
                     app.kanban_project = proj.clone();
                     app.kanban_col_sel = [0; 4];
                     app.preview_scroll = 0;
@@ -85,11 +110,28 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             for (rect, phase, idx) in &lay.cards {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                    app.input_mode = InputMode::Dispatch;
                     app.kanban_phase = *phase;
                     app.kanban_col_sel[phase.index()] = *idx;
                     app.preview_scroll = 0;
                     return;
                 }
+            }
+            if col >= lay.rhs_area.x
+                && col < lay.rhs_area.right()
+                && row >= lay.rhs_area.y
+                && row < lay.rhs_area.bottom()
+            {
+                app.start_rhs_reply();
+                return;
+            }
+            if col >= lay.board_area.x
+                && col < lay.board_area.right()
+                && row >= lay.board_area.y
+                && row < lay.board_area.bottom()
+            {
+                app.input_mode = InputMode::Dispatch;
+                return;
             }
         }
         MouseEventKind::Drag(MouseButton::Left) => {
@@ -253,6 +295,10 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.start_new_project();
                 return false;
             }
+            KeyCode::Char('e') => {
+                app.start_rhs_reply();
+                return false;
+            }
             KeyCode::Char('r') => {
                 app.start_session_rename();
                 return false;
@@ -276,6 +322,10 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
         match key.code {
             KeyCode::Char('?') => {
                 app.overlay = Some(Overlay::Help);
+                return false;
+            }
+            KeyCode::Char('r') => {
+                app.start_rhs_reply();
                 return false;
             }
             KeyCode::Char('M') => {

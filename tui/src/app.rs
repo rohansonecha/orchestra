@@ -170,6 +170,8 @@ pub(crate) enum InputMode {
     Rename,
     /// Creating a new Kanban project.
     NewProject,
+    /// Replying directly to the selected task from the Kanban RHS panel.
+    RhsReply,
 }
 
 pub(crate) struct App {
@@ -229,6 +231,9 @@ pub(crate) struct App {
     pub(crate) preview_cache: HashMap<String, (Option<SystemTime>, Vec<PreviewLine>)>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
     pub(crate) preview_scroll: usize,
+    /// Inline reply buffer for the Kanban RHS panel.
+    pub(crate) rhs_input: String,
+    pub(crate) rhs_cursor: usize,
 }
 
 impl App {
@@ -284,6 +289,8 @@ impl App {
             dragging_divider: false,
             preview_cache: HashMap::new(),
             preview_scroll: 0,
+            rhs_input: String::new(),
+            rhs_cursor: 0,
         };
         app.rescan_import();
         // Start on the first session rather than a group heading.
@@ -547,14 +554,54 @@ impl App {
             _ => {
                 let mut v = Vec::new();
                 if !sess.prompt.trim().is_empty() {
-                    v.push(PreviewLine { kind: kanban_view::PreviewKind::UserHeader, text: "You".into() });
-                    v.push(PreviewLine { kind: kanban_view::PreviewKind::Body, text: sess.prompt.trim().to_string() });
+                    v.push(PreviewLine { kind: kanban_view::PreviewKind::UserText, text: sess.prompt.trim().to_string() });
                 }
                 v
             }
         };
         self.preview_cache.insert(id, (mtime, lines.clone()));
         lines
+    }
+
+    pub(crate) fn start_rhs_reply(&mut self) {
+        if self.kanban_selected().is_some() {
+            self.input_mode = InputMode::RhsReply;
+            self.status_message.clear();
+        } else {
+            self.status_message = "Select a task to reply to".into();
+        }
+    }
+
+    pub(crate) fn cancel_rhs_reply(&mut self) {
+        self.input_mode = InputMode::Dispatch;
+        self.status_message.clear();
+    }
+
+    /// Send the RHS reply buffer into the currently selected Kanban task's tmux session.
+    pub(crate) fn send_rhs_reply(&mut self) {
+        let text = self.rhs_input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let Some(idx) = self.kanban_selected() else {
+            self.status_message = "No task selected".into();
+            return;
+        };
+        if matches!(self.sessions[idx].state, SessionState::Completed | SessionState::Failed) {
+            let _ = self.resume_session(idx);
+        }
+        let name = self.sessions[idx].name.clone();
+        let title = self.sessions[idx].display_title();
+        let sid = self.sessions[idx].id.clone();
+        self.rhs_input.clear();
+        self.rhs_cursor = 0;
+        self.preview_scroll = 0;
+        self.preview_cache.remove(&sid);
+        self.activity_scanned = None;
+        self.status_message = format!("Sent reply to '{title}'");
+        std::thread::spawn(move || {
+            let _ = commands::send_to_session(&name, &text);
+        });
     }
 
     pub(crate) fn resize_kanban_rhs(&mut self, delta_pct: i16) {
@@ -1483,6 +1530,13 @@ impl App {
             app.input.insert_str(at, t);
             app.cursor_pos += t.chars().count();
         };
+        if self.input_mode == InputMode::RhsReply {
+            let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let at = self.rhs_input.char_indices().nth(self.rhs_cursor).map(|(i, _)| i).unwrap_or(self.rhs_input.len());
+            self.rhs_input.insert_str(at, &flat);
+            self.rhs_cursor += flat.chars().count();
+            return;
+        }
         if self.input_mode != InputMode::Dispatch {
             let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             insert(self, &flat);

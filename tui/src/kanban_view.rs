@@ -1,22 +1,24 @@
-// kanban_view.rs — Kanban board + resizable RHS conversation viewer.
+// kanban_view.rs — Kanban board + resizable RHS conversation viewer with
+// session-style Markdown rendering and an inline reply box.
 //
-// Styled to match agent_view.rs (light/dark palette, clean rules, minimal
-// chrome). Renders from a plain `KanbanViewModel` so layout and hit-testing
-// can be unit-tested without a terminal.
+// Styled to match agent_view.rs and pi's claude-look theme. Renders from a
+// plain `KanbanViewModel` so layout and hit-testing can be unit-tested
+// without a terminal.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::agent_view::{
-    self, accent, bright, dim, fit, green, grey, render_overlay, rule, selected_bg, text,
-    title_color, wrap_prompt, Overlay, Status,
+    accent, bright, dim, fit, grey, render_overlay, rule, selected_bg, text, title_color,
+    wrap_prompt, Overlay, Status,
 };
 use crate::session::Phase;
 
 const MAX_PROMPT_LINES: usize = 6;
+const MAX_REPLY_LINES: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct TaskCard {
@@ -44,10 +46,8 @@ pub struct PreviewLine {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewKind {
-    UserHeader,
-    AssistantHeader,
-    Tool,
-    Body,
+    UserText,
+    AssistantText,
     Muted,
 }
 
@@ -75,6 +75,10 @@ pub struct KanbanViewModel {
     pub preview: Option<TaskPreview>,
     /// Lines scrolled UP from the bottom of the RHS conversation (0 = pinned to bottom).
     pub preview_scroll: usize,
+    /// Inline reply box at the bottom of the RHS panel.
+    pub rhs_focused: bool,
+    pub rhs_input: String,
+    pub rhs_cursor: usize,
     pub overlay: Option<Overlay>,
     pub input: String,
     pub cursor: usize,
@@ -130,7 +134,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         let active = vm.active_project == proj_opt;
         let text_str = format!(" {label} ");
         let tw = text_str.chars().count() as u16;
-        if tx + tw >= area.right().saturating_sub(10) {
+        if tx + tw >= area.right().saturating_sub(2) {
             break;
         }
         let style = if active {
@@ -161,10 +165,11 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let body_h = body_bottom.saturating_sub(body_top);
     let body_area = Rect::new(area.x, body_top, area.width, body_h);
 
+    let mut rhs_cursor_pos: Option<(u16, u16)> = None;
+
     if let Some(o) = &vm.overlay {
         render_overlay(buf, body_area, o);
     } else if body_h > 0 {
-        // Split body into Left (4 Kanban columns) | 1-col divider | Right (RHS conversation viewer).
         let rhs_w = ((area.width as u32 * vm.rhs_pct as u32) / 100)
             .clamp(20, area.width.saturating_sub(28).max(20) as u32) as u16;
         let show_rhs = area.width >= 56;
@@ -186,28 +191,28 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         render_board(buf, board_area, vm, &mut layout.cards);
 
         if let Some(dx) = divider_x {
-            let div_style = if vm.dragging_divider {
+            let div_style = if vm.dragging_divider || vm.rhs_focused {
                 Style::default().fg(accent()).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(dim())
             };
             let ch = if vm.dragging_divider { "┃" } else { "│" };
             for dy in body_top..body_bottom {
-                Paragraph::new(Span::styled(ch, div_style))
-                    .render(Rect::new(dx, dy, 1, 1), buf);
+                Paragraph::new(Span::styled(ch, div_style)).render(Rect::new(dx, dy, 1, 1), buf);
             }
-            render_rhs(buf, rhs_area, vm);
+            rhs_cursor_pos = render_rhs(buf, rhs_area, vm);
         }
     }
 
-    // Prompt + footer at bottom.
+    // Bottom new-task prompt + footer.
     let mut py = body_bottom;
     Paragraph::new(rule(area.width)).render(Rect::new(area.x, py, area.width, 1), buf);
     py += 1;
     let prompt_top = py;
+    let prompt_glyph_color = if vm.rhs_focused { dim() } else { accent() };
     if vm.input.is_empty() {
         let line = Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(accent())),
+            Span::styled("❯ ", Style::default().fg(prompt_glyph_color)),
             Span::styled(fit(&vm.placeholder, text_w), Style::default().fg(dim())),
         ]);
         Paragraph::new(line).render(Rect::new(area.x, py, area.width, 1), buf);
@@ -218,7 +223,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             let prefix = if first + i == 0 { "❯ " } else { "  " };
             let text_part: String = chars[a..b].iter().collect();
             let line = Line::from(vec![
-                Span::styled(prefix, Style::default().fg(accent())),
+                Span::styled(prefix, Style::default().fg(prompt_glyph_color)),
                 Span::styled(text_part, Style::default().fg(text())),
             ]);
             Paragraph::new(line).render(Rect::new(area.x, py, area.width, 1), buf);
@@ -235,7 +240,11 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         .render(Rect::new(area.x, py, area.width, 1), buf);
     }
 
-    layout.cursor = (area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16);
+    layout.cursor = if vm.rhs_focused {
+        rhs_cursor_pos.unwrap_or((area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16))
+    } else {
+        (area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16)
+    };
     layout
 }
 
@@ -248,7 +257,6 @@ fn render_board(
     if area.width < 12 || area.height < 3 {
         return;
     }
-    // 4 columns with 1-char vertical separators between them (3 separators total).
     let usable_w = area.width.saturating_sub(3);
     let base_w = usable_w / 4;
     let rem = usable_w % 4;
@@ -283,7 +291,6 @@ fn render_column(
     }
     let mut y = area.y;
 
-    // Column header: phase name + count.
     let header_text = format!(" {} ({})", col.phase.label(), col.cards.len());
     let header_style = if active_col {
         Style::default().fg(title_color()).add_modifier(Modifier::BOLD)
@@ -294,13 +301,11 @@ fn render_column(
         .render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
-    // Column subheader: phase default model.
     let model_text = format!(" {}", col.default_model);
     Paragraph::new(Line::from(Span::styled(fit(&model_text, w), Style::default().fg(dim()))))
         .render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
-    // Thin underline.
     let rule_color = if active_col { accent() } else { dim() };
     Paragraph::new(Line::from(Span::styled("─".repeat(w), Style::default().fg(rule_color))))
         .render(Rect::new(area.x, y, area.width, 1), buf);
@@ -315,7 +320,6 @@ fn render_column(
         return;
     }
 
-    // Each card takes 3 rows (title, model/age, blank separator).
     let card_h: u16 = 3;
     let visible_slots = (area.bottom().saturating_sub(y) / card_h).max(1) as usize;
     let sel_idx = if active_col { vm.selected_index.min(col.cards.len().saturating_sub(1)) } else { 0 };
@@ -330,7 +334,7 @@ fn render_column(
             break;
         }
         let selected = active_col && idx == sel_idx;
-        let bg = if selected { selected_bg() } else { ratatui::style::Color::Reset };
+        let bg = if selected { selected_bg() } else { Color::Reset };
         let (glyph, gcol) = card.status.glyph();
         let marker = if selected { "▸" } else { " " };
 
@@ -366,10 +370,12 @@ fn render_column(
     }
 }
 
-fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) {
+/// Render the RHS conversation panel + inline reply input box.
+/// Returns the cursor position inside the reply box when a task is selected.
+fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16, u16)> {
     let w = area.width as usize;
-    if w < 8 || area.height < 3 {
-        return;
+    if w < 8 || area.height < 5 {
+        return None;
     }
     let Some(prev) = &vm.preview else {
         Paragraph::new(Line::from(Span::styled(
@@ -384,7 +390,7 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) {
             )))
             .render(Rect::new(area.x, area.y + 2, area.width, 1), buf);
         }
-        return;
+        return None;
     };
 
     let mut y = area.y;
@@ -395,8 +401,9 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) {
     .render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
+    let scroll_badge = if vm.preview_scroll > 0 { " · ↑ scrolled" } else { "" };
     Paragraph::new(Line::from(Span::styled(
-        fit(&format!(" {}", prev.meta), w),
+        fit(&format!(" {}{scroll_badge}", prev.meta), w),
         Style::default().fg(grey()),
     )))
     .render(Rect::new(area.x, y, area.width, 1), buf);
@@ -405,42 +412,214 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) {
     Paragraph::new(rule(area.width)).render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
-    let body_h = area.bottom().saturating_sub(y) as usize;
-    if body_h == 0 {
-        return;
+    // Reserve space at the bottom of the RHS pane for the inline reply box:
+    // 1 rule + N wrapped reply lines.
+    let reply_text_w = w.saturating_sub(3).max(1);
+    let (reply_lines, (rcur_line, rcur_col)) = wrap_prompt(&vm.rhs_input, reply_text_w, vm.rhs_cursor);
+    let reply_shown = reply_lines.len().min(MAX_REPLY_LINES);
+    let reply_first = (rcur_line + 1).saturating_sub(reply_shown).min(reply_lines.len() - reply_shown);
+    let reply_h = 1 + reply_shown as u16;
+    let body_bottom = area.bottom().saturating_sub(reply_h);
+    let body_h = body_bottom.saturating_sub(y) as usize;
+
+    if body_h > 0 {
+        let inner_w = w.saturating_sub(2).max(1);
+        let rendered = render_conversation_lines(&prev.lines, inner_w);
+        let total = rendered.len();
+        let max_scroll = total.saturating_sub(body_h);
+        let scroll_up = vm.preview_scroll.min(max_scroll);
+        let start = max_scroll.saturating_sub(scroll_up);
+        for (i, line) in rendered.into_iter().skip(start).take(body_h).enumerate() {
+            Paragraph::new(line).render(Rect::new(area.x, y + i as u16, area.width, 1), buf);
+        }
     }
 
-    // Wrap preview lines to the RHS pane width.
-    let inner_w = w.saturating_sub(2).max(1);
-    let mut rendered: Vec<Line<'static>> = Vec::new();
-    for pl in &prev.lines {
-        let style = match pl.kind {
-            PreviewKind::UserHeader => Style::default().fg(accent()).add_modifier(Modifier::BOLD),
-            PreviewKind::AssistantHeader => Style::default().fg(green()).add_modifier(Modifier::BOLD),
-            PreviewKind::Tool => Style::default().fg(dim()),
-            PreviewKind::Body => Style::default().fg(text()),
-            PreviewKind::Muted => Style::default().fg(grey()),
+    // Inline reply box at bottom of RHS panel.
+    let mut ry = body_bottom;
+    let reply_rule_color = if vm.rhs_focused { accent() } else { dim() };
+    Paragraph::new(Line::from(Span::styled("─".repeat(w), Style::default().fg(reply_rule_color))))
+        .render(Rect::new(area.x, ry, area.width, 1), buf);
+    ry += 1;
+    let reply_top = ry;
+    let prompt_style = Style::default()
+        .fg(if vm.rhs_focused { accent() } else { dim() })
+        .add_modifier(if vm.rhs_focused { Modifier::BOLD } else { Modifier::empty() });
+    if vm.rhs_input.is_empty() {
+        let ph = if vm.rhs_focused {
+            "reply to assistant… (Enter send · Esc back)"
+        } else {
+            "click here or press r to reply…"
         };
-        if pl.text.is_empty() {
-            rendered.push(Line::raw(""));
+        Paragraph::new(Line::from(vec![
+            Span::styled(" ❯ ", prompt_style),
+            Span::styled(fit(ph, reply_text_w), Style::default().fg(dim())),
+        ]))
+        .render(Rect::new(area.x, ry, area.width, 1), buf);
+    } else {
+        let chars: Vec<char> = vm.rhs_input.chars().collect();
+        for (i, &(a, b)) in reply_lines[reply_first..reply_first + reply_shown].iter().enumerate() {
+            let prefix = if reply_first + i == 0 { " ❯ " } else { "   " };
+            let part: String = chars[a..b].iter().collect();
+            Paragraph::new(Line::from(vec![
+                Span::styled(prefix, prompt_style),
+                Span::styled(part, Style::default().fg(text())),
+            ]))
+            .render(Rect::new(area.x, ry, area.width, 1), buf);
+            ry += 1;
+        }
+    }
+
+    Some((area.x + 3 + rcur_col as u16, reply_top + (rcur_line - reply_first) as u16))
+}
+
+/// Render conversation items in session / claude-look style (tinted user prompts,
+/// green bullet tool calls, Markdown-styled assistant text).
+fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    for pl in items {
+        match pl.kind {
+            PreviewKind::UserText => {
+                let bg = selected_bg();
+                let mut first = true;
+                for chunk in wrap_text(&pl.text, inner_w.saturating_sub(2).max(1)) {
+                    let lead = if first { "❯ " } else { "  " };
+                    first = false;
+                    out.push(
+                        Line::from(vec![
+                            Span::styled(format!(" {lead}"), Style::default().fg(accent()).bg(bg)),
+                            Span::styled(chunk, Style::default().fg(bright()).bg(bg)),
+                        ])
+                        .style(Style::default().bg(bg)),
+                    );
+                }
+                out.push(Line::raw(""));
+            }
+            PreviewKind::Muted => {
+                out.push(Line::from(Span::styled(format!(" {}", fit(&pl.text, inner_w)), Style::default().fg(grey()))));
+                out.push(Line::raw(""));
+            }
+            PreviewKind::AssistantText => {
+                render_markdown_block(&pl.text, inner_w, &mut out);
+                out.push(Line::raw(""));
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::styled(" (no messages yet)", Style::default().fg(dim()))));
+    }
+    out
+}
+
+/// Render an assistant Markdown block into styled, wrapped `Line`s.
+fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>) {
+    let mut in_code = false;
+    for raw in md.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
             continue;
         }
-        for chunk in wrap_text(&pl.text, inner_w) {
-            rendered.push(Line::from(Span::styled(format!(" {chunk}"), style)));
+        if in_code {
+            for chunk in wrap_text(raw, inner_w.saturating_sub(3).max(1)) {
+                out.push(Line::from(vec![
+                    Span::styled(" │ ", Style::default().fg(dim())),
+                    Span::styled(chunk, Style::default().fg(grey())),
+                ]));
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            out.push(Line::raw(""));
+            continue;
+        }
+        if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '─') {
+            out.push(Line::from(Span::styled(
+                format!(" {}", "─".repeat(inner_w.min(48))),
+                Style::default().fg(dim()),
+            )));
+            continue;
+        }
+        // Headings (#, ##, ###)
+        if let Some(rest) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            for chunk in wrap_text(rest, inner_w) {
+                out.push(Line::from(Span::styled(
+                    format!(" {chunk}"),
+                    Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
+                )));
+            }
+            continue;
+        }
+        // Bullet list (- item / * item)
+        let indent = raw.chars().take_while(|&c| c == ' ').count().min(6);
+        let rest_after_indent = &raw[indent..];
+        if let Some(item) = rest_after_indent.strip_prefix("- ").or_else(|| rest_after_indent.strip_prefix("* ")) {
+            let lead_spaces = " ".repeat(indent + 1);
+            let cont_spaces = " ".repeat(indent + 3);
+            let avail = inner_w.saturating_sub(indent + 3).max(1);
+            for (li, chunk) in wrap_text(item, avail).into_iter().enumerate() {
+                let mut spans = if li == 0 {
+                    vec![
+                        Span::raw(lead_spaces.clone()),
+                        Span::styled("• ", Style::default().fg(grey())),
+                    ]
+                } else {
+                    vec![Span::raw(cont_spaces.clone())]
+                };
+                spans.extend(parse_inline_md(&chunk));
+                out.push(Line::from(spans));
+            }
+            continue;
+        }
+        // Normal paragraph line with inline **bold** and `code`.
+        for chunk in wrap_text(trimmed, inner_w) {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(parse_inline_md(&chunk));
+            out.push(Line::from(spans));
         }
     }
+}
 
-    if rendered.is_empty() {
-        rendered.push(Line::from(Span::styled(" (no messages yet)", Style::default().fg(dim()))));
+/// Parse inline `**bold**` and `` `code` `` into styled `Span`s.
+fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut buf = String::new();
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), Style::default().fg(text())));
+        }
+    };
+    while i < chars.len() {
+        // Inline code: `...`
+        if chars[i] == '`' {
+            if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
+                flush(&mut buf, &mut spans);
+                let code: String = chars[i + 1..end].iter().collect();
+                spans.push(Span::styled(code, Style::default().fg(accent())));
+                i = end + 1;
+                continue;
+            }
+        }
+        // Bold: **...**
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            if let Some(end) = (i + 2..chars.len().saturating_sub(1)).find(|&j| chars[j] == '*' && chars[j + 1] == '*') {
+                flush(&mut buf, &mut spans);
+                let bold: String = chars[i + 2..end].iter().collect();
+                spans.push(Span::styled(bold, Style::default().fg(bright()).add_modifier(Modifier::BOLD)));
+                i = end + 2;
+                continue;
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
     }
-
-    let total = rendered.len();
-    let max_scroll = total.saturating_sub(body_h);
-    let scroll_up = vm.preview_scroll.min(max_scroll);
-    let start = max_scroll.saturating_sub(scroll_up);
-    for (i, line) in rendered.into_iter().skip(start).take(body_h).enumerate() {
-        Paragraph::new(line).render(Rect::new(area.x, y + i as u16, area.width, 1), buf);
-    }
+    flush(&mut buf, &mut spans);
+    spans
 }
 
 /// Simple word-aware line wrapper for the RHS conversation pane.
@@ -487,54 +666,66 @@ fn wrap_text(s: &str, max_w: usize) -> Vec<String> {
     out
 }
 
-/// Format a `Vec<history::Msg>` into compact preview lines for the RHS viewer.
+/// Format a `Vec<history::Msg>` into structured preview items for the RHS viewer.
+/// Shows only User prompts and the final Assistant text response per turn
+/// (hiding intermediary tool calls, command outputs, and mid-turn narration),
+/// uniformly across Claude Code, Codex, and pi.
 pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
-    use crate::history::{Block, Role, Tool};
-    let mut out = Vec::new();
-    // Show the last 40 messages so very long conversations stay snappy.
-    let start = msgs.len().saturating_sub(40);
-    if start > 0 {
-        out.push(PreviewLine {
-            kind: PreviewKind::Muted,
-            text: format!("… {start} earlier messages …"),
-        });
-        out.push(PreviewLine { kind: PreviewKind::Body, text: String::new() });
-    }
-    for m in &msgs[start..] {
-        match m.role {
-            Role::User => out.push(PreviewLine { kind: PreviewKind::UserHeader, text: "You".into() }),
-            Role::Assistant => out.push(PreviewLine { kind: PreviewKind::AssistantHeader, text: "Assistant".into() }),
-        }
-        for b in &m.blocks {
-            match b {
+    use crate::history::{Block, Role};
+
+    let extract_text = |m: &crate::history::Msg| -> String {
+        m.blocks
+            .iter()
+            .filter_map(|b| match b {
                 Block::Text(t) => {
                     let t = t.trim();
-                    if !t.is_empty() {
-                        out.push(PreviewLine { kind: PreviewKind::Body, text: t.to_string() });
-                    }
+                    (!t.is_empty()).then_some(t)
                 }
-                Block::Call { tool, .. } => {
-                    let summary = match tool {
-                        Tool::Shell { command } => format!("bash {}", fit(command.lines().next().unwrap_or(""), 52)),
-                        Tool::Read { path, .. } => format!("read {}", fit(path, 52)),
-                        Tool::Write { path, .. } => format!("write {}", fit(path, 52)),
-                        Tool::Edit { path, .. } => format!("edit {}", fit(path, 52)),
-                        Tool::Other { name, .. } => name.clone(),
-                    };
-                    out.push(PreviewLine { kind: PreviewKind::Tool, text: format!("▸ {summary}") });
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    };
+
+    // Collapse consecutive assistant messages between user turns and keep
+    // only the last assistant message that contains text.
+    let mut turns: Vec<PreviewLine> = Vec::new();
+    let mut pending_assistant: Option<String> = None;
+
+    for m in msgs {
+        match m.role {
+            Role::User => {
+                let text = extract_text(m);
+                if text.is_empty() {
+                    // Tool-result-only user message (Claude/Codex/pi internal turn).
+                    continue;
                 }
-                Block::Result { is_error, output, .. } => {
-                    if *is_error {
-                        let first = output.lines().next().unwrap_or("error");
-                        out.push(PreviewLine { kind: PreviewKind::Tool, text: format!("✗ {}", fit(first, 60)) });
-                    }
+                if let Some(a) = pending_assistant.take() {
+                    turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
+                }
+                turns.push(PreviewLine { kind: PreviewKind::UserText, text });
+            }
+            Role::Assistant => {
+                let text = extract_text(m);
+                if !text.is_empty() {
+                    pending_assistant = Some(text);
                 }
             }
         }
-        out.push(PreviewLine { kind: PreviewKind::Body, text: String::new() });
     }
-    // Keep agent_view referenced for consistency.
-    let _ = agent_view::fit("", 0);
+    if let Some(a) = pending_assistant {
+        turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
+    }
+
+    let mut out = Vec::new();
+    let start = turns.len().saturating_sub(40);
+    if start > 0 {
+        out.push(PreviewLine {
+            kind: PreviewKind::Muted,
+            text: format!("… {start} earlier turns …"),
+        });
+    }
+    out.extend(turns.into_iter().skip(start));
     out
 }
 
@@ -577,11 +768,14 @@ mod tests {
                 title: "Fix auth race".into(),
                 meta: "default · Plan · pi (gemini-4-neon)".into(),
                 lines: vec![
-                    PreviewLine { kind: PreviewKind::UserHeader, text: "You".into() },
-                    PreviewLine { kind: PreviewKind::Body, text: "Fix the race condition".into() },
+                    PreviewLine { kind: PreviewKind::UserText, text: "Fix the race condition".into() },
+                    PreviewLine { kind: PreviewKind::AssistantText, text: "## Plan\n- Fix **mutex** in `auth.rs`".into() },
                 ],
             }),
             preview_scroll: 0,
+            rhs_focused: false,
+            rhs_input: String::new(),
+            rhs_cursor: 0,
             overlay: None,
             input: String::new(),
             cursor: 0,
@@ -597,7 +791,7 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
         assert!(layout.divider_x.is_some());
-        assert_eq!(layout.project_tabs.len(), 3); // All, default, gpu-manager
+        assert_eq!(layout.project_tabs.len(), 3);
         assert_eq!(layout.cards.len(), 1);
         assert_eq!(layout.cards[0].1, Phase::Plan);
         assert_eq!(layout.cards[0].2, 0);
@@ -618,5 +812,39 @@ mod tests {
         let area = Rect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         let _ = render(&mut buf, area, &vm);
+    }
+
+    #[test]
+    fn inline_markdown_strips_markers() {
+        let spans = parse_inline_md("Fix **mutex** in `auth.rs` now");
+        let combined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(combined, "Fix mutex in auth.rs now");
+        assert!(spans.len() >= 4);
+    }
+
+    #[test]
+    fn format_conversation_keeps_only_user_prompts_and_final_responses() {
+        use crate::history::{Block, Msg, Role, Tool};
+        let msgs = vec![
+            Msg { role: Role::User, blocks: vec![Block::Text("Fix auth".into())] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    Block::Text("Let me inspect auth.rs".into()),
+                    Block::Call { id: "1".into(), tool: Tool::Read { path: "auth.rs".into(), offset: None, limit: None } },
+                ],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::Result { id: "1".into(), output: "fn auth() {}".into(), is_error: false }],
+            },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("Fixed the race condition.".into())] },
+        ];
+        let lines = format_conversation(&msgs);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].kind, PreviewKind::UserText);
+        assert_eq!(lines[0].text, "Fix auth");
+        assert_eq!(lines[1].kind, PreviewKind::AssistantText);
+        assert_eq!(lines[1].text, "Fixed the race condition.");
     }
 }
