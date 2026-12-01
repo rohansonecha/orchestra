@@ -509,10 +509,7 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                 Block::Text(t) => {
                     let t = t.trim();
                     if !t.is_empty() {
-                        // Cap single block display to keep preview readable.
-                        let capped: String = t.chars().take(1200).collect();
-                        let text = if t.chars().count() > 1200 { format!("{capped}…") } else { capped };
-                        out.push(PreviewLine { kind: PreviewKind::Body, text });
+                        out.push(PreviewLine { kind: PreviewKind::Body, text: t.to_string() });
                     }
                 }
                 Block::Call { tool, .. } => {
