@@ -565,12 +565,121 @@ pub fn at_input_start(line: &str, cursor_x: usize) -> bool {
         .all(|c| c.is_whitespace() || matches!(c, '❯' | '>' | '›' | '│' | '┃' | '|'))
 }
 
+/// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...\x07`/`\x1b\\`) escapes.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\x1b' {
+            match it.peek() {
+                Some('[') => {
+                    it.next();
+                    for ch in it.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    it.next();
+                    while let Some(ch) = it.next() {
+                        if ch == '\x07' || (ch == '\x1b' && it.peek() == Some(&'\\')) {
+                            if ch == '\x1b' {
+                                it.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// If `ansi_line` contains an SGR reverse-video sequence (`\x1b[...7...m`),
+/// return the plain text before that cursor cell.
+fn reverse_cursor_prefix(ansi_line: &str) -> Option<String> {
+    let bytes = ansi_line.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && !(0x40..=0x7e).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'm' {
+                let params = &ansi_line[i + 2..j];
+                if params.split(';').any(|p| p == "7") {
+                    return Some(strip_ansi(&ansi_line[..i]));
+                }
+            }
+            i = j + 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn is_border_or_blank(ansi_line: &str) -> bool {
+    let plain = strip_ansi(ansi_line);
+    let trimmed = plain.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let rules = trimmed.chars().filter(|&c| matches!(c, '─' | '━' | '═')).count();
+    rules >= 4
+}
+
+/// Check a pane captured with `-e` (ANSI escapes) for a software reverse-video
+/// cursor (used by pi 1.x, which hides the hardware terminal cursor at x=0).
+/// Returns `Some(true)` if the software cursor is at the very start of the
+/// input, `Some(false)` if there is text before it (or a prior prompt line),
+/// or `None` if no software cursor is present.
+pub fn software_cursor_at_start(pane_ansi: &str) -> Option<bool> {
+    let lines: Vec<&str> = pane_ansi.lines().collect();
+    for i in (0..lines.len()).rev() {
+        if let Some(prefix) = reverse_cursor_prefix(lines[i]) {
+            if !at_input_start(&prefix, prefix.chars().count()) {
+                return Some(false);
+            }
+            // Multi-line prompt: if the line directly above is prompt text
+            // (not a horizontal rule or blank), Left should wrap up to it.
+            if i > 0 && !is_border_or_blank(lines[i - 1]) {
+                return Some(false);
+            }
+            return Some(true);
+        }
+    }
+    None
+}
+
 /// `orchestra tmux-left <session> <pane> <x> <y>`: exit status for the Left
 /// binding. Only orchestra's own sessions detach; the binding is global, so
 /// any other tmux session gets its Left key unchanged.
 pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) -> bool {
     if !paths::sessions_dir().join(session).join("state.json").exists() {
         return false;
+    }
+    // pi 1.x hides the hardware cursor (tmux reports cursor_x = 0) and draws
+    // a reverse-video software cursor instead. Inspect the visible pane with
+    // ANSI escapes when x == 0 so Left inside text moves the cursor instead
+    // of detaching.
+    if x == 0 {
+        if let Ok(out) = Command::new("tmux")
+            .args(["capture-pane", "-p", "-e", "-t", pane])
+            .stderr(Stdio::null())
+            .output()
+        {
+            let pane_ansi = String::from_utf8_lossy(&out.stdout);
+            if let Some(at_start) = software_cursor_at_start(&pane_ansi) {
+                return at_start;
+            }
+        }
     }
     let y = y.to_string();
     let line = Command::new("tmux")
@@ -1044,6 +1153,28 @@ mod tests {
         assert!(!at_input_start("❯ abc", 5));
         assert!(!at_input_start("❯ abc", 3));
         assert!(!at_input_start("hello", 2));
+    }
+
+    #[test]
+    fn software_cursor_detection_for_pi() {
+        // pi 1.x empty prompt under top border.
+        let empty = "\x1b[38;2;0;102;102m━━ ⠏ Working ━━━━━━━━\n\x1b[7m\x1b[39m \x1b[0m\n━━━━━━━━━━━━";
+        assert_eq!(software_cursor_at_start(empty), Some(true));
+
+        // pi 1.x mid-sentence: text before reverse-video cursor.
+        let mid = "━━━━━━━━━━━━\nhello \x1b[7mw\x1b[0morld\n━━━━━━━━━━━━";
+        assert_eq!(software_cursor_at_start(mid), Some(false));
+
+        // pi 1.x cursor at column 0 of a single-line prompt with text after it.
+        let start_of_line = "━━━━━━━━━━━━\n\x1b[7mh\x1b[0mello\n━━━━━━━━━━━━";
+        assert_eq!(software_cursor_at_start(start_of_line), Some(true));
+
+        // pi 1.x cursor at column 0 of line 2 of a multi-line prompt.
+        let multiline = "━━━━━━━━━━━━\nfirst line\n\x1b[7ms\x1b[0mecond line\n━━━━━━━━━━━━";
+        assert_eq!(software_cursor_at_start(multiline), Some(false));
+
+        // No software cursor at all (e.g., hardware cursor app).
+        assert_eq!(software_cursor_at_start("❯ hello\n"), None);
     }
 
     #[test]
