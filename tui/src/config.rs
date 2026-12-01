@@ -89,8 +89,70 @@ pub fn pi_models_matching(pattern: &str) -> Result<Vec<String>, String> {
     Ok(parse_list_models(&text))
 }
 
-/// Every model pi knows: (provider, model id, context window as printed).
+/// pi's settings.json (`$PI_CODING_AGENT_DIR`, else ~/.pi/agent).
+pub fn pi_settings() -> Option<serde_json::Value> {
+    let dir = std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| crate::paths::home().join(".pi").join("agent"));
+    serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).ok()?).ok()
+}
+
+/// pi's `enabledModels` patterns, if set and non-empty.
+fn pi_enabled_models() -> Option<Vec<String>> {
+    let v = pi_settings()?;
+    let list: Vec<String> = v
+        .get("enabledModels")?
+        .as_array()?
+        .iter()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .collect();
+    (!list.is_empty()).then_some(list)
+}
+
+/// Whether `provider/id` matches one of pi's `enabledModels` patterns.
+/// Same rules as pi: case-insensitive; a pattern matches the full
+/// `provider/id` or the bare id; `*` and `?` stay within one path segment,
+/// `**` crosses `/`; a `:<thinking>` suffix is ignored. pi's fuzzy matching
+/// is not reproduced, so a plain pattern must match exactly.
+pub fn pi_model_enabled(patterns: &[String], provider: &str, id: &str) -> bool {
+    let full = format!("{provider}/{id}").to_lowercase();
+    let id = id.to_lowercase();
+    patterns.iter().any(|p| {
+        let p = p.trim().to_lowercase();
+        let p = match p.rsplit_once(':') {
+            Some((head, lvl)) if ["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&lvl) => head.to_string(),
+            _ => p,
+        };
+        glob_match(p.as_bytes(), full.as_bytes()) || glob_match(p.as_bytes(), id.as_bytes())
+    })
+}
+
+fn glob_match(p: &[u8], s: &[u8]) -> bool {
+    match p {
+        [] => s.is_empty(),
+        [b'*', b'*', rest @ ..] => (0..=s.len()).any(|i| glob_match(rest, &s[i..])),
+        [b'*', rest @ ..] => {
+            let seg = s.iter().position(|&c| c == b'/').unwrap_or(s.len());
+            (0..=seg).any(|i| glob_match(rest, &s[i..]))
+        }
+        [b'?', rest @ ..] => matches!(s.first(), Some(&c) if c != b'/') && glob_match(rest, &s[1..]),
+        [c, rest @ ..] => s.first() == Some(c) && glob_match(rest, &s[1..]),
+    }
+}
+
+/// The models pi offers: (provider, model id, context window as printed).
+/// When pi's settings set `enabledModels`, only models in that scope.
 pub fn pi_models_table() -> Vec<(String, String, String)> {
+    let mut all = pi_models_all();
+    if let Some(patterns) = pi_enabled_models() {
+        all.retain(|(p, m, _)| pi_model_enabled(&patterns, p, m));
+    }
+    all
+}
+
+/// Every model pi knows: (provider, model id, context window as printed).
+fn pi_models_all() -> Vec<(String, String, String)> {
     let Ok(out) = std::process::Command::new("pi")
         .args(["--offline", "--list-models"])
         .stdin(std::process::Stdio::null())
@@ -124,6 +186,19 @@ fn parse_list_models(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enabled_model_patterns() {
+        let pats: Vec<String> = ["google-vertex/gemini-4-*", "skypilot-tokens/**", "Kimi-K9:high"].map(String::from).to_vec();
+        assert!(pi_model_enabled(&pats, "google-vertex", "gemini-4-neon"));
+        assert!(!pi_model_enabled(&pats, "google-vertex", "gemini-3.5-flash"));
+        assert!(!pi_model_enabled(&pats, "google", "gemini-4-neon"));
+        assert!(pi_model_enabled(&pats, "skypilot-tokens", "zai-org/GLM-5.3"));
+        assert!(pi_model_enabled(&pats, "x", "kimi-k9"));
+        let one: Vec<String> = vec!["skypilot-tokens/*".into()];
+        assert!(!pi_model_enabled(&one, "skypilot-tokens", "zai-org/GLM-5.3"));
+        assert!(pi_model_enabled(&["*/gemini-?-neon".into()], "google-vertex", "gemini-4-neon"));
+    }
 
     #[test]
     fn roundtrip_and_defaults() {

@@ -3,7 +3,7 @@
 // questions that leave its conversation untouched, recurring prompts, and
 // the GitHub issue draft for /bug.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::history;
@@ -154,11 +154,7 @@ pub fn side_model(configured: Option<String>) -> Option<String> {
 }
 
 fn pi_settings_default() -> Option<String> {
-    let dir = std::env::var_os("PI_CODING_AGENT_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| paths::home().join(".pi").join("agent"));
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).ok()?).ok()?;
+    let v = crate::config::pi_settings()?;
     Some(format!("{}/{}", v.get("defaultProvider")?.as_str()?, v.get("defaultModel")?.as_str()?))
 }
 
