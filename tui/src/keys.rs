@@ -278,14 +278,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.overlay = Some(Overlay::Help);
                 return false;
             }
-            KeyCode::Char('H') => {
-                app.kanban_move_task_phase(-1);
-                return false;
-            }
-            KeyCode::Char('L') => {
-                app.kanban_move_task_phase(1);
-                return false;
-            }
             KeyCode::Char('M') => {
                 app.open_phase_model_picker();
                 return false;
