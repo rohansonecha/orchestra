@@ -476,11 +476,10 @@ impl App {
         }
     }
 
-    /// Create a new Kanban task in the active project (or "default" if viewing All),
-    /// starting in the Plan phase using Plan's default model.
+    /// Create a new Kanban task in the active project (or "default" if viewing All)
+    /// and the currently focused phase, using that phase's default model.
     pub(crate) fn dispatch_task(&mut self, prompt: &str) {
-        let phase = Phase::Plan;
-        self.kanban_phase = phase;
+        let phase = self.kanban_phase;
         let project = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
         let target = self.phase_target(phase);
         let name = session::generate_name(prompt);

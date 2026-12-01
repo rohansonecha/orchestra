@@ -422,8 +422,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         InputMode::Dispatch => format!(
             "new task in {} · {} ({})",
             active_proj_label,
-            Phase::Plan.label(),
-            short_target(&app.phase_target(Phase::Plan))
+            app.kanban_phase.label(),
+            short_target(&app.phase_target(app.kanban_phase))
         ),
     };
     let footer = if !app.status_message.is_empty() {
