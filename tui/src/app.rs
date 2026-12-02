@@ -320,6 +320,30 @@ impl App {
         app
     }
 
+    /// Sync sessions, tasks, and projects created or updated outside this TUI
+    /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
+    pub(crate) fn sync_external_state(&mut self) {
+        self.tasks = self.db.load_tasks();
+        self.projects = self.db.list_projects();
+        let on_disk = session::load_sessions();
+        for disk in on_disk {
+            if self.switching.contains_key(&disk.name) {
+                continue;
+            }
+            if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == disk.id) {
+                if existing.title != disk.title {
+                    existing.title = disk.title;
+                }
+                if existing.backend != disk.backend || existing.model != disk.model {
+                    existing.backend = disk.backend;
+                    existing.model = disk.model;
+                }
+            } else {
+                self.sessions.push(disk);
+            }
+        }
+    }
+
     /// True when this session is tracked on the Kanban board.
     pub(crate) fn is_task(&self, s: &Session) -> bool {
         self.tasks.contains_key(&s.id)
