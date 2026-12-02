@@ -558,17 +558,27 @@ fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>)
             )));
             continue;
         }
-        // Headings (#, ##, ###)
-        if let Some(rest) = trimmed
-            .strip_prefix("### ")
-            .or_else(|| trimmed.strip_prefix("## "))
-            .or_else(|| trimmed.strip_prefix("# "))
-        {
-            for chunk in wrap_text(rest, inner_w) {
-                out.push(Line::from(Span::styled(
-                    format!(" {chunk}"),
-                    Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
-                )));
+        // Headings (# through ######)
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) {
+            if let Some(rest) = trimmed[hashes..].strip_prefix(' ') {
+                let plain: String = parse_inline_md(rest).into_iter().map(|s| s.content.into_owned()).collect();
+                for chunk in wrap_text(&plain, inner_w) {
+                    out.push(Line::from(Span::styled(
+                        format!(" {chunk}"),
+                        Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
+                    )));
+                }
+                continue;
+            }
+        }
+        // Blockquotes (> ...)
+        if let Some(quote) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
+            let styled = parse_inline_md(quote);
+            for line_spans in wrap_spans(&styled, inner_w.saturating_sub(3).max(1)) {
+                let mut spans = vec![Span::styled(" │ ", Style::default().fg(dim()))];
+                spans.extend(line_spans);
+                out.push(Line::from(spans));
             }
             continue;
         }
@@ -662,42 +672,77 @@ fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> 
     lines
 }
 
-/// Parse inline `**bold**` and `` `code` `` into styled `Span`s.
+/// Parse inline `**bold**`, `` `code` ``, and nested `` **`bold code`** `` into styled `Span`s.
 fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
+    let mut bold = false;
     let mut buf = String::new();
-    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
-        if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), Style::default().fg(text())));
+
+    let style_for = |is_bold: bool, is_code: bool| -> Style {
+        if is_code && is_bold {
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD)
+        } else if is_code {
+            Style::default().fg(accent())
+        } else if is_bold {
+            Style::default().fg(bright()).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(text())
         }
     };
+
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>, st: Style| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), st));
+        }
+    };
+
     while i < chars.len() {
-        // Inline code: `...`
+        // Inline code: one or more backticks (`code` or ``code``)
         if chars[i] == '`' {
-            if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '`') {
-                flush(&mut buf, &mut spans);
-                let code: String = chars[i + 1..end].iter().collect();
-                spans.push(Span::styled(code, Style::default().fg(accent())));
-                i = end + 1;
+            let ticks = chars[i..].iter().take_while(|&&c| c == '`').count();
+            // Look for a matching run of `ticks` backticks.
+            let mut j = i + ticks;
+            let mut found = None;
+            while j + ticks <= chars.len() {
+                if chars[j..j + ticks].iter().all(|&c| c == '`')
+                    && (j + ticks == chars.len() || chars[j + ticks] != '`')
+                {
+                    found = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = found {
+                flush(&mut buf, &mut spans, style_for(bold, false));
+                let code: String = chars[i + ticks..end].iter().collect();
+                let code = code.trim();
+                if !code.is_empty() {
+                    spans.push(Span::styled(code.to_string(), style_for(bold, true)));
+                }
+                i = end + ticks;
                 continue;
             }
         }
-        // Bold: **...**
+        // Bold toggle: ** (only open if a closing ** exists later on the line)
         if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(end) = (i + 2..chars.len().saturating_sub(1)).find(|&j| chars[j] == '*' && chars[j + 1] == '*') {
-                flush(&mut buf, &mut spans);
-                let bold: String = chars[i + 2..end].iter().collect();
-                spans.push(Span::styled(bold, Style::default().fg(bright()).add_modifier(Modifier::BOLD)));
-                i = end + 2;
+            if bold {
+                flush(&mut buf, &mut spans, style_for(true, false));
+                bold = false;
+                i += 2;
+                continue;
+            } else if (i + 2..chars.len().saturating_sub(1)).any(|j| chars[j] == '*' && chars[j + 1] == '*') {
+                flush(&mut buf, &mut spans, style_for(false, false));
+                bold = true;
+                i += 2;
                 continue;
             }
         }
         buf.push(chars[i]);
         i += 1;
     }
-    flush(&mut buf, &mut spans);
+    flush(&mut buf, &mut spans, style_for(bold, false));
     spans
 }
 
@@ -915,6 +960,22 @@ mod tests {
             .join("\n");
         assert!(!rendered.contains("**"), "literal ** leaked: {rendered}");
         assert!(out.len() >= 2);
+    }
+
+    #[test]
+    fn headings_h4_and_nested_bold_code_strip_markers() {
+        let mut out = Vec::new();
+        render_markdown_block("#### Fix `foo` bug\n- **`bar_baz`** and ``double``\n```rust\nlet x = 1;\n```", 40, &mut out);
+        let rendered: String = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered.contains("####"), "#### leaked: {rendered}");
+        assert!(!rendered.contains('`'), "backtick leaked: {rendered}");
+        assert!(!rendered.contains("**"), "** leaked: {rendered}");
+        assert!(rendered.contains("Fix foo bug"));
+        assert!(rendered.contains("bar_baz"));
     }
 
     #[test]
