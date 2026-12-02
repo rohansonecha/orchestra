@@ -243,12 +243,16 @@ pub(crate) struct App {
     pub(crate) rhs_cursor: usize,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
+    /// Async Haiku short-title updates: `(session_id, title)`.
+    pub(crate) title_tx: std::sync::mpsc::Sender<(String, String)>,
+    pub(crate) title_rx: std::sync::mpsc::Receiver<(String, String)>,
 }
 
 impl App {
     pub(crate) fn new() -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
+        let (title_tx, title_rx) = std::sync::mpsc::channel();
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
@@ -303,6 +307,8 @@ impl App {
             rhs_cursor: 0,
             classify_tx,
             classify_rx,
+            title_tx,
+            title_rx,
         };
         app.rescan_import();
         // Start on the first session rather than a group heading.
@@ -609,6 +615,14 @@ impl App {
                 self.status_message = format!("Task DB write failed: {e}");
             }
         }
+        let sess_id_for_title = sess.id.clone();
+        let prompt_for_title = prompt.to_string();
+        let title_tx = self.title_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(title) = classify::short_title(&prompt_for_title) {
+                let _ = title_tx.send((sess_id_for_title, title));
+            }
+        });
         self.sessions.push(sess);
         let new_idx = self.sessions.len() - 1;
         self.clear_input();
@@ -638,6 +652,18 @@ impl App {
         };
         let warn = if warnings.is_empty() { String::new() } else { format!(" — {}", warnings.join("; ")) };
         self.status_message = format!("{snap_tag}{dest} [{label}]{warn}");
+    }
+
+    pub(crate) fn finish_titles(&mut self) {
+        while let Ok((sid, title)) = self.title_rx.try_recv() {
+            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                // Never overwrite a title the user set manually with Ctrl+R.
+                if s.title.is_none() {
+                    s.title = Some(title);
+                    session::save_session(s);
+                }
+            }
+        }
     }
 
     /// Cached formatted conversation lines for a session (for the Kanban RHS viewer).
@@ -899,6 +925,7 @@ impl App {
         self.poll_side_answer();
         self.finish_switches();
         self.finish_classifications();
+        self.finish_titles();
         self.finish_import_scan();
         if let Some(rx) = &self.pi_models_rx {
             if let Ok(m) = rx.try_recv() {

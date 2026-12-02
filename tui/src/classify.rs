@@ -231,6 +231,40 @@ pub fn classify_prompt(
     parse_response(&text, active_project, fallback_phase)
 }
 
+/// Ask Claude Haiku for a 2–4 word title for `prompt` (run on a worker thread).
+pub fn short_title(prompt: &str) -> Option<String> {
+    let snippet: String = prompt.trim().chars().take(600).collect();
+    if snippet.is_empty() {
+        return None;
+    }
+    let ask = format!(
+        "Reply with ONLY a very short 2-4 word title (no quotes, no markdown, no trailing punctuation) summarizing this engineering task:\n\n{snippet}"
+    );
+    let out = Command::new("claude")
+        .args(["-p", "--model", "haiku", "--no-session-persistence", "--tools", "", "--", &ask])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    clean_title(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn clean_title(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let t = line
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | ' '))
+        .trim_end_matches(|c: char| matches!(c, '.' | ':' | ';' | '!' | '?'))
+        .trim();
+    if t.is_empty() {
+        return None;
+    }
+    let capped: String = t.chars().take(48).collect();
+    Some(capped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +311,12 @@ mod tests {
         let c = parse_response(raw, Some("gpu-manager"), Phase::Plan).unwrap();
         assert_eq!(c.kind, IngestKind::Qq);
         assert_eq!(c.project, "gpu-manager");
+    }
+
+    #[test]
+    fn cleans_haiku_short_title() {
+        assert_eq!(clean_title("\"Review SGLang PD PR.\"\n"), Some("Review SGLang PD PR".into()));
+        assert_eq!(clean_title("**Fix Auth Race**"), Some("Fix Auth Race".into()));
+        assert_eq!(clean_title("   \n  "), None);
     }
 }
