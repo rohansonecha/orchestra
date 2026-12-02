@@ -326,53 +326,96 @@ fn render_column(
         return;
     }
 
-    let card_h: u16 = 3;
-    let visible_slots = (area.bottom().saturating_sub(y) / card_h).max(1) as usize;
-    let sel_idx = if active_col { vm.selected_index.min(col.cards.len().saturating_sub(1)) } else { 0 };
-    let scroll = if active_col && sel_idx >= visible_slots {
-        sel_idx + 1 - visible_slots
-    } else {
-        0
-    };
+    let title_w = w.saturating_sub(3).max(1);
+    let max_title_lines = 4usize;
 
-    for (idx, card) in col.cards.iter().enumerate().skip(scroll) {
-        if y + 1 >= area.bottom() {
+    // Pre-wrap card titles so we know each card's height for scrolling & hit-testing.
+    let wrapped_cards: Vec<(Vec<String>, u16)> = col
+        .cards
+        .iter()
+        .map(|card| {
+            let mut tlines = wrap_text(&card.title, title_w);
+            if tlines.len() > max_title_lines {
+                tlines.truncate(max_title_lines);
+                if let Some(last) = tlines.last_mut() {
+                    *last = fit(&format!("{last}…"), title_w);
+                }
+            }
+            // title lines + 1 meta line + 1 blank separator
+            let h = (tlines.len() as u16) + 2;
+            (tlines, h)
+        })
+        .collect();
+
+    let avail_h = area.bottom().saturating_sub(y);
+    let sel_idx = if active_col { vm.selected_index.min(col.cards.len().saturating_sub(1)) } else { 0 };
+    // Scroll down just enough so the selected card fits completely in `avail_h`.
+    let mut scroll = 0usize;
+    if active_col {
+        loop {
+            let used: u16 = wrapped_cards[scroll..=sel_idx].iter().map(|(_, h)| *h).sum();
+            if used <= avail_h || scroll >= sel_idx {
+                break;
+            }
+            scroll += 1;
+        }
+    }
+
+    for (idx, (card, (tlines, _))) in col.cards.iter().zip(wrapped_cards.iter()).enumerate().skip(scroll) {
+        if y >= area.bottom() {
             break;
         }
+        let card_top = y;
         let selected = active_col && idx == sel_idx;
         let bg = if selected { selected_bg() } else { Color::Reset };
         let (glyph, gcol) = card.status.glyph();
         let marker = if selected { "▸" } else { " " };
+        let title_style = Style::default()
+            .fg(if selected { bright() } else { text() })
+            .bg(bg)
+            .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
 
-        let title_w = w.saturating_sub(4);
-        let line1 = Line::from(vec![
-            Span::styled(marker, Style::default().fg(accent()).bg(bg)),
-            Span::styled(format!("{glyph} "), Style::default().fg(gcol).bg(bg)),
-            Span::styled(
-                fit(&card.title, title_w),
-                Style::default()
-                    .fg(if selected { bright() } else { text() })
-                    .bg(bg)
-                    .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() }),
-            ),
-        ])
-        .style(Style::default().bg(bg));
-        Paragraph::new(line1).render(Rect::new(area.x, y, area.width, 1), buf);
-
-        let override_mark = if card.model_override { "*" } else { "" };
-        let proj_part = if vm.active_project.is_none() {
-            format!("{} · ", card.project)
-        } else {
-            String::new()
-        };
-        let sub = format!("   {proj_part}{}{override_mark} · {}", card.model, card.age);
-        let line2 = Line::from(Span::styled(fit(&sub, w), Style::default().fg(grey()).bg(bg)))
+        for (li, tline) in tlines.iter().enumerate() {
+            if y >= area.bottom() {
+                break;
+            }
+            let line = if li == 0 {
+                Line::from(vec![
+                    Span::styled(marker, Style::default().fg(accent()).bg(bg)),
+                    Span::styled(format!("{glyph} "), Style::default().fg(gcol).bg(bg)),
+                    Span::styled(fit(tline, title_w), title_style),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::styled("   ", Style::default().bg(bg)),
+                    Span::styled(fit(tline, title_w), title_style),
+                ])
+            }
             .style(Style::default().bg(bg));
-        Paragraph::new(line2).render(Rect::new(area.x, y + 1, area.width, 1), buf);
+            Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
+            y += 1;
+        }
 
-        let hit_h = if y + 2 < area.bottom() { 2 } else { area.bottom().saturating_sub(y) };
-        card_hits.push((Rect::new(area.x, y, area.width, hit_h), col.phase, idx));
-        y += card_h;
+        if y < area.bottom() {
+            let override_mark = if card.model_override { "*" } else { "" };
+            let proj_part = if vm.active_project.is_none() {
+                format!("{} · ", card.project)
+            } else {
+                String::new()
+            };
+            let sub = format!("   {proj_part}{}{override_mark} · {}", card.model, card.age);
+            let line2 = Line::from(Span::styled(fit(&sub, w), Style::default().fg(grey()).bg(bg)))
+                .style(Style::default().bg(bg));
+            Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
+            y += 1;
+        }
+
+        let hit_h = y.saturating_sub(card_top);
+        if hit_h > 0 {
+            card_hits.push((Rect::new(area.x, card_top, area.width, hit_h), col.phase, idx));
+        }
+        // 1 blank row between cards.
+        y = y.saturating_add(1);
     }
 }
 
