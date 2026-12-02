@@ -88,8 +88,10 @@ pub fn parse(input: &str) -> DispatchCommand {
             "light" | "dark" => DispatchCommand::Theme { theme: rest.to_string() },
             _ => DispatchCommand::Unknown { raw: trimmed.to_string() },
         },
-        "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw" | "recap" | "bug"
-        | "teleport" | "suspend" => DispatchCommand::Session { name: cmd.to_string(), args: rest.to_string() },
+        "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw" | "recap" | "issue"
+        | "feature" | "review" | "bug" | "qq" | "teleport" | "suspend" => {
+            DispatchCommand::Session { name: cmd.to_string(), args: rest.to_string() }
+        }
         // No target: open the picker.
         "switch" => DispatchCommand::Switch { target: rest.to_string() },
         _ => DispatchCommand::Unknown { raw: trimmed.to_string() },

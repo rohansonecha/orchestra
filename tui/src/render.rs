@@ -56,7 +56,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("[ ] / drag │", "resize conversation pane"),
                     ("PgUp / PgDn", "scroll conversation preview"),
                     ("ctrl+r / ctrl+x×2", "rename / delete task"),
-                    ("shift+tab", "cycle ingest mode (Auto/Feature/Bug/Review/QQ)"),
+                    ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
                     ("tab", "switch to Investigate (Bugs & QQs)"),
                     ("ctrl+c", "quit"),
                 ]
@@ -69,7 +69,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("← → on a group", "collapse / expand"),
                     ("/model", "default for new sessions"),
                     ("← (in session)", "back to this list"),
-                    ("shift+tab", "cycle ingest mode (Auto/Feature/Bug/Review/QQ)"),
+                    ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
                     ("tab", "complete / Kanban view"),
                     ("esc", "clear the prompt"), ("ctrl+c", "quit"),
                 ]
@@ -311,7 +311,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     agent_view::ViewModel {
         title: format!("investigate  {title}"),
         subtitle: format!("{n_working} working · {n_ready} ready{stopped} · {place}"),
-        hint: format!("enter opens · shift+tab ingest mode · tab → kanban ({task_count} items) · ? for shortcuts"),
+        hint: format!("enter opens · ctrl+s switches · tab → kanban ({task_count} items) · ? for shortcuts"),
         groups,
         selected: (!app.rows().is_empty()).then_some(app.sel.min(app.rows().len().saturating_sub(1))),
         input: app.input.replace('\n', "↵"),
@@ -319,7 +319,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         placeholder: if renaming {
             "new name".into()
         } else {
-            format!("[{}] paste a PR, bug, question, or feature… (Shift+Tab mode)", app.ingest_mode.label())
+            "paste a PR, bug, question, or feature… (/feature /review /bug /qq to force)".into()
         },
         footer,
         footer_is_status,
@@ -453,30 +453,12 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
     let qq_count = app.sessions.iter().filter(|s| !app.is_task(s)).count();
     let active_proj_label = app.kanban_project.as_deref().unwrap_or("default");
-    let ingest_pill = if app.input_mode == InputMode::Dispatch || app.input_mode == InputMode::RhsReply {
-        format!("[{}]", app.ingest_mode.label())
-    } else {
-        String::new()
-    };
     let placeholder = match app.input_mode {
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
-        InputMode::Dispatch | InputMode::RhsReply => match app.ingest_mode {
-            crate::classify::IngestMode::Auto => format!(
-                "paste a PR, bug, question, or feature ({active_proj_label} · Shift+Tab mode)"
-            ),
-            crate::classify::IngestMode::Review => format!(
-                "new review in {active_proj_label} · Review ({})",
-                short_target(&app.phase_target(Phase::Review))
-            ),
-            crate::classify::IngestMode::Bug => format!("new bug investigation in Investigate · {active_proj_label}"),
-            crate::classify::IngestMode::Qq => format!("new quick question in Investigate · {active_proj_label}"),
-            crate::classify::IngestMode::Feature => format!(
-                "new feature in {active_proj_label} · {} ({})",
-                app.kanban_phase.label(),
-                short_target(&app.phase_target(app.kanban_phase))
-            ),
-        },
+        InputMode::Dispatch | InputMode::RhsReply => format!(
+            "paste a PR, bug, question, or feature ({active_proj_label} · /feature /review /bug /qq to force)"
+        ),
     };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
@@ -489,7 +471,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · opt+←→ move phase · Shift+Tab mode · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · ? help".into()
+        "↑↓←→ nav · Enter open · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
@@ -508,7 +490,6 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         rhs_input: app.rhs_input.replace('\n', "↵"),
         rhs_cursor: app.rhs_cursor,
         overlay: build_overlay(app),
-        ingest_pill,
         input: app.input.replace('\n', "↵"),
         cursor: app.cursor_pos,
         placeholder,

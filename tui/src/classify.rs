@@ -61,38 +61,6 @@ impl IngestKind {
     }
 }
 
-/// Active mode of the universal prompt bar pill (cycled with Shift+Tab).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IngestMode {
-    Auto,
-    Feature,
-    Bug,
-    Review,
-    Qq,
-}
-
-impl IngestMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Auto => "Auto",
-            Self::Feature => "Feature",
-            Self::Bug => "Bug",
-            Self::Review => "Review",
-            Self::Qq => "QQ",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Auto => Self::Feature,
-            Self::Feature => Self::Bug,
-            Self::Bug => Self::Review,
-            Self::Review => Self::Qq,
-            Self::Qq => Self::Auto,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct Classification {
     pub kind: IngestKind,
@@ -309,14 +277,5 @@ mod tests {
         let c = parse_response(raw, Some("gpu-manager"), Phase::Plan).unwrap();
         assert_eq!(c.kind, IngestKind::Qq);
         assert_eq!(c.project, "gpu-manager");
-    }
-
-    #[test]
-    fn mode_cycles_cleanly() {
-        let mut m = IngestMode::Auto;
-        for expected in [IngestMode::Feature, IngestMode::Bug, IngestMode::Review, IngestMode::Qq, IngestMode::Auto] {
-            m = m.next();
-            assert_eq!(m, expected);
-        }
     }
 }

@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime};
 use ratatui::widgets::ListState;
 
 use crate::agent_view;
-use crate::classify::{self, Classification, IngestKind, IngestMode};
+use crate::classify::{self, Classification, IngestKind};
 use crate::command;
 use crate::commands;
 use crate::config::{self, Config};
@@ -241,8 +241,6 @@ pub(crate) struct App {
     /// Inline reply buffer for the Kanban RHS panel.
     pub(crate) rhs_input: String,
     pub(crate) rhs_cursor: usize,
-    /// Universal prompt bar ingest mode (Auto / Feature / Bug / Review / QQ).
-    pub(crate) ingest_mode: IngestMode,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
 }
@@ -303,7 +301,6 @@ impl App {
             preview_scroll: 0,
             rhs_input: String::new(),
             rhs_cursor: 0,
-            ingest_mode: IngestMode::Auto,
             classify_tx,
             classify_rx,
         };
@@ -501,51 +498,31 @@ impl App {
         }
     }
 
-    /// Universal prompt bar ingestion: classify with SubQ Snap (in Auto mode)
-    /// or route immediately according to the selected `ingest_mode`.
+    /// Universal prompt bar ingestion: classify with SubQ Snap when
+    /// `SUBQ_API_KEY` is set, else fall back to the active view's default.
     pub(crate) fn ingest_prompt(&mut self, prompt: &str) {
         let active_proj = self.kanban_project.clone();
         let fallback_phase = self.kanban_phase;
-        match self.ingest_mode {
-            IngestMode::Auto if classify::has_subq_key() => {
-                let prompt_owned = prompt.to_string();
-                let projects = self.projects.clone();
-                let tx = self.classify_tx.clone();
-                self.clear_input();
-                self.status_message = "Classifying with SubQ Snap…".into();
-                std::thread::spawn(move || {
-                    let result = classify::classify_prompt(
-                        &prompt_owned,
-                        &projects,
-                        active_proj.as_deref(),
-                        fallback_phase,
-                    );
-                    let _ = tx.send(ClassifyDone { prompt: prompt_owned, result });
-                });
-            }
-            IngestMode::Auto => {
-                // No SUBQ_API_KEY configured: fall back to current view's default.
-                let proj = active_proj.unwrap_or_else(|| "default".to_string());
-                if self.mode == ViewMode::Kanban {
-                    self.route_ingested(prompt, IngestKind::Feature, fallback_phase, &proj, None);
-                } else {
-                    self.route_ingested(prompt, IngestKind::Qq, Phase::Plan, &proj, None);
-                }
-            }
-            IngestMode::Feature => {
-                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+        if classify::has_subq_key() {
+            let prompt_owned = prompt.to_string();
+            let projects = self.projects.clone();
+            let tx = self.classify_tx.clone();
+            self.clear_input();
+            self.status_message = "Classifying with SubQ Snap…".into();
+            std::thread::spawn(move || {
+                let result = classify::classify_prompt(
+                    &prompt_owned,
+                    &projects,
+                    active_proj.as_deref(),
+                    fallback_phase,
+                );
+                let _ = tx.send(ClassifyDone { prompt: prompt_owned, result });
+            });
+        } else {
+            let proj = active_proj.unwrap_or_else(|| "default".to_string());
+            if self.mode == ViewMode::Kanban {
                 self.route_ingested(prompt, IngestKind::Feature, fallback_phase, &proj, None);
-            }
-            IngestMode::Review => {
-                let proj = active_proj.unwrap_or_else(|| "default".to_string());
-                self.route_ingested(prompt, IngestKind::Review, Phase::Review, &proj, None);
-            }
-            IngestMode::Bug => {
-                let proj = active_proj.unwrap_or_else(|| "default".to_string());
-                self.route_ingested(prompt, IngestKind::Bug, Phase::Plan, &proj, None);
-            }
-            IngestMode::Qq => {
-                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+            } else {
                 self.route_ingested(prompt, IngestKind::Qq, Phase::Plan, &proj, None);
             }
         }
@@ -1159,9 +1136,23 @@ impl App {
                 self.activity_scanned = None;
                 self.status_message = format!("Asking {} about {} (its conversation is not changed)…", model.rsplit('/').next().unwrap_or(&model), self.sessions[i].name);
             }
-            "bug" => {
+            "feature" | "review" | "bug" | "qq" => {
                 if args.trim().is_empty() {
-                    self.status_message = "usage: /bug <what went wrong>".into();
+                    self.status_message = format!("usage: /{name} <prompt>");
+                    return;
+                }
+                let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
+                match name {
+                    "feature" => self.route_ingested(args.trim(), IngestKind::Feature, self.kanban_phase, &proj, None),
+                    "review" => self.route_ingested(args.trim(), IngestKind::Review, Phase::Review, &proj, None),
+                    "bug" => self.route_ingested(args.trim(), IngestKind::Bug, Phase::Plan, &proj, None),
+                    "qq" => self.route_ingested(args.trim(), IngestKind::Qq, Phase::Plan, &proj, None),
+                    _ => {}
+                }
+            }
+            "issue" => {
+                if args.trim().is_empty() {
+                    self.status_message = "usage: /issue <what went wrong>".into();
                     return;
                 }
                 let sel = selected.map(|i| &self.sessions[i]);
@@ -2220,7 +2211,11 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/btw", "<question> — ask about the selected session without interrupting it"),
     ("/recap", "one-line recap of the selected session"),
     ("/background", "<prompt> — start a session without opening it"),
-    ("/bug", "<what went wrong> — draft a GitHub issue for orchestra"),
+    ("/feature", "<prompt> — start a Feature in Kanban"),
+    ("/review", "<prompt> — start a Review directly in Kanban's Review column"),
+    ("/bug", "<prompt> — start a Bug investigation in Investigate"),
+    ("/qq", "<prompt> — ask a Quick Question in Investigate (no worktree)"),
+    ("/issue", "<what went wrong> — draft a GitHub issue for orchestra"),
     ("/theme", "<light|dark> — colors for orchestra and new pi sessions"),
     ("/suspend", "stop the selected session's agent to free memory; Enter resumes it"),
     ("/teleport", "[infra] — move the selected session to a SkyPilot box; /teleport back"),
