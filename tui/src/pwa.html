@@ -293,6 +293,8 @@ function renderBoard() {
     state.phase = b.dataset.phase;
     renderBoard();
   });
+  const activeTab = pt.querySelector('.phase-tab.active');
+  if (activeTab) activeTab.scrollIntoView({ inline: 'nearest', block: 'nearest' });
 
   const list = document.getElementById('cardList');
   const cards = filteredTasks(state.phase);
@@ -457,6 +459,47 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     btn.disabled = false;
   }
 };
+
+// Swipe left/right on the board to switch phases, and swipe right inside a task to return to the board.
+(() => {
+  let sx = 0, sy = 0, inPre = false;
+  const list = document.getElementById('cardList');
+  list.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+  }, { passive: true });
+  list.addEventListener('touchend', e => {
+    if (e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
+    const idx = PHASES.findIndex(p => p.id === state.phase);
+    if (dx < 0 && idx < PHASES.length - 1) {
+      state.phase = PHASES[idx + 1].id;
+      renderBoard();
+    } else if (dx > 0 && idx > 0) {
+      state.phase = PHASES[idx - 1].id;
+      renderBoard();
+    }
+  }, { passive: true });
+
+  const detail = document.getElementById('detail');
+  detail.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+    inPre = !!(e.target && e.target.closest && e.target.closest('pre'));
+  }, { passive: true });
+  detail.addEventListener('touchend', e => {
+    if (inPre || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    if (dx > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      document.getElementById('backBtn').click();
+    }
+  }, { passive: true });
+})();
 
 fetchBoard();
 setInterval(() => {
