@@ -279,7 +279,10 @@ fn main() -> anyhow::Result<()> {
 
         // Wait for input, then handle everything already queued before the
         // next redraw, so fast typing and pastes land at once.
-        if event::poll(std::time::Duration::from_millis(250))? {
+        // Poll faster while an async preview or classification is in flight so
+        // the RHS pane updates promptly without blocking arrow keys.
+        let poll_ms = if !app.preview_loading.is_empty() { 40 } else { 200 };
+        if event::poll(std::time::Duration::from_millis(poll_ms))? {
             loop {
                 let ev = event::read()?;
                 if let Event::Paste(text) = &ev {

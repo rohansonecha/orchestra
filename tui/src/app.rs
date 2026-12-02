@@ -3,7 +3,7 @@
 // teleport, suspend and delete. Key handling lives in keys.rs, drawing in
 // render.rs, startup and the CLI subcommands in main.rs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Instant, SystemTime};
@@ -236,6 +236,14 @@ pub(crate) struct App {
     pub(crate) dragging_divider: bool,
     /// Cached RHS conversation preview: session_id → (transcript mtime, lines).
     pub(crate) preview_cache: HashMap<String, (Option<SystemTime>, Vec<PreviewLine>)>,
+    /// Cached transcript paths: session_id → PathBuf (avoid scanning dirs on every draw).
+    pub(crate) transcript_paths: HashMap<String, PathBuf>,
+    /// In-flight async preview loads so arrow-key switching is instant (0ms).
+    pub(crate) preview_loading: HashSet<String>,
+    pub(crate) preview_tx: std::sync::mpsc::Sender<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
+    pub(crate) preview_rx: std::sync::mpsc::Receiver<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
+    /// Cached per-phase default models (avoids 5 SQLite queries per draw frame).
+    pub(crate) phase_defaults: HashMap<Phase, switch::Target>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
     pub(crate) preview_scroll: usize,
     /// Inline reply buffer for the Kanban RHS panel.
@@ -253,12 +261,17 @@ impl App {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (title_tx, title_rx) = std::sync::mpsc::channel();
+        let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
         let db = Db::open_default();
         let tasks = db.load_tasks();
         let projects = db.list_projects();
+        let phase_defaults = Phase::ALL
+            .iter()
+            .filter_map(|&p| db.phase_target(p).map(|t| (p, t)))
+            .collect();
         let mut app = Self {
             sessions,
             list_state: ListState::default(),
@@ -302,6 +315,11 @@ impl App {
             kanban_layout: KanbanLayout::default(),
             dragging_divider: false,
             preview_cache: HashMap::new(),
+            transcript_paths: HashMap::new(),
+            preview_loading: HashSet::new(),
+            preview_tx,
+            preview_rx,
+            phase_defaults,
             preview_scroll: 0,
             rhs_input: String::new(),
             rhs_cursor: 0,
@@ -325,6 +343,10 @@ impl App {
     pub(crate) fn sync_external_state(&mut self) {
         self.tasks = self.db.load_tasks();
         self.projects = self.db.list_projects();
+        self.phase_defaults = Phase::ALL
+            .iter()
+            .filter_map(|&p| self.db.phase_target(p).map(|t| (p, t)))
+            .collect();
         let on_disk = session::load_sessions();
         for disk in on_disk {
             if self.switching.contains_key(&disk.name) {
@@ -353,9 +375,9 @@ impl App {
         self.tasks.get(&s.id)
     }
 
-    /// Default agent/model for a Kanban phase (SQLite phase_defaults, else global default).
+    /// Default agent/model for a Kanban phase (cached from SQLite phase_defaults, else global default).
     pub(crate) fn phase_target(&self, phase: Phase) -> switch::Target {
-        self.db.phase_target(phase).unwrap_or_else(|| switch::Target {
+        self.phase_defaults.get(&phase).cloned().unwrap_or_else(|| switch::Target {
             backend: self.config.default_backend,
             model: self.config.model_for(self.config.default_backend),
         })
@@ -670,29 +692,71 @@ impl App {
         }
     }
 
-    /// Cached formatted conversation lines for a session (for the Kanban RHS viewer).
+    pub(crate) fn finish_previews(&mut self) {
+        while let Ok((sid, path, mtime, lines)) = self.preview_rx.try_recv() {
+            self.preview_loading.remove(&sid);
+            if let Some(p) = path {
+                self.transcript_paths.insert(sid.clone(), p);
+            }
+            self.preview_cache.insert(sid, (mtime, lines));
+        }
+    }
+
+    /// Non-blocking cached conversation preview for the Kanban RHS viewer.
+    /// Never parses transcripts on the UI thread: returns cached lines
+    /// immediately and refreshes stale/missing transcripts in a worker thread.
     pub(crate) fn preview_lines_for(&mut self, idx: usize) -> Vec<PreviewLine> {
-        let sess = &self.sessions[idx];
-        let id = sess.id.clone();
-        let mtime = switch::native_transcript(sess)
+        let id = self.sessions[idx].id.clone();
+        let prompt = self.sessions[idx].prompt.clone();
+        let mtime = self
+            .transcript_paths
+            .get(&id)
             .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
         if let Some((cached_mtime, lines)) = self.preview_cache.get(&id) {
-            if *cached_mtime == mtime {
-                return lines.clone();
+            let cached_mtime = *cached_mtime;
+            let out = lines.clone();
+            if cached_mtime == mtime && (mtime.is_some() || !out.is_empty()) {
+                return out;
             }
+            if !self.preview_loading.contains(&id) {
+                self.spawn_preview_load(idx);
+            }
+            return out;
         }
-        let lines = match switch::conversation(sess) {
-            Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
-            _ => {
-                let mut v = Vec::new();
-                if !sess.prompt.trim().is_empty() {
-                    v.push(PreviewLine { kind: kanban_view::PreviewKind::UserText, text: sess.prompt.trim().to_string() });
+        if !self.preview_loading.contains(&id) {
+            self.spawn_preview_load(idx);
+        }
+        let mut v = Vec::new();
+        if !prompt.trim().is_empty() {
+            v.push(PreviewLine { kind: kanban_view::PreviewKind::UserText, text: prompt.trim().to_string() });
+        }
+        v.push(PreviewLine { kind: kanban_view::PreviewKind::Muted, text: "Loading conversation…".into() });
+        v
+    }
+
+    fn spawn_preview_load(&mut self, idx: usize) {
+        let copy = self.sessions[idx].clone_for_read();
+        let id = copy.id.clone();
+        self.preview_loading.insert(id.clone());
+        let tx = self.preview_tx.clone();
+        std::thread::spawn(move || {
+            let path = switch::native_transcript(&copy);
+            let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+            let lines = match switch::conversation(&copy) {
+                Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
+                _ => {
+                    let mut v = Vec::new();
+                    if !copy.prompt.trim().is_empty() {
+                        v.push(PreviewLine {
+                            kind: kanban_view::PreviewKind::UserText,
+                            text: copy.prompt.trim().to_string(),
+                        });
+                    }
+                    v
                 }
-                v
-            }
-        };
-        self.preview_cache.insert(id, (mtime, lines.clone()));
-        lines
+            };
+            let _ = tx.send((id, path, mtime, lines));
+        });
     }
 
     pub(crate) fn start_rhs_reply(&mut self) {
@@ -930,6 +994,7 @@ impl App {
         self.finish_switches();
         self.finish_classifications();
         self.finish_titles();
+        self.finish_previews();
         self.finish_import_scan();
         if let Some(rx) = &self.pi_models_rx {
             if let Ok(m) = rx.try_recv() {
@@ -1473,6 +1538,7 @@ impl App {
             }
             PickPurpose::PhaseDefault(phase) => {
                 let _ = self.db.set_phase_target(phase, &opt.target);
+                self.phase_defaults.insert(phase, opt.target.clone());
                 self.status_message = format!("Default model for {} set to {}", phase.label(), opt.target.label());
             }
             PickPurpose::MoveProject(name) => {
