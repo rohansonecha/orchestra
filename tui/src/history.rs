@@ -679,12 +679,64 @@ pub fn last_assistant_text(backend: Backend, path: &Path) -> Option<String> {
                 .flatten(),
         };
         if let Some(t) = found.filter(|t| !t.trim().is_empty()) {
-            // First non-empty line, without markdown emphasis noise.
+            // First non-empty line, stripped of markdown formatting noise.
             let line = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("```")).unwrap_or("");
-            return Some(line.trim_start_matches(['#', '*', '-', ' ']).to_string());
+            return Some(strip_markdown_line(line));
         }
     }
     None
+}
+
+/// Strip common Markdown syntax from a single summary line for plain-text list display.
+pub fn strip_markdown_line(line: &str) -> String {
+    let mut s = line.trim();
+    // Strip leading heading hashes, blockquote markers, and list bullets.
+    loop {
+        let before = s;
+        s = s.trim_start_matches(['#', '>', ' ']);
+        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
+            s = rest;
+        }
+        if s == before {
+            break;
+        }
+    }
+    // Strip inline **bold**, *italic*, and `code` markers (preserving spaced `a * b`).
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    let mut italic = false;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            i += 1;
+            continue;
+        }
+        if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
+            i += 2;
+            continue;
+        }
+        if chars[i] == '*' && (i + 1 >= chars.len() || chars[i + 1] != '*') {
+            if italic && i > 0 && !chars[i - 1].is_whitespace() {
+                italic = false;
+                i += 1;
+                continue;
+            } else if !italic && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+                let has_close = (i + 1..chars.len()).any(|j| {
+                    chars[j] == '*'
+                        && !chars[j - 1].is_whitespace()
+                        && (j + 1 >= chars.len() || chars[j + 1] != '*')
+                });
+                if has_close {
+                    italic = true;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_string()
 }
 
 pub fn read(backend: Backend, path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
