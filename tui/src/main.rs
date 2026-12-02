@@ -73,6 +73,7 @@ mod paths;
 mod render;
 mod rename;
 mod repo;
+mod serve;
 mod session;
 mod switch;
 mod teleport;
@@ -171,6 +172,18 @@ fn main() -> anyhow::Result<()> {
     if let Some(cmd) = std::env::args().nth(1) {
         match cmd.as_str() {
             "upgrade" => return upgrade(),
+            "serve" => {
+                let mut bind = "127.0.0.1:8420".to_string();
+                let args: Vec<String> = std::env::args().skip(2).collect();
+                if let Some(pos) = args.iter().position(|a| a == "--bind" || a == "-b") {
+                    if let Some(val) = args.get(pos + 1) {
+                        bind = val.clone();
+                    }
+                } else if let Some(val) = args.first() {
+                    bind = val.clone();
+                }
+                return serve::run(&bind);
+            }
             "version" => {
                 println!("orchestra {}", env!("CARGO_PKG_VERSION"));
                 return Ok(());

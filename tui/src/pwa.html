@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Orchestra">
+<meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon.svg">
+<title>Orchestra</title>
+<style>
+  :root {
+    --bg: #faf9f5; --surface: #ffffff; --surface2: #f2f0e8; --border: #e5e2d8;
+    --text: #1c1b18; --muted: #6b685f; --dim: #9c988d;
+    --accent: #d77757; --blue: #5769f7; --green: #2c7a39; --yellow: #b8821c;
+    --radius: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --surface: #1e1e1c; --surface2: #272724; --border: #33332f;
+      --text: #eceae4; --muted: #9e9b92; --dim: #6f6d66;
+      --accent: #e08666; --blue: #8fa0ff; --green: #6cc977; --yellow: #eab84b;
+    }
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+    font-size: 15px; line-height: 1.45; overflow: hidden;
+  }
+  #app { display: flex; flex-direction: column; height: 100dvh; }
+  header {
+    padding: calc(env(safe-area-inset-top) + 10px) 14px 8px;
+    background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
+  }
+  .top-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .brand { font-weight: 700; font-size: 18px; letter-spacing: -0.02em; color: var(--accent); }
+  .pill-row {
+    display: flex; gap: 6px; overflow-x: auto; padding: 8px 0 2px;
+    scrollbar-width: none;
+  }
+  .pill-row::-webkit-scrollbar { display: none; }
+  .pill {
+    flex-shrink: 0; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border);
+    background: var(--surface); color: var(--muted); font-size: 13px; font-weight: 500;
+    cursor: pointer; white-space: nowrap;
+  }
+  .pill.active { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .phase-tabs {
+    display: flex; gap: 4px; overflow-x: auto; padding: 8px 12px 6px;
+    background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
+    scrollbar-width: none;
+  }
+  .phase-tabs::-webkit-scrollbar { display: none; }
+  .phase-tab {
+    flex-shrink: 0; padding: 6px 12px; border-radius: 9px; border: none;
+    background: transparent; color: var(--muted); font-size: 13px; font-weight: 600;
+    cursor: pointer;
+  }
+  .phase-tab.active { background: var(--surface2); color: var(--blue); }
+  .phase-tab .cnt { font-weight: 500; opacity: 0.7; margin-left: 3px; }
+  main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 10px 12px 16px; }
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 12px 13px; margin-bottom: 10px; cursor: pointer;
+  }
+  .card:active { opacity: 0.85; }
+  .card-head { display: flex; align-items: flex-start; gap: 8px; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; margin-top: 6px; flex-shrink: 0;
+    background: var(--dim);
+  }
+  .dot.working { background: var(--yellow); animation: pulse 1.2s infinite; }
+  .dot.ready { background: var(--green); }
+  .dot.starting { background: var(--accent); animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .card-title { font-weight: 600; font-size: 15px; line-height: 1.35; word-break: break-word; }
+  .card-meta {
+    margin-top: 6px; padding-left: 17px; font-size: 12px; color: var(--muted);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .card-actions { display: flex; gap: 6px; }
+  .mini-btn {
+    border: 1px solid var(--border); background: var(--surface2); color: var(--text);
+    border-radius: 7px; padding: 3px 9px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .empty { text-align: center; color: var(--dim); padding: 48px 20px; font-size: 14px; }
+  .composer {
+    display: flex; gap: 8px; align-items: flex-end;
+    padding: 8px 12px calc(env(safe-area-inset-bottom) + 10px);
+    background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0;
+  }
+  .composer textarea {
+    flex: 1; resize: none; border: 1px solid var(--border); border-radius: 18px;
+    padding: 9px 14px; font: inherit; font-size: 15px; background: var(--bg); color: var(--text);
+    max-height: 110px; outline: none; line-height: 1.35;
+  }
+  .composer textarea:focus { border-color: var(--accent); }
+  .send-btn {
+    border: none; border-radius: 999px; background: var(--accent); color: #fff;
+    font-weight: 600; font-size: 14px; padding: 9px 15px; cursor: pointer; flex-shrink: 0;
+  }
+  .send-btn:disabled { opacity: 0.45; }
+  .toast {
+    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 68px);
+    transform: translateX(-50%); background: var(--text); color: var(--bg);
+    padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 500;
+    z-index: 30; max-width: 90vw; text-align: center; pointer-events: none;
+    opacity: 0; transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 0.95; }
+
+  /* Chat / Detail View */
+  #detail {
+    position: fixed; inset: 0; background: var(--bg); z-index: 20;
+    display: none; flex-direction: column; height: 100dvh;
+  }
+  #detail.open { display: flex; }
+  .detail-head {
+    padding: calc(env(safe-area-inset-top) + 10px) 12px 10px;
+    border-bottom: 1px solid var(--border); background: var(--bg); flex-shrink: 0;
+  }
+  .detail-top { display: flex; align-items: center; gap: 10px; }
+  .back-btn {
+    border: none; background: transparent; color: var(--accent);
+    font-size: 16px; font-weight: 600; padding: 4px 6px 4px 0; cursor: pointer;
+  }
+  .detail-title { font-weight: 700; font-size: 16px; flex: 1; word-break: break-word; }
+  .detail-controls { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .detail-controls select {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    border-radius: 8px; padding: 4px 8px; font-size: 12px; font-weight: 500;
+  }
+  .chat-scroll { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 14px 14px 20px; }
+  .msg-user {
+    background: var(--surface2); border-radius: 12px; padding: 10px 12px;
+    margin: 0 0 14px; white-space: pre-wrap; word-break: break-word; font-weight: 500;
+  }
+  .msg-user::before { content: "❯ "; color: var(--accent); font-weight: 700; }
+  .msg-asst { margin: 0 0 18px; word-break: break-word; }
+  .msg-asst h1, .msg-asst h2, .msg-asst h3, .msg-asst h4 {
+    color: var(--blue); margin: 12px 0 6px; font-size: 15px; line-height: 1.3;
+  }
+  .msg-asst p { margin: 0 0 8px; }
+  .msg-asst ul { margin: 4px 0 10px; padding-left: 18px; }
+  .msg-asst li { margin-bottom: 4px; }
+  .msg-asst code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+    color: var(--accent); background: var(--surface2); padding: 1px 4px; border-radius: 4px;
+  }
+  .msg-asst pre {
+    background: var(--surface2); border-left: 3px solid var(--border);
+    padding: 8px 10px; border-radius: 6px; overflow-x: auto; margin: 6px 0 10px;
+  }
+  .msg-asst pre code { background: none; padding: 0; color: var(--text); }
+  .working-bar {
+    display: flex; align-items: center; gap: 8px; color: var(--yellow);
+    font-weight: 600; font-size: 14px; padding: 6px 0;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <div class="top-row">
+      <div class="brand">orchestra</div>
+      <button class="mini-btn" id="newProjBtn">+ Project</button>
+    </div>
+    <div class="pill-row" id="projectPills"></div>
+  </header>
+  <div class="phase-tabs" id="phaseTabs"></div>
+  <main id="cardList"></main>
+  <form class="composer" id="ingestForm">
+    <textarea id="ingestInput" rows="1" placeholder="PR, bug, question, or feature…"></textarea>
+    <button class="send-btn" type="submit" id="ingestBtn">Send</button>
+  </form>
+</div>
+
+<div id="detail">
+  <div class="detail-head">
+    <div class="detail-top">
+      <button class="back-btn" id="backBtn">‹ Board</button>
+      <div class="detail-title" id="detailTitle"></div>
+    </div>
+    <div class="detail-controls">
+      <select id="detailPhase"></select>
+      <select id="detailProject"></select>
+      <span class="pill" id="detailModel" style="cursor:default"></span>
+    </div>
+  </div>
+  <div class="chat-scroll" id="chatScroll"></div>
+  <form class="composer" id="replyForm">
+    <textarea id="replyInput" rows="1" placeholder="Reply to assistant…"></textarea>
+    <button class="send-btn" type="submit" id="replyBtn">Send</button>
+  </form>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const PHASES = [
+  { id: 'investigate', label: 'Investigate' },
+  { id: 'plan', label: 'Plan' },
+  { id: 'implementation', label: 'Impl' },
+  { id: 'testing', label: 'Test' },
+  { id: 'review', label: 'Review' },
+];
+let state = { projects: ['default'], tasks: [], project: null, phase: 'plan', openId: null };
+let toastTimer = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+function esc(s) {
+  return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+function renderMd(md) {
+  const lines = String(md || '').split('\n');
+  let html = '', inCode = false, inUl = false;
+  const closeUl = () => { if (inUl) { html += '</ul>'; inUl = false; } };
+  const inline = (s) => {
+    let t = esc(s);
+    t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+    t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    t = t.replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
+    return t;
+  };
+  for (const raw of lines) {
+    const tr = raw.trim();
+    if (tr.startsWith('```')) {
+      closeUl();
+      if (!inCode) { html += '<pre><code>'; inCode = true; }
+      else { html += '</code></pre>'; inCode = false; }
+      continue;
+    }
+    if (inCode) { html += esc(raw) + '\n'; continue; }
+    if (!tr) { closeUl(); continue; }
+    const hm = tr.match(/^(#{1,6})\s+(.*)$/);
+    if (hm) { closeUl(); html += `<h3>${inline(hm[2])}</h3>`; continue; }
+    if (/^[-*]\s+/.test(tr)) {
+      if (!inUl) { html += '<ul>'; inUl = true; }
+      html += `<li>${inline(tr.replace(/^[-*]\s+/, ''))}</li>`;
+      continue;
+    }
+    closeUl();
+    html += `<p>${inline(tr)}</p>`;
+  }
+  closeUl();
+  if (inCode) html += '</code></pre>';
+  return html;
+}
+
+async function fetchBoard() {
+  try {
+    const r = await fetch('/api/board');
+    const d = await r.json();
+    state.projects = d.projects || ['default'];
+    state.tasks = d.tasks || [];
+    renderBoard();
+  } catch (e) {}
+}
+
+function filteredTasks(phase) {
+  return state.tasks.filter(t => t.phase === phase && (!state.project || t.project === state.project));
+}
+
+function renderBoard() {
+  const pp = document.getElementById('projectPills');
+  const allPills = [{ id: null, label: 'All' }, ...state.projects.map(p => ({ id: p, label: p }))];
+  pp.innerHTML = allPills.map(p =>
+    `<button class="pill ${state.project === p.id ? 'active' : ''}" data-proj="${p.id === null ? '' : esc(p.id)}">${esc(p.label)}</button>`
+  ).join('');
+  pp.querySelectorAll('button').forEach(b => b.onclick = () => {
+    state.project = b.dataset.proj || null;
+    renderBoard();
+  });
+
+  const pt = document.getElementById('phaseTabs');
+  pt.innerHTML = PHASES.map(p => {
+    const n = filteredTasks(p.id).length;
+    return `<button class="phase-tab ${state.phase === p.id ? 'active' : ''}" data-phase="${p.id}">${p.label}<span class="cnt">${n}</span></button>`;
+  }).join('');
+  pt.querySelectorAll('button').forEach(b => b.onclick = () => {
+    state.phase = b.dataset.phase;
+    renderBoard();
+  });
+
+  const list = document.getElementById('cardList');
+  const cards = filteredTasks(state.phase);
+  if (!cards.length) {
+    list.innerHTML = `<div class="empty">No items in ${PHASES.find(p => p.id === state.phase).label}.<br>Type below to start one.</div>`;
+    return;
+  }
+  const idx = PHASES.findIndex(p => p.id === state.phase);
+  list.innerHTML = cards.map(c => `
+    <div class="card" data-id="${esc(c.id)}">
+      <div class="card-head">
+        <span class="dot ${esc(c.status)}"></span>
+        <div class="card-title">${esc(c.title)}</div>
+      </div>
+      <div class="card-meta">
+        <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)}${c.model_override ? '*' : ''} · ${esc(c.age)}</span>
+        <span class="card-actions">
+          ${idx > 0 ? `<button class="mini-btn mv" data-id="${esc(c.id)}" data-to="${PHASES[idx-1].id}">←</button>` : ''}
+          ${idx < PHASES.length - 1 ? `<button class="mini-btn mv" data-id="${esc(c.id)}" data-to="${PHASES[idx+1].id}">→</button>` : ''}
+        </span>
+      </div>
+    </div>
+  `).join('');
+  list.querySelectorAll('.card').forEach(el => el.onclick = (e) => {
+    if (e.target.classList.contains('mv')) return;
+    openTask(el.dataset.id);
+  });
+  list.querySelectorAll('.mv').forEach(btn => btn.onclick = async (e) => {
+    e.stopPropagation();
+    await movePhase(btn.dataset.id, btn.dataset.to);
+  });
+}
+
+async function movePhase(id, phase) {
+  const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/phase`, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ phase })
+  });
+  const d = await r.json();
+  toast(d.message || `Moved to ${phase}`);
+  state.phase = phase;
+  await fetchBoard();
+  if (state.openId === id) await loadMessages(id, false);
+}
+
+async function openTask(id) {
+  state.openId = id;
+  document.getElementById('detail').classList.add('open');
+  await loadMessages(id, true);
+}
+
+async function loadMessages(id, scrollToBottom) {
+  const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/messages`);
+  if (!r.ok) return;
+  const d = await r.json();
+  document.getElementById('detailTitle').textContent = d.title;
+  document.getElementById('detailModel').textContent = d.model + (d.model_override ? '*' : '');
+
+  const phSel = document.getElementById('detailPhase');
+  phSel.innerHTML = PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join('');
+  phSel.onchange = () => movePhase(id, phSel.value);
+
+  const prSel = document.getElementById('detailProject');
+  prSel.innerHTML = state.projects.map(p => `<option value="${esc(p)}" ${p === d.project ? 'selected' : ''}>${esc(p)}</option>`).join('');
+  prSel.onchange = async () => {
+    await fetch(`/api/tasks/${encodeURIComponent(id)}/project`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ project: prSel.value })
+    });
+    toast(`Moved to ${prSel.value}`);
+    fetchBoard();
+  };
+
+  const sc = document.getElementById('chatScroll');
+  const nearBottom = scrollToBottom || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80);
+  let html = (d.messages || []).map(m =>
+    m.role === 'user'
+      ? `<div class="msg-user">${esc(m.text)}</div>`
+      : `<div class="msg-asst">${renderMd(m.text)}</div>`
+  ).join('');
+  if (d.status === 'working' || d.status === 'starting') {
+    html += `<div class="working-bar"><span class="dot ${esc(d.status)}"></span>${d.status === 'working' ? 'Working…' : 'Starting…'}</div>`;
+  }
+  sc.innerHTML = html || '<div class="empty">No messages yet.</div>';
+  if (nearBottom) sc.scrollTop = sc.scrollHeight;
+}
+
+document.getElementById('backBtn').onclick = () => {
+  state.openId = null;
+  document.getElementById('detail').classList.remove('open');
+  fetchBoard();
+};
+
+document.getElementById('newProjBtn').onclick = async () => {
+  const name = prompt('New project name:');
+  if (!name || !name.trim()) return;
+  await fetch('/api/projects', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ name: name.trim() })
+  });
+  state.project = name.trim();
+  toast(`Created project ${name.trim()}`);
+  fetchBoard();
+};
+
+function autoGrow(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(el.scrollHeight, 110) + 'px';
+}
+['ingestInput', 'replyInput'].forEach(id => {
+  const el = document.getElementById(id);
+  el.addEventListener('input', () => autoGrow(el));
+});
+
+document.getElementById('ingestForm').onsubmit = async (e) => {
+  e.preventDefault();
+  const inp = document.getElementById('ingestInput');
+  const btn = document.getElementById('ingestBtn');
+  const text = inp.value.trim();
+  if (!text) return;
+  btn.disabled = true;
+  toast('Classifying with SubQ Snap…');
+  try {
+    const r = await fetch('/api/ingest', {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ prompt: text, project: state.project })
+    });
+    const d = await r.json();
+    if (!r.ok) { toast(d.error || 'Failed'); return; }
+    inp.value = ''; autoGrow(inp);
+    state.phase = d.phase || state.phase;
+    toast(d.message || 'Created');
+    await fetchBoard();
+    if (d.id) openTask(d.id);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+document.getElementById('replyForm').onsubmit = async (e) => {
+  e.preventDefault();
+  if (!state.openId) return;
+  const inp = document.getElementById('replyInput');
+  const btn = document.getElementById('replyBtn');
+  const text = inp.value.trim();
+  if (!text) return;
+  btn.disabled = true;
+  try {
+    const r = await fetch(`/api/tasks/${encodeURIComponent(state.openId)}/reply`, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({ text })
+    });
+    if (r.ok) {
+      inp.value = ''; autoGrow(inp);
+      toast('Sent');
+      setTimeout(() => loadMessages(state.openId, true), 600);
+    } else {
+      const d = await r.json();
+      toast(d.error || 'Send failed');
+    }
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+fetchBoard();
+setInterval(() => {
+  fetchBoard();
+  if (state.openId) loadMessages(state.openId, false);
+}, 2500);
+</script>
+</body>
+</html>
