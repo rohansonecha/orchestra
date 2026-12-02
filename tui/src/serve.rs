@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
-use crate::app::pane_working;
+use crate::app::{pane_state, PaneState};
 use crate::classify::{self, IngestKind};
 use crate::commands;
 use crate::config::Config;
@@ -167,10 +167,11 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     if s.state == SessionState::Initializing {
         return "starting";
     }
-    if pane_working(&s.name) {
-        return "working";
+    match pane_state(&s.name) {
+        PaneState::Working => "working",
+        PaneState::Waiting => "waiting",
+        PaneState::Idle => "ready",
     }
-    "ready"
 }
 
 fn api_board() -> (u16, &'static str, Vec<u8>) {

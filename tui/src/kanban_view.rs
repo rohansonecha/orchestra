@@ -487,6 +487,12 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
                 Span::styled(format!(" {frame} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(color)),
             ]));
+        } else if prev.status == Status::Waiting {
+            let label = prev.status_label.as_deref().unwrap_or("Needs input");
+            rendered.push(Line::from(vec![
+                Span::styled(" ◆ ", Style::default().fg(title_color()).add_modifier(Modifier::BOLD)),
+                Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(title_color())),
+            ]));
         }
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
@@ -926,6 +932,19 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mid_turn_message_keeps_text_before_it() {
+        use crate::history::{Block, Msg, Role};
+        let msgs = vec![
+            Msg { role: Role::User, blocks: vec![Block::Text("q".into())] },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("before".into())] },
+            Msg { role: Role::User, blocks: vec![Block::Text("interject".into())] },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("after".into())] },
+        ];
+        let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["q", "before", "interject", "after"]);
+    }
 
     fn sample_vm() -> KanbanViewModel {
         let mk = |phase: Phase, cards: Vec<TaskCard>| Column {

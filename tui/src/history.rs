@@ -476,7 +476,11 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     let main: Vec<&Value> = lines
         .iter()
         .skip(from)
-        .filter(|e| matches!(e.get("type").and_then(Value::as_str), Some("user" | "assistant")))
+        .filter(|e| match e.get("type").and_then(Value::as_str) {
+            Some("user" | "assistant") => true,
+            Some("attachment") => queued_prompt(e).is_some(),
+            _ => false,
+        })
         .filter(|e| e.get("isSidechain").and_then(Value::as_bool) != Some(true))
         .collect();
     let start = main
@@ -484,9 +488,19 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
         .rposition(|e| e.get("isCompactSummary").and_then(Value::as_bool) == Some(true))
         .unwrap_or(0);
     let mut msgs = Vec::new();
+    // Messages typed while the agent was mid-turn. Claude Code records them
+    // as attachments just before the tool result they rode in with; hold
+    // them until that result is placed so calls stay next to their results.
+    let mut queued: Vec<String> = Vec::new();
+    let flush = |msgs: &mut Vec<Msg>, queued: &mut Vec<String>| {
+        for t in queued.drain(..) {
+            push(msgs, Role::User, Block::Text(t));
+        }
+    };
     for e in &main[start..] {
         let content = e.pointer("/message/content").unwrap_or(&Value::Null);
         match e.get("type").and_then(Value::as_str) {
+            Some("attachment") => queued.extend(queued_prompt(e)),
             Some("user") => {
                 if e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
                     push(&mut msgs, Role::User, Block::Text(result_text(content)));
@@ -509,8 +523,10 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
                         _ => {}
                     }
                 }
+                flush(&mut msgs, &mut queued);
             }
             Some("assistant") => {
+                flush(&mut msgs, &mut queued);
                 for p in content.as_array().into_iter().flatten() {
                     match p.get("type").and_then(Value::as_str) {
                         Some("text") => push(&mut msgs, Role::Assistant, Block::Text(s(p, "text").unwrap_or_default())),
@@ -526,7 +542,22 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
             _ => {}
         }
     }
+    flush(&mut msgs, &mut queued);
     Ok(msgs)
+}
+
+/// The text of a message the user typed while Claude Code was mid-turn
+/// (an `attachment` of type `queued_command` in prompt mode).
+fn queued_prompt(e: &Value) -> Option<String> {
+    let a = e.get("attachment")?;
+    if a.get("type").and_then(Value::as_str) != Some("queued_command") {
+        return None;
+    }
+    if a.get("commandMode").and_then(Value::as_str).is_some_and(|m| m != "prompt") {
+        return None;
+    }
+    let t = a.get("prompt").and_then(Value::as_str)?.trim();
+    (!t.is_empty()).then(|| t.to_string())
 }
 
 pub fn read_codex(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
@@ -1157,6 +1188,25 @@ mod tests {
         let calls = out.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Call { .. })).count();
         let results = out.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Result { .. })).count();
         assert_eq!(calls, results);
+    }
+
+    #[test]
+    fn claude_mid_turn_messages_show_after_their_result() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        write_jsonl(&cc, &[
+            json!({"type":"user","message":{"content":"fix it"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"also check tests","commandMode":"prompt"}}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>","commandMode":"task-notification"}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a b"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}),
+        ]);
+        let msgs = read_claude(&cc, 0).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert!(matches!(&msgs[2].blocks[0], Block::Result { .. }));
+        assert!(matches!(&msgs[2].blocks[1], Block::Text(t) if t == "also check tests"));
+        assert_eq!(msgs[2].blocks.len(), 2);
     }
 
     #[test]

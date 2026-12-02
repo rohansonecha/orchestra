@@ -75,6 +75,7 @@
   }
   .dot.working { background: var(--yellow); animation: pulse 1.2s infinite; }
   .dot.ready { background: var(--green); }
+  .dot.waiting { background: var(--blue); animation: pulse 1.2s infinite; }
   .dot.starting { background: var(--accent); animation: pulse 1.2s infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
   .card-title { font-weight: 600; font-size: 15px; line-height: 1.35; word-break: break-word; }
@@ -160,6 +161,7 @@
     display: flex; align-items: center; gap: 8px; color: var(--yellow);
     font-weight: 600; font-size: 14px; padding: 6px 0;
   }
+  .working-bar.waiting { color: var(--blue); }
 </style>
 </head>
 <body>
@@ -377,6 +379,8 @@ async function loadMessages(id, scrollToBottom) {
   ).join('');
   if (d.status === 'working' || d.status === 'starting') {
     html += `<div class="working-bar"><span class="dot ${esc(d.status)}"></span>${d.status === 'working' ? 'Working…' : 'Starting…'}</div>`;
+  } else if (d.status === 'waiting') {
+    html += `<div class="working-bar waiting"><span class="dot waiting"></span>Needs input: answer the question in the session</div>`;
   }
   sc.innerHTML = html || '<div class="empty">No messages yet.</div>';
   if (nearBottom) sc.scrollTop = sc.scrollHeight;

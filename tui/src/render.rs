@@ -148,6 +148,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
 pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     use agent_view::{Group, Row, Status};
     let working = |s: &Session| app.activity.get(&s.name).is_some_and(|a| a.working);
+    let waiting = |s: &Session| app.activity.get(&s.name).is_some_and(|a| a.waiting);
     let session_row = |s: &Session| -> Row {
             let act = app.activity.get(&s.name);
             let switching = app.switching.get(&s.name);
@@ -157,6 +158,8 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
                 Status::Starting
             } else if working(s) {
                 Status::Working
+            } else if waiting(s) {
+                Status::Waiting
             } else {
                 Status::Ready
             };
@@ -273,7 +276,8 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     ];
     let n_working = qq_sessions.iter().filter(|s| working(s)).count();
     let n_stopped = qq_sessions.iter().filter(|s| matches!(s.state, SessionState::Completed | SessionState::Failed)).count();
-    let n_ready = qq_sessions.len() - n_working - n_stopped;
+    let n_waiting = qq_sessions.iter().filter(|s| waiting(s) && !matches!(s.state, SessionState::Completed | SessionState::Failed)).count();
+    let n_ready = qq_sessions.len() - n_working - n_waiting - n_stopped;
     let stopped = if n_stopped > 0 { format!(" · {n_stopped} stopped") } else { String::new() };
     let task_count = app.sessions.iter().filter(|s| app.is_task(s)).count();
     let default = switch::Target { backend: app.config.default_backend, model: app.config.model_for(app.config.default_backend) };
@@ -310,7 +314,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     };
     agent_view::ViewModel {
         title,
-        subtitle: format!("{n_working} working · {n_ready} ready{stopped} · {place}"),
+        subtitle: format!("{n_working} working{} · {n_ready} ready{stopped} · {place}", if n_waiting > 0 { format!(" · {n_waiting} need input") } else { String::new() }),
         hint: format!("enter opens · ctrl+s switches · tab → kanban ({task_count} items) · ? for shortcuts"),
         groups,
         selected: (!app.rows().is_empty()).then_some(app.sel.min(app.rows().len().saturating_sub(1))),
@@ -352,11 +356,13 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     use agent_view::Status;
 
     let status_for = |s: &Session| -> Status {
-        let working = app.activity.get(&s.name).is_some_and(|a| a.working);
+        let act = app.activity.get(&s.name);
         if app.switching.contains_key(&s.name) {
             Status::Starting
-        } else if working {
+        } else if act.is_some_and(|a| a.working) {
             Status::Working
+        } else if act.is_some_and(|a| a.waiting) && !matches!(s.state, SessionState::Completed | SessionState::Failed) {
+            Status::Waiting
         } else {
             match s.state {
                 SessionState::Initializing => Status::Starting,
@@ -422,6 +428,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             Status::Starting
         } else if app.activity.get(&s.name).is_some_and(|a| a.working) {
             Status::Working
+        } else if app.activity.get(&s.name).is_some_and(|a| a.waiting) && !matches!(s.state, SessionState::Completed | SessionState::Failed) {
+            Status::Waiting
         } else {
             match s.state {
                 SessionState::Initializing => Status::Starting,
@@ -435,6 +443,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             Some("Working…".into())
         } else if status == Status::Starting {
             Some("Starting…".into())
+        } else if status == Status::Waiting {
+            Some("Needs input: open the session to answer".into())
         } else {
             None
         };

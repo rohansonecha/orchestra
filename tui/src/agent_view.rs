@@ -41,6 +41,8 @@ pub(crate) fn selected_bg() -> Color { pick(Color::Indexed(236), Color::Rgb(240,
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
     Working,
+    /// Stopped on a question or permission prompt until the user answers.
+    Waiting,
     Ready,
     Starting,
     /// A Claude Code / Codex session not (yet) in orchestra.
@@ -53,6 +55,7 @@ impl Status {
     pub(crate) fn glyph(self) -> (&'static str, Color) {
         match self {
             Status::Working => ("●", yellow()),
+            Status::Waiting => ("◆", title_color()),
             Status::Ready => ("✻", green()),
             Status::Starting => ("◌", accent()),
             Status::Elsewhere => ("∙", dim()),
@@ -62,6 +65,7 @@ impl Status {
     fn word(self) -> (&'static str, Color) {
         match self {
             Status::Working => ("Working", yellow()),
+            Status::Waiting => ("Needs input", title_color()),
             Status::Ready => ("Ready", green()),
             Status::Starting => ("Starting", accent()),
             Status::Elsewhere => ("", grey()),

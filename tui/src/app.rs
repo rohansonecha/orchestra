@@ -83,6 +83,8 @@ impl GroupKey {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Activity {
     pub(crate) working: bool,
+    /// Stopped on a question or permission prompt.
+    pub(crate) waiting: bool,
     pub(crate) looping: bool,
     pub(crate) summary: Option<String>,
     pub(crate) last_active: Option<u64>,
@@ -1032,7 +1034,9 @@ impl App {
             if let Some(p) = &path {
                 self.transcript_paths.insert(sid, p.clone());
             }
-            let working = live.contains_key(&name) && pane_working(&name);
+            let state = if live.contains_key(&name) { pane_state(&name) } else { PaneState::Idle };
+            let working = state == PaneState::Working;
+            let waiting = state == PaneState::Waiting;
             let (summary, last_active) = match &path {
                 Some(p) => (
                     self.summary_for(backend, p),
@@ -1049,7 +1053,7 @@ impl App {
             if working || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
                 self.last_used.insert(name.clone(), Instant::now());
             }
-            self.activity.insert(name, Activity { working, looping, summary, last_active });
+            self.activity.insert(name, Activity { working, waiting, looping, summary, last_active });
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
@@ -2251,20 +2255,47 @@ pub(crate) fn paste_token(n: usize, text: &str) -> String {
     }
 }
 
-/// Whether the agent in a tmux session is mid-turn: every agent shows an
-/// interrupt hint while working ("esc to interrupt", pi's "Working...").
-pub(crate) fn pane_working(name: &str) -> bool {
+/// What the agent in a tmux session is doing, read from its pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneState {
+    Idle,
+    /// Mid-turn: every agent shows an interrupt hint while working
+    /// ("esc to interrupt", pi's "Working...").
+    Working,
+    /// Stopped on a question or permission prompt until the user answers.
+    Waiting,
+}
+
+pub(crate) fn pane_state(name: &str) -> PaneState {
     let out = Command::new("tmux")
         .args(["capture-pane", "-p", "-t", name, "-S", "-12"])
         .stderr(std::process::Stdio::null())
         .output();
-    let Ok(out) = out else { return false };
-    let text = String::from_utf8_lossy(&out.stdout);
-    text.contains("esc to interrupt")
+    let Ok(out) = out else { return PaneState::Idle };
+    classify_pane(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub(crate) fn classify_pane(text: &str) -> PaneState {
+    if text.contains("esc to interrupt")
         || text.contains("Working...")
         || text.contains(" Working ─")
         || text.contains(" Working ━")
         || text.contains("to interrupt)")
+    {
+        return PaneState::Working;
+    }
+    // Claude Code draws its question and permission menus at the bottom of
+    // the pane with a key hint as the last line. Only look there, so output
+    // that merely mentions these words higher up does not count.
+    let tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
+    if tail.iter().any(|l| l.contains("Esc to cancel") || l.contains("Enter to select") || l.contains("Do you want to proceed?")) {
+        return PaneState::Waiting;
+    }
+    PaneState::Idle
+}
+
+pub(crate) fn pane_working(name: &str) -> bool {
+    pane_state(name) == PaneState::Working
 }
 
 /// Point pi's settings at one of orchestra's themes, if it is installed.
@@ -2431,5 +2462,28 @@ mod tests {
         let new_selected = 2usize;
         let will_execute_after_change = matches!(pending, Some(p) if p == new_selected);
         assert!(!will_execute_after_change);
+    }
+}
+
+#[cfg(test)]
+mod pane_state_tests {
+    use super::{classify_pane, PaneState};
+
+    #[test]
+    fn question_menu_at_bottom_is_waiting() {
+        let pane = "  3. Link only\n  4. Type something.\n───\n  5. Chat about this\n\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n\n\n";
+        assert_eq!(classify_pane(pane), PaneState::Waiting);
+    }
+
+    #[test]
+    fn prompt_words_higher_up_are_not_waiting() {
+        let pane = "Enter to select · Esc to cancel\nsome output\nmore\n❯ \n───\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+        assert_eq!(classify_pane(pane), PaneState::Idle);
+    }
+
+    #[test]
+    fn interrupt_hint_is_working() {
+        let pane = "Enter to select\n✢ Thinking…\n❯ \n  ⏵⏵ auto mode on · esc to interrupt\n";
+        assert_eq!(classify_pane(pane), PaneState::Working);
     }
 }
