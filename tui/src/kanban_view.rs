@@ -13,7 +13,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use crate::agent_view::{
     accent, bright, dim, fit, grey, render_overlay, rule, selected_bg, text, title_color,
-    wrap_prompt, Overlay, Status,
+    wrap_prompt, yellow, Overlay, Status,
 };
 use crate::session::Phase;
 
@@ -55,6 +55,11 @@ pub enum PreviewKind {
 pub struct TaskPreview {
     pub title: String,
     pub meta: String,
+    pub status: Status,
+    /// Optional status detail while active (e.g. "Working…" or "Switching to Claude Code (opus)…").
+    pub status_label: Option<String>,
+    /// Animation tick (increments ~4×/sec) for the spinner.
+    pub tick: u64,
     pub lines: Vec<PreviewLine>,
 }
 
@@ -424,7 +429,21 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
 
     if body_h > 0 {
         let inner_w = w.saturating_sub(2).max(1);
-        let rendered = render_conversation_lines(&prev.lines, inner_w);
+        let mut rendered = render_conversation_lines(&prev.lines, inner_w);
+        if matches!(prev.status, Status::Working | Status::Starting) {
+            const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            let frame = SPINNER[(prev.tick as usize) % SPINNER.len()];
+            let color = if prev.status == Status::Working { yellow() } else { accent() };
+            let label = prev.status_label.as_deref().unwrap_or(if prev.status == Status::Working {
+                "Working…"
+            } else {
+                "Starting…"
+            });
+            rendered.push(Line::from(vec![
+                Span::styled(format!(" {frame} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
+                Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(color)),
+            ]));
+        }
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
         let scroll_up = vm.preview_scroll.min(max_scroll);
@@ -767,6 +786,9 @@ mod tests {
             preview: Some(TaskPreview {
                 title: "Fix auth race".into(),
                 meta: "default · Plan · pi (gemini-4-neon)".into(),
+                status: Status::Working,
+                status_label: Some("Working…".into()),
+                tick: 0,
                 lines: vec![
                     PreviewLine { kind: PreviewKind::UserText, text: "Fix the race condition".into() },
                     PreviewLine { kind: PreviewKind::AssistantText, text: "## Plan\n- Fix **mutex** in `auth.rs`".into() },

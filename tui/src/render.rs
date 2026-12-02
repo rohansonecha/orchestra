@@ -397,6 +397,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         make_col(Phase::Review),
     ];
 
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_millis() / 200) as u64)
+        .unwrap_or(0);
+
     let preview = app.kanban_selected().map(|idx| {
         let lines = app.preview_lines_for(idx);
         let s = &app.sessions[idx];
@@ -404,9 +409,32 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
         let phase_lbl = t.map(|r| r.phase.label()).unwrap_or("Plan");
         let ov = if t.is_some_and(|r| r.model_override) { " (override)" } else { "" };
+        let status = if app.switching.contains_key(&s.name) {
+            Status::Starting
+        } else if app.activity.get(&s.name).is_some_and(|a| a.working) {
+            Status::Working
+        } else {
+            match s.state {
+                SessionState::Initializing => Status::Starting,
+                SessionState::Completed | SessionState::Failed => Status::Stopped,
+                _ => Status::Ready,
+            }
+        };
+        let status_label = if let Some(target) = app.switching.get(&s.name) {
+            Some(format!("Switching to {target}…"))
+        } else if status == Status::Working {
+            Some("Working…".into())
+        } else if status == Status::Starting {
+            Some("Starting…".into())
+        } else {
+            None
+        };
         kanban_view::TaskPreview {
             title: s.display_title(),
             meta: format!("{proj} · {phase_lbl} · {}{ov}", s.tag()),
+            status,
+            status_label,
+            tick,
             lines,
         }
     });
