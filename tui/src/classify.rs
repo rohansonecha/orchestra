@@ -1,0 +1,322 @@
+// classify.rs — Fast decision-model classification via SubQ Snap 1.2
+// (POST https://api.subq.ai/v1/systemone) for Orchestra's universal prompt bar.
+//
+// Uses `curl` via std::process::Command (run off the UI thread) so we add
+// zero extra HTTP/TLS crates to Cargo.toml.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::session::Phase;
+
+const SYSTEMONE_URL: &str = "https://api.subq.ai/v1/systemone";
+const DEFAULT_MODEL: &str = "subq-snap-1.2";
+
+/// What kind of work item an ingested prompt represents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IngestKind {
+    Feature,
+    Bug,
+    Review,
+    Qq,
+}
+
+impl IngestKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::Bug => "bug",
+            Self::Review => "review",
+            Self::Qq => "qq",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Feature => "Feature",
+            Self::Bug => "Bug",
+            Self::Review => "Review",
+            Self::Qq => "QQ",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "feature" | "task" => Some(Self::Feature),
+            "bug" | "investigate" | "investigation" => Some(Self::Bug),
+            "review" | "pr" => Some(Self::Review),
+            "qq" | "question" => Some(Self::Qq),
+            _ => None,
+        }
+    }
+
+    /// True if this item lives on the Kanban board (Features & Reviews);
+    /// false if it lives in the Investigate view (Bugs & QQs).
+    pub fn is_kanban(self) -> bool {
+        matches!(self, Self::Feature | Self::Review)
+    }
+}
+
+/// Active mode of the universal prompt bar pill (cycled with Shift+Tab).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestMode {
+    Auto,
+    Feature,
+    Bug,
+    Review,
+    Qq,
+}
+
+impl IngestMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Feature => "Feature",
+            Self::Bug => "Bug",
+            Self::Review => "Review",
+            Self::Qq => "QQ",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::Feature,
+            Self::Feature => Self::Bug,
+            Self::Bug => Self::Review,
+            Self::Review => Self::Qq,
+            Self::Qq => Self::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Classification {
+    pub kind: IngestKind,
+    pub kind_confidence: f64,
+    pub phase: Phase,
+    pub project: String,
+}
+
+pub fn has_subq_key() -> bool {
+    std::env::var("SUBQ_API_KEY").is_ok_and(|k| !k.trim().is_empty())
+}
+
+/// Build the SubQ System One request payload.
+pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&str>) -> Value {
+    let mut questions = Map::new();
+    questions.insert(
+        "kind".into(),
+        json!({
+            "type": "choice",
+            "instructions": "Classify this software engineering prompt into one work type.",
+            "criteria": {
+                "feature": "Design, plan, build, refactor, or implement a new feature or code change",
+                "bug": "Investigate, diagnose, debug, or fix a bug, crash, failure, error, or unexpected behavior",
+                "review": "Review a pull request, diff, commit, code change, or design document",
+                "qq": "Quick question, codebase lookup, explanation, or exploratory question with no code change requested"
+            }
+        }),
+    );
+    questions.insert(
+        "phase".into(),
+        json!({
+            "type": "choice",
+            "instructions": "If this is a feature or code change, which Kanban phase should it start in?",
+            "criteria": {
+                "plan": "Needs design, architecture, scoping, or planning before writing code (default for most new features)",
+                "implementation": "Small, clear, well-specified change ready to implement immediately",
+                "testing": "Writing or running tests, benchmarks, or verification for existing code",
+                "review": "Reviewing an existing PR, diff, or completed implementation"
+            }
+        }),
+    );
+
+    // Only ask Snap to pick a project when the user is viewing "All" and
+    // has multiple projects to choose from.
+    if active_project.is_none() && projects.len() > 1 {
+        let mut crit = Map::new();
+        for p in projects {
+            if p == "default" {
+                crit.insert(p.clone(), json!("General or does not clearly match another named project"));
+            } else {
+                crit.insert(p.clone(), json!(format!("Relates to project '{p}'")));
+            }
+        }
+        questions.insert(
+            "project".into(),
+            json!({
+                "type": "choice",
+                "instructions": "Which project does this prompt belong to?",
+                "criteria": crit
+            }),
+        );
+    }
+
+    let model = std::env::var("SUBQ_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| DEFAULT_MODEL.to_string());
+    json!({
+        "model": model,
+        "state": prompt,
+        "questions": questions,
+    })
+}
+
+/// Parse a SubQ System One JSON response into a `Classification`.
+pub fn parse_response(body: &str, active_project: Option<&str>, fallback_phase: Phase) -> Result<Classification, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("bad JSON from SubQ: {e}"))?;
+    if let Some(detail) = v.get("detail") {
+        let msg = detail.get("message").and_then(Value::as_str).unwrap_or("API error");
+        return Err(format!("SubQ error: {msg}"));
+    }
+    let answers = v.get("answers").ok_or("missing answers in SubQ response")?;
+
+    let kind_ans = answers.get("kind").ok_or("missing kind answer")?;
+    let kind_str = kind_ans.get("choice").and_then(Value::as_str).ok_or("missing kind.choice")?;
+    let kind = IngestKind::parse(kind_str).ok_or_else(|| format!("unknown kind '{kind_str}'"))?;
+    let kind_confidence = kind_ans.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+
+    let phase = if kind == IngestKind::Review {
+        Phase::Review
+    } else if kind == IngestKind::Feature {
+        let phase_ans = answers.get("phase");
+        let conf = phase_ans.and_then(|a| a.get("confidence")).and_then(Value::as_f64).unwrap_or(0.0);
+        if conf >= 0.6 {
+            phase_ans
+                .and_then(|a| a.get("choice"))
+                .and_then(Value::as_str)
+                .and_then(Phase::parse)
+                .unwrap_or(fallback_phase)
+        } else {
+            fallback_phase
+        }
+    } else {
+        Phase::Plan
+    };
+
+    let project = if let Some(p) = active_project {
+        p.to_string()
+    } else {
+        answers
+            .get("project")
+            .and_then(|a| {
+                let conf = a.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+                if conf >= 0.55 {
+                    a.get("choice").and_then(Value::as_str).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "default".to_string())
+    };
+
+    Ok(Classification { kind, kind_confidence, phase, project })
+}
+
+/// Classify `prompt` synchronously using SubQ Snap 1.2 (call from a worker thread).
+pub fn classify_prompt(
+    prompt: &str,
+    projects: &[String],
+    active_project: Option<&str>,
+    fallback_phase: Phase,
+) -> Result<Classification, String> {
+    let key = std::env::var("SUBQ_API_KEY").map_err(|_| "SUBQ_API_KEY not set".to_string())?;
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("SUBQ_API_KEY is empty".into());
+    }
+    let payload = build_request(prompt, projects, active_project);
+    let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "-m",
+            "5",
+            "-X",
+            "POST",
+            SYSTEMONE_URL,
+            "-H",
+            &format!("Authorization: Bearer {key}"),
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            "@-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run curl: {e}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&body_bytes);
+    }
+    let out = child.wait_with_output().map_err(|e| format!("curl failed: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("SubQ request failed: {}", err.trim()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_response(&text, active_project, fallback_phase)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_review_classification_straight_to_review_phase() {
+        let raw = r#"{
+            "model": "subq-snap-1.2",
+            "answers": {
+                "kind": {"type": "choice", "choice": "review", "confidence": 0.99},
+                "phase": {"type": "choice", "choice": "plan", "confidence": 0.8}
+            }
+        }"#;
+        let c = parse_response(raw, None, Phase::Plan).unwrap();
+        assert_eq!(c.kind, IngestKind::Review);
+        assert_eq!(c.phase, Phase::Review);
+        assert_eq!(c.project, "default");
+    }
+
+    #[test]
+    fn parses_bug_and_project_when_confident() {
+        let raw = r#"{
+            "model": "subq-snap-1.2",
+            "answers": {
+                "kind": {"type": "choice", "choice": "bug", "confidence": 0.94},
+                "phase": {"type": "choice", "choice": "plan", "confidence": 0.5},
+                "project": {"type": "choice", "choice": "gpu-manager", "confidence": 0.88}
+            }
+        }"#;
+        let c = parse_response(raw, None, Phase::Plan).unwrap();
+        assert_eq!(c.kind, IngestKind::Bug);
+        assert_eq!(c.project, "gpu-manager");
+    }
+
+    #[test]
+    fn active_project_overrides_classifier_project() {
+        let raw = r#"{
+            "model": "subq-snap-1.2",
+            "answers": {
+                "kind": {"type": "choice", "choice": "qq", "confidence": 0.91},
+                "project": {"type": "choice", "choice": "other", "confidence": 0.95}
+            }
+        }"#;
+        let c = parse_response(raw, Some("gpu-manager"), Phase::Plan).unwrap();
+        assert_eq!(c.kind, IngestKind::Qq);
+        assert_eq!(c.project, "gpu-manager");
+    }
+
+    #[test]
+    fn mode_cycles_cleanly() {
+        let mut m = IngestMode::Auto;
+        for expected in [IngestMode::Feature, IngestMode::Bug, IngestMode::Review, IngestMode::Qq, IngestMode::Auto] {
+            m = m.next();
+            assert_eq!(m, expected);
+        }
+    }
+}

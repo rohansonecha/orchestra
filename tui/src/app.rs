@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime};
 use ratatui::widgets::ListState;
 
 use crate::agent_view;
+use crate::classify::{self, Classification, IngestKind, IngestMode};
 use crate::command;
 use crate::commands;
 use crate::config::{self, Config};
@@ -149,8 +150,14 @@ pub(crate) struct SwitchDone {
     pub(crate) result: Result<String, String>,
     /// A fork (new session to start) rather than a switch of an existing one.
     pub(crate) fork: Option<(String, Vec<String>)>,
-    /// If the forked session belongs to Kanban: `(project, phase, model_override)`.
-    pub(crate) kanban_meta: Option<(String, Phase, bool)>,
+    /// If the forked session belongs to Kanban/Investigate: `(project, kind, phase, model_override)`.
+    pub(crate) kanban_meta: Option<(String, IngestKind, Phase, bool)>,
+}
+
+/// Result of async SubQ Snap classification for an ingested prompt.
+pub(crate) struct ClassifyDone {
+    pub(crate) prompt: String,
+    pub(crate) result: Result<Classification, String>,
 }
 
 /// A finished /btw or /recap, from the worker thread.
@@ -234,11 +241,16 @@ pub(crate) struct App {
     /// Inline reply buffer for the Kanban RHS panel.
     pub(crate) rhs_input: String,
     pub(crate) rhs_cursor: usize,
+    /// Universal prompt bar ingest mode (Auto / Feature / Bug / Review / QQ).
+    pub(crate) ingest_mode: IngestMode,
+    pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
+    pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
 }
 
 impl App {
     pub(crate) fn new() -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
+        let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
@@ -291,6 +303,9 @@ impl App {
             preview_scroll: 0,
             rhs_input: String::new(),
             rhs_cursor: 0,
+            ingest_mode: IngestMode::Auto,
+            classify_tx,
+            classify_rx,
         };
         app.rescan_import();
         // Start on the first session rather than a group heading.
@@ -302,8 +317,10 @@ impl App {
         app
     }
 
+    /// True when this session belongs on the Kanban board (Feature or Review).
+    /// Bugs, QQs, and legacy ad-hoc sessions live in the Investigate view.
     pub(crate) fn is_task(&self, s: &Session) -> bool {
-        self.tasks.contains_key(&s.id)
+        self.tasks.get(&s.id).is_some_and(|t| t.kind.is_kanban())
     }
 
     pub(crate) fn task_of(&self, s: &Session) -> Option<&TaskRecord> {
@@ -318,14 +335,15 @@ impl App {
         })
     }
 
-    /// Indices into `self.sessions` for tasks in `phase` matching the active project filter.
+    /// Indices into `self.sessions` for Kanban items (Features & Reviews) in `phase`
+    /// matching the active project filter.
     pub(crate) fn kanban_column_indices(&self, phase: Phase) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
                 let t = self.tasks.get(&s.id)?;
-                if t.phase != phase {
+                if !t.kind.is_kanban() || t.phase != phase {
                     return None;
                 }
                 if let Some(proj) = &self.kanban_project {
@@ -483,18 +501,102 @@ impl App {
         }
     }
 
-    /// Create a new Kanban task in the active project (or "default" if viewing All)
-    /// and the currently focused phase, using that phase's default model.
-    pub(crate) fn dispatch_task(&mut self, prompt: &str) {
-        let phase = self.kanban_phase;
-        let project = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
-        let target = self.phase_target(phase);
+    /// Universal prompt bar ingestion: classify with SubQ Snap (in Auto mode)
+    /// or route immediately according to the selected `ingest_mode`.
+    pub(crate) fn ingest_prompt(&mut self, prompt: &str) {
+        let active_proj = self.kanban_project.clone();
+        let fallback_phase = self.kanban_phase;
+        match self.ingest_mode {
+            IngestMode::Auto if classify::has_subq_key() => {
+                let prompt_owned = prompt.to_string();
+                let projects = self.projects.clone();
+                let tx = self.classify_tx.clone();
+                self.clear_input();
+                self.status_message = "Classifying with SubQ Snap…".into();
+                std::thread::spawn(move || {
+                    let result = classify::classify_prompt(
+                        &prompt_owned,
+                        &projects,
+                        active_proj.as_deref(),
+                        fallback_phase,
+                    );
+                    let _ = tx.send(ClassifyDone { prompt: prompt_owned, result });
+                });
+            }
+            IngestMode::Auto => {
+                // No SUBQ_API_KEY configured: fall back to current view's default.
+                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+                if self.mode == ViewMode::Kanban {
+                    self.route_ingested(prompt, IngestKind::Feature, fallback_phase, &proj, None);
+                } else {
+                    self.route_ingested(prompt, IngestKind::Qq, Phase::Plan, &proj, None);
+                }
+            }
+            IngestMode::Feature => {
+                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+                self.route_ingested(prompt, IngestKind::Feature, fallback_phase, &proj, None);
+            }
+            IngestMode::Review => {
+                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+                self.route_ingested(prompt, IngestKind::Review, Phase::Review, &proj, None);
+            }
+            IngestMode::Bug => {
+                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+                self.route_ingested(prompt, IngestKind::Bug, Phase::Plan, &proj, None);
+            }
+            IngestMode::Qq => {
+                let proj = active_proj.unwrap_or_else(|| "default".to_string());
+                self.route_ingested(prompt, IngestKind::Qq, Phase::Plan, &proj, None);
+            }
+        }
+    }
+
+    pub(crate) fn finish_classifications(&mut self) {
+        while let Ok(done) = self.classify_rx.try_recv() {
+            match done.result {
+                Ok(c) => {
+                    self.route_ingested(&done.prompt, c.kind, c.phase, &c.project, Some(c.kind_confidence));
+                }
+                Err(e) => {
+                    let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
+                    let (kind, phase) = if self.mode == ViewMode::Kanban {
+                        (IngestKind::Feature, self.kanban_phase)
+                    } else {
+                        (IngestKind::Qq, Phase::Plan)
+                    };
+                    self.route_ingested(&done.prompt, kind, phase, &proj, None);
+                    self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
+                }
+            }
+        }
+    }
+
+    /// Create and route an ingested prompt to Kanban (Feature / Review) or
+    /// Investigate (Bug / QQ), recording its kind, project, and phase in SQLite.
+    pub(crate) fn route_ingested(
+        &mut self,
+        prompt: &str,
+        kind: IngestKind,
+        phase: Phase,
+        project: &str,
+        confidence: Option<f64>,
+    ) {
+        let target = if kind.is_kanban() {
+            self.phase_target(phase)
+        } else {
+            switch::Target {
+                backend: self.config.default_backend,
+                model: self.config.model_for(self.config.default_backend),
+            }
+        };
         let name = session::generate_name(prompt);
         let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
         sess.model = target.model.clone();
         let mut warnings = Vec::new();
-        match &self.repo {
-            Some(repo) => match worktree::create_worktree(repo, &name) {
+        // QQs skip worktree creation so they start fast without branching git.
+        let need_worktree = kind != IngestKind::Qq;
+        match (&self.repo, need_worktree) {
+            (Some(repo), true) => match worktree::create_worktree(repo, &name) {
                 Ok(wt) => {
                     sess.worktree_path = wt.path.to_string_lossy().to_string();
                     sess.repo_root = Some(repo.root.to_string_lossy().to_string());
@@ -507,7 +609,12 @@ impl App {
                     return;
                 }
             },
-            None => sess.worktree_path = self.launch_dir.to_string_lossy().to_string(),
+            (Some(repo), false) => {
+                sess.worktree_path = repo.root.to_string_lossy().to_string();
+            }
+            (None, _) => {
+                sess.worktree_path = self.launch_dir.to_string_lossy().to_string();
+            }
         }
         let sess_id = sess.id.clone();
         let label = target.label();
@@ -516,7 +623,7 @@ impl App {
             return;
         }
         session::save_session(&sess);
-        match self.db.create_task(&sess_id, &project, phase, Some(&label)) {
+        match self.db.create_task(&sess_id, project, kind, phase, Some(&label)) {
             Ok(rec) => {
                 self.tasks.insert(sess_id, rec);
                 self.projects = self.db.list_projects();
@@ -527,15 +634,33 @@ impl App {
         }
         self.sessions.push(sess);
         let new_idx = self.sessions.len() - 1;
-        let col = self.kanban_column_indices(phase);
-        if let Some(pos) = col.iter().position(|&i| i == new_idx) {
-            self.kanban_col_sel[phase.index()] = pos;
-        }
-        self.preview_scroll = 0;
         self.clear_input();
         self.activity_scanned = None;
+
+        if kind.is_kanban() {
+            self.mode = ViewMode::Kanban;
+            self.kanban_phase = phase;
+            let col = self.kanban_column_indices(phase);
+            if let Some(pos) = col.iter().position(|&i| i == new_idx) {
+                self.kanban_col_sel[phase.index()] = pos;
+            }
+            self.preview_scroll = 0;
+        } else {
+            self.mode = ViewMode::Agent;
+            self.select_session(new_idx);
+        }
+
+        let snap_tag = match confidence {
+            Some(c) => format!("Snap → {} ({:.0}%) · ", kind.label(), c * 100.0),
+            None => format!("{} · ", kind.label()),
+        };
+        let dest = if kind.is_kanban() {
+            format!("{project} · {}", phase.label())
+        } else {
+            format!("Investigate · {project}")
+        };
         let warn = if warnings.is_empty() { String::new() } else { format!(" — {}", warnings.join("; ")) };
-        self.status_message = format!("Created task {name} in {project} · {} [{label}]{warn}", phase.label());
+        self.status_message = format!("{snap_tag}{dest} [{label}]{warn}");
     }
 
     /// Cached formatted conversation lines for a session (for the Kanban RHS viewer).
@@ -796,6 +921,7 @@ impl App {
     pub(crate) fn refresh_activity(&mut self) {
         self.poll_side_answer();
         self.finish_switches();
+        self.finish_classifications();
         self.finish_import_scan();
         if let Some(rx) = &self.pi_models_rx {
             if let Ok(m) = rx.try_recv() {
@@ -930,11 +1056,7 @@ impl App {
                 };
             }
             command::DispatchCommand::PlainPrompt { text } => {
-                if self.mode == ViewMode::Kanban {
-                    self.dispatch_task(&text);
-                } else {
-                    self.dispatch_session(&text, self.config.default_backend);
-                }
+                self.ingest_prompt(&text);
             }
         }
     }
@@ -1191,7 +1313,7 @@ impl App {
     /// that runs on `target`. The original keeps running.
     pub(crate) fn fork_session(&mut self, i: usize, target: &switch::Target) {
         let src = self.sessions[i].clone_for_read();
-        let kanban_meta = self.tasks.get(&src.id).map(|t| (t.project.clone(), t.phase, true));
+        let kanban_meta = self.tasks.get(&src.id).map(|t| (t.project.clone(), t.kind, t.phase, true));
         let prefix = target.backend.as_str();
         let name = format!("{prefix}-{}", src.name.chars().take(28).collect::<String>());
         let name = if self.sessions.iter().any(|s| s.name == name) {
@@ -1472,13 +1594,13 @@ impl App {
             self.switching.remove(&name);
             match (done.result, done.fork) {
                 (Ok(summary), Some((msg, warnings))) => {
-                    if let Some((project, phase, overrode)) = done.kanban_meta {
+                    if let Some((project, kind, phase, overrode)) = done.kanban_meta {
                         let label = switch::Target {
                             backend: done.session.backend,
                             model: done.session.model.clone(),
                         }
                         .label();
-                        if let Ok(mut rec) = self.db.create_task(&done.session.id, &project, phase, Some(&label)) {
+                        if let Ok(mut rec) = self.db.create_task(&done.session.id, &project, kind, phase, Some(&label)) {
                             if overrode {
                                 let _ = self.db.set_model_override(&done.session.id, true);
                                 rec.model_override = true;
@@ -2039,7 +2161,11 @@ pub(crate) fn pane_working(name: &str) -> bool {
         .output();
     let Ok(out) = out else { return false };
     let text = String::from_utf8_lossy(&out.stdout);
-    text.contains("esc to interrupt") || text.contains("Working...") || text.contains("to interrupt)")
+    text.contains("esc to interrupt")
+        || text.contains("Working...")
+        || text.contains(" Working ─")
+        || text.contains(" Working ━")
+        || text.contains("to interrupt)")
 }
 
 /// Point pi's settings at one of orchestra's themes, if it is installed.

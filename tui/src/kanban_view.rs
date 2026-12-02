@@ -85,6 +85,8 @@ pub struct KanbanViewModel {
     pub rhs_input: String,
     pub rhs_cursor: usize,
     pub overlay: Option<Overlay>,
+    /// Universal prompt bar pill (e.g. "[Auto]", "[Feature]", "[Bug]", "[Review]", "[QQ]").
+    pub ingest_pill: String,
     pub input: String,
     pub cursor: usize,
     pub placeholder: String,
@@ -113,7 +115,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let mut y = area.y;
 
     // Row 0: title bar + Tab hint on right.
-    let tab_hint = format!("Tab → Sessions ({}) ", vm.qq_count);
+    let tab_hint = format!("Tab → Investigate ({}) ", vm.qq_count);
     let left_title = format!(" orchestra · kanban  {}", vm.repo_label);
     let pad_len = w.saturating_sub(left_title.chars().count() + tab_hint.chars().count());
     let header_line = Line::from(vec![
@@ -160,7 +162,9 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     y += 1;
 
     // Bottom block: rule, prompt (wrapped), rule, footer.
-    let text_w = w.saturating_sub(2).max(1);
+    let pill_w = if vm.ingest_pill.is_empty() { 0 } else { vm.ingest_pill.chars().count() + 1 };
+    let lead_w = pill_w + 2;
+    let text_w = w.saturating_sub(lead_w).max(1);
     let (prompt_lines, (cur_line, cur_col)) = wrap_prompt(&vm.input, text_w, vm.cursor);
     let shown = prompt_lines.len().min(MAX_PROMPT_LINES);
     let first = (cur_line + 1).saturating_sub(shown).min(prompt_lines.len() - shown);
@@ -215,8 +219,20 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     py += 1;
     let prompt_top = py;
     let prompt_glyph_color = if vm.rhs_focused { dim() } else { accent() };
+    let pill_span = if vm.ingest_pill.is_empty() {
+        Span::raw("")
+    } else {
+        Span::styled(
+            format!("{} ", vm.ingest_pill),
+            Style::default()
+                .fg(if vm.rhs_focused { dim() } else { title_color() })
+                .add_modifier(Modifier::BOLD),
+        )
+    };
+    let cont_pad = " ".repeat(lead_w);
     if vm.input.is_empty() {
         let line = Line::from(vec![
+            pill_span,
             Span::styled("❯ ", Style::default().fg(prompt_glyph_color)),
             Span::styled(fit(&vm.placeholder, text_w), Style::default().fg(dim())),
         ]);
@@ -225,12 +241,19 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     } else {
         let chars: Vec<char> = vm.input.chars().collect();
         for (i, &(a, b)) in prompt_lines[first..first + shown].iter().enumerate() {
-            let prefix = if first + i == 0 { "❯ " } else { "  " };
             let text_part: String = chars[a..b].iter().collect();
-            let line = Line::from(vec![
-                Span::styled(prefix, Style::default().fg(prompt_glyph_color)),
-                Span::styled(text_part, Style::default().fg(text())),
-            ]);
+            let line = if first + i == 0 {
+                Line::from(vec![
+                    pill_span.clone(),
+                    Span::styled("❯ ", Style::default().fg(prompt_glyph_color)),
+                    Span::styled(text_part, Style::default().fg(text())),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::raw(cont_pad.clone()),
+                    Span::styled(text_part, Style::default().fg(text())),
+                ])
+            };
             Paragraph::new(line).render(Rect::new(area.x, py, area.width, 1), buf);
             py += 1;
         }
@@ -246,9 +269,9 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     }
 
     layout.cursor = if vm.rhs_focused {
-        rhs_cursor_pos.unwrap_or((area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16))
+        rhs_cursor_pos.unwrap_or((area.x + lead_w as u16 + cur_col as u16, prompt_top + (cur_line - first) as u16))
     } else {
-        (area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16)
+        (area.x + lead_w as u16 + cur_col as u16, prompt_top + (cur_line - first) as u16)
     };
     layout
 }
@@ -799,6 +822,7 @@ mod tests {
             rhs_input: String::new(),
             rhs_cursor: 0,
             overlay: None,
+            ingest_pill: "[Auto]".into(),
             input: String::new(),
             cursor: 0,
             placeholder: "describe a new task".into(),

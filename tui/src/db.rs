@@ -8,6 +8,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection};
 
+use crate::classify::IngestKind;
 use crate::paths;
 use crate::session::{self, Phase};
 use crate::switch::Target;
@@ -16,6 +17,7 @@ use crate::switch::Target;
 pub struct TaskRecord {
     pub session_id: String,
     pub project: String,
+    pub kind: IngestKind,
     pub phase: Phase,
     pub model_override: bool,
     pub created_at: u64,
@@ -69,6 +71,7 @@ impl Db {
              CREATE TABLE IF NOT EXISTS tasks (
                  session_id     TEXT PRIMARY KEY,
                  project        TEXT NOT NULL REFERENCES projects(name),
+                 kind           TEXT NOT NULL DEFAULT 'feature',
                  phase          TEXT NOT NULL,
                  model_override INTEGER NOT NULL DEFAULT 0,
                  created_at     INTEGER NOT NULL,
@@ -88,6 +91,11 @@ impl Db {
                  updated_at  INTEGER NOT NULL
              );",
         )?;
+        // Backwards-compatible migration for DBs created before `kind` existed.
+        let _ = self.conn.execute(
+            "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'",
+            [],
+        );
         self.ensure_project("default")?;
         Ok(())
     }
@@ -126,19 +134,21 @@ impl Db {
     pub fn load_tasks(&self) -> HashMap<String, TaskRecord> {
         let mut out = HashMap::new();
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT session_id, project, phase, model_override, created_at, updated_at FROM tasks",
+            "SELECT session_id, project, kind, phase, model_override, created_at, updated_at FROM tasks",
         ) else {
             return out;
         };
         let Ok(rows) = stmt.query_map([], |r| {
-            let phase_str: String = r.get(2)?;
+            let kind_str: String = r.get(2)?;
+            let phase_str: String = r.get(3)?;
             Ok(TaskRecord {
                 session_id: r.get(0)?,
                 project: r.get(1)?,
+                kind: IngestKind::parse(&kind_str).unwrap_or(IngestKind::Feature),
                 phase: Phase::parse(&phase_str).unwrap_or(Phase::Plan),
-                model_override: r.get::<_, i64>(3)? != 0,
-                created_at: r.get::<_, i64>(4)? as u64,
-                updated_at: r.get::<_, i64>(5)? as u64,
+                model_override: r.get::<_, i64>(4)? != 0,
+                created_at: r.get::<_, i64>(5)? as u64,
+                updated_at: r.get::<_, i64>(6)? as u64,
             })
         }) else {
             return out;
@@ -154,6 +164,7 @@ impl Db {
         &mut self,
         session_id: &str,
         project: &str,
+        kind: IngestKind,
         phase: Phase,
         model: Option<&str>,
     ) -> rusqlite::Result<TaskRecord> {
@@ -161,9 +172,9 @@ impl Db {
         let now = session::unix_now() as i64;
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO tasks (session_id, project, phase, model_override, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, ?4, ?4)",
-            params![session_id, proj, phase.as_str(), now],
+            "INSERT OR REPLACE INTO tasks (session_id, project, kind, phase, model_override, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
+            params![session_id, proj, kind.as_str(), phase.as_str(), now],
         )?;
         tx.execute(
             "INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at)
@@ -174,6 +185,7 @@ impl Db {
         Ok(TaskRecord {
             session_id: session_id.to_string(),
             project: proj,
+            kind,
             phase,
             model_override: false,
             created_at: now as u64,
@@ -295,8 +307,9 @@ mod tests {
         db.ensure_project("gpu-manager").unwrap();
         assert_eq!(db.list_projects(), vec!["default", "gpu-manager"]);
 
-        let rec = db.create_task("s1", "default", Phase::Plan, Some("claude (opus)")).unwrap();
+        let rec = db.create_task("s1", "default", IngestKind::Feature, Phase::Plan, Some("claude (opus)")).unwrap();
         assert_eq!(rec.project, "default");
+        assert_eq!(rec.kind, IngestKind::Feature);
         assert_eq!(rec.phase, Phase::Plan);
         assert!(!rec.model_override);
 

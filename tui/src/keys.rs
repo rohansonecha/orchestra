@@ -364,6 +364,10 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
 
     match key.code {
         KeyCode::Esc => app.clear_input(),
+        KeyCode::BackTab => {
+            app.ingest_mode = app.ingest_mode.next();
+            app.status_message = format!("Ingest mode: {} (Shift+Tab to cycle)", app.ingest_mode.label());
+        }
         KeyCode::Tab => {
             app.mode = ViewMode::Agent;
             app.clear_input();
@@ -494,6 +498,10 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
     }
     match key.code {
         KeyCode::Esc => app.clear_input(),
+        KeyCode::BackTab => {
+            app.ingest_mode = app.ingest_mode.next();
+            app.status_message = format!("Ingest mode: {} (Shift+Tab to cycle)", app.ingest_mode.label());
+        }
         KeyCode::Tab => {
             app.mode = ViewMode::Kanban;
             app.clear_input();
