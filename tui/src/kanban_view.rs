@@ -602,7 +602,8 @@ fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>)
             let lead_spaces = " ".repeat(indent + 1);
             let cont_spaces = " ".repeat(indent + 3);
             let avail = inner_w.saturating_sub(indent + 3).max(1);
-            for (li, chunk) in wrap_text(item, avail).into_iter().enumerate() {
+            let styled = parse_inline_md(item);
+            for (li, line_spans) in wrap_spans(&styled, avail).into_iter().enumerate() {
                 let mut spans = if li == 0 {
                     vec![
                         Span::raw(lead_spaces.clone()),
@@ -611,18 +612,77 @@ fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>)
                 } else {
                     vec![Span::raw(cont_spaces.clone())]
                 };
-                spans.extend(parse_inline_md(&chunk));
+                spans.extend(line_spans);
                 out.push(Line::from(spans));
             }
             continue;
         }
-        // Normal paragraph line with inline **bold** and `code`.
-        for chunk in wrap_text(trimmed, inner_w) {
+        // Normal paragraph line: parse inline **bold** / `code` BEFORE wrapping
+        // so formatting that spans a line break stays styled on both lines.
+        let styled = parse_inline_md(trimmed);
+        for line_spans in wrap_spans(&styled, inner_w) {
             let mut spans = vec![Span::raw(" ")];
-            spans.extend(parse_inline_md(&chunk));
+            spans.extend(line_spans);
             out.push(Line::from(spans));
         }
     }
+}
+
+/// Word-wrap styled `Span`s to `max_w` display columns, preserving each span's style.
+fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> {
+    if max_w == 0 {
+        return vec![Vec::new()];
+    }
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+    let mut cur_line: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    let push_styled = |line: &mut Vec<Span<'static>>, style: Style, piece: &str| {
+        if piece.is_empty() {
+            return;
+        }
+        if let Some(last) = line.last_mut() {
+            if last.style == style {
+                last.content.to_mut().push_str(piece);
+                return;
+            }
+        }
+        line.push(Span::styled(piece.to_string(), style));
+    };
+
+    for sp in spans {
+        let style = sp.style;
+        for word in sp.content.split_inclusive(' ') {
+            let ww = word.chars().count();
+            if cur_w > 0 && cur_w + ww > max_w {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
+            if ww > max_w {
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    if cur_w >= max_w {
+                        push_styled(&mut cur_line, style, &chunk);
+                        chunk.clear();
+                        lines.push(std::mem::take(&mut cur_line));
+                        cur_w = 0;
+                    }
+                    chunk.push(ch);
+                    cur_w += 1;
+                }
+                push_styled(&mut cur_line, style, &chunk);
+            } else {
+                let trimmed_lead = if cur_w == 0 { word.trim_start_matches(' ') } else { word };
+                let tw = trimmed_lead.chars().count();
+                push_styled(&mut cur_line, style, trimmed_lead);
+                cur_w += tw;
+            }
+        }
+    }
+    if !cur_line.is_empty() || lines.is_empty() {
+        lines.push(cur_line);
+    }
+    lines
 }
 
 /// Parse inline `**bold**` and `` `code` `` into styled `Span`s.
@@ -866,6 +926,19 @@ mod tests {
         let combined: String = spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(combined, "Fix mutex in auth.rs now");
         assert!(spans.len() >= 4);
+    }
+
+    #[test]
+    fn bold_spanning_line_wrap_stays_bold_without_literal_asterisks() {
+        let mut out = Vec::new();
+        render_markdown_block("Check **this very long bold phrase** carefully", 20, &mut out);
+        let rendered: String = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!rendered.contains("**"), "literal ** leaked: {rendered}");
+        assert!(out.len() >= 2);
     }
 
     #[test]
