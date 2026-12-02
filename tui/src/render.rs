@@ -46,7 +46,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline"),
-                    ("ctrl+← / ctrl+→", "move task to prev / next phase"),
+                    ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "override model for selected task"),
                     ("M / ctrl+m", "set default model for focused phase"),
                     ("ctrl+f", "fork task to another agent or model"),
@@ -438,7 +438,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · ctrl+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
+        "↑↓←→ nav · Enter open · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {

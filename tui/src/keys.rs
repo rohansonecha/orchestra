@@ -255,6 +255,23 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
     }
     let empty = app.input.is_empty();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    // Option+← / Option+→ (including macOS Meta+b / Meta+f) moves the
+    // selected task between phases when not editing a prompt.
+    if empty && alt {
+        match key.code {
+            KeyCode::Left | KeyCode::Char('b') => {
+                app.kanban_move_task_phase(-1);
+                return false;
+            }
+            KeyCode::Right | KeyCode::Char('f') => {
+                app.kanban_move_task_phase(1);
+                return false;
+            }
+            _ => {}
+        }
+    }
 
     if ctrl {
         if key.code != KeyCode::Char('x') {
@@ -262,14 +279,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
         }
         match key.code {
             KeyCode::Char('c') => return true,
-            KeyCode::Left => {
-                app.kanban_move_task_phase(-1);
-                return false;
-            }
-            KeyCode::Right => {
-                app.kanban_move_task_phase(1);
-                return false;
-            }
             KeyCode::Char('s') => {
                 app.open_switch_picker();
                 return false;
