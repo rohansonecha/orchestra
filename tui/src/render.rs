@@ -444,7 +444,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else if status == Status::Starting {
             Some("Starting…".into())
         } else if status == Status::Waiting {
-            Some("Needs input: open the session to answer".into())
+            Some("Needs input: press Enter to answer".into())
         } else {
             None
         };

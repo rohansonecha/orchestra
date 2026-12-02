@@ -62,7 +62,18 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     match key.code {
         KeyCode::Esc => app.cancel_rhs_reply(),
         KeyCode::Char('c') if ctrl => return true,
-        KeyCode::Enter => app.send_rhs_reply(),
+        KeyCode::Enter => {
+            // Nothing typed: open the session, as Enter does from the
+            // bottom box (e.g. to answer a question the agent is showing).
+            if app.rhs_input.trim().is_empty() {
+                if let Some(idx) = app.kanban_selected() {
+                    app.cancel_rhs_reply();
+                    open_session_idx(app, idx);
+                }
+            } else {
+                app.send_rhs_reply();
+            }
+        }
         KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_add(8),
         KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_sub(8),
         _ => {
