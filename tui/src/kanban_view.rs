@@ -672,24 +672,30 @@ fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> 
     lines
 }
 
-/// Parse inline `**bold**`, `` `code` ``, and nested `` **`bold code`** `` into styled `Span`s.
+/// Parse inline `**bold**`, `*italic*`, `` `code` ``, and nested `` **`bold code`** `` into styled `Span`s.
 fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
     let mut bold = false;
+    let mut italic = false;
     let mut buf = String::new();
 
-    let style_for = |is_bold: bool, is_code: bool| -> Style {
-        if is_code && is_bold {
-            Style::default().fg(accent()).add_modifier(Modifier::BOLD)
-        } else if is_code {
+    let style_for = |is_bold: bool, is_italic: bool, is_code: bool| -> Style {
+        let mut st = if is_code {
             Style::default().fg(accent())
         } else if is_bold {
-            Style::default().fg(bright()).add_modifier(Modifier::BOLD)
+            Style::default().fg(bright())
         } else {
             Style::default().fg(text())
+        };
+        if is_bold {
+            st = st.add_modifier(Modifier::BOLD);
         }
+        if is_italic {
+            st = st.add_modifier(Modifier::ITALIC);
+        }
+        st
     };
 
     let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>, st: Style| {
@@ -702,7 +708,6 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
         // Inline code: one or more backticks (`code` or ``code``)
         if chars[i] == '`' {
             let ticks = chars[i..].iter().take_while(|&&c| c == '`').count();
-            // Look for a matching run of `ticks` backticks.
             let mut j = i + ticks;
             let mut found = None;
             while j + ticks <= chars.len() {
@@ -715,11 +720,11 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
                 j += 1;
             }
             if let Some(end) = found {
-                flush(&mut buf, &mut spans, style_for(bold, false));
+                flush(&mut buf, &mut spans, style_for(bold, italic, false));
                 let code: String = chars[i + ticks..end].iter().collect();
                 let code = code.trim();
                 if !code.is_empty() {
-                    spans.push(Span::styled(code.to_string(), style_for(bold, true)));
+                    spans.push(Span::styled(code.to_string(), style_for(bold, italic, true)));
                 }
                 i = end + ticks;
                 continue;
@@ -728,21 +733,42 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
         // Bold toggle: ** (only open if a closing ** exists later on the line)
         if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
             if bold {
-                flush(&mut buf, &mut spans, style_for(true, false));
+                flush(&mut buf, &mut spans, style_for(true, italic, false));
                 bold = false;
                 i += 2;
                 continue;
             } else if (i + 2..chars.len().saturating_sub(1)).any(|j| chars[j] == '*' && chars[j + 1] == '*') {
-                flush(&mut buf, &mut spans, style_for(false, false));
+                flush(&mut buf, &mut spans, style_for(false, italic, false));
                 bold = true;
                 i += 2;
                 continue;
             }
         }
+        // Italic toggle: single * (not surrounded by spaces, so `a * b` stays literal)
+        if chars[i] == '*' && (i + 1 >= chars.len() || chars[i + 1] != '*') {
+            if italic && i > 0 && !chars[i - 1].is_whitespace() {
+                flush(&mut buf, &mut spans, style_for(bold, true, false));
+                italic = false;
+                i += 1;
+                continue;
+            } else if !italic && i + 1 < chars.len() && !chars[i + 1].is_whitespace() {
+                let has_close = (i + 1..chars.len()).any(|j| {
+                    chars[j] == '*'
+                        && !chars[j - 1].is_whitespace()
+                        && (j + 1 >= chars.len() || chars[j + 1] != '*')
+                });
+                if has_close {
+                    flush(&mut buf, &mut spans, style_for(bold, false, false));
+                    italic = true;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
         buf.push(chars[i]);
         i += 1;
     }
-    flush(&mut buf, &mut spans, style_for(bold, false));
+    flush(&mut buf, &mut spans, style_for(bold, italic, false));
     spans
 }
 
@@ -976,6 +1002,11 @@ mod tests {
         assert!(!rendered.contains("**"), "** leaked: {rendered}");
         assert!(rendered.contains("Fix foo bug"));
         assert!(rendered.contains("bar_baz"));
+
+        // Single-asterisk italics stripped while `a * b` math stays intact.
+        let it_spans = parse_inline_md("for *any* value of a * b");
+        let it_text: String = it_spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(it_text, "for any value of a * b");
     }
 
     #[test]
