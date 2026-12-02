@@ -319,7 +319,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         placeholder: if renaming {
             "new name".into()
         } else {
-            "paste a PR, bug, question, or feature… (/feature /review /bug /qq to force)".into()
+            "Let's get back to work then!".into()
         },
         footer,
         footer_is_status,
@@ -453,13 +453,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         None => tilde(&app.launch_dir),
     };
     let qq_count = app.sessions.iter().filter(|s| !app.is_task(s)).count();
-    let active_proj_label = app.kanban_project.as_deref().unwrap_or("default");
     let placeholder = match app.input_mode {
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
-        InputMode::Dispatch | InputMode::RhsReply => format!(
-            "paste a PR, bug, question, or feature ({active_proj_label} · /feature /review /bug /qq to force)"
-        ),
+        InputMode::Dispatch | InputMode::RhsReply => "Let's get back to work then!".into(),
     };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
