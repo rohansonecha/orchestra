@@ -91,9 +91,14 @@ impl Db {
                  updated_at  INTEGER NOT NULL
              );",
         )?;
-        // Backwards-compatible migration for DBs created before `kind` existed.
+        // Backwards-compatible migration for DBs created before `kind` existed
+        // or before `investigate` became its own Kanban column.
         let _ = self.conn.execute(
             "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'",
+            [],
+        );
+        let _ = self.conn.execute(
+            "UPDATE tasks SET phase = 'investigate' WHERE kind IN ('bug', 'qq') AND phase = 'plan'",
             [],
         );
         self.ensure_project("default")?;

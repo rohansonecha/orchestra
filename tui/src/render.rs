@@ -57,7 +57,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("PgUp / PgDn", "scroll conversation preview"),
                     ("ctrl+r / ctrl+x×2", "rename / delete task"),
                     ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
-                    ("tab", "switch to Investigate (Bugs & QQs)"),
+                    ("tab", "switch to Sessions list"),
                     ("ctrl+c", "quit"),
                 ]
             } else {
@@ -266,7 +266,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     };
     let groups = vec![
         own_group(GroupKey::Pinned, "Pinned", pinned_rows, n_pinned),
-        own_group(GroupKey::Sessions, "Investigate", session_rows, n_unpinned),
+        own_group(GroupKey::Sessions, "Sessions", session_rows, n_unpinned),
         external_group(Backend::Claude, "Claude Code"),
         external_group(Backend::Codex, "Codex"),
         external_group(Backend::Pi, "pi"),
@@ -309,7 +309,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         Vec::new()
     };
     agent_view::ViewModel {
-        title: format!("investigate  {title}"),
+        title,
         subtitle: format!("{n_working} working · {n_ready} ready{stopped} · {place}"),
         hint: format!("enter opens · ctrl+s switches · tab → kanban ({task_count} items) · ? for shortcuts"),
         groups,
@@ -399,6 +399,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
 
     let columns = [
+        make_col(Phase::Investigate),
         make_col(Phase::Plan),
         make_col(Phase::Implementation),
         make_col(Phase::Testing),

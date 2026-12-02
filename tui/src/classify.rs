@@ -53,12 +53,6 @@ impl IngestKind {
             _ => None,
         }
     }
-
-    /// True if this item lives on the Kanban board (Features & Reviews);
-    /// false if it lives in the Investigate view (Bugs & QQs).
-    pub fn is_kanban(self) -> bool {
-        matches!(self, Self::Feature | Self::Review)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +142,9 @@ pub fn parse_response(body: &str, active_project: Option<&str>, fallback_phase: 
 
     let phase = if kind == IngestKind::Review {
         Phase::Review
-    } else if kind == IngestKind::Feature {
+    } else if matches!(kind, IngestKind::Bug | IngestKind::Qq) {
+        Phase::Investigate
+    } else {
         let phase_ans = answers.get("phase");
         let conf = phase_ans.and_then(|a| a.get("confidence")).and_then(Value::as_f64).unwrap_or(0.0);
         if conf >= 0.6 {
@@ -160,8 +156,6 @@ pub fn parse_response(body: &str, active_project: Option<&str>, fallback_phase: 
         } else {
             fallback_phase
         }
-    } else {
-        Phase::Plan
     };
 
     let project = if let Some(p) = active_project {

@@ -49,10 +49,11 @@ impl Backend {
     }
 }
 
-/// Kanban phase for a project task.
+/// Kanban phase for a project item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Phase {
+    Investigate,
     Plan,
     Implementation,
     Testing,
@@ -60,10 +61,17 @@ pub enum Phase {
 }
 
 impl Phase {
-    pub const ALL: [Phase; 4] = [Phase::Plan, Phase::Implementation, Phase::Testing, Phase::Review];
+    pub const ALL: [Phase; 5] = [
+        Phase::Investigate,
+        Phase::Plan,
+        Phase::Implementation,
+        Phase::Testing,
+        Phase::Review,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Investigate => "investigate",
             Self::Plan => "plan",
             Self::Implementation => "implementation",
             Self::Testing => "testing",
@@ -73,6 +81,7 @@ impl Phase {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Investigate => "Investigate",
             Self::Plan => "Plan",
             Self::Implementation => "Implementation",
             Self::Testing => "Testing",
@@ -82,10 +91,11 @@ impl Phase {
 
     pub fn index(self) -> usize {
         match self {
-            Self::Plan => 0,
-            Self::Implementation => 1,
-            Self::Testing => 2,
-            Self::Review => 3,
+            Self::Investigate => 0,
+            Self::Plan => 1,
+            Self::Implementation => 2,
+            Self::Testing => 3,
+            Self::Review => 4,
         }
     }
 
@@ -103,6 +113,7 @@ impl Phase {
 
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "investigate" | "investigation" | "triage" => Some(Self::Investigate),
             "plan" | "planning" => Some(Self::Plan),
             "impl" | "implementation" | "implement" => Some(Self::Implementation),
             "test" | "testing" => Some(Self::Testing),
@@ -1092,12 +1103,15 @@ mod tests {
 
     #[test]
     fn phase_transitions_and_parsing() {
+        assert_eq!(Phase::Investigate.prev(), None);
+        assert_eq!(Phase::Investigate.next(), Some(Phase::Plan));
         assert_eq!(Phase::Plan.next(), Some(Phase::Implementation));
-        assert_eq!(Phase::Plan.prev(), None);
+        assert_eq!(Phase::Plan.prev(), Some(Phase::Investigate));
         assert_eq!(Phase::Review.next(), None);
         assert_eq!(Phase::Review.prev(), Some(Phase::Testing));
         assert_eq!(Phase::parse("impl"), Some(Phase::Implementation));
         assert_eq!(Phase::parse("Planning"), Some(Phase::Plan));
+        assert_eq!(Phase::parse("investigate"), Some(Phase::Investigate));
     }
 
     #[test]

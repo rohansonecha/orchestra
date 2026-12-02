@@ -70,8 +70,8 @@ pub struct KanbanViewModel {
     pub projects: Vec<String>,
     /// Active project filter: `None` = All projects, `Some(name)` = one project.
     pub active_project: Option<String>,
-    /// Four columns in `Phase::ALL` order.
-    pub columns: [Column; 4],
+    /// Five columns in `Phase::ALL` order (Investigate, Plan, Implementation, Testing, Review).
+    pub columns: [Column; 5],
     pub selected_phase: Phase,
     pub selected_index: usize,
     /// RHS pane width as a percentage of total width (20..=75).
@@ -113,7 +113,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let mut y = area.y;
 
     // Row 0: title bar + Tab hint on right.
-    let tab_hint = format!("Tab → Investigate ({}) ", vm.qq_count);
+    let tab_hint = format!("Tab → Sessions ({}) ", vm.qq_count);
     let left_title = format!(" orchestra · kanban  {}", vm.repo_label);
     let pad_len = w.saturating_sub(left_title.chars().count() + tab_hint.chars().count());
     let header_line = Line::from(vec![
@@ -262,9 +262,10 @@ fn render_board(
     if area.width < 12 || area.height < 3 {
         return;
     }
-    let usable_w = area.width.saturating_sub(3);
-    let base_w = usable_w / 4;
-    let rem = usable_w % 4;
+    let n_cols = vm.columns.len() as u16;
+    let usable_w = area.width.saturating_sub(n_cols.saturating_sub(1));
+    let base_w = usable_w / n_cols;
+    let rem = usable_w % n_cols;
     let mut cx = area.x;
     for (ci, col) in vm.columns.iter().enumerate() {
         let col_w = base_w + if (ci as u16) < rem { 1 } else { 0 };
@@ -272,7 +273,7 @@ fn render_board(
         let is_active_col = col.phase == vm.selected_phase;
         render_column(buf, col_rect, col, is_active_col, vm, card_hits);
         cx += col_w;
-        if ci < 3 && cx < area.right() {
+        if ci + 1 < vm.columns.len() && cx < area.right() {
             for dy in area.y..area.bottom() {
                 Paragraph::new(Span::styled("│", Style::default().fg(dim())))
                     .render(Rect::new(cx, dy, 1, 1), buf);
@@ -895,6 +896,7 @@ mod tests {
             projects: vec!["default".into(), "gpu-manager".into()],
             active_project: Some("default".into()),
             columns: [
+                mk(Phase::Investigate, Vec::new()),
                 mk(
                     Phase::Plan,
                     vec![TaskCard {

@@ -229,8 +229,8 @@ pub(crate) struct App {
     pub(crate) kanban_project: Option<String>,
     /// Currently focused phase column in Kanban.
     pub(crate) kanban_phase: Phase,
-    /// Selected card index within each of the 4 phase columns.
-    pub(crate) kanban_col_sel: [usize; 4],
+    /// Selected card index within each of the 5 phase columns.
+    pub(crate) kanban_col_sel: [usize; 5],
     /// Last rendered Kanban layout for mouse click / divider drag hit-testing.
     pub(crate) kanban_layout: KanbanLayout,
     pub(crate) dragging_divider: bool,
@@ -298,7 +298,7 @@ impl App {
             projects,
             kanban_project: None,
             kanban_phase: Phase::Plan,
-            kanban_col_sel: [0; 4],
+            kanban_col_sel: [0; 5],
             kanban_layout: KanbanLayout::default(),
             dragging_divider: false,
             preview_cache: HashMap::new(),
@@ -320,10 +320,9 @@ impl App {
         app
     }
 
-    /// True when this session belongs on the Kanban board (Feature or Review).
-    /// Bugs, QQs, and legacy ad-hoc sessions live in the Investigate view.
+    /// True when this session is tracked on the Kanban board.
     pub(crate) fn is_task(&self, s: &Session) -> bool {
-        self.tasks.get(&s.id).is_some_and(|t| t.kind.is_kanban())
+        self.tasks.contains_key(&s.id)
     }
 
     pub(crate) fn task_of(&self, s: &Session) -> Option<&TaskRecord> {
@@ -338,7 +337,7 @@ impl App {
         })
     }
 
-    /// Indices into `self.sessions` for Kanban items (Features & Reviews) in `phase`
+    /// Indices into `self.sessions` for Kanban items in `phase`
     /// matching the active project filter.
     pub(crate) fn kanban_column_indices(&self, phase: Phase) -> Vec<usize> {
         self.sessions
@@ -346,7 +345,7 @@ impl App {
             .enumerate()
             .filter_map(|(i, s)| {
                 let t = self.tasks.get(&s.id)?;
-                if !t.kind.is_kanban() || t.phase != phase {
+                if t.phase != phase {
                     return None;
                 }
                 if let Some(proj) = &self.kanban_project {
@@ -371,7 +370,7 @@ impl App {
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         let cur = self.kanban_phase.index() as isize;
-        let next = (cur + delta).clamp(0, 3) as usize;
+        let next = (cur + delta).clamp(0, (Phase::ALL.len() - 1) as isize) as usize;
         if next != self.kanban_phase.index() {
             self.kanban_phase = Phase::from_index(next);
             let len = self.kanban_column_indices(self.kanban_phase).len();
@@ -496,7 +495,7 @@ impl App {
             Ok(p) => {
                 self.projects = self.db.list_projects();
                 self.kanban_project = Some(p.clone());
-                self.kanban_col_sel = [0; 4];
+                self.kanban_col_sel = [0; 5];
                 self.preview_scroll = 0;
                 self.status_message = format!("Project '{p}' ready");
             }
@@ -526,11 +525,14 @@ impl App {
             });
         } else {
             let proj = active_proj.unwrap_or_else(|| "default".to_string());
-            if self.mode == ViewMode::Kanban {
-                self.route_ingested(prompt, IngestKind::Feature, fallback_phase, &proj, None);
+            let kind = if fallback_phase == Phase::Investigate {
+                IngestKind::Qq
+            } else if fallback_phase == Phase::Review {
+                IngestKind::Review
             } else {
-                self.route_ingested(prompt, IngestKind::Qq, Phase::Plan, &proj, None);
-            }
+                IngestKind::Feature
+            };
+            self.route_ingested(prompt, kind, fallback_phase, &proj, None);
         }
     }
 
@@ -542,20 +544,15 @@ impl App {
                 }
                 Err(e) => {
                     let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
-                    let (kind, phase) = if self.mode == ViewMode::Kanban {
-                        (IngestKind::Feature, self.kanban_phase)
-                    } else {
-                        (IngestKind::Qq, Phase::Plan)
-                    };
-                    self.route_ingested(&done.prompt, kind, phase, &proj, None);
+                    self.route_ingested(&done.prompt, IngestKind::Feature, self.kanban_phase, &proj, None);
                     self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
                 }
             }
         }
     }
 
-    /// Create and route an ingested prompt to Kanban (Feature / Review) or
-    /// Investigate (Bug / QQ), recording its kind, project, and phase in SQLite.
+    /// Create and route an ingested prompt onto the Kanban board (Investigate for
+    /// Bugs & QQs, Plan/Impl/Test/Review for Features & Reviews).
     pub(crate) fn route_ingested(
         &mut self,
         prompt: &str,
@@ -564,14 +561,7 @@ impl App {
         project: &str,
         confidence: Option<f64>,
     ) {
-        let target = if kind.is_kanban() {
-            self.phase_target(phase)
-        } else {
-            switch::Target {
-                backend: self.config.default_backend,
-                model: self.config.model_for(self.config.default_backend),
-            }
-        };
+        let target = self.phase_target(phase);
         let name = session::generate_name(prompt);
         let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
         sess.model = target.model.clone();
@@ -628,30 +618,20 @@ impl App {
         self.clear_input();
         self.activity_scanned = None;
 
-        if kind.is_kanban() {
-            self.mode = ViewMode::Kanban;
-            self.kanban_phase = phase;
-            let col = self.kanban_column_indices(phase);
-            if let Some(pos) = col.iter().position(|&i| i == new_idx) {
-                self.kanban_col_sel[phase.index()] = pos;
-            }
-            self.preview_scroll = 0;
-        } else {
-            self.mode = ViewMode::Agent;
-            self.select_session(new_idx);
+        self.mode = ViewMode::Kanban;
+        self.kanban_phase = phase;
+        let col = self.kanban_column_indices(phase);
+        if let Some(pos) = col.iter().position(|&i| i == new_idx) {
+            self.kanban_col_sel[phase.index()] = pos;
         }
+        self.preview_scroll = 0;
 
         let snap_tag = match confidence {
             Some(c) => format!("Snap → {} ({:.0}%) · ", kind.label(), c * 100.0),
             None => format!("{} · ", kind.label()),
         };
-        let dest = if kind.is_kanban() {
-            format!("{project} · {}", phase.label())
-        } else {
-            format!("Investigate · {project}")
-        };
         let warn = if warnings.is_empty() { String::new() } else { format!(" — {}", warnings.join("; ")) };
-        self.status_message = format!("{snap_tag}{dest} [{label}]{warn}");
+        self.status_message = format!("{snap_tag}{project} · {} [{label}]{warn}", phase.label());
     }
 
     pub(crate) fn finish_titles(&mut self) {
@@ -1172,8 +1152,8 @@ impl App {
                 match name {
                     "feature" => self.route_ingested(args.trim(), IngestKind::Feature, self.kanban_phase, &proj, None),
                     "review" => self.route_ingested(args.trim(), IngestKind::Review, Phase::Review, &proj, None),
-                    "bug" => self.route_ingested(args.trim(), IngestKind::Bug, Phase::Plan, &proj, None),
-                    "qq" => self.route_ingested(args.trim(), IngestKind::Qq, Phase::Plan, &proj, None),
+                    "bug" => self.route_ingested(args.trim(), IngestKind::Bug, Phase::Investigate, &proj, None),
+                    "qq" => self.route_ingested(args.trim(), IngestKind::Qq, Phase::Investigate, &proj, None),
                     _ => {}
                 }
             }
