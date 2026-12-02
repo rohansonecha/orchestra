@@ -340,14 +340,14 @@ impl App {
 
     /// Sync sessions, tasks, and projects created or updated outside this TUI
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
-    pub(crate) fn sync_external_state(&mut self) {
+    pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
         self.tasks = self.db.load_tasks();
         self.projects = self.db.list_projects();
         self.phase_defaults = Phase::ALL
             .iter()
             .filter_map(|&p| self.db.phase_target(p).map(|t| (p, t)))
             .collect();
-        let on_disk = session::load_sessions();
+        let on_disk = session::load_sessions_with(live);
         for disk in on_disk {
             if self.switching.contains_key(&disk.name) {
                 continue;
@@ -1014,13 +1014,24 @@ impl App {
                 session::save_session(s);
             }
         }
-        let names: Vec<(String, Backend, Option<PathBuf>)> = self
+        let live = session::tmux_sessions();
+        let names: Vec<(String, String, Backend, Option<PathBuf>)> = self
             .sessions
             .iter()
-            .map(|s| (s.name.clone(), s.backend, switch::native_transcript(s)))
+            .map(|s| {
+                let is_live = live.contains_key(&s.name);
+                let path = if !is_live {
+                    self.transcript_paths.get(&s.id).cloned().or_else(|| switch::native_transcript(s))
+                } else {
+                    switch::native_transcript(s)
+                };
+                (s.id.clone(), s.name.clone(), s.backend, path)
+            })
             .collect();
-        let live = session::tmux_sessions();
-        for (name, backend, path) in names {
+        for (sid, name, backend, path) in names {
+            if let Some(p) = &path {
+                self.transcript_paths.insert(sid, p.clone());
+            }
             let working = live.contains_key(&name) && pane_working(&name);
             let (summary, last_active) = match &path {
                 Some(p) => (

@@ -988,16 +988,20 @@ pub fn session_look(name: &str) {
 }
 
 pub fn load_sessions() -> Vec<Session> {
+    let live = tmux_sessions();
+    load_sessions_with(&live)
+}
+
+/// Load sessions from disk using an already-fetched `tmux_sessions()` map
+/// (zero extra tmux subprocesses).
+pub fn load_sessions_with(live: &HashMap<String, bool>) -> Vec<Session> {
     let mut sessions = Vec::new();
     if let Ok(entries) = std::fs::read_dir(paths::sessions_dir()) {
         for entry in entries.flatten() {
             let path = entry.path().join("state.json");
             if let Ok(content) = std::fs::read_to_string(&path) {
                 if let Ok(mut sess) = serde_json::from_str::<Session>(&content) {
-                    // A session whose tmux session is gone (tmux restarted,
-                    // pod rebooted) is listed as stopped; opening it resumes
-                    // the same conversation (App::resume_session).
-                    sess.state = if tmux_alive(&sess.name) { sess.state } else { SessionState::Completed };
+                    sess.state = if live.contains_key(&sess.name) { sess.state } else { SessionState::Completed };
                     if sess.id.is_empty() {
                         sess.id = uuid::Uuid::new_v4().to_string();
                     }

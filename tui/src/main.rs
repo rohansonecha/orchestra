@@ -263,8 +263,8 @@ fn main() -> anyhow::Result<()> {
         // from a session — not on every keystroke, which made typing lag.
         if returned || last_refresh.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
             health::phase(health::REFRESH);
-            app.sync_external_state();
             let live = session::tmux_sessions();
+            app.sync_external_state(&live);
             for sess in &mut app.sessions {
                 sess.refresh_state(&live);
             }
