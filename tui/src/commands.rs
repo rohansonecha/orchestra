@@ -64,14 +64,24 @@ pub fn review_prompt(target: &str) -> String {
 
 /// Type `text` into a session's agent and submit it.
 pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
-    let ok = Command::new("tmux").args(["send-keys", "-t", name, "-l", text]).status().map(|s| s.success());
+    let ok = Command::new("tmux")
+        .args(["send-keys", "-t", name, "-l", text])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success());
     if !ok.unwrap_or(false) {
         return Err(format!("could not type into {name}"));
     }
     // A short pause so the agent's input box has taken the paste before
     // Enter arrives (some agents treat a fast Enter as part of a paste).
     std::thread::sleep(std::time::Duration::from_millis(300));
-    Command::new("tmux").args(["send-keys", "-t", name, "Enter"]).status().map_err(|e| e.to_string())?;
+    Command::new("tmux")
+        .args(["send-keys", "-t", name, "Enter"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -113,7 +123,7 @@ pub fn loop_tmux_name(session: &str) -> String {
 /// and types the prompt only when the agent is idle.
 pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> {
     let runner = loop_tmux_name(session);
-    let _ = Command::new("tmux").args(["kill-session", "-t", &runner]).status();
+    let _ = Command::new("tmux").args(["kill-session", "-t", &runner]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     let bin = sq(&crate::session::orchestra_bin());
     let script = format!(
         "while tmux has-session -t {s} 2>/dev/null; do sleep {secs}; \

@@ -1078,7 +1078,7 @@ impl App {
     pub(crate) fn teleport_launch(&mut self, name: &str, plan: teleport::Plan) {
         let Some(i) = self.sessions.iter().position(|s| s.name == name) else { return };
         let sess = &mut self.sessions[i];
-        let _ = Command::new("tmux").args(["kill-session", "-t", name]).status();
+        let _ = Command::new("tmux").args(["kill-session", "-t", name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
         sess.remote = Some(plan.remote.clone());
         sess.state = SessionState::Initializing;
@@ -1104,7 +1104,7 @@ impl App {
         let local = switch::native_transcript(sess).unwrap_or_else(|| sess.pi_session_dir().join("teleported.jsonl"));
         let cmds = teleport::back_commands(sess, &remote, &local).join(" && ");
         let name = sess.name.clone();
-        let _ = Command::new("tmux").args(["kill-session", "-t", &name]).status();
+        let _ = Command::new("tmux").args(["kill-session", "-t", &name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
         sess.remote = None;
         sess.origin = Origin::Resumed;
@@ -1399,7 +1399,7 @@ impl App {
     /// as Stopped; Enter resumes the same conversation.
     pub(crate) fn suspend_session(&mut self, idx: usize) -> String {
         let s = &mut self.sessions[idx];
-        let _ = Command::new("tmux").args(["kill-session", "-t", &s.name]).status();
+        let _ = Command::new("tmux").args(["kill-session", "-t", &s.name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", s.name)));
         s.state = SessionState::Completed;
         self.last_used.remove(&s.name);
@@ -1498,7 +1498,7 @@ impl App {
                     let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { continue };
                     self.sessions[idx] = done.session;
                     let sess = &mut self.sessions[idx];
-                    let _ = Command::new("tmux").args(["kill-session", "-t", &name]).status();
+                    let _ = Command::new("tmux").args(["kill-session", "-t", &name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
                     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
                     sess.state = SessionState::Initializing;
                     self.status_message = match session::spawn(sess) {
@@ -1912,6 +1912,8 @@ impl App {
         // 1. Kill the tmux session.
         let kill = Command::new("tmux")
             .args(["kill-session", "-t", name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status();
         match kill {
             Ok(s) if s.success() => logs.push(format!("tmux '{name}' killed")),
