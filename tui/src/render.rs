@@ -47,6 +47,9 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
+                    ("F", "focus view: conversation left, documents right; esc back"),
+                    ("< > / tab in reply", "next / previous panel tab: orchestrator, workers, plan, impl-plan, test-plan, review"),
+                    ("worker tab", "see the worker's conversation; replies and esc go to that worker; enter opens it"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("M / ctrl+m", "set default model for focused phase"),
@@ -363,22 +366,7 @@ pub(crate) fn ui_agent(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     use agent_view::Status;
 
-    let status_for = |s: &Session| -> Status {
-        let act = app.activity.get(&s.name);
-        if app.switching.contains_key(&s.name) {
-            Status::Starting
-        } else if act.is_some_and(|a| a.working) {
-            Status::Working
-        } else if act.is_some_and(|a| a.waiting) && !matches!(s.state, SessionState::Completed | SessionState::Failed) {
-            Status::Waiting
-        } else {
-            match s.state {
-                SessionState::Initializing => Status::Starting,
-                SessionState::Completed | SessionState::Failed => Status::Stopped,
-                _ => Status::Ready,
-            }
-        }
-    };
+    let status_for = |s: &Session| -> Status { app.status_of(s) };
 
     let short_target = |t: &switch::Target| -> String {
         match &t.model {
@@ -395,20 +383,20 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                 let s = &app.sessions[i];
                 let t = app.task_of(s);
                 let ts = app.activity.get(&s.name).and_then(|a| a.last_active).unwrap_or(s.last_activity);
-                kanban_view::TaskCard {
+                let mut card = kanban_view::TaskCard {
                     title: s.display_title(),
                     status: status_for(s),
                     model: s.tag(),
                     workers: t
                         .map(|r| {
-                            let mut w: Vec<String> = app
-                                .members
-                                .values()
-                                .filter(|m| m.task_id == r.id && m.role != Role::Orchestrator)
-                                .map(|m| m.role.as_str().to_string())
-                                .collect();
-                            w.sort();
-                            w
+                            app.task_sessions(&r.id)
+                                .into_iter()
+                                .filter(|&j| app.role_of(&app.sessions[j]) != Some(Role::Orchestrator))
+                                .map(|j| {
+                                    let role = app.role_of(&app.sessions[j]).map(|r| r.as_str()).unwrap_or("worker");
+                                    (role.to_string(), status_for(&app.sessions[j]))
+                                })
+                                .collect()
                         })
                         .unwrap_or_default(),
                     project: t.map(|r| r.project.clone()).unwrap_or_else(|| "default".into()),
@@ -420,7 +408,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     subtasks: t
                         .map(|r| app.tasks.values().filter(|c| c.parent_id.as_deref() == Some(r.id.as_str())).count())
                         .unwrap_or(0),
-                }
+                };
+                // The card's glyph is the whole task's: busy while any
+                // worker is, asking while any session asks.
+                card.status = kanban_view::task_status(card.status, &card.workers);
+                card
             })
             .collect();
         kanban_view::Column {
@@ -443,33 +435,49 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         .map(|d| (d.as_millis() / 200) as u64)
         .unwrap_or(0);
 
-    let preview = app.kanban_selected().map(|idx| {
+    // The panel's document, read from disk when it changed; a document
+    // other than the last one starts at the top.
+    let view = app.rhs_view();
+    let task_id = app.rhs_task_id();
+    let doc = task_id.as_ref().map(|t| {
+        let spec = &crate::docs::DOCS[view.doc.min(crate::docs::DOCS.len() - 1)];
+        let path = crate::docs::path(t, spec);
+        let text = app.doc_text(&path);
+        kanban_view::DocView {
+            name: spec.file.to_string(),
+            path: tilde(&path),
+            text,
+            missing: format!("{} is written in the {} phase; there is none yet.", spec.file, spec.written_in.label()),
+        }
+    });
+    let owner = task_id.clone().map(|t| (t, view.doc));
+    if owner != app.doc_scroll_owner {
+        app.doc_scroll = 0;
+        app.doc_scroll_owner = owner;
+    }
+
+    let preview = app.rhs_session().map(|idx| {
+        let card = app.rhs_card().unwrap_or(idx);
         let mut lines = app.preview_lines_for(idx);
         // pi / Codex keep queued messages on screen only; read with activity.
-        if let Some(a) = app.activity.get(&app.sessions[idx].name) {
-            lines.extend(a.queued.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
-        }
-        // Replies still being delivered (the agent may be starting).
-        if let Some(list) = app.sending.get(&app.sessions[idx].name) {
-            lines.extend(list.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
-        }
+        // Replies still being delivered (the agent may be starting) come
+        // last. One message can be in two of these lists, or already in the
+        // thread, for a moment: show it once.
+        let extra: Vec<String> = app
+            .activity
+            .get(&app.sessions[idx].name)
+            .map(|a| a.queued.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(app.sending.get(&app.sessions[idx].name).cloned().unwrap_or_default())
+            .collect();
+        kanban_view::add_queued(&mut lines, extra);
         let s = &app.sessions[idx];
         let t = app.task_of(s);
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
         let phase_lbl = t.map(|r| r.phase.label()).unwrap_or("Plan");
-        let status = if app.switching.contains_key(&s.name) {
-            Status::Starting
-        } else if app.activity.get(&s.name).is_some_and(|a| a.working) {
-            Status::Working
-        } else if app.activity.get(&s.name).is_some_and(|a| a.waiting) && !matches!(s.state, SessionState::Completed | SessionState::Failed) {
-            Status::Waiting
-        } else {
-            match s.state {
-                SessionState::Initializing => Status::Starting,
-                SessionState::Completed | SessionState::Failed => Status::Stopped,
-                _ => Status::Ready,
-            }
-        };
+        let role = app.role_of(s).map(|r| r.as_str()).unwrap_or("orchestrator");
+        let status = app.status_of(s);
         let status_label = if let Some(target) = app.switching.get(&s.name) {
             Some(format!("Switching to {target}…"))
         } else if status == Status::Working {
@@ -477,7 +485,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else if status == Status::Starting {
             Some("Starting… replies sent now are delivered once it is ready".into())
         } else if status == Status::Stopped {
-            Some("Stopped (idle agents are stopped to save memory) · reply or Enter restarts it with its conversation".into())
+            Some(crate::session::stopped_label(s.stopped.as_ref(), crate::session::unix_now()))
         } else if status == Status::Waiting {
             Some(if app.input_mode == InputMode::RhsReply {
                 "Needs input: ↑↓ and Enter, or a number, to choose".into()
@@ -487,14 +495,44 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             None
         };
+        // Tabs: the task's sessions (workers numbered when a role repeats),
+        // then its documents.
+        let tab_list = app.rhs_tabs();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        let tabs: Vec<kanban_view::RhsTab> = tab_list
+            .iter()
+            .map(|tab| match *tab {
+                RhsTab::Session(j) => {
+                    let r = app.role_of(&app.sessions[j]).map(|r| r.as_str()).unwrap_or("orchestrator");
+                    let n = seen.entry(r).or_insert(0);
+                    *n += 1;
+                    let label = if *n > 1 { format!("{r} {n}") } else { r.to_string() };
+                    kanban_view::RhsTab { label, status: Some(app.status_of(&app.sessions[j])), exists: true }
+                }
+                RhsTab::Doc(d) => {
+                    let spec = &crate::docs::DOCS[d];
+                    let exists = task_id.as_ref().is_some_and(|t| crate::docs::path(t, spec).exists());
+                    kanban_view::RhsTab { label: spec.key.to_string(), status: None, exists }
+                }
+            })
+            .collect();
+        let session_tab = tab_list.iter().position(|&t| t == RhsTab::Session(idx)).unwrap_or(0);
+        let doc_tab = tab_list.iter().position(|&t| t == RhsTab::Doc(view.doc));
+        let others = if idx == card { String::new() } else { format!(" · task: {}", app.sessions[card].display_title()) };
         kanban_view::TaskPreview {
-            title: s.display_title(),
-            meta: format!("{proj} · {phase_lbl} · {}", s.tag()),
+            title: app.sessions[card].display_title(),
+            meta: format!("{proj} · {phase_lbl} · {role} · {}{others}", s.tag()),
             status,
             status_label,
             tick,
             lines,
             menu: if status == Status::Waiting { app.selected_menu().cloned() } else { None },
+            tabs,
+            session_tab,
+            doc_tab,
+            on_doc: view.on_doc && doc.is_some(),
+            doc: doc.clone(),
+            reply_to: role.to_string(),
         }
     });
 
@@ -514,20 +552,24 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         "rename — enter to save · esc to cancel".into()
     } else if app.input_mode == InputMode::NewProject {
         "new project — enter to create · esc to cancel".into()
+    } else if app.focus_task.is_some() && app.selected_menu().is_none() {
+        let esc = if app.selected_has_queue() { "esc interrupts and sends the queued messages" } else { "esc back to board" };
+        format!("focus — enter sends to the {} · tab / shift+tab next / previous tab · PgUp PgDn scroll · {esc}",
+            app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
         if app.selected_menu().is_some() {
             "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
         } else {
             if app.selected_has_queue() {
-                "replying to task — enter to send · esc interrupts the agent and sends the queued messages".into()
+                "replying — enter to send · tab next tab · esc interrupts the agent and sends the queued messages".into()
             } else {
-                "replying to task — enter to send · esc back to board".into()
+                "replying — enter to send · tab / shift+tab next / previous tab · esc back to board".into()
             }
         }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
+        "↑↓←→ nav · Enter open · F focus · < > tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
@@ -543,6 +585,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         preview,
         preview_scroll: app.preview_scroll,
         rhs_focused: app.input_mode == InputMode::RhsReply,
+        focus: app.focus_task.is_some(),
+        doc_scroll: app.doc_scroll,
         rhs_input: app.rhs_input.replace('\n', "↵"),
         rhs_cursor: app.rhs_cursor,
         overlay: build_overlay(app),
@@ -554,6 +598,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
     let layout = kanban_view::render(f.buffer_mut(), area, &vm);
     f.set_cursor_position(layout.cursor);
+    app.doc_scroll = app.doc_scroll.min(layout.doc_max_scroll);
     app.kanban_layout = layout;
 }
 

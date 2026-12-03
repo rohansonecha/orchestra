@@ -136,6 +136,25 @@ pub enum Origin {
     Forked { from: String },
 }
 
+/// Why orchestra stopped a session's agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StopReason {
+    /// No use for Config::suspend_after (App::suspend_idle).
+    Idle,
+    /// The /suspend command.
+    Command,
+}
+
+/// When and why orchestra stopped a session (App::suspend_session).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    /// Unix seconds.
+    pub at: u64,
+    pub reason: StopReason,
+    pub idle_minutes: u64,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Session {
     pub name: String,
@@ -181,6 +200,9 @@ pub struct Session {
     /// `name`, which is the tmux session, worktree and branch identity.
     #[serde(default)]
     pub title: Option<String>,
+    /// Set when orchestra stopped the agent; cleared on resume.
+    #[serde(default)]
+    pub stopped: Option<Stop>,
 }
 
 /// One stretch of a conversation in one agent's own transcript.
@@ -218,6 +240,7 @@ impl Session {
             segments: Vec::new(),
             remote: None,
             title: None,
+            stopped: None,
         }
     }
 
@@ -1098,6 +1121,49 @@ pub fn save_session(sess: &Session) {
     }
 }
 
+fn local(at: u64) -> chrono::DateTime<chrono::Local> {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now)
+}
+
+/// One suspend.log line: local time, session, reason, idle minutes.
+pub fn stop_log_line(name: &str, stop: &Stop) -> String {
+    let reason = match stop.reason {
+        StopReason::Idle => "idle",
+        StopReason::Command => "/suspend",
+    };
+    format!("{}  session={name}  reason={reason}  idle_minutes={}", local(stop.at).format("%Y-%m-%d %H:%M:%S"), stop.idle_minutes)
+}
+
+/// Append a stop to `<logs_dir>/suspend.log`; errors are ignored.
+pub fn append_stop_log(logs_dir: &std::path::Path, name: &str, stop: &Stop) {
+    use std::io::Write;
+    let _ = std::fs::create_dir_all(logs_dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs_dir.join("suspend.log")) {
+        let _ = writeln!(f, "{}", stop_log_line(name, stop));
+    }
+}
+
+/// Kanban RHS label for a stopped session, in local time.
+pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
+    let Some(stop) = stop else {
+        return "Stopped · reply or Enter restarts it with its conversation".into();
+    };
+    let at = local(stop.at);
+    let when = if at.date_naive() == local(now).date_naive() {
+        format!("at {}", at.format("%H:%M"))
+    } else {
+        format!("{} at {}", at.format("%b %-d"), at.format("%H:%M"))
+    };
+    let by = if stop.reason == StopReason::Command { " by /suspend" } else { "" };
+    let idle = match stop.idle_minutes {
+        0 => String::new(),
+        1 => " after 1 idle minute".into(),
+        n => format!(" after {n} idle minutes"),
+    };
+    format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
+}
+
 pub fn generate_name(prompt: &str) -> String {
     // Take first 3 words, lowercase, replace non-alphanumeric with hyphen.
     let words: Vec<&str> = prompt.split_whitespace().take(3).collect();
@@ -1122,6 +1188,76 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ts(d: u32, h: u32, m: u32, sec: u32) -> u64 {
+        use chrono::TimeZone;
+        chrono::Local.with_ymd_and_hms(2026, 12, d, h, m, sec).unwrap().timestamp() as u64
+    }
+
+    fn stop(reason: StopReason, idle_minutes: u64) -> Stop {
+        Stop { at: ts(3, 10, 40, 12), reason, idle_minutes }
+    }
+
+    #[test]
+    fn session_state_without_stopped_loads() {
+        let mut s = sess(Backend::Pi, "p");
+        s.stopped = Some(stop(StopReason::Idle, 3));
+        let mut v = serde_json::to_value(&s).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("stopped").is_some());
+        let back: Session = serde_json::from_value(v).unwrap();
+        assert_eq!(back.stopped, None);
+    }
+
+    #[test]
+    fn stopped_label_idle_today() {
+        assert_eq!(
+            stopped_label(Some(&stop(StopReason::Idle, 30)), ts(3, 11, 0, 0)),
+            "Stopped at 10:40 after 30 idle minutes · reply or Enter restarts it"
+        );
+    }
+
+    #[test]
+    fn stopped_label_suspend_command() {
+        let now = ts(3, 11, 0, 0);
+        assert_eq!(
+            stopped_label(Some(&stop(StopReason::Command, 5)), now),
+            "Stopped at 10:40 by /suspend after 5 idle minutes · reply or Enter restarts it"
+        );
+        assert_eq!(stopped_label(Some(&stop(StopReason::Command, 0)), now), "Stopped at 10:40 by /suspend · reply or Enter restarts it");
+    }
+
+    #[test]
+    fn stopped_label_one_minute() {
+        assert!(stopped_label(Some(&stop(StopReason::Idle, 1)), ts(3, 11, 0, 0)).contains("after 1 idle minute ·"));
+    }
+
+    #[test]
+    fn stopped_label_earlier_day() {
+        assert!(stopped_label(Some(&stop(StopReason::Idle, 30)), ts(4, 9, 0, 0)).starts_with("Stopped Dec 3 at 10:40 after"));
+    }
+
+    #[test]
+    fn stopped_label_without_record() {
+        assert_eq!(stopped_label(None, ts(3, 11, 0, 0)), "Stopped · reply or Enter restarts it with its conversation");
+    }
+
+    #[test]
+    fn stop_log_line_fields() {
+        assert_eq!(stop_log_line("s1", &stop(StopReason::Idle, 30)), "2026-12-03 10:40:12  session=s1  reason=idle  idle_minutes=30");
+    }
+
+    #[test]
+    fn append_stop_log_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        append_stop_log(&logs, "a", &stop(StopReason::Idle, 30));
+        append_stop_log(&logs, "b", &stop(StopReason::Command, 0));
+        let text = std::fs::read_to_string(logs.join("suspend.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains("session=a  reason=idle"));
+        assert!(lines[1].contains("session=b  reason=/suspend"));
+    }
 
     #[test]
     fn system_prompt_includes_orchestrator_note_only_for_orchestrators() {

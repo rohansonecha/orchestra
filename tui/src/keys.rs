@@ -81,6 +81,9 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
         KeyCode::Tab if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
             app.send_menu_key("Tab");
         }
+        // Tabs of the panel: the task's sessions and documents.
+        KeyCode::Tab => app.cycle_tab(1),
+        KeyCode::BackTab => app.cycle_tab(-1),
         KeyCode::Enter if app.rhs_input.trim().is_empty() && app.selected_menu().is_some() => {
             app.send_menu_key("Enter");
         }
@@ -88,16 +91,19 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
             // Nothing typed: open the session, as Enter does from the
             // bottom box (e.g. to answer a question the agent is showing).
             if app.rhs_input.trim().is_empty() {
-                if let Some(idx) = app.kanban_selected() {
-                    app.cancel_rhs_reply();
+                if let Some(idx) = app.rhs_session() {
+                    // The focus view stays open around the visit.
+                    if app.focus_task.is_none() {
+                        app.cancel_rhs_reply();
+                    }
                     open_session_idx(app, idx);
                 }
             } else {
                 app.send_rhs_reply();
             }
         }
-        KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_add(8),
-        KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_sub(8),
+        KeyCode::PageUp => scroll_panel(app, -8),
+        KeyCode::PageDown => scroll_panel(app, 8),
         // A digit in an empty reply box picks that option in the menu the
         // task is waiting on.
         KeyCode::Char(c @ '1'..='9') if app.rhs_input.is_empty() && app.selected_menu().is_some() => app.answer_menu(c),
@@ -114,6 +120,29 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     false
 }
 
+/// Scroll what the panel shows by `lines` (down is positive): the chosen
+/// document, else the conversation (whose scroll counts up from the bottom).
+pub(crate) fn scroll_panel(app: &mut App, lines: isize) {
+    if matches!(app.active_tab(), Some(RhsTab::Doc(_))) {
+        scroll_doc(app, lines);
+    } else {
+        scroll_convo(app, lines);
+    }
+}
+
+fn scroll_doc(app: &mut App, lines: isize) {
+    app.doc_scroll = (app.doc_scroll as isize + lines).max(0) as usize;
+    app.doc_scroll = app.doc_scroll.min(app.kanban_layout.doc_max_scroll);
+}
+
+fn scroll_convo(app: &mut App, lines: isize) {
+    app.preview_scroll = (app.preview_scroll as isize - lines).max(0) as usize;
+}
+
+fn inside(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
+}
+
 /// Mouse handling (Kanban divider drag-to-resize, card/tab click, RHS focus & scroll).
 pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     if app.mode != ViewMode::Kanban || app.overlay.is_some() {
@@ -123,6 +152,33 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     let col = mouse.column;
     let row = mouse.row;
     let lay = app.kanban_layout.clone();
+
+    // Wheel over the document scrolls it; over the conversation, that.
+    if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+        let down = if mouse.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+        if lay.doc_area.width > 0 && inside(lay.doc_area, col, row) {
+            scroll_doc(app, down);
+            return;
+        }
+        if lay.convo_area.width > 0 && inside(lay.convo_area, col, row) {
+            scroll_convo(app, down);
+            return;
+        }
+    }
+    if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+        if let Some(&(_, i)) = lay.rhs_tabs.iter().find(|(r, _)| inside(*r, col, row)) {
+            let tabs = app.rhs_tabs();
+            if let Some(&t) = tabs.get(i) {
+                app.select_tab(t);
+            }
+            return;
+        }
+        // The focus view has no board: a click anywhere keeps the reply box.
+        if app.focus_task.is_some() {
+            app.input_mode = InputMode::RhsReply;
+            return;
+        }
+    }
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
@@ -374,6 +430,18 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.resize_kanban_rhs(4);
                 return false;
             }
+            KeyCode::Char('F') => {
+                app.open_focus();
+                return false;
+            }
+            KeyCode::Char('<') => {
+                app.cycle_tab(-1);
+                return false;
+            }
+            KeyCode::Char('>') => {
+                app.cycle_tab(1);
+                return false;
+            }
             KeyCode::Char(']') => {
                 app.resize_kanban_rhs(-4);
                 return false;
@@ -422,8 +490,8 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.cursor_pos += 1;
             }
         }
-        KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_add(8),
-        KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_sub(8),
+        KeyCode::PageUp => scroll_panel(app, -8),
+        KeyCode::PageDown => scroll_panel(app, 8),
         KeyCode::Enter => {
             if app.input.trim().is_empty() {
                 if let Some(idx) = app.kanban_selected() {
