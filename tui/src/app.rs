@@ -299,16 +299,45 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new() -> Self {
+        let sessions = session::load_sessions();
+        let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
+        let repo = repo::detect_for_launch(&launch_dir);
+        let db = Db::open_default();
+        let mut app = Self::from_parts(db, sessions, repo, launch_dir, Config::load());
+        app.pi_models_rx = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(config::pi_models_table());
+            });
+            Some(rx)
+        };
+        app.rescan_import();
+        // Start on the first session rather than a group heading.
+        app.sel = app.rows().iter().position(|r| !matches!(r, RowRef::Group(_))).unwrap_or(0);
+        agent_view::set_light(app.config.light());
+        if !app.sessions.is_empty() {
+            app.list_state.select(Some(0));
+        }
+        let saved = crate::view_state::load_from(&crate::view_state::file());
+        app.restore_view(&saved);
+        app.saved_view = app.view_state();
+        app
+    }
+
+    /// Build an App from loaded parts. No disk reads, threads or view restore; App::new adds those.
+    pub(crate) fn from_parts(
+        db: Db,
+        sessions: Vec<Session>,
+        repo: Option<repo::Repo>,
+        launch_dir: std::path::PathBuf,
+        config: Config,
+    ) -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
-        let sessions = session::load_sessions();
-        let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
-        let repo = repo::detect_for_launch(&launch_dir);
-        let db = Db::open_default();
         let tasks = db.load_tasks();
         let members = db.load_members();
         let projects = db.list_projects();
@@ -316,7 +345,7 @@ impl App {
             .iter()
             .filter_map(|&p| db.phase_target(p).map(|t| (p, t)))
             .collect();
-        let mut app = Self {
+        Self {
             sessions,
             list_state: ListState::default(),
             input: String::new(),
@@ -329,7 +358,7 @@ impl App {
             pending_delete: None,
             repo,
             launch_dir,
-            config: Config::load(),
+            config,
             import: ImportState { items: Vec::new(), all_repos: false, scanned: None, pending: None },
             sel: 0,
             activity: HashMap::new(),
@@ -337,13 +366,7 @@ impl App {
             activity_scanned: None,
             overlay: None,
             pi_models: None,
-            pi_models_rx: {
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(config::pi_models_table());
-                });
-                Some(rx)
-            },
+            pi_models_rx: None,
             side_rx: None,
             spawn_tx,
             spawn_rx,
@@ -382,18 +405,7 @@ impl App {
             classify_rx,
             title_tx,
             title_rx,
-        };
-        app.rescan_import();
-        // Start on the first session rather than a group heading.
-        app.sel = app.rows().iter().position(|r| !matches!(r, RowRef::Group(_))).unwrap_or(0);
-        agent_view::set_light(app.config.light());
-        if !app.sessions.is_empty() {
-            app.list_state.select(Some(0));
         }
-        let saved = crate::view_state::load_from(&crate::view_state::file());
-        app.restore_view(&saved);
-        app.saved_view = app.view_state();
-        app
     }
 
     /// Key of a list row that survives restarts and reordering.
@@ -441,17 +453,8 @@ impl App {
         if let Some(ph) = v.phase.as_deref().and_then(Phase::parse) {
             self.kanban_phase = ph;
         }
-        // The task may have moved column since: follow it.
-        let task_idx = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id));
-        if let Some(i) = task_idx {
-            if let Some(t) = self.task_of(&self.sessions[i]) {
-                let phase = t.phase;
-                let col = self.kanban_column_indices(phase);
-                if let Some(pos) = col.iter().position(|&c| c == i) {
-                    self.kanban_phase = phase;
-                    self.kanban_col_sel[phase.index()] = pos;
-                }
-            }
+        if let Some(i) = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id)) {
+            self.select_on_board(i);
         }
         if let Some(key) = &v.row {
             if !self.select_row(key) {
@@ -473,8 +476,7 @@ impl App {
     /// Sync sessions, tasks, and projects created or updated outside this TUI
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
-        self.tasks = self.db.load_tasks();
-        self.members = self.db.load_members();
+        self.reload_tasks();
         self.projects = self.db.list_projects();
         self.phase_defaults = Phase::ALL
             .iter()
@@ -564,6 +566,34 @@ impl App {
         Some(col[idx])
     }
 
+    /// Column and position of session `idx` on the board, if it is a task
+    /// shown under the current project filter.
+    pub(crate) fn board_position(&self, idx: usize) -> Option<(Phase, usize)> {
+        let phase = self.task_of(self.sessions.get(idx)?)?.phase;
+        let pos = self.kanban_column_indices(phase).iter().position(|&i| i == idx)?;
+        Some((phase, pos))
+    }
+
+    /// Select session `idx` on the board, switching column if needed.
+    /// Does nothing when it is not on the board.
+    pub(crate) fn select_on_board(&mut self, idx: usize) {
+        if let Some((phase, pos)) = self.board_position(idx) {
+            self.kanban_phase = phase;
+            self.kanban_col_sel[phase.index()] = pos;
+        }
+    }
+
+    /// Reload tasks and members from the db, keeping the selected card
+    /// selected even if its task changed column outside the TUI.
+    pub(crate) fn reload_tasks(&mut self) {
+        let selected = self.kanban_selected();
+        self.tasks = self.db.load_tasks();
+        self.members = self.db.load_members();
+        if let Some(i) = selected {
+            self.select_on_board(i);
+        }
+    }
+
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         let cur = self.kanban_phase.index() as isize;
         let next = (cur + delta).clamp(0, (Phase::ALL.len() - 1) as isize) as usize;
@@ -614,18 +644,14 @@ impl App {
                 return;
             }
         };
-        self.tasks = self.db.load_tasks();
+        self.reload_tasks();
         if let Some(n) = moved.notice {
             std::thread::spawn(move || {
                 task::send_notice(&n);
             });
         }
         // Follow the task into its new column.
-        self.kanban_phase = to_phase;
-        let new_col = self.kanban_column_indices(to_phase);
-        if let Some(pos) = new_col.iter().position(|&i| i == idx) {
-            self.kanban_col_sel[to_phase.index()] = pos;
-        }
+        self.select_on_board(idx);
         self.preview_scroll = 0;
         self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
     }
@@ -791,8 +817,7 @@ impl App {
             return;
         }
         session::save_session(&sess);
-        self.tasks = self.db.load_tasks();
-        self.members = self.db.load_members();
+        self.reload_tasks();
         self.projects = self.db.list_projects();
         let sess_id_for_title = sess.id.clone();
         let prompt_for_title = prompt.to_string();
@@ -808,11 +833,7 @@ impl App {
         self.activity_scanned = None;
 
         self.mode = ViewMode::Kanban;
-        self.kanban_phase = phase;
-        let col = self.kanban_column_indices(phase);
-        if let Some(pos) = col.iter().position(|&i| i == new_idx) {
-            self.kanban_col_sel[phase.index()] = pos;
-        }
+        self.select_on_board(new_idx);
         self.preview_scroll = 0;
 
         let snap_tag = match confidence {
@@ -1283,8 +1304,7 @@ impl App {
                 Err(e) => format!("Spawn failed: {e}"),
             };
             // Pick up the new session and task now rather than on the next sync.
-            self.tasks = self.db.load_tasks();
-            self.members = self.db.load_members();
+            self.reload_tasks();
             self.activity_scanned = None;
         }
     }
@@ -2065,8 +2085,7 @@ impl App {
                         }
                         .label();
                         if self.db.create_task(&done.session.id, &project, kind, phase, Some(&label)).is_ok() {
-                            self.tasks = self.db.load_tasks();
-                            self.members = self.db.load_members();
+                            self.reload_tasks();
                         }
                     }
                     self.start_session(done.session, format!("{msg}: {summary}"), warnings);
@@ -2568,8 +2587,7 @@ impl App {
             self.preview_cache.remove(&s.id);
         }
         if member.is_some() {
-            self.tasks = self.db.load_tasks();
-            self.members = self.db.load_members();
+            self.reload_tasks();
         }
 
         // 4. Remove from the in-memory session list.
@@ -2990,6 +3008,76 @@ mod tests {
         s.last_activity = 1000;
         s.state = state;
         s
+    }
+
+    /// An App over an in-memory db with sessions a, b, c, each the
+    /// orchestrator of a task in Plan. Returns the app and the task ids.
+    fn board_app() -> (App, Vec<String>) {
+        let mut db = Db::open_in_memory().unwrap();
+        let sessions: Vec<Session> = ["a", "b", "c"].iter().map(|n| session(n, SessionState::Idle)).collect();
+        let ids = sessions
+            .iter()
+            .map(|s| db.create_task(&s.id, "default", IngestKind::Feature, Phase::Plan, None).unwrap().id)
+            .collect();
+        (App::from_parts(db, sessions, None, "/tmp".into(), Config::default()), ids)
+    }
+
+    fn selected_name(app: &App) -> &str {
+        &app.sessions[app.kanban_selected().unwrap()].name
+    }
+
+    fn select_in_plan(app: &mut App, pos: usize) {
+        app.kanban_phase = Phase::Plan;
+        app.kanban_col_sel[Phase::Plan.index()] = pos;
+    }
+
+    #[test]
+    fn external_phase_move_keeps_task_selected() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        assert_eq!(selected_name(&app), "b");
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(selected_name(&app), "b");
+    }
+
+    #[test]
+    fn external_move_of_card_above_keeps_selection() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 2);
+        assert_eq!(selected_name(&app), "c");
+        app.db.move_phase(&ids[0], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.kanban_col_sel[Phase::Plan.index()], 1);
+        assert_eq!(selected_name(&app), "c");
+    }
+
+    #[test]
+    fn deleted_selected_task_keeps_position() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.db.delete_task(&ids[1]).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(selected_name(&app), "c");
+    }
+
+    #[test]
+    fn restore_view_follows_moved_task() {
+        let (mut app, ids) = board_app();
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Review, None).unwrap();
+        app.reload_tasks();
+        let task = app.sessions[1].id.clone();
+        app.restore_view(&crate::view_state::ViewState {
+            mode: "kanban".into(),
+            phase: Some("plan".into()),
+            task: Some(task),
+            ..Default::default()
+        });
+        assert_eq!(app.kanban_phase, Phase::Review);
+        assert_eq!(selected_name(&app), "b");
     }
 
     #[test]
