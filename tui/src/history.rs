@@ -473,48 +473,14 @@ fn result_text(content: &Value) -> String {
 /// lines are a segment that was already translated in).
 pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     let lines = read_lines(path)?;
-    // Messages typed mid-turn are logged as `enqueue` the moment they are
-    // sent, but only enter the conversation when the agent takes them in,
-    // which can be many seconds later. Show them from the enqueue, and skip
-    // the copy that arrives later. Enqueues taken back for editing or
-    // cleared never show.
-    let mut cancelled: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut open: Vec<(usize, String)> = Vec::new();
-    for (i, e) in lines.iter().enumerate().skip(from) {
-        if e.get("type").and_then(Value::as_str) != Some("queue-operation") {
-            continue;
-        }
-        let content = e.get("content").and_then(Value::as_str).map(str::trim).unwrap_or("");
-        match e.get("operation").and_then(Value::as_str) {
-            Some("enqueue") => open.push((i, content.to_string())),
-            Some("remove") => {
-                if let Some(p) = open.iter().position(|(_, c)| c == content) {
-                    let (idx, _) = open.remove(p);
-                    if e.get("reason").and_then(Value::as_str).is_none() {
-                        cancelled.insert(idx);
-                    }
-                }
-            }
-            Some("dequeue") => {
-                if !open.is_empty() {
-                    open.remove(0);
-                }
-            }
-            Some("popAll") => cancelled.extend(open.drain(..).map(|(idx, _)| idx)),
-            _ => {}
-        }
-    }
     let main: Vec<&Value> = lines
         .iter()
-        .enumerate()
         .skip(from)
-        .filter(|(i, e)| match e.get("type").and_then(Value::as_str) {
+        .filter(|e| match e.get("type").and_then(Value::as_str) {
             Some("user" | "assistant") => true,
             Some("attachment") => queued_prompt(e).is_some(),
-            Some("queue-operation") => !cancelled.contains(i) && enqueued_prompt(e).is_some(),
             _ => false,
         })
-        .map(|(_, e)| e)
         .filter(|e| e.get("isSidechain").and_then(Value::as_bool) != Some(true))
         .collect();
     let start = main
@@ -526,8 +492,6 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     // as attachments just before the tool result they rode in with; hold
     // them until that result is placed so calls stay next to their results.
     let mut queued: Vec<String> = Vec::new();
-    // Shown from their enqueue; the later copy of each is skipped once.
-    let mut early: Vec<String> = Vec::new();
     let flush = |msgs: &mut Vec<Msg>, queued: &mut Vec<String>| {
         for t in queued.drain(..) {
             push(msgs, Role::User, Block::Text(t));
@@ -536,34 +500,14 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     for e in &main[start..] {
         let content = e.pointer("/message/content").unwrap_or(&Value::Null);
         match e.get("type").and_then(Value::as_str) {
-            Some("queue-operation") => {
-                if let Some(t) = enqueued_prompt(e) {
-                    early.push(t.clone());
-                    queued.push(t);
-                }
-            }
-            Some("attachment") => {
-                if let Some(t) = queued_prompt(e) {
-                    match early.iter().position(|x| *x == t) {
-                        Some(p) => {
-                            early.remove(p);
-                        }
-                        None => queued.push(t),
-                    }
-                }
-            }
+            Some("attachment") => queued.extend(queued_prompt(e)),
             Some("user") => {
                 if e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
                     push(&mut msgs, Role::User, Block::Text(result_text(content)));
                     continue;
                 }
                 if let Some(t) = claude_user_text(e) {
-                    match early.iter().position(|x| *x == t.trim()) {
-                        Some(p) => {
-                            early.remove(p);
-                        }
-                        None => push(&mut msgs, Role::User, Block::Text(t)),
-                    }
+                    push(&mut msgs, Role::User, Block::Text(t));
                 }
                 for p in content.as_array().into_iter().flatten() {
                     match p.get("type").and_then(Value::as_str) {
@@ -600,6 +544,46 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     }
     flush(&mut msgs, &mut queued);
     Ok(msgs)
+}
+
+/// Messages the user sent to a busy Claude Code session that it has not
+/// taken in yet, oldest first. Claude Code logs each as an `enqueue` when
+/// it is sent and closes it with a `remove` (taken in, or taken back for
+/// editing), a `dequeue` (delivered as the next turn) or `popAll`.
+pub fn claude_pending(path: &Path) -> Vec<String> {
+    let Ok(lines) = read_lines(path) else { return Vec::new() };
+    let mut open: Vec<Option<String>> = Vec::new();
+    for e in &lines {
+        if e.get("type").and_then(Value::as_str) != Some("queue-operation") {
+            continue;
+        }
+        let content = e.get("content").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        match e.get("operation").and_then(Value::as_str) {
+            Some("enqueue") => open.push(enqueued_prompt(e).or(Some(String::new()))),
+            Some("remove") => {
+                let hit = open.iter().position(|o| o.as_deref() == Some(content));
+                match hit {
+                    Some(p) => {
+                        open.remove(p);
+                    }
+                    // Non-user entries (task notifications) were stored empty.
+                    None => {
+                        if let Some(p) = open.iter().position(|o| o.as_deref() == Some("")) {
+                            open.remove(p);
+                        }
+                    }
+                }
+            }
+            Some("dequeue") => {
+                if !open.is_empty() {
+                    open.remove(0);
+                }
+            }
+            Some("popAll") => open.clear(),
+            _ => {}
+        }
+    }
+    open.into_iter().flatten().filter(|t| !t.is_empty()).collect()
 }
 
 /// The text of an `enqueue` queue operation the user typed (not a task
@@ -1279,37 +1263,36 @@ mod tests {
     }
 
     #[test]
-    fn claude_enqueued_messages_show_before_they_are_absorbed() {
+    fn claude_pending_lists_sent_but_not_taken_in() {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
-        let enq = |c: &str| json!({"type":"queue-operation","operation":"enqueue","content":c});
-        // Sent mid-turn, not yet absorbed: shows already.
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"fix it"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
-            enq("also check tests"),
-            enq("<task-notification>x</task-notification>"),
-        ]);
-        let texts = |msgs: &[Msg]| -> Vec<String> {
-            msgs.iter().flat_map(|m| &m.blocks).filter_map(|b| match b { Block::Text(t) => Some(t.clone()), _ => None }).collect()
+        let op = |o: &str, c: Option<&str>, r: Option<&str>| {
+            let mut v = json!({"type":"queue-operation","operation":o});
+            if let Some(c) = c { v["content"] = json!(c); }
+            if let Some(r) = r { v["reason"] = json!(r); }
+            v
         };
-        assert_eq!(texts(&read_claude(&cc, 0).unwrap()), vec!["fix it", "also check tests"]);
-        // Absorbed later: still shown once. A message taken back to edit never shows.
         write_jsonl(&cc, &[
             json!({"type":"user","message":{"content":"fix it"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
-            enq("also check tests"),
-            enq("typo"),
-            json!({"type":"queue-operation","operation":"remove","content":"typo"}),
-            json!({"type":"queue-operation","operation":"remove","content":"also check tests","reason":"absorbed_mid_turn"}),
-            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"also check tests","commandMode":"prompt"}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a b"}]}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}),
-            enq("next thing"),
-            json!({"type":"queue-operation","operation":"dequeue"}),
-            json!({"type":"user","message":{"content":"next thing"}}),
+            op("enqueue", Some("taken in"), None),
+            op("enqueue", Some("<task-notification>x</task-notification>"), None),
+            op("enqueue", Some("typo"), None),
+            op("remove", Some("typo"), None),
+            op("remove", Some("taken in"), Some("absorbed_mid_turn")),
+            op("enqueue", Some("still waiting"), None),
+            op("enqueue", Some("and this"), None),
         ]);
-        assert_eq!(texts(&read_claude(&cc, 0).unwrap()), vec!["fix it", "also check tests", "ok", "next thing"]);
+        // The task notification is never shown; it stays open but empty.
+        assert_eq!(claude_pending(&cc), vec!["still waiting", "and this"]);
+        // Taken in mid-turn: no longer pending, and it shows in the thread.
+        let mut all = read_lines(&cc).unwrap();
+        all.push(op("remove", Some("still waiting"), Some("absorbed_mid_turn")));
+        all.push(json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"still waiting","commandMode":"prompt"}}));
+        write_jsonl(&cc, &all);
+        assert_eq!(claude_pending(&cc), vec!["and this"]);
+        let texts: Vec<String> = read_claude(&cc, 0).unwrap().iter().flat_map(|m| &m.blocks)
+            .filter_map(|b| match b { Block::Text(t) => Some(t.clone()), _ => None }).collect();
+        assert_eq!(texts, vec!["fix it", "still waiting"]);
     }
 
     #[test]

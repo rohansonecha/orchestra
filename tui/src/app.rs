@@ -759,7 +759,7 @@ impl App {
         std::thread::spawn(move || {
             let path = switch::native_transcript(&copy);
             let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-            let lines = match switch::conversation(&copy) {
+            let mut lines = match switch::conversation(&copy) {
                 Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
                 _ => {
                     let mut v = Vec::new();
@@ -772,6 +772,7 @@ impl App {
                     v
                 }
             };
+            lines.extend(kanban_view::queued_lines(&copy));
             let _ = tx.send((id, path, mtime, lines));
         });
     }

@@ -162,6 +162,8 @@
     font-weight: 600; font-size: 14px; padding: 6px 0;
   }
   .working-bar.waiting { color: var(--blue); }
+  .queued-label { color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
+  .msg-user.queued { opacity: 0.55; font-style: italic; }
 </style>
 </head>
 <body>
@@ -372,7 +374,8 @@ async function loadMessages(id, scrollToBottom) {
 
   const sc = document.getElementById('chatScroll');
   const nearBottom = scrollToBottom || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80);
-  let html = (d.messages || []).map(m =>
+  const msgs = d.messages || [];
+  let html = msgs.filter(m => m.role !== 'queued').map(m =>
     m.role === 'user'
       ? `<div class="msg-user">${esc(m.text)}</div>`
       : `<div class="msg-asst">${renderMd(m.text)}</div>`
@@ -381,6 +384,13 @@ async function loadMessages(id, scrollToBottom) {
     html += `<div class="working-bar"><span class="dot ${esc(d.status)}"></span>${d.status === 'working' ? 'Working…' : 'Starting…'}</div>`;
   } else if (d.status === 'waiting') {
     html += `<div class="working-bar waiting"><span class="dot waiting"></span>Needs input: answer the question in the session</div>`;
+  }
+  // Sent while the agent was busy and not taken in yet: pinned at the
+  // bottom until the agent reads them, then they show in the thread.
+  const queued = msgs.filter(m => m.role === 'queued');
+  if (queued.length) {
+    html += `<div class="queued-label">Queued · taken in at the agent's next step</div>` +
+      queued.map(m => `<div class="msg-user queued">${esc(m.text)}</div>`).join('');
   }
   sc.innerHTML = html || '<div class="empty">No messages yet.</div>';
   if (nearBottom) sc.scrollTop = sc.scrollHeight;

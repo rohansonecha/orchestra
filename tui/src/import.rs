@@ -153,6 +153,8 @@ pub fn claude_user_text(entry: &Value) -> Option<String> {
         || t.starts_with("<command-name>")
         || t.starts_with("<local-command-")
         || t.starts_with("<command-message>")
+        || t.starts_with("<task-notification")
+        || t.starts_with("<agent-message")
         || t.starts_with("Caveat: The messages below")
     {
         return None;

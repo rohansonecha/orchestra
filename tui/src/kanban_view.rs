@@ -53,6 +53,21 @@ pub enum PreviewKind {
     UserText,
     AssistantText,
     Muted,
+    /// Sent to a busy agent and not taken in yet; drawn at the bottom,
+    /// below the working line, until it shows up in the thread.
+    Queued,
+}
+
+/// The messages a session's agent has not taken in yet, as preview lines.
+pub fn queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
+    if sess.backend != crate::session::Backend::Claude {
+        return Vec::new();
+    }
+    let Some(path) = crate::switch::native_transcript(sess) else { return Vec::new() };
+    crate::history::claude_pending(&path)
+        .into_iter()
+        .map(|text| PreviewLine { kind: PreviewKind::Queued, text })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -491,7 +506,9 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
 
     if body_h > 0 {
         let inner_w = w.saturating_sub(2).max(1);
-        let mut rendered = render_conversation_lines(&prev.lines, inner_w);
+        let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) =
+            prev.lines.iter().cloned().partition(|l| l.kind == PreviewKind::Queued);
+        let mut rendered = render_conversation_lines(&convo, inner_w);
         if matches!(prev.status, Status::Working | Status::Starting) {
             const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let frame = SPINNER[(prev.tick as usize) % SPINNER.len()];
@@ -558,6 +575,14 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
                     }
                 }
             }
+        }
+        if !queued.is_empty() {
+            rendered.push(Line::raw(""));
+            rendered.push(Line::from(Span::styled(
+                format!(" queued · taken in at the agent's next step ({})", queued.len()),
+                Style::default().fg(dim()),
+            )));
+            rendered.extend(render_conversation_lines(&queued, inner_w));
         }
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
@@ -635,6 +660,17 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
             PreviewKind::AssistantText => {
                 render_markdown_block(&pl.text, inner_w, &mut out);
                 out.push(Line::raw(""));
+            }
+            PreviewKind::Queued => {
+                let mut first = true;
+                for chunk in wrap_text(&pl.text, inner_w.saturating_sub(2).max(1)) {
+                    let lead = if first { "❯ " } else { "  " };
+                    first = false;
+                    out.push(Line::from(vec![
+                        Span::styled(format!(" {lead}"), Style::default().fg(dim())),
+                        Span::styled(chunk, Style::default().fg(grey()).add_modifier(Modifier::ITALIC)),
+                    ]));
+                }
             }
         }
     }
@@ -1177,6 +1213,23 @@ mod tests {
     fn wrap_text_handles_long_words_and_lines() {
         let lines = wrap_text("hello world foo bar", 10);
         assert_eq!(lines, vec!["hello", "world foo", "bar"]);
+    }
+
+    #[test]
+    fn queued_messages_sit_below_the_working_line() {
+        let mut vm = sample_vm();
+        let prev = vm.preview.as_mut().unwrap();
+        prev.status = Status::Working;
+        prev.lines.push(PreviewLine { kind: PreviewKind::Queued, text: "also check the tests".into() });
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        let _ = render(&mut buf, area, &vm);
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect();
+        let find = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("missing {needle:?}"));
+        assert!(find("Working…") < find("queued · taken in"));
+        assert!(find("queued · taken in") < find("also check the tests"));
     }
 
     #[test]

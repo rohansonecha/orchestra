@@ -227,12 +227,18 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
             }
         }
     };
+    let mut preview = preview;
+    preview.extend(kanban_view::queued_lines(s));
     let messages: Vec<Value> = preview
         .into_iter()
         .filter(|p| p.kind != PreviewKind::Muted)
         .map(|p| {
             json!({
-                "role": if p.kind == PreviewKind::UserText { "user" } else { "assistant" },
+                "role": match p.kind {
+                    PreviewKind::UserText => "user",
+                    PreviewKind::Queued => "queued",
+                    _ => "assistant",
+                },
                 "text": p.text,
             })
         })
