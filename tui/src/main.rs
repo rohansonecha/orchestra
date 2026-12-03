@@ -78,6 +78,7 @@ mod session;
 mod spawn;
 mod switch;
 mod teleport;
+mod view_state;
 mod worktree;
 
 use app::{pane_working, App, InputMode};
@@ -283,6 +284,7 @@ fn main() -> anyhow::Result<()> {
         app.refresh_activity();
         health::phase(health::DRAW);
         app.sync_rhs_draft();
+        app.save_view();
         terminal.draw(|f| ui(f, &mut app))?;
         health::loop_done(describe_view(&app));
         health::phase(health::IDLE);

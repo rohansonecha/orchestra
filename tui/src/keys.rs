@@ -15,6 +15,8 @@ use crate::session::{self, SessionState};
 
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     app.sync_rhs_draft();
+    // The user has moved on; a late outside-session scan must not jump the selection.
+    app.pending_row = None;
     // Clear status message on any key press — it's transient.
     app.status_message.clear();
 

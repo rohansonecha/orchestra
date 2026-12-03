@@ -243,6 +243,10 @@ pub(crate) struct App {
     pub(crate) kanban_phase: Phase,
     /// Selected card index within each of the 5 phase columns.
     pub(crate) kanban_col_sel: [usize; 5],
+    /// The view as last written to view.json (see `save_view`).
+    pub(crate) saved_view: crate::view_state::ViewState,
+    /// A list row to select once the outside-session scan lists it.
+    pub(crate) pending_row: Option<String>,
     /// Last rendered Kanban layout for mouse click / divider drag hit-testing.
     pub(crate) kanban_layout: KanbanLayout,
     pub(crate) dragging_divider: bool,
@@ -331,6 +335,8 @@ impl App {
             kanban_project: None,
             kanban_phase: Phase::Plan,
             kanban_col_sel: [0; 5],
+            saved_view: Default::default(),
+            pending_row: None,
             kanban_layout: KanbanLayout::default(),
             dragging_divider: false,
             preview_cache: HashMap::new(),
@@ -356,7 +362,84 @@ impl App {
         if !app.sessions.is_empty() {
             app.list_state.select(Some(0));
         }
+        let saved = crate::view_state::load_from(&crate::view_state::file());
+        app.restore_view(&saved);
+        app.saved_view = app.view_state();
         app
+    }
+
+    /// Key of a list row that survives restarts and reordering.
+    fn row_key(&self, r: &RowRef) -> Option<String> {
+        match *r {
+            RowRef::Session(i) => self.sessions.get(i).map(|s| format!("session:{}", s.id)),
+            RowRef::External(i) => self.import.items.get(i).map(|e| format!("{}:{}", e.backend.as_str(), e.id)),
+            RowRef::Group(_) => None,
+        }
+    }
+
+    /// Select the list row with `key`; false if it is not listed (yet).
+    fn select_row(&mut self, key: &str) -> bool {
+        let rows = self.rows();
+        match rows.iter().position(|r| self.row_key(r).as_deref() == Some(key)) {
+            Some(i) => {
+                self.sel = i;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Where the user is now: view, board project, column, selection.
+    pub(crate) fn view_state(&self) -> crate::view_state::ViewState {
+        crate::view_state::ViewState {
+            mode: match self.mode {
+                ViewMode::Kanban => "kanban".into(),
+                ViewMode::Agent => "agent".into(),
+            },
+            project: self.kanban_project.clone(),
+            phase: Some(self.kanban_phase.as_str().to_string()),
+            task: self.kanban_selected().map(|i| self.sessions[i].id.clone()),
+            row: self.rows().get(self.sel).and_then(|r| self.row_key(r)),
+        }
+    }
+
+    /// Put the user back where `v` says. Anything that no longer exists
+    /// (a deleted project or task) falls back to the default.
+    pub(crate) fn restore_view(&mut self, v: &crate::view_state::ViewState) {
+        if v.mode == "kanban" {
+            self.mode = ViewMode::Kanban;
+        }
+        self.kanban_project = v.project.clone().filter(|p| self.projects.contains(p));
+        if let Some(ph) = v.phase.as_deref().and_then(Phase::parse) {
+            self.kanban_phase = ph;
+        }
+        // The task may have moved column since: follow it.
+        let task_idx = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id));
+        if let Some(i) = task_idx {
+            if let Some(t) = self.tasks.get(&self.sessions[i].id) {
+                let phase = t.phase;
+                let col = self.kanban_column_indices(phase);
+                if let Some(pos) = col.iter().position(|&c| c == i) {
+                    self.kanban_phase = phase;
+                    self.kanban_col_sel[phase.index()] = pos;
+                }
+            }
+        }
+        if let Some(key) = &v.row {
+            if !self.select_row(key) {
+                self.pending_row = Some(key.clone());
+            }
+        }
+    }
+
+    /// Write the view to view.json when it changed (called every frame;
+    /// cheap when nothing changed).
+    pub(crate) fn save_view(&mut self) {
+        let v = self.view_state();
+        if v != self.saved_view {
+            crate::view_state::save_to(&crate::view_state::file(), &v);
+            self.saved_view = v;
+        }
     }
 
     /// Sync sessions, tasks, and projects created or updated outside this TUI
@@ -2071,6 +2154,9 @@ impl App {
                 self.import.pending = None;
                 if under == self.import_scope() {
                     self.import.items = items;
+                }
+                if let Some(key) = self.pending_row.take() {
+                    self.select_row(&key);
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}

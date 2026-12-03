@@ -245,7 +245,7 @@ orchestra (terminal UI, Rust + ratatui)
   │
   ├── one git worktree per session: <repo>/.orchestra/worktrees/<name>  (branch worktree-<name>)
   │
-  └── state: ~/.orchestra/  (sessions/, pi-sessions/, prompts/, config.json, env)
+  └── state: ~/.orchestra/  (sessions/, pi-sessions/, prompts/, config.json, view.json, env)
 ```
 
 ## Repository layout
@@ -270,6 +270,7 @@ orchestra/
 │   ├── repo.rs          # finds the repo and its default branch
 │   ├── line_edit.rs     # prompt editing keys
 │   ├── config.rs        # ~/.orchestra/config.json
+│   ├── view_state.rs    # ~/.orchestra/view.json: the view, board project and selection, restored on start
 │   └── …                # tree view, rename, paths
 ├── pi/
 │   ├── extensions/claude-look.ts   # Claude Code-style tool rendering for pi
