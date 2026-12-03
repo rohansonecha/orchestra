@@ -1637,7 +1637,7 @@ impl App {
                 if commands::loop_running(&self.sessions[i].name) {
                     commands::stop_loop(&self.sessions[i].name);
                 }
-                let msg = self.suspend_session(i);
+                let msg = self.suspend_session(i, session::StopReason::Command);
                 self.status_message = format!("{msg} — its conversation is kept; Enter resumes it");
             }
             "teleport" => {
@@ -1976,19 +1976,26 @@ impl App {
             })
             .collect();
         for i in idle {
-            let msg = self.suspend_session(i);
+            let msg = self.suspend_session(i, session::StopReason::Idle);
             self.status_message = format!("{msg} after {} idle minutes — Enter resumes it", after.as_secs() / 60);
         }
     }
 
     /// Stop a session's agent to free its memory and CPU. It stays listed
-    /// as Stopped; Enter resumes the same conversation.
-    pub(crate) fn suspend_session(&mut self, idx: usize) -> String {
+    /// as Stopped; Enter resumes the same conversation. Records the stop in
+    /// Session.stopped and ~/.orchestra/logs/suspend.log.
+    pub(crate) fn suspend_session(&mut self, idx: usize, reason: session::StopReason) -> String {
+        let name = self.sessions[idx].name.clone();
+        let idle_minutes = self.last_used.get(&name).map(|t| t.elapsed().as_secs() / 60).unwrap_or(0);
+        self.last_used.remove(&name);
         let s = &mut self.sessions[idx];
         let _ = Command::new("tmux").args(["kill-session", "-t", &s.name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
         let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", s.name)));
         s.state = SessionState::Completed;
-        self.last_used.remove(&s.name);
+        let stop = session::Stop { at: session::unix_now(), reason, idle_minutes };
+        session::append_stop_log(&paths::state_dir().join("logs"), &s.name, &stop);
+        s.stopped = Some(stop);
+        session::save_session(s);
         format!("Suspended {}", s.display_title())
     }
 
@@ -2021,6 +2028,7 @@ impl App {
         }
         let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
         sess.state = SessionState::Initializing;
+        sess.stopped = None;
         match session::spawn(sess) {
             Ok(()) => {
                 session::save_session(sess);
