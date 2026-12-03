@@ -880,9 +880,11 @@ impl App {
             return;
         };
         let Some(cur) = self.task_of(&self.sessions[idx]).cloned() else { return };
-        let target_phase = if delta < 0 { self.phases.prev(&cur.phase) } else { self.phases.next(&cur.phase) };
+        // A task in an unknown phase sits in the feature column; move from there.
+        let col = self.phases.column_of(&cur.phase);
+        let target_phase = if delta < 0 { self.phases.prev(col) } else { self.phases.next(col) };
         let Some(to_phase) = target_phase.cloned() else {
-            self.status_message = format!("Already in {}", self.phases.label(&cur.phase));
+            self.status_message = format!("Already in {}", self.phases.label(col));
             return;
         };
         let moved = match task::move_task(&mut self.db, &cur.id, &to_phase.key, &Caller::Human("TUI")) {
@@ -3330,6 +3332,10 @@ mod tests {
         let b = app.sessions.iter().position(|s| s.name == "b").unwrap();
         assert_eq!(app.board_position(b).map(|(p, _)| p).as_deref(), Some("plan"));
         app.select_on_board(b);
+        assert_eq!(selected_name(&app), "b");
+        app.kanban_move_task_phase(1);
+        assert_eq!(app.db.task(&ids[1]).unwrap().phase, "implementation", "{}", app.status_message);
+        assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
     }
 
