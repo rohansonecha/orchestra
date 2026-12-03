@@ -177,6 +177,8 @@ pub(crate) struct SwitchDone {
 pub(crate) struct ClassifyDone {
     pub(crate) prompt: String,
     pub(crate) result: Result<Classification, String>,
+    pub(crate) fallback_phase: Phase,
+    pub(crate) project: Option<String>,
 }
 
 /// A finished /btw or /recap, from the worker thread.
@@ -264,6 +266,9 @@ pub(crate) struct App {
     pub(crate) kanban_phase: Phase,
     /// Selected card index within each of the 5 phase columns.
     pub(crate) kanban_col_sel: [usize; 5],
+    /// Session id of the selected card whose task moved column while the
+    /// prompt bar held text; followed on the first reload after it empties.
+    pub(crate) follow_pending: Option<String>,
     /// The view as last written to view.json (see `save_view`).
     pub(crate) saved_view: crate::view_state::ViewState,
     /// A list row to select once the outside-session scan lists it.
@@ -386,6 +391,7 @@ impl App {
             kanban_project: None,
             kanban_phase: Phase::Plan,
             kanban_col_sel: [0; 5],
+            follow_pending: None,
             saved_view: Default::default(),
             pending_row: None,
             kanban_layout: KanbanLayout::default(),
@@ -577,6 +583,7 @@ impl App {
     /// Select session `idx` on the board, switching column if needed.
     /// Does nothing when it is not on the board.
     pub(crate) fn select_on_board(&mut self, idx: usize) {
+        self.follow_pending = None;
         if let Some((phase, pos)) = self.board_position(idx) {
             self.kanban_phase = phase;
             self.kanban_col_sel[phase.index()] = pos;
@@ -584,17 +591,29 @@ impl App {
     }
 
     /// Reload tasks and members from the db, keeping the selected card
-    /// selected even if its task changed column outside the TUI.
+    /// selected even if its task changed column outside the TUI. While the
+    /// prompt bar holds text the column does not change (a new prompt goes to
+    /// the column on screen); the follow waits until the bar is empty.
     pub(crate) fn reload_tasks(&mut self) {
-        let selected = self.kanban_selected();
+        let selected = self
+            .follow_pending
+            .take()
+            .or_else(|| self.kanban_selected().map(|i| self.sessions[i].id.clone()));
         self.tasks = self.db.load_tasks();
         self.members = self.db.load_members();
-        if let Some(i) = selected {
-            self.select_on_board(i);
+        let Some(id) = selected else { return };
+        let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
+        match self.board_position(i) {
+            Some((phase, _)) if phase != self.kanban_phase && !self.input.is_empty() => {
+                self.follow_pending = Some(id);
+            }
+            Some(_) => self.select_on_board(i),
+            None => {}
         }
     }
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
+        self.follow_pending = None;
         let cur = self.kanban_phase.index() as isize;
         let next = (cur + delta).clamp(0, (Phase::ALL.len() - 1) as isize) as usize;
         if next != self.kanban_phase.index() {
@@ -610,6 +629,7 @@ impl App {
     }
 
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
+        self.follow_pending = None;
         let ci = self.kanban_phase.index();
         let len = self.kanban_column_indices(self.kanban_phase).len();
         if len == 0 {
@@ -650,7 +670,7 @@ impl App {
                 task::send_notice(&n);
             });
         }
-        // Follow the task into its new column.
+        // A move made here always follows, even with text in the prompt bar.
         self.select_on_board(idx);
         self.preview_scroll = 0;
         self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
@@ -723,6 +743,7 @@ impl App {
             let prompt_owned = prompt.to_string();
             let projects = self.projects.clone();
             let tx = self.classify_tx.clone();
+            let project = active_proj.clone();
             self.clear_input();
             self.status_message = "Classifying with SubQ Snap…".into();
             std::thread::spawn(move || {
@@ -732,7 +753,7 @@ impl App {
                     active_proj.as_deref(),
                     fallback_phase,
                 );
-                let _ = tx.send(ClassifyDone { prompt: prompt_owned, result });
+                let _ = tx.send(ClassifyDone { prompt: prompt_owned, result, fallback_phase, project });
             });
         } else {
             let proj = active_proj.unwrap_or_else(|| "default".to_string());
@@ -754,8 +775,8 @@ impl App {
                     self.route_ingested(&done.prompt, c.kind, c.phase, &c.project, Some(c.kind_confidence));
                 }
                 Err(e) => {
-                    let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
-                    self.route_ingested(&done.prompt, IngestKind::Feature, self.kanban_phase, &proj, None);
+                    let proj = done.project.clone().unwrap_or_else(|| "default".to_string());
+                    self.route_ingested(&done.prompt, IngestKind::Feature, done.fallback_phase, &proj, None);
                     self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
                 }
             }
@@ -3078,6 +3099,36 @@ mod tests {
         });
         assert_eq!(app.kanban_phase, Phase::Review);
         assert_eq!(selected_name(&app), "b");
+    }
+
+    #[test]
+    fn typing_defers_column_switch() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.input = "half a prompt".into();
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.follow_pending, Some(app.sessions[1].id.clone()));
+        app.input.clear();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(selected_name(&app), "b");
+        assert!(app.follow_pending.is_none());
+    }
+
+    #[test]
+    fn navigation_cancels_pending_follow() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.input = "half a prompt".into();
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        app.kanban_move_row(1);
+        assert!(app.follow_pending.is_none());
+        app.input.clear();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
     }
 
     #[test]
