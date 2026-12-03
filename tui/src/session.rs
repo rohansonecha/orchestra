@@ -734,6 +734,9 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
 /// Like `spawn`, running `pre` in the pane first (a `sky launch`, or the
 /// copy back from a box); the agent starts only if it succeeds.
 pub fn spawn_with(sess: &Session, pre: Option<&str>) -> std::io::Result<()> {
+    // A marker left by an earlier run would say the new agent is ready
+    // before it has drawn anything.
+    let _ = std::fs::remove_file(sess.ready_path());
     let system_prompt = match sess.backend {
         Backend::Pi | Backend::Claude => write_system_prompt(&sess.id),
         Backend::Codex => None,

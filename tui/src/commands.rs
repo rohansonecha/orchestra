@@ -73,8 +73,75 @@ pub fn review_prompt(target: &str) -> String {
     CODE_REVIEW.replace("{TARGET}", &t)
 }
 
-/// Type `text` into a session's agent and submit it.
+/// One send at a time, so two quick replies to a session can't interleave
+/// or land in the same input box.
+static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn capture(name: &str) -> Option<String> {
+    let out = Command::new("tmux").args(["capture-pane", "-p", "-t", name]).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Wait until a session that is still starting can take input: its ready
+/// marker exists, then its screen stops changing (Claude Code resuming a
+/// long transcript keeps redrawing for a few seconds). Returns at once for
+/// a session that was already running.
+fn wait_until_ready(name: &str) {
+    let marker = paths::sessions_dir().join(format!("{name}.ready"));
+    if marker.exists() {
+        return;
+    }
+    let pause = std::time::Duration::from_millis(500);
+    for _ in 0..60 {
+        if marker.exists() {
+            break;
+        }
+        std::thread::sleep(pause);
+    }
+    let mut last = capture(name);
+    for _ in 0..30 {
+        std::thread::sleep(pause);
+        let now = capture(name);
+        if now.is_some() && now == last {
+            return;
+        }
+        last = now;
+    }
+}
+
+/// The text of the agent's input box, when the screen has one: the lines
+/// between the last two horizontal rules (Claude Code draws its box so).
+fn input_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let is_rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 20 && t.chars().all(|c| c == '─')
+    };
+    let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_rule(l)).map(|(i, _)| i).collect();
+    let (&a, &b) = (rules.get(rules.len().checked_sub(2)?)?, rules.last()?);
+    Some(lines[a + 1..b].join("\n"))
+}
+
+/// Whether `text` is still sitting unsent in the input box on `screen`.
+/// Screens without a recognisable box count as sent.
+fn still_in_box(screen: &str, text: &str) -> bool {
+    let Some(input) = input_box(screen) else { return false };
+    if input.contains("[Pasted text") {
+        return true;
+    }
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let want = squash(text);
+    let tail: String = want.chars().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+    !tail.is_empty() && squash(&input).contains(&tail)
+}
+
+/// Type `text` into a session's agent and submit it. Waits for an agent
+/// that is still starting, and presses Enter again if the text is still
+/// in the input box (an agent busy loading or treating a fast Enter as
+/// part of a paste drops it).
 pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
+    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    wait_until_ready(name);
     let ok = Command::new("tmux")
         .args(["send-keys", "-t", name, "-l", text])
         .stdout(Stdio::null())
@@ -84,16 +151,23 @@ pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
     if !ok.unwrap_or(false) {
         return Err(format!("could not type into {name}"));
     }
-    // A short pause so the agent's input box has taken the paste before
-    // Enter arrives (some agents treat a fast Enter as part of a paste).
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    Command::new("tmux")
-        .args(["send-keys", "-t", name, "Enter"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    for attempt in 0..5 {
+        // A short pause so the agent's input box has taken the paste before
+        // Enter arrives.
+        std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
+        Command::new("tmux")
+            .args(["send-keys", "-t", name, "Enter"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        match capture(name) {
+            Some(screen) if still_in_box(&screen, text) => continue,
+            _ => return Ok(()),
+        }
+    }
+    Err(format!("typed into {name}, but it did not take the message; open the session and press Enter"))
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +356,19 @@ pub fn file_bug(title: &str, body: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    const SENT: &str = "❯ what are these templates?\n\n⏺ Working…\n──────────────────────────────\n❯ \n──────────────────────────────\n  ⏵⏵ auto mode on\n";
+    const STUCK: &str = "⏺ done\n──────────────────────────────\n❯ what are these templates?\n──────────────────────────────\n  ⏵⏵ auto mode on\n";
+    const WRAPPED: &str = "──────────────────────────────\n❯ drop doc, keep approve\n  and feedback please\n──────────────────────────────\n";
+
+    #[test]
+    fn detects_text_left_in_the_input_box() {
+        assert!(!still_in_box(SENT, "what are these templates?"));
+        assert!(still_in_box(STUCK, "what are these templates?"));
+        assert!(still_in_box(WRAPPED, "drop doc, keep approve and feedback please"));
+        assert!(!still_in_box("no box at all\nwhat are these templates?", "what are these templates?"));
+        assert!(still_in_box("──────────────────────────────\n❯ [Pasted text #1 +12 lines]\n──────────────────────────────\n", "x"));
+    }
+
     use super::*;
 
     #[test]

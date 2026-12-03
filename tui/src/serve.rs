@@ -275,7 +275,6 @@ fn api_reply(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         s.origin = session::Origin::Resumed;
         let _ = session::spawn(s);
         session::save_session(s);
-        std::thread::sleep(std::time::Duration::from_millis(800));
     }
     let name = s.name.clone();
     let text_owned = text.to_string();
