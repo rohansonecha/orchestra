@@ -2200,7 +2200,7 @@ impl App {
             .collect();
         for i in idle {
             let msg = self.suspend_session(i, session::StopReason::Idle);
-            self.status_message = format!("{msg} after {} idle minutes — Enter resumes it", after.as_secs() / 60);
+            self.status_message = format!("{msg} after {} — Enter resumes it", session::idle_minutes_text(after.as_secs() / 60));
         }
     }
 

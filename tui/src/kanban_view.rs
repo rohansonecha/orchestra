@@ -747,10 +747,12 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
             }
         } else if prev.status == Status::Stopped {
             if let Some(label) = prev.status_label.as_deref() {
-                rendered.push(Line::from(vec![
-                    Span::styled(" ∙ ", Style::default().fg(grey())),
-                    Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(grey())),
-                ]));
+                for (i, l) in wrap_text(label, inner_w.saturating_sub(3)).into_iter().enumerate() {
+                    rendered.push(Line::from(vec![
+                        Span::styled(if i == 0 { " ∙ " } else { "   " }, Style::default().fg(grey())),
+                        Span::styled(l, Style::default().fg(grey())),
+                    ]));
+                }
             }
         }
         if !queued.is_empty() {
@@ -1649,16 +1651,24 @@ mod tests {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
         prev.status = Status::Stopped;
-        prev.status_label = Some("Stopped at 10:40 after 30 idle minutes · reply or Enter restarts it".into());
+        let label = "Stopped Dec 2 at 10:40 by /suspend after 30 idle minutes · reply or Enter restarts it";
+        prev.status_label = Some(label.into());
         prev.lines.push(PreviewLine { kind: PreviewKind::Queued, text: "drop doc".into() });
-        let area = Rect::new(0, 0, 160, 40);
+        let area = Rect::new(0, 0, 100, 40);
         let mut buf = Buffer::empty(area);
         let _ = render(&mut buf, area, &vm);
-        let screen: String = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+        let lines: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string())
             .collect();
-        for want in ["Stopped at 10:40 after 30 idle minutes · reply", "drop doc"] {
-            assert!(screen.contains(want), "missing {want:?} in:\n{screen}");
+        // Join only the RHS pane: the text after the last column separator.
+        let rhs: Vec<&str> = lines.iter().map(|l| l.rsplit('│').next().unwrap_or(l)).collect();
+        let joined = rhs.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(joined.contains(label), "missing full label in:\n{}", lines.join("\n"));
+        assert!(joined.contains("drop doc"), "missing drop doc in:\n{}", lines.join("\n"));
+        let first = lines.iter().position(|l| l.contains("Stopped Dec 2")).expect("label start");
+        let last = lines.iter().position(|l| l.contains("restarts it")).expect("label end");
+        for l in &lines[first..=last] {
+            assert!(!l.contains('…'), "label cut off: {l:?}");
         }
     }
 
