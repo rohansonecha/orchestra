@@ -63,7 +63,7 @@ fn handle_inline_key(
 fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
-        KeyCode::Esc => app.cancel_rhs_reply(),
+        KeyCode::Esc => app.rhs_escape(),
         KeyCode::Char('c') if ctrl => return true,
         // Answering a menu with nothing typed: keys drive the agent's menu.
         KeyCode::Up if app.rhs_input.is_empty() && app.selected_menu().is_some() => {

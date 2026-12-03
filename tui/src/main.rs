@@ -230,6 +230,19 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            "interrupt" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if a.len() != 1 {
+                    eprintln!("usage: orchestra interrupt <session>\n\nStop the agent's current turn and send the messages queued for it now.");
+                    std::process::exit(2);
+                }
+                let backend = spawn::find_session(&a[0]).map(|s| s.backend).unwrap_or(session::Backend::Claude);
+                if let Err(e) = commands::interrupt_and_send_queued(&a[0], backend) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             "send" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if a.len() != 2 {

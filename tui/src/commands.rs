@@ -91,6 +91,17 @@ fn wait_until_ready(name: &str) {
     if marker.exists() {
         return;
     }
+    // No marker on a tmux session older than a minute: not one orchestra is
+    // starting (an outside session, or one whose marker was removed).
+    let created = Command::new("tmux")
+        .args(["display-message", "-p", "-t", name, "#{session_created}"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
+    if created.is_some_and(|c| crate::session::unix_now().saturating_sub(c) > 60) {
+        return;
+    }
     let pause = std::time::Duration::from_millis(500);
     for _ in 0..60 {
         if marker.exists() {
@@ -133,6 +144,75 @@ fn still_in_box(screen: &str, text: &str) -> bool {
     let want = squash(text);
     let tail: String = want.chars().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
     !tail.is_empty() && squash(&input).contains(&tail)
+}
+
+/// The input box text on a screen captured with escape codes (`-e`),
+/// without dim text (Claude Code's suggested next prompt, which is not
+/// something the user typed) and without the prompt marker.
+fn typed_in_box(screen_e: &str) -> String {
+    let mut plain = String::new();
+    let mut dim = false;
+    let mut chars = screen_e.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            let mut code = String::new();
+            for d in chars.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    if d == 'm' {
+                        for part in code.split(';') {
+                            match part {
+                                "2" => dim = true,
+                                "" | "0" | "22" => dim = false,
+                                _ => {}
+                            }
+                        }
+                    }
+                    break;
+                }
+                code.push(d);
+            }
+            continue;
+        }
+        if c == '\n' || !dim {
+            plain.push(c);
+        }
+    }
+    input_box(&plain).unwrap_or_default().replace('❯', "").trim().to_string()
+}
+
+/// Interrupt a working agent so the messages queued for it go in now.
+/// Claude Code has a key for exactly that (Ctrl+X Ctrl+S, "send now"): it
+/// stops the turn and sends the queue as the next one. pi and Codex get
+/// Esc, then Enter if the queued text comes back to the input box.
+pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), String> {
+    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = |k: &str| -> Result<(), String> {
+        let ok = Command::new("tmux")
+            .args(["send-keys", "-t", name, k])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        if ok { Ok(()) } else { Err(format!("no tmux session named {name}")) }
+    };
+    if backend == Backend::Claude {
+        key("C-x")?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        return key("C-s");
+    }
+    key("Escape")?;
+    for _ in 0..6 {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let out = Command::new("tmux").args(["capture-pane", "-p", "-e", "-t", name]).stderr(Stdio::null()).output();
+        let Ok(out) = out else { break };
+        if !typed_in_box(&String::from_utf8_lossy(&out.stdout)).is_empty() {
+            return key("Enter");
+        }
+    }
+    // Nothing came back to the box: the agent took the queue in itself.
+    Ok(())
 }
 
 /// Type `text` into a session's agent and submit it. Waits for an agent
@@ -359,6 +439,15 @@ mod tests {
     const SENT: &str = "❯ what are these templates?\n\n⏺ Working…\n──────────────────────────────\n❯ \n──────────────────────────────\n  ⏵⏵ auto mode on\n";
     const STUCK: &str = "⏺ done\n──────────────────────────────\n❯ what are these templates?\n──────────────────────────────\n  ⏵⏵ auto mode on\n";
     const WRAPPED: &str = "──────────────────────────────\n❯ drop doc, keep approve\n  and feedback please\n──────────────────────────────\n";
+
+    #[test]
+    fn typed_text_ignores_dim_suggestions() {
+        let rule = "──────────────────────────────";
+        let suggestion = format!("{rule}\n\x1b[39m❯ \x1b[2mdrop doc, keep approve\x1b[0m\n{rule}\n");
+        assert_eq!(typed_in_box(&suggestion), "");
+        let popped = format!("{rule}\n\x1b[39m❯ also check the tests\x1b[0m\n{rule}\n");
+        assert_eq!(typed_in_box(&popped), "also check the tests");
+    }
 
     #[test]
     fn detects_text_left_in_the_input_box() {

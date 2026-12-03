@@ -166,7 +166,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/bug <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
 | `/teleport [infra]`, `/teleport back` | Move the selected session to a SkyPilot cluster and back (experimental, see below) |
 
-On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] <prompt>` (start a task from the session it runs in; see `orchestra spawn --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
+On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] <prompt>` (start a task from the session it runs in; see `orchestra spawn --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
 ### Worktrees
 
@@ -190,7 +190,7 @@ The list shows Claude Code sessions (`~/.claude/projects/`), Codex sessions (`~/
 
 A session whose tmux session is gone (tmux restarted, or the machine rebooted) stays in the list as **Stopped**, and so does one stopped for being idle. Enter resumes it: its agent starts again on its own conversation (`pi --continue`, `claude --resume`, `codex resume`) in the same directory. Only the running process and its screen are lost; the conversation, the worktree and the session's settings are kept.
 
-A session is stopped after 30 minutes when it is not open, not working, has no `/loop`, and has written nothing to its conversation. `/suspend` stops one right away. A stopped task says so in the board's right-hand panel. Starting to type a reply restarts its agent, and the reply shows as sending until the agent takes it. Set `"suspend_after_minutes"` in `~/.orchestra/config.json` to change the limit (`0` turns it off). Claude Code's own background sessions are managed by Claude Code, not orchestra.
+A session is stopped after 30 minutes when it is not open, not working, has no `/loop`, and has written nothing to its conversation. `/suspend` stops one right away. A stopped task says so in the board's right-hand panel. Starting to type a reply restarts its agent, and the reply shows as sending until the agent takes it. Replies sent while an agent is working wait in its queue; Esc in the reply box stops the agent's turn and sends them now (a second Esc leaves the reply box). Set `"suspend_after_minutes"` in `~/.orchestra/config.json` to change the limit (`0` turns it off). Claude Code's own background sessions are managed by Claude Code, not orchestra.
 
 ### Look and feel
 

@@ -238,6 +238,9 @@ pub(crate) struct App {
     /// Replies typed in the RHS that are still being delivered, by session
     /// name; shown in the preview until the agent takes them.
     pub(crate) sending: HashMap<String, Vec<String>>,
+    /// Last Esc interrupt from the reply box (session id, when): a second
+    /// Esc soon after leaves the reply box instead of interrupting again.
+    pub(crate) interrupted: Option<(String, Instant)>,
     pub(crate) sent_tx: std::sync::mpsc::Sender<SentReply>,
     pub(crate) sent_rx: std::sync::mpsc::Receiver<SentReply>,
     /// Text behind the `[Pasted text #n ...]` tokens in the prompt.
@@ -345,6 +348,7 @@ impl App {
             spawn_tx,
             spawn_rx,
             sending: HashMap::new(),
+            interrupted: None,
             sent_tx,
             sent_rx,
             pastes: Vec::new(),
@@ -1005,6 +1009,46 @@ impl App {
         std::thread::spawn(move || {
             let result = commands::send_to_session(&name, &text);
             let _ = tx.send(SentReply { session: name, sid, title, text, result });
+        });
+    }
+
+    /// Whether the selected task's agent is working with messages queued
+    /// for it (Claude Code's queue, pi/Codex on-screen queue, or replies
+    /// still being delivered).
+    pub(crate) fn selected_has_queue(&self) -> bool {
+        let Some(idx) = self.kanban_selected() else { return false };
+        let s = &self.sessions[idx];
+        let Some(act) = self.activity.get(&s.name) else { return false };
+        if !act.working {
+            return false;
+        }
+        !act.queued.is_empty()
+            || self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
+            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
+    }
+
+    /// Esc in the reply box: with messages queued for a working agent,
+    /// interrupt it so they go in now; otherwise leave the reply box.
+    pub(crate) fn rhs_escape(&mut self) {
+        let Some(idx) = self.kanban_selected() else { return self.cancel_rhs_reply() };
+        let sid = self.sessions[idx].id.clone();
+        let just_interrupted = self
+            .interrupted
+            .as_ref()
+            .is_some_and(|(id, t)| id == &sid && t.elapsed() < std::time::Duration::from_secs(5));
+        if just_interrupted || !self.selected_has_queue() {
+            self.interrupted = None;
+            self.cancel_rhs_reply();
+            return;
+        }
+        self.interrupted = Some((sid.clone(), Instant::now()));
+        let name = self.sessions[idx].name.clone();
+        let backend = self.sessions[idx].backend;
+        self.status_message = format!("Interrupted '{}' — sending the queued messages · Esc again leaves the reply box", self.sessions[idx].display_title());
+        self.preview_cache.remove(&sid);
+        self.activity_scanned = None;
+        std::thread::spawn(move || {
+            let _ = commands::interrupt_and_send_queued(&name, backend);
         });
     }
 

@@ -518,7 +518,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         if app.selected_menu().is_some() {
             "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
         } else {
-            "replying to task — enter to send · esc back to board".into()
+            if app.selected_has_queue() {
+                "replying to task — enter to send · esc interrupts the agent and sends the queued messages".into()
+            } else {
+                "replying to task — enter to send · esc back to board".into()
+            }
         }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
