@@ -1295,7 +1295,7 @@ mod tests {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
         prev.status = Status::Stopped;
-        prev.status_label = Some("Stopped · reply or Enter restarts it".into());
+        prev.status_label = Some("Stopped at 10:40 after 30 idle minutes · reply or Enter restarts it".into());
         prev.lines.push(PreviewLine { kind: PreviewKind::Queued, text: "drop doc".into() });
         let area = Rect::new(0, 0, 160, 40);
         let mut buf = Buffer::empty(area);
@@ -1303,7 +1303,7 @@ mod tests {
         let screen: String = (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
             .collect();
-        for want in ["Stopped · reply or Enter restarts it", "drop doc"] {
+        for want in ["Stopped at 10:40 after 30 idle minutes · reply", "drop doc"] {
             assert!(screen.contains(want), "missing {want:?} in:\n{screen}");
         }
     }

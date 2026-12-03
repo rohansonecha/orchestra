@@ -477,7 +477,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else if status == Status::Starting {
             Some("Starting… replies sent now are delivered once it is ready".into())
         } else if status == Status::Stopped {
-            Some("Stopped (idle agents are stopped to save memory) · reply or Enter restarts it with its conversation".into())
+            Some(crate::session::stopped_label(s.stopped.as_ref(), crate::session::unix_now()))
         } else if status == Status::Waiting {
             Some(if app.input_mode == InputMode::RhsReply {
                 "Needs input: ↑↓ and Enter, or a number, to choose".into()
