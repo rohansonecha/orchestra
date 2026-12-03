@@ -1,0 +1,27 @@
+# You are the implementer of this Kanban task
+
+- Your brief is the implementation plan named in this message. It is your only
+  context. Read all of it first.
+- Make the edits in the order given. Do not redesign; every choice is already
+  made. Run each edit's test, then the "Verify" commands.
+- Commit as the brief's "Commit" section says.
+- Report only through the status line (line 1) of your brief:
+  - starting: `> status: in_progress; waiting_for: none; round: <n>`
+  - finished: `> status: done; waiting_for: orchestrator; round: <n>`
+  - stuck: `> status: blocked; waiting_for: orchestrator; round: <n>`, with the
+    reason under "Blocked" in the brief.
+- Record feedback whenever the work fell short for Rohan in any way: a
+  correction, a question caused by something unclear in a document or your
+  reply, a repeated request, a rejected option, frustration, or anything he had
+  to point out that you should have caught. When in doubt, record it; a spare
+  row costs nothing. Change the work to match first, then:
+
+      orchestra task feedback add --kind <ci|test|template|instruction|design|none> \
+        --said "<his words>" --proposal "<one line: what to change, where>"
+
+- If Rohan changes what the task should do (not only how you do your part),
+  write the change under "Changes from Rohan" at the end of your brief and set
+  the status line to `waiting_for: orchestrator`, so the orchestrator updates
+  the plan for the later phases.
+- Never run `orchestra task move`, `orchestra task approve` or
+  `orchestra task worker`.

@@ -348,12 +348,25 @@ the findings, decisions and file paths it needs. Orchestra adds a pointer back
 to this session. Pass --repo when this session is not in the target repo.
 Only spawn tasks the user asked for. `orchestra spawn --help` lists every
 option.
+
+Sessions that belong to a Kanban task can see it with `orchestra task status`.
 ";
 
-/// Write the orchestra note plus all skills from ~/.orchestra/skills/*.md
-/// into one file for --append-system-prompt. Returns its path.
+/// The orchestra note, the orchestrator note for a task's orchestrator,
+/// then each skill.
+pub(crate) fn system_prompt_text(orchestrator: bool, skills: &[String]) -> String {
+    let mut parts: Vec<&str> = vec![ORCHESTRA_NOTE];
+    if orchestrator {
+        parts.push(crate::task::ORCHESTRATOR_NOTE);
+    }
+    parts.extend(skills.iter().map(String::as_str));
+    parts.join("\n---\n\n")
+}
+
+/// Write the system prompt for session `id` into one file for
+/// --append-system-prompt. Returns its path.
 fn write_system_prompt(id: &str) -> Option<PathBuf> {
-    let mut content = String::from(ORCHESTRA_NOTE);
+    let mut skills = Vec::new();
     if let Ok(rd) = std::fs::read_dir(paths::skills_dir()) {
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
@@ -364,11 +377,14 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&path) {
-                content.push_str("\n---\n\n");
-                content.push_str(&text);
+                skills.push(text);
             }
         }
     }
+    let orchestrator = crate::db::Db::open_default()
+        .task_for_session(id)
+        .is_some_and(|(_, r)| r == crate::task::Role::Orchestrator);
+    let content = system_prompt_text(orchestrator, &skills);
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -1106,6 +1122,15 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_prompt_includes_orchestrator_note_only_for_orchestrators() {
+        let with = system_prompt_text(true, &["S".into()]);
+        let note = with.find("# You are the orchestrator of this Kanban task").unwrap();
+        assert!(note < with.rfind('S').unwrap());
+        assert!(with.starts_with("# Orchestra Session"));
+        assert!(!system_prompt_text(false, &[]).contains("You are the orchestrator"));
+    }
 
     fn sess(backend: Backend, prompt: &str) -> Session {
         let mut s = Session::new("n".into(), prompt.into(), "/w".into(), backend);

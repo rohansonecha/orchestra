@@ -63,6 +63,7 @@ mod commands;
 mod config;
 mod coverage;
 mod db;
+mod docs;
 mod health;
 mod history;
 mod import;
@@ -216,6 +217,14 @@ fn main() -> anyhow::Result<()> {
             "spawn" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = spawn::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "task" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = task::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }

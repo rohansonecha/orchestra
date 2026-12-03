@@ -19,7 +19,7 @@ use crate::render::ago;
 use crate::session::{self, Phase, Session, SessionState};
 use crate::spawn;
 use crate::switch;
-use crate::task::Role;
+use crate::task::{self, Caller, Role};
 
 const PWA_HTML: &str = include_str!("pwa.html");
 
@@ -292,19 +292,19 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         return json_err(400, "invalid phase");
     };
     let mut db = Db::open_default();
-    let Some((task, _)) = db.task_for_session(id) else {
+    let Some((t, _)) = db.task_for_session(id) else {
         return json_err(404, "task not found");
     };
-    let sessions = session::load_sessions();
-    let Some(s) = sessions.iter().find(|s| s.id == id) else {
-        return json_err(404, "session not found");
+    let moved = match task::move_task(&mut db, &t.id, to_phase, &Caller::Human("PWA")) {
+        Ok(m) => m,
+        Err(e) => return json_err(400, &e),
     };
-    // A move never switches the orchestrator's agent or model.
-    let label = switch::Target { backend: s.backend, model: s.model.clone() }.label();
-    if let Err(e) = db.move_phase(&task.id, task.phase, to_phase, Some(&label)) {
-        return json_err(500, &e.to_string());
+    if let Some(n) = moved.notice {
+        std::thread::spawn(move || {
+            task::send_notice(&n);
+        });
     }
-    json_ok(json!({ "ok": true, "message": format!("Moved to {}", to_phase.label()) }))
+    json_ok(json!({ "ok": true, "phase": to_phase.as_str(), "message": format!("Moved to {}", to_phase.label()) }))
 }
 
 fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {

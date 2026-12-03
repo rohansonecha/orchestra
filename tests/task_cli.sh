@@ -1,0 +1,41 @@
+#!/bin/bash
+# tests/task_cli.sh — orchestra task CLI against a migrated v1 database.
+# Uses a temporary HOME; touches no tmux session and starts no agent.
+set -euo pipefail
+BIN="${BIN:-$(cd "$(dirname "$0")/.." && pwd)/tui/target/debug/orchestra}"
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+export HOME="$T"; unset TMUX
+mkdir -p "$T/.orchestra/sessions/orch-1"
+sqlite3 "$T/.orchestra/orchestra.db" <<'SQL'
+CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+CREATE TABLE tasks (session_id TEXT PRIMARY KEY, project TEXT NOT NULL REFERENCES projects(name), kind TEXT NOT NULL DEFAULT 'feature', phase TEXT NOT NULL, model_override INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, parent_id TEXT, spawned_from TEXT);
+CREATE TABLE phase_transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES tasks(session_id) ON DELETE CASCADE, from_phase TEXT, to_phase TEXT NOT NULL, model TEXT, created_at INTEGER NOT NULL);
+CREATE TABLE phase_defaults (phase TEXT PRIMARY KEY, target_spec TEXT NOT NULL, updated_at INTEGER NOT NULL);
+INSERT INTO projects VALUES ('orchestra', 1);
+INSERT INTO tasks VALUES ('aaaaaaaa-1111-2222-3333-444444444444', 'orchestra', 'feature', 'plan', 0, 1, 1, NULL, NULL);
+INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at) VALUES ('aaaaaaaa-1111-2222-3333-444444444444', NULL, 'plan', 'claude', 1);
+SQL
+cat > "$T/.orchestra/sessions/orch-1/state.json" <<'JSON'
+{"name":"orch-1","prompt":"Make the widget faster","worktree_path":"/tmp","created_at":1,"last_activity":1,"state":"Completed","id":"aaaaaaaa-1111-2222-3333-444444444444","backend":"claude"}
+JSON
+PASS=0; FAIL=0
+check() { if echo "$2" | grep -qF -- "$3"; then PASS=$((PASS+1)); echo "  PASS: $1"; else FAIL=$((FAIL+1)); echo "  FAIL: $1"; echo "$2" | head -20; fi; }
+K="--task aaaaaaaa"
+DB="$T/.orchestra/orchestra.db"
+check "list shows migrated task" "$("$BIN" task list)" "aaaaaaaa  plan"
+check "schema is v2" "$(sqlite3 "$DB" 'PRAGMA user_version')" "2"
+check "backup written" "$(ls "$T/.orchestra")" "orchestra.db.v1-backup"
+check "session log backfilled" "$(sqlite3 "$DB" 'select role from session_log')" "orchestrator"
+check "status names orchestrator" "$("$BIN" task status $K)" "orchestrator  orch-1"
+check "doc writes template" "$("$BIN" task doc plan $K)" "/.orchestra/tasks/aaaaaaaa-1111-2222-3333-444444444444/plan.md"
+check "template has goal" "$(cat "$T/.orchestra/tasks/aaaaaaaa-1111-2222-3333-444444444444/plan.md")" "**Goal:**"
+check "status shows missing doc" "$("$BIN" task status $K)" "impl-plan.md  missing (written in Plan)"
+check "approve needs --said" "$("$BIN" task approve plan $K 2>&1 || true)" "--said"
+check "human move" "$("$BIN" task move implementation $K)" "from Plan to Implementation"
+check "human move recorded as approval" "$("$BIN" task status $K)" "moved by Rohan in the shell"
+check "feedback add" "$("$BIN" task feedback add $K --kind template --said "tables please" --proposal "templates use tables")" "Recorded feedback #1 (implementation, rohan)."
+check "feedback list" "$("$BIN" task feedback list)" "\"tables please\" → templates use tables"
+check "feedback list by phase" "$("$BIN" task feedback list --phase testing)" "No feedback yet."
+check "worker refuses orchestrator role" "$("$BIN" task worker start $K --role orchestrator --brief /etc/hostname 2>&1 || true)" "the orchestrator is the task's Plan session"
+check "unknown task" "$("$BIN" task status --task zzzzzzzz 2>&1 || true)" "no task"
+echo "task_cli: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

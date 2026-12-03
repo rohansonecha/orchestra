@@ -49,6 +49,65 @@ CREATE TABLE IF NOT EXISTS phase_transitions (
 );
 ";
 
+/// Tables added in build step 2: Rohan's approvals, his feedback, and a
+/// permanent log of every session that was part of a task. `feedback` and
+/// `session_log` have no foreign key, so they outlive deleted tasks.
+const V2_EXTRA_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS approvals (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    point      TEXT NOT NULL,
+    said       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_at    INTEGER
+);
+CREATE TABLE IF NOT EXISTS feedback (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL,
+    phase      TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    said       TEXT NOT NULL,
+    proposal   TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_log (
+    session_id TEXT PRIMARY KEY,
+    task_id    TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    transcript TEXT,
+    added_at   INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at)
+    SELECT session_id, task_id, role, created_at FROM task_sessions;
+";
+
+/// Rohan's go-ahead at an approval point ("plan" or "merge"), in his words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    pub id: i64,
+    pub task_id: String,
+    pub point: String,
+    pub said: String,
+    pub created_at: u64,
+    /// When a move consumed it; an approval allows one move.
+    pub used_at: Option<u64>,
+}
+
+/// Feedback from Rohan and how to make it the default next time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Feedback {
+    pub id: i64,
+    pub task_id: String,
+    pub phase: String,
+    /// Role of the session that recorded it, or "rohan".
+    pub role: String,
+    pub kind: String,
+    pub said: String,
+    pub proposal: String,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRecord {
     pub id: String,
@@ -207,6 +266,7 @@ impl Db {
             tx.commit()?;
         }
         self.conn.execute_batch(V2_TABLES)?;
+        self.conn.execute_batch(V2_EXTRA_TABLES)?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
         Ok(())
@@ -352,13 +412,18 @@ impl Db {
 
     /// Add a session to a task. A second orchestrator is refused by the
     /// `one_orchestrator_per_task` index.
-    pub fn add_member(&self, task_id: &str, session_id: &str, role: Role) -> rusqlite::Result<()> {
+    pub fn add_member(&mut self, task_id: &str, session_id: &str, role: Role) -> rusqlite::Result<()> {
         let now = session::unix_now() as i64;
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES (?1, ?2, ?3, ?4)",
             params![session_id, task_id, role.as_str(), now],
         )?;
-        Ok(())
+        tx.execute(
+            "INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at) VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, task_id, role.as_str(), now],
+        )?;
+        tx.commit()
     }
 
     /// Take a session out of its task.
@@ -387,6 +452,10 @@ impl Db {
         )?;
         tx.execute(
             "INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES (?1, ?2, 'orchestrator', ?3)",
+            params![orchestrator_session, id, now],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at) VALUES (?1, ?2, 'orchestrator', ?3)",
             params![orchestrator_session, id, now],
         )?;
         tx.execute(
@@ -482,6 +551,123 @@ impl Db {
             params![phase.as_str(), spec, now],
         )?;
         Ok(())
+    }
+
+    /// Record Rohan's approval at `point`. `used` marks it consumed at once
+    /// (a move Rohan made himself).
+    pub fn record_approval(&self, task_id: &str, point: &str, said: &str, used: bool) -> rusqlite::Result<i64> {
+        let now = session::unix_now() as i64;
+        self.conn.execute(
+            "INSERT INTO approvals (task_id, point, said, created_at, used_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task_id, point, said, now, used.then_some(now)],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    fn approvals_where(&self, sql_tail: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Approval> {
+        let sql = format!("SELECT id, task_id, point, said, created_at, used_at FROM approvals {sql_tail}");
+        let Ok(mut stmt) = self.conn.prepare(&sql) else { return Vec::new() };
+        stmt.query_map(p, |r| {
+            Ok(Approval {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                point: r.get(2)?,
+                said: r.get(3)?,
+                created_at: r.get::<_, i64>(4)? as u64,
+                used_at: r.get::<_, Option<i64>>(5)?.map(|t| t as u64),
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// The newest approval at `point` that no move has used yet.
+    pub fn unused_approval(&self, task_id: &str, point: &str) -> Option<Approval> {
+        self.approvals_where(
+            "WHERE task_id = ?1 AND point = ?2 AND used_at IS NULL ORDER BY id DESC LIMIT 1",
+            &[&task_id, &point],
+        )
+        .pop()
+    }
+
+    /// Mark an approval as used by a move.
+    pub fn use_approval(&self, id: i64) -> rusqlite::Result<()> {
+        let now = session::unix_now() as i64;
+        self.conn.execute("UPDATE approvals SET used_at = ?1 WHERE id = ?2", params![now, id])?;
+        Ok(())
+    }
+
+    /// A task's approvals, oldest first.
+    pub fn approvals_for(&self, task_id: &str) -> Vec<Approval> {
+        self.approvals_where("WHERE task_id = ?1 ORDER BY id ASC", &[&task_id])
+    }
+
+    /// Record feedback. Kept when the task is deleted.
+    pub fn add_feedback(
+        &self,
+        task_id: &str,
+        phase: &str,
+        role: &str,
+        kind: &str,
+        said: &str,
+        proposal: &str,
+    ) -> rusqlite::Result<i64> {
+        let now = session::unix_now() as i64;
+        self.conn.execute(
+            "INSERT INTO feedback (task_id, phase, role, kind, said, proposal, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task_id, phase, role, kind, said, proposal, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Feedback across all tasks, newest first, optionally for one phase.
+    pub fn recent_feedback(&self, phase: Option<&str>, limit: usize) -> Vec<Feedback> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, task_id, phase, role, kind, said, proposal, created_at FROM feedback
+             WHERE ?1 IS NULL OR phase = ?1 ORDER BY id DESC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![phase, limit as i64], |r| {
+            Ok(Feedback {
+                id: r.get(0)?,
+                task_id: r.get(1)?,
+                phase: r.get(2)?,
+                role: r.get(3)?,
+                kind: r.get(4)?,
+                said: r.get(5)?,
+                proposal: r.get(6)?,
+                created_at: r.get::<_, i64>(7)? as u64,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Remember where a session's transcript is, before its state is removed.
+    pub fn set_transcript(&self, session_id: &str, path: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE session_log SET transcript = ?1 WHERE session_id = ?2",
+            params![path, session_id],
+        )?;
+        Ok(())
+    }
+
+    /// Every session that was ever part of a task: (session id, role,
+    /// transcript path), oldest first.
+    pub fn session_log_for(&self, task_id: &str) -> Vec<(String, Role, Option<String>)> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT session_id, role, transcript FROM session_log WHERE task_id = ?1 ORDER BY added_at ASC, session_id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![task_id], |r| {
+            let role: String = r.get(1)?;
+            Ok((r.get(0)?, Role::parse(&role).unwrap_or(Role::Implementer), r.get(2)?))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// A task's phase transitions, oldest first.
@@ -645,6 +831,51 @@ mod tests {
         assert_eq!(db.members_of(&id).len(), 1);
         db.delete_task(&id).unwrap();
         assert!(db.load_members().is_empty());
+    }
+
+    #[test]
+    fn approvals_are_used_once() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let a = db.record_approval(&id, "plan", "go", false).unwrap();
+        assert_eq!(db.unused_approval(&id, "plan").unwrap().id, a);
+        db.use_approval(a).unwrap();
+        assert!(db.unused_approval(&id, "plan").is_none());
+        let all = db.approvals_for(&id);
+        assert_eq!(all.len(), 1);
+        assert!(all[0].used_at.is_some());
+    }
+
+    #[test]
+    fn feedback_survives_task_delete() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        db.add_feedback(&id, "plan", "orchestrator", "template", "tables please", "templates use tables").unwrap();
+        db.delete_task(&id).unwrap();
+        assert_eq!(db.recent_feedback(None, 10).len(), 1);
+        db.add_feedback(&id, "testing", "tester", "test", "x", "y").unwrap();
+        let testing = db.recent_feedback(Some("testing"), 10);
+        assert_eq!(testing.len(), 1);
+        assert_eq!(testing[0].role, "tester");
+        assert_eq!(db.recent_feedback(None, 10)[0].phase, "testing");
+    }
+
+    #[test]
+    fn session_log_survives_task_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        let mut db = Db::open(&path).unwrap();
+        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        db.add_member(&id, "w1", Role::Implementer).unwrap();
+        db.set_transcript("w1", "/x.jsonl").unwrap();
+        db.delete_task(&id).unwrap();
+        let want = vec![
+            ("o1".to_string(), Role::Orchestrator, None),
+            ("w1".to_string(), Role::Implementer, Some("/x.jsonl".to_string())),
+        ];
+        assert_eq!(db.session_log_for(&id), want);
+        drop(db);
+        assert_eq!(Db::open(&path).unwrap().session_log_for(&id), want);
     }
 
     #[test]

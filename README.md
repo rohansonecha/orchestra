@@ -91,8 +91,9 @@ Pick one (number keys work, and typing filters the list). The row shows **Switch
 ### 7. Branch, repeat, clean up
 
 - `/spawn plan look into the flaky upgrade test` starts a new task from the selected session in the same Kanban project. `/subtask` does the same but links the new task under the selected one, so its card shows `↳ <parent>` and the parent shows how many sub-tasks it has. A leading phase word (`investigate`, `plan`, `impl`, `test`, `review`) picks the column; Plan is the default. Before starting, orchestra asks a side model to pull the context the new task needs out of the parent conversation, and adds a pointer to the parent's transcript.
-- Each card is a task with its own id. The session that plans it is the task's orchestrator; workers it starts (implementer, tester, reviewer) are listed under Sessions with their role and shown on the card as `· implementer`. Moving a card never switches its model: a phase's default model is the model its worker starts on. The task's documents live in `~/.orchestra/tasks/<task id>/`.
 - Agents can do the same from inside a session with `orchestra spawn`, so you can say "start a plan session for each of these issues" and keep working.
+- Each card is a task with its own id. The session that plans it is the task's orchestrator; workers it starts (implementer, tester, reviewer) are listed under Sessions with their role and shown on the card as `· implementer`. Moving a card never switches its model: a phase's default model is the model its worker starts on. The task's documents live in `~/.orchestra/tasks/<task id>/`.
+- **Tasks driven by an orchestrator.** The session that plans a task is its orchestrator. It writes `plan.md`, `impl-plan.md` and `test-plan.md` in `~/.orchestra/tasks/<task id>/`, stops for your approval, then moves the card with `orchestra task move` and starts fresh worker sessions (implementer, tester, reviewer) briefed only by those documents. It stops again before merging. Moving a card yourself counts as approval and tells the orchestrator. You can also type into a worker directly. When you correct any session of the task, in any phase, that session records it with `orchestra task feedback add` and proposes how to make it the default next time (a CI check, a test, a template or instruction change).
 - `/branch` forks a session into a new one: a copy of its conversation, and a new worktree with its uncommitted work, so you can try another approach.
 - `/loop 10m check CI and fix failures` resends a prompt whenever the session is idle; `/loop stop` ends it.
 - Ctrl+P pins a session, yours or one from outside orchestra, to a Pinned group at the top of the list; Ctrl+P again unpins it. An outside session stays pinned after you adopt it.
@@ -165,7 +166,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/bug <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
 | `/teleport [infra]`, `/teleport back` | Move the selected session to a SkyPilot cluster and back (experimental, see below) |
 
-On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] <prompt>` (start a task from the session it runs in; see `orchestra spawn --help`), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
+On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] <prompt>` (start a task from the session it runs in; see `orchestra spawn --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
 ### Worktrees
 
@@ -267,7 +268,8 @@ orchestra/
 │   ├── import.rs        # finds Claude Code, Codex and pi sessions on disk
 │   ├── commands.rs      # session commands (/btw, /loop, /code-review, /bug, …)
 │   ├── spawn.rs         # orchestra spawn, /spawn, /subtask
-│   ├── task.rs          # Kanban tasks: the roles of a task's sessions
+│   ├── task.rs          # Kanban tasks: roles, moves and approvals, workers, orchestra task
+│   ├── docs.rs          # task documents: templates and status lines
 │   ├── db.rs            # ~/.orchestra/orchestra.db: projects, tasks, task sessions, phase moves
 │   ├── coverage.rs      # orchestra roi
 │   ├── teleport.rs      # /teleport (experimental)
@@ -277,6 +279,7 @@ orchestra/
 │   ├── config.rs        # ~/.orchestra/config.json
 │   ├── view_state.rs    # ~/.orchestra/view.json: the view, board project and selection, restored on start
 │   └── …                # tree view, rename, paths
+├── tui/templates/       # task document templates and role notes (built into the binary)
 ├── pi/
 │   ├── extensions/claude-look.ts   # Claude Code-style tool rendering for pi
 │   ├── agents/                     # pi agent definitions

@@ -16,7 +16,7 @@ use crate::command;
 use crate::commands;
 use crate::config::{self, Config};
 use crate::db::{Db, Member, TaskRecord};
-use crate::task::Role;
+use crate::task::{self, Caller, Role};
 use crate::history;
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
@@ -597,21 +597,24 @@ impl App {
             self.status_message = "No task selected to move".into();
             return;
         };
-        let Some(task) = self.task_of(&self.sessions[idx]).cloned() else { return };
-        let target_phase = if delta < 0 { task.phase.prev() } else { task.phase.next() };
+        let Some(cur) = self.task_of(&self.sessions[idx]).cloned() else { return };
+        let target_phase = if delta < 0 { cur.phase.prev() } else { cur.phase.next() };
         let Some(to_phase) = target_phase else {
-            self.status_message = format!("Already in {}", task.phase.label());
+            self.status_message = format!("Already in {}", cur.phase.label());
             return;
         };
-        let model_label =
-            switch::Target { backend: self.sessions[idx].backend, model: self.sessions[idx].model.clone() }.label();
-        if let Err(e) = self.db.move_phase(&task.id, task.phase, to_phase, Some(&model_label)) {
-            self.status_message = format!("Phase move failed: {e}");
-            return;
-        }
-        if let Some(t) = self.tasks.get_mut(&task.id) {
-            t.phase = to_phase;
-            t.updated_at = session::unix_now();
+        let moved = match task::move_task(&mut self.db, &cur.id, to_phase, &Caller::Human("TUI")) {
+            Ok(m) => m,
+            Err(e) => {
+                self.status_message = e;
+                return;
+            }
+        };
+        self.tasks = self.db.load_tasks();
+        if let Some(n) = moved.notice {
+            std::thread::spawn(move || {
+                task::send_notice(&n);
+            });
         }
         // Follow the task into its new column.
         self.kanban_phase = to_phase;
@@ -2488,7 +2491,16 @@ impl App {
             None => logs.push("directory left in place".to_string()),
         }
 
-        // 3. Remove the state directory + .ready marker.
+        // Keep the transcript findable after the session's state is gone.
+        if let Some(s) = self.sessions.iter().find(|s| s.name == name).filter(|_| member.is_some()) {
+            if let Some(p) = switch::native_transcript(s) {
+                if let Err(e) = self.db.set_transcript(&s.id, &p.to_string_lossy()) {
+                    logs.push(format!("transcript not logged: {e}"));
+                }
+            }
+        }
+
+                // 3. Remove the state directory + .ready marker.
         let state_dir = paths::sessions_dir().join(name);
         let ready_marker = paths::sessions_dir().join(format!("{name}.ready"));
         let mut rm_ok = std::fs::remove_dir_all(&state_dir).is_ok();

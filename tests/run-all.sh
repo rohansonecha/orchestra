@@ -24,6 +24,10 @@ echo "--- Upgrade Safety ---"
 bash "$SCRIPT_DIR/upgrade.sh"
 echo ""
 
+echo "--- orchestra task CLI ---"
+(cd ~/orchestra/tui && source ~/.cargo/env && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
+echo ""
+
 echo "--- Tree View: Rust unit tests ---"
 cd ~/orchestra/tui && source ~/.cargo/env && cargo test --quiet 2>&1 | tail -5
 echo ""

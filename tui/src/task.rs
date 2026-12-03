@@ -1,7 +1,17 @@
 // task.rs — Kanban tasks as units of work: roles of the sessions in a task,
 // moves between phases, worker sessions, and the `orchestra task` CLI.
 
-use crate::session::Phase;
+use std::path::{Path, PathBuf};
+
+use crate::app::{pane_state, PaneState};
+use crate::commands;
+use crate::config::Config;
+use crate::db::{Db, TaskRecord};
+use crate::docs::{self, DocSpec};
+use crate::paths;
+use crate::session::{self, Phase, Session};
+use crate::spawn;
+use crate::switch::Target;
 
 /// The part a session plays in a Kanban task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,9 +51,725 @@ impl Role {
     }
 }
 
+/// The two points where Rohan approves: before Implementation, before merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalPoint {
+    Plan,
+    Merge,
+}
+
+impl ApprovalPoint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Merge => "merge",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "plan" => Some(Self::Plan),
+            "merge" => Some(Self::Merge),
+            _ => None,
+        }
+    }
+}
+
+/// How a piece of feedback could be right by default next time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixKind {
+    Ci,
+    Test,
+    Template,
+    Instruction,
+    Design,
+    None,
+}
+
+impl FixKind {
+    pub const ALL: [FixKind; 6] =
+        [FixKind::Ci, FixKind::Test, FixKind::Template, FixKind::Instruction, FixKind::Design, FixKind::None];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ci => "ci",
+            Self::Test => "test",
+            Self::Template => "template",
+            Self::Instruction => "instruction",
+            Self::Design => "design",
+            Self::None => "none",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+}
+
+/// Who asked for an action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    /// Rohan, from "TUI", "PWA" or "shell".
+    Human(&'static str),
+    /// A session of the task, in this role.
+    Member(Role),
+    /// A session that is not part of the task.
+    Outsider,
+}
+
+/// The result of a move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moved {
+    pub from: Phase,
+    pub to: Phase,
+    pub title: String,
+    /// (orchestrator tmux name, text) to send when Rohan moved the task.
+    pub notice: Option<(String, String)>,
+}
+
+/// Crossing from Investigate or Plan into Implementation or later needs
+/// Rohan's approval (point a).
+pub fn crosses_plan_gate(from: Phase, to: Phase) -> bool {
+    from.index() <= Phase::Plan.index() && to.index() >= Phase::Implementation.index()
+}
+
+/// Only Rohan and the orchestrator drive a task.
+pub fn may_drive(caller: &Caller, task_id: &str) -> Result<(), String> {
+    match caller {
+        Caller::Human(_) | Caller::Member(Role::Orchestrator) => Ok(()),
+        Caller::Member(r) => Err(format!("only the orchestrator can do that; this session is the task's {}", r.as_str())),
+        Caller::Outsider => Err(format!("this session is not part of task {task_id}")),
+    }
+}
+
+/// Any member of the task, or Rohan. Used only by `feedback add`.
+pub fn is_member(caller: &Caller, task_id: &str) -> Result<(), String> {
+    match caller {
+        Caller::Human(_) | Caller::Member(_) => Ok(()),
+        Caller::Outsider => Err(format!("this session is not part of task {task_id}")),
+    }
+}
+
+/// The message the orchestrator gets when Rohan moves its task himself.
+pub fn move_notice(from: Phase, to: Phase, caller: &Caller, orchestrator_tmux: Option<&str>) -> Option<(String, String)> {
+    match (caller, orchestrator_tmux) {
+        (Caller::Human(_), Some(name)) => Some((
+            name.to_string(),
+            format!(
+                "[orchestra] Rohan moved this task from {} to {}. Run orchestra task status, then carry on from the {} phase.",
+                from.label(),
+                to.label(),
+                to.label()
+            ),
+        )),
+        _ => None,
+    }
+}
+
+/// Move a task to another phase. The TUI, the PWA and `orchestra task move`
+/// all go through here. An orchestrator needs an unused plan approval to
+/// cross into Implementation; a move Rohan makes counts as his approval.
+pub fn move_task(db: &mut Db, task_id: &str, to: Phase, caller: &Caller) -> Result<Moved, String> {
+    let task = db.task(task_id).ok_or_else(|| format!("no task {task_id}"))?;
+    if to == task.phase {
+        return Err(format!("the task is already in {}", to.label()));
+    }
+    may_drive(caller, task_id)?;
+    let gate = crosses_plan_gate(task.phase, to);
+    let approval = if gate && *caller == Caller::Member(Role::Orchestrator) {
+        Some(db.unused_approval(task_id, ApprovalPoint::Plan.as_str()).ok_or_else(|| {
+            "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\"".to_string()
+        })?)
+    } else {
+        None
+    };
+    let orch = db.orchestrator_of(task_id).and_then(|id| spawn::find_session(&id));
+    let label = orch.as_ref().map(|s| Target { backend: s.backend, model: s.model.clone() }.label());
+    let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| task_id.to_string());
+    db.move_phase(task_id, task.phase, to, label.as_deref()).map_err(|e| format!("phase move failed: {e}"))?;
+    if let Some(a) = approval {
+        let _ = db.use_approval(a.id);
+    }
+    if let (true, Caller::Human(src)) = (gate, caller) {
+        let _ = db.record_approval(task_id, ApprovalPoint::Plan.as_str(), &format!("moved by Rohan in the {src}"), true);
+    }
+    let notice = move_notice(task.phase, to, caller, orch.as_ref().map(|s| s.name.as_str()));
+    Ok(Moved { from: task.phase, to, title, notice })
+}
+
+/// Type a notice into the orchestrator's session. False when it is not running.
+pub fn send_notice(n: &(String, String)) -> bool {
+    session::tmux_alive(&n.0) && commands::send_to_session(&n.0, &n.1).is_ok()
+}
+
+/// Instructions for the orchestrator, added to its system prompt.
+pub const ORCHESTRATOR_NOTE: &str = include_str!("../templates/roles/orchestrator.md");
+
+/// Role instructions for a worker's first prompt.
+pub fn worker_note(role: Role) -> &'static str {
+    match role {
+        Role::Orchestrator => "",
+        Role::Implementer => include_str!("../templates/roles/implementer.md"),
+        Role::Tester => include_str!("../templates/roles/tester.md"),
+        Role::Reviewer => include_str!("../templates/roles/reviewer.md"),
+    }
+}
+
+/// A worker's first prompt: its role note, then where its brief is.
+pub fn worker_prompt(role: Role, title: &str, task_id: &str, brief: &Path) -> String {
+    format!(
+        "{}\n---\n\nYou are the {} of the orchestra task \"{title}\" (task id {task_id}).\nYour brief: {}\nTask documents: {}\nRead your brief in full before you start; it is your only context.\n",
+        worker_note(role),
+        role.as_str(),
+        brief.display(),
+        paths::task_dir(task_id).display()
+    )
+}
+
+/// Start a fresh worker session in the orchestrator's worktree, briefed
+/// only by `brief`.
+pub fn start_worker(
+    db: &mut Db,
+    task_id: &str,
+    role: Role,
+    brief: &Path,
+    model: Option<&str>,
+    replace: bool,
+) -> Result<Session, String> {
+    if role == Role::Orchestrator {
+        return Err("the orchestrator is the task's Plan session; start an implementer, tester or reviewer".into());
+    }
+    let missing = || format!("brief {} is missing or empty", brief.display());
+    let brief = std::fs::canonicalize(brief).map_err(|_| missing())?;
+    if std::fs::metadata(&brief).map(|m| !m.is_file() || m.len() == 0).unwrap_or(true) {
+        return Err(missing());
+    }
+    let orch = db
+        .orchestrator_of(task_id)
+        .and_then(|id| spawn::find_session(&id))
+        .ok_or("the task has no orchestrator session")?;
+    let running: Vec<String> = db
+        .members_of(task_id)
+        .into_iter()
+        .filter(|m| m.role == role)
+        .filter_map(|m| spawn::find_session(&m.session_id))
+        .map(|s| s.name)
+        .filter(|n| session::tmux_alive(n))
+        .collect();
+    if let Some(name) = running.first() {
+        if !replace {
+            return Err(format!(
+                "a {} is already running ({name}); pass --replace to stop it and start a new one",
+                role.as_str()
+            ));
+        }
+        // The stopped worker's row and state stay, so it can still be read.
+        for n in &running {
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", n])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let target = match model {
+        Some(m) => Target::parse(m)
+            .ok_or_else(|| format!("unknown model {m}; use forms like claude:opus or pi:<provider>/<model>"))?,
+        None => db.phase_target(role.phase()).unwrap_or_else(|| {
+            let config = Config::load();
+            Target { backend: config.default_backend, model: config.model_for(config.default_backend) }
+        }),
+    };
+    let title = orch.display_title();
+    let name = session::generate_name(&format!("{} {title}", role.as_str()));
+    let prompt = worker_prompt(role, &title, task_id, &brief);
+    // No repo_root or branch: deleting the worker never removes the shared worktree.
+    let mut sess = Session::new(name, prompt, orch.worktree_path.clone(), target.backend);
+    sess.model = target.model.clone();
+    sess.title = Some(format!("{title} · {}", role.as_str()));
+    db.add_member(task_id, &sess.id, role).map_err(|e| format!("task DB write failed: {e}"))?;
+    if let Err(e) = session::spawn(&sess) {
+        let _ = db.remove_member(&sess.id);
+        return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
+    }
+    session::save_session(&sess);
+    Ok(sess)
+}
+
+fn local_time(unix: u64) -> String {
+    use chrono::TimeZone;
+    chrono::Local
+        .timestamp_opt(unix as i64, 0)
+        .single()
+        .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn session_state(s: &Session) -> &'static str {
+    if !session::tmux_alive(&s.name) {
+        return "stopped";
+    }
+    match pane_state(&s.name) {
+        PaneState::Working => "working",
+        PaneState::Waiting => "waiting",
+        PaneState::Idle => "ready",
+    }
+}
+
+fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
+    db.orchestrator_of(task_id).and_then(|id| spawn::find_session(&id))
+}
+
+/// `orchestra task status`: phase, documents, sessions, approvals, phases.
+pub fn status_text(db: &Db, task: &TaskRecord) -> String {
+    let orch = orchestrator_session(db, &task.id);
+    let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| "(no orchestrator)".into());
+    let mut out = format!("Task {}  \"{title}\"\n", task.id);
+    out.push_str(&format!("{} · {} · {}\n", task.project, task.kind.label(), task.phase.label()));
+    if let Some(goal) = orch.as_ref().and_then(|s| s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)) {
+        out.push_str(&format!("Goal: {}\n", goal.chars().take(100).collect::<String>()));
+    }
+    out.push_str(&format!("\nDocuments  {}/\n", paths::task_dir(&task.id).display()));
+    for d in &docs::DOCS {
+        let p = docs::path(&task.id, d);
+        let state = if !p.exists() {
+            format!("missing (written in {})", d.written_in.label())
+        } else {
+            match docs::read_status(&p) {
+                Some(st) => format!("{}, waiting for {}, round {}", st.state, st.waiting_for, st.round),
+                None => "no status line".into(),
+            }
+        };
+        out.push_str(&format!("  {:<14}{state}\n", d.file));
+    }
+    // Every session that was ever part of the task, deleted ones included.
+    out.push_str("Sessions\n");
+    let log = db.session_log_for(&task.id);
+    if log.is_empty() {
+        out.push_str("  none\n");
+    }
+    for (id, role, _) in &log {
+        match spawn::find_session(id) {
+            Some(s) => {
+                let target = Target { backend: s.backend, model: s.model.clone() }.label();
+                out.push_str(&format!("  {:<14}{}  {}  {target}\n", role.as_str(), s.name, session_state(&s)));
+            }
+            None => out.push_str(&format!("  {:<14}{id}  deleted\n", role.as_str())),
+        }
+    }
+    out.push_str("Approvals\n");
+    let approvals = db.approvals_for(&task.id);
+    if approvals.is_empty() {
+        out.push_str("  none\n");
+    }
+    for a in &approvals {
+        let used = if a.used_at.is_some() { "used" } else { "not used yet" };
+        out.push_str(&format!("  {:<6} {}  \"{}\"  {used}\n", a.point, local_time(a.created_at), a.said));
+    }
+    out.push_str("Phases\n");
+    let moves = db.transitions_for(&task.id);
+    if moves.is_empty() {
+        out.push_str("  none\n");
+    } else {
+        let line = moves
+            .iter()
+            .map(|t| format!("{} {}", t.to_phase.label(), local_time(t.created_at)))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        out.push_str(&format!("  {line}\n"));
+    }
+    out
+}
+
+/// `orchestra task list`: one line per task, newest first.
+pub fn list_text(db: &Db) -> String {
+    let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().collect();
+    tasks.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+    if tasks.is_empty() {
+        return "No tasks.\n".into();
+    }
+    let mut out = String::new();
+    for t in &tasks {
+        let title = orchestrator_session(db, &t.id).map(|s| s.display_title()).unwrap_or_else(|| "(no orchestrator)".into());
+        let n = db.members_of(&t.id).len();
+        let short: String = t.id.chars().take(8).collect();
+        out.push_str(&format!("{short}  {:<14} {:<12} {title}  ({n} sessions)\n", t.phase.as_str(), t.project));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `orchestra task`
+// ---------------------------------------------------------------------------
+
+pub const USAGE: &str = "\
+usage: orchestra task <command> [--task <id>]
+
+Drive the Kanban task this session belongs to (or --task).
+
+  status                              phase, sessions and roles, documents, approvals
+  list                                every task, one line each
+  move <phase>                        investigate | plan | implementation | testing | review
+  approve <plan|merge> --said <text>  record Rohan's approval in his words
+  doc <plan|impl-plan|test-plan|review>
+                                      print the document's path; write its template if missing
+  worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--replace]
+                                      start a worker session in the task's worktree
+  feedback add --kind <ci|test|template|instruction|design|none>
+               --said <text> --proposal <text> [--phase <phase>]
+                                      record feedback and how to make it the default;
+                                      phase defaults to the task's phase now
+  feedback list [--phase <phase>] [--limit <n>]
+                                      recent feedback across all tasks (default 20)
+
+  --task <key>    task id or its first 8+ characters, or the name or id of
+                  any of the task's sessions (default: this tmux session's task)";
+
+/// A parsed `orchestra task` command.
+#[derive(Debug)]
+pub enum Cmd {
+    Status,
+    List,
+    Move(Phase),
+    Approve { point: ApprovalPoint, said: String },
+    Doc(&'static DocSpec),
+    WorkerStart { role: Role, brief: PathBuf, model: Option<String>, replace: bool },
+    FeedbackAdd { phase: Option<Phase>, kind: FixKind, said: String, proposal: String },
+    FeedbackList { phase: Option<Phase>, limit: usize },
+}
+
+/// Parse `orchestra task` arguments into a command and the `--task` key.
+pub fn parse_cli(args: &[String]) -> Result<(Cmd, Option<String>), String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut flags: std::collections::HashMap<&'static str, String> = std::collections::HashMap::new();
+    let mut replace = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let flag: &'static str = match arg.as_str() {
+            "-h" | "--help" => return Err(USAGE.into()),
+            "--replace" => {
+                replace = true;
+                continue;
+            }
+            "--task" => "--task",
+            "--said" => "--said",
+            "--role" => "--role",
+            "--brief" => "--brief",
+            "--model" => "--model",
+            "--kind" => "--kind",
+            "--proposal" => "--proposal",
+            "--phase" => "--phase",
+            "--limit" => "--limit",
+            s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
+            s => {
+                words.push(s.to_string());
+                continue;
+            }
+        };
+        let v = it.next().cloned().ok_or_else(|| format!("{flag} needs a value"))?;
+        flags.insert(flag, v);
+    }
+    let key = flags.remove("--task");
+    let need = |flags: &std::collections::HashMap<&str, String>, cmd: &str, flag: &str| {
+        flags.get(flag).cloned().ok_or_else(|| format!("{cmd} needs {flag}"))
+    };
+    let phase_flag = |flags: &std::collections::HashMap<&str, String>| -> Result<Option<Phase>, String> {
+        flags
+            .get("--phase")
+            .map(|v| Phase::parse(v).ok_or_else(|| format!("unknown phase: {v}")))
+            .transpose()
+    };
+    let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    let cmd = match w.as_slice() {
+        [] => return Err(USAGE.into()),
+        ["status"] => Cmd::Status,
+        ["list"] => Cmd::List,
+        ["move", p] => Cmd::Move(Phase::parse(p).ok_or_else(|| format!("unknown phase: {p}"))?),
+        ["move"] => return Err("move needs a phase".into()),
+        ["approve", p] => {
+            let point = ApprovalPoint::parse(p).ok_or_else(|| format!("unknown approval point: {p}; use plan or merge"))?;
+            let said = need(&flags, "approve", "--said")?;
+            if said.trim().is_empty() {
+                return Err("--said must quote Rohan".into());
+            }
+            Cmd::Approve { point, said }
+        }
+        ["doc", d] => Cmd::Doc(docs::spec(d).ok_or_else(|| format!("unknown document: {d}; use plan, impl-plan, test-plan or review"))?),
+        ["worker", "start"] => {
+            let r = need(&flags, "worker start", "--role")?;
+            let role = Role::parse(&r).ok_or_else(|| format!("unknown role: {r}"))?;
+            let brief = PathBuf::from(need(&flags, "worker start", "--brief")?);
+            Cmd::WorkerStart { role, brief, model: flags.get("--model").cloned(), replace }
+        }
+        ["feedback", "add"] => {
+            let k = need(&flags, "feedback add", "--kind")?;
+            let kind = FixKind::parse(&k).ok_or_else(|| format!("unknown kind: {k}"))?;
+            let said = need(&flags, "feedback add", "--said")?;
+            if said.trim().is_empty() {
+                return Err("--said must quote Rohan".into());
+            }
+            let proposal = need(&flags, "feedback add", "--proposal")?;
+            Cmd::FeedbackAdd { phase: phase_flag(&flags)?, kind, said, proposal }
+        }
+        ["feedback", "list"] => {
+            let limit = match flags.get("--limit") {
+                Some(v) => v.parse().map_err(|_| format!("--limit needs a number, not {v}"))?,
+                None => 20,
+            };
+            Cmd::FeedbackList { phase: phase_flag(&flags)?, limit }
+        }
+        _ => return Err(format!("unknown command: {}\n\n{USAGE}", words.join(" "))),
+    };
+    Ok((cmd, key))
+}
+
+/// The task named by `--task`, else the task of this tmux session.
+fn resolve(db: &Db, key: Option<&str>) -> Result<TaskRecord, String> {
+    match key {
+        Some(k) => db
+            .find_task(k)
+            .or_else(|| spawn::find_session(k).and_then(|s| db.task_for_session(&s.id)).map(|(t, _)| t))
+            .ok_or_else(|| format!("no task or task session matches {k}")),
+        None => spawn::current_session()
+            .and_then(|s| db.task_for_session(&s.id))
+            .map(|(t, _)| t)
+            .ok_or_else(|| "not inside an orchestra task session; pass --task <id>".into()),
+    }
+}
+
+/// Who is running this command, relative to the task.
+fn caller(db: &Db, task_id: &str) -> Caller {
+    match spawn::current_session() {
+        None => Caller::Human("shell"),
+        Some(s) => match db.task_for_session(&s.id) {
+            Some((t, role)) if t.id == task_id => Caller::Member(role),
+            _ => Caller::Outsider,
+        },
+    }
+}
+
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let (cmd, key) = parse_cli(args)?;
+    let mut db = Db::open_default();
+    match cmd {
+        Cmd::List => {
+            print!("{}", list_text(&db));
+            return Ok(());
+        }
+        Cmd::FeedbackList { phase, limit } => {
+            let rows = db.recent_feedback(phase.map(Phase::as_str), limit);
+            if rows.is_empty() {
+                println!("No feedback yet.");
+            }
+            for f in rows {
+                let short: String = f.task_id.chars().take(8).collect();
+                println!(
+                    "#{} {} {} {} {} \"{}\" → {}  (task {short})",
+                    f.id,
+                    local_time(f.created_at),
+                    f.phase,
+                    f.role,
+                    f.kind,
+                    f.said,
+                    f.proposal
+                );
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let task = resolve(&db, key.as_deref())?;
+    let who = caller(&db, &task.id);
+    match cmd {
+        Cmd::Status => print!("{}", status_text(&db, &task)),
+        Cmd::Move(to) => {
+            let m = move_task(&mut db, &task.id, to, &who)?;
+            println!("Moved \"{}\" from {} to {}.", m.title, m.from.label(), m.to.label());
+            if let Some(n) = &m.notice {
+                if send_notice(n) {
+                    println!("Told the orchestrator.");
+                } else {
+                    println!("The orchestrator is not running; it will see the move in orchestra task status.");
+                }
+            }
+        }
+        Cmd::Approve { point, said } => {
+            may_drive(&who, &task.id)?;
+            db.record_approval(&task.id, point.as_str(), &said, false).map_err(|e| format!("task DB write failed: {e}"))?;
+            println!("Recorded Rohan's approval for {}.", point.as_str());
+        }
+        Cmd::Doc(spec) => {
+            let title = orchestrator_session(&db, &task.id).map(|s| s.display_title()).unwrap_or_else(|| task.id.clone());
+            let p = docs::ensure(&task.id, spec, &title).map_err(|e| format!("cannot write {}: {e}", spec.file))?;
+            println!("{}", p.display());
+        }
+        Cmd::WorkerStart { role, brief, model, replace } => {
+            may_drive(&who, &task.id)?;
+            let s = start_worker(&mut db, &task.id, role, &brief, model.as_deref(), replace)?;
+            let target = Target { backend: s.backend, model: s.model.clone() }.label();
+            let brief = std::fs::canonicalize(&brief).unwrap_or(brief);
+            println!("Started {} {} on {target} with brief {}.", role.as_str(), s.name, brief.display());
+        }
+        Cmd::FeedbackAdd { phase, kind, said, proposal } => {
+            is_member(&who, &task.id)?;
+            let phase = phase.unwrap_or(task.phase);
+            let role = match &who {
+                Caller::Member(r) => r.as_str(),
+                _ => "rohan",
+            };
+            let id = db
+                .add_feedback(&task.id, phase.as_str(), role, kind.as_str(), &said, &proposal)
+                .map_err(|e| format!("task DB write failed: {e}"))?;
+            println!("Recorded feedback #{id} ({}, {role}).", phase.as_str());
+        }
+        Cmd::List | Cmd::FeedbackList { .. } => unreachable!("handled before resolving the task"),
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::classify::IngestKind;
+
+    fn task_in(db: &mut Db, phase: Phase) -> String {
+        db.create_task("o1", "default", IngestKind::Feature, phase, None).unwrap().id
+    }
+
+    #[test]
+    fn gate_boundaries() {
+        assert!(crosses_plan_gate(Phase::Plan, Phase::Implementation));
+        assert!(crosses_plan_gate(Phase::Investigate, Phase::Review));
+        assert!(crosses_plan_gate(Phase::Plan, Phase::Testing));
+        assert!(!crosses_plan_gate(Phase::Implementation, Phase::Testing));
+        assert!(!crosses_plan_gate(Phase::Review, Phase::Plan));
+        assert!(!crosses_plan_gate(Phase::Investigate, Phase::Plan));
+    }
+
+    #[test]
+    fn orchestrator_needs_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, Phase::Plan);
+        let orch = Caller::Member(Role::Orchestrator);
+        let e = move_task(&mut db, &id, Phase::Implementation, &orch).unwrap_err();
+        assert!(e.contains("has not approved"), "{e}");
+        db.record_approval(&id, "plan", "go", false).unwrap();
+        move_task(&mut db, &id, Phase::Implementation, &orch).unwrap();
+        assert_eq!(db.task(&id).unwrap().phase, Phase::Implementation);
+        assert!(db.unused_approval(&id, "plan").is_none());
+        move_task(&mut db, &id, Phase::Plan, &orch).unwrap();
+        assert!(move_task(&mut db, &id, Phase::Implementation, &orch).is_err());
+    }
+
+    #[test]
+    fn workers_and_outsiders_cannot_move() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, Phase::Implementation);
+        let e = move_task(&mut db, &id, Phase::Testing, &Caller::Member(Role::Implementer)).unwrap_err();
+        assert!(e.contains("only the orchestrator"), "{e}");
+        let e = move_task(&mut db, &id, Phase::Testing, &Caller::Outsider).unwrap_err();
+        assert!(e.contains("not part of task"), "{e}");
+        assert!(is_member(&Caller::Member(Role::Tester), &id).is_ok());
+        assert!(is_member(&Caller::Outsider, &id).is_err());
+    }
+
+    #[test]
+    fn human_move_records_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, Phase::Plan);
+        move_task(&mut db, &id, Phase::Implementation, &Caller::Human("TUI")).unwrap();
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].said, "moved by Rohan in the TUI");
+        assert!(a[0].used_at.is_some());
+    }
+
+    #[test]
+    fn notice_only_for_human() {
+        let n = move_notice(Phase::Plan, Phase::Implementation, &Caller::Human("TUI"), Some("orch-1")).unwrap();
+        assert_eq!(n.0, "orch-1");
+        assert!(n.1.starts_with("[orchestra] Rohan moved this task from Plan to Implementation"), "{}", n.1);
+        assert!(move_notice(Phase::Plan, Phase::Implementation, &Caller::Member(Role::Orchestrator), Some("orch-1")).is_none());
+        assert!(move_notice(Phase::Plan, Phase::Implementation, &Caller::Human("TUI"), None).is_none());
+    }
+
+    #[test]
+    fn worker_prompt_names_brief() {
+        let p = worker_prompt(Role::Implementer, "T", "abc", Path::new("/x/impl-plan.md"));
+        assert!(p.starts_with(worker_note(Role::Implementer).lines().next().unwrap()));
+        assert!(p.contains("You are the implementer of the orchestra task \"T\""));
+        assert!(p.contains("/x/impl-plan.md"));
+    }
+
+    #[test]
+    fn orchestrator_cannot_be_a_worker() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, Phase::Plan);
+        assert!(start_worker(&mut db, &id, Role::Orchestrator, Path::new("/x"), None, false).is_err());
+    }
+
+    #[test]
+    fn missing_brief_is_refused() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, Phase::Plan);
+        let dir = tempfile::tempdir().unwrap();
+        let e = start_worker(&mut db, &id, Role::Implementer, &dir.path().join("none.md"), None, false).unwrap_err();
+        assert!(e.contains("missing or empty"), "{e}");
+        let empty = dir.path().join("empty.md");
+        std::fs::write(&empty, "").unwrap();
+        let e = start_worker(&mut db, &id, Role::Implementer, &empty, None, false).unwrap_err();
+        assert!(e.contains("missing or empty"), "{e}");
+    }
+
+    #[test]
+    fn status_text_lists_documents() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut task = db.create_task("no-such-session", "default", IngestKind::Feature, Phase::Plan, None).unwrap();
+        // Use an id with no documents on disk.
+        task.id = format!("test-{}", uuid::Uuid::now_v7());
+        let out = status_text(&db, &task);
+        assert!(out.contains("impl-plan.md  missing (written in Plan)"), "{out}");
+        assert!(out.contains("Sessions\n  none"), "{out}");
+    }
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_commands() {
+        assert!(matches!(parse_cli(&args(&["move", "impl"])).unwrap().0, Cmd::Move(Phase::Implementation)));
+        let (c, k) = parse_cli(&args(&["status", "--task", "abc12345"])).unwrap();
+        assert!(matches!(c, Cmd::Status));
+        assert_eq!(k.as_deref(), Some("abc12345"));
+        assert!(matches!(parse_cli(&args(&["doc", "impl"])).unwrap().0, Cmd::Doc(d) if d.key == "impl-plan"));
+        assert!(matches!(
+            parse_cli(&args(&["worker", "start", "--role", "orchestrator", "--brief", "x"])).unwrap().0,
+            Cmd::WorkerStart { role: Role::Orchestrator, .. }
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["feedback", "add", "--kind", "test", "--said", "a", "--proposal", "b"])).unwrap().0,
+            Cmd::FeedbackAdd { phase: None, kind: FixKind::Test, .. }
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["feedback", "list", "--phase", "testing"])).unwrap().0,
+            Cmd::FeedbackList { phase: Some(Phase::Testing), limit: 20 }
+        ));
+    }
+
+    #[test]
+    fn parse_cli_errors() {
+        let err = |a: &[&str]| parse_cli(&args(a)).unwrap_err();
+        assert!(err(&["approve", "plan"]).contains("--said"));
+        assert!(err(&["approve", "plan", "--said", " "]).contains("must quote Rohan"));
+        assert!(err(&["worker", "start", "--brief", "x"]).contains("--role"));
+        assert!(err(&["feedback", "add", "--kind", "lint", "--said", "a", "--proposal", "b"]).contains("unknown kind"));
+        assert!(err(&["frobnicate"]).contains("unknown command"));
+        assert!(err(&["status", "--bogus"]).contains("unknown option"));
+        assert!(err(&[]).starts_with("usage:"));
+    }
 
     #[test]
     fn role_roundtrip() {
