@@ -924,13 +924,26 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
     };
 
     // Collapse consecutive assistant messages between user turns and keep
-    // only the last assistant message that contains text.
+    // only the last assistant message that contains text. Questions the
+    // agent asked (AskUserQuestion) and the user's answers are shown as
+    // their own turns, since they are part of the conversation.
     let mut turns: Vec<PreviewLine> = Vec::new();
     let mut pending_assistant: Option<String> = None;
+    let mut asks: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for m in msgs {
         match m.role {
             Role::User => {
+                for b in &m.blocks {
+                    if let Block::Result { id, output, .. } = b {
+                        if asks.remove(id) {
+                            if let Some(a) = pending_assistant.take() {
+                                turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
+                            }
+                            turns.push(PreviewLine { kind: PreviewKind::UserText, text: format_answers(output) });
+                        }
+                    }
+                }
                 let text = extract_text(m);
                 if text.is_empty() {
                     // Tool-result-only user message (Claude/Codex/pi internal turn).
@@ -942,9 +955,26 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                 turns.push(PreviewLine { kind: PreviewKind::UserText, text });
             }
             Role::Assistant => {
-                let text = extract_text(m);
-                if !text.is_empty() {
-                    pending_assistant = Some(text);
+                let mut parts: Vec<&str> = Vec::new();
+                for b in &m.blocks {
+                    match b {
+                        Block::Text(t) if !t.trim().is_empty() => parts.push(t.trim()),
+                        Block::Call { id, tool: crate::history::Tool::Other { name, args } } if name == "AskUserQuestion" => {
+                            if !parts.is_empty() {
+                                pending_assistant = Some(parts.join("\n\n"));
+                                parts.clear();
+                            }
+                            if let Some(a) = pending_assistant.take() {
+                                turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
+                            }
+                            turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: format_questions(args) });
+                            asks.insert(id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if !parts.is_empty() {
+                    pending_assistant = Some(parts.join("\n\n"));
                 }
             }
         }
@@ -965,9 +995,64 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
     out
 }
 
+/// An AskUserQuestion call as thread text: each question and its options.
+fn format_questions(args: &serde_json::Value) -> String {
+    let mut out = Vec::new();
+    for q in args.get("questions").and_then(|v| v.as_array()).into_iter().flatten() {
+        let mut block = vec![q.get("question").and_then(|v| v.as_str()).unwrap_or("Question").to_string()];
+        for (i, o) in q.get("options").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
+            block.push(format!("{}. {}", i + 1, o.get("label").and_then(|v| v.as_str()).unwrap_or("")));
+        }
+        out.push(block.join("\n"));
+    }
+    if out.is_empty() { "Asked a question".into() } else { out.join("\n\n") }
+}
+
+/// The user's answers from an AskUserQuestion result
+/// (`... "question"="answer", "question"="answer". ...`).
+fn format_answers(output: &str) -> String {
+    let mut pairs = Vec::new();
+    let mut rest = output;
+    while let Some(i) = rest.find("\"=\"") {
+        let q = rest[..i].rsplit('"').next().unwrap_or("").to_string();
+        let after = &rest[i + 3..];
+        let Some(j) = after.find('"') else { break };
+        pairs.push((q, after[..j].to_string()));
+        rest = &after[j + 1..];
+    }
+    match pairs.len() {
+        0 => output.trim().to_string(),
+        1 => pairs.remove(0).1,
+        _ => pairs.into_iter().map(|(q, a)| format!("{q} → {a}")).collect::<Vec<_>>().join("\n"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn questions_and_answers_show_in_the_thread() {
+        use crate::history::{Block, Msg, Role, Tool};
+        let args = serde_json::json!({"questions": [{"question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}]}]});
+        let msgs = vec![
+            Msg { role: Role::User, blocks: vec![Block::Text("ask me".into())] },
+            Msg { role: Role::Assistant, blocks: vec![
+                Block::Text("Here is a question.".into()),
+                Block::Call { id: "t1".into(), tool: Tool::Other { name: "AskUserQuestion".into(), args } },
+            ] },
+            Msg { role: Role::User, blocks: vec![Block::Result { id: "t1".into(), output: "User has answered your questions: \"Which color?\"=\"Blue\". You can now continue.".into(), is_error: false }] },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("Blue it is.".into())] },
+        ];
+        let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["ask me", "Here is a question.", "Which color?\n1. Red\n2. Blue", "Blue", "Blue it is."]);
+    }
+
+    #[test]
+    fn two_answers_show_with_their_questions() {
+        let out = format_answers("User has answered your questions: \"A?\"=\"x\", \"B?\"=\"y\". You can now continue.");
+        assert_eq!(out, "A? → x\nB? → y");
+    }
 
     #[test]
     fn mid_turn_message_keeps_text_before_it() {

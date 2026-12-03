@@ -2427,16 +2427,12 @@ pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
 }
 
 /// The question or permission menu at the bottom of a pane: from the rule
-/// above the live `❯ N.` cursor down to the key hint. None if no menu.
+/// above the live `❯` cursor down to the key hint. None if no menu. Only
+/// called while the pane is waiting, when the agent's input box (which
+/// also starts with `❯`) is replaced by the menu.
 pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
-    let is_cursor = |l: &str| {
-        let t = l.trim_start();
-        t.strip_prefix('❯').map(str::trim_start).is_some_and(|r| {
-            let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
-            !digits.is_empty() && r[digits.len()..].starts_with('.')
-        })
-    };
+    let is_cursor = |l: &str| l.trim_start().strip_prefix('❯').is_some_and(|r| !r.trim().is_empty());
     let cur = lines.iter().rposition(|l| is_cursor(l))?;
     let is_rule = |l: &str| {
         let t = l.trim();
@@ -2677,6 +2673,11 @@ mod pane_state_tests {
         assert!(super::menu_has_option(&m, '3'));
         assert!(!super::menu_has_option(&m, '4'));
         assert!(super::extract_menu("no menu here\n❯ \n").is_none());
+        // Unnumbered options (Claude Code's folder trust prompt).
+        let trust = "────────────────\n Accessing workspace:\n ❯ No, exit\n   Yes, I trust this folder\n Enter to confirm · Esc to cancel\n";
+        let m = super::extract_menu(trust).unwrap();
+        assert_eq!(m[0], " Accessing workspace:");
+        assert!(!super::menu_has_option(&m, '1'));
     }
 
     #[test]
