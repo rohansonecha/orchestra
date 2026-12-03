@@ -205,14 +205,7 @@
 <div class="toast" id="toast"></div>
 
 <script>
-const PHASES = [
-  { id: 'investigate', label: 'Investigate' },
-  { id: 'plan', label: 'Plan' },
-  { id: 'implementation', label: 'Impl' },
-  { id: 'testing', label: 'Test' },
-  { id: 'review', label: 'Review' },
-  { id: 'done', label: 'Done' },
-];
+let PHASES = [];
 let state = { projects: ['default'], tasks: [], project: null, phase: 'plan', openId: null };
 let toastTimer = null;
 
@@ -270,6 +263,8 @@ async function fetchBoard() {
     const d = await r.json();
     state.projects = d.projects || ['default'];
     state.tasks = d.tasks || [];
+    if (Array.isArray(d.phases) && d.phases.length) PHASES = d.phases;
+    if (PHASES.length && !PHASES.some(p => p.id === state.phase)) state.phase = PHASES[0].id;
     renderBoard();
   } catch (e) {}
 }
@@ -304,7 +299,7 @@ function renderBoard() {
   const list = document.getElementById('cardList');
   const cards = filteredTasks(state.phase);
   if (!cards.length) {
-    list.innerHTML = `<div class="empty">No items in ${PHASES.find(p => p.id === state.phase).label}.<br>Type below to start one.</div>`;
+    list.innerHTML = `<div class="empty">No items in ${(PHASES.find(p => p.id === state.phase) || {label: state.phase}).label}.<br>Type below to start one.</div>`;
     return;
   }
   const idx = PHASES.findIndex(p => p.id === state.phase);

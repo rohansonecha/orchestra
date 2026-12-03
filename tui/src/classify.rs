@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::session::Phase;
+use crate::phases::Phases;
 
 const SYSTEMONE_URL: &str = "https://api.subq.ai/v1/systemone";
 const DEFAULT_MODEL: &str = "subq-snap-1.2";
@@ -59,7 +59,8 @@ impl IngestKind {
 pub struct Classification {
     pub kind: IngestKind,
     pub kind_confidence: f64,
-    pub phase: Phase,
+    /// Phase key.
+    pub phase: String,
     pub project: String,
 }
 
@@ -68,7 +69,7 @@ pub fn has_subq_key() -> bool {
 }
 
 /// Build the SubQ System One request payload.
-pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&str>) -> Value {
+pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&str>, phases: &Phases) -> Value {
     let mut questions = Map::new();
     questions.insert(
         "kind".into(),
@@ -83,19 +84,21 @@ pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&
             }
         }),
     );
-    questions.insert(
-        "phase".into(),
-        json!({
-            "type": "choice",
-            "instructions": "If this is a feature or code change, which Kanban phase should it start in?",
-            "criteria": {
-                "plan": "Needs design, architecture, scoping, or planning before writing code (default for most new features)",
-                "implementation": "Small, clear, well-specified change ready to implement immediately",
-                "testing": "Writing or running tests, benchmarks, or verification for existing code",
-                "review": "Reviewing an existing PR, diff, or completed implementation"
-            }
-        }),
-    );
+    let choices = phases.classifier_choices();
+    if !choices.is_empty() {
+        let mut crit = Map::new();
+        for (key, hint) in choices {
+            crit.insert(key.to_string(), json!(hint));
+        }
+        questions.insert(
+            "phase".into(),
+            json!({
+                "type": "choice",
+                "instructions": "If this is a feature or code change, which Kanban phase should it start in?",
+                "criteria": crit
+            }),
+        );
+    }
 
     // Only ask Snap to pick a project when the user is viewing "All" and
     // has multiple projects to choose from.
@@ -127,7 +130,12 @@ pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&
 }
 
 /// Parse a SubQ System One JSON response into a `Classification`.
-pub fn parse_response(body: &str, active_project: Option<&str>, fallback_phase: Phase) -> Result<Classification, String> {
+pub fn parse_response(
+    body: &str,
+    active_project: Option<&str>,
+    fallback_phase: &str,
+    phases: &Phases,
+) -> Result<Classification, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("bad JSON from SubQ: {e}"))?;
     if let Some(detail) = v.get("detail") {
         let msg = detail.get("message").and_then(Value::as_str).unwrap_or("API error");
@@ -140,22 +148,21 @@ pub fn parse_response(body: &str, active_project: Option<&str>, fallback_phase: 
     let kind = IngestKind::parse(kind_str).ok_or_else(|| format!("unknown kind '{kind_str}'"))?;
     let kind_confidence = kind_ans.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
 
-    let phase = if kind == IngestKind::Review {
-        Phase::Review
-    } else if matches!(kind, IngestKind::Bug | IngestKind::Qq) {
-        Phase::Investigate
+    let phase = if kind != IngestKind::Feature {
+        phases.for_kind(kind).key.clone()
     } else {
         let phase_ans = answers.get("phase");
         let conf = phase_ans.and_then(|a| a.get("confidence")).and_then(Value::as_f64).unwrap_or(0.0);
-        if conf >= 0.6 {
+        let picked = if conf >= 0.6 {
             phase_ans
                 .and_then(|a| a.get("choice"))
                 .and_then(Value::as_str)
-                .and_then(Phase::parse)
-                .unwrap_or(fallback_phase)
+                .and_then(|c| phases.find(c))
+                .filter(|p| !p.hint.is_empty())
         } else {
-            fallback_phase
-        }
+            None
+        };
+        picked.map(|p| p.key.clone()).unwrap_or_else(|| fallback_phase.to_string())
     };
 
     let project = if let Some(p) = active_project {
@@ -182,14 +189,15 @@ pub fn classify_prompt(
     prompt: &str,
     projects: &[String],
     active_project: Option<&str>,
-    fallback_phase: Phase,
+    fallback_phase: &str,
+    phases: &Phases,
 ) -> Result<Classification, String> {
     let key = std::env::var("SUBQ_API_KEY").map_err(|_| "SUBQ_API_KEY not set".to_string())?;
     let key = key.trim();
     if key.is_empty() {
         return Err("SUBQ_API_KEY is empty".into());
     }
-    let payload = build_request(prompt, projects, active_project);
+    let payload = build_request(prompt, projects, active_project, phases);
     let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
 
     let mut child = Command::new("curl")
@@ -222,7 +230,7 @@ pub fn classify_prompt(
         return Err(format!("SubQ request failed: {}", err.trim()));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    parse_response(&text, active_project, fallback_phase)
+    parse_response(&text, active_project, fallback_phase, phases)
 }
 
 /// Ask Claude Haiku for a 2–4 word title for `prompt` (run on a worker thread).
@@ -272,9 +280,9 @@ mod tests {
                 "phase": {"type": "choice", "choice": "plan", "confidence": 0.8}
             }
         }"#;
-        let c = parse_response(raw, None, Phase::Plan).unwrap();
+        let c = parse_response(raw, None, "plan", &Phases::seed()).unwrap();
         assert_eq!(c.kind, IngestKind::Review);
-        assert_eq!(c.phase, Phase::Review);
+        assert_eq!(c.phase, "review");
         assert_eq!(c.project, "default");
     }
 
@@ -288,8 +296,9 @@ mod tests {
                 "project": {"type": "choice", "choice": "gpu-manager", "confidence": 0.88}
             }
         }"#;
-        let c = parse_response(raw, None, Phase::Plan).unwrap();
+        let c = parse_response(raw, None, "plan", &Phases::seed()).unwrap();
         assert_eq!(c.kind, IngestKind::Bug);
+        assert_eq!(c.phase, "investigate");
         assert_eq!(c.project, "gpu-manager");
     }
 
@@ -302,9 +311,40 @@ mod tests {
                 "project": {"type": "choice", "choice": "other", "confidence": 0.95}
             }
         }"#;
-        let c = parse_response(raw, Some("gpu-manager"), Phase::Plan).unwrap();
+        let c = parse_response(raw, Some("gpu-manager"), "plan", &Phases::seed()).unwrap();
         assert_eq!(c.kind, IngestKind::Qq);
         assert_eq!(c.project, "gpu-manager");
+    }
+
+    fn answer(kind: &str, phase: &str, conf: f64) -> String {
+        format!(
+            r#"{{"answers": {{"kind": {{"choice": "{kind}", "confidence": 0.9}}, "phase": {{"choice": "{phase}", "confidence": {conf}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn bug_and_qq_route_by_intake() {
+        let s = Phases::seed();
+        assert_eq!(parse_response(&answer("bug", "plan", 0.9), None, "plan", &s).unwrap().phase, "investigate");
+        assert_eq!(parse_response(&answer("qq", "plan", 0.9), None, "plan", &s).unwrap().phase, "investigate");
+        assert_eq!(parse_response(&answer("feature", "testing", 0.9), None, "plan", &s).unwrap().phase, "testing");
+        assert_eq!(parse_response(&answer("feature", "testing", 0.5), None, "plan", &s).unwrap().phase, "plan");
+    }
+
+    #[test]
+    fn phase_answer_without_hint_falls_back() {
+        let s = Phases::seed();
+        assert_eq!(parse_response(&answer("feature", "done", 0.9), None, "plan", &s).unwrap().phase, "plan");
+        assert_eq!(parse_response(&answer("feature", "investigate", 0.9), None, "testing", &s).unwrap().phase, "testing");
+    }
+
+    #[test]
+    fn build_request_lists_hinted_phases() {
+        let v = build_request("x", &[], None, &Phases::seed());
+        let mut keys: Vec<&String> = v["questions"]["phase"]["criteria"].as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, vec!["implementation", "plan", "review", "testing"]);
+        assert!(v["questions"]["phase"]["criteria"]["plan"].as_str().unwrap().starts_with("Needs design"));
     }
 
     #[test]

@@ -9,7 +9,8 @@ use crate::config::Config;
 use crate::db::{Db, TaskRecord};
 use crate::docs::{self, DocSpec};
 use crate::paths;
-use crate::session::{self, Phase, Session};
+use crate::phases::Phases;
+use crate::session::{self, Session};
 use crate::spawn;
 use crate::switch::Target;
 
@@ -40,13 +41,13 @@ impl Role {
         Self::ALL.into_iter().find(|r| r.as_str() == s)
     }
 
-    /// The phase this role works in.
-    pub fn phase(self) -> Phase {
+    /// The document that briefs a worker in this role.
+    pub fn brief_doc(self) -> Option<&'static str> {
         match self {
-            Self::Orchestrator => Phase::Plan,
-            Self::Implementer => Phase::Implementation,
-            Self::Tester => Phase::Testing,
-            Self::Reviewer => Phase::Review,
+            Self::Orchestrator => None,
+            Self::Implementer => Some("impl-plan"),
+            Self::Tester => Some("test-plan"),
+            Self::Reviewer => Some("review"),
         }
     }
 }
@@ -121,30 +122,15 @@ pub enum Caller {
 /// The result of a move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moved {
-    pub from: Phase,
-    pub to: Phase,
+    /// Phase keys.
+    pub from: String,
+    pub to: String,
+    /// Phase labels at the time of the move.
+    pub from_label: String,
+    pub to_label: String,
     pub title: String,
     /// (orchestrator tmux name, text) to send when Rohan moved the task.
     pub notice: Option<(String, String)>,
-}
-
-/// Crossing from Investigate or Plan into Implementation or later needs
-/// Rohan's approval (point a).
-pub fn crosses_plan_gate(from: Phase, to: Phase) -> bool {
-    from.index() <= Phase::Plan.index() && to.index() >= Phase::Implementation.index()
-}
-
-/// The approval points a move crosses: the plan gate (a), and the merge
-/// gate (b) when the task moves into Done.
-pub fn gates(from: Phase, to: Phase) -> Vec<ApprovalPoint> {
-    let mut g = Vec::new();
-    if crosses_plan_gate(from, to) {
-        g.push(ApprovalPoint::Plan);
-    }
-    if to == Phase::Done && from != Phase::Done {
-        g.push(ApprovalPoint::Merge);
-    }
-    g
 }
 
 /// Only Rohan and the orchestrator drive a task.
@@ -165,15 +151,12 @@ pub fn is_member(caller: &Caller, task_id: &str) -> Result<(), String> {
 }
 
 /// The message the orchestrator gets when Rohan moves its task himself.
-pub fn move_notice(from: Phase, to: Phase, caller: &Caller, orchestrator_tmux: Option<&str>) -> Option<(String, String)> {
+pub fn move_notice(from_label: &str, to_label: &str, caller: &Caller, orchestrator_tmux: Option<&str>) -> Option<(String, String)> {
     match (caller, orchestrator_tmux) {
         (Caller::Human(_), Some(name)) => Some((
             name.to_string(),
             format!(
-                "[orchestra] Rohan moved this task from {} to {}. Run orchestra task status, then carry on from the {} phase.",
-                from.label(),
-                to.label(),
-                to.label()
+                "[orchestra] Rohan moved this task from {from_label} to {to_label}. Run orchestra task status, then carry on from the {to_label} phase."
             ),
         )),
         _ => None,
@@ -183,13 +166,15 @@ pub fn move_notice(from: Phase, to: Phase, caller: &Caller, orchestrator_tmux: O
 /// Move a task to another phase. The TUI, the PWA and `orchestra task move`
 /// all go through here. An orchestrator needs an unused plan approval to
 /// cross into Implementation; a move Rohan makes counts as his approval.
-pub fn move_task(db: &mut Db, task_id: &str, to: Phase, caller: &Caller) -> Result<Moved, String> {
+pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Result<Moved, String> {
     let task = db.task(task_id).ok_or_else(|| format!("no task {task_id}"))?;
-    if to == task.phase {
-        return Err(format!("the task is already in {}", to.label()));
+    let phases = db.phases();
+    let to = phases.get(to).ok_or_else(|| format!("unknown phase: {to}"))?;
+    if to.key == task.phase {
+        return Err(format!("the task is already in {}", to.label));
     }
     may_drive(caller, task_id)?;
-    let gates = gates(task.phase, to);
+    let gates = phases.gates(&task.phase, &to.key);
     let mut approvals = Vec::new();
     if *caller == Caller::Member(Role::Orchestrator) {
         for g in &gates {
@@ -203,7 +188,7 @@ pub fn move_task(db: &mut Db, task_id: &str, to: Phase, caller: &Caller) -> Resu
     let orch = db.orchestrator_of(task_id).and_then(|id| spawn::find_session(&id));
     let label = orch.as_ref().map(|s| Target { backend: s.backend, model: s.model.clone() }.label());
     let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| task_id.to_string());
-    db.move_phase(task_id, task.phase, to, label.as_deref()).map_err(|e| format!("phase move failed: {e}"))?;
+    db.move_phase(task_id, &task.phase, &to.key, label.as_deref()).map_err(|e| format!("phase move failed: {e}"))?;
     for a in approvals {
         let _ = db.use_approval(a.id);
     }
@@ -212,8 +197,9 @@ pub fn move_task(db: &mut Db, task_id: &str, to: Phase, caller: &Caller) -> Resu
             let _ = db.record_approval(task_id, g.as_str(), &format!("moved by Rohan in the {src}"), true);
         }
     }
-    let notice = move_notice(task.phase, to, caller, orch.as_ref().map(|s| s.name.as_str()));
-    Ok(Moved { from: task.phase, to, title, notice })
+    let from_label = phases.label(&task.phase).to_string();
+    let notice = move_notice(&from_label, &to.label, caller, orch.as_ref().map(|s| s.name.as_str()));
+    Ok(Moved { from: task.phase.clone(), to: to.key.clone(), from_label, to_label: to.label.clone(), title, notice })
 }
 
 /// Type a notice into the orchestrator's session. False when it is not running.
@@ -223,6 +209,11 @@ pub fn send_notice(n: &(String, String)) -> bool {
 
 /// Instructions for the orchestrator, added to its system prompt.
 pub const ORCHESTRATOR_NOTE: &str = include_str!("../templates/roles/orchestrator.md");
+
+/// The orchestrator's instructions with the current phase table filled in.
+pub fn orchestrator_note(phases: &Phases) -> String {
+    ORCHESTRATOR_NOTE.replace("{{PHASES}}", &phases.flow_text())
+}
 
 /// Role instructions for a worker's first prompt.
 pub fn worker_note(role: Role) -> &'static str {
@@ -294,7 +285,7 @@ pub fn start_worker(
     let target = match model {
         Some(m) => Target::parse(m)
             .ok_or_else(|| format!("unknown model {m}; use forms like claude:opus or pi:<provider>/<model>"))?,
-        None => db.phase_target(role.phase()).unwrap_or_else(|| {
+        None => db.phases().for_worker(role).and_then(|p| p.model.clone()).unwrap_or_else(|| {
             let config = Config::load();
             Target { backend: config.default_backend, model: config.model_for(config.default_backend) }
         }),
@@ -344,7 +335,8 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     let orch = orchestrator_session(db, &task.id);
     let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| "(no orchestrator)".into());
     let mut out = format!("Task {}  \"{title}\"\n", task.id);
-    out.push_str(&format!("{} · {} · {}\n", task.project, task.kind.label(), task.phase.label()));
+    let phases = db.phases();
+    out.push_str(&format!("{} · {} · {}\n", task.project, task.kind.label(), phases.label(&task.phase)));
     if let Some(goal) = orch.as_ref().and_then(|s| s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)) {
         out.push_str(&format!("Goal: {}\n", goal.chars().take(100).collect::<String>()));
     }
@@ -352,7 +344,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     for d in &docs::DOCS {
         let p = docs::path(&task.id, d);
         let state = if !p.exists() {
-            format!("missing (written in {})", d.written_in.label())
+            format!("missing (written in {})", phases.label(d.written_in))
         } else {
             match docs::read_status(&p) {
                 Some(st) => format!("{}, waiting for {}, round {}", st.state, st.waiting_for, st.round),
@@ -392,7 +384,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     } else {
         let line = moves
             .iter()
-            .map(|t| format!("{} {}", t.to_phase.label(), local_time(t.created_at)))
+            .map(|t| format!("{} {}", phases.label(&t.to_phase), local_time(t.created_at)))
             .collect::<Vec<_>>()
             .join(" → ");
         out.push_str(&format!("  {line}\n"));
@@ -412,7 +404,7 @@ pub fn list_text(db: &Db) -> String {
         let title = orchestrator_session(db, &t.id).map(|s| s.display_title()).unwrap_or_else(|| "(no orchestrator)".into());
         let n = db.members_of(&t.id).len();
         let short: String = t.id.chars().take(8).collect();
-        out.push_str(&format!("{short}  {:<14} {:<12} {title}  ({n} sessions)\n", t.phase.as_str(), t.project));
+        out.push_str(&format!("{short}  {:<14} {:<12} {title}  ({n} sessions)\n", t.phase, t.project));
     }
     out
 }
@@ -428,7 +420,7 @@ Drive the Kanban task this session belongs to (or --task).
 
   status                              phase, sessions and roles, documents, approvals
   list                                every task, one line each
-  move <phase>                        investigate | plan | implementation | testing | review
+  move <phase>                        a phase key, label or alias (orchestra phase list)
   approve <plan|merge> --said <text>  record Rohan's approval in his words
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
@@ -449,16 +441,17 @@ Drive the Kanban task this session belongs to (or --task).
 pub enum Cmd {
     Status,
     List,
-    Move(Phase),
+    /// Phase key.
+    Move(String),
     Approve { point: ApprovalPoint, said: String },
     Doc(&'static DocSpec),
     WorkerStart { role: Role, brief: PathBuf, model: Option<String>, replace: bool },
-    FeedbackAdd { phase: Option<Phase>, kind: FixKind, said: String, proposal: String },
-    FeedbackList { phase: Option<Phase>, limit: usize },
+    FeedbackAdd { phase: Option<String>, kind: FixKind, said: String, proposal: String },
+    FeedbackList { phase: Option<String>, limit: usize },
 }
 
 /// Parse `orchestra task` arguments into a command and the `--task` key.
-pub fn parse_cli(args: &[String]) -> Result<(Cmd, Option<String>), String> {
+pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String>), String> {
     let mut words: Vec<String> = Vec::new();
     let mut flags: std::collections::HashMap<&'static str, String> = std::collections::HashMap::new();
     let mut replace = false;
@@ -492,18 +485,18 @@ pub fn parse_cli(args: &[String]) -> Result<(Cmd, Option<String>), String> {
     let need = |flags: &std::collections::HashMap<&str, String>, cmd: &str, flag: &str| {
         flags.get(flag).cloned().ok_or_else(|| format!("{cmd} needs {flag}"))
     };
-    let phase_flag = |flags: &std::collections::HashMap<&str, String>| -> Result<Option<Phase>, String> {
-        flags
-            .get("--phase")
-            .map(|v| Phase::parse(v).ok_or_else(|| format!("unknown phase: {v}")))
-            .transpose()
+    let find = |w: &str| -> Result<String, String> {
+        phases.find(w).map(|p| p.key.clone()).ok_or_else(|| format!("unknown phase: {w}"))
+    };
+    let phase_flag = |flags: &std::collections::HashMap<&str, String>| -> Result<Option<String>, String> {
+        flags.get("--phase").map(|v| find(v)).transpose()
     };
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
     let cmd = match w.as_slice() {
         [] => return Err(USAGE.into()),
         ["status"] => Cmd::Status,
         ["list"] => Cmd::List,
-        ["move", p] => Cmd::Move(Phase::parse(p).ok_or_else(|| format!("unknown phase: {p}"))?),
+        ["move", p] => Cmd::Move(find(p)?),
         ["move"] => return Err("move needs a phase".into()),
         ["approve", p] => {
             let point = ApprovalPoint::parse(p).ok_or_else(|| format!("unknown approval point: {p}; use plan or merge"))?;
@@ -568,15 +561,15 @@ fn caller(db: &Db, task_id: &str) -> Caller {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let (cmd, key) = parse_cli(args)?;
     let mut db = Db::open_default();
+    let (cmd, key) = parse_cli(args, &db.phases())?;
     match cmd {
         Cmd::List => {
             print!("{}", list_text(&db));
             return Ok(());
         }
         Cmd::FeedbackList { phase, limit } => {
-            let rows = db.recent_feedback(phase.map(Phase::as_str), limit);
+            let rows = db.recent_feedback(phase.as_deref(), limit);
             if rows.is_empty() {
                 println!("No feedback yet.");
             }
@@ -602,8 +595,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     match cmd {
         Cmd::Status => print!("{}", status_text(&db, &task)),
         Cmd::Move(to) => {
-            let m = move_task(&mut db, &task.id, to, &who)?;
-            println!("Moved \"{}\" from {} to {}.", m.title, m.from.label(), m.to.label());
+            let m = move_task(&mut db, &task.id, &to, &who)?;
+            println!("Moved \"{}\" from {} to {}.", m.title, m.from_label, m.to_label);
             if let Some(n) = &m.notice {
                 if send_notice(n) {
                     println!("Told the orchestrator.");
@@ -631,15 +624,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::FeedbackAdd { phase, kind, said, proposal } => {
             is_member(&who, &task.id)?;
-            let phase = phase.unwrap_or(task.phase);
+            let phase = phase.unwrap_or_else(|| task.phase.clone());
             let role = match &who {
                 Caller::Member(r) => r.as_str(),
                 _ => "rohan",
             };
             let id = db
-                .add_feedback(&task.id, phase.as_str(), role, kind.as_str(), &said, &proposal)
+                .add_feedback(&task.id, &phase, role, kind.as_str(), &said, &proposal)
                 .map_err(|e| format!("task DB write failed: {e}"))?;
-            println!("Recorded feedback #{id} ({}, {role}).", phase.as_str());
+            println!("Recorded feedback #{id} ({phase}, {role}).");
         }
         Cmd::List | Cmd::FeedbackList { .. } => unreachable!("handled before resolving the task"),
     }
@@ -652,56 +645,44 @@ mod tests {
 
     use crate::classify::IngestKind;
 
-    fn task_in(db: &mut Db, phase: Phase) -> String {
+    fn task_in(db: &mut Db, phase: &str) -> String {
         db.create_task("o1", "default", IngestKind::Feature, phase, None).unwrap().id
-    }
-
-    #[test]
-    fn gate_boundaries() {
-        assert!(crosses_plan_gate(Phase::Plan, Phase::Implementation));
-        assert!(crosses_plan_gate(Phase::Investigate, Phase::Review));
-        assert!(crosses_plan_gate(Phase::Plan, Phase::Testing));
-        assert!(!crosses_plan_gate(Phase::Implementation, Phase::Testing));
-        assert!(!crosses_plan_gate(Phase::Review, Phase::Plan));
-        assert!(!crosses_plan_gate(Phase::Investigate, Phase::Plan));
     }
 
     #[test]
     fn orchestrator_needs_approval() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = task_in(&mut db, Phase::Plan);
+        let id = task_in(&mut db, "plan");
         let orch = Caller::Member(Role::Orchestrator);
-        let e = move_task(&mut db, &id, Phase::Implementation, &orch).unwrap_err();
+        let e = move_task(&mut db, &id, "implementation", &orch).unwrap_err();
         assert!(e.contains("has not approved"), "{e}");
         db.record_approval(&id, "plan", "go", false).unwrap();
-        move_task(&mut db, &id, Phase::Implementation, &orch).unwrap();
-        assert_eq!(db.task(&id).unwrap().phase, Phase::Implementation);
+        move_task(&mut db, &id, "implementation", &orch).unwrap();
+        assert_eq!(db.task(&id).unwrap().phase, "implementation");
         assert!(db.unused_approval(&id, "plan").is_none());
-        move_task(&mut db, &id, Phase::Plan, &orch).unwrap();
-        assert!(move_task(&mut db, &id, Phase::Implementation, &orch).is_err());
+        move_task(&mut db, &id, "plan", &orch).unwrap();
+        assert!(move_task(&mut db, &id, "implementation", &orch).is_err());
     }
 
     #[test]
     fn orchestrator_needs_merge_approval_for_done() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = task_in(&mut db, Phase::Review);
+        let id = task_in(&mut db, "review");
         let orch = Caller::Member(Role::Orchestrator);
-        let e = move_task(&mut db, &id, Phase::Done, &orch).unwrap_err();
+        let e = move_task(&mut db, &id, "done", &orch).unwrap_err();
         assert!(e.contains("approval point (b)"), "{e}");
         db.record_approval(&id, "merge", "merge it", false).unwrap();
-        move_task(&mut db, &id, Phase::Done, &orch).unwrap();
+        move_task(&mut db, &id, "done", &orch).unwrap();
         assert!(db.unused_approval(&id, "merge").is_none());
-        assert_eq!(gates(Phase::Plan, Phase::Done), vec![ApprovalPoint::Plan, ApprovalPoint::Merge]);
-        assert!(gates(Phase::Done, Phase::Review).is_empty());
     }
 
     #[test]
     fn workers_and_outsiders_cannot_move() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = task_in(&mut db, Phase::Implementation);
-        let e = move_task(&mut db, &id, Phase::Testing, &Caller::Member(Role::Implementer)).unwrap_err();
+        let id = task_in(&mut db, "implementation");
+        let e = move_task(&mut db, &id, "testing", &Caller::Member(Role::Implementer)).unwrap_err();
         assert!(e.contains("only the orchestrator"), "{e}");
-        let e = move_task(&mut db, &id, Phase::Testing, &Caller::Outsider).unwrap_err();
+        let e = move_task(&mut db, &id, "testing", &Caller::Outsider).unwrap_err();
         assert!(e.contains("not part of task"), "{e}");
         assert!(is_member(&Caller::Member(Role::Tester), &id).is_ok());
         assert!(is_member(&Caller::Outsider, &id).is_err());
@@ -710,8 +691,8 @@ mod tests {
     #[test]
     fn human_move_records_approval() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = task_in(&mut db, Phase::Plan);
-        move_task(&mut db, &id, Phase::Implementation, &Caller::Human("TUI")).unwrap();
+        let id = task_in(&mut db, "plan");
+        move_task(&mut db, &id, "implementation", &Caller::Human("TUI")).unwrap();
         let a = db.approvals_for(&id);
         assert_eq!(a.len(), 1);
         assert_eq!(a[0].said, "moved by Rohan in the TUI");
@@ -720,11 +701,11 @@ mod tests {
 
     #[test]
     fn notice_only_for_human() {
-        let n = move_notice(Phase::Plan, Phase::Implementation, &Caller::Human("TUI"), Some("orch-1")).unwrap();
+        let n = move_notice("Plan", "Implementation", &Caller::Human("TUI"), Some("orch-1")).unwrap();
         assert_eq!(n.0, "orch-1");
         assert!(n.1.starts_with("[orchestra] Rohan moved this task from Plan to Implementation"), "{}", n.1);
-        assert!(move_notice(Phase::Plan, Phase::Implementation, &Caller::Member(Role::Orchestrator), Some("orch-1")).is_none());
-        assert!(move_notice(Phase::Plan, Phase::Implementation, &Caller::Human("TUI"), None).is_none());
+        assert!(move_notice("Plan", "Implementation", &Caller::Member(Role::Orchestrator), Some("orch-1")).is_none());
+        assert!(move_notice("Plan", "Implementation", &Caller::Human("TUI"), None).is_none());
     }
 
     #[test]
@@ -738,14 +719,14 @@ mod tests {
     #[test]
     fn orchestrator_cannot_be_a_worker() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = task_in(&mut db, Phase::Plan);
+        let id = task_in(&mut db, "plan");
         assert!(start_worker(&mut db, &id, Role::Orchestrator, Path::new("/x"), None, false).is_err());
     }
 
     #[test]
     fn missing_brief_is_refused() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = task_in(&mut db, Phase::Plan);
+        let id = task_in(&mut db, "plan");
         let dir = tempfile::tempdir().unwrap();
         let e = start_worker(&mut db, &id, Role::Implementer, &dir.path().join("none.md"), None, false).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
@@ -758,12 +739,16 @@ mod tests {
     #[test]
     fn status_text_lists_documents() {
         let mut db = Db::open_in_memory().unwrap();
-        let mut task = db.create_task("no-such-session", "default", IngestKind::Feature, Phase::Plan, None).unwrap();
+        let mut task = db.create_task("no-such-session", "default", IngestKind::Feature, "plan", None).unwrap();
         // Use an id with no documents on disk.
         task.id = format!("test-{}", uuid::Uuid::now_v7());
         let out = status_text(&db, &task);
         assert!(out.contains("impl-plan.md  missing (written in Plan)"), "{out}");
         assert!(out.contains("Sessions\n  none"), "{out}");
+    }
+
+    fn seed() -> Phases {
+        Phases::seed()
     }
 
     fn args(a: &[&str]) -> Vec<String> {
@@ -772,28 +757,28 @@ mod tests {
 
     #[test]
     fn parse_cli_commands() {
-        assert!(matches!(parse_cli(&args(&["move", "impl"])).unwrap().0, Cmd::Move(Phase::Implementation)));
-        let (c, k) = parse_cli(&args(&["status", "--task", "abc12345"])).unwrap();
+        assert!(matches!(parse_cli(&args(&["move", "impl"]), &seed()).unwrap().0, Cmd::Move(k) if k == "implementation"));
+        let (c, k) = parse_cli(&args(&["status", "--task", "abc12345"]), &seed()).unwrap();
         assert!(matches!(c, Cmd::Status));
         assert_eq!(k.as_deref(), Some("abc12345"));
-        assert!(matches!(parse_cli(&args(&["doc", "impl"])).unwrap().0, Cmd::Doc(d) if d.key == "impl-plan"));
+        assert!(matches!(parse_cli(&args(&["doc", "impl"]), &seed()).unwrap().0, Cmd::Doc(d) if d.key == "impl-plan"));
         assert!(matches!(
-            parse_cli(&args(&["worker", "start", "--role", "orchestrator", "--brief", "x"])).unwrap().0,
+            parse_cli(&args(&["worker", "start", "--role", "orchestrator", "--brief", "x"]), &seed()).unwrap().0,
             Cmd::WorkerStart { role: Role::Orchestrator, .. }
         ));
         assert!(matches!(
-            parse_cli(&args(&["feedback", "add", "--kind", "test", "--said", "a", "--proposal", "b"])).unwrap().0,
+            parse_cli(&args(&["feedback", "add", "--kind", "test", "--said", "a", "--proposal", "b"]), &seed()).unwrap().0,
             Cmd::FeedbackAdd { phase: None, kind: FixKind::Test, .. }
         ));
         assert!(matches!(
-            parse_cli(&args(&["feedback", "list", "--phase", "testing"])).unwrap().0,
-            Cmd::FeedbackList { phase: Some(Phase::Testing), limit: 20 }
+            parse_cli(&args(&["feedback", "list", "--phase", "testing"]), &seed()).unwrap().0,
+            Cmd::FeedbackList { phase: Some(p), limit: 20 } if p == "testing"
         ));
     }
 
     #[test]
     fn parse_cli_errors() {
-        let err = |a: &[&str]| parse_cli(&args(a)).unwrap_err();
+        let err = |a: &[&str]| parse_cli(&args(a), &seed()).unwrap_err();
         assert!(err(&["approve", "plan"]).contains("--said"));
         assert!(err(&["approve", "plan", "--said", " "]).contains("must quote Rohan"));
         assert!(err(&["worker", "start", "--brief", "x"]).contains("--role"));
@@ -810,6 +795,35 @@ mod tests {
         }
         assert_eq!(Role::parse(" Implementer "), Some(Role::Implementer));
         assert_eq!(Role::parse("impl"), None);
-        assert_eq!(Role::Reviewer.phase(), Phase::Review);
+    }
+
+    #[test]
+    fn role_brief_docs() {
+        assert_eq!(Role::Implementer.brief_doc(), Some("impl-plan"));
+        assert_eq!(Role::Tester.brief_doc(), Some("test-plan"));
+        assert_eq!(Role::Reviewer.brief_doc(), Some("review"));
+        assert_eq!(Role::Orchestrator.brief_doc(), None);
+        for r in Role::ALL {
+            if let Some(d) = r.brief_doc() {
+                assert!(docs::spec(d).is_some(), "{d}");
+            }
+        }
+    }
+
+    #[test]
+    fn move_by_label_after_rename() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut p = db.phases().get("implementation").unwrap().clone();
+        p.label = "Build".into();
+        db.update_phase(&p).unwrap();
+        let (cmd, _) = parse_cli(&args(&["move", "build"]), &db.phases()).unwrap();
+        assert!(matches!(&cmd, Cmd::Move(k) if k == "implementation"), "{cmd:?}");
+        let id = task_in(&mut db, "plan");
+        let m = move_task(&mut db, &id, "implementation", &Caller::Human("shell")).unwrap();
+        assert_eq!((m.from_label.as_str(), m.to_label.as_str()), ("Plan", "Build"));
+        assert_eq!(m.to, "implementation");
+        assert!(move_task(&mut db, &id, "bogus", &Caller::Human("shell")).unwrap_err().contains("unknown phase"));
+        let e = move_task(&mut db, &id, "implementation", &Caller::Human("shell")).unwrap_err();
+        assert!(e.contains("already in Build"), "{e}");
     }
 }

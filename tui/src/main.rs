@@ -71,6 +71,7 @@ mod kanban_view;
 mod keys;
 mod line_edit;
 mod paths;
+mod phases;
 mod render;
 mod rename;
 mod repo;
@@ -225,6 +226,14 @@ fn main() -> anyhow::Result<()> {
             "task" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = task::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "phase" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = phases::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }

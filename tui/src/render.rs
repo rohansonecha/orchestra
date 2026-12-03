@@ -11,7 +11,9 @@ use crate::app::*;
 use crate::commands;
 use crate::import::ExternalSession;
 use crate::kanban_view;
-use crate::session::{self, Backend, Phase, Session, SessionState};
+use crate::classify::IngestKind;
+use crate::phases::Phase;
+use crate::session::{self, Backend, Session, SessionState};
 use crate::switch;
 use crate::task::Role;
 use crate::teleport;
@@ -62,6 +64,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("ctrl+r / ctrl+x×2", "rename / delete task"),
                     ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
                     ("/spawn /subtask", "start a follow-up or sub-task from the selected task"),
+                    ("/phase", "add, rename, move, set or delete a phase"),
                     ("tab", "switch to Sessions list"),
                     ("ctrl+c", "quit"),
                 ]
@@ -125,7 +128,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     "Starts a new session with a copy of this conversation on the chosen agent or model.".to_string(),
                 ),
                 PickPurpose::PhaseDefault(phase) => (
-                    format!("Default model for {} phase", phase.label()),
+                    format!("Default model for {} phase", app.phases.label(phase)),
                     "New tasks and tasks moving into this phase use this model (unless overridden).".to_string(),
                 ),
                 PickPurpose::MoveProject(name) => (
@@ -375,8 +378,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         }
     };
 
-    let make_col = |phase: Phase| -> kanban_view::Column {
-        let indices = app.kanban_column_indices(phase);
+    let make_col = |p: &Phase| -> kanban_view::Column {
+        let indices = app.kanban_column_indices(&p.key);
         let cards = indices
             .into_iter()
             .map(|i| {
@@ -416,20 +419,18 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             })
             .collect();
         kanban_view::Column {
-            phase,
-            default_model: if phase == Phase::Done { "finished".into() } else { short_target(&app.phase_target(phase)) },
+            key: p.key.clone(),
+            label: p.label.clone(),
+            default_model: if app.phases.is_last(&p.key) {
+                "finished".into()
+            } else {
+                short_target(&app.phase_target(&p.key))
+            },
             cards,
         }
     };
 
-    let columns = [
-        make_col(Phase::Investigate),
-        make_col(Phase::Plan),
-        make_col(Phase::Implementation),
-        make_col(Phase::Testing),
-        make_col(Phase::Review),
-        make_col(Phase::Done),
-    ];
+    let columns: Vec<_> = app.phases.all().iter().map(make_col).collect();
 
     let tick = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -448,7 +449,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             name: spec.file.to_string(),
             path: tilde(&path),
             text,
-            missing: format!("{} is written in the {} phase; there is none yet.", spec.file, spec.written_in.label()),
+            missing: format!("{} is written in the {} phase; there is none yet.", spec.file, app.phases.label(spec.written_in)),
         }
     });
     let owner = task_id.clone().map(|t| (t, view.doc));
@@ -476,7 +477,9 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let s = &app.sessions[idx];
         let t = app.task_of(s);
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
-        let phase_lbl = t.map(|r| r.phase.label()).unwrap_or("Plan");
+        let phase_lbl = t
+            .map(|r| app.phases.label(&r.phase).to_string())
+            .unwrap_or_else(|| app.phases.for_kind(IngestKind::Feature).label.clone());
         let role = app.role_of(s).map(|r| r.as_str()).unwrap_or("orchestrator");
         let status = app.status_of(s);
         let status_label = if let Some(target) = app.switching.get(&s.name) {
@@ -579,8 +582,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         projects: app.projects.clone(),
         active_project: app.kanban_project.clone(),
         columns,
-        selected_phase: app.kanban_phase,
-        selected_index: app.kanban_col_sel[app.kanban_phase.index()],
+        selected_phase: app.kanban_phase.clone(),
+        selected_index: app.col_sel(),
         rhs_pct: app.config.kanban_rhs_pct(),
         dragging_divider: app.dragging_divider,
         preview,

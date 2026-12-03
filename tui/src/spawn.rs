@@ -10,7 +10,8 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::paths;
 use crate::repo;
-use crate::session::{self, Phase, Session};
+use crate::phases::Phases;
+use crate::session::{self, Session};
 use crate::switch;
 use crate::worktree;
 
@@ -21,7 +22,8 @@ pub struct Request {
     pub prompt: String,
     pub project: String,
     pub kind: IngestKind,
-    pub phase: Phase,
+    /// Phase key.
+    pub phase: String,
     /// Parent task id when this is a sub-task.
     pub parent_id: Option<String>,
     /// Session id this task was spawned from.
@@ -30,15 +32,6 @@ pub struct Request {
     pub repo_dir: Option<PathBuf>,
     /// Display title. None = generate one with Haiku in the background.
     pub title: Option<String>,
-}
-
-/// Kind for a task when the caller names only a phase.
-pub fn default_kind(phase: Phase) -> IngestKind {
-    match phase {
-        Phase::Investigate => IngestKind::Bug,
-        Phase::Review => IngestKind::Review,
-        _ => IngestKind::Feature,
-    }
 }
 
 /// Footer appended to a spawned task's prompt so the new agent knows where
@@ -91,7 +84,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         return Err("empty prompt".into());
     }
     let config = Config::load();
-    let target = db.phase_target(req.phase).unwrap_or_else(|| switch::Target {
+    let target = db.phase_target(&req.phase).unwrap_or_else(|| switch::Target {
         backend: config.default_backend,
         model: config.model_for(config.default_backend),
     });
@@ -122,7 +115,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     // known when its system prompt is written.
     let label = target.label();
     let rec = db
-        .create_task(&sess.id, &req.project, req.kind, req.phase, Some(&label))
+        .create_task(&sess.id, &req.project, req.kind, &req.phase, Some(&label))
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if req.parent_id.is_some() || req.spawned_from.is_some() {
         if let Err(e) = db.set_lineage(&rec.id, req.parent_id.as_deref(), req.spawned_from.as_deref()) {
@@ -173,7 +166,7 @@ Start a Kanban task from the current orchestra session (or --from).
 
   --sub               make it a sub-task of the origin session (default: a
                       standalone follow-up in the same project)
-  --phase <phase>     investigate | plan | implementation | testing | review
+  --phase <phase>     a phase key, label or alias (orchestra phase list)
                       (default: plan)
   --kind <kind>       feature | bug | review | qq (default: from the phase)
   --project <name>    Kanban project (default: the origin's project)
@@ -185,7 +178,8 @@ Start a Kanban task from the current orchestra session (or --from).
 #[derive(Debug, Default, PartialEq)]
 pub struct CliArgs {
     pub sub: bool,
-    pub phase: Option<Phase>,
+    /// Phase key.
+    pub phase: Option<String>,
     pub kind: Option<IngestKind>,
     pub project: Option<String>,
     pub repo: Option<PathBuf>,
@@ -194,7 +188,7 @@ pub struct CliArgs {
     pub prompt: String,
 }
 
-pub fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
+pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
     let mut a = CliArgs::default();
     let mut words = Vec::new();
     let mut it = args.iter();
@@ -204,7 +198,7 @@ pub fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
             "--sub" => a.sub = true,
             "--phase" => {
                 let v = val("--phase")?;
-                a.phase = Some(Phase::parse(&v).ok_or_else(|| format!("unknown phase: {v}"))?);
+                a.phase = Some(phases.find(&v).map(|p| p.key.clone()).ok_or_else(|| format!("unknown phase: {v}"))?);
             }
             "--kind" => {
                 let v = val("--kind")?;
@@ -227,7 +221,9 @@ pub fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let a = parse_cli(args)?;
+    let mut db = Db::open_default();
+    let phases = db.phases();
+    let a = parse_cli(args, &phases)?;
     let origin = match &a.from {
         Some(k) => Some(find_session(k).ok_or_else(|| format!("no orchestra session named {k}"))?),
         None => current_session(),
@@ -235,15 +231,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     if a.sub && origin.is_none() {
         return Err("--sub needs an origin session: run inside an orchestra session or pass --from".into());
     }
-    let mut db = Db::open_default();
     let origin_task = origin.as_ref().and_then(|o| db.task_for_session(&o.id)).map(|(t, _)| t);
     let project = a
         .project
         .clone()
         .or_else(|| origin_task.as_ref().map(|t| t.project.clone()))
         .unwrap_or_else(|| "default".into());
-    let phase = a.phase.unwrap_or(Phase::Plan);
-    let kind = a.kind.unwrap_or_else(|| default_kind(phase));
+    let phase = a.phase.clone().unwrap_or_else(|| phases.for_kind(IngestKind::Feature).key.clone());
+    let kind = a.kind.unwrap_or_else(|| phases.default_kind(&phase));
     let mut prompt = a.prompt.clone();
     if let Some(o) = &origin {
         prompt.push_str(&origin_footer(o, a.sub));
@@ -269,13 +264,13 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let sess = create(
         &mut db,
-        &Request { prompt, project: project.clone(), kind, phase, parent_id, spawned_from, repo_dir, title },
+        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title },
     )?;
     println!(
         "Started {what} \"{}\" ({}) in {project} · {} · {}{}",
         sess.display_title(),
         sess.name,
-        phase.label(),
+        phases.label(&phase),
         sess.backend.as_str(),
         sess.branch.as_deref().map(|b| format!(" · branch {b}")).unwrap_or_default(),
     );
@@ -292,26 +287,31 @@ mod tests {
 
     #[test]
     fn parses_flags_and_prompt() {
-        let a = parse_cli(&s(&["--sub", "--phase", "impl", "--repo", "/r", "plan", "issue", "#11"])).unwrap();
+        let a = parse_cli(&s(&["--sub", "--phase", "impl", "--repo", "/r", "plan", "issue", "#11"]), &Phases::seed()).unwrap();
         assert!(a.sub);
-        assert_eq!(a.phase, Some(Phase::Implementation));
+        assert_eq!(a.phase.as_deref(), Some("implementation"));
         assert_eq!(a.repo, Some(PathBuf::from("/r")));
         assert_eq!(a.prompt, "plan issue #11");
     }
 
     #[test]
     fn rejects_empty_prompt_and_unknown_flags() {
-        assert!(parse_cli(&s(&["--sub"])).is_err());
-        assert!(parse_cli(&s(&["--nope", "x"])).is_err());
-        assert!(parse_cli(&s(&["--phase", "later", "x"])).is_err());
-        assert!(parse_cli(&s(&["x", "--phase"])).is_err());
+        let seed = Phases::seed();
+        assert!(parse_cli(&s(&["--sub"]), &seed).is_err());
+        assert!(parse_cli(&s(&["--nope", "x"]), &seed).is_err());
+        assert_eq!(parse_cli(&s(&["--phase", "later", "x"]), &seed).unwrap_err(), "unknown phase: later");
+        assert!(parse_cli(&s(&["x", "--phase"]), &seed).is_err());
+        assert_eq!(parse_cli(&s(&["x"]), &seed).unwrap().phase, None);
     }
 
     #[test]
     fn kind_follows_phase() {
-        assert_eq!(default_kind(Phase::Plan), IngestKind::Feature);
-        assert_eq!(default_kind(Phase::Investigate), IngestKind::Bug);
-        assert_eq!(default_kind(Phase::Review), IngestKind::Review);
+        let seed = Phases::seed();
+        assert_eq!(seed.default_kind("plan"), IngestKind::Feature);
+        assert_eq!(seed.default_kind("investigate"), IngestKind::Bug);
+        assert_eq!(seed.default_kind("review"), IngestKind::Review);
+        assert_eq!(seed.default_kind("testing"), IngestKind::Feature);
+        assert_eq!(seed.for_kind(IngestKind::Feature).key, "plan");
     }
 
     #[test]

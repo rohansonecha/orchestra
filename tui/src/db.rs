@@ -11,13 +11,30 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use crate::classify::IngestKind;
 use crate::paths;
-use crate::session::{self, Phase};
+use crate::phases::{target_spec, Phase, Phases};
+use crate::session;
 use crate::switch::Target;
-use crate::task::Role;
+use crate::task::{ApprovalPoint, Role};
 
 /// Current database layout. Version 1 keyed tasks by session id; version 2
 /// gives each task its own id and records each session's role in it.
-pub const SCHEMA_VERSION: i64 = 2;
+/// Version 3 adds the `phases` table.
+pub const SCHEMA_VERSION: i64 = 3;
+
+/// Version 3: the Kanban phases, in order. Empty text = none.
+const PHASES_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS phases (
+    key      TEXT PRIMARY KEY,
+    label    TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    approval TEXT NOT NULL DEFAULT '',
+    worker   TEXT NOT NULL DEFAULT '',
+    intake   TEXT NOT NULL DEFAULT '',
+    hint     TEXT NOT NULL DEFAULT '',
+    aliases  TEXT NOT NULL DEFAULT '',
+    model    TEXT
+);
+";
 
 /// Version 2 task tables. Every statement is idempotent.
 const V2_TABLES: &str = "
@@ -113,7 +130,8 @@ pub struct TaskRecord {
     pub id: String,
     pub project: String,
     pub kind: IngestKind,
-    pub phase: Phase,
+    /// Key of the task's phase.
+    pub phase: String,
     pub created_at: u64,
     pub updated_at: u64,
     /// Parent task id when this task is a sub-task.
@@ -134,8 +152,8 @@ pub struct Member {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseTransition {
     pub task_id: String,
-    pub from_phase: Option<Phase>,
-    pub to_phase: Phase,
+    pub from_phase: Option<String>,
+    pub to_phase: String,
     pub model: Option<String>,
     pub created_at: u64,
 }
@@ -144,12 +162,11 @@ const TASK_COLUMNS: &str = "id, project, kind, phase, created_at, updated_at, pa
 
 fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
     let kind_str: String = r.get(2)?;
-    let phase_str: String = r.get(3)?;
     Ok(TaskRecord {
         id: r.get(0)?,
         project: r.get(1)?,
         kind: IngestKind::parse(&kind_str).unwrap_or(IngestKind::Feature),
-        phase: Phase::parse(&phase_str).unwrap_or(Phase::Plan),
+        phase: r.get(3)?,
         created_at: r.get::<_, i64>(4)? as u64,
         updated_at: r.get::<_, i64>(5)? as u64,
         parent_id: r.get(6)?,
@@ -196,6 +213,53 @@ fn migrate_v1(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// Version 2 → 3: add the `phases` table with the seed rows, take the
+/// default models from `phase_defaults` (left in place), and put tasks in an
+/// unknown phase into `plan`.
+fn migrate_v2(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(PHASES_TABLE)?;
+    for (i, p) in Phases::seed().all().iter().enumerate() {
+        tx.execute(
+            "INSERT OR IGNORE INTO phases (key, label, position, approval, worker, intake, hint, aliases, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                p.key,
+                p.label,
+                i as i64,
+                p.approval.map(ApprovalPoint::as_str).unwrap_or(""),
+                p.worker.map(Role::as_str).unwrap_or(""),
+                p.intake.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","),
+                p.hint,
+                p.aliases.join(","),
+                p.model.as_ref().map(target_spec),
+            ],
+        )?;
+    }
+    tx.execute_batch(
+        "UPDATE phases SET model = (SELECT target_spec FROM phase_defaults d WHERE d.phase = phases.key)
+             WHERE key IN (SELECT phase FROM phase_defaults);
+         UPDATE tasks SET phase = 'plan' WHERE phase NOT IN (SELECT key FROM phases);",
+    )
+}
+
+fn phase_from_row(r: &rusqlite::Row) -> rusqlite::Result<Phase> {
+    let approval: String = r.get(2)?;
+    let worker: String = r.get(3)?;
+    let intake: String = r.get(4)?;
+    let aliases: String = r.get(6)?;
+    let model: Option<String> = r.get(7)?;
+    Ok(Phase {
+        key: r.get(0)?,
+        label: r.get(1)?,
+        approval: ApprovalPoint::parse(&approval),
+        worker: Role::parse(&worker),
+        intake: intake.split(',').filter_map(IngestKind::parse).collect(),
+        hint: r.get(5)?,
+        aliases: aliases.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect(),
+        model: model.as_deref().and_then(Target::parse),
+    })
+}
+
 pub struct Db {
     conn: Connection,
 }
@@ -239,7 +303,7 @@ impl Db {
                  updated_at  INTEGER NOT NULL
              );",
         )?;
-        let v1 = self.user_version()? < SCHEMA_VERSION && self.has_column("tasks", "session_id")?;
+        let v1 = self.user_version()? < 2 && self.has_column("tasks", "session_id")?;
         if v1 {
             if let Some(p) = path {
                 // Another process may have written the backup already.
@@ -247,10 +311,16 @@ impl Db {
                 let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
             }
         }
+        if self.user_version()? == 2 {
+            if let Some(p) = path {
+                let backup = format!("{}.v2-backup", p.display());
+                let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
+            }
+        }
         {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if version < SCHEMA_VERSION {
+            if version < 2 {
                 let has_v1: i64 = tx.query_row(
                     "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'session_id'",
                     [],
@@ -262,6 +332,10 @@ impl Db {
                     tx.execute_batch(V2_TABLES)?;
                 }
                 tx.execute_batch("PRAGMA user_version = 2")?;
+            }
+            if version < SCHEMA_VERSION {
+                migrate_v2(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 3")?;
             }
             tx.commit()?;
         }
@@ -439,7 +513,7 @@ impl Db {
         orchestrator_session: &str,
         project: &str,
         kind: IngestKind,
-        phase: Phase,
+        phase: &str,
         model: Option<&str>,
     ) -> rusqlite::Result<TaskRecord> {
         let proj = self.ensure_project(project)?;
@@ -448,7 +522,7 @@ impl Db {
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO tasks (id, project, kind, phase, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-            params![id, proj, kind.as_str(), phase.as_str(), now],
+            params![id, proj, kind.as_str(), phase, now],
         )?;
         tx.execute(
             "INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES (?1, ?2, 'orchestrator', ?3)",
@@ -461,14 +535,14 @@ impl Db {
         tx.execute(
             "INSERT INTO phase_transitions (task_id, from_phase, to_phase, model, created_at)
              VALUES (?1, NULL, ?2, ?3, ?4)",
-            params![id, phase.as_str(), model, now],
+            params![id, phase, model, now],
         )?;
         tx.commit()?;
         Ok(TaskRecord {
             id,
             project: proj,
             kind,
-            phase,
+            phase: phase.to_string(),
             created_at: now as u64,
             updated_at: now as u64,
             parent_id: None,
@@ -480,20 +554,20 @@ impl Db {
     pub fn move_phase(
         &mut self,
         task_id: &str,
-        from_phase: Phase,
-        to_phase: Phase,
+        from_phase: &str,
+        to_phase: &str,
         model: Option<&str>,
     ) -> rusqlite::Result<()> {
         let now = session::unix_now() as i64;
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE tasks SET phase = ?1, updated_at = ?2 WHERE id = ?3",
-            params![to_phase.as_str(), now, task_id],
+            params![to_phase, now, task_id],
         )?;
         tx.execute(
             "INSERT INTO phase_transitions (task_id, from_phase, to_phase, model, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![task_id, from_phase.as_str(), to_phase.as_str(), model, now],
+            params![task_id, from_phase, to_phase, model, now],
         )?;
         tx.commit()?;
         Ok(())
@@ -526,31 +600,109 @@ impl Db {
         Ok(())
     }
 
-    /// Default agent/model configured for `phase`, if any.
-    pub fn phase_target(&self, phase: Phase) -> Option<Target> {
-        let spec: String = self
+    /// Default agent/model of the phase `key`, if any.
+    pub fn phase_target(&self, key: &str) -> Option<Target> {
+        let spec: Option<String> = self
             .conn
-            .query_row(
-                "SELECT target_spec FROM phase_defaults WHERE phase = ?1",
-                params![phase.as_str()],
-                |r| r.get(0),
-            )
+            .query_row("SELECT model FROM phases WHERE key = ?1", params![key], |r| r.get(0))
             .ok()?;
-        Target::parse(&spec)
+        Target::parse(&spec?)
     }
 
-    pub fn set_phase_target(&self, phase: Phase, target: &Target) -> rusqlite::Result<()> {
-        let spec = match &target.model {
-            Some(m) if !m.is_empty() => format!("{}:{m}", target.backend.as_str()),
-            _ => target.backend.as_str().to_string(),
-        };
-        let now = session::unix_now() as i64;
+    pub fn set_phase_target(&self, key: &str, target: &Target) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE phases SET model = ?1 WHERE key = ?2", params![target_spec(target), key])?;
+        Ok(())
+    }
+
+    /// The Kanban phases in order; the seed when the table is empty.
+    pub fn phases(&self) -> Phases {
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT key, label, approval, worker, intake, hint, aliases, model FROM phases ORDER BY position, key",
+            )
+            .and_then(|mut stmt| stmt.query_map([], phase_from_row).map(|rows| rows.flatten().collect::<Vec<_>>()))
+            .unwrap_or_default();
+        Phases::new(rows)
+    }
+
+    /// Add a phase at position `index` (0-based).
+    pub fn insert_phase(&self, p: &Phase, index: usize) -> rusqlite::Result<()> {
+        let mut keys: Vec<String> = self.phases().all().iter().map(|q| q.key.clone()).collect();
         self.conn.execute(
-            "INSERT INTO phase_defaults (phase, target_spec, updated_at) VALUES (?1, ?2, ?3)
-             ON CONFLICT(phase) DO UPDATE SET target_spec = excluded.target_spec, updated_at = excluded.updated_at",
-            params![phase.as_str(), spec, now],
+            "INSERT INTO phases (key, label, position, approval, worker, intake, hint, aliases, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                p.key,
+                p.label,
+                keys.len() as i64,
+                p.approval.map(ApprovalPoint::as_str).unwrap_or(""),
+                p.worker.map(Role::as_str).unwrap_or(""),
+                p.intake.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","),
+                p.hint,
+                p.aliases.join(","),
+                p.model.as_ref().map(target_spec),
+            ],
+        )?;
+        keys.insert(index.min(keys.len()), p.key.clone());
+        self.save_phase_order(&keys)
+    }
+
+    /// Write every attribute of `p` except its key and position.
+    pub fn update_phase(&self, p: &Phase) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE phases SET label = ?2, approval = ?3, worker = ?4, intake = ?5, hint = ?6, aliases = ?7, model = ?8
+             WHERE key = ?1",
+            params![
+                p.key,
+                p.label,
+                p.approval.map(ApprovalPoint::as_str).unwrap_or(""),
+                p.worker.map(Role::as_str).unwrap_or(""),
+                p.intake.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(","),
+                p.hint,
+                p.aliases.join(","),
+                p.model.as_ref().map(target_spec),
+            ],
         )?;
         Ok(())
+    }
+
+    /// Set each phase's position to its index in `keys`.
+    pub fn save_phase_order(&self, keys: &[String]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (i, k) in keys.iter().enumerate() {
+            tx.execute("UPDATE phases SET position = ?1 WHERE key = ?2", params![i as i64, k])?;
+        }
+        tx.commit()
+    }
+
+    /// Delete a phase that no task is in. The last phase stays.
+    pub fn delete_phase(&self, key: &str) -> Result<(), String> {
+        let n = self.phase_task_counts().get(key).copied().unwrap_or(0);
+        if n > 0 {
+            return Err(format!("phase {key} has {n} task(s); move them to another phase first"));
+        }
+        let total: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM phases", [], |r| r.get(0))
+            .map_err(|e| format!("phase DB read failed: {e}"))?;
+        if total <= 1 {
+            return Err("cannot delete the last phase".into());
+        }
+        self.conn
+            .execute("DELETE FROM phases WHERE key = ?1", params![key])
+            .map_err(|e| format!("phase DB write failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Number of tasks in each phase, by key.
+    pub fn phase_task_counts(&self) -> HashMap<String, usize> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT phase, COUNT(*) FROM tasks GROUP BY phase") else {
+            return HashMap::new();
+        };
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// Record Rohan's approval at `point`. `used` marks it consumed at once
@@ -683,8 +835,8 @@ impl Db {
             let to: String = r.get(2)?;
             Ok(PhaseTransition {
                 task_id: r.get(0)?,
-                from_phase: from.as_deref().and_then(Phase::parse),
-                to_phase: Phase::parse(&to).unwrap_or(Phase::Plan),
+                from_phase: from,
+                to_phase: to,
                 model: r.get(3)?,
                 created_at: r.get::<_, i64>(4)? as u64,
             })
@@ -708,27 +860,27 @@ mod tests {
         db.ensure_project("gpu-manager").unwrap();
         assert_eq!(db.list_projects(), vec!["default", "gpu-manager"]);
 
-        let rec = db.create_task("s1", "default", IngestKind::Feature, Phase::Plan, Some("claude (opus)")).unwrap();
+        let rec = db.create_task("s1", "default", IngestKind::Feature, "plan", Some("claude (opus)")).unwrap();
         assert_eq!(rec.project, "default");
         assert_eq!(rec.kind, IngestKind::Feature);
-        assert_eq!(rec.phase, Phase::Plan);
+        assert_eq!(rec.phase, "plan");
         let id = rec.id.clone();
         assert_ne!(id, "s1");
 
-        db.move_phase(&id, Phase::Plan, Phase::Implementation, Some("pi (gemini-4-neon)")).unwrap();
+        db.move_phase(&id, "plan", "implementation", Some("pi (gemini-4-neon)")).unwrap();
         db.move_project(&id, "gpu-manager").unwrap();
 
         let tasks = db.load_tasks();
         let t = tasks.get(&id).unwrap();
-        assert_eq!(t.phase, Phase::Implementation);
+        assert_eq!(t.phase, "implementation");
         assert_eq!(t.project, "gpu-manager");
 
         let log = db.transitions_for(&id);
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].from_phase, None);
-        assert_eq!(log[0].to_phase, Phase::Plan);
-        assert_eq!(log[1].from_phase, Some(Phase::Plan));
-        assert_eq!(log[1].to_phase, Phase::Implementation);
+        assert_eq!(log[0].to_phase, "plan");
+        assert_eq!(log[1].from_phase, Some("plan".to_string()));
+        assert_eq!(log[1].to_phase, "implementation");
 
         db.delete_task(&id).unwrap();
         assert!(db.load_tasks().is_empty());
@@ -738,8 +890,8 @@ mod tests {
     #[test]
     fn lineage() {
         let mut db = Db::open_in_memory().unwrap();
-        let parent = db.create_task("parent", "orchestra", IngestKind::Qq, Phase::Investigate, None).unwrap().id;
-        let child = db.create_task("child", "orchestra", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let parent = db.create_task("parent", "orchestra", IngestKind::Qq, "investigate", None).unwrap().id;
+        let child = db.create_task("child", "orchestra", IngestKind::Feature, "plan", None).unwrap().id;
         db.set_lineage(&child, Some(&parent), Some("parent")).unwrap();
         let tasks = db.load_tasks();
         assert_eq!(tasks[&child].parent_id.as_deref(), Some(parent.as_str()));
@@ -748,9 +900,10 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_is_v2() {
+    fn fresh_db_is_v3() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.user_version().unwrap(), 2);
+        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.phases(), Phases::seed());
         assert!(db.has_column("tasks", "id").unwrap());
         assert!(!db.has_column("tasks", "session_id").unwrap());
     }
@@ -801,14 +954,14 @@ mod tests {
         let mut ids: Vec<&String> = tasks.keys().collect();
         ids.sort();
         assert_eq!(ids, vec!["s1", "s2"]);
-        assert_eq!(tasks["s1"].phase, Phase::Plan);
-        assert_eq!(tasks["s2"].phase, Phase::Investigate);
+        assert_eq!(tasks["s1"].phase, "plan");
+        assert_eq!(tasks["s2"].phase, "investigate");
         assert_eq!(tasks["s2"].parent_id.as_deref(), Some("s1"));
         assert_eq!(tasks["s2"].spawned_from.as_deref(), Some("s1"));
         assert_eq!(db.task_for_session("s1"), Some((tasks["s1"].clone(), Role::Orchestrator)));
         assert_eq!(db.transitions_for("s1").len(), 2);
         assert!(db.transitions_for("gone").is_empty());
-        assert_eq!(db.user_version().unwrap(), 2);
+        assert_eq!(db.user_version().unwrap(), 3);
         assert!(dir.path().join("orchestra.db.v1-backup").exists());
         drop(db);
 
@@ -818,9 +971,65 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v2_to_v3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);").unwrap();
+            conn.execute_batch(V2_TABLES).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE phase_defaults (phase TEXT PRIMARY KEY, target_spec TEXT NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO phase_defaults VALUES ('plan', 'claude:opus', 1);
+                 INSERT INTO projects VALUES ('default', 1);
+                 INSERT INTO tasks (id, project, kind, phase, created_at, updated_at) VALUES
+                     ('t1', 'default', 'feature', 'plan', 1, 1),
+                     ('t2', 'default', 'feature', 'done', 2, 2),
+                     ('t3', 'default', 'feature', 'bogus', 3, 3);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.phases().len(), 6);
+        assert_eq!(db.phase_target("plan"), Target::parse("claude:opus"));
+        let tasks = db.load_tasks();
+        assert_eq!(tasks["t1"].phase, "plan");
+        assert_eq!(tasks["t2"].phase, "done");
+        assert_eq!(tasks["t3"].phase, "plan");
+        assert!(dir.path().join("orchestra.db.v2-backup").exists());
+        let kept: i64 = db.conn.query_row("SELECT COUNT(*) FROM phase_defaults", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 1);
+        drop(db);
+
+        let again = Db::open(&path).unwrap();
+        assert_eq!(again.user_version().unwrap(), 3);
+        assert_eq!(again.load_tasks().len(), 3);
+        assert_eq!(again.phases().len(), 6);
+        assert_eq!(again.phase_target("plan"), Target::parse("claude:opus"));
+    }
+
+    #[test]
+    fn phase_rows_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        let mut p = db.phases().get("testing").unwrap().clone();
+        p.label = "QA".into();
+        p.aliases = vec!["qa-check".into()];
+        db.update_phase(&p).unwrap();
+        assert_eq!(db.phases().get("testing"), Some(&p));
+        let keys = ["done", "review", "testing", "implementation", "plan", "investigate"].map(String::from);
+        db.save_phase_order(&keys).unwrap();
+        assert_eq!(db.phases().first().key, "done");
+        let mut db = db;
+        db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
+        assert_eq!(db.phase_task_counts().get("plan"), Some(&1));
+    }
+
+    #[test]
     fn members_and_roles() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
         db.add_member(&id, "w1", Role::Implementer).unwrap();
         let roles: Vec<Role> = db.members_of(&id).iter().map(|m| m.role).collect();
         assert_eq!(roles, vec![Role::Orchestrator, Role::Implementer]);
@@ -836,7 +1045,7 @@ mod tests {
     #[test]
     fn approvals_are_used_once() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
         let a = db.record_approval(&id, "plan", "go", false).unwrap();
         assert_eq!(db.unused_approval(&id, "plan").unwrap().id, a);
         db.use_approval(a).unwrap();
@@ -849,7 +1058,7 @@ mod tests {
     #[test]
     fn feedback_survives_task_delete() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
         db.add_feedback(&id, "plan", "orchestrator", "template", "tables please", "templates use tables").unwrap();
         db.delete_task(&id).unwrap();
         assert_eq!(db.recent_feedback(None, 10).len(), 1);
@@ -865,7 +1074,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orchestra.db");
         let mut db = Db::open(&path).unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
         db.add_member(&id, "w1", Role::Implementer).unwrap();
         db.set_transcript("w1", "/x.jsonl").unwrap();
         db.delete_task(&id).unwrap();
@@ -881,8 +1090,8 @@ mod tests {
     #[test]
     fn find_task_by_prefix() {
         let mut db = Db::open_in_memory().unwrap();
-        let a = db.create_task("a", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
-        let b = db.create_task("b", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let a = db.create_task("a", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        let b = db.create_task("b", "default", IngestKind::Feature, "plan", None).unwrap().id;
         assert_eq!(db.find_task(&a).unwrap().id, a);
         // UUID v7 ids made in the same millisecond share their first 8
         // characters, so use the distinct tail of each id's prefix.
@@ -897,9 +1106,9 @@ mod tests {
     #[test]
     fn phase_defaults_roundtrip() {
         let db = Db::open_in_memory().unwrap();
-        assert!(db.phase_target(Phase::Plan).is_none());
+        assert!(db.phase_target("plan").is_none());
         let t = Target { backend: Backend::Pi, model: Some("google-vertex/gemini-4-neon".into()) };
-        db.set_phase_target(Phase::Plan, &t).unwrap();
-        assert_eq!(db.phase_target(Phase::Plan), Some(t));
+        db.set_phase_target("plan", &t).unwrap();
+        assert_eq!(db.phase_target("plan"), Some(t));
     }
 }

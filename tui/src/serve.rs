@@ -16,7 +16,8 @@ use crate::commands;
 use crate::db::Db;
 use crate::kanban_view::{self, PreviewKind};
 use crate::render::ago;
-use crate::session::{self, Phase, Session, SessionState};
+use crate::phases::Phases;
+use crate::session::{self, Session, SessionState};
 use crate::spawn;
 use crate::switch;
 use crate::task::{self, Caller, Role};
@@ -171,6 +172,11 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
+/// The board's columns for the PWA: `{id, label}` per phase, in order.
+fn phases_json(phases: &Phases) -> Vec<Value> {
+    phases.all().iter().map(|p| json!({"id": p.key, "label": p.label})).collect()
+}
+
 fn api_board() -> (u16, &'static str, Vec<u8>) {
     let db = Db::open_default();
     let projects = db.list_projects();
@@ -195,13 +201,13 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "title": s.display_title(),
             "project": t.project,
             "kind": t.kind.as_str(),
-            "phase": t.phase.as_str(),
+            "phase": t.phase,
             "model": s.tag(),
             "status": status,
             "age": ago(s.last_activity.max(s.created_at)),
         }));
     }
-    json_ok(json!({ "projects": projects, "tasks": tasks }))
+    json_ok(json!({ "projects": projects, "phases": phases_json(&db.phases()), "tasks": tasks }))
 }
 
 fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
@@ -250,7 +256,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "name": s.name,
         "title": s.display_title(),
         "project": t.map(|r| r.project.as_str()).unwrap_or("default"),
-        "phase": t.map(|r| r.phase.as_str()).unwrap_or("plan"),
+        "phase": t.map(|r| r.phase.clone()).unwrap_or_else(|| db.phases().for_kind(IngestKind::Feature).key.clone()),
         "model": s.tag(),
         "status": status,
         "messages": messages,
@@ -288,14 +294,15 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let Some(to_phase) = v.get("phase").and_then(Value::as_str).and_then(Phase::parse) else {
+    let mut db = Db::open_default();
+    let phases = db.phases();
+    let Some(to_phase) = v.get("phase").and_then(Value::as_str).and_then(|w| phases.find(w)) else {
         return json_err(400, "invalid phase");
     };
-    let mut db = Db::open_default();
     let Some((t, _)) = db.task_for_session(id) else {
         return json_err(404, "task not found");
     };
-    let moved = match task::move_task(&mut db, &t.id, to_phase, &Caller::Human("PWA")) {
+    let moved = match task::move_task(&mut db, &t.id, &to_phase.key, &Caller::Human("PWA")) {
         Ok(m) => m,
         Err(e) => return json_err(400, &e),
     };
@@ -304,7 +311,7 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
             task::send_notice(&n);
         });
     }
-    json_ok(json!({ "ok": true, "phase": to_phase.as_str(), "message": format!("Moved to {}", to_phase.label()) }))
+    json_ok(json!({ "ok": true, "phase": moved.to, "message": format!("Moved to {}", moved.to_label) }))
 }
 
 fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
@@ -348,9 +355,11 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let active_proj = v.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
     let mut db = Db::open_default();
     let projects = db.list_projects();
+    let phases = db.phases();
+    let fallback = phases.for_kind(IngestKind::Feature).key.clone();
 
     let (kind, phase, project, snap_note) = if classify::has_subq_key() {
-        match classify::classify_prompt(prompt, &projects, active_proj, Phase::Plan) {
+        match classify::classify_prompt(prompt, &projects, active_proj, &fallback, &phases) {
             Ok(c) => (
                 c.kind,
                 c.phase,
@@ -359,7 +368,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
             ),
             Err(_) => (
                 IngestKind::Feature,
-                Phase::Plan,
+                fallback.clone(),
                 active_proj.unwrap_or("default").to_string(),
                 "Feature".into(),
             ),
@@ -367,7 +376,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     } else {
         (
             IngestKind::Feature,
-            Phase::Plan,
+            fallback.clone(),
             active_proj.unwrap_or("default").to_string(),
             "Feature".into(),
         )
@@ -377,7 +386,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         prompt: prompt.to_string(),
         project: project.clone(),
         kind,
-        phase,
+        phase: phase.clone(),
         parent_id: None,
         spawned_from: None,
         repo_dir: None,
@@ -391,9 +400,9 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     json_ok(json!({
         "ok": true,
         "id": sess.id,
-        "phase": phase.as_str(),
+        "phase": phase,
         "project": project,
-        "message": format!("{snap_note} · {project} · {}", phase.label()),
+        "message": format!("{snap_note} · {project} · {}", phases.label(&phase)),
     }))
 }
 
@@ -405,6 +414,15 @@ mod tests {
     fn percent_decode_handles_ids() {
         assert_eq!(percent_decode("abc-123"), "abc-123");
         assert_eq!(percent_decode("hello%20world"), "hello world");
+    }
+
+    #[test]
+    fn board_json_lists_phases() {
+        let v = phases_json(&Phases::seed());
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[2], json!({"id": "implementation", "label": "Implementation"}));
+        let (_, _, body) = route("GET", "/", b"");
+        assert!(String::from_utf8_lossy(&body).contains("let PHASES = [];"));
     }
 
     #[test]

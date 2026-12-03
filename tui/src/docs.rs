@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use crate::paths;
-use crate::session::Phase;
 
 /// One kind of task document.
 #[derive(Debug)]
@@ -13,8 +12,8 @@ pub struct DocSpec {
     pub key: &'static str,
     /// File name in the task's directory.
     pub file: &'static str,
-    /// Phase in which the document is written.
-    pub written_in: Phase,
+    /// Key of the phase in which the document is written.
+    pub written_in: &'static str,
     /// Starting content; `{{title}}` is replaced with the task's title.
     pub template: &'static str,
 }
@@ -24,25 +23,25 @@ pub const DOCS: [DocSpec; 4] = [
     DocSpec {
         key: "plan",
         file: "plan.md",
-        written_in: Phase::Plan,
+        written_in: "plan",
         template: include_str!("../templates/plan.md"),
     },
     DocSpec {
         key: "impl-plan",
         file: "impl-plan.md",
-        written_in: Phase::Plan,
+        written_in: "plan",
         template: include_str!("../templates/impl-plan.md"),
     },
     DocSpec {
         key: "test-plan",
         file: "test-plan.md",
-        written_in: Phase::Plan,
+        written_in: "plan",
         template: include_str!("../templates/test-plan.md"),
     },
     DocSpec {
         key: "review",
         file: "review.md",
-        written_in: Phase::Review,
+        written_in: "review",
         template: include_str!("../templates/review.md"),
     },
 ];

@@ -15,7 +15,6 @@ use crate::agent_view::{
     accent, bright, dim, fit, grey, render_overlay, rule, selected_bg, text, title_color,
     wrap_prompt, yellow, Overlay, Status,
 };
-use crate::session::Phase;
 
 const MAX_PROMPT_LINES: usize = 6;
 const MAX_REPLY_LINES: usize = 4;
@@ -50,7 +49,10 @@ pub fn task_status(own: Status, workers: &[(String, Status)]) -> Status {
 
 #[derive(Debug, Clone)]
 pub struct Column {
-    pub phase: Phase,
+    /// Phase key.
+    pub key: String,
+    /// Phase label shown in the header.
+    pub label: String,
     /// Short label for this phase's default agent/model.
     pub default_model: String,
     pub cards: Vec<TaskCard>,
@@ -173,9 +175,10 @@ pub struct KanbanViewModel {
     pub projects: Vec<String>,
     /// Active project filter: `None` = All projects, `Some(name)` = one project.
     pub active_project: Option<String>,
-    /// One column per phase, in `Phase::ALL` order.
-    pub columns: [Column; Phase::ALL.len()],
-    pub selected_phase: Phase,
+    /// One column per phase, in board order.
+    pub columns: Vec<Column>,
+    /// Key of the focused column.
+    pub selected_phase: String,
     pub selected_index: usize,
     /// RHS pane width as a percentage of total width (20..=75).
     pub rhs_pct: u16,
@@ -207,7 +210,7 @@ pub struct KanbanLayout {
     pub board_area: Rect,
     pub rhs_area: Rect,
     pub project_tabs: Vec<(Rect, Option<String>)>,
-    pub cards: Vec<(Rect, Phase, usize)>,
+    pub cards: Vec<(Rect, String, usize)>,
     /// Panel tabs: (rect, index into `TaskPreview::tabs`).
     pub rhs_tabs: Vec<(Rect, usize)>,
     /// Where the conversation and the document are drawn (for the wheel).
@@ -401,12 +404,15 @@ fn render_board(
     buf: &mut Buffer,
     area: Rect,
     vm: &KanbanViewModel,
-    card_hits: &mut Vec<(Rect, Phase, usize)>,
+    card_hits: &mut Vec<(Rect, String, usize)>,
 ) {
     if area.width < 12 || area.height < 3 {
         return;
     }
     let n_cols = vm.columns.len() as u16;
+    if n_cols == 0 {
+        return;
+    }
     let usable_w = area.width.saturating_sub(n_cols.saturating_sub(1));
     let base_w = usable_w / n_cols;
     let rem = usable_w % n_cols;
@@ -414,7 +420,7 @@ fn render_board(
     for (ci, col) in vm.columns.iter().enumerate() {
         let col_w = base_w + if (ci as u16) < rem { 1 } else { 0 };
         let col_rect = Rect::new(cx, area.y, col_w, area.height);
-        let is_active_col = col.phase == vm.selected_phase;
+        let is_active_col = col.key == vm.selected_phase;
         render_column(buf, col_rect, col, is_active_col, vm, card_hits);
         cx += col_w;
         if ci + 1 < vm.columns.len() && cx < area.right() {
@@ -433,7 +439,7 @@ fn render_column(
     col: &Column,
     active_col: bool,
     vm: &KanbanViewModel,
-    card_hits: &mut Vec<(Rect, Phase, usize)>,
+    card_hits: &mut Vec<(Rect, String, usize)>,
 ) {
     let w = area.width as usize;
     if w < 4 || area.height < 3 {
@@ -441,7 +447,7 @@ fn render_column(
     }
     let mut y = area.y;
 
-    let header_text = format!(" {} ({})", col.phase.label(), col.cards.len());
+    let header_text = format!(" {} ({})", col.label, col.cards.len());
     let header_style = if active_col {
         Style::default().fg(title_color()).add_modifier(Modifier::BOLD)
     } else {
@@ -573,7 +579,7 @@ fn render_column(
 
         let hit_h = y.saturating_sub(card_top);
         if hit_h > 0 {
-            card_hits.push((Rect::new(area.x, card_top, area.width, hit_h), col.phase, idx));
+            card_hits.push((Rect::new(area.x, card_top, area.width, hit_h), col.key.clone(), idx));
         }
         // 1 blank row between cards.
         y = y.saturating_add(1);
@@ -1496,8 +1502,9 @@ mod tests {
     }
 
     fn sample_vm() -> KanbanViewModel {
-        let mk = |phase: Phase, cards: Vec<TaskCard>| Column {
-            phase,
+        let mk = |p: &crate::phases::Phase, cards: Vec<TaskCard>| Column {
+            key: p.key.clone(),
+            label: p.label.clone(),
             default_model: "pi · gemini-4-neon".into(),
             cards,
         };
@@ -1506,27 +1513,28 @@ mod tests {
             qq_count: 2,
             projects: vec!["default".into(), "gpu-manager".into()],
             active_project: Some("default".into()),
-            columns: [
-                mk(Phase::Investigate, Vec::new()),
-                mk(
-                    Phase::Plan,
-                    vec![TaskCard {
-                        title: "Fix auth race".into(),
-                        status: Status::Working,
-                        model: "pi · gemini-4-neon".into(),
-                        workers: vec![("implementer".into(), Status::Working)],
-                        project: "default".into(),
-                        age: "2m".into(),
-                        parent: Some("Open tickets".into()),
-                        subtasks: 0,
-                    }],
-                ),
-                mk(Phase::Implementation, Vec::new()),
-                mk(Phase::Testing, Vec::new()),
-                mk(Phase::Review, Vec::new()),
-                mk(Phase::Done, Vec::new()),
-            ],
-            selected_phase: Phase::Plan,
+            columns: crate::phases::Phases::seed()
+                .all()
+                .iter()
+                .map(|p| {
+                    let cards = if p.key == "plan" {
+                        vec![TaskCard {
+                            title: "Fix auth race".into(),
+                            status: Status::Working,
+                            model: "pi · gemini-4-neon".into(),
+                            workers: vec![("implementer".into(), Status::Working)],
+                            project: "default".into(),
+                            age: "2m".into(),
+                            parent: Some("Open tickets".into()),
+                            subtasks: 0,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    mk(p, cards)
+                })
+                .collect(),
+            selected_phase: "plan".into(),
             selected_index: 0,
             rhs_pct: 40,
             dragging_divider: false,
@@ -1581,7 +1589,7 @@ mod tests {
         assert!(layout.divider_x.is_some());
         assert_eq!(layout.project_tabs.len(), 3);
         assert_eq!(layout.cards.len(), 1);
-        assert_eq!(layout.cards[0].1, Phase::Plan);
+        assert_eq!(layout.cards[0].1, "plan");
         assert_eq!(layout.cards[0].2, 0);
         assert!(layout.rhs_area.width >= 20);
     }
@@ -1589,7 +1597,7 @@ mod tests {
     #[test]
     fn card_shows_worker_roles() {
         let mut vm = sample_vm();
-        vm.columns[Phase::Plan.index()].cards[0].model = "pi".into();
+        vm.columns[1].cards[0].model = "pi".into();
         let area = Rect::new(0, 0, 400, 30);
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &vm);

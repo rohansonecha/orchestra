@@ -16,7 +16,7 @@ pub struct ViewState {
     /// Board project filter; None = all projects.
     #[serde(default)]
     pub project: Option<String>,
-    /// Board column (Phase::as_str).
+    /// Board column (phase key).
     #[serde(default)]
     pub phase: Option<String>,
     /// Selected board task (session id).

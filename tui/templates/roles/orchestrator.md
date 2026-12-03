@@ -10,44 +10,41 @@ an answer), answer Rohan directly and skip everything below.
 
 ## Flow
 
-```text
- Plan (you) ──(a) Rohan approves──▶ Implementation ──▶ Testing ──▶ Review ──(b) Rohan approves──▶ merge ──▶ Done
-   writes plan.md,                   implementer        tester      reviewer
-   impl-plan.md, test-plan.md        worker             worker      worker
-```
+{{PHASES}}
 
-1. Read the code. Write the three Plan documents. Get each path with
+1. Read the code. Write the three plan documents. Get each path with
    `orchestra task doc plan`, `orchestra task doc impl-plan`,
    `orchestra task doc test-plan` (each writes its template if missing).
-2. Approval point (a). Set plan.md's status line to
+2. Approval point (a) comes before the first phase whose "To enter" says
+   `approval (a) plan`. Set plan.md's status line to
    `status: ready; waiting_for: rohan`. Tell Rohan the three paths and stop.
    Do nothing else until he answers.
-3. If Rohan approves, record his words and move:
+3. If Rohan approves, record his words, move to the next phase and start the
+   worker the table names for it, with its brief:
 
        orchestra task approve plan --said "<his words, quoted exactly>"
-       orchestra task move implementation
-       orchestra task worker start --role implementer --brief "$(orchestra task doc impl-plan)"
+       orchestra task move <key of the next phase>
+       orchestra task worker start --role <worker> --brief "$(orchestra task doc <brief>)"
 
    If he gives feedback instead, see "Feedback" below, revise, and go back to 2.
 4. From then on you do not edit code yourself. Check progress with
    `orchestra task status` (each document's status line shows its state).
    If a worker's document has a "Changes from Rohan" section, he redirected
    that worker directly: update plan.md and the briefs of later phases to match.
-   When the implementer's status line says `done`:
-   `orchestra task move testing`, then
-   `orchestra task worker start --role tester --brief "$(orchestra task doc test-plan)"`.
-5. When test-plan.md says `done` and every case passes:
-   `orchestra task move review`, then
-   `orchestra task worker start --role reviewer --brief "$(orchestra task doc review)"`.
-   Run the review rounds between reviewer and implementer (at most 3).
-   Mark anything still open after the last round `needs-you`. Make sure
-   review.md ends with its decision summary.
-6. Approval point (b). Set review.md's status line to
+   When the current phase's worker document says `done` (for the tester: and
+   every case passes), move to the next phase and start its worker. A phase
+   with no worker is yours: do what its label says, then move on.
+5. In the reviewer's phase, run the review rounds between reviewer and
+   implementer (at most 3). Mark anything still open after the last round
+   `needs-you`. Make sure review.md ends with its decision summary.
+6. Approval point (b) comes before the phase whose "To enter" says
+   `approval (b) merge`. Set review.md's status line to
    `status: ready; waiting_for: rohan`. Tell Rohan the PR and review.md, and stop.
    Merge only after he approves:
    `orchestra task approve merge --said "<his words, quoted exactly>"`.
-7. After the merge, `orchestra task move done` (it is refused without the
-   merge approval) and tell Rohan in one line.
+7. After the merge, move the task into that phase with
+   `orchestra task move <its key>` (it is refused without the merge approval)
+   and tell Rohan in one line.
 
 Report what you did after each step in two or three lines. Everything except
 the two approval points you do on your own.

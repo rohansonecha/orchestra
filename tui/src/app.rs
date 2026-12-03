@@ -24,7 +24,8 @@ use crate::keys::attach_to_session;
 use crate::paths;
 use crate::rename;
 use crate::repo::{self, Repo};
-use crate::session::{self, Backend, Origin, Phase, Session, SessionState};
+use crate::phases::{self, Phases};
+use crate::session::{self, Backend, Origin, Session, SessionState};
 use crate::spawn;
 use crate::switch;
 use crate::teleport;
@@ -142,7 +143,8 @@ pub(crate) enum PickPurpose {
     /// Fork this external session (by id) onto the picked agent/model.
     ForkExternal { id: String, title: String },
     /// Set the default agent/model for a Kanban phase.
-    PhaseDefault(Phase),
+    /// Phase key.
+    PhaseDefault(String),
     /// Move a Kanban task (by session name) to another project.
     MoveProject(String),
     /// Default agent/model for new sessions.
@@ -188,14 +190,14 @@ pub(crate) struct SwitchDone {
     /// A fork (new session to start) rather than a switch of an existing one.
     pub(crate) fork: Option<(String, Vec<String>)>,
     /// If the forked session is a task's orchestrator: (project, kind, phase).
-    pub(crate) kanban_meta: Option<(String, IngestKind, Phase)>,
+    pub(crate) kanban_meta: Option<(String, IngestKind, String)>,
 }
 
 /// Result of async SubQ Snap classification for an ingested prompt.
 pub(crate) struct ClassifyDone {
     pub(crate) prompt: String,
     pub(crate) result: Result<Classification, String>,
-    pub(crate) fallback_phase: Phase,
+    pub(crate) fallback_phase: String,
     pub(crate) project: Option<String>,
 }
 
@@ -280,10 +282,12 @@ pub(crate) struct App {
     pub(crate) projects: Vec<String>,
     /// Active project filter in Kanban: `None` = All projects, `Some(p)` = one project.
     pub(crate) kanban_project: Option<String>,
-    /// Currently focused phase column in Kanban.
-    pub(crate) kanban_phase: Phase,
-    /// Selected card index within each phase column.
-    pub(crate) kanban_col_sel: [usize; Phase::ALL.len()],
+    /// The Kanban phases, in order (cached from SQLite).
+    pub(crate) phases: Phases,
+    /// Key of the focused phase column in Kanban.
+    pub(crate) kanban_phase: String,
+    /// Selected card index within each phase column, by phase key.
+    pub(crate) kanban_col_sel: HashMap<String, usize>,
     /// Session id of the selected card whose task moved column while the
     /// prompt bar held text; followed on the first reload after it empties.
     pub(crate) follow_pending: Option<String>,
@@ -302,8 +306,6 @@ pub(crate) struct App {
     pub(crate) preview_loading: HashSet<String>,
     pub(crate) preview_tx: std::sync::mpsc::Sender<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
     pub(crate) preview_rx: std::sync::mpsc::Receiver<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
-    /// Cached per-phase default models (avoids 5 SQLite queries per draw frame).
-    pub(crate) phase_defaults: HashMap<Phase, switch::Target>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
     pub(crate) preview_scroll: usize,
     /// Inline reply buffer for the Kanban RHS panel.
@@ -374,10 +376,8 @@ impl App {
         let tasks = db.load_tasks();
         let members = db.load_members();
         let projects = db.list_projects();
-        let phase_defaults = Phase::ALL
-            .iter()
-            .filter_map(|&p| db.phase_target(p).map(|t| (p, t)))
-            .collect();
+        let phases = db.phases();
+        let kanban_phase = phases.for_kind(IngestKind::Feature).key.clone();
         Self {
             sessions,
             list_state: ListState::default(),
@@ -417,8 +417,9 @@ impl App {
             members,
             projects,
             kanban_project: None,
-            kanban_phase: Phase::Plan,
-            kanban_col_sel: [0; Phase::ALL.len()],
+            phases,
+            kanban_phase,
+            kanban_col_sel: HashMap::new(),
             follow_pending: None,
             saved_view: Default::default(),
             pending_row: None,
@@ -429,7 +430,6 @@ impl App {
             preview_loading: HashSet::new(),
             preview_tx,
             preview_rx,
-            phase_defaults,
             preview_scroll: 0,
             rhs_input: String::new(),
             rhs_cursor: 0,
@@ -476,7 +476,7 @@ impl App {
                 ViewMode::Agent => "agent".into(),
             },
             project: self.kanban_project.clone(),
-            phase: Some(self.kanban_phase.as_str().to_string()),
+            phase: Some(self.kanban_phase.clone()),
             task: self.kanban_selected().map(|i| self.sessions[i].id.clone()),
             row: self.rows().get(self.sel).and_then(|r| self.row_key(r)),
             focus: self.focus_task.clone(),
@@ -495,8 +495,8 @@ impl App {
             self.mode = ViewMode::Kanban;
         }
         self.kanban_project = v.project.clone().filter(|p| self.projects.contains(p));
-        if let Some(ph) = v.phase.as_deref().and_then(Phase::parse) {
-            self.kanban_phase = ph;
+        if let Some(ph) = v.phase.as_deref().and_then(|w| self.phases.find(w)) {
+            self.kanban_phase = ph.key.clone();
         }
         // The task may have moved column since: follow it.
         if let Some(i) = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id)) {
@@ -540,10 +540,7 @@ impl App {
             self.input_mode = InputMode::Dispatch;
         }
         self.projects = self.db.list_projects();
-        self.phase_defaults = Phase::ALL
-            .iter()
-            .filter_map(|&p| self.db.phase_target(p).map(|t| (p, t)))
-            .collect();
+        self.reload_phases();
         let on_disk = session::load_sessions_with(live);
         for disk in on_disk {
             if self.switching.contains_key(&disk.name) {
@@ -586,9 +583,27 @@ impl App {
         })
     }
 
-    /// Default agent/model for a Kanban phase (cached from SQLite phase_defaults, else global default).
-    pub(crate) fn phase_target(&self, phase: Phase) -> switch::Target {
-        self.phase_defaults.get(&phase).cloned().unwrap_or_else(|| switch::Target {
+    /// Reload the phase list from the db. A focused column that no longer
+    /// exists falls back to the first phase.
+    pub(crate) fn reload_phases(&mut self) {
+        self.phases = self.db.phases();
+        if self.phases.get(&self.kanban_phase).is_none() {
+            self.kanban_phase = self.phases.first().key.clone();
+        }
+    }
+
+    /// Selected card index in the focused column.
+    pub(crate) fn col_sel(&self) -> usize {
+        *self.kanban_col_sel.get(&self.kanban_phase).unwrap_or(&0)
+    }
+
+    pub(crate) fn set_col_sel(&mut self, key: &str, i: usize) {
+        self.kanban_col_sel.insert(key.to_string(), i);
+    }
+
+    /// Default agent/model for a Kanban phase (cached from the phases table, else global default).
+    pub(crate) fn phase_target(&self, key: &str) -> switch::Target {
+        self.phases.get(key).and_then(|p| p.model.clone()).unwrap_or_else(|| switch::Target {
             backend: self.config.default_backend,
             model: self.config.model_for(self.config.default_backend),
         })
@@ -596,7 +611,7 @@ impl App {
 
     /// Indices into `self.sessions` for Kanban items in `phase`
     /// matching the active project filter.
-    pub(crate) fn kanban_column_indices(&self, phase: Phase) -> Vec<usize> {
+    pub(crate) fn kanban_column_indices(&self, phase: &str) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
@@ -620,19 +635,19 @@ impl App {
 
     /// Currently selected Kanban task's session index, if any.
     pub(crate) fn kanban_selected(&self) -> Option<usize> {
-        let col = self.kanban_column_indices(self.kanban_phase);
+        let col = self.kanban_column_indices(&self.kanban_phase);
         if col.is_empty() {
             return None;
         }
-        let idx = self.kanban_col_sel[self.kanban_phase.index()].min(col.len() - 1);
+        let idx = self.col_sel().min(col.len() - 1);
         Some(col[idx])
     }
 
     /// Column and position of session `idx` on the board, if it is a task
     /// shown under the current project filter.
-    pub(crate) fn board_position(&self, idx: usize) -> Option<(Phase, usize)> {
-        let phase = self.task_of(self.sessions.get(idx)?)?.phase;
-        let pos = self.kanban_column_indices(phase).iter().position(|&i| i == idx)?;
+    pub(crate) fn board_position(&self, idx: usize) -> Option<(String, usize)> {
+        let phase = self.task_of(self.sessions.get(idx)?)?.phase.clone();
+        let pos = self.kanban_column_indices(&phase).iter().position(|&i| i == idx)?;
         Some((phase, pos))
     }
 
@@ -644,8 +659,8 @@ impl App {
             if phase != self.kanban_phase {
                 self.preview_scroll = 0;
             }
+            self.set_col_sel(&phase, pos);
             self.kanban_phase = phase;
-            self.kanban_col_sel[phase.index()] = pos;
         }
     }
 
@@ -829,32 +844,30 @@ impl App {
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         self.follow_pending = None;
-        let cur = self.kanban_phase.index() as isize;
-        let next = (cur + delta).clamp(0, (Phase::ALL.len() - 1) as isize) as usize;
-        if next != self.kanban_phase.index() {
-            self.kanban_phase = Phase::from_index(next);
-            let len = self.kanban_column_indices(self.kanban_phase).len();
-            if len > 0 {
-                self.kanban_col_sel[next] = self.kanban_col_sel[next].min(len - 1);
-            } else {
-                self.kanban_col_sel[next] = 0;
-            }
+        let cur_i = self.phases.index(&self.kanban_phase).unwrap_or(0);
+        let next = (cur_i as isize + delta).clamp(0, self.phases.len() as isize - 1) as usize;
+        if next != cur_i {
+            self.kanban_phase = self.phases.all()[next].key.clone();
+            let len = self.kanban_column_indices(&self.kanban_phase).len();
+            let sel = if len > 0 { self.col_sel().min(len - 1) } else { 0 };
+            let key = self.kanban_phase.clone();
+            self.set_col_sel(&key, sel);
             self.preview_scroll = 0;
         }
     }
 
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
         self.follow_pending = None;
-        let ci = self.kanban_phase.index();
-        let len = self.kanban_column_indices(self.kanban_phase).len();
+        let ci = self.kanban_phase.clone();
+        let len = self.kanban_column_indices(&ci).len();
         if len == 0 {
-            self.kanban_col_sel[ci] = 0;
+            self.set_col_sel(&ci, 0);
             return;
         }
-        let cur = self.kanban_col_sel[ci].min(len - 1) as isize;
+        let cur = self.col_sel().min(len - 1) as isize;
         let next = (cur + delta).rem_euclid(len as isize) as usize;
-        if next != self.kanban_col_sel[ci] {
-            self.kanban_col_sel[ci] = next;
+        if next != self.col_sel() {
+            self.set_col_sel(&ci, next);
             self.preview_scroll = 0;
         }
     }
@@ -867,12 +880,12 @@ impl App {
             return;
         };
         let Some(cur) = self.task_of(&self.sessions[idx]).cloned() else { return };
-        let target_phase = if delta < 0 { cur.phase.prev() } else { cur.phase.next() };
-        let Some(to_phase) = target_phase else {
-            self.status_message = format!("Already in {}", cur.phase.label());
+        let target_phase = if delta < 0 { self.phases.prev(&cur.phase) } else { self.phases.next(&cur.phase) };
+        let Some(to_phase) = target_phase.cloned() else {
+            self.status_message = format!("Already in {}", self.phases.label(&cur.phase));
             return;
         };
-        let moved = match task::move_task(&mut self.db, &cur.id, to_phase, &Caller::Human("TUI")) {
+        let moved = match task::move_task(&mut self.db, &cur.id, &to_phase.key, &Caller::Human("TUI")) {
             Ok(m) => m,
             Err(e) => {
                 self.status_message = e;
@@ -888,12 +901,12 @@ impl App {
         // A move made here always follows, even with text in the prompt bar.
         self.select_on_board(idx);
         self.preview_scroll = 0;
-        self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
+        self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), moved.to_label);
     }
 
     /// Open picker to configure the default model for the currently focused phase.
     pub(crate) fn open_phase_model_picker(&mut self) {
-        self.open_picker(PickPurpose::PhaseDefault(self.kanban_phase));
+        self.open_picker(PickPurpose::PhaseDefault(self.kanban_phase.clone()));
     }
 
     /// Open picker to move the selected task to another project.
@@ -941,7 +954,7 @@ impl App {
             Ok(p) => {
                 self.projects = self.db.list_projects();
                 self.kanban_project = Some(p.clone());
-                self.kanban_col_sel = [0; Phase::ALL.len()];
+                self.kanban_col_sel.clear();
                 self.preview_scroll = 0;
                 self.status_message = format!("Project '{p}' ready");
             }
@@ -953,10 +966,11 @@ impl App {
     /// `SUBQ_API_KEY` is set, else fall back to the active view's default.
     pub(crate) fn ingest_prompt(&mut self, prompt: &str) {
         let active_proj = self.kanban_project.clone();
-        let fallback_phase = self.kanban_phase;
+        let fallback_phase = self.kanban_phase.clone();
         if classify::has_subq_key() {
             let prompt_owned = prompt.to_string();
             let projects = self.projects.clone();
+            let phases = self.phases.clone();
             let tx = self.classify_tx.clone();
             let project = active_proj.clone();
             self.clear_input();
@@ -966,20 +980,15 @@ impl App {
                     &prompt_owned,
                     &projects,
                     active_proj.as_deref(),
-                    fallback_phase,
+                    &fallback_phase,
+                    &phases,
                 );
                 let _ = tx.send(ClassifyDone { prompt: prompt_owned, result, fallback_phase, project });
             });
         } else {
             let proj = active_proj.unwrap_or_else(|| "default".to_string());
-            let kind = if fallback_phase == Phase::Investigate {
-                IngestKind::Qq
-            } else if fallback_phase == Phase::Review {
-                IngestKind::Review
-            } else {
-                IngestKind::Feature
-            };
-            self.route_ingested(prompt, kind, fallback_phase, &proj, None);
+            let kind = self.phases.typed_kind(&fallback_phase);
+            self.route_ingested(prompt, kind, &fallback_phase, &proj, None);
         }
     }
 
@@ -987,11 +996,11 @@ impl App {
         while let Ok(done) = self.classify_rx.try_recv() {
             match done.result {
                 Ok(c) => {
-                    self.route_ingested(&done.prompt, c.kind, c.phase, &c.project, Some(c.kind_confidence));
+                    self.route_ingested(&done.prompt, c.kind, &c.phase, &c.project, Some(c.kind_confidence));
                 }
                 Err(e) => {
                     let proj = done.project.clone().unwrap_or_else(|| "default".to_string());
-                    self.route_ingested(&done.prompt, IngestKind::Feature, done.fallback_phase, &proj, None);
+                    self.route_ingested(&done.prompt, IngestKind::Feature, &done.fallback_phase, &proj, None);
                     self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
                 }
             }
@@ -1004,7 +1013,7 @@ impl App {
         &mut self,
         prompt: &str,
         kind: IngestKind,
-        phase: Phase,
+        phase: &str,
         project: &str,
         confidence: Option<f64>,
     ) {
@@ -1077,7 +1086,7 @@ impl App {
             None => format!("{} · ", kind.label()),
         };
         let warn = if warnings.is_empty() { String::new() } else { format!(" — {}", warnings.join("; ")) };
-        self.status_message = format!("{snap_tag}{project} · {} [{label}]{warn}", phase.label());
+        self.status_message = format!("{snap_tag}{project} · {} [{label}]{warn}", self.phases.label(phase));
     }
 
     pub(crate) fn finish_titles(&mut self) {
@@ -1820,11 +1829,12 @@ impl App {
             "spawn" | "subtask" => {
                 let Some(i) = need(self) else { return };
                 let sub = name == "subtask";
-                let (phase, text) = split_phase(args);
+                let (phase, text) = split_phase(args, &self.phases);
                 if text.is_empty() {
-                    self.status_message = format!("usage: /{name} [investigate|plan|impl|test|review] <what the new task should do>");
+                    self.status_message = format!("usage: /{name} [phase] <what the new task should do>");
                     return;
                 }
+                let phases = self.phases.clone();
                 let origin = self.sessions[i].clone_for_read();
                 let origin_task = self.task_of(&origin).cloned();
                 if sub && origin_task.is_none() {
@@ -1860,15 +1870,15 @@ impl App {
                             &spawn::Request {
                                 prompt,
                                 project: project.clone(),
-                                kind: spawn::default_kind(phase),
-                                phase,
+                                kind: phases.default_kind(&phase),
+                                phase: phase.clone(),
                                 parent_id: if sub { parent_task.clone() } else { None },
                                 spawned_from: Some(origin.id.clone()),
                                 repo_dir: Some(spawn::origin_repo_dir(&origin)),
                                 title: None,
                             },
                         )?;
-                        Ok(format!("Started {what} {} in {project} · {}", sess.name, phase.label()))
+                        Ok(format!("Started {what} {} in {project} · {}", sess.name, phases.label(&phase)))
                     })();
                     let _ = tx.send(res);
                 });
@@ -1880,12 +1890,33 @@ impl App {
                 }
                 let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
                 match name {
-                    "feature" => self.route_ingested(args.trim(), IngestKind::Feature, self.kanban_phase, &proj, None),
-                    "review" => self.route_ingested(args.trim(), IngestKind::Review, Phase::Review, &proj, None),
-                    "bug" => self.route_ingested(args.trim(), IngestKind::Bug, Phase::Investigate, &proj, None),
-                    "qq" => self.route_ingested(args.trim(), IngestKind::Qq, Phase::Investigate, &proj, None),
+                    "feature" => {
+                        let phase = self.kanban_phase.clone();
+                        self.route_ingested(args.trim(), IngestKind::Feature, &phase, &proj, None)
+                    }
+                    "review" | "bug" | "qq" => {
+                        let kind = IngestKind::parse(name).unwrap_or(IngestKind::Feature);
+                        let phase = self.phases.for_kind(kind).key.clone();
+                        self.route_ingested(args.trim(), kind, &phase, &proj, None)
+                    }
                     _ => {}
                 }
+            }
+            "phase" => {
+                let words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+                let listing = words.is_empty() || (words.len() == 1 && words[0] == "list");
+                self.status_message = match phases::exec(&self.db, &words) {
+                    Ok(out) => {
+                        self.reload_phases();
+                        if listing {
+                            let labels: Vec<&str> = self.phases.all().iter().map(|p| p.label.as_str()).collect();
+                            format!("Phases: {}  (orchestra phase list shows details)", labels.join(" → "))
+                        } else {
+                            out.lines().next().unwrap_or_default().to_string()
+                        }
+                    }
+                    Err(e) => e.lines().next().unwrap_or_default().to_string(),
+                };
             }
             "issue" => {
                 if args.trim().is_empty() {
@@ -2042,7 +2073,7 @@ impl App {
     pub(crate) fn fork_session(&mut self, i: usize, target: &switch::Target) {
         let src = self.sessions[i].clone_for_read();
         let kanban_meta = if self.is_task(&src) {
-            self.task_of(&src).map(|t| (t.project.clone(), t.kind, t.phase))
+            self.task_of(&src).map(|t| (t.project.clone(), t.kind, t.phase.clone()))
         } else {
             None
         };
@@ -2149,7 +2180,7 @@ impl App {
                 (e.backend, None)
             }
             PickPurpose::PhaseDefault(phase) => {
-                let t = self.phase_target(*phase);
+                let t = self.phase_target(phase);
                 (t.backend, t.model)
             }
             PickPurpose::MoveProject(_) => unreachable!(),
@@ -2177,9 +2208,10 @@ impl App {
                 self.import_fork(ext, &opt.target);
             }
             PickPurpose::PhaseDefault(phase) => {
-                let _ = self.db.set_phase_target(phase, &opt.target);
-                self.phase_defaults.insert(phase, opt.target.clone());
-                self.status_message = format!("Default model for {} set to {}", phase.label(), opt.target.label());
+                let _ = self.db.set_phase_target(&phase, &opt.target);
+                self.reload_phases();
+                self.status_message =
+                    format!("Default model for {} set to {}", self.phases.label(&phase), opt.target.label());
             }
             PickPurpose::MoveProject(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
@@ -2336,7 +2368,7 @@ impl App {
                             model: done.session.model.clone(),
                         }
                         .label();
-                        if self.db.create_task(&done.session.id, &project, kind, phase, Some(&label)).is_ok() {
+                        if self.db.create_task(&done.session.id, &project, kind, &phase, Some(&label)).is_ok() {
                             self.reload_tasks();
                         }
                     }
@@ -3226,6 +3258,7 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/spawn", "[phase] <prompt> — start a follow-up task from the selected session"),
     ("/subtask", "[phase] <prompt> — start a sub-task of the selected Kanban task"),
     ("/qq", "<prompt> — ask a Quick Question in Investigate (no worktree)"),
+    ("/phase", "list | add | rename | move | set | delete — edit the board's phases"),
     ("/issue", "<what went wrong> — draft a GitHub issue for orchestra"),
     ("/theme", "<light|dark> — colors for orchestra and new pi sessions"),
     ("/suspend", "stop the selected session's agent to free memory; Enter resumes it"),
@@ -3269,7 +3302,7 @@ mod tests {
         let sessions: Vec<Session> = ["a", "b", "c"].iter().map(|n| session(n, SessionState::Idle)).collect();
         let ids = sessions
             .iter()
-            .map(|s| db.create_task(&s.id, "default", IngestKind::Feature, Phase::Plan, None).unwrap().id)
+            .map(|s| db.create_task(&s.id, "default", IngestKind::Feature, "plan", None).unwrap().id)
             .collect();
         (App::from_parts(db, sessions, None, "/tmp".into(), Config::default()), ids)
     }
@@ -3279,8 +3312,8 @@ mod tests {
     }
 
     fn select_in_plan(app: &mut App, pos: usize) {
-        app.kanban_phase = Phase::Plan;
-        app.kanban_col_sel[Phase::Plan.index()] = pos;
+        app.kanban_phase = "plan".into();
+        app.set_col_sel("plan", pos);
     }
 
     #[test]
@@ -3288,9 +3321,9 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 1);
         assert_eq!(selected_name(&app), "b");
-        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
     }
 
@@ -3299,10 +3332,10 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 2);
         assert_eq!(selected_name(&app), "c");
-        app.db.move_phase(&ids[0], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.db.move_phase(&ids[0], "plan", "implementation", None).unwrap();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Plan);
-        assert_eq!(app.kanban_col_sel[Phase::Plan.index()], 1);
+        assert_eq!(app.kanban_phase, "plan");
+        assert_eq!(app.kanban_col_sel["plan"], 1);
         assert_eq!(selected_name(&app), "c");
     }
 
@@ -3312,14 +3345,14 @@ mod tests {
         select_in_plan(&mut app, 1);
         app.db.delete_task(&ids[1]).unwrap();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.kanban_phase, "plan");
         assert_eq!(selected_name(&app), "c");
     }
 
     #[test]
     fn restore_view_follows_moved_task() {
         let (mut app, ids) = board_app();
-        app.db.move_phase(&ids[1], Phase::Plan, Phase::Review, None).unwrap();
+        app.db.move_phase(&ids[1], "plan", "review", None).unwrap();
         app.reload_tasks();
         let task = app.sessions[1].id.clone();
         app.restore_view(&crate::view_state::ViewState {
@@ -3328,7 +3361,7 @@ mod tests {
             task: Some(task),
             ..Default::default()
         });
-        assert_eq!(app.kanban_phase, Phase::Review);
+        assert_eq!(app.kanban_phase, "review");
         assert_eq!(selected_name(&app), "b");
     }
 
@@ -3337,13 +3370,13 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 1);
         app.input = "half a prompt".into();
-        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.kanban_phase, "plan");
         assert_eq!(app.follow_pending, Some(app.sessions[1].id.clone()));
         app.input.clear();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
         assert!(app.follow_pending.is_none());
     }
@@ -3353,13 +3386,13 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 1);
         app.input = "half a prompt".into();
-        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
         app.reload_tasks();
         app.kanban_move_row(1);
         assert!(app.follow_pending.is_none());
         app.input.clear();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.kanban_phase, "plan");
     }
 
     #[test]
@@ -3368,9 +3401,9 @@ mod tests {
         select_in_plan(&mut app, 1);
         app.input = "half a prompt".into();
         app.input_mode = InputMode::RhsReply;
-        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
         app.reload_tasks();
-        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
         assert!(app.follow_pending.is_none());
     }
@@ -3521,13 +3554,14 @@ mod pane_state_tests {
     }
 }
 
-/// `/spawn impl do X` → (Implementation, "do X"); no phase word → Plan.
-pub(crate) fn split_phase(args: &str) -> (Phase, String) {
+/// `/spawn impl do X` → ("implementation", "do X"); no phase word → the
+/// phase features start in.
+pub(crate) fn split_phase(args: &str, phases: &Phases) -> (String, String) {
     let args = args.trim();
     let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
-    match Phase::parse(first) {
-        Some(p) => (p, rest.trim().to_string()),
-        None => (Phase::Plan, args.to_string()),
+    match phases.find(first) {
+        Some(p) => (p.key.clone(), rest.trim().to_string()),
+        None => (phases.for_kind(IngestKind::Feature).key.clone(), args.to_string()),
     }
 }
 
@@ -3537,9 +3571,21 @@ mod spawn_cmd_tests {
 
     #[test]
     fn split_phase_word() {
-        assert_eq!(split_phase("impl add the flag"), (Phase::Implementation, "add the flag".into()));
-        assert_eq!(split_phase("look into #11"), (Phase::Plan, "look into #11".into()));
-        assert_eq!(split_phase("review"), (Phase::Review, String::new()));
+        let seed = Phases::seed();
+        assert_eq!(split_phase("impl add the flag", &seed), ("implementation".into(), "add the flag".into()));
+        assert_eq!(split_phase("look into #11", &seed), ("plan".into(), "look into #11".into()));
+        assert_eq!(split_phase("review", &seed), ("review".into(), String::new()));
+    }
+
+    #[test]
+    fn split_phase_by_renamed_label() {
+        let db = Db::open_in_memory().unwrap();
+        let mut p = db.phases().get("implementation").unwrap().clone();
+        p.label = "Build".into();
+        db.update_phase(&p).unwrap();
+        let phases = db.phases();
+        assert_eq!(split_phase("Build add the flag", &phases), ("implementation".into(), "add the flag".into()));
+        assert_eq!(split_phase("impl x", &phases), ("implementation".into(), "x".into()));
     }
 }
 

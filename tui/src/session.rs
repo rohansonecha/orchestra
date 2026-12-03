@@ -49,87 +49,6 @@ impl Backend {
     }
 }
 
-/// Kanban phase for a project item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Phase {
-    Investigate,
-    Plan,
-    Implementation,
-    Testing,
-    Review,
-    /// Merged or otherwise finished; nothing runs in it.
-    Done,
-}
-
-impl Phase {
-    pub const ALL: [Phase; 6] = [
-        Phase::Investigate,
-        Phase::Plan,
-        Phase::Implementation,
-        Phase::Testing,
-        Phase::Review,
-        Phase::Done,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Investigate => "investigate",
-            Self::Plan => "plan",
-            Self::Implementation => "implementation",
-            Self::Testing => "testing",
-            Self::Review => "review",
-            Self::Done => "done",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Investigate => "Investigate",
-            Self::Plan => "Plan",
-            Self::Implementation => "Implementation",
-            Self::Testing => "Testing",
-            Self::Review => "Review",
-            Self::Done => "Done",
-        }
-    }
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::Investigate => 0,
-            Self::Plan => 1,
-            Self::Implementation => 2,
-            Self::Testing => 3,
-            Self::Review => 4,
-            Self::Done => 5,
-        }
-    }
-
-    pub fn from_index(i: usize) -> Self {
-        Self::ALL[i.min(Self::ALL.len() - 1)]
-    }
-
-    pub fn next(self) -> Option<Self> {
-        Self::ALL.get(self.index() + 1).copied()
-    }
-
-    pub fn prev(self) -> Option<Self> {
-        self.index().checked_sub(1).map(|i| Self::ALL[i])
-    }
-
-    pub fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "investigate" | "investigation" | "triage" => Some(Self::Investigate),
-            "plan" | "planning" => Some(Self::Plan),
-            "impl" | "implementation" | "implement" => Some(Self::Implementation),
-            "test" | "testing" => Some(Self::Testing),
-            "review" | "reviewing" => Some(Self::Review),
-            "done" | "finished" | "merged" => Some(Self::Done),
-            _ => None,
-        }
-    }
-}
-
 /// How a session's conversation starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase", tag = "kind")]
@@ -384,12 +303,12 @@ Sessions that belong to a Kanban task can see it with `orchestra task status`.
 
 /// The orchestra note, the orchestrator note for a task's orchestrator,
 /// then each skill.
-pub(crate) fn system_prompt_text(orchestrator: bool, skills: &[String]) -> String {
-    let mut parts: Vec<&str> = vec![ORCHESTRA_NOTE];
+pub(crate) fn system_prompt_text(orchestrator: bool, skills: &[String], phases: &crate::phases::Phases) -> String {
+    let mut parts: Vec<String> = vec![ORCHESTRA_NOTE.to_string()];
     if orchestrator {
-        parts.push(crate::task::ORCHESTRATOR_NOTE);
+        parts.push(crate::task::orchestrator_note(phases));
     }
-    parts.extend(skills.iter().map(String::as_str));
+    parts.extend(skills.iter().cloned());
     parts.join("\n---\n\n")
 }
 
@@ -411,10 +330,9 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
             }
         }
     }
-    let orchestrator = crate::db::Db::open_default()
-        .task_for_session(id)
-        .is_some_and(|(_, r)| r == crate::task::Role::Orchestrator);
-    let content = system_prompt_text(orchestrator, &skills);
+    let db = crate::db::Db::open_default();
+    let orchestrator = db.task_for_session(id).is_some_and(|(_, r)| r == crate::task::Role::Orchestrator);
+    let content = system_prompt_text(orchestrator, &skills, &db.phases());
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -1278,11 +1196,14 @@ mod tests {
 
     #[test]
     fn system_prompt_includes_orchestrator_note_only_for_orchestrators() {
-        let with = system_prompt_text(true, &["S".into()]);
+        let seed = crate::phases::Phases::seed();
+        let with = system_prompt_text(true, &["S".into()], &seed);
         let note = with.find("# You are the orchestrator of this Kanban task").unwrap();
         assert!(note < with.rfind('S').unwrap());
         assert!(with.starts_with("# Orchestra Session"));
-        assert!(!system_prompt_text(false, &[]).contains("You are the orchestrator"));
+        assert!(with.contains("| implementation | Implementation | approval (a) plan | implementer | impl-plan |"));
+        assert!(!with.contains("{{PHASES}}"));
+        assert!(!system_prompt_text(false, &[], &seed).contains("You are the orchestrator"));
     }
 
     fn sess(backend: Backend, prompt: &str) -> Session {
@@ -1299,21 +1220,6 @@ mod tests {
         assert_eq!(s.backend, Backend::Pi);
         assert_eq!(s.origin, Origin::New);
         assert!(s.branch.is_none());
-    }
-
-    #[test]
-    fn phase_transitions_and_parsing() {
-        assert_eq!(Phase::Investigate.prev(), None);
-        assert_eq!(Phase::Investigate.next(), Some(Phase::Plan));
-        assert_eq!(Phase::Plan.next(), Some(Phase::Implementation));
-        assert_eq!(Phase::Plan.prev(), Some(Phase::Investigate));
-        assert_eq!(Phase::Review.next(), Some(Phase::Done));
-        assert_eq!(Phase::Done.next(), None);
-        assert_eq!(Phase::parse("merged"), Some(Phase::Done));
-        assert_eq!(Phase::Review.prev(), Some(Phase::Testing));
-        assert_eq!(Phase::parse("impl"), Some(Phase::Implementation));
-        assert_eq!(Phase::parse("Planning"), Some(Phase::Plan));
-        assert_eq!(Phase::parse("investigate"), Some(Phase::Investigate));
     }
 
     #[test]
