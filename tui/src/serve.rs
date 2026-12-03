@@ -214,7 +214,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     s.refresh_state(&live);
     let t = tasks_map.get(&s.id);
     let status = live_status(s, &live);
-    let preview = match switch::conversation(s) {
+    let preview = match switch::conversation_for_human(s) {
         Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
         _ => {
             if !s.prompt.trim().is_empty() {

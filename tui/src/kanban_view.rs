@@ -983,20 +983,6 @@ fn wrap_text(s: &str, max_w: usize) -> Vec<String> {
 pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
     use crate::history::{Block, Role};
 
-    let extract_text = |m: &crate::history::Msg| -> String {
-        m.blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Text(t) => {
-                    let t = t.trim();
-                    (!t.is_empty()).then_some(t)
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    };
-
     // User prompts, every assistant message with text, and questions the
     // agent asked (AskUserQuestion) with the user's answers. Tool calls and
     // their output stay hidden.
@@ -1013,12 +999,29 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                         }
                     }
                 }
-                let text = extract_text(m);
-                if text.is_empty() {
-                    // Tool-result-only user message (Claude/Codex/pi internal turn).
-                    continue;
+                // Text blocks, split where a compaction marker sits (merged
+                // user messages can put it between two prompts).
+                let mut parts: Vec<&str> = Vec::new();
+                let flush = |parts: &mut Vec<&str>, turns: &mut Vec<PreviewLine>| {
+                    if !parts.is_empty() {
+                        turns.push(PreviewLine { kind: PreviewKind::UserText, text: parts.join("\n\n") });
+                        parts.clear();
+                    }
+                };
+                for b in &m.blocks {
+                    let Block::Text(t) = b else { continue };
+                    let t = t.trim();
+                    if t == crate::history::COMPACTED {
+                        flush(&mut parts, &mut turns);
+                        turns.push(PreviewLine {
+                            kind: PreviewKind::Muted,
+                            text: "── conversation compacted; the agent continues from a summary ──".into(),
+                        });
+                    } else if !t.is_empty() {
+                        parts.push(t);
+                    }
                 }
-                turns.push(PreviewLine { kind: PreviewKind::UserText, text });
+                flush(&mut parts, &mut turns);
             }
             Role::Assistant => {
                 // Every assistant message with text is kept, so progress

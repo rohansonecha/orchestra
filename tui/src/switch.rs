@@ -15,7 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::history::{self, Msg};
+use crate::history::{self, Msg, Reader};
 use crate::paths;
 use crate::session::{Backend, Origin, Segment, Session};
 
@@ -191,27 +191,38 @@ fn parse_tokens(s: &str) -> Option<usize> {
 }
 
 /// The whole conversation so far, in order, from every segment.
-fn gather(segments: &[Segment]) -> std::io::Result<Vec<Msg>> {
+fn gather(segments: &[Segment], reader: Reader) -> std::io::Result<Vec<Msg>> {
     let mut all = Vec::new();
     for seg in segments {
         let path = Path::new(&seg.path);
         if path.exists() {
-            all.extend(history::read(seg.backend, path, seg.seed)?);
+            all.extend(history::read(seg.backend, path, seg.seed, reader)?);
         }
     }
     Ok(all)
 }
 
-/// The session's whole conversation so far (all segments, or just the
-/// current agent's transcript if it never switched). Read-only.
+/// The session's conversation as its agent sees it (all segments, or just
+/// the current agent's transcript if it never switched; a compacted Claude
+/// transcript from its summary on). Read-only.
 pub fn conversation(sess: &Session) -> std::io::Result<Vec<Msg>> {
+    conversation_for(sess, Reader::Agent)
+}
+
+/// The session's whole conversation for a person to read, including what
+/// came before any compaction. Read-only.
+pub fn conversation_for_human(sess: &Session) -> std::io::Result<Vec<Msg>> {
+    conversation_for(sess, Reader::Human)
+}
+
+fn conversation_for(sess: &Session, reader: Reader) -> std::io::Result<Vec<Msg>> {
     let mut segs = sess.segments.clone();
     match (native_transcript(sess), segs.last_mut()) {
         (Some(p), Some(last)) if last.backend == sess.backend => last.path = p.to_string_lossy().to_string(),
         (Some(p), None) => segs.push(Segment { backend: sess.backend, model: None, path: p.to_string_lossy().to_string(), seed: 0 }),
         _ => {}
     }
-    gather(&segs)
+    gather(&segs, reader)
 }
 
 /// Give `dst` (a new session on the same agent) a copy of `src`'s
@@ -251,7 +262,7 @@ pub fn branch_from_path(backend: Backend, native: &Path, dst: &mut Session) -> R
         }
         Backend::Codex => {
             let seg = Segment { backend: Backend::Codex, model: None, path: native.to_string_lossy().to_string(), seed: 0 };
-            let msgs = history::normalize(gather(&[seg]).map_err(|e| e.to_string())?);
+            let msgs = history::normalize(gather(&[seg], Reader::Agent).map_err(|e| e.to_string())?);
             let n = msgs.len();
             let (id, _) = history::write_codex(&msgs, &dst.worktree_path).map_err(|e| e.to_string())?;
             dst.external_id = Some(id);
@@ -310,7 +321,7 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
         Some(i) => (Some(sess.segments[i].clone()), &sess.segments[i + 1..]),
         None => (None, &sess.segments[..]),
     };
-    let mut msgs = gather(later).map_err(|e| format!("reading history: {e}"))?;
+    let mut msgs = gather(later, Reader::Agent).map_err(|e| format!("reading history: {e}"))?;
     if base.is_none() {
         msgs = history::fit_budget(history::normalize(msgs), budget_chars(target));
     }
@@ -364,7 +375,7 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             // Codex rollouts are rewritten in full each time (their
             // metadata ties a file to one thread id).
             let msgs = if base.is_some() {
-                let mut all = gather(&sess.segments).map_err(|e| e.to_string())?;
+                let mut all = gather(&sess.segments, Reader::Agent).map_err(|e| e.to_string())?;
                 all = history::fit_budget(history::normalize(all), budget_chars(target));
                 all.extend(history::handoff_note(&from, &target.label()));
                 history::normalize(all)

@@ -469,9 +469,28 @@ fn result_text(content: &Value) -> String {
     }
 }
 
+/// Who a transcript is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// Another agent (model switch, side question): only what the agent
+    /// still has in context, so after a compaction the summary and later.
+    Agent,
+    /// A person (Kanban preview, PWA): every message, with each compaction
+    /// shown as a `COMPACTED` marker instead of the summary text.
+    Human,
+}
+
+/// Text of the user message `Reader::Human` puts where a compaction was.
+pub const COMPACTED: &str = "[orchestra: conversation compacted]";
+
 /// Claude Code transcript, from line `from` on (0 = everything; earlier
 /// lines are a segment that was already translated in).
+#[cfg(test)]
 pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
+    read_claude_for(path, from, Reader::Agent)
+}
+
+pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Result<Vec<Msg>> {
     let lines = read_lines(path)?;
     let main: Vec<&Value> = lines
         .iter()
@@ -483,10 +502,13 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
         })
         .filter(|e| e.get("isSidechain").and_then(Value::as_bool) != Some(true))
         .collect();
-    let start = main
-        .iter()
-        .rposition(|e| e.get("isCompactSummary").and_then(Value::as_bool) == Some(true))
-        .unwrap_or(0);
+    let start = match reader {
+        Reader::Agent => main
+            .iter()
+            .rposition(|e| e.get("isCompactSummary").and_then(Value::as_bool) == Some(true))
+            .unwrap_or(0),
+        Reader::Human => 0,
+    };
     let mut msgs = Vec::new();
     // Messages typed while the agent was mid-turn. Claude Code records them
     // as attachments just before the tool result they rode in with; hold
@@ -503,7 +525,11 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
             Some("attachment") => queued.extend(queued_prompt(e)),
             Some("user") => {
                 if e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
-                    push(&mut msgs, Role::User, Block::Text(result_text(content)));
+                    let text = match reader {
+                        Reader::Agent => result_text(content),
+                        Reader::Human => COMPACTED.to_string(),
+                    };
+                    push(&mut msgs, Role::User, Block::Text(text));
                     continue;
                 }
                 if let Some(t) = claude_user_text(e) {
@@ -823,9 +849,9 @@ pub fn strip_markdown_line(line: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn read(backend: Backend, path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
+pub fn read(backend: Backend, path: &Path, from: usize, reader: Reader) -> std::io::Result<Vec<Msg>> {
     match backend {
-        Backend::Claude => read_claude(path, from),
+        Backend::Claude => read_claude_for(path, from, reader),
         Backend::Codex => read_codex(path, from),
         Backend::Pi => read_pi(path, from),
     }
@@ -1260,6 +1286,27 @@ mod tests {
         assert!(matches!(&msgs[2].blocks[0], Block::Result { .. }));
         assert!(matches!(&msgs[2].blocks[1], Block::Text(t) if t == "also check tests"));
         assert_eq!(msgs[2].blocks.len(), 2);
+    }
+
+    #[test]
+    fn compaction_cut_is_for_agents_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        write_jsonl(&cc, &[
+            json!({"type":"user","message":{"content":"write plan.md"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"plan.md is written"}]}}),
+            json!({"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued..."}}),
+            json!({"type":"user","message":{"content":"next"}}),
+        ]);
+        let texts = |r: Reader| -> Vec<String> {
+            read_claude_for(&cc, 0, r).unwrap().iter().flat_map(|m| m.blocks.clone())
+                .filter_map(|b| match b { Block::Text(t) => Some(t), _ => None }).collect()
+        };
+        assert_eq!(texts(Reader::Agent), vec!["This session is being continued...", "next"]);
+        assert_eq!(texts(Reader::Human), vec!["write plan.md", "plan.md is written", COMPACTED, "next"]);
+        let lines = crate::kanban_view::format_conversation(&read_claude_for(&cc, 0, Reader::Human).unwrap());
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[2].kind, crate::kanban_view::PreviewKind::Muted);
     }
 
     #[test]

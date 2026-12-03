@@ -763,7 +763,7 @@ impl App {
         std::thread::spawn(move || {
             let path = switch::native_transcript(&copy);
             let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
-            let mut lines = match switch::conversation(&copy) {
+            let mut lines = match switch::conversation_for_human(&copy) {
                 Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
                 _ => {
                     let mut v = Vec::new();
