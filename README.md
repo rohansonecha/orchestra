@@ -188,7 +188,7 @@ The list shows Claude Code sessions (`~/.claude/projects/`), Codex sessions (`~/
 
 A session whose tmux session is gone (tmux restarted, or the machine rebooted) stays in the list as **Stopped**, and so does one stopped for being idle. Enter resumes it: its agent starts again on its own conversation (`pi --continue`, `claude --resume`, `codex resume`) in the same directory. Only the running process and its screen are lost; the conversation, the worktree and the session's settings are kept.
 
-A session is stopped after 30 minutes when it is not open, not working, has no `/loop`, and has written nothing to its conversation. `/suspend` stops one right away. Set `"suspend_after_minutes"` in `~/.orchestra/config.json` to change the limit (`0` turns it off). Claude Code's own background sessions are managed by Claude Code, not orchestra.
+A session is stopped after 30 minutes when it is not open, not working, has no `/loop`, and has written nothing to its conversation. `/suspend` stops one right away. A stopped task says so in the board's right-hand panel. Starting to type a reply restarts its agent, and the reply shows as sending until the agent takes it. Set `"suspend_after_minutes"` in `~/.orchestra/config.json` to change the limit (`0` turns it off). Claude Code's own background sessions are managed by Claude Code, not orchestra.
 
 ### Look and feel
 

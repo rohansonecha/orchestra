@@ -29,6 +29,15 @@ use crate::switch;
 use crate::teleport;
 use crate::worktree;
 
+/// A finished RHS reply delivery (see `App::send_rhs_reply`).
+pub(crate) struct SentReply {
+    pub(crate) session: String,
+    pub(crate) sid: String,
+    pub(crate) title: String,
+    pub(crate) text: String,
+    pub(crate) result: Result<(), String>,
+}
+
 /// Which TUI view is active (toggled with Tab).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ViewMode {
@@ -225,6 +234,11 @@ pub(crate) struct App {
     /// Finished /spawn and /subtask workers: a status line or an error.
     pub(crate) spawn_tx: std::sync::mpsc::Sender<Result<String, String>>,
     pub(crate) spawn_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    /// Replies typed in the RHS that are still being delivered, by session
+    /// name; shown in the preview until the agent takes them.
+    pub(crate) sending: HashMap<String, Vec<String>>,
+    pub(crate) sent_tx: std::sync::mpsc::Sender<SentReply>,
+    pub(crate) sent_rx: std::sync::mpsc::Receiver<SentReply>,
     /// Text behind the `[Pasted text #n ...]` tokens in the prompt.
     pub(crate) pastes: Vec<String>,
     pub(crate) switch_tx: std::sync::mpsc::Sender<SwitchDone>,
@@ -283,6 +297,7 @@ impl App {
         let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel();
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
@@ -324,6 +339,9 @@ impl App {
             side_rx: None,
             spawn_tx,
             spawn_rx,
+            sending: HashMap::new(),
+            sent_tx,
+            sent_rx,
             pastes: Vec::new(),
             switch_tx,
             switch_rx,
@@ -917,9 +935,14 @@ impl App {
     }
 
     pub(crate) fn start_rhs_reply(&mut self) {
-        if self.kanban_selected().is_some() {
+        if let Some(idx) = self.kanban_selected() {
             self.input_mode = InputMode::RhsReply;
             self.status_message.clear();
+            // Start a stopped agent while the reply is being typed, so it is
+            // ready by the time Enter is pressed.
+            if matches!(self.sessions[idx].state, SessionState::Completed | SessionState::Failed) {
+                self.status_message = self.resume_session(idx);
+            }
         } else {
             self.status_message = "Select a task to reply to".into();
         }
@@ -959,10 +982,48 @@ impl App {
         self.preview_scroll = 0;
         self.preview_cache.remove(&sid);
         self.activity_scanned = None;
-        self.status_message = format!("Sent reply to '{title}'");
+        self.status_message = format!("Sending reply to '{title}'…");
+        self.sending.entry(name.clone()).or_default().push(text.clone());
+        let tx = self.sent_tx.clone();
         std::thread::spawn(move || {
-            let _ = commands::send_to_session(&name, &text);
+            let result = commands::send_to_session(&name, &text);
+            let _ = tx.send(SentReply { session: name, sid, title, text, result });
         });
+    }
+
+    /// Settle finished RHS replies: drop them from `sending`, and on failure
+    /// put the text back in that task's reply box so nothing is lost.
+    pub(crate) fn poll_sent(&mut self) {
+        while let Ok(done) = self.sent_rx.try_recv() {
+            if let Some(list) = self.sending.get_mut(&done.session) {
+                if let Some(p) = list.iter().position(|t| t == &done.text) {
+                    list.remove(p);
+                }
+                if list.is_empty() {
+                    self.sending.remove(&done.session);
+                }
+            }
+            self.preview_cache.remove(&done.sid);
+            self.activity_scanned = None;
+            match done.result {
+                Ok(()) => self.status_message = format!("Sent reply to '{}'", done.title),
+                Err(e) => {
+                    self.status_message = format!("Reply to '{}' not delivered: {e} — it is back in the reply box", done.title);
+                    if self.rhs_owner.as_deref() == Some(done.sid.as_str()) {
+                        if self.rhs_input.is_empty() {
+                            self.rhs_input = done.text;
+                            self.rhs_cursor = self.rhs_input.len();
+                        }
+                    } else {
+                        let d = self.rhs_drafts.entry(done.sid).or_default();
+                        if d.0.is_empty() {
+                            d.1 = done.text.len();
+                            d.0 = done.text;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn resize_kanban_rhs(&mut self, delta_pct: i16) {
@@ -1169,6 +1230,7 @@ impl App {
     pub(crate) fn refresh_activity(&mut self) {
         self.poll_side_answer();
         self.poll_spawns();
+        self.poll_sent();
         self.finish_switches();
         self.finish_classifications();
         self.finish_titles();

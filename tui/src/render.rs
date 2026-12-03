@@ -429,6 +429,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         if let Some(a) = app.activity.get(&app.sessions[idx].name) {
             lines.extend(a.queued.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
         }
+        // Replies still being delivered (the agent may be starting).
+        if let Some(list) = app.sending.get(&app.sessions[idx].name) {
+            lines.extend(list.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
+        }
         let s = &app.sessions[idx];
         let t = app.task_of(s);
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
@@ -452,7 +456,9 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else if status == Status::Working {
             Some("Working…".into())
         } else if status == Status::Starting {
-            Some("Starting…".into())
+            Some("Starting… replies sent now are delivered once it is ready".into())
+        } else if status == Status::Stopped {
+            Some("Stopped (idle agents are stopped to save memory) · reply or Enter restarts it with its conversation".into())
         } else if status == Status::Waiting {
             Some(if app.input_mode == InputMode::RhsReply {
                 "Needs input: ↑↓ and Enter, or a number, to choose".into()
