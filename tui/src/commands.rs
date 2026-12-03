@@ -37,6 +37,17 @@ unresolved review comment, address it or explain why not. Run the relevant \
 tests locally, commit the fixes as new commits, push, and summarize what \
 you fixed and what still needs a human.";
 
+/// Asked of the origin conversation when /spawn or /subtask starts a task
+/// from it, so the new agent does not start cold.
+pub fn spawn_context_question(task: &str) -> String {
+    format!(
+        "A new task is being started from this conversation: \"{task}\". \
+         Write the context that task needs from this conversation: relevant findings, \
+         decisions, file paths and constraints, in at most 200 words. Do not restate \
+         the task. Reply with the context only."
+    )
+}
+
 pub const RECAP_QUESTION: &str = "\
 In one line of at most 25 words, recap this session: what has been done, \
 its current state, and the next step. Reply with the line only.";

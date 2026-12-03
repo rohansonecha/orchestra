@@ -28,6 +28,10 @@ pub struct TaskCard {
     pub model_override: bool,
     pub project: String,
     pub age: String,
+    /// Title of the parent task, for sub-tasks.
+    pub parent: Option<String>,
+    /// Number of sub-tasks under this task.
+    pub subtasks: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +72,8 @@ pub struct TaskPreview {
 pub struct KanbanViewModel {
     pub repo_label: String,
     pub qq_count: usize,
+    /// Tasks agents proposed that wait for the user (A to review).
+    pub proposals: usize,
     /// All known project names (always starts with "default").
     pub projects: Vec<String>,
     /// Active project filter: `None` = All projects, `Some(name)` = one project.
@@ -115,7 +121,11 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let mut y = area.y;
 
     // Row 0: title bar + Tab hint on right.
-    let tab_hint = format!("Tab → Sessions ({}) ", vm.qq_count);
+    let tab_hint = if vm.proposals > 0 {
+        format!("{} proposed (A) · Tab → Sessions ({}) ", vm.proposals, vm.qq_count)
+    } else {
+        format!("Tab → Sessions ({}) ", vm.qq_count)
+    };
     let left_title = format!(" orchestra · kanban  {}", vm.repo_label);
     let pad_len = w.saturating_sub(left_title.chars().count() + tab_hint.chars().count());
     let header_line = Line::from(vec![
@@ -343,8 +353,8 @@ fn render_column(
                     *last = fit(&format!("{last}…"), title_w);
                 }
             }
-            // title lines + 1 meta line + 1 blank separator
-            let h = (tlines.len() as u16) + 2;
+            // title lines + optional parent line + 1 meta line + 1 blank separator
+            let h = (tlines.len() as u16) + 2 + u16::from(card.parent.is_some());
             (tlines, h)
         })
         .collect();
@@ -398,6 +408,13 @@ fn render_column(
             y += 1;
         }
 
+        if let (Some(parent), true) = (&card.parent, y < area.bottom()) {
+            let line = Line::from(Span::styled(fit(&format!("   ↳ {parent}"), w), Style::default().fg(dim()).bg(bg)))
+                .style(Style::default().bg(bg));
+            Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
+            y += 1;
+        }
+
         if y < area.bottom() {
             let override_mark = if card.model_override { "*" } else { "" };
             let proj_part = if vm.active_project.is_none() {
@@ -405,7 +422,12 @@ fn render_column(
             } else {
                 String::new()
             };
-            let sub = format!("   {proj_part}{}{override_mark} · {}", card.model, card.age);
+            let kids = match card.subtasks {
+                0 => String::new(),
+                1 => " · 1 sub-task".to_string(),
+                n => format!(" · {n} sub-tasks"),
+            };
+            let sub = format!("   {proj_part}{}{override_mark} · {}{kids}", card.model, card.age);
             let line2 = Line::from(Span::styled(fit(&sub, w), Style::default().fg(grey()).bg(bg)))
                 .style(Style::default().bg(bg));
             Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -975,6 +997,7 @@ mod tests {
         KanbanViewModel {
             repo_label: "~/orchestra".into(),
             qq_count: 2,
+            proposals: 1,
             projects: vec!["default".into(), "gpu-manager".into()],
             active_project: Some("default".into()),
             columns: [
@@ -988,6 +1011,8 @@ mod tests {
                         model_override: false,
                         project: "default".into(),
                         age: "2m".into(),
+                        parent: Some("Open tickets".into()),
+                        subtasks: 0,
                     }],
                 ),
                 mk(Phase::Implementation, Vec::new()),

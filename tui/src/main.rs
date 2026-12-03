@@ -75,6 +75,7 @@ mod rename;
 mod repo;
 mod serve;
 mod session;
+mod spawn;
 mod switch;
 mod teleport;
 mod worktree;
@@ -210,6 +211,14 @@ fn main() -> anyhow::Result<()> {
                 let name = std::env::args().nth(2).unwrap_or_default();
                 std::process::exit(if session::tmux_alive(&name) && !pane_working(&name) { 0 } else { 1 });
             }
+            "spawn" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = spawn::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
             "send" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if a.len() != 2 {
@@ -273,6 +282,7 @@ fn main() -> anyhow::Result<()> {
         health::phase(health::ACTIVITY);
         app.refresh_activity();
         health::phase(health::DRAW);
+        app.sync_rhs_draft();
         terminal.draw(|f| ui(f, &mut app))?;
         health::loop_done(describe_view(&app));
         health::phase(health::IDLE);

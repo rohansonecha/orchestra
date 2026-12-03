@@ -22,6 +22,27 @@ pub struct TaskRecord {
     pub model_override: bool,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Parent task (session id) when this task is a sub-task.
+    pub parent_id: Option<String>,
+    /// Session this task was spawned from, for sub-tasks and standalone
+    /// follow-ups alike.
+    pub spawned_from: Option<String>,
+}
+
+/// A task an agent suggested with `orchestra spawn --propose`. Nothing runs
+/// until the user accepts it in the Kanban TUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub id: i64,
+    pub prompt: String,
+    pub project: String,
+    pub kind: IngestKind,
+    pub phase: Phase,
+    pub parent_id: Option<String>,
+    pub spawned_from: Option<String>,
+    /// Directory to create the task's worktree from.
+    pub repo_dir: Option<String>,
+    pub created_at: u64,
 }
 
 #[cfg(test)]
@@ -89,6 +110,17 @@ impl Db {
                  phase       TEXT PRIMARY KEY,
                  target_spec TEXT NOT NULL,
                  updated_at  INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS proposals (
+                 id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 prompt       TEXT NOT NULL,
+                 project      TEXT NOT NULL,
+                 kind         TEXT NOT NULL,
+                 phase        TEXT NOT NULL,
+                 parent_id    TEXT,
+                 spawned_from TEXT,
+                 repo_dir     TEXT,
+                 created_at   INTEGER NOT NULL
              );",
         )?;
         // Backwards-compatible migration for DBs created before `kind` existed
@@ -97,6 +129,9 @@ impl Db {
             "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'",
             [],
         );
+        // Columns added for spawned follow-ups and sub-tasks (#13).
+        let _ = self.conn.execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
+        let _ = self.conn.execute("ALTER TABLE tasks ADD COLUMN spawned_from TEXT", []);
         let _ = self.conn.execute(
             "UPDATE tasks SET phase = 'investigate' WHERE kind IN ('bug', 'qq') AND phase = 'plan'",
             [],
@@ -139,7 +174,7 @@ impl Db {
     pub fn load_tasks(&self) -> HashMap<String, TaskRecord> {
         let mut out = HashMap::new();
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT session_id, project, kind, phase, model_override, created_at, updated_at FROM tasks",
+            "SELECT session_id, project, kind, phase, model_override, created_at, updated_at, parent_id, spawned_from FROM tasks",
         ) else {
             return out;
         };
@@ -154,6 +189,8 @@ impl Db {
                 model_override: r.get::<_, i64>(4)? != 0,
                 created_at: r.get::<_, i64>(5)? as u64,
                 updated_at: r.get::<_, i64>(6)? as u64,
+                parent_id: r.get(7)?,
+                spawned_from: r.get(8)?,
             })
         }) else {
             return out;
@@ -195,6 +232,8 @@ impl Db {
             model_override: false,
             created_at: now as u64,
             updated_at: now as u64,
+            parent_id: None,
+            spawned_from: None,
         })
     }
 
@@ -239,6 +278,67 @@ impl Db {
             params![if overrode { 1i64 } else { 0i64 }, now, session_id],
         )?;
         Ok(())
+    }
+
+    /// Record where a task came from: its parent (sub-tasks only) and the
+    /// session it was spawned from.
+    pub fn set_lineage(&self, session_id: &str, parent_id: Option<&str>, spawned_from: Option<&str>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET parent_id = ?1, spawned_from = ?2 WHERE session_id = ?3",
+            params![parent_id, spawned_from, session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn add_proposal(&self, p: &Proposal) -> rusqlite::Result<i64> {
+        self.ensure_project(&p.project)?;
+        self.conn.execute(
+            "INSERT INTO proposals (prompt, project, kind, phase, parent_id, spawned_from, repo_dir, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                p.prompt,
+                p.project,
+                p.kind.as_str(),
+                p.phase.as_str(),
+                p.parent_id,
+                p.spawned_from,
+                p.repo_dir,
+                session::unix_now() as i64
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Pending proposals, oldest first.
+    pub fn list_proposals(&self) -> Vec<Proposal> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, prompt, project, kind, phase, parent_id, spawned_from, repo_dir, created_at
+             FROM proposals ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map([], |r| {
+            let kind: String = r.get(3)?;
+            let phase: String = r.get(4)?;
+            Ok(Proposal {
+                id: r.get(0)?,
+                prompt: r.get(1)?,
+                project: r.get(2)?,
+                kind: IngestKind::parse(&kind).unwrap_or(IngestKind::Feature),
+                phase: Phase::parse(&phase).unwrap_or(Phase::Plan),
+                parent_id: r.get(5)?,
+                spawned_from: r.get(6)?,
+                repo_dir: r.get(7)?,
+                created_at: r.get::<_, i64>(8)? as u64,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Remove a proposal (accepted or dismissed). False if it was already gone.
+    pub fn remove_proposal(&self, id: i64) -> bool {
+        self.conn.execute("DELETE FROM proposals WHERE id = ?1", params![id]).map(|n| n > 0).unwrap_or(false)
     }
 
     pub fn delete_task(&self, session_id: &str) -> rusqlite::Result<()> {
@@ -338,6 +438,38 @@ mod tests {
         db.delete_task("s1").unwrap();
         assert!(db.load_tasks().is_empty());
         assert!(db.transitions_for("s1").is_empty());
+    }
+
+    #[test]
+    fn lineage_and_proposals() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.create_task("parent", "orchestra", IngestKind::Qq, Phase::Investigate, None).unwrap();
+        db.create_task("child", "orchestra", IngestKind::Feature, Phase::Plan, None).unwrap();
+        db.set_lineage("child", Some("parent"), Some("parent")).unwrap();
+        let tasks = db.load_tasks();
+        assert_eq!(tasks["child"].parent_id.as_deref(), Some("parent"));
+        assert_eq!(tasks["parent"].parent_id, None);
+
+        let id = db
+            .add_proposal(&Proposal {
+                id: 0,
+                prompt: "plan #11".into(),
+                project: "orchestra".into(),
+                kind: IngestKind::Feature,
+                phase: Phase::Plan,
+                parent_id: None,
+                spawned_from: Some("parent".into()),
+                repo_dir: Some("/repo".into()),
+                created_at: 0,
+            })
+            .unwrap();
+        let ps = db.list_proposals();
+        assert_eq!(ps.len(), 1);
+        assert_eq!(ps[0].prompt, "plan #11");
+        assert_eq!(ps[0].spawned_from.as_deref(), Some("parent"));
+        assert!(db.remove_proposal(id));
+        assert!(!db.remove_proposal(id));
+        assert!(db.list_proposals().is_empty());
     }
 
     #[test]

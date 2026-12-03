@@ -1,0 +1,358 @@
+// spawn.rs — Create Kanban tasks from an existing session (#13): sub-tasks
+// linked to it, or standalone follow-ups in a chosen project. Shared by
+// `orchestra spawn` (run by agents inside a session), the TUI's /spawn and
+// /subtask, accepting a proposal, and the PWA's ingest endpoint.
+
+use std::path::{Path, PathBuf};
+
+use crate::classify::{self, IngestKind};
+use crate::config::Config;
+use crate::db::{Db, Proposal};
+use crate::paths;
+use crate::repo;
+use crate::session::{self, Phase, Session};
+use crate::switch;
+use crate::worktree;
+
+/// Everything needed to start one task.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// Final prompt, including any origin footer.
+    pub prompt: String,
+    pub project: String,
+    pub kind: IngestKind,
+    pub phase: Phase,
+    /// Parent task's session id when this is a sub-task.
+    pub parent_id: Option<String>,
+    /// Session id this task was spawned from.
+    pub spawned_from: Option<String>,
+    /// Where to look for the git repo to branch a worktree from. None = cwd.
+    pub repo_dir: Option<PathBuf>,
+    /// Display title. None = generate one with Haiku in the background.
+    pub title: Option<String>,
+}
+
+/// Kind for a task when the caller names only a phase.
+pub fn default_kind(phase: Phase) -> IngestKind {
+    match phase {
+        Phase::Investigate => IngestKind::Bug,
+        Phase::Review => IngestKind::Review,
+        _ => IngestKind::Feature,
+    }
+}
+
+/// Footer appended to a spawned task's prompt so the new agent knows where
+/// it came from and where to read more.
+pub fn origin_footer(origin: &Session, sub: bool) -> String {
+    let rel = if sub { "a sub-task of" } else { "a follow-up from" };
+    let mut s = format!("\n\n---\nThis task is {rel} the orchestra session \"{}\".", origin.display_title());
+    if let Some(t) = switch::native_transcript(origin) {
+        s.push_str(&format!(
+            " Its conversation transcript is at {}; read it only if you need more context than the above.",
+            t.display()
+        ));
+    }
+    s
+}
+
+/// Load an orchestra session by tmux name or by id.
+pub fn find_session(key: &str) -> Option<Session> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let read = |p: &Path| std::fs::read_to_string(p).ok().and_then(|c| serde_json::from_str::<Session>(&c).ok());
+    if let Some(s) = read(&paths::sessions_dir().join(key).join("state.json")) {
+        return Some(s);
+    }
+    std::fs::read_dir(paths::sessions_dir())
+        .ok()?
+        .flatten()
+        .filter_map(|e| read(&e.path().join("state.json")))
+        .find(|s| s.id == key)
+}
+
+/// The orchestra session this process runs inside, from its tmux session name.
+pub fn current_session() -> Option<Session> {
+    std::env::var_os("TMUX")?;
+    let out = std::process::Command::new("tmux").args(["display-message", "-p", "#S"]).output().ok()?;
+    find_session(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// Where a task spawned from `origin` should branch its worktree from.
+pub fn origin_repo_dir(origin: &Session) -> PathBuf {
+    PathBuf::from(origin.repo_root.clone().unwrap_or_else(|| origin.worktree_path.clone()))
+}
+
+/// Create the session (worktree, tmux, agent) and its Kanban task.
+pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
+    let prompt = req.prompt.trim();
+    if prompt.is_empty() {
+        return Err("empty prompt".into());
+    }
+    let config = Config::load();
+    let target = db.phase_target(req.phase).unwrap_or_else(|| switch::Target {
+        backend: config.default_backend,
+        model: config.model_for(config.default_backend),
+    });
+    let name = session::generate_name(prompt);
+    let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
+    sess.model = target.model.clone();
+    sess.title = req.title.clone().filter(|t| !t.trim().is_empty());
+
+    let launch_dir = req
+        .repo_dir
+        .clone()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(paths::home);
+    // Quick questions skip the worktree so they start fast.
+    match (repo::detect_for_launch(&launch_dir), req.kind != IngestKind::Qq) {
+        (Some(r), true) => {
+            let wt = worktree::create_worktree(&r, &name).map_err(|e| format!("worktree failed: {e}"))?;
+            sess.worktree_path = wt.path.to_string_lossy().to_string();
+            sess.repo_root = Some(r.root.to_string_lossy().to_string());
+            sess.base_ref = Some(r.base_ref);
+            sess.branch = Some(wt.branch);
+        }
+        (Some(r), false) => sess.worktree_path = r.root.to_string_lossy().to_string(),
+        (None, _) => sess.worktree_path = launch_dir.to_string_lossy().to_string(),
+    }
+
+    session::spawn(&sess).map_err(|e| format!("{} spawn failed: {e}", sess.backend.as_str()))?;
+    session::save_session(&sess);
+    let label = target.label();
+    db.create_task(&sess.id, &req.project, req.kind, req.phase, Some(&label))
+        .map_err(|e| format!("task DB write failed: {e}"))?;
+    if req.parent_id.is_some() || req.spawned_from.is_some() {
+        db.set_lineage(&sess.id, req.parent_id.as_deref(), req.spawned_from.as_deref())
+            .map_err(|e| format!("task DB write failed: {e}"))?;
+    }
+
+    if sess.title.is_none() {
+        let sess_name = sess.name.clone();
+        let p = prompt.to_string();
+        std::thread::spawn(move || {
+            if let Some(title) = classify::short_title(&p) {
+                set_title_if_unset(&sess_name, title);
+            }
+        });
+    }
+    Ok(sess)
+}
+
+/// Write a generated title into a session's state.json unless the user or
+/// caller already named it.
+pub fn set_title_if_unset(sess_name: &str, title: String) {
+    let path = paths::sessions_dir().join(sess_name).join("state.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(mut s) = serde_json::from_str::<Session>(&raw) {
+            if s.title.is_none() {
+                s.title = Some(title);
+                session::save_session(&s);
+            }
+        }
+    }
+}
+
+/// Turn an accepted proposal into a running task.
+pub fn accept(db: &mut Db, p: &Proposal) -> Result<Session, String> {
+    let sess = create(
+        db,
+        &Request {
+            prompt: p.prompt.clone(),
+            project: p.project.clone(),
+            kind: p.kind,
+            phase: p.phase,
+            parent_id: p.parent_id.clone(),
+            spawned_from: p.spawned_from.clone(),
+            repo_dir: p.repo_dir.clone().map(PathBuf::from),
+            title: None,
+        },
+    )?;
+    db.remove_proposal(p.id);
+    Ok(sess)
+}
+
+// ---------------------------------------------------------------------------
+// `orchestra spawn`
+// ---------------------------------------------------------------------------
+
+pub const USAGE: &str = "\
+usage: orchestra spawn [options] <prompt>
+
+Start a Kanban task from the current orchestra session (or --from).
+
+  --sub               make it a sub-task of the origin session (default: a
+                      standalone follow-up in the same project)
+  --phase <phase>     investigate | plan | implementation | testing | review
+                      (default: plan)
+  --kind <kind>       feature | bug | review | qq (default: from the phase)
+  --project <name>    Kanban project (default: the origin's project)
+  --repo <dir>        git repo to branch the worktree from (default: the
+                      origin's repo, else the current directory)
+  --title <title>     card title (default: generated)
+  --from <session>    origin session name or id (default: this tmux session)
+  --propose           only suggest it: the user accepts or dismisses it in
+                      the Kanban TUI (press A) before anything runs";
+
+#[derive(Debug, Default, PartialEq)]
+pub struct CliArgs {
+    pub sub: bool,
+    pub propose: bool,
+    pub phase: Option<Phase>,
+    pub kind: Option<IngestKind>,
+    pub project: Option<String>,
+    pub repo: Option<PathBuf>,
+    pub title: Option<String>,
+    pub from: Option<String>,
+    pub prompt: String,
+}
+
+pub fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
+    let mut a = CliArgs::default();
+    let mut words = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut val = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
+        match arg.as_str() {
+            "--sub" => a.sub = true,
+            "--propose" => a.propose = true,
+            "--phase" => {
+                let v = val("--phase")?;
+                a.phase = Some(Phase::parse(&v).ok_or_else(|| format!("unknown phase: {v}"))?);
+            }
+            "--kind" => {
+                let v = val("--kind")?;
+                a.kind = Some(IngestKind::parse(&v).ok_or_else(|| format!("unknown kind: {v}"))?);
+            }
+            "--project" => a.project = Some(val("--project")?),
+            "--repo" => a.repo = Some(PathBuf::from(val("--repo")?)),
+            "--title" => a.title = Some(val("--title")?),
+            "--from" => a.from = Some(val("--from")?),
+            "-h" | "--help" => return Err(USAGE.into()),
+            s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
+            s => words.push(s.to_string()),
+        }
+    }
+    a.prompt = words.join(" ").trim().to_string();
+    if a.prompt.is_empty() {
+        return Err(USAGE.into());
+    }
+    Ok(a)
+}
+
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let a = parse_cli(args)?;
+    let origin = match &a.from {
+        Some(k) => Some(find_session(k).ok_or_else(|| format!("no orchestra session named {k}"))?),
+        None => current_session(),
+    };
+    if a.sub && origin.is_none() {
+        return Err("--sub needs an origin session: run inside an orchestra session or pass --from".into());
+    }
+    let mut db = Db::open_default();
+    let origin_task = origin.as_ref().and_then(|o| db.load_tasks().remove(&o.id));
+    let project = a
+        .project
+        .clone()
+        .or_else(|| origin_task.as_ref().map(|t| t.project.clone()))
+        .unwrap_or_else(|| "default".into());
+    let phase = a.phase.unwrap_or(Phase::Plan);
+    let kind = a.kind.unwrap_or_else(|| default_kind(phase));
+    let mut prompt = a.prompt.clone();
+    if let Some(o) = &origin {
+        prompt.push_str(&origin_footer(o, a.sub));
+    }
+    // A sub-task's parent must be on the board; an origin that is not a
+    // Kanban task still gets recorded as where the task came from.
+    let parent_id = if a.sub {
+        if origin_task.is_none() {
+            return Err("the origin session is not a Kanban task, so it cannot have sub-tasks; drop --sub".into());
+        }
+        origin.as_ref().map(|o| o.id.clone())
+    } else {
+        None
+    };
+    let spawned_from = origin.as_ref().map(|o| o.id.clone());
+    let repo_dir = a
+        .repo
+        .clone()
+        .or_else(|| origin.as_ref().map(origin_repo_dir))
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let what = if a.sub { "sub-task" } else { "task" };
+
+    if a.propose {
+        let id = db
+            .add_proposal(&Proposal {
+                id: 0,
+                prompt,
+                project: project.clone(),
+                kind,
+                phase,
+                parent_id,
+                spawned_from,
+                repo_dir: repo_dir.map(|p| p.to_string_lossy().to_string()),
+                created_at: 0,
+            })
+            .map_err(|e| e.to_string())?;
+        println!("Proposed {what} #{id} in {project} · {}. The user accepts or dismisses it in the orchestra Kanban (A).", phase.label());
+        return Ok(());
+    }
+
+    let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
+    let sess = create(
+        &mut db,
+        &Request { prompt, project: project.clone(), kind, phase, parent_id, spawned_from, repo_dir, title },
+    )?;
+    println!(
+        "Started {what} \"{}\" ({}) in {project} · {} · {}{}",
+        sess.display_title(),
+        sess.name,
+        phase.label(),
+        sess.backend.as_str(),
+        sess.branch.as_deref().map(|b| format!(" · branch {b}")).unwrap_or_default(),
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_flags_and_prompt() {
+        let a = parse_cli(&s(&["--sub", "--phase", "impl", "--repo", "/r", "plan", "issue", "#11"])).unwrap();
+        assert!(a.sub);
+        assert!(!a.propose);
+        assert_eq!(a.phase, Some(Phase::Implementation));
+        assert_eq!(a.repo, Some(PathBuf::from("/r")));
+        assert_eq!(a.prompt, "plan issue #11");
+    }
+
+    #[test]
+    fn rejects_empty_prompt_and_unknown_flags() {
+        assert!(parse_cli(&s(&["--sub"])).is_err());
+        assert!(parse_cli(&s(&["--nope", "x"])).is_err());
+        assert!(parse_cli(&s(&["--phase", "later", "x"])).is_err());
+        assert!(parse_cli(&s(&["x", "--phase"])).is_err());
+    }
+
+    #[test]
+    fn kind_follows_phase() {
+        assert_eq!(default_kind(Phase::Plan), IngestKind::Feature);
+        assert_eq!(default_kind(Phase::Investigate), IngestKind::Bug);
+        assert_eq!(default_kind(Phase::Review), IngestKind::Review);
+    }
+
+    #[test]
+    fn footer_names_origin() {
+        let mut o = Session::new("orig-1".into(), "p".into(), "/tmp".into(), session::Backend::Pi);
+        o.title = Some("Open tickets".into());
+        assert!(origin_footer(&o, true).contains("a sub-task of the orchestra session \"Open tickets\""));
+        assert!(origin_footer(&o, false).contains("a follow-up from"));
+    }
+}

@@ -333,6 +333,23 @@ loads skills from — then commit and push it:
     cd ~/orchestra && git add skills/ && git commit -m \"skill: <name>\" && git push origin main
 
 Do not confuse these with any skills directory the current repo defines.
+
+## Starting other tasks from this session
+
+When the user asks you to start other tasks from this conversation (follow-ups,
+sub-tasks, parallel plan or investigation sessions), run `orchestra spawn` once
+per task instead of doing the work yourself:
+
+    orchestra spawn --phase plan --repo ~/code/myrepo \"<self-contained prompt>\"
+    orchestra spawn --sub \"<prompt>\"      # a sub-task of this session's Kanban task
+
+Write each prompt so a new agent can start without this conversation: include
+the findings, decisions and file paths it needs. Orchestra adds a pointer back
+to this session. Pass --repo when this session is not in the target repo.
+
+When you think a follow-up is worth doing but the user did not ask for it, add
+`--propose`: the user accepts or dismisses it in the Kanban before anything
+runs. `orchestra spawn --help` lists every option.
 ";
 
 /// Write the orchestra note plus all skills from ~/.orchestra/skills/*.md

@@ -24,6 +24,7 @@ use crate::paths;
 use crate::rename;
 use crate::repo::{self, Repo};
 use crate::session::{self, Backend, Origin, Phase, Session, SessionState};
+use crate::spawn;
 use crate::switch;
 use crate::teleport;
 use crate::worktree;
@@ -114,6 +115,9 @@ pub(crate) enum PickPurpose {
     MoveProject(String),
     /// Default agent/model for new sessions.
     Default,
+    /// Tasks agents proposed with `orchestra spawn --propose`. Option
+    /// names start with `#<proposal id>`.
+    Proposals,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +221,11 @@ pub(crate) struct App {
     pub(crate) pi_models: Option<Vec<(String, String, String)>>,
     pub(crate) pi_models_rx: Option<std::sync::mpsc::Receiver<Vec<(String, String, String)>>>,
     pub(crate) side_rx: Option<std::sync::mpsc::Receiver<SideAnswer>>,
+    /// Finished /spawn and /subtask workers: a status line or an error.
+    pub(crate) spawn_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    pub(crate) spawn_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    /// Pending `orchestra spawn --propose` suggestions (refreshed with the DB).
+    pub(crate) proposal_count: usize,
     /// Text behind the `[Pasted text #n ...]` tokens in the prompt.
     pub(crate) pastes: Vec<String>,
     pub(crate) switch_tx: std::sync::mpsc::Sender<SwitchDone>,
@@ -253,6 +262,10 @@ pub(crate) struct App {
     /// Inline reply buffer for the Kanban RHS panel.
     pub(crate) rhs_input: String,
     pub(crate) rhs_cursor: usize,
+    /// Session id the RHS reply buffer belongs to.
+    pub(crate) rhs_owner: Option<String>,
+    /// Unsent RHS replies of other tasks, by session id: (text, cursor).
+    pub(crate) rhs_drafts: HashMap<String, (String, usize)>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Async Haiku short-title updates: `(session_id, title)`.
@@ -266,12 +279,14 @@ impl App {
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
+        let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
         let db = Db::open_default();
         let tasks = db.load_tasks();
         let projects = db.list_projects();
+        let proposal_count = db.list_proposals().len();
         let phase_defaults = Phase::ALL
             .iter()
             .filter_map(|&p| db.phase_target(p).map(|t| (p, t)))
@@ -305,6 +320,9 @@ impl App {
                 Some(rx)
             },
             side_rx: None,
+            spawn_tx,
+            spawn_rx,
+            proposal_count,
             pastes: Vec::new(),
             switch_tx,
             switch_rx,
@@ -327,6 +345,8 @@ impl App {
             preview_scroll: 0,
             rhs_input: String::new(),
             rhs_cursor: 0,
+            rhs_owner: None,
+            rhs_drafts: HashMap::new(),
             classify_tx,
             classify_rx,
             title_tx,
@@ -347,6 +367,7 @@ impl App {
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
         self.tasks = self.db.load_tasks();
         self.projects = self.db.list_projects();
+        self.proposal_count = self.db.list_proposals().len();
         self.phase_defaults = Phase::ALL
             .iter()
             .filter_map(|&p| self.db.phase_target(p).map(|t| (p, t)))
@@ -808,6 +829,14 @@ impl App {
         self.status_message.clear();
     }
 
+    /// Keep each task's unsent RHS reply with that task: when the selected
+    /// task changes, park the buffer under its owner and load the new
+    /// task's draft. Called before every key and every frame.
+    pub(crate) fn sync_rhs_draft(&mut self) {
+        let current = self.kanban_selected().map(|i| self.sessions[i].id.clone());
+        swap_draft(&mut self.rhs_drafts, &mut self.rhs_owner, &mut self.rhs_input, &mut self.rhs_cursor, current);
+    }
+
     /// Send the RHS reply buffer into the currently selected Kanban task's tmux session.
     pub(crate) fn send_rhs_reply(&mut self) {
         let text = self.rhs_input.trim().to_string();
@@ -1024,8 +1053,21 @@ impl App {
         }
     }
 
+    pub(crate) fn poll_spawns(&mut self) {
+        while let Ok(res) = self.spawn_rx.try_recv() {
+            self.status_message = match res {
+                Ok(msg) => msg,
+                Err(e) => format!("Spawn failed: {e}"),
+            };
+            // Pick up the new session and task now rather than on the next sync.
+            self.tasks = self.db.load_tasks();
+            self.activity_scanned = None;
+        }
+    }
+
     pub(crate) fn refresh_activity(&mut self) {
         self.poll_side_answer();
+        self.poll_spawns();
         self.finish_switches();
         self.finish_classifications();
         self.finish_titles();
@@ -1281,6 +1323,62 @@ impl App {
                 self.activity_scanned = None;
                 self.status_message = format!("Asking {} about {} (its conversation is not changed)…", model.rsplit('/').next().unwrap_or(&model), self.sessions[i].name);
             }
+            "spawn" | "subtask" => {
+                let Some(i) = need(self) else { return };
+                let sub = name == "subtask";
+                let (phase, text) = split_phase(args);
+                if text.is_empty() {
+                    self.status_message = format!("usage: /{name} [investigate|plan|impl|test|review] <what the new task should do>");
+                    return;
+                }
+                let origin = self.sessions[i].clone_for_read();
+                let origin_task = self.task_of(&origin).cloned();
+                if sub && origin_task.is_none() {
+                    self.status_message = "/subtask: the selected session is not a Kanban task; use /spawn for a standalone follow-up".into();
+                    return;
+                }
+                let project = origin_task
+                    .as_ref()
+                    .map(|t| t.project.clone())
+                    .or_else(|| self.kanban_project.clone())
+                    .unwrap_or_else(|| "default".into());
+                let model = commands::side_model(self.config.model_for(Backend::Pi));
+                let tx = self.spawn_tx.clone();
+                let what = if sub { "sub-task" } else { "follow-up" };
+                self.status_message = format!("Starting a {what} of {} (summarizing its context first)…", origin.display_title());
+                std::thread::spawn(move || {
+                    let res = (|| {
+                        // The user typed a short prompt; pull the context it
+                        // needs out of the origin conversation.
+                        let context = model
+                            .as_deref()
+                            .and_then(|m| commands::side_question(&origin, &commands::spawn_context_question(&text), m).ok());
+                        let mut prompt = text.clone();
+                        if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
+                            prompt.push_str("\n\nContext from the originating session:\n");
+                            prompt.push_str(c.trim());
+                        }
+                        prompt.push_str(&spawn::origin_footer(&origin, sub));
+                        let mut db = Db::open_default();
+                        let sess = spawn::create(
+                            &mut db,
+                            &spawn::Request {
+                                prompt,
+                                project: project.clone(),
+                                kind: spawn::default_kind(phase),
+                                phase,
+                                parent_id: sub.then(|| origin.id.clone()),
+                                spawned_from: Some(origin.id.clone()),
+                                repo_dir: Some(spawn::origin_repo_dir(&origin)),
+                                title: None,
+                            },
+                        )?;
+                        Ok(format!("Started {what} {} in {project} · {}", sess.name, phase.label()))
+                    })();
+                    let _ = tx.send(res);
+                });
+            }
+            "proposals" => self.open_proposals(),
             "feature" | "review" | "bug" | "qq" => {
                 if args.trim().is_empty() {
                     self.status_message = format!("usage: /{name} <prompt>");
@@ -1533,7 +1631,62 @@ impl App {
         self.overlay = Some(Overlay::Picker(Picker { purpose, options, selected: current.unwrap_or(0), filter: String::new() }));
     }
 
+    /// A: review tasks agents proposed with `orchestra spawn --propose`.
+    pub(crate) fn open_proposals(&mut self) {
+        let props = self.db.list_proposals();
+        self.proposal_count = props.len();
+        if props.is_empty() {
+            self.status_message = "No proposed tasks. Agents propose them with `orchestra spawn --propose`.".into();
+            return;
+        }
+        let dummy = switch::Target { backend: Backend::Pi, model: None };
+        let options = props
+            .iter()
+            .map(|p| {
+                // The stored prompt ends with the origin footer; show the ask.
+                let ask = p.prompt.split("\n\n---\n").next().unwrap_or(&p.prompt);
+                let origin = p
+                    .spawned_from
+                    .as_deref()
+                    .and_then(|id| self.sessions.iter().find(|s| s.id == id))
+                    .map(|s| s.display_title());
+                let rel = match (&p.parent_id, origin) {
+                    (Some(_), Some(o)) => format!(" · sub-task of {o}"),
+                    (None, Some(o)) => format!(" · from {o}"),
+                    _ => String::new(),
+                };
+                PickOption {
+                    name: format!("#{} {}", p.id, import::one_line(ask, 70)),
+                    desc: format!("{} · {}{rel}", p.project, p.phase.label()),
+                    target: dummy.clone(),
+                }
+            })
+            .collect();
+        self.overlay = Some(Overlay::Picker(Picker { purpose: PickPurpose::Proposals, options, selected: 0, filter: String::new() }));
+    }
+
+    /// Dismiss the highlighted proposal without starting it.
+    pub(crate) fn dismiss_proposal(&mut self, mut p: Picker) {
+        let Some(name) = p.visible().get(p.selected).map(|o| o.name.clone()) else {
+            self.overlay = Some(Overlay::Picker(p));
+            return;
+        };
+        if let Some(id) = proposal_id(&name) {
+            self.db.remove_proposal(id);
+        }
+        p.options.retain(|o| o.name != name);
+        self.proposal_count = p.options.len();
+        self.status_message = format!("Dismissed proposal {}", name.split_whitespace().next().unwrap_or(""));
+        if !p.options.is_empty() {
+            p.selected = p.selected.min(p.visible().len().saturating_sub(1));
+            self.overlay = Some(Overlay::Picker(p));
+        }
+    }
+
     pub(crate) fn picker_current(&self, purpose: &PickPurpose, options: &[PickOption]) -> Option<usize> {
+        if matches!(purpose, PickPurpose::Proposals) {
+            return None;
+        }
         if let PickPurpose::MoveProject(name) = purpose {
             let cur_proj = self
                 .sessions
@@ -1558,6 +1711,7 @@ impl App {
             }
             PickPurpose::MoveProject(_) => unreachable!(),
             PickPurpose::Default => (self.config.default_backend, self.config.model_for(self.config.default_backend)),
+            PickPurpose::Proposals => return None,
         };
         options.iter().position(|o| o.target.backend == b && o.target.model == m)
     }
@@ -1589,6 +1743,31 @@ impl App {
                 let _ = self.db.set_phase_target(phase, &opt.target);
                 self.phase_defaults.insert(phase, opt.target.clone());
                 self.status_message = format!("Default model for {} set to {}", phase.label(), opt.target.label());
+            }
+            PickPurpose::Proposals => {
+                let Some(id) = proposal_id(&opt.name) else { return };
+                let Some(prop) = self.db.list_proposals().into_iter().find(|p| p.id == id) else {
+                    self.status_message = "That proposal is gone (accepted or dismissed elsewhere)".into();
+                    return;
+                };
+                match spawn::accept(&mut self.db, &prop) {
+                    Ok(sess) => {
+                        self.status_message = format!("Started {} in {} · {}", sess.name, prop.project, prop.phase.label());
+                        self.tasks = self.db.load_tasks();
+                        self.projects = self.db.list_projects();
+                        self.sessions.push(sess);
+                        self.activity_scanned = None;
+                        // Keep reviewing while more are waiting.
+                        if !self.db.list_proposals().is_empty() {
+                            let msg = self.status_message.clone();
+                            self.open_proposals();
+                            self.status_message = msg;
+                        } else {
+                            self.proposal_count = 0;
+                        }
+                    }
+                    Err(e) => self.status_message = format!("Could not start proposal #{id}: {e}"),
+                }
             }
             PickPurpose::MoveProject(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
@@ -1783,6 +1962,7 @@ impl App {
     /// text on Enter; short single-line text is inserted as typed. The
     /// rename box takes everything inline, newlines as spaces.
     pub(crate) fn paste(&mut self, text: &str) {
+        self.sync_rhs_draft();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let insert = |app: &mut App, t: &str| {
             let at = app.input.char_indices().nth(app.cursor_pos).map(|(i, _)| i).unwrap_or(app.input.len());
@@ -2426,6 +2606,9 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/feature", "<prompt> — start a Feature in Kanban"),
     ("/review", "<prompt> — start a Review directly in Kanban's Review column"),
     ("/bug", "<prompt> — start a Bug investigation in Investigate"),
+    ("/spawn", "[phase] <prompt> — start a follow-up task from the selected session"),
+    ("/subtask", "[phase] <prompt> — start a sub-task of the selected Kanban task"),
+    ("/proposals", "review tasks agents proposed (also A in Kanban)"),
     ("/qq", "<prompt> — ask a Quick Question in Investigate (no worktree)"),
     ("/issue", "<what went wrong> — draft a GitHub issue for orchestra"),
     ("/theme", "<light|dark> — colors for orchestra and new pi sessions"),
@@ -2569,5 +2752,86 @@ mod pane_state_tests {
     fn interrupt_hint_is_working() {
         let pane = "Enter to select\n✢ Thinking…\n❯ \n  ⏵⏵ auto mode on · esc to interrupt\n";
         assert_eq!(classify_pane(pane), PaneState::Working);
+    }
+}
+
+/// `#12 plan the thing` → 12.
+fn proposal_id(option_name: &str) -> Option<i64> {
+    option_name.split_whitespace().next()?.strip_prefix('#')?.parse().ok()
+}
+
+/// `/spawn impl do X` → (Implementation, "do X"); no phase word → Plan.
+pub(crate) fn split_phase(args: &str) -> (Phase, String) {
+    let args = args.trim();
+    let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+    match Phase::parse(first) {
+        Some(p) => (p, rest.trim().to_string()),
+        None => (Phase::Plan, args.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod spawn_cmd_tests {
+    use super::*;
+
+    #[test]
+    fn split_phase_and_proposal_id() {
+        assert_eq!(split_phase("impl add the flag"), (Phase::Implementation, "add the flag".into()));
+        assert_eq!(split_phase("look into #11"), (Phase::Plan, "look into #11".into()));
+        assert_eq!(split_phase("review"), (Phase::Review, String::new()));
+        assert_eq!(proposal_id("#12 plan it"), Some(12));
+        assert_eq!(proposal_id("plan it"), None);
+    }
+}
+
+/// Park `input` under `owner` and load `current`'s draft, if the owner changed.
+fn swap_draft(
+    drafts: &mut HashMap<String, (String, usize)>,
+    owner: &mut Option<String>,
+    input: &mut String,
+    cursor: &mut usize,
+    current: Option<String>,
+) {
+    if current == *owner {
+        return;
+    }
+    let text = std::mem::take(input);
+    let cur = std::mem::replace(cursor, 0);
+    if let Some(o) = owner.take() {
+        if text.is_empty() {
+            drafts.remove(&o);
+        } else {
+            drafts.insert(o, (text, cur));
+        }
+    }
+    if let Some((t, c)) = current.as_ref().and_then(|id| drafts.remove(id)) {
+        *input = t;
+        *cursor = c;
+    }
+    *owner = current;
+}
+
+#[cfg(test)]
+mod rhs_draft_tests {
+    use super::*;
+
+    #[test]
+    fn drafts_stay_with_their_task() {
+        let (mut drafts, mut owner, mut input, mut cursor) = (HashMap::new(), None, String::new(), 0);
+        let mut go = |to: Option<&str>, input: &mut String, cursor: &mut usize| {
+            swap_draft(&mut drafts, &mut owner, input, cursor, to.map(String::from))
+        };
+        go(Some("a"), &mut input, &mut cursor);
+        input.push_str("half-written reply");
+        cursor = 4;
+        go(Some("b"), &mut input, &mut cursor);
+        assert_eq!((input.as_str(), cursor), ("", 0));
+        input.push_str("other");
+        go(None, &mut input, &mut cursor);
+        assert_eq!(input, "");
+        go(Some("a"), &mut input, &mut cursor);
+        assert_eq!((input.as_str(), cursor), ("half-written reply", 4));
+        go(Some("b"), &mut input, &mut cursor);
+        assert_eq!(input, "other");
     }
 }

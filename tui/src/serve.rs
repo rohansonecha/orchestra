@@ -19,10 +19,9 @@ use crate::db::Db;
 use crate::kanban_view::{self, PreviewKind};
 use crate::paths;
 use crate::render::ago;
-use crate::repo;
 use crate::session::{self, Phase, Session, SessionState};
+use crate::spawn;
 use crate::switch;
-use crate::worktree;
 
 const PWA_HTML: &str = include_str!("pwa.html");
 
@@ -368,7 +367,6 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let active_proj = v.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
     let mut db = Db::open_default();
     let projects = db.list_projects();
-    let config = Config::load();
 
     let (kind, phase, project, snap_note) = if classify::has_subq_key() {
         match classify::classify_prompt(prompt, &projects, active_proj, Phase::Plan) {
@@ -394,54 +392,20 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         )
     };
 
-    let target = db.phase_target(phase).unwrap_or_else(|| switch::Target {
-        backend: config.default_backend,
-        model: config.model_for(config.default_backend),
-    });
-    let name = session::generate_name(prompt);
-    let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
-    sess.model = target.model.clone();
-
-    let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
-    let detected = repo::detect_for_launch(&launch_dir);
-    let need_worktree = kind != IngestKind::Qq;
-    match (detected, need_worktree) {
-        (Some(r), true) => match worktree::create_worktree(&r, &name) {
-            Ok(wt) => {
-                sess.worktree_path = wt.path.to_string_lossy().to_string();
-                sess.repo_root = Some(r.root.to_string_lossy().to_string());
-                sess.base_ref = Some(r.base_ref);
-                sess.branch = Some(wt.branch);
-            }
-            Err(e) => return json_err(500, &format!("worktree failed: {e}")),
-        },
-        (Some(r), false) => sess.worktree_path = r.root.to_string_lossy().to_string(),
-        (None, _) => sess.worktree_path = launch_dir.to_string_lossy().to_string(),
-    }
-
-    if let Err(e) = session::spawn(&sess) {
-        return json_err(500, &format!("spawn failed: {e}"));
-    }
-    session::save_session(&sess);
-    let label = target.label();
-    let _ = db.create_task(&sess.id, &project, kind, phase, Some(&label));
-
-    // Async Haiku 2-4 word title update.
-    let sess_name = sess.name.clone();
-    let prompt_owned = prompt.to_string();
-    std::thread::spawn(move || {
-        if let Some(title) = classify::short_title(&prompt_owned) {
-            let path = paths::sessions_dir().join(&sess_name).join("state.json");
-            if let Ok(raw) = std::fs::read_to_string(&path) {
-                if let Ok(mut s) = serde_json::from_str::<Session>(&raw) {
-                    if s.title.is_none() {
-                        s.title = Some(title);
-                        session::save_session(&s);
-                    }
-                }
-            }
-        }
-    });
+    let req = spawn::Request {
+        prompt: prompt.to_string(),
+        project: project.clone(),
+        kind,
+        phase,
+        parent_id: None,
+        spawned_from: None,
+        repo_dir: None,
+        title: None,
+    };
+    let sess = match spawn::create(&mut db, &req) {
+        Ok(s) => s,
+        Err(e) => return json_err(500, &e),
+    };
 
     json_ok(json!({
         "ok": true,

@@ -57,6 +57,8 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("PgUp / PgDn", "scroll conversation preview"),
                     ("ctrl+r / ctrl+x×2", "rename / delete task"),
                     ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
+                    ("/spawn /subtask", "start a follow-up or sub-task from the selected task"),
+                    ("A", "review tasks agents proposed"),
                     ("tab", "switch to Sessions list"),
                     ("ctrl+c", "quit"),
                 ]
@@ -126,6 +128,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                 PickPurpose::MoveProject(name) => (
                     format!("Move {name} to project"),
                     "Pick a project for this task.".to_string(),
+                ),
+                PickPurpose::Proposals => (
+                    "Proposed tasks".to_string(),
+                    "Agents suggested these with `orchestra spawn --propose`. Enter starts one; Delete dismisses it.".to_string(),
                 ),
                 PickPurpose::Default => (
                     "Select agent and model".to_string(),
@@ -292,6 +298,8 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         "rename — enter to save · esc to cancel · empty resets to the default name".into()
     } else if footer_is_status {
         app.status_message.clone()
+    } else if matches!(&app.overlay, Some(Overlay::Picker(p)) if matches!(p.purpose, PickPurpose::Proposals)) {
+        "enter start · del / ctrl+x dismiss · type to filter · esc close".into()
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else if matches!(app.overlay, Some(Overlay::Teleport { .. })) {
@@ -394,6 +402,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     model_override: t.is_some_and(|r| r.model_override),
                     project: t.map(|r| r.project.clone()).unwrap_or_else(|| "default".into()),
                     age: ago(ts),
+                    parent: t
+                        .and_then(|r| r.parent_id.as_deref())
+                        .and_then(|pid| app.sessions.iter().find(|p| p.id == pid))
+                        .map(|p| p.display_title()),
+                    subtasks: app.tasks.values().filter(|r| r.parent_id.as_deref() == Some(s.id.as_str())).count(),
                 }
             })
             .collect();
@@ -485,6 +498,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             "replying to task — enter to send · esc back to board".into()
         }
+    } else if matches!(&app.overlay, Some(Overlay::Picker(p)) if matches!(p.purpose, PickPurpose::Proposals)) {
+        "enter start · del / ctrl+x dismiss · type to filter · esc close".into()
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
@@ -494,6 +509,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let vm = kanban_view::KanbanViewModel {
         repo_label,
         qq_count,
+        proposals: app.proposal_count,
         projects: app.projects.clone(),
         active_project: app.kanban_project.clone(),
         columns,
