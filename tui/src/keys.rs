@@ -193,6 +193,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             for (rect, proj) in &lay.project_tabs {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                    app.follow_pending = None;
                     app.input_mode = InputMode::Dispatch;
                     app.kanban_project = proj.clone();
                     app.kanban_col_sel = [0; Phase::ALL.len()];
@@ -202,6 +203,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             for (rect, phase, idx) in &lay.cards {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
+                    app.follow_pending = None;
                     app.input_mode = InputMode::Dispatch;
                     app.kanban_phase = *phase;
                     app.kanban_col_sel[phase.index()] = *idx;

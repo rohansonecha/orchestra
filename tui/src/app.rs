@@ -195,6 +195,8 @@ pub(crate) struct SwitchDone {
 pub(crate) struct ClassifyDone {
     pub(crate) prompt: String,
     pub(crate) result: Result<Classification, String>,
+    pub(crate) fallback_phase: Phase,
+    pub(crate) project: Option<String>,
 }
 
 /// A finished /btw or /recap, from the worker thread.
@@ -282,6 +284,9 @@ pub(crate) struct App {
     pub(crate) kanban_phase: Phase,
     /// Selected card index within each phase column.
     pub(crate) kanban_col_sel: [usize; Phase::ALL.len()],
+    /// Session id of the selected card whose task moved column while the
+    /// prompt bar held text; followed on the first reload after it empties.
+    pub(crate) follow_pending: Option<String>,
     /// The view as last written to view.json (see `save_view`).
     pub(crate) saved_view: crate::view_state::ViewState,
     /// A list row to select once the outside-session scan lists it.
@@ -327,16 +332,45 @@ pub(crate) struct App {
 
 impl App {
     pub(crate) fn new() -> Self {
+        let sessions = session::load_sessions();
+        let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
+        let repo = repo::detect_for_launch(&launch_dir);
+        let db = Db::open_default();
+        let mut app = Self::from_parts(db, sessions, repo, launch_dir, Config::load());
+        app.pi_models_rx = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(config::pi_models_table());
+            });
+            Some(rx)
+        };
+        app.rescan_import();
+        // Start on the first session rather than a group heading.
+        app.sel = app.rows().iter().position(|r| !matches!(r, RowRef::Group(_))).unwrap_or(0);
+        agent_view::set_light(app.config.light());
+        if !app.sessions.is_empty() {
+            app.list_state.select(Some(0));
+        }
+        let saved = crate::view_state::load_from(&crate::view_state::file());
+        app.restore_view(&saved);
+        app.saved_view = app.view_state();
+        app
+    }
+
+    /// Build an App from loaded parts. No disk reads, threads or view restore; App::new adds those.
+    pub(crate) fn from_parts(
+        db: Db,
+        sessions: Vec<Session>,
+        repo: Option<repo::Repo>,
+        launch_dir: std::path::PathBuf,
+        config: Config,
+    ) -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
-        let sessions = session::load_sessions();
-        let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
-        let repo = repo::detect_for_launch(&launch_dir);
-        let db = Db::open_default();
         let tasks = db.load_tasks();
         let members = db.load_members();
         let projects = db.list_projects();
@@ -344,7 +378,7 @@ impl App {
             .iter()
             .filter_map(|&p| db.phase_target(p).map(|t| (p, t)))
             .collect();
-        let mut app = Self {
+        Self {
             sessions,
             list_state: ListState::default(),
             input: String::new(),
@@ -357,7 +391,7 @@ impl App {
             pending_delete: None,
             repo,
             launch_dir,
-            config: Config::load(),
+            config,
             import: ImportState { items: Vec::new(), all_repos: false, scanned: None, pending: None },
             sel: 0,
             activity: HashMap::new(),
@@ -365,13 +399,7 @@ impl App {
             activity_scanned: None,
             overlay: None,
             pi_models: None,
-            pi_models_rx: {
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let _ = tx.send(config::pi_models_table());
-                });
-                Some(rx)
-            },
+            pi_models_rx: None,
             side_rx: None,
             spawn_tx,
             spawn_rx,
@@ -391,6 +419,7 @@ impl App {
             kanban_project: None,
             kanban_phase: Phase::Plan,
             kanban_col_sel: [0; Phase::ALL.len()],
+            follow_pending: None,
             saved_view: Default::default(),
             pending_row: None,
             kanban_layout: KanbanLayout::default(),
@@ -415,18 +444,7 @@ impl App {
             classify_rx,
             title_tx,
             title_rx,
-        };
-        app.rescan_import();
-        // Start on the first session rather than a group heading.
-        app.sel = app.rows().iter().position(|r| !matches!(r, RowRef::Group(_))).unwrap_or(0);
-        agent_view::set_light(app.config.light());
-        if !app.sessions.is_empty() {
-            app.list_state.select(Some(0));
         }
-        let saved = crate::view_state::load_from(&crate::view_state::file());
-        app.restore_view(&saved);
-        app.saved_view = app.view_state();
-        app
     }
 
     /// Key of a list row that survives restarts and reordering.
@@ -481,8 +499,8 @@ impl App {
             self.kanban_phase = ph;
         }
         // The task may have moved column since: follow it.
-        if let Some(id) = &v.task {
-            self.follow_card(id);
+        if let Some(i) = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id)) {
+            self.select_on_board(i);
         }
         if let Some(key) = &v.row {
             if !self.select_row(key) {
@@ -516,10 +534,7 @@ impl App {
     /// Sync sessions, tasks, and projects created or updated outside this TUI
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
-        // An orchestrator or the PWA may move the selected card; keep it selected.
-        let selected = self.kanban_selected().map(|i| self.sessions[i].id.clone());
-        self.tasks = self.db.load_tasks();
-        self.members = self.db.load_members();
+        self.reload_tasks();
         if self.focus_task.as_ref().is_some_and(|t| !self.tasks.contains_key(t)) {
             self.focus_task = None;
             self.input_mode = InputMode::Dispatch;
@@ -546,22 +561,6 @@ impl App {
                 self.sessions.push(disk);
             }
         }
-        if let Some(id) = selected {
-            self.follow_card(&id);
-        }
-    }
-
-    /// Select the card of session `id` in whatever column its task is in now.
-    fn follow_card(&mut self, id: &str) {
-        let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
-        let Some(phase) = self.task_of(&self.sessions[i]).map(|t| t.phase) else { return };
-        let col = self.kanban_column_indices(phase);
-        let Some(pos) = col.iter().position(|&c| c == i) else { return };
-        if phase != self.kanban_phase {
-            self.kanban_phase = phase;
-            self.preview_scroll = 0;
-        }
-        self.kanban_col_sel[phase.index()] = pos;
     }
 
     /// True when the session is a task's orchestrator, i.e. a card on the
@@ -627,6 +626,51 @@ impl App {
         }
         let idx = self.kanban_col_sel[self.kanban_phase.index()].min(col.len() - 1);
         Some(col[idx])
+    }
+
+    /// Column and position of session `idx` on the board, if it is a task
+    /// shown under the current project filter.
+    pub(crate) fn board_position(&self, idx: usize) -> Option<(Phase, usize)> {
+        let phase = self.task_of(self.sessions.get(idx)?)?.phase;
+        let pos = self.kanban_column_indices(phase).iter().position(|&i| i == idx)?;
+        Some((phase, pos))
+    }
+
+    /// Select session `idx` on the board, switching column if needed.
+    /// Does nothing when it is not on the board.
+    pub(crate) fn select_on_board(&mut self, idx: usize) {
+        self.follow_pending = None;
+        if let Some((phase, pos)) = self.board_position(idx) {
+            if phase != self.kanban_phase {
+                self.preview_scroll = 0;
+            }
+            self.kanban_phase = phase;
+            self.kanban_col_sel[phase.index()] = pos;
+        }
+    }
+
+    /// Reload tasks and members from the db, keeping the selected card
+    /// selected even if its task changed column outside the TUI. While the
+    /// bottom prompt bar has focus and holds text the column does not change (a new prompt goes to
+    /// the column on screen); the follow waits until the bar is empty.
+    pub(crate) fn reload_tasks(&mut self) {
+        let selected = self
+            .follow_pending
+            .take()
+            .or_else(|| self.kanban_selected().map(|i| self.sessions[i].id.clone()));
+        self.tasks = self.db.load_tasks();
+        self.members = self.db.load_members();
+        let Some(id) = selected else { return };
+        let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
+        match self.board_position(i) {
+            Some((phase, _)) if phase != self.kanban_phase
+                    && self.input_mode == InputMode::Dispatch
+                    && !self.input.is_empty() => {
+                self.follow_pending = Some(id);
+            }
+            Some(_) => self.select_on_board(i),
+            None => {}
+        }
     }
 
     /// How a session is doing, for cards, tabs and the panel.
@@ -778,13 +822,13 @@ impl App {
     pub(crate) fn close_focus(&mut self) {
         let Some(t) = self.focus_task.take() else { return };
         if let Some(i) = self.orchestrator_index(&t) {
-            let id = self.sessions[i].id.clone();
-            self.follow_card(&id);
+            self.select_on_board(i);
         }
         self.input_mode = InputMode::Dispatch;
     }
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
+        self.follow_pending = None;
         let cur = self.kanban_phase.index() as isize;
         let next = (cur + delta).clamp(0, (Phase::ALL.len() - 1) as isize) as usize;
         if next != self.kanban_phase.index() {
@@ -800,6 +844,7 @@ impl App {
     }
 
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
+        self.follow_pending = None;
         let ci = self.kanban_phase.index();
         let len = self.kanban_column_indices(self.kanban_phase).len();
         if len == 0 {
@@ -834,18 +879,14 @@ impl App {
                 return;
             }
         };
-        self.tasks = self.db.load_tasks();
+        self.reload_tasks();
         if let Some(n) = moved.notice {
             std::thread::spawn(move || {
                 task::send_notice(&n);
             });
         }
-        // Follow the task into its new column.
-        self.kanban_phase = to_phase;
-        let new_col = self.kanban_column_indices(to_phase);
-        if let Some(pos) = new_col.iter().position(|&i| i == idx) {
-            self.kanban_col_sel[to_phase.index()] = pos;
-        }
+        // A move made here always follows, even with text in the prompt bar.
+        self.select_on_board(idx);
         self.preview_scroll = 0;
         self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
     }
@@ -917,6 +958,7 @@ impl App {
             let prompt_owned = prompt.to_string();
             let projects = self.projects.clone();
             let tx = self.classify_tx.clone();
+            let project = active_proj.clone();
             self.clear_input();
             self.status_message = "Classifying with SubQ Snap…".into();
             std::thread::spawn(move || {
@@ -926,7 +968,7 @@ impl App {
                     active_proj.as_deref(),
                     fallback_phase,
                 );
-                let _ = tx.send(ClassifyDone { prompt: prompt_owned, result });
+                let _ = tx.send(ClassifyDone { prompt: prompt_owned, result, fallback_phase, project });
             });
         } else {
             let proj = active_proj.unwrap_or_else(|| "default".to_string());
@@ -948,8 +990,8 @@ impl App {
                     self.route_ingested(&done.prompt, c.kind, c.phase, &c.project, Some(c.kind_confidence));
                 }
                 Err(e) => {
-                    let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
-                    self.route_ingested(&done.prompt, IngestKind::Feature, self.kanban_phase, &proj, None);
+                    let proj = done.project.clone().unwrap_or_else(|| "default".to_string());
+                    self.route_ingested(&done.prompt, IngestKind::Feature, done.fallback_phase, &proj, None);
                     self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
                 }
             }
@@ -1011,8 +1053,7 @@ impl App {
             return;
         }
         session::save_session(&sess);
-        self.tasks = self.db.load_tasks();
-        self.members = self.db.load_members();
+        self.reload_tasks();
         self.projects = self.db.list_projects();
         let sess_id_for_title = sess.id.clone();
         let prompt_for_title = prompt.to_string();
@@ -1028,11 +1069,7 @@ impl App {
         self.activity_scanned = None;
 
         self.mode = ViewMode::Kanban;
-        self.kanban_phase = phase;
-        let col = self.kanban_column_indices(phase);
-        if let Some(pos) = col.iter().position(|&i| i == new_idx) {
-            self.kanban_col_sel[phase.index()] = pos;
-        }
+        self.select_on_board(new_idx);
         self.preview_scroll = 0;
 
         let snap_tag = match confidence {
@@ -1176,6 +1213,11 @@ impl App {
     }
 
     pub(crate) fn start_rhs_reply(&mut self) {
+        if let Some(id) = self.follow_pending.take() {
+            if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                self.select_on_board(i);
+            }
+        }
         if let Some(idx) = self.rhs_session() {
             self.input_mode = InputMode::RhsReply;
             self.status_message.clear();
@@ -1506,8 +1548,7 @@ impl App {
                 Err(e) => format!("Spawn failed: {e}"),
             };
             // Pick up the new session and task now rather than on the next sync.
-            self.tasks = self.db.load_tasks();
-            self.members = self.db.load_members();
+            self.reload_tasks();
             self.activity_scanned = None;
         }
     }
@@ -2296,8 +2337,7 @@ impl App {
                         }
                         .label();
                         if self.db.create_task(&done.session.id, &project, kind, phase, Some(&label)).is_ok() {
-                            self.tasks = self.db.load_tasks();
-                            self.members = self.db.load_members();
+                            self.reload_tasks();
                         }
                     }
                     self.start_session(done.session, format!("{msg}: {summary}"), warnings);
@@ -2799,8 +2839,7 @@ impl App {
             self.preview_cache.remove(&s.id);
         }
         if member.is_some() {
-            self.tasks = self.db.load_tasks();
-            self.members = self.db.load_members();
+            self.reload_tasks();
         }
 
         // 4. Remove from the in-memory session list.
@@ -3221,6 +3260,119 @@ mod tests {
         s.last_activity = 1000;
         s.state = state;
         s
+    }
+
+    /// An App over an in-memory db with sessions a, b, c, each the
+    /// orchestrator of a task in Plan. Returns the app and the task ids.
+    fn board_app() -> (App, Vec<String>) {
+        let mut db = Db::open_in_memory().unwrap();
+        let sessions: Vec<Session> = ["a", "b", "c"].iter().map(|n| session(n, SessionState::Idle)).collect();
+        let ids = sessions
+            .iter()
+            .map(|s| db.create_task(&s.id, "default", IngestKind::Feature, Phase::Plan, None).unwrap().id)
+            .collect();
+        (App::from_parts(db, sessions, None, "/tmp".into(), Config::default()), ids)
+    }
+
+    fn selected_name(app: &App) -> &str {
+        &app.sessions[app.kanban_selected().unwrap()].name
+    }
+
+    fn select_in_plan(app: &mut App, pos: usize) {
+        app.kanban_phase = Phase::Plan;
+        app.kanban_col_sel[Phase::Plan.index()] = pos;
+    }
+
+    #[test]
+    fn external_phase_move_keeps_task_selected() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        assert_eq!(selected_name(&app), "b");
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(selected_name(&app), "b");
+    }
+
+    #[test]
+    fn external_move_of_card_above_keeps_selection() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 2);
+        assert_eq!(selected_name(&app), "c");
+        app.db.move_phase(&ids[0], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.kanban_col_sel[Phase::Plan.index()], 1);
+        assert_eq!(selected_name(&app), "c");
+    }
+
+    #[test]
+    fn deleted_selected_task_keeps_position() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.db.delete_task(&ids[1]).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(selected_name(&app), "c");
+    }
+
+    #[test]
+    fn restore_view_follows_moved_task() {
+        let (mut app, ids) = board_app();
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Review, None).unwrap();
+        app.reload_tasks();
+        let task = app.sessions[1].id.clone();
+        app.restore_view(&crate::view_state::ViewState {
+            mode: "kanban".into(),
+            phase: Some("plan".into()),
+            task: Some(task),
+            ..Default::default()
+        });
+        assert_eq!(app.kanban_phase, Phase::Review);
+        assert_eq!(selected_name(&app), "b");
+    }
+
+    #[test]
+    fn typing_defers_column_switch() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.input = "half a prompt".into();
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+        assert_eq!(app.follow_pending, Some(app.sessions[1].id.clone()));
+        app.input.clear();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(selected_name(&app), "b");
+        assert!(app.follow_pending.is_none());
+    }
+
+    #[test]
+    fn navigation_cancels_pending_follow() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.input = "half a prompt".into();
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        app.kanban_move_row(1);
+        assert!(app.follow_pending.is_none());
+        app.input.clear();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Plan);
+    }
+
+    #[test]
+    fn reply_box_focus_follows_at_once() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.input = "half a prompt".into();
+        app.input_mode = InputMode::RhsReply;
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(selected_name(&app), "b");
+        assert!(app.follow_pending.is_none());
     }
 
     #[test]
