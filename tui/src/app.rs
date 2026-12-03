@@ -30,6 +30,24 @@ use crate::switch;
 use crate::teleport;
 use crate::worktree;
 
+/// What a task's panel shows: one of its sessions (None = the
+/// orchestrator) and one of its documents; `on_doc` says which of the two
+/// was chosen last. The focus view shows both side by side.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RhsView {
+    pub session: Option<String>,
+    pub doc: usize,
+    pub on_doc: bool,
+}
+
+/// One tab of a task's panel: a session (index into `App::sessions`) or a
+/// document (index into `docs::DOCS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RhsTab {
+    Session(usize),
+    Doc(usize),
+}
+
 /// A finished RHS reply delivery (see `App::send_rhs_reply`).
 pub(crate) struct SentReply {
     pub(crate) session: String,
@@ -290,6 +308,16 @@ pub(crate) struct App {
     pub(crate) rhs_owner: Option<String>,
     /// Unsent RHS replies of other tasks, by session id: (text, cursor).
     pub(crate) rhs_drafts: HashMap<String, (String, usize)>,
+    /// Which session and document each task's panel shows, by task id.
+    pub(crate) rhs_views: HashMap<String, RhsView>,
+    /// Task open in the full-screen focus view (F), by task id.
+    pub(crate) focus_task: Option<String>,
+    /// Lines scrolled down from the top of the document shown, and the
+    /// (task id, document) it belongs to; another document starts at the top.
+    pub(crate) doc_scroll: usize,
+    pub(crate) doc_scroll_owner: Option<(String, usize)>,
+    /// Task documents read from disk: path → (mtime, text).
+    pub(crate) doc_cache: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Async Haiku short-title updates: `(session_id, title)`.
@@ -378,6 +406,11 @@ impl App {
             rhs_cursor: 0,
             rhs_owner: None,
             rhs_drafts: HashMap::new(),
+            rhs_views: HashMap::new(),
+            focus_task: None,
+            doc_scroll: 0,
+            doc_scroll_owner: None,
+            doc_cache: HashMap::new(),
             classify_tx,
             classify_rx,
             title_tx,
@@ -428,6 +461,12 @@ impl App {
             phase: Some(self.kanban_phase.as_str().to_string()),
             task: self.kanban_selected().map(|i| self.sessions[i].id.clone()),
             row: self.rows().get(self.sel).and_then(|r| self.row_key(r)),
+            focus: self.focus_task.clone(),
+            tab: match self.active_tab() {
+                Some(RhsTab::Doc(d)) => Some(format!("doc:{}", crate::docs::DOCS[d].key)),
+                Some(RhsTab::Session(i)) => Some(format!("session:{}", self.sessions[i].id)),
+                None => None,
+            },
         }
     }
 
@@ -450,6 +489,18 @@ impl App {
                 self.pending_row = Some(key.clone());
             }
         }
+        if let Some(t) = v.focus.as_ref().filter(|t| self.orchestrator_index(t).is_some()) {
+            self.focus_task = Some(t.clone());
+            self.input_mode = InputMode::RhsReply;
+        }
+        let tab = match v.tab.as_deref().and_then(|t| t.split_once(':')) {
+            Some(("doc", key)) => crate::docs::DOCS.iter().position(|d| d.key == key).map(RhsTab::Doc),
+            Some(("session", id)) => self.sessions.iter().position(|s| s.id == id).map(RhsTab::Session),
+            _ => None,
+        };
+        if let Some(t) = tab.filter(|t| self.rhs_tabs().contains(t)) {
+            self.select_tab(t);
+        }
     }
 
     /// Write the view to view.json when it changed (called every frame;
@@ -469,6 +520,10 @@ impl App {
         let selected = self.kanban_selected().map(|i| self.sessions[i].id.clone());
         self.tasks = self.db.load_tasks();
         self.members = self.db.load_members();
+        if self.focus_task.as_ref().is_some_and(|t| !self.tasks.contains_key(t)) {
+            self.focus_task = None;
+            self.input_mode = InputMode::Dispatch;
+        }
         self.projects = self.db.list_projects();
         self.phase_defaults = Phase::ALL
             .iter()
@@ -572,6 +627,161 @@ impl App {
         }
         let idx = self.kanban_col_sel[self.kanban_phase.index()].min(col.len() - 1);
         Some(col[idx])
+    }
+
+    /// How a session is doing, for cards, tabs and the panel.
+    pub(crate) fn status_of(&self, s: &Session) -> crate::agent_view::Status {
+        use crate::agent_view::Status;
+        let act = self.activity.get(&s.name);
+        if self.switching.contains_key(&s.name) {
+            Status::Starting
+        } else if act.is_some_and(|a| a.working) {
+            Status::Working
+        } else if act.is_some_and(|a| a.waiting) && !matches!(s.state, SessionState::Completed | SessionState::Failed) {
+            Status::Waiting
+        } else {
+            match s.state {
+                SessionState::Initializing => Status::Starting,
+                SessionState::Completed | SessionState::Failed => Status::Stopped,
+                _ => Status::Ready,
+            }
+        }
+    }
+
+    /// The card the panel is about: the focused task, else the selected card.
+    pub(crate) fn rhs_card(&self) -> Option<usize> {
+        self.focus_task.as_deref().and_then(|t| self.orchestrator_index(t)).or_else(|| self.kanban_selected())
+    }
+
+    /// Task id of the card the panel is about.
+    pub(crate) fn rhs_task_id(&self) -> Option<String> {
+        let i = self.rhs_card()?;
+        self.members.get(&self.sessions[i].id).map(|m| m.task_id.clone())
+    }
+
+    /// A task's sessions: the orchestrator, then workers oldest first.
+    pub(crate) fn task_sessions(&self, task_id: &str) -> Vec<usize> {
+        let mut v: Vec<(u8, u64, usize)> = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| {
+                let m = self.members.get(&s.id)?;
+                (m.task_id == task_id).then_some((u8::from(m.role != Role::Orchestrator), m.created_at, i))
+            })
+            .collect();
+        v.sort();
+        v.into_iter().map(|x| x.2).collect()
+    }
+
+    pub(crate) fn rhs_view(&self) -> RhsView {
+        self.rhs_task_id().and_then(|t| self.rhs_views.get(&t).cloned()).unwrap_or_default()
+    }
+
+    /// The panel's tabs: the task's sessions, then its documents.
+    pub(crate) fn rhs_tabs(&self) -> Vec<RhsTab> {
+        let Some(card) = self.rhs_card() else { return Vec::new() };
+        match self.rhs_task_id() {
+            Some(t) => self
+                .task_sessions(&t)
+                .into_iter()
+                .map(RhsTab::Session)
+                .chain((0..crate::docs::DOCS.len()).map(RhsTab::Doc))
+                .collect(),
+            None => vec![RhsTab::Session(card)],
+        }
+    }
+
+    /// The session whose conversation the panel shows and replies go to:
+    /// the chosen worker, else the orchestrator.
+    pub(crate) fn rhs_session(&self) -> Option<usize> {
+        let card = self.rhs_card()?;
+        let task = self.members.get(&self.sessions[card].id).map(|m| m.task_id.clone());
+        self.rhs_view()
+            .session
+            .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+            .filter(|&i| task.is_some() && self.members.get(&self.sessions[i].id).map(|m| m.task_id.clone()) == task)
+            .or(Some(card))
+    }
+
+    /// The tab shown in the board's panel.
+    pub(crate) fn active_tab(&self) -> Option<RhsTab> {
+        let v = self.rhs_view();
+        if v.on_doc && self.rhs_task_id().is_some() {
+            Some(RhsTab::Doc(v.doc.min(crate::docs::DOCS.len() - 1)))
+        } else {
+            self.rhs_session().map(RhsTab::Session)
+        }
+    }
+
+    pub(crate) fn select_tab(&mut self, tab: RhsTab) {
+        let Some(t) = self.rhs_task_id() else { return };
+        let sid = match tab {
+            RhsTab::Session(i) => self.sessions.get(i).map(|s| s.id.clone()),
+            RhsTab::Doc(_) => None,
+        };
+        let v = self.rhs_views.entry(t).or_default();
+        match tab {
+            RhsTab::Session(_) => {
+                if v.session != sid || v.on_doc {
+                    self.preview_scroll = 0;
+                }
+                v.session = sid;
+                v.on_doc = false;
+            }
+            RhsTab::Doc(d) => {
+                v.doc = d;
+                v.on_doc = true;
+            }
+        }
+    }
+
+    /// Show the next (+1) or previous (-1) tab of the panel.
+    pub(crate) fn cycle_tab(&mut self, delta: isize) {
+        let tabs = self.rhs_tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let cur = self.active_tab().and_then(|a| tabs.iter().position(|&t| t == a)).unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.select_tab(tabs[next]);
+    }
+
+    /// A task document's text, re-read when the file changes; None when
+    /// the file does not exist.
+    pub(crate) fn doc_text(&mut self, path: &std::path::Path) -> Option<String> {
+        let mtime = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if let Some((m, text)) = self.doc_cache.get(path) {
+            if *m == mtime {
+                return text.clone();
+            }
+        }
+        let text = std::fs::read_to_string(path).ok();
+        self.doc_cache.insert(path.to_path_buf(), (mtime, text.clone()));
+        text
+    }
+
+    /// Open the selected card in the full-screen focus view.
+    pub(crate) fn open_focus(&mut self) {
+        let Some(idx) = self.kanban_selected() else {
+            self.status_message = "Select a task to focus on".into();
+            return;
+        };
+        let Some(t) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else { return };
+        self.focus_task = Some(t);
+        self.input_mode = InputMode::RhsReply;
+        self.status_message.clear();
+    }
+
+    /// Back to the board, with the focused task's card selected (it may
+    /// have moved column meanwhile).
+    pub(crate) fn close_focus(&mut self) {
+        let Some(t) = self.focus_task.take() else { return };
+        if let Some(i) = self.orchestrator_index(&t) {
+            let id = self.sessions[i].id.clone();
+            self.follow_card(&id);
+        }
+        self.input_mode = InputMode::Dispatch;
     }
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
@@ -915,7 +1125,7 @@ impl App {
 
     /// The menu the selected Kanban task is waiting on, if any.
     pub(crate) fn selected_menu(&self) -> Option<&Vec<String>> {
-        let idx = self.kanban_selected()?;
+        let idx = self.rhs_session()?;
         self.activity.get(&self.sessions[idx].name).filter(|a| a.waiting).and_then(|a| a.menu.as_ref())
     }
 
@@ -939,7 +1149,7 @@ impl App {
         if self.selected_menu().is_none() {
             return false;
         }
-        let Some(idx) = self.kanban_selected() else { return false };
+        let Some(idx) = self.rhs_session() else { return false };
         let name = self.sessions[idx].name.clone();
         let ok = Command::new("tmux")
             .args(["send-keys", "-t", &name, key])
@@ -966,7 +1176,7 @@ impl App {
     }
 
     pub(crate) fn start_rhs_reply(&mut self) {
-        if let Some(idx) = self.kanban_selected() {
+        if let Some(idx) = self.rhs_session() {
             self.input_mode = InputMode::RhsReply;
             self.status_message.clear();
             // Start a stopped agent while the reply is being typed, so it is
@@ -980,6 +1190,9 @@ impl App {
     }
 
     pub(crate) fn cancel_rhs_reply(&mut self) {
+        if self.focus_task.is_some() {
+            self.close_focus();
+        }
         self.input_mode = InputMode::Dispatch;
         self.status_message.clear();
     }
@@ -988,7 +1201,7 @@ impl App {
     /// task changes, park the buffer under its owner and load the new
     /// task's draft. Called before every key and every frame.
     pub(crate) fn sync_rhs_draft(&mut self) {
-        let current = self.kanban_selected().map(|i| self.sessions[i].id.clone());
+        let current = self.rhs_session().map(|i| self.sessions[i].id.clone());
         swap_draft(&mut self.rhs_drafts, &mut self.rhs_owner, &mut self.rhs_input, &mut self.rhs_cursor, current);
     }
 
@@ -998,7 +1211,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let Some(idx) = self.kanban_selected() else {
+        let Some(idx) = self.rhs_session() else {
             self.status_message = "No task selected".into();
             return;
         };
@@ -1026,7 +1239,7 @@ impl App {
     /// for it (Claude Code's queue, pi/Codex on-screen queue, or replies
     /// still being delivered).
     pub(crate) fn selected_has_queue(&self) -> bool {
-        let Some(idx) = self.kanban_selected() else { return false };
+        let Some(idx) = self.rhs_session() else { return false };
         let s = &self.sessions[idx];
         let Some(act) = self.activity.get(&s.name) else { return false };
         if !act.working {
@@ -1040,7 +1253,7 @@ impl App {
     /// Esc in the reply box: with messages queued for a working agent,
     /// interrupt it so they go in now; otherwise leave the reply box.
     pub(crate) fn rhs_escape(&mut self) {
-        let Some(idx) = self.kanban_selected() else { return self.cancel_rhs_reply() };
+        let Some(idx) = self.rhs_session() else { return self.cancel_rhs_reply() };
         let sid = self.sessions[idx].id.clone();
         let just_interrupted = self
             .interrupted

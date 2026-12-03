@@ -25,6 +25,12 @@ pub struct ViewState {
     /// Selected list row: `session:<id>` or `<backend>:<id>`.
     #[serde(default)]
     pub row: Option<String>,
+    /// Task open in the focus view (task id).
+    #[serde(default)]
+    pub focus: Option<String>,
+    /// The selected task's panel tab: `session:<id>` or `doc:<key>`.
+    #[serde(default)]
+    pub tab: Option<String>,
 }
 
 pub fn file() -> std::path::PathBuf {
@@ -59,6 +65,8 @@ mod tests {
             phase: Some("plan".into()),
             task: Some("840ff29f".into()),
             row: None,
+            focus: Some("t1".into()),
+            tab: Some("doc:plan".into()),
         };
         save_to(&f, &v);
         assert_eq!(load_from(&f), v);
