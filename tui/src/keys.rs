@@ -366,10 +366,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.start_new_project();
                 return false;
             }
-            KeyCode::Char('R') => {
-                app.start_rhs_reply();
-                return false;
-            }
             KeyCode::Char('[') => {
                 app.resize_kanban_rhs(4);
                 return false;

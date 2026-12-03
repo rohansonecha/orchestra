@@ -45,7 +45,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                 &[
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
                     ("enter", "open selected task full-screen"),
-                    ("click RHS / R", "reply to selected task inline (1–9 answers its question)"),
+                    ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "override model for selected task"),
                     ("M / ctrl+m", "set default model for focused phase"),
@@ -453,7 +453,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             Some(if app.input_mode == InputMode::RhsReply {
                 "Needs input: ↑↓ and Enter, or a number, to choose".into()
             } else {
-                "Needs input: click here (or press R) to answer with ↑↓ Enter or a number · Enter opens the session".into()
+                "Needs input: click here to answer with ↑↓ Enter or a number · Enter opens the session".into()
             })
         } else {
             None
