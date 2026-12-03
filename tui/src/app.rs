@@ -592,7 +592,7 @@ impl App {
 
     /// Reload tasks and members from the db, keeping the selected card
     /// selected even if its task changed column outside the TUI. While the
-    /// prompt bar holds text the column does not change (a new prompt goes to
+    /// bottom prompt bar has focus and holds text the column does not change (a new prompt goes to
     /// the column on screen); the follow waits until the bar is empty.
     pub(crate) fn reload_tasks(&mut self) {
         let selected = self
@@ -604,7 +604,9 @@ impl App {
         let Some(id) = selected else { return };
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
         match self.board_position(i) {
-            Some((phase, _)) if phase != self.kanban_phase && !self.input.is_empty() => {
+            Some((phase, _)) if phase != self.kanban_phase
+                    && self.input_mode == InputMode::Dispatch
+                    && !self.input.is_empty() => {
                 self.follow_pending = Some(id);
             }
             Some(_) => self.select_on_board(i),
@@ -998,6 +1000,11 @@ impl App {
     }
 
     pub(crate) fn start_rhs_reply(&mut self) {
+        if let Some(id) = self.follow_pending.take() {
+            if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
+                self.select_on_board(i);
+            }
+        }
         if let Some(idx) = self.kanban_selected() {
             self.input_mode = InputMode::RhsReply;
             self.status_message.clear();
@@ -3129,6 +3136,19 @@ mod tests {
         app.input.clear();
         app.reload_tasks();
         assert_eq!(app.kanban_phase, Phase::Plan);
+    }
+
+    #[test]
+    fn reply_box_focus_follows_at_once() {
+        let (mut app, ids) = board_app();
+        select_in_plan(&mut app, 1);
+        app.input = "half a prompt".into();
+        app.input_mode = InputMode::RhsReply;
+        app.db.move_phase(&ids[1], Phase::Plan, Phase::Implementation, None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_phase, Phase::Implementation);
+        assert_eq!(selected_name(&app), "b");
+        assert!(app.follow_pending.is_none());
     }
 
     #[test]
