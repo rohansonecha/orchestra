@@ -383,7 +383,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                 let s = &app.sessions[i];
                 let t = app.task_of(s);
                 let ts = app.activity.get(&s.name).and_then(|a| a.last_active).unwrap_or(s.last_activity);
-                kanban_view::TaskCard {
+                let mut card = kanban_view::TaskCard {
                     title: s.display_title(),
                     status: status_for(s),
                     model: s.tag(),
@@ -408,7 +408,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     subtasks: t
                         .map(|r| app.tasks.values().filter(|c| c.parent_id.as_deref() == Some(r.id.as_str())).count())
                         .unwrap_or(0),
-                }
+                };
+                // The card's glyph is the whole task's: busy while any
+                // worker is, asking while any session asks.
+                card.status = kanban_view::task_status(card.status, &card.workers);
+                card
             })
             .collect();
         kanban_view::Column {

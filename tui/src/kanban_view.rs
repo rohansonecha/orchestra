@@ -35,6 +35,19 @@ pub struct TaskCard {
     pub subtasks: usize,
 }
 
+/// A task's status from its orchestrator's and its workers': needs input
+/// if any session asks, working if any works, else the orchestrator's.
+pub fn task_status(own: Status, workers: &[(String, Status)]) -> Status {
+    let any = |st: Status| own == st || workers.iter().any(|(_, w)| *w == st);
+    if any(Status::Waiting) {
+        Status::Waiting
+    } else if any(Status::Working) {
+        Status::Working
+    } else {
+        own
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Column {
     pub phase: Phase,
@@ -1823,5 +1836,15 @@ mod tests {
         add_queued(&mut lines, vec!["also check the tests".into(), "first".into(), "new one".into(), "new one".into()]);
         let q: Vec<&str> = lines.iter().filter(|l| l.kind == PreviewKind::Queued).map(|l| l.text.as_str()).collect();
         assert_eq!(q, vec!["also check  the tests", "new one"]);
+    }
+
+    #[test]
+    fn a_working_worker_makes_the_card_working() {
+        let w = |st| vec![("implementer".to_string(), st)];
+        assert_eq!(task_status(Status::Ready, &w(Status::Working)), Status::Working);
+        assert_eq!(task_status(Status::Stopped, &w(Status::Working)), Status::Working);
+        assert_eq!(task_status(Status::Working, &w(Status::Waiting)), Status::Waiting);
+        assert_eq!(task_status(Status::Ready, &w(Status::Stopped)), Status::Ready);
+        assert_eq!(task_status(Status::Starting, &[]), Status::Starting);
     }
 }
