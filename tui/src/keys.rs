@@ -76,6 +76,9 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
         }
         KeyCode::PageUp => app.preview_scroll = app.preview_scroll.saturating_add(8),
         KeyCode::PageDown => app.preview_scroll = app.preview_scroll.saturating_sub(8),
+        // A digit in an empty reply box picks that option in the menu the
+        // task is waiting on.
+        KeyCode::Char(c @ '1'..='9') if app.rhs_input.is_empty() && app.selected_menu().is_some() => app.answer_menu(c),
         _ => {
             if line_edit::apply(&mut app.rhs_input, &mut app.rhs_cursor, key) == line_edit::Edit::NotHandled {
                 match key.code {
@@ -341,6 +344,10 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
             }
             KeyCode::Char('P') => {
                 app.start_new_project();
+                return false;
+            }
+            KeyCode::Char('R') => {
+                app.start_rhs_reply();
                 return false;
             }
             KeyCode::Char('[') => {

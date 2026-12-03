@@ -45,7 +45,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                 &[
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
                     ("enter", "open selected task full-screen"),
-                    ("click RHS", "reply to selected task inline"),
+                    ("click RHS / R", "reply to selected task inline (1–9 answers its question)"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "override model for selected task"),
                     ("M / ctrl+m", "set default model for focused phase"),
@@ -444,7 +444,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else if status == Status::Starting {
             Some("Starting…".into())
         } else if status == Status::Waiting {
-            Some("Needs input: press Enter to answer".into())
+            Some(if app.input_mode == InputMode::RhsReply {
+                "Needs input: press a number to choose".into()
+            } else {
+                "Needs input: press R, then a number to choose · Enter opens the session".into()
+            })
         } else {
             None
         };
@@ -455,6 +459,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             status_label,
             tick,
             lines,
+            menu: if status == Status::Waiting { app.selected_menu().cloned() } else { None },
         }
     });
 
@@ -475,7 +480,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if app.input_mode == InputMode::NewProject {
         "new project — enter to create · esc to cancel".into()
     } else if app.input_mode == InputMode::RhsReply {
-        "replying to task — enter to send · esc back to board".into()
+        if app.selected_menu().is_some() {
+            "answering — 1–9 to choose · enter opens the session · esc back to board".into()
+        } else {
+            "replying to task — enter to send · esc back to board".into()
+        }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {

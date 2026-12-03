@@ -61,6 +61,8 @@ pub struct TaskPreview {
     /// Animation tick (increments ~4×/sec) for the spinner.
     pub tick: u64,
     pub lines: Vec<PreviewLine>,
+    /// While the task needs input: the menu its agent is showing.
+    pub menu: Option<Vec<String>>,
 }
 
 pub struct KanbanViewModel {
@@ -493,6 +495,24 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
                 Span::styled(" ◆ ", Style::default().fg(title_color()).add_modifier(Modifier::BOLD)),
                 Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(title_color())),
             ]));
+            if let Some(menu) = &prev.menu {
+                rendered.push(Line::from(""));
+                for l in menu {
+                    let style = if l.trim_start().starts_with('❯') {
+                        Style::default().fg(title_color()).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(text())
+                    };
+                    let chars: Vec<char> = l.chars().collect();
+                    let w = inner_w.saturating_sub(1).max(1);
+                    for chunk in chars.chunks(w) {
+                        rendered.push(Line::from(Span::styled(format!(" {}", chunk.iter().collect::<String>()), style)));
+                    }
+                    if chars.is_empty() {
+                        rendered.push(Line::from(""));
+                    }
+                }
+            }
         }
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
@@ -979,6 +999,7 @@ mod tests {
             rhs_pct: 40,
             dragging_divider: false,
             preview: Some(TaskPreview {
+                menu: None,
                 title: "Fix auth race".into(),
                 meta: "default · Plan · pi (gemini-4-neon)".into(),
                 status: Status::Working,
@@ -1019,6 +1040,29 @@ mod tests {
     fn wrap_text_handles_long_words_and_lines() {
         let lines = wrap_text("hello world foo bar", 10);
         assert_eq!(lines, vec!["hello", "world foo", "bar"]);
+    }
+
+    #[test]
+    fn waiting_task_shows_its_menu_in_the_preview() {
+        let mut vm = sample_vm();
+        let prev = vm.preview.as_mut().unwrap();
+        prev.status = Status::Waiting;
+        prev.status_label = Some("Needs input: press a number to choose".into());
+        prev.menu = Some(vec![
+            "How should a spawned task get context?".into(),
+            "❯ 1. Prompt + parent link (Recommended)".into(),
+            "  2. Link only".into(),
+            "Enter to select · Esc to cancel".into(),
+        ]);
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        let _ = render(&mut buf, area, &vm);
+        let screen: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+            .collect();
+        for want in ["Needs input: press a number", "How should a spawned task", "❯ 1. Prompt + parent link", "2. Link only"] {
+            assert!(screen.contains(want), "missing {want:?} in:\n{screen}");
+        }
     }
 
     #[test]

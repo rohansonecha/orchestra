@@ -85,6 +85,8 @@ pub(crate) struct Activity {
     pub(crate) working: bool,
     /// Stopped on a question or permission prompt.
     pub(crate) waiting: bool,
+    /// While waiting: the menu the agent is showing, read from its pane.
+    pub(crate) menu: Option<Vec<String>>,
     pub(crate) looping: bool,
     pub(crate) summary: Option<String>,
     pub(crate) last_active: Option<u64>,
@@ -761,6 +763,37 @@ impl App {
         });
     }
 
+    /// The menu the selected Kanban task is waiting on, if any.
+    pub(crate) fn selected_menu(&self) -> Option<&Vec<String>> {
+        let idx = self.kanban_selected()?;
+        self.activity.get(&self.sessions[idx].name).filter(|a| a.waiting).and_then(|a| a.menu.as_ref())
+    }
+
+    /// Pick option `n` in the selected task's menu by sending its number
+    /// key, without opening the session.
+    pub(crate) fn answer_menu(&mut self, n: char) {
+        let Some(menu) = self.selected_menu() else { return };
+        if !menu_has_option(menu, n) {
+            self.status_message = format!("No option {n}");
+            return;
+        }
+        let Some(idx) = self.kanban_selected() else { return };
+        let name = self.sessions[idx].name.clone();
+        let ok = Command::new("tmux")
+            .args(["send-keys", "-t", &name, &n.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        self.status_message = if ok { format!("Chose {n}") } else { format!("Could not send {n} to {name}") };
+        // Re-read the pane shortly, so the next question (or the agent
+        // resuming) shows without waiting for the regular scan.
+        if let Some(a) = self.activity.get_mut(&name) {
+            a.menu = None;
+        }
+        self.activity_scanned = Instant::now().checked_sub(std::time::Duration::from_millis(1200));
+    }
+
     pub(crate) fn start_rhs_reply(&mut self) {
         if self.kanban_selected().is_some() {
             self.input_mode = InputMode::RhsReply;
@@ -1037,6 +1070,7 @@ impl App {
             let state = if live.contains_key(&name) { pane_state(&name) } else { PaneState::Idle };
             let working = state == PaneState::Working;
             let waiting = state == PaneState::Waiting;
+            let menu = if waiting { pane_capture(&name, 60).and_then(|t| extract_menu(&t)) } else { None };
             let (summary, last_active) = match &path {
                 Some(p) => (
                     self.summary_for(backend, p),
@@ -1053,7 +1087,7 @@ impl App {
             if working || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
                 self.last_used.insert(name.clone(), Instant::now());
             }
-            self.activity.insert(name, Activity { working, waiting, looping, summary, last_active });
+            self.activity.insert(name, Activity { working, waiting, menu, looping, summary, last_active });
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
@@ -2267,12 +2301,51 @@ pub(crate) enum PaneState {
 }
 
 pub(crate) fn pane_state(name: &str) -> PaneState {
+    pane_capture(name, 12).map(|t| classify_pane(&t)).unwrap_or(PaneState::Idle)
+}
+
+/// The visible pane plus `back` lines of scrollback.
+pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
     let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-t", name, "-S", "-12"])
+        .args(["capture-pane", "-p", "-t", name, "-S", &format!("-{back}")])
         .stderr(std::process::Stdio::null())
-        .output();
-    let Ok(out) = out else { return PaneState::Idle };
-    classify_pane(&String::from_utf8_lossy(&out.stdout))
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The question or permission menu at the bottom of a pane: from the rule
+/// above the live `❯ N.` cursor down to the key hint. None if no menu.
+pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let is_cursor = |l: &str| {
+        let t = l.trim_start();
+        t.strip_prefix('❯').map(str::trim_start).is_some_and(|r| {
+            let digits: String = r.chars().take_while(char::is_ascii_digit).collect();
+            !digits.is_empty() && r[digits.len()..].starts_with('.')
+        })
+    };
+    let cur = lines.iter().rposition(|l| is_cursor(l))?;
+    let is_rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
+    };
+    let start = lines[..cur].iter().rposition(|l| is_rule(l)).map(|i| i + 1).unwrap_or(cur.saturating_sub(15));
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let menu: Vec<String> = lines[start..=end.max(cur)]
+        .iter()
+        .map(|l| l.trim_end().to_string())
+        .skip_while(|l| l.trim().is_empty())
+        .collect();
+    (!menu.is_empty()).then_some(menu)
+}
+
+/// Whether a menu has an option numbered `n` ("❯ 1." or "  2.").
+pub(crate) fn menu_has_option(menu: &[String], n: char) -> bool {
+    menu.iter().any(|l| {
+        let t = l.trim_start().trim_start_matches('❯').trim_start();
+        t.starts_with(n) && t[n.len_utf8()..].starts_with('.')
+    })
 }
 
 pub(crate) fn classify_pane(text: &str) -> PaneState {
@@ -2479,6 +2552,17 @@ mod pane_state_tests {
     fn prompt_words_higher_up_are_not_waiting() {
         let pane = "Enter to select · Esc to cancel\nsome output\nmore\n❯ \n───\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
         assert_eq!(classify_pane(pane), PaneState::Idle);
+    }
+
+    #[test]
+    fn menu_is_read_from_the_rule_above_the_cursor() {
+        let pane = "old\n❯ 1. stale\n──────────────\n  ⎿  Allowed by auto mode\n────────────────────\n←  ☒ A  ☐ B  ✔ Submit  →\nHow should it work?\n❯ 1. Prompt (Recommended)\n     detail\n  2. Link only\n──────────────\n  3. Chat about this\n\nEnter to select · Esc to cancel\n\n";
+        let m = super::extract_menu(pane).unwrap();
+        assert_eq!(m.first().unwrap(), "←  ☒ A  ☐ B  ✔ Submit  →");
+        assert_eq!(m.last().unwrap(), "Enter to select · Esc to cancel");
+        assert!(super::menu_has_option(&m, '3'));
+        assert!(!super::menu_has_option(&m, '4'));
+        assert!(super::extract_menu("no menu here\n❯ \n").is_none());
     }
 
     #[test]
