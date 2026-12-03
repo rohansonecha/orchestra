@@ -25,7 +25,8 @@ pub struct TaskCard {
     pub title: String,
     pub status: Status,
     pub model: String,
-    pub model_override: bool,
+    /// Roles of the task's worker sessions, e.g. ["implementer"].
+    pub workers: Vec<String>,
     pub project: String,
     pub age: String,
     /// Title of the parent task, for sub-tasks.
@@ -435,7 +436,6 @@ fn render_column(
         }
 
         if y < area.bottom() {
-            let override_mark = if card.model_override { "*" } else { "" };
             let proj_part = if vm.active_project.is_none() {
                 format!("{} · ", card.project)
             } else {
@@ -446,7 +446,8 @@ fn render_column(
                 1 => " · 1 sub-task".to_string(),
                 n => format!(" · {n} sub-tasks"),
             };
-            let sub = format!("   {proj_part}{}{override_mark} · {}{kids}", card.model, card.age);
+            let workers = card.workers.iter().map(|r| format!(" · {r}")).collect::<String>();
+            let sub = format!("   {proj_part}{} · {}{kids}{workers}", card.model, card.age);
             let line2 = Line::from(Span::styled(fit(&sub, w), Style::default().fg(grey()).bg(bg)))
                 .style(Style::default().bg(bg));
             Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -1176,7 +1177,7 @@ mod tests {
                         title: "Fix auth race".into(),
                         status: Status::Working,
                         model: "pi · gemini-4-neon".into(),
-                        model_override: false,
+                        workers: vec!["implementer".into()],
                         project: "default".into(),
                         age: "2m".into(),
                         parent: Some("Open tickets".into()),
@@ -1227,6 +1228,20 @@ mod tests {
         assert_eq!(layout.cards[0].1, Phase::Plan);
         assert_eq!(layout.cards[0].2, 0);
         assert!(layout.rhs_area.width >= 20);
+    }
+
+    #[test]
+    fn card_shows_worker_roles() {
+        let mut vm = sample_vm();
+        vm.columns[Phase::Plan.index()].cards[0].model = "pi".into();
+        let area = Rect::new(0, 0, 400, 30);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("· implementer"), "{text}");
     }
 
     #[test]

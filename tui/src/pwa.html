@@ -314,7 +314,7 @@ function renderBoard() {
         <div class="card-title">${esc(c.title)}</div>
       </div>
       <div class="card-meta">
-        <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)}${c.model_override ? '*' : ''} · ${esc(c.age)}</span>
+        <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${esc(c.age)}</span>
         <span class="card-actions">
           ${idx > 0 ? `<button class="mini-btn mv" data-id="${esc(c.id)}" data-to="${PHASES[idx-1].id}">←</button>` : ''}
           ${idx < PHASES.length - 1 ? `<button class="mini-btn mv" data-id="${esc(c.id)}" data-to="${PHASES[idx+1].id}">→</button>` : ''}
@@ -355,7 +355,7 @@ async function loadMessages(id, scrollToBottom) {
   if (!r.ok) return;
   const d = await r.json();
   document.getElementById('detailTitle').textContent = d.title;
-  document.getElementById('detailModel').textContent = d.model + (d.model_override ? '*' : '');
+  document.getElementById('detailModel').textContent = d.model;
 
   const phSel = document.getElementById('detailPhase');
   phSel.innerHTML = PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join('');

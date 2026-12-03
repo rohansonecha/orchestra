@@ -77,6 +77,7 @@ mod serve;
 mod session;
 mod spawn;
 mod switch;
+mod task;
 mod teleport;
 mod view_state;
 mod worktree;

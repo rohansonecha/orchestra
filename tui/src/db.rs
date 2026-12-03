@@ -5,38 +5,136 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::classify::IngestKind;
 use crate::paths;
 use crate::session::{self, Phase};
 use crate::switch::Target;
+use crate::task::Role;
+
+/// Current database layout. Version 1 keyed tasks by session id; version 2
+/// gives each task its own id and records each session's role in it.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// Version 2 task tables. Every statement is idempotent.
+const V2_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS tasks (
+    id           TEXT PRIMARY KEY,
+    project      TEXT NOT NULL REFERENCES projects(name),
+    kind         TEXT NOT NULL DEFAULT 'feature',
+    phase        TEXT NOT NULL,
+    created_at   INTEGER NOT NULL,
+    updated_at   INTEGER NOT NULL,
+    parent_id    TEXT,
+    spawned_from TEXT
+);
+CREATE TABLE IF NOT EXISTS task_sessions (
+    session_id TEXT PRIMARY KEY,
+    task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    role       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_orchestrator_per_task
+    ON task_sessions(task_id) WHERE role = 'orchestrator';
+CREATE TABLE IF NOT EXISTS phase_transitions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    from_phase TEXT,
+    to_phase   TEXT NOT NULL,
+    model      TEXT,
+    created_at INTEGER NOT NULL
+);
+";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskRecord {
-    pub session_id: String,
+    pub id: String,
     pub project: String,
     pub kind: IngestKind,
     pub phase: Phase,
-    pub model_override: bool,
     pub created_at: u64,
     pub updated_at: u64,
-    /// Parent task (session id) when this task is a sub-task.
+    /// Parent task id when this task is a sub-task.
     pub parent_id: Option<String>,
-    /// Session this task was spawned from, for sub-tasks and standalone
-    /// follow-ups alike.
+    /// Session id this task was spawned from (sub-tasks and follow-ups).
     pub spawned_from: Option<String>,
 }
 
-#[cfg(test)]
+/// A session's place in a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub session_id: String,
+    pub task_id: String,
+    pub role: Role,
+    pub created_at: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhaseTransition {
-    pub session_id: String,
+    pub task_id: String,
     pub from_phase: Option<Phase>,
     pub to_phase: Phase,
     pub model: Option<String>,
     pub created_at: u64,
+}
+
+const TASK_COLUMNS: &str = "id, project, kind, phase, created_at, updated_at, parent_id, spawned_from";
+
+fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
+    let kind_str: String = r.get(2)?;
+    let phase_str: String = r.get(3)?;
+    Ok(TaskRecord {
+        id: r.get(0)?,
+        project: r.get(1)?,
+        kind: IngestKind::parse(&kind_str).unwrap_or(IngestKind::Feature),
+        phase: Phase::parse(&phase_str).unwrap_or(Phase::Plan),
+        created_at: r.get::<_, i64>(4)? as u64,
+        updated_at: r.get::<_, i64>(5)? as u64,
+        parent_id: r.get(6)?,
+        spawned_from: r.get(7)?,
+    })
+}
+
+fn member_from_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
+    let role: String = r.get(2)?;
+    Ok(Member {
+        session_id: r.get(0)?,
+        task_id: r.get(1)?,
+        // Orchestra only writes valid roles; an unknown one still loads.
+        role: Role::parse(&role).unwrap_or(Role::Implementer),
+        created_at: r.get::<_, i64>(3)? as u64,
+    })
+}
+
+/// Move a version 1 database (tasks keyed by session id) to version 2.
+/// Every existing task keeps id = its session id, and that session becomes
+/// its orchestrator.
+fn migrate_v1(tx: &Transaction) -> rusqlite::Result<()> {
+    // Older version 1 databases lack these columns; the error when one
+    // already exists is expected.
+    let _ = tx.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'", []);
+    let _ = tx.execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
+    let _ = tx.execute("ALTER TABLE tasks ADD COLUMN spawned_from TEXT", []);
+    tx.execute_batch(
+        "UPDATE tasks SET phase = 'investigate' WHERE kind IN ('bug', 'qq') AND phase = 'plan';
+         ALTER TABLE tasks RENAME TO tasks_v1;
+         ALTER TABLE phase_transitions RENAME TO phase_transitions_v1;",
+    )?;
+    tx.execute_batch(V2_TABLES)?;
+    tx.execute_batch(
+        "INSERT INTO tasks (id, project, kind, phase, created_at, updated_at, parent_id, spawned_from)
+             SELECT session_id, project, kind, phase, created_at, updated_at, parent_id, spawned_from FROM tasks_v1;
+         INSERT INTO task_sessions (session_id, task_id, role, created_at)
+             SELECT session_id, session_id, 'orchestrator', created_at FROM tasks_v1;
+         INSERT INTO phase_transitions (id, task_id, from_phase, to_phase, model, created_at)
+             SELECT id, session_id, from_phase, to_phase, model, created_at FROM phase_transitions_v1
+             WHERE session_id IN (SELECT session_id FROM tasks_v1);
+         DROP TABLE phase_transitions_v1;
+         DROP TABLE tasks_v1;",
+    )
 }
 
 pub struct Db {
@@ -53,42 +151,28 @@ impl Db {
 
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
-        let db = Self { conn };
-        db.init()?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let mut db = Self { conn };
+        db.init(Some(path))?;
         Ok(db)
     }
 
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let db = Self { conn };
-        db.init()?;
+        let mut db = Self { conn };
+        db.init(None)?;
         Ok(db)
     }
 
-    fn init(&self) -> rusqlite::Result<()> {
+    /// Create tables and migrate an older layout. `path` is the database
+    /// file, used to write `<path>.v1-backup` before a version 1 migration.
+    fn init(&mut self, path: Option<&Path>) -> rusqlite::Result<()> {
         self.conn.execute_batch(
-            "PRAGMA foreign_keys = ON;
+            "PRAGMA foreign_keys = OFF;
              PRAGMA journal_mode = WAL;
              CREATE TABLE IF NOT EXISTS projects (
                  name       TEXT PRIMARY KEY,
                  created_at INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS tasks (
-                 session_id     TEXT PRIMARY KEY,
-                 project        TEXT NOT NULL REFERENCES projects(name),
-                 kind           TEXT NOT NULL DEFAULT 'feature',
-                 phase          TEXT NOT NULL,
-                 model_override INTEGER NOT NULL DEFAULT 0,
-                 created_at     INTEGER NOT NULL,
-                 updated_at     INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS phase_transitions (
-                 id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                 session_id  TEXT NOT NULL REFERENCES tasks(session_id) ON DELETE CASCADE,
-                 from_phase  TEXT,
-                 to_phase    TEXT NOT NULL,
-                 model       TEXT,
-                 created_at  INTEGER NOT NULL
              );
              CREATE TABLE IF NOT EXISTS phase_defaults (
                  phase       TEXT PRIMARY KEY,
@@ -96,21 +180,50 @@ impl Db {
                  updated_at  INTEGER NOT NULL
              );",
         )?;
-        // Backwards-compatible migration for DBs created before `kind` existed
-        // or before `investigate` became its own Kanban column.
-        let _ = self.conn.execute(
-            "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'",
-            [],
-        );
-        // Columns added for spawned follow-ups and sub-tasks (#13).
-        let _ = self.conn.execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
-        let _ = self.conn.execute("ALTER TABLE tasks ADD COLUMN spawned_from TEXT", []);
-        let _ = self.conn.execute(
-            "UPDATE tasks SET phase = 'investigate' WHERE kind IN ('bug', 'qq') AND phase = 'plan'",
-            [],
-        );
+        let v1 = self.user_version()? < SCHEMA_VERSION && self.has_column("tasks", "session_id")?;
+        if v1 {
+            if let Some(p) = path {
+                // Another process may have written the backup already.
+                let backup = format!("{}.v1-backup", p.display());
+                let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
+            }
+        }
+        {
+            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if version < SCHEMA_VERSION {
+                let has_v1: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'session_id'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if has_v1 > 0 {
+                    migrate_v1(&tx)?;
+                } else {
+                    tx.execute_batch(V2_TABLES)?;
+                }
+                tx.execute_batch("PRAGMA user_version = 2")?;
+            }
+            tx.commit()?;
+        }
+        self.conn.execute_batch(V2_TABLES)?;
+        self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
         Ok(())
+    }
+
+    /// `PRAGMA user_version`: the schema version this file was written with.
+    pub fn user_version(&self) -> rusqlite::Result<i64> {
+        self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+    }
+
+    fn has_column(&self, table: &str, column: &str) -> rusqlite::Result<bool> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |r| r.get(0),
+        )?;
+        Ok(n > 0)
     }
 
     pub fn ensure_project(&self, name: &str) -> rusqlite::Result<String> {
@@ -143,41 +256,122 @@ impl Db {
         if rows.is_empty() { vec!["default".into()] } else { rows }
     }
 
-    /// Load all tasks indexed by `session_id`.
+    /// All tasks, keyed by task id.
     pub fn load_tasks(&self) -> HashMap<String, TaskRecord> {
         let mut out = HashMap::new();
-        let Ok(mut stmt) = self.conn.prepare(
-            "SELECT session_id, project, kind, phase, model_override, created_at, updated_at, parent_id, spawned_from FROM tasks",
-        ) else {
+        let Ok(mut stmt) = self.conn.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks")) else {
             return out;
         };
-        let Ok(rows) = stmt.query_map([], |r| {
-            let kind_str: String = r.get(2)?;
-            let phase_str: String = r.get(3)?;
-            Ok(TaskRecord {
-                session_id: r.get(0)?,
-                project: r.get(1)?,
-                kind: IngestKind::parse(&kind_str).unwrap_or(IngestKind::Feature),
-                phase: Phase::parse(&phase_str).unwrap_or(Phase::Plan),
-                model_override: r.get::<_, i64>(4)? != 0,
-                created_at: r.get::<_, i64>(5)? as u64,
-                updated_at: r.get::<_, i64>(6)? as u64,
-                parent_id: r.get(7)?,
-                spawned_from: r.get(8)?,
-            })
-        }) else {
+        let Ok(rows) = stmt.query_map([], task_from_row) else {
             return out;
         };
         for rec in rows.flatten() {
-            out.insert(rec.session_id.clone(), rec);
+            out.insert(rec.id.clone(), rec);
         }
         out
     }
 
-    /// Create a task record and log its initial phase transition atomically.
+    /// The task with exactly this id.
+    pub fn task(&self, id: &str) -> Option<TaskRecord> {
+        self.conn
+            .query_row(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"), params![id], task_from_row)
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// The task with this id, else the only task whose id starts with `key`
+    /// when `key` has at least 8 characters.
+    pub fn find_task(&self, key: &str) -> Option<TaskRecord> {
+        if let Some(t) = self.task(key) {
+            return Some(t);
+        }
+        if key.len() < 8 {
+            return None;
+        }
+        let mut matches: Vec<TaskRecord> =
+            self.load_tasks().into_values().filter(|t| t.id.starts_with(key)).collect();
+        if matches.len() == 1 { matches.pop() } else { None }
+    }
+
+    /// Every session's task and role, keyed by session id.
+    pub fn load_members(&self) -> HashMap<String, Member> {
+        let mut out = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare("SELECT session_id, task_id, role, created_at FROM task_sessions") else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], member_from_row) else {
+            return out;
+        };
+        for m in rows.flatten() {
+            out.insert(m.session_id.clone(), m);
+        }
+        out
+    }
+
+    /// The sessions of one task, oldest first.
+    pub fn members_of(&self, task_id: &str) -> Vec<Member> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT session_id, task_id, role, created_at FROM task_sessions
+             WHERE task_id = ?1 ORDER BY created_at ASC, session_id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![task_id], member_from_row)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Session id of the task's orchestrator.
+    pub fn orchestrator_of(&self, task_id: &str) -> Option<String> {
+        self.conn
+            .query_row(
+                "SELECT session_id FROM task_sessions WHERE task_id = ?1 AND role = 'orchestrator'",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// The task a session belongs to, and its role in it.
+    pub fn task_for_session(&self, session_id: &str) -> Option<(TaskRecord, Role)> {
+        let m = self
+            .conn
+            .query_row(
+                "SELECT session_id, task_id, role, created_at FROM task_sessions WHERE session_id = ?1",
+                params![session_id],
+                member_from_row,
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some((self.task(&m.task_id)?, m.role))
+    }
+
+    /// Add a session to a task. A second orchestrator is refused by the
+    /// `one_orchestrator_per_task` index.
+    pub fn add_member(&self, task_id: &str, session_id: &str, role: Role) -> rusqlite::Result<()> {
+        let now = session::unix_now() as i64;
+        self.conn.execute(
+            "INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![session_id, task_id, role.as_str(), now],
+        )?;
+        Ok(())
+    }
+
+    /// Take a session out of its task.
+    pub fn remove_member(&self, session_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM task_sessions WHERE session_id = ?1", params![session_id])?;
+        Ok(())
+    }
+
+    /// Create a task with a new id, its orchestrator and its first phase
+    /// transition, in one transaction.
     pub fn create_task(
         &mut self,
-        session_id: &str,
+        orchestrator_session: &str,
         project: &str,
         kind: IngestKind,
         phase: Phase,
@@ -185,24 +379,27 @@ impl Db {
     ) -> rusqlite::Result<TaskRecord> {
         let proj = self.ensure_project(project)?;
         let now = session::unix_now() as i64;
+        let id = uuid::Uuid::now_v7().to_string();
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT OR REPLACE INTO tasks (session_id, project, kind, phase, model_override, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?5)",
-            params![session_id, proj, kind.as_str(), phase.as_str(), now],
+            "INSERT INTO tasks (id, project, kind, phase, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, proj, kind.as_str(), phase.as_str(), now],
         )?;
         tx.execute(
-            "INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at)
+            "INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES (?1, ?2, 'orchestrator', ?3)",
+            params![orchestrator_session, id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO phase_transitions (task_id, from_phase, to_phase, model, created_at)
              VALUES (?1, NULL, ?2, ?3, ?4)",
-            params![session_id, phase.as_str(), model, now],
+            params![id, phase.as_str(), model, now],
         )?;
         tx.commit()?;
         Ok(TaskRecord {
-            session_id: session_id.to_string(),
+            id,
             project: proj,
             kind,
             phase,
-            model_override: false,
             created_at: now as u64,
             updated_at: now as u64,
             parent_id: None,
@@ -213,7 +410,7 @@ impl Db {
     /// Transition a task to `to_phase` atomically, appending to `phase_transitions`.
     pub fn move_phase(
         &mut self,
-        session_id: &str,
+        task_id: &str,
         from_phase: Phase,
         to_phase: Phase,
         model: Option<&str>,
@@ -221,50 +418,42 @@ impl Db {
         let now = session::unix_now() as i64;
         let tx = self.conn.transaction()?;
         tx.execute(
-            "UPDATE tasks SET phase = ?1, updated_at = ?2 WHERE session_id = ?3",
-            params![to_phase.as_str(), now, session_id],
+            "UPDATE tasks SET phase = ?1, updated_at = ?2 WHERE id = ?3",
+            params![to_phase.as_str(), now, task_id],
         )?;
         tx.execute(
-            "INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at)
+            "INSERT INTO phase_transitions (task_id, from_phase, to_phase, model, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![session_id, from_phase.as_str(), to_phase.as_str(), model, now],
+            params![task_id, from_phase.as_str(), to_phase.as_str(), model, now],
         )?;
         tx.commit()?;
         Ok(())
     }
 
     /// Move a task to another project (creating the project if needed).
-    pub fn move_project(&self, session_id: &str, project: &str) -> rusqlite::Result<String> {
+    pub fn move_project(&self, task_id: &str, project: &str) -> rusqlite::Result<String> {
         let proj = self.ensure_project(project)?;
         let now = session::unix_now() as i64;
         self.conn.execute(
-            "UPDATE tasks SET project = ?1, updated_at = ?2 WHERE session_id = ?3",
-            params![proj, now, session_id],
+            "UPDATE tasks SET project = ?1, updated_at = ?2 WHERE id = ?3",
+            params![proj, now, task_id],
         )?;
         Ok(proj)
     }
 
-    pub fn set_model_override(&self, session_id: &str, overrode: bool) -> rusqlite::Result<()> {
-        let now = session::unix_now() as i64;
+    /// Record where a task came from: its parent task (sub-tasks only) and
+    /// the session it was spawned from.
+    pub fn set_lineage(&self, task_id: &str, parent_id: Option<&str>, spawned_from: Option<&str>) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE tasks SET model_override = ?1, updated_at = ?2 WHERE session_id = ?3",
-            params![if overrode { 1i64 } else { 0i64 }, now, session_id],
+            "UPDATE tasks SET parent_id = ?1, spawned_from = ?2 WHERE id = ?3",
+            params![parent_id, spawned_from, task_id],
         )?;
         Ok(())
     }
 
-    /// Record where a task came from: its parent (sub-tasks only) and the
-    /// session it was spawned from.
-    pub fn set_lineage(&self, session_id: &str, parent_id: Option<&str>, spawned_from: Option<&str>) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "UPDATE tasks SET parent_id = ?1, spawned_from = ?2 WHERE session_id = ?3",
-            params![parent_id, spawned_from, session_id],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_task(&self, session_id: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM tasks WHERE session_id = ?1", params![session_id])?;
+    /// Delete a task with its members and transitions.
+    pub fn delete_task(&self, task_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
         Ok(())
     }
 
@@ -295,29 +484,27 @@ impl Db {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn transitions_for(&self, session_id: &str) -> Vec<PhaseTransition> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                "SELECT session_id, from_phase, to_phase, model, created_at
-                 FROM phase_transitions WHERE session_id = ?1 ORDER BY id ASC",
-            )
-            .unwrap();
-        stmt.query_map(params![session_id], |r| {
+    /// A task's phase transitions, oldest first.
+    pub fn transitions_for(&self, task_id: &str) -> Vec<PhaseTransition> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT task_id, from_phase, to_phase, model, created_at
+             FROM phase_transitions WHERE task_id = ?1 ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![task_id], |r| {
             let from: Option<String> = r.get(1)?;
             let to: String = r.get(2)?;
             Ok(PhaseTransition {
-                session_id: r.get(0)?,
+                task_id: r.get(0)?,
                 from_phase: from.as_deref().and_then(Phase::parse),
                 to_phase: Phase::parse(&to).unwrap_or(Phase::Plan),
                 model: r.get(3)?,
                 created_at: r.get::<_, i64>(4)? as u64,
             })
         })
-        .unwrap()
-        .flatten()
-        .collect()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 }
 
@@ -325,6 +512,7 @@ impl Db {
 mod tests {
     use super::*;
     use crate::session::Backend;
+    use rusqlite::Connection;
 
     #[test]
     fn projects_tasks_and_transitions() {
@@ -338,39 +526,141 @@ mod tests {
         assert_eq!(rec.project, "default");
         assert_eq!(rec.kind, IngestKind::Feature);
         assert_eq!(rec.phase, Phase::Plan);
-        assert!(!rec.model_override);
+        let id = rec.id.clone();
+        assert_ne!(id, "s1");
 
-        db.move_phase("s1", Phase::Plan, Phase::Implementation, Some("pi (gemini-4-neon)")).unwrap();
-        db.move_project("s1", "gpu-manager").unwrap();
-        db.set_model_override("s1", true).unwrap();
+        db.move_phase(&id, Phase::Plan, Phase::Implementation, Some("pi (gemini-4-neon)")).unwrap();
+        db.move_project(&id, "gpu-manager").unwrap();
 
         let tasks = db.load_tasks();
-        let t = tasks.get("s1").unwrap();
+        let t = tasks.get(&id).unwrap();
         assert_eq!(t.phase, Phase::Implementation);
         assert_eq!(t.project, "gpu-manager");
-        assert!(t.model_override);
 
-        let log = db.transitions_for("s1");
+        let log = db.transitions_for(&id);
         assert_eq!(log.len(), 2);
         assert_eq!(log[0].from_phase, None);
         assert_eq!(log[0].to_phase, Phase::Plan);
         assert_eq!(log[1].from_phase, Some(Phase::Plan));
         assert_eq!(log[1].to_phase, Phase::Implementation);
 
-        db.delete_task("s1").unwrap();
+        db.delete_task(&id).unwrap();
         assert!(db.load_tasks().is_empty());
-        assert!(db.transitions_for("s1").is_empty());
+        assert!(db.transitions_for(&id).is_empty());
     }
 
     #[test]
     fn lineage() {
         let mut db = Db::open_in_memory().unwrap();
-        db.create_task("parent", "orchestra", IngestKind::Qq, Phase::Investigate, None).unwrap();
-        db.create_task("child", "orchestra", IngestKind::Feature, Phase::Plan, None).unwrap();
-        db.set_lineage("child", Some("parent"), Some("parent")).unwrap();
+        let parent = db.create_task("parent", "orchestra", IngestKind::Qq, Phase::Investigate, None).unwrap().id;
+        let child = db.create_task("child", "orchestra", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        db.set_lineage(&child, Some(&parent), Some("parent")).unwrap();
         let tasks = db.load_tasks();
-        assert_eq!(tasks["child"].parent_id.as_deref(), Some("parent"));
-        assert_eq!(tasks["parent"].parent_id, None);
+        assert_eq!(tasks[&child].parent_id.as_deref(), Some(parent.as_str()));
+        assert_eq!(tasks[&child].spawned_from.as_deref(), Some("parent"));
+        assert_eq!(tasks[&parent].parent_id, None);
+    }
+
+    #[test]
+    fn fresh_db_is_v2() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.user_version().unwrap(), 2);
+        assert!(db.has_column("tasks", "id").unwrap());
+        assert!(!db.has_column("tasks", "session_id").unwrap());
+    }
+
+    /// The version 1 layout, as the last version 1 `init` left it.
+    const V1_DDL: &str = "
+        CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);
+        CREATE TABLE tasks (
+            session_id     TEXT PRIMARY KEY,
+            project        TEXT NOT NULL REFERENCES projects(name),
+            kind           TEXT NOT NULL DEFAULT 'feature',
+            phase          TEXT NOT NULL,
+            model_override INTEGER NOT NULL DEFAULT 0,
+            created_at     INTEGER NOT NULL,
+            updated_at     INTEGER NOT NULL,
+            parent_id      TEXT,
+            spawned_from   TEXT
+        );
+        CREATE TABLE phase_transitions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            session_id  TEXT NOT NULL REFERENCES tasks(session_id) ON DELETE CASCADE,
+            from_phase  TEXT,
+            to_phase    TEXT NOT NULL,
+            model       TEXT,
+            created_at  INTEGER NOT NULL
+        );
+        CREATE TABLE phase_defaults (phase TEXT PRIMARY KEY, target_spec TEXT NOT NULL, updated_at INTEGER NOT NULL);
+        INSERT INTO projects VALUES ('default', 1), ('orchestra', 1);
+        INSERT INTO tasks VALUES ('s1', 'orchestra', 'feature', 'plan', 1, 10, 20, NULL, NULL);
+        INSERT INTO tasks VALUES ('s2', 'orchestra', 'bug', 'plan', 0, 11, 21, 's1', 's1');
+        INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at)
+            VALUES ('s1', NULL, 'plan', 'claude', 10), ('s1', 'plan', 'implementation', 'pi', 15);
+        PRAGMA foreign_keys = OFF;
+        INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at)
+            VALUES ('gone', NULL, 'plan', NULL, 5);
+    ";
+
+    #[test]
+    fn migrates_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(V1_DDL).unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let tasks = db.load_tasks();
+        let mut ids: Vec<&String> = tasks.keys().collect();
+        ids.sort();
+        assert_eq!(ids, vec!["s1", "s2"]);
+        assert_eq!(tasks["s1"].phase, Phase::Plan);
+        assert_eq!(tasks["s2"].phase, Phase::Investigate);
+        assert_eq!(tasks["s2"].parent_id.as_deref(), Some("s1"));
+        assert_eq!(tasks["s2"].spawned_from.as_deref(), Some("s1"));
+        assert_eq!(db.task_for_session("s1"), Some((tasks["s1"].clone(), Role::Orchestrator)));
+        assert_eq!(db.transitions_for("s1").len(), 2);
+        assert!(db.transitions_for("gone").is_empty());
+        assert_eq!(db.user_version().unwrap(), 2);
+        assert!(dir.path().join("orchestra.db.v1-backup").exists());
+        drop(db);
+
+        let again = Db::open(&path).unwrap();
+        assert_eq!(again.load_tasks().len(), 2);
+        assert_eq!(again.load_members().len(), 2);
+    }
+
+    #[test]
+    fn members_and_roles() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db.create_task("o1", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        db.add_member(&id, "w1", Role::Implementer).unwrap();
+        let roles: Vec<Role> = db.members_of(&id).iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec![Role::Orchestrator, Role::Implementer]);
+        assert_eq!(db.orchestrator_of(&id).as_deref(), Some("o1"));
+        assert_eq!(db.task_for_session("w1").unwrap().1, Role::Implementer);
+        assert!(db.add_member(&id, "o2", Role::Orchestrator).is_err());
+        db.remove_member("w1").unwrap();
+        assert_eq!(db.members_of(&id).len(), 1);
+        db.delete_task(&id).unwrap();
+        assert!(db.load_members().is_empty());
+    }
+
+    #[test]
+    fn find_task_by_prefix() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.create_task("a", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        let b = db.create_task("b", "default", IngestKind::Feature, Phase::Plan, None).unwrap().id;
+        assert_eq!(db.find_task(&a).unwrap().id, a);
+        // UUID v7 ids made in the same millisecond share their first 8
+        // characters, so use the distinct tail of each id's prefix.
+        let prefix = |id: &str, other: &str| {
+            let n = id.chars().zip(other.chars()).take_while(|(x, y)| x == y).count();
+            id[..(n + 1).max(8)].to_string()
+        };
+        assert_eq!(db.find_task(&prefix(&b, &a)).unwrap().id, b);
+        assert!(db.find_task("abc").is_none());
     }
 
     #[test]

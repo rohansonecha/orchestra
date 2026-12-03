@@ -15,7 +15,8 @@ use crate::classify::{self, Classification, IngestKind};
 use crate::command;
 use crate::commands;
 use crate::config::{self, Config};
-use crate::db::{Db, TaskRecord};
+use crate::db::{Db, Member, TaskRecord};
+use crate::task::Role;
 use crate::history;
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
@@ -168,8 +169,8 @@ pub(crate) struct SwitchDone {
     pub(crate) result: Result<String, String>,
     /// A fork (new session to start) rather than a switch of an existing one.
     pub(crate) fork: Option<(String, Vec<String>)>,
-    /// If the forked session belongs to Kanban/Investigate: `(project, kind, phase, model_override)`.
-    pub(crate) kanban_meta: Option<(String, IngestKind, Phase, bool)>,
+    /// If the forked session is a task's orchestrator: (project, kind, phase).
+    pub(crate) kanban_meta: Option<(String, IngestKind, Phase)>,
 }
 
 /// Result of async SubQ Snap classification for an ingested prompt.
@@ -249,7 +250,10 @@ pub(crate) struct App {
     pub(crate) last_used: HashMap<String, Instant>,
     // --- Kanban state (backed by SQLite ~/.orchestra/orchestra.db) ---
     pub(crate) db: Db,
+    /// Kanban tasks by task id.
     pub(crate) tasks: HashMap<String, TaskRecord>,
+    /// Which task and role each session has, by session id.
+    pub(crate) members: HashMap<String, Member>,
     pub(crate) projects: Vec<String>,
     /// Active project filter in Kanban: `None` = All projects, `Some(p)` = one project.
     pub(crate) kanban_project: Option<String>,
@@ -303,6 +307,7 @@ impl App {
         let repo = repo::detect_for_launch(&launch_dir);
         let db = Db::open_default();
         let tasks = db.load_tasks();
+        let members = db.load_members();
         let projects = db.list_projects();
         let phase_defaults = Phase::ALL
             .iter()
@@ -349,6 +354,7 @@ impl App {
             last_used: HashMap::new(),
             db,
             tasks,
+            members,
             projects,
             kanban_project: None,
             kanban_phase: Phase::Plan,
@@ -434,7 +440,7 @@ impl App {
         // The task may have moved column since: follow it.
         let task_idx = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id));
         if let Some(i) = task_idx {
-            if let Some(t) = self.tasks.get(&self.sessions[i].id) {
+            if let Some(t) = self.task_of(&self.sessions[i]) {
                 let phase = t.phase;
                 let col = self.kanban_column_indices(phase);
                 if let Some(pos) = col.iter().position(|&c| c == i) {
@@ -464,6 +470,7 @@ impl App {
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
         self.tasks = self.db.load_tasks();
+        self.members = self.db.load_members();
         self.projects = self.db.list_projects();
         self.phase_defaults = Phase::ALL
             .iter()
@@ -488,13 +495,27 @@ impl App {
         }
     }
 
-    /// True when this session is tracked on the Kanban board.
+    /// True when the session is a task's orchestrator, i.e. a card on the
+    /// board. Worker sessions stay in the Sessions list.
     pub(crate) fn is_task(&self, s: &Session) -> bool {
-        self.tasks.contains_key(&s.id)
+        self.members.get(&s.id).is_some_and(|m| m.role == Role::Orchestrator)
     }
 
+    /// The task this session belongs to, in any role.
     pub(crate) fn task_of(&self, s: &Session) -> Option<&TaskRecord> {
-        self.tasks.get(&s.id)
+        self.members.get(&s.id).and_then(|m| self.tasks.get(&m.task_id))
+    }
+
+    /// This session's role in its task, if it belongs to one.
+    pub(crate) fn role_of(&self, s: &Session) -> Option<Role> {
+        self.members.get(&s.id).map(|m| m.role)
+    }
+
+    /// Index into `self.sessions` of the task's orchestrator.
+    pub(crate) fn orchestrator_index(&self, task_id: &str) -> Option<usize> {
+        self.sessions.iter().position(|s| {
+            self.members.get(&s.id).is_some_and(|m| m.task_id == task_id && m.role == Role::Orchestrator)
+        })
     }
 
     /// Default agent/model for a Kanban phase (cached from SQLite phase_defaults, else global default).
@@ -512,7 +533,10 @@ impl App {
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
-                let t = self.tasks.get(&s.id)?;
+                if !self.is_task(s) {
+                    return None;
+                }
+                let t = self.task_of(s)?;
                 if t.phase != phase {
                     return None;
                 }
@@ -566,35 +590,26 @@ impl App {
         }
     }
 
-    /// Move the selected Kanban task to the previous (-1) or next (+1) phase.
-    /// Records the transition in SQLite and auto-switches to the new phase's
-    /// default model unless this task has an explicit model override.
+    /// Move the selected task to the previous (-1) or next (+1) phase. A move
+    /// never switches the orchestrator's agent or model.
     pub(crate) fn kanban_move_task_phase(&mut self, delta: isize) {
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "No task selected to move".into();
             return;
         };
-        let sess_id = self.sessions[idx].id.clone();
-        let Some(task) = self.tasks.get(&sess_id).cloned() else { return };
+        let Some(task) = self.task_of(&self.sessions[idx]).cloned() else { return };
         let target_phase = if delta < 0 { task.phase.prev() } else { task.phase.next() };
         let Some(to_phase) = target_phase else {
             self.status_message = format!("Already in {}", task.phase.label());
             return;
         };
-        let phase_default = self.phase_target(to_phase);
-        let will_switch = !task.model_override
-            && (phase_default.backend != self.sessions[idx].backend
-                || phase_default.model != self.sessions[idx].model);
-        let model_label = if will_switch {
-            phase_default.label()
-        } else {
-            switch::Target { backend: self.sessions[idx].backend, model: self.sessions[idx].model.clone() }.label()
-        };
-        if let Err(e) = self.db.move_phase(&sess_id, task.phase, to_phase, Some(&model_label)) {
+        let model_label =
+            switch::Target { backend: self.sessions[idx].backend, model: self.sessions[idx].model.clone() }.label();
+        if let Err(e) = self.db.move_phase(&task.id, task.phase, to_phase, Some(&model_label)) {
             self.status_message = format!("Phase move failed: {e}");
             return;
         }
-        if let Some(t) = self.tasks.get_mut(&sess_id) {
+        if let Some(t) = self.tasks.get_mut(&task.id) {
             t.phase = to_phase;
             t.updated_at = session::unix_now();
         }
@@ -605,12 +620,7 @@ impl App {
             self.kanban_col_sel[to_phase.index()] = pos;
         }
         self.preview_scroll = 0;
-        if will_switch {
-            let sw = self.switch_session(idx, &phase_default);
-            self.status_message = format!("Moved to {} · {sw}", to_phase.label());
-        } else {
-            self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
-        }
+        self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), to_phase.label());
     }
 
     /// Open picker to configure the default model for the currently focused phase.
@@ -625,7 +635,7 @@ impl App {
             return;
         };
         let name = self.sessions[idx].name.clone();
-        let current_proj = self.tasks.get(&self.sessions[idx].id).map(|t| t.project.as_str()).unwrap_or("default");
+        let current_proj = self.task_of(&self.sessions[idx]).map(|t| t.project.as_str()).unwrap_or("default");
         let dummy = switch::Target { backend: Backend::Pi, model: None };
         let options: Vec<PickOption> = self
             .projects
@@ -759,20 +769,24 @@ impl App {
         }
         let sess_id = sess.id.clone();
         let label = target.label();
+        // The task exists before the agent starts, so the session's role is
+        // known when its system prompt is written.
+        let rec = match self.db.create_task(&sess_id, project, kind, phase, Some(&label)) {
+            Ok(rec) => rec,
+            Err(e) => {
+                self.status_message = format!("Task DB write failed: {e}");
+                return;
+            }
+        };
         if let Err(e) = session::spawn(&sess) {
+            let _ = self.db.delete_task(&rec.id);
             self.status_message = format!("{} spawn failed: {e}", sess.backend.as_str());
             return;
         }
         session::save_session(&sess);
-        match self.db.create_task(&sess_id, project, kind, phase, Some(&label)) {
-            Ok(rec) => {
-                self.tasks.insert(sess_id, rec);
-                self.projects = self.db.list_projects();
-            }
-            Err(e) => {
-                self.status_message = format!("Task DB write failed: {e}");
-            }
-        }
+        self.tasks = self.db.load_tasks();
+        self.members = self.db.load_members();
+        self.projects = self.db.list_projects();
         let sess_id_for_title = sess.id.clone();
         let prompt_for_title = prompt.to_string();
         let title_tx = self.title_tx.clone();
@@ -1223,6 +1237,7 @@ impl App {
             };
             // Pick up the new session and task now rather than on the next sync.
             self.tasks = self.db.load_tasks();
+            self.members = self.db.load_members();
             self.activity_scanned = None;
         }
     }
@@ -1510,6 +1525,7 @@ impl App {
                     .map(|t| t.project.clone())
                     .or_else(|| self.kanban_project.clone())
                     .unwrap_or_else(|| "default".into());
+                let parent_task = origin_task.as_ref().map(|t| t.id.clone());
                 let model = commands::side_model(self.config.model_for(Backend::Pi));
                 let tx = self.spawn_tx.clone();
                 let what = if sub { "sub-task" } else { "follow-up" };
@@ -1535,7 +1551,7 @@ impl App {
                                 project: project.clone(),
                                 kind: spawn::default_kind(phase),
                                 phase,
-                                parent_id: sub.then(|| origin.id.clone()),
+                                parent_id: if sub { parent_task.clone() } else { None },
                                 spawned_from: Some(origin.id.clone()),
                                 repo_dir: Some(spawn::origin_repo_dir(&origin)),
                                 title: None,
@@ -1714,7 +1730,11 @@ impl App {
     /// that runs on `target`. The original keeps running.
     pub(crate) fn fork_session(&mut self, i: usize, target: &switch::Target) {
         let src = self.sessions[i].clone_for_read();
-        let kanban_meta = self.tasks.get(&src.id).map(|t| (t.project.clone(), t.kind, t.phase, true));
+        let kanban_meta = if self.is_task(&src) {
+            self.task_of(&src).map(|t| (t.project.clone(), t.kind, t.phase))
+        } else {
+            None
+        };
         let prefix = target.backend.as_str();
         let name = format!("{prefix}-{}", src.name.chars().take(28).collect::<String>());
         let name = if self.sessions.iter().any(|s| s.name == name) {
@@ -1804,7 +1824,7 @@ impl App {
                 .sessions
                 .iter()
                 .find(|s| &s.name == name)
-                .and_then(|s| self.tasks.get(&s.id))
+                .and_then(|s| self.task_of(s))
                 .map(|t| t.project.as_str())?;
             return options.iter().position(|o| o.name == cur_proj);
         }
@@ -1835,11 +1855,6 @@ impl App {
         match picker.purpose {
             PickPurpose::Switch(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
-                let sid = self.sessions[idx].id.clone();
-                if let Some(t) = self.tasks.get_mut(&sid) {
-                    t.model_override = true;
-                    let _ = self.db.set_model_override(&sid, true);
-                }
                 self.status_message = self.switch_session(idx, &opt.target);
             }
             PickPurpose::ForkSession(name) => {
@@ -1857,10 +1872,10 @@ impl App {
             }
             PickPurpose::MoveProject(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
-                let sid = self.sessions[idx].id.clone();
-                match self.db.move_project(&sid, &opt.name) {
+                let Some(task_id) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else { return };
+                match self.db.move_project(&task_id, &opt.name) {
                     Ok(proj) => {
-                        if let Some(t) = self.tasks.get_mut(&sid) {
+                        if let Some(t) = self.tasks.get_mut(&task_id) {
                             t.project = proj.clone();
                             t.updated_at = session::unix_now();
                         }
@@ -1996,18 +2011,15 @@ impl App {
             self.switching.remove(&name);
             match (done.result, done.fork) {
                 (Ok(summary), Some((msg, warnings))) => {
-                    if let Some((project, kind, phase, overrode)) = done.kanban_meta {
+                    if let Some((project, kind, phase)) = done.kanban_meta {
                         let label = switch::Target {
                             backend: done.session.backend,
                             model: done.session.model.clone(),
                         }
                         .label();
-                        if let Ok(mut rec) = self.db.create_task(&done.session.id, &project, kind, phase, Some(&label)) {
-                            if overrode {
-                                let _ = self.db.set_model_override(&done.session.id, true);
-                                rec.model_override = true;
-                            }
-                            self.tasks.insert(done.session.id.clone(), rec);
+                        if self.db.create_task(&done.session.id, &project, kind, phase, Some(&label)).is_ok() {
+                            self.tasks = self.db.load_tasks();
+                            self.members = self.db.load_members();
                         }
                     }
                     self.start_session(done.session, format!("{msg}: {summary}"), warnings);
@@ -2437,6 +2449,21 @@ impl App {
     pub(crate) fn delete_session(&mut self, name: &str) -> bool {
         let mut logs = Vec::new();
 
+        // Deleting a task's orchestrator deletes the task, so its workers go
+        // first. The task's documents in ~/.orchestra/tasks/<id>/ are kept.
+        let member = self.sessions.iter().find(|s| s.name == name).and_then(|s| self.members.get(&s.id).cloned());
+        if let Some(m) = member.as_ref().filter(|m| m.role == Role::Orchestrator) {
+            let workers: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|s| self.members.get(&s.id).is_some_and(|w| w.task_id == m.task_id && w.role != Role::Orchestrator))
+                .map(|s| s.name.clone())
+                .collect();
+            for w in workers {
+                self.delete_session(&w);
+            }
+        }
+
         // 1. Kill the tmux session.
         let kill = Command::new("tmux")
             .args(["kill-session", "-t", name])
@@ -2473,9 +2500,20 @@ impl App {
         // The pi conversation (~/.orchestra/pi-sessions/<id>) is kept.
         if let Some(s) = self.sessions.iter().find(|s| s.name == name) {
             let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", s.id)));
-            let _ = self.db.delete_task(&s.id);
-            self.tasks.remove(&s.id);
+            match &member {
+                Some(m) if m.role == Role::Orchestrator => {
+                    let _ = self.db.delete_task(&m.task_id);
+                }
+                Some(_) => {
+                    let _ = self.db.remove_member(&s.id);
+                }
+                None => {}
+            }
             self.preview_cache.remove(&s.id);
+        }
+        if member.is_some() {
+            self.tasks = self.db.load_tasks();
+            self.members = self.db.load_members();
         }
 
         // 4. Remove from the in-memory session list.

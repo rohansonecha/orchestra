@@ -22,7 +22,7 @@ pub struct Request {
     pub project: String,
     pub kind: IngestKind,
     pub phase: Phase,
-    /// Parent task's session id when this is a sub-task.
+    /// Parent task id when this is a sub-task.
     pub parent_id: Option<String>,
     /// Session id this task was spawned from.
     pub spawned_from: Option<String>,
@@ -118,15 +118,23 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         (None, _) => sess.worktree_path = launch_dir.to_string_lossy().to_string(),
     }
 
-    session::spawn(&sess).map_err(|e| format!("{} spawn failed: {e}", sess.backend.as_str()))?;
-    session::save_session(&sess);
+    // The task exists before the agent starts, so the session's role is
+    // known when its system prompt is written.
     let label = target.label();
-    db.create_task(&sess.id, &req.project, req.kind, req.phase, Some(&label))
+    let rec = db
+        .create_task(&sess.id, &req.project, req.kind, req.phase, Some(&label))
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if req.parent_id.is_some() || req.spawned_from.is_some() {
-        db.set_lineage(&sess.id, req.parent_id.as_deref(), req.spawned_from.as_deref())
-            .map_err(|e| format!("task DB write failed: {e}"))?;
+        if let Err(e) = db.set_lineage(&rec.id, req.parent_id.as_deref(), req.spawned_from.as_deref()) {
+            let _ = db.delete_task(&rec.id);
+            return Err(format!("task DB write failed: {e}"));
+        }
     }
+    if let Err(e) = session::spawn(&sess) {
+        let _ = db.delete_task(&rec.id);
+        return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
+    }
+    session::save_session(&sess);
 
     if sess.title.is_none() {
         let sess_name = sess.name.clone();
@@ -228,7 +236,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         return Err("--sub needs an origin session: run inside an orchestra session or pass --from".into());
     }
     let mut db = Db::open_default();
-    let origin_task = origin.as_ref().and_then(|o| db.load_tasks().remove(&o.id));
+    let origin_task = origin.as_ref().and_then(|o| db.task_for_session(&o.id)).map(|(t, _)| t);
     let project = a
         .project
         .clone()
@@ -246,7 +254,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         if origin_task.is_none() {
             return Err("the origin session is not a Kanban task, so it cannot have sub-tasks; drop --sub".into());
         }
-        origin.as_ref().map(|o| o.id.clone())
+        origin_task.as_ref().map(|t| t.id.clone())
     } else {
         None
     };

@@ -13,6 +13,7 @@ use crate::import::ExternalSession;
 use crate::kanban_view;
 use crate::session::{self, Backend, Phase, Session, SessionState};
 use crate::switch;
+use crate::task::Role;
 use crate::teleport;
 
 pub(crate) fn ui(f: &mut ratatui::Frame, app: &mut App) {
@@ -47,7 +48,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
-                    ("ctrl+s", "override model for selected task"),
+                    ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("M / ctrl+m", "set default model for focused phase"),
                     ("ctrl+f", "fork task to another agent or model"),
                     ("ctrl+p", "move task to another project"),
@@ -165,7 +166,13 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
                 Status::Ready
             };
             let agent = switch::Target { backend: s.backend, model: s.model.as_ref().map(|m| m.rsplit('/').next().unwrap_or(m).to_string()) };
-            let badge = app.task_of(s).map(|t| format!("[{} · {}] ", t.kind.label(), t.project)).unwrap_or_default();
+            let badge = app
+                .task_of(s)
+                .map(|t| match app.role_of(s).filter(|r| *r != Role::Orchestrator) {
+                    Some(r) => format!("[{} · {} · {}] ", t.kind.label(), t.project, r.as_str()),
+                    None => format!("[{} · {}] ", t.kind.label(), t.project),
+                })
+                .unwrap_or_default();
             Row {
                 status,
                 name: format!("{badge}{}", s.display_title()),
@@ -392,14 +399,27 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     title: s.display_title(),
                     status: status_for(s),
                     model: s.tag(),
-                    model_override: t.is_some_and(|r| r.model_override),
+                    workers: t
+                        .map(|r| {
+                            let mut w: Vec<String> = app
+                                .members
+                                .values()
+                                .filter(|m| m.task_id == r.id && m.role != Role::Orchestrator)
+                                .map(|m| m.role.as_str().to_string())
+                                .collect();
+                            w.sort();
+                            w
+                        })
+                        .unwrap_or_default(),
                     project: t.map(|r| r.project.clone()).unwrap_or_else(|| "default".into()),
                     age: ago(ts),
                     parent: t
                         .and_then(|r| r.parent_id.as_deref())
-                        .and_then(|pid| app.sessions.iter().find(|p| p.id == pid))
-                        .map(|p| p.display_title()),
-                    subtasks: app.tasks.values().filter(|r| r.parent_id.as_deref() == Some(s.id.as_str())).count(),
+                        .and_then(|pid| app.orchestrator_index(pid))
+                        .map(|p| app.sessions[p].display_title()),
+                    subtasks: t
+                        .map(|r| app.tasks.values().filter(|c| c.parent_id.as_deref() == Some(r.id.as_str())).count())
+                        .unwrap_or(0),
                 }
             })
             .collect();
@@ -437,7 +457,6 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let t = app.task_of(s);
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
         let phase_lbl = t.map(|r| r.phase.label()).unwrap_or("Plan");
-        let ov = if t.is_some_and(|r| r.model_override) { " (override)" } else { "" };
         let status = if app.switching.contains_key(&s.name) {
             Status::Starting
         } else if app.activity.get(&s.name).is_some_and(|a| a.working) {
@@ -470,7 +489,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         };
         kanban_view::TaskPreview {
             title: s.display_title(),
-            meta: format!("{proj} · {phase_lbl} · {}{ov}", s.tag()),
+            meta: format!("{proj} · {phase_lbl} · {}", s.tag()),
             status,
             status_label,
             tick,

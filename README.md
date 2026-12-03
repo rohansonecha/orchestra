@@ -91,6 +91,7 @@ Pick one (number keys work, and typing filters the list). The row shows **Switch
 ### 7. Branch, repeat, clean up
 
 - `/spawn plan look into the flaky upgrade test` starts a new task from the selected session in the same Kanban project. `/subtask` does the same but links the new task under the selected one, so its card shows `↳ <parent>` and the parent shows how many sub-tasks it has. A leading phase word (`investigate`, `plan`, `impl`, `test`, `review`) picks the column; Plan is the default. Before starting, orchestra asks a side model to pull the context the new task needs out of the parent conversation, and adds a pointer to the parent's transcript.
+- Each card is a task with its own id. The session that plans it is the task's orchestrator; workers it starts (implementer, tester, reviewer) are listed under Sessions with their role and shown on the card as `· implementer`. Moving a card never switches its model: a phase's default model is the model its worker starts on. The task's documents live in `~/.orchestra/tasks/<task id>/`.
 - Agents can do the same from inside a session with `orchestra spawn`, so you can say "start a plan session for each of these issues" and keep working.
 - `/branch` forks a session into a new one: a copy of its conversation, and a new worktree with its uncommitted work, so you can try another approach.
 - `/loop 10m check CI and fix failures` resends a prompt whenever the session is idle; `/loop stop` ends it.
@@ -220,6 +221,8 @@ curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install
 
 This installs the dependencies (Node, Rust, tmux, pi, and the OpenClaw and SkyPilot CLIs for the optional main box), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. pi needs Node 22.19 or newer (24 recommended); the installer stops with a message if your Node is older. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` and `~/orchestra/private` is never overwritten.
 
+After an upgrade that changes the database, restart the TUI and `orchestra serve`: an older binary still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`.
+
 ## Optional: an always-on box with SkyPilot
 
 orchestra runs anywhere you have a terminal. To keep sessions running on a remote machine you SSH into, launch the included SkyPilot "main box". It also runs an [OpenClaw](https://openclaw.ai) gateway with `main` and `work` agent personas, which chat channels can route to.
@@ -245,7 +248,7 @@ orchestra (terminal UI, Rust + ratatui)
   │
   ├── one git worktree per session: <repo>/.orchestra/worktrees/<name>  (branch worktree-<name>)
   │
-  └── state: ~/.orchestra/  (sessions/, pi-sessions/, prompts/, config.json, view.json, env)
+  └── state: ~/.orchestra/  (sessions/, pi-sessions/, prompts/, tasks/, orchestra.db, config.json, view.json, env)
 ```
 
 ## Repository layout
@@ -264,6 +267,8 @@ orchestra/
 │   ├── import.rs        # finds Claude Code, Codex and pi sessions on disk
 │   ├── commands.rs      # session commands (/btw, /loop, /code-review, /bug, …)
 │   ├── spawn.rs         # orchestra spawn, /spawn, /subtask
+│   ├── task.rs          # Kanban tasks: the roles of a task's sessions
+│   ├── db.rs            # ~/.orchestra/orchestra.db: projects, tasks, task sessions, phase moves
 │   ├── coverage.rs      # orchestra roi
 │   ├── teleport.rs      # /teleport (experimental)
 │   ├── worktree.rs      # worktrees, .worktreeinclude

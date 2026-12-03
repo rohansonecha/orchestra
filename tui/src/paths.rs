@@ -45,6 +45,16 @@ pub fn db_file() -> PathBuf {
     state_dir().join("orchestra.db")
 }
 
+/// ~/.orchestra/tasks — one directory of documents per Kanban task.
+pub fn tasks_dir() -> PathBuf {
+    state_dir().join("tasks")
+}
+
+/// ~/.orchestra/tasks/<task id>.
+pub fn task_dir(task_id: &str) -> PathBuf {
+    tasks_dir().join(task_id)
+}
+
 /// ~/orchestra — the orchestra checkout itself (used by `orchestra upgrade`).
 pub fn orchestra_checkout() -> PathBuf {
     home().join("orchestra")

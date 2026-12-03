@@ -7,21 +7,19 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
 
 use crate::app::{pane_state, PaneState};
 use crate::classify::{self, IngestKind};
 use crate::commands;
-use crate::config::Config;
 use crate::db::Db;
 use crate::kanban_view::{self, PreviewKind};
-use crate::paths;
 use crate::render::ago;
 use crate::session::{self, Phase, Session, SessionState};
 use crate::spawn;
 use crate::switch;
+use crate::task::Role;
 
 const PWA_HTML: &str = include_str!("pwa.html");
 
@@ -177,25 +175,28 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     let db = Db::open_default();
     let projects = db.list_projects();
     let tasks_map = db.load_tasks();
+    let members = db.load_members();
     let mut sessions = session::load_sessions();
     let live = session::tmux_sessions();
     for s in &mut sessions {
         s.refresh_state(&live);
     }
 
+    // One card per task: its orchestrator session.
     let mut tasks = Vec::new();
     for s in &sessions {
-        let Some(t) = tasks_map.get(&s.id) else { continue };
+        let Some(m) = members.get(&s.id).filter(|m| m.role == Role::Orchestrator) else { continue };
+        let Some(t) = tasks_map.get(&m.task_id) else { continue };
         let status = live_status(s, &live);
         tasks.push(json!({
             "id": s.id,
+            "task_id": t.id,
             "name": s.name,
             "title": s.display_title(),
             "project": t.project,
             "kind": t.kind.as_str(),
             "phase": t.phase.as_str(),
             "model": s.tag(),
-            "model_override": t.model_override,
             "status": status,
             "age": ago(s.last_activity.max(s.created_at)),
         }));
@@ -205,14 +206,14 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
 
 fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     let db = Db::open_default();
-    let tasks_map = db.load_tasks();
     let mut sessions = session::load_sessions();
     let live = session::tmux_sessions();
     let Some(s) = sessions.iter_mut().find(|s| s.id == id) else {
         return json_err(404, "task not found");
     };
     s.refresh_state(&live);
-    let t = tasks_map.get(&s.id);
+    let task = db.task_for_session(&s.id).map(|(t, _)| t);
+    let t = task.as_ref();
     let status = live_status(s, &live);
     let preview = match switch::conversation_for_human(s) {
         Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
@@ -251,7 +252,6 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "project": t.map(|r| r.project.as_str()).unwrap_or("default"),
         "phase": t.map(|r| r.phase.as_str()).unwrap_or("plan"),
         "model": s.tag(),
-        "model_override": t.is_some_and(|r| r.model_override),
         "status": status,
         "messages": messages,
     }))
@@ -292,45 +292,17 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         return json_err(400, "invalid phase");
     };
     let mut db = Db::open_default();
-    let tasks = db.load_tasks();
-    let Some(task) = tasks.get(id).cloned() else {
+    let Some((task, _)) = db.task_for_session(id) else {
         return json_err(404, "task not found");
     };
-    let mut sessions = session::load_sessions();
-    let Some(s) = sessions.iter_mut().find(|s| s.id == id) else {
+    let sessions = session::load_sessions();
+    let Some(s) = sessions.iter().find(|s| s.id == id) else {
         return json_err(404, "session not found");
     };
-    let config = Config::load();
-    let target = db.phase_target(to_phase).unwrap_or_else(|| switch::Target {
-        backend: config.default_backend,
-        model: config.model_for(config.default_backend),
-    });
-    let will_switch = !task.model_override && (target.backend != s.backend || target.model != s.model);
-    let label = if will_switch {
-        target.label()
-    } else {
-        switch::Target { backend: s.backend, model: s.model.clone() }.label()
-    };
-    if let Err(e) = db.move_phase(id, task.phase, to_phase, Some(&label)) {
+    // A move never switches the orchestrator's agent or model.
+    let label = switch::Target { backend: s.backend, model: s.model.clone() }.label();
+    if let Err(e) = db.move_phase(&task.id, task.phase, to_phase, Some(&label)) {
         return json_err(500, &e.to_string());
-    }
-    if will_switch {
-        let mut copy = s.clone_for_read();
-        let name = copy.name.clone();
-        std::thread::spawn(move || {
-            if switch::switch(&mut copy, &target).is_ok() {
-                let _ = Command::new("tmux")
-                    .args(["kill-session", "-t", &name])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-                let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
-                copy.state = SessionState::Initializing;
-                let _ = session::spawn(&copy);
-                session::save_session(&copy);
-            }
-        });
-        return json_ok(json!({ "ok": true, "message": format!("Moved to {} · switching to {label}", to_phase.label()) }));
     }
     json_ok(json!({ "ok": true, "message": format!("Moved to {}", to_phase.label()) }))
 }
@@ -341,7 +313,10 @@ fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     };
     let proj = v.get("project").and_then(Value::as_str).unwrap_or("default");
     let db = Db::open_default();
-    match db.move_project(id, proj) {
+    let Some((task, _)) = db.task_for_session(id) else {
+        return json_err(404, "task not found");
+    };
+    match db.move_project(&task.id, proj) {
         Ok(p) => json_ok(json!({ "ok": true, "project": p })),
         Err(e) => json_err(500, &e.to_string()),
     }
