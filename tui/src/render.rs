@@ -453,7 +453,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             Some(if app.input_mode == InputMode::RhsReply {
                 "Needs input: ↑↓ and Enter, or a number, to choose".into()
             } else {
-                "Needs input: press R, then a number to choose · Enter opens the session".into()
+                "Needs input: click here (or press R) to answer with ↑↓ Enter or a number · Enter opens the session".into()
             })
         } else {
             None
