@@ -442,16 +442,8 @@ impl App {
             self.kanban_phase = ph;
         }
         // The task may have moved column since: follow it.
-        let task_idx = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id));
-        if let Some(i) = task_idx {
-            if let Some(t) = self.task_of(&self.sessions[i]) {
-                let phase = t.phase;
-                let col = self.kanban_column_indices(phase);
-                if let Some(pos) = col.iter().position(|&c| c == i) {
-                    self.kanban_phase = phase;
-                    self.kanban_col_sel[phase.index()] = pos;
-                }
-            }
+        if let Some(id) = &v.task {
+            self.follow_card(id);
         }
         if let Some(key) = &v.row {
             if !self.select_row(key) {
@@ -473,6 +465,8 @@ impl App {
     /// Sync sessions, tasks, and projects created or updated outside this TUI
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
+        // An orchestrator or the PWA may move the selected card; keep it selected.
+        let selected = self.kanban_selected().map(|i| self.sessions[i].id.clone());
         self.tasks = self.db.load_tasks();
         self.members = self.db.load_members();
         self.projects = self.db.list_projects();
@@ -497,6 +491,22 @@ impl App {
                 self.sessions.push(disk);
             }
         }
+        if let Some(id) = selected {
+            self.follow_card(&id);
+        }
+    }
+
+    /// Select the card of session `id` in whatever column its task is in now.
+    fn follow_card(&mut self, id: &str) {
+        let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
+        let Some(phase) = self.task_of(&self.sessions[i]).map(|t| t.phase) else { return };
+        let col = self.kanban_column_indices(phase);
+        let Some(pos) = col.iter().position(|&c| c == i) else { return };
+        if phase != self.kanban_phase {
+            self.kanban_phase = phase;
+            self.preview_scroll = 0;
+        }
+        self.kanban_col_sel[phase.index()] = pos;
     }
 
     /// True when the session is a task's orchestrator, i.e. a card on the
