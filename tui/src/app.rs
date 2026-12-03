@@ -816,12 +816,11 @@ impl App {
         }
         // Give the agent a moment to redraw, then read the pane again.
         std::thread::sleep(std::time::Duration::from_millis(80));
-        if let Some(text) = pane_capture(&name, 60) {
-            let state = classify_pane(&text);
+        if let Some((state, menu)) = read_menu(&name) {
             if let Some(a) = self.activity.get_mut(&name) {
                 a.working = state == PaneState::Working;
                 a.waiting = state == PaneState::Waiting;
-                a.menu = if a.waiting { extract_menu(&text) } else { None };
+                a.menu = menu;
             }
         }
         // And once more on the regular scan shortly after, for slower redraws.
@@ -1126,7 +1125,7 @@ impl App {
             let state = if live.contains_key(&name) { pane_state(&name) } else { PaneState::Idle };
             let working = state == PaneState::Working;
             let waiting = state == PaneState::Waiting;
-            let menu = if waiting { pane_capture(&name, 60).and_then(|t| extract_menu(&t)) } else { None };
+            let menu = if waiting { read_menu(&name).and_then(|(_, m)| m) } else { None };
             let (summary, last_active) = match &path {
                 Some(p) => (
                     self.summary_for(backend, p),
@@ -2426,24 +2425,123 @@ pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Marks around text the agent draws with a background color (such as
+/// the current question's tab in a multi-question form), kept in menu
+/// lines so the preview can highlight it.
+pub(crate) const HL_ON: char = '\u{1}';
+pub(crate) const HL_OFF: char = '\u{2}';
+
+pub(crate) fn strip_marks(s: &str) -> String {
+    s.chars().filter(|&c| c != HL_ON && c != HL_OFF).collect()
+}
+
+/// Turn `tmux capture-pane -e` output into plain text, with background-
+/// colored runs wrapped in HL_ON/HL_OFF and all other escapes dropped.
+pub(crate) fn mark_highlights(ansi: &str) -> String {
+    let mut out = String::with_capacity(ansi.len());
+    let mut bg = false;
+    let mut it = ansi.chars().peekable();
+    while let Some(c) = it.next() {
+        match c {
+            '\x1b' => {
+                if it.peek() != Some(&'[') {
+                    it.next();
+                    continue;
+                }
+                it.next();
+                let mut params = String::new();
+                let mut fin = ' ';
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        fin = d;
+                        break;
+                    }
+                    params.push(d);
+                }
+                if fin != 'm' {
+                    continue;
+                }
+                let codes: Vec<&str> = params.split(';').collect();
+                let mut i = 0;
+                while i < codes.len() {
+                    let code = codes[i];
+                    match code {
+                        "" | "0" | "49" => {
+                            if bg {
+                                out.push(HL_OFF);
+                                bg = false;
+                            }
+                        }
+                        // Extended colors: skip their arguments.
+                        "38" | "48" => {
+                            if code == "48" && !bg {
+                                out.push(HL_ON);
+                                bg = true;
+                            }
+                            i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
+                        }
+                        c if c.parse::<u8>().is_ok_and(|n| (40..=47).contains(&n) || (100..=107).contains(&n)) => {
+                            if !bg {
+                                out.push(HL_ON);
+                                bg = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            '\n' => {
+                if bg {
+                    out.push(HL_OFF);
+                }
+                out.push('\n');
+                if bg {
+                    out.push(HL_ON);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    if bg {
+        out.push(HL_OFF);
+    }
+    out
+}
+
+/// What a session's pane shows: its state and, while waiting, its menu
+/// (with highlight marks).
+pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> {
+    let out = Command::new("tmux")
+        .args(["capture-pane", "-p", "-e", "-t", name, "-S", "-60"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let marked = mark_highlights(&String::from_utf8_lossy(&out.stdout));
+    let state = classify_pane(&strip_marks(&marked));
+    let menu = if state == PaneState::Waiting { extract_menu(&marked) } else { None };
+    Some((state, menu))
+}
+
 /// The question or permission menu at the bottom of a pane: from the rule
 /// above the live `❯` cursor down to the key hint. None if no menu. Only
 /// called while the pane is waiting, when the agent's input box (which
 /// also starts with `❯`) is replaced by the menu.
 pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
+    let plain: Vec<String> = lines.iter().map(|l| strip_marks(l)).collect();
     let is_cursor = |l: &str| l.trim_start().strip_prefix('❯').is_some_and(|r| !r.trim().is_empty());
-    let cur = lines.iter().rposition(|l| is_cursor(l))?;
+    let cur = plain.iter().rposition(|l| is_cursor(l))?;
     let is_rule = |l: &str| {
         let t = l.trim();
         t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
     };
-    let start = lines[..cur].iter().rposition(|l| is_rule(l)).map(|i| i + 1).unwrap_or(cur.saturating_sub(15));
-    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
+    let start = plain[..cur].iter().rposition(|l| is_rule(l)).map(|i| i + 1).unwrap_or(cur.saturating_sub(15));
+    let end = plain.iter().rposition(|l| !l.trim().is_empty())?;
     let menu: Vec<String> = lines[start..=end.max(cur)]
         .iter()
         .map(|l| l.trim_end().to_string())
-        .skip_while(|l| l.trim().is_empty())
+        .skip_while(|l| strip_marks(l).trim().is_empty())
         .collect();
     (!menu.is_empty()).then_some(menu)
 }
@@ -2451,6 +2549,7 @@ pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
 /// Whether a menu has an option numbered `n` ("❯ 1." or "  2.").
 pub(crate) fn menu_has_option(menu: &[String], n: char) -> bool {
     menu.iter().any(|l| {
+        let l = strip_marks(l);
         let t = l.trim_start().trim_start_matches('❯').trim_start();
         t.starts_with(n) && t[n.len_utf8()..].starts_with('.')
     })
@@ -2470,6 +2569,18 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     // that merely mentions these words higher up does not count.
     let tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
     if tail.iter().any(|l| l.contains("Esc to cancel") || l.contains("Enter to select") || l.contains("Do you want to proceed?")) {
+        return PaneState::Waiting;
+    }
+    // Menus drawn without a key hint, such as the "Review your answers"
+    // step of a multi-question form: a numbered option near the bottom
+    // with the `❯` cursor on one of the last few lines.
+    let numbered = |l: &str| {
+        let t = l.trim_start().trim_start_matches('❯').trim_start();
+        let d: String = t.chars().take_while(char::is_ascii_digit).collect();
+        !d.is_empty() && t[d.len()..].starts_with(". ")
+    };
+    let tail5: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(5).collect();
+    if tail5.iter().any(|l| l.trim_start().starts_with('❯') && numbered(l)) {
         return PaneState::Waiting;
     }
     PaneState::Idle
@@ -2678,6 +2789,29 @@ mod pane_state_tests {
         let m = super::extract_menu(trust).unwrap();
         assert_eq!(m[0], " Accessing workspace:");
         assert!(!super::menu_has_option(&m, '1'));
+    }
+
+    #[test]
+    fn background_highlight_marks_the_current_tab() {
+        use super::{mark_highlights, strip_marks, HL_OFF, HL_ON};
+        // Claude Code's tab row, as `tmux capture-pane -e` prints it.
+        let ansi = "\x1b[38;2;153;153;153m← \x1b[38;2;0;0;0m\x1b[48;2;177;185;249m ☐ Color \x1b[39m\x1b[49m ☐ Fruit  ✔ Submit  →\n";
+        let marked = mark_highlights(ansi);
+        assert_eq!(marked, format!("← {HL_ON} ☐ Color {HL_OFF} ☐ Fruit  ✔ Submit  →\n"));
+        assert_eq!(strip_marks(&marked), "←  ☐ Color  ☐ Fruit  ✔ Submit  →\n");
+        // A menu read from marked text keeps the marks and still finds options.
+        let pane = format!("──────────────\n{marked}Which color?\n❯ 1. Red\n  2. Blue\nEnter to select · Esc to cancel\n");
+        let m = super::extract_menu(&pane).unwrap();
+        assert!(m[0].contains(HL_ON));
+        assert!(super::menu_has_option(&m, '2'));
+    }
+
+    #[test]
+    fn review_step_without_hint_is_waiting() {
+        let pane = "←  ☒ Color  ☒ Fruit  ✔ Submit  →\nReview your answers\n ● Which color?\n   → blue\n❯ 1. Submit answers\n  2. Cancel\n\n";
+        assert_eq!(classify_pane(pane), PaneState::Waiting);
+        // An idle prompt box is not a menu.
+        assert_eq!(classify_pane("● done\n───\n❯ \n───\n  ⏵⏵ auto mode on\n"), PaneState::Idle);
     }
 
     #[test]

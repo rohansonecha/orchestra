@@ -514,18 +514,47 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> Option<(u16
             if let Some(menu) = &prev.menu {
                 rendered.push(Line::from(""));
                 for l in menu {
-                    let style = if l.trim_start().starts_with('❯') {
+                    let plain = crate::app::strip_marks(l);
+                    let style = if plain.trim_start().starts_with('❯') {
                         Style::default().fg(title_color()).add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(text())
                     };
-                    let chars: Vec<char> = l.chars().collect();
-                    let w = inner_w.saturating_sub(1).max(1);
-                    for chunk in chars.chunks(w) {
-                        rendered.push(Line::from(Span::styled(format!(" {}", chunk.iter().collect::<String>()), style)));
+                    // (char, highlighted) so wrapping keeps the agent's
+                    // background highlight, e.g. the current question tab.
+                    let mut cells: Vec<(char, bool)> = Vec::new();
+                    let mut hl = false;
+                    for c in l.chars() {
+                        match c {
+                            crate::app::HL_ON => hl = true,
+                            crate::app::HL_OFF => hl = false,
+                            c => cells.push((c, hl)),
+                        }
                     }
-                    if chars.is_empty() {
+                    // A highlight that is only spaces carries no meaning here.
+                    let any_hl = cells.iter().any(|&(c, h)| h && !c.is_whitespace());
+                    if cells.is_empty() {
                         rendered.push(Line::from(""));
+                    }
+                    let w = inner_w.saturating_sub(1).max(1);
+                    for chunk in cells.chunks(w) {
+                        let mut spans = vec![Span::raw(" ")];
+                        let mut run = String::new();
+                        let mut run_hl = false;
+                        for &(c, h) in chunk {
+                            let h = h && any_hl;
+                            if h != run_hl && !run.is_empty() {
+                                let st = if run_hl { style.add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { style };
+                                spans.push(Span::styled(std::mem::take(&mut run), st));
+                            }
+                            run_hl = h;
+                            run.push(c);
+                        }
+                        if !run.is_empty() {
+                            let st = if run_hl { style.add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { style };
+                            spans.push(Span::styled(run, st));
+                        }
+                        rendered.push(Line::from(spans));
                     }
                 }
             }
@@ -903,9 +932,8 @@ fn wrap_text(s: &str, max_w: usize) -> Vec<String> {
 }
 
 /// Format a `Vec<history::Msg>` into structured preview items for the RHS viewer.
-/// Shows only User prompts and the final Assistant text response per turn
-/// (hiding intermediary tool calls, command outputs, and mid-turn narration),
-/// uniformly across Claude Code, Codex, and pi.
+/// Shows user prompts and assistant text (hiding tool calls and command
+/// outputs), uniformly across Claude Code, Codex, and pi.
 pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
     use crate::history::{Block, Role};
 
@@ -923,12 +951,10 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
             .join("\n\n")
     };
 
-    // Collapse consecutive assistant messages between user turns and keep
-    // only the last assistant message that contains text. Questions the
-    // agent asked (AskUserQuestion) and the user's answers are shown as
-    // their own turns, since they are part of the conversation.
+    // User prompts, every assistant message with text, and questions the
+    // agent asked (AskUserQuestion) with the user's answers. Tool calls and
+    // their output stay hidden.
     let mut turns: Vec<PreviewLine> = Vec::new();
-    let mut pending_assistant: Option<String> = None;
     let mut asks: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     for m in msgs {
@@ -937,9 +963,6 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                 for b in &m.blocks {
                     if let Block::Result { id, output, .. } = b {
                         if asks.remove(id) {
-                            if let Some(a) = pending_assistant.take() {
-                                turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
-                            }
                             turns.push(PreviewLine { kind: PreviewKind::UserText, text: format_answers(output) });
                         }
                     }
@@ -949,23 +972,20 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                     // Tool-result-only user message (Claude/Codex/pi internal turn).
                     continue;
                 }
-                if let Some(a) = pending_assistant.take() {
-                    turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
-                }
                 turns.push(PreviewLine { kind: PreviewKind::UserText, text });
             }
             Role::Assistant => {
+                // Every assistant message with text is kept, so progress
+                // notes written during a long turn stay in the thread
+                // instead of each one replacing the last.
                 let mut parts: Vec<&str> = Vec::new();
                 for b in &m.blocks {
                     match b {
                         Block::Text(t) if !t.trim().is_empty() => parts.push(t.trim()),
                         Block::Call { id, tool: crate::history::Tool::Other { name, args } } if name == "AskUserQuestion" => {
                             if !parts.is_empty() {
-                                pending_assistant = Some(parts.join("\n\n"));
+                                turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: parts.join("\n\n") });
                                 parts.clear();
-                            }
-                            if let Some(a) = pending_assistant.take() {
-                                turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
                             }
                             turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: format_questions(args) });
                             asks.insert(id.clone());
@@ -974,17 +994,14 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                     }
                 }
                 if !parts.is_empty() {
-                    pending_assistant = Some(parts.join("\n\n"));
+                    turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: parts.join("\n\n") });
                 }
             }
         }
     }
-    if let Some(a) = pending_assistant {
-        turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: a });
-    }
 
     let mut out = Vec::new();
-    let start = turns.len().saturating_sub(40);
+    let start = turns.len().saturating_sub(120);
     if start > 0 {
         out.push(PreviewLine {
             kind: PreviewKind::Muted,
@@ -1052,6 +1069,23 @@ mod tests {
     fn two_answers_show_with_their_questions() {
         let out = format_answers("User has answered your questions: \"A?\"=\"x\", \"B?\"=\"y\". You can now continue.");
         assert_eq!(out, "A? → x\nB? → y");
+    }
+
+    #[test]
+    fn progress_notes_in_one_turn_are_all_kept() {
+        use crate::history::{Block, Msg, Role, Tool};
+        let call = |id: &str| Block::Call { id: id.into(), tool: Tool::Shell { command: "ls".into() } };
+        let res = |id: &str| Block::Result { id: id.into(), output: "x".into(), is_error: false };
+        let msgs = vec![
+            Msg { role: Role::User, blocks: vec![Block::Text("q".into())] },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("Checking A.".into()), call("1")] },
+            Msg { role: Role::User, blocks: vec![res("1")] },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("Checking B.".into()), call("2")] },
+            Msg { role: Role::User, blocks: vec![res("2")] },
+            Msg { role: Role::Assistant, blocks: vec![Block::Text("Done.".into())] },
+        ];
+        let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["q", "Checking A.", "Checking B.", "Done."]);
     }
 
     #[test]
@@ -1221,7 +1255,7 @@ mod tests {
     }
 
     #[test]
-    fn format_conversation_keeps_only_user_prompts_and_final_responses() {
+    fn format_conversation_keeps_prompts_and_all_assistant_text() {
         use crate::history::{Block, Msg, Role, Tool};
         let msgs = vec![
             Msg { role: Role::User, blocks: vec![Block::Text("Fix auth".into())] },
@@ -1239,10 +1273,11 @@ mod tests {
             Msg { role: Role::Assistant, blocks: vec![Block::Text("Fixed the race condition.".into())] },
         ];
         let lines = format_conversation(&msgs);
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].kind, PreviewKind::UserText);
         assert_eq!(lines[0].text, "Fix auth");
         assert_eq!(lines[1].kind, PreviewKind::AssistantText);
-        assert_eq!(lines[1].text, "Fixed the race condition.");
+        assert_eq!(lines[1].text, "Let me inspect auth.rs");
+        assert_eq!(lines[2].text, "Fixed the race condition.");
     }
 }

@@ -473,14 +473,48 @@ fn result_text(content: &Value) -> String {
 /// lines are a segment that was already translated in).
 pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     let lines = read_lines(path)?;
+    // Messages typed mid-turn are logged as `enqueue` the moment they are
+    // sent, but only enter the conversation when the agent takes them in,
+    // which can be many seconds later. Show them from the enqueue, and skip
+    // the copy that arrives later. Enqueues taken back for editing or
+    // cleared never show.
+    let mut cancelled: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut open: Vec<(usize, String)> = Vec::new();
+    for (i, e) in lines.iter().enumerate().skip(from) {
+        if e.get("type").and_then(Value::as_str) != Some("queue-operation") {
+            continue;
+        }
+        let content = e.get("content").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        match e.get("operation").and_then(Value::as_str) {
+            Some("enqueue") => open.push((i, content.to_string())),
+            Some("remove") => {
+                if let Some(p) = open.iter().position(|(_, c)| c == content) {
+                    let (idx, _) = open.remove(p);
+                    if e.get("reason").and_then(Value::as_str).is_none() {
+                        cancelled.insert(idx);
+                    }
+                }
+            }
+            Some("dequeue") => {
+                if !open.is_empty() {
+                    open.remove(0);
+                }
+            }
+            Some("popAll") => cancelled.extend(open.drain(..).map(|(idx, _)| idx)),
+            _ => {}
+        }
+    }
     let main: Vec<&Value> = lines
         .iter()
+        .enumerate()
         .skip(from)
-        .filter(|e| match e.get("type").and_then(Value::as_str) {
+        .filter(|(i, e)| match e.get("type").and_then(Value::as_str) {
             Some("user" | "assistant") => true,
             Some("attachment") => queued_prompt(e).is_some(),
+            Some("queue-operation") => !cancelled.contains(i) && enqueued_prompt(e).is_some(),
             _ => false,
         })
+        .map(|(_, e)| e)
         .filter(|e| e.get("isSidechain").and_then(Value::as_bool) != Some(true))
         .collect();
     let start = main
@@ -492,6 +526,8 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     // as attachments just before the tool result they rode in with; hold
     // them until that result is placed so calls stay next to their results.
     let mut queued: Vec<String> = Vec::new();
+    // Shown from their enqueue; the later copy of each is skipped once.
+    let mut early: Vec<String> = Vec::new();
     let flush = |msgs: &mut Vec<Msg>, queued: &mut Vec<String>| {
         for t in queued.drain(..) {
             push(msgs, Role::User, Block::Text(t));
@@ -500,14 +536,34 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     for e in &main[start..] {
         let content = e.pointer("/message/content").unwrap_or(&Value::Null);
         match e.get("type").and_then(Value::as_str) {
-            Some("attachment") => queued.extend(queued_prompt(e)),
+            Some("queue-operation") => {
+                if let Some(t) = enqueued_prompt(e) {
+                    early.push(t.clone());
+                    queued.push(t);
+                }
+            }
+            Some("attachment") => {
+                if let Some(t) = queued_prompt(e) {
+                    match early.iter().position(|x| *x == t) {
+                        Some(p) => {
+                            early.remove(p);
+                        }
+                        None => queued.push(t),
+                    }
+                }
+            }
             Some("user") => {
                 if e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
                     push(&mut msgs, Role::User, Block::Text(result_text(content)));
                     continue;
                 }
                 if let Some(t) = claude_user_text(e) {
-                    push(&mut msgs, Role::User, Block::Text(t));
+                    match early.iter().position(|x| *x == t.trim()) {
+                        Some(p) => {
+                            early.remove(p);
+                        }
+                        None => push(&mut msgs, Role::User, Block::Text(t)),
+                    }
                 }
                 for p in content.as_array().into_iter().flatten() {
                     match p.get("type").and_then(Value::as_str) {
@@ -544,6 +600,19 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     }
     flush(&mut msgs, &mut queued);
     Ok(msgs)
+}
+
+/// The text of an `enqueue` queue operation the user typed (not a task
+/// notification or agent message, which also pass through the queue).
+fn enqueued_prompt(e: &Value) -> Option<String> {
+    if e.get("operation").and_then(Value::as_str) != Some("enqueue") {
+        return None;
+    }
+    let t = e.get("content").and_then(Value::as_str)?.trim();
+    if t.is_empty() || t.starts_with("<task-notification") || t.starts_with("<agent-message") || t.starts_with("<system") {
+        return None;
+    }
+    Some(t.to_string())
 }
 
 /// The text of a message the user typed while Claude Code was mid-turn
@@ -1207,6 +1276,40 @@ mod tests {
         assert!(matches!(&msgs[2].blocks[0], Block::Result { .. }));
         assert!(matches!(&msgs[2].blocks[1], Block::Text(t) if t == "also check tests"));
         assert_eq!(msgs[2].blocks.len(), 2);
+    }
+
+    #[test]
+    fn claude_enqueued_messages_show_before_they_are_absorbed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        let enq = |c: &str| json!({"type":"queue-operation","operation":"enqueue","content":c});
+        // Sent mid-turn, not yet absorbed: shows already.
+        write_jsonl(&cc, &[
+            json!({"type":"user","message":{"content":"fix it"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
+            enq("also check tests"),
+            enq("<task-notification>x</task-notification>"),
+        ]);
+        let texts = |msgs: &[Msg]| -> Vec<String> {
+            msgs.iter().flat_map(|m| &m.blocks).filter_map(|b| match b { Block::Text(t) => Some(t.clone()), _ => None }).collect()
+        };
+        assert_eq!(texts(&read_claude(&cc, 0).unwrap()), vec!["fix it", "also check tests"]);
+        // Absorbed later: still shown once. A message taken back to edit never shows.
+        write_jsonl(&cc, &[
+            json!({"type":"user","message":{"content":"fix it"}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
+            enq("also check tests"),
+            enq("typo"),
+            json!({"type":"queue-operation","operation":"remove","content":"typo"}),
+            json!({"type":"queue-operation","operation":"remove","content":"also check tests","reason":"absorbed_mid_turn"}),
+            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"also check tests","commandMode":"prompt"}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a b"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}),
+            enq("next thing"),
+            json!({"type":"queue-operation","operation":"dequeue"}),
+            json!({"type":"user","message":{"content":"next thing"}}),
+        ]);
+        assert_eq!(texts(&read_claude(&cc, 0).unwrap()), vec!["fix it", "also check tests", "ok", "next thing"]);
     }
 
     #[test]
