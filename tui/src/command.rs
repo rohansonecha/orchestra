@@ -89,7 +89,7 @@ pub fn parse(input: &str) -> DispatchCommand {
             _ => DispatchCommand::Unknown { raw: trimmed.to_string() },
         },
         "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw" | "recap" | "issue"
-        | "feature" | "review" | "bug" | "qq" | "teleport" | "suspend" | "spawn" | "subtask" | "proposals" => {
+        | "feature" | "review" | "bug" | "qq" | "teleport" | "suspend" | "spawn" | "subtask" => {
             DispatchCommand::Session { name: cmd.to_string(), args: rest.to_string() }
         }
         // No target: open the picker.

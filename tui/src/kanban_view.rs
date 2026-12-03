@@ -72,8 +72,6 @@ pub struct TaskPreview {
 pub struct KanbanViewModel {
     pub repo_label: String,
     pub qq_count: usize,
-    /// Tasks agents proposed that wait for the user (A to review).
-    pub proposals: usize,
     /// All known project names (always starts with "default").
     pub projects: Vec<String>,
     /// Active project filter: `None` = All projects, `Some(name)` = one project.
@@ -121,11 +119,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let mut y = area.y;
 
     // Row 0: title bar + Tab hint on right.
-    let tab_hint = if vm.proposals > 0 {
-        format!("{} proposed (A) · Tab → Sessions ({}) ", vm.proposals, vm.qq_count)
-    } else {
-        format!("Tab → Sessions ({}) ", vm.qq_count)
-    };
+    let tab_hint = format!("Tab → Sessions ({}) ", vm.qq_count);
     let left_title = format!(" orchestra · kanban  {}", vm.repo_label);
     let pad_len = w.saturating_sub(left_title.chars().count() + tab_hint.chars().count());
     let header_line = Line::from(vec![
@@ -997,7 +991,6 @@ mod tests {
         KanbanViewModel {
             repo_label: "~/orchestra".into(),
             qq_count: 2,
-            proposals: 1,
             projects: vec!["default".into(), "gpu-manager".into()],
             active_project: Some("default".into()),
             columns: [

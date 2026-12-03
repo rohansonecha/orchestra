@@ -63,6 +63,25 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     match key.code {
         KeyCode::Esc => app.cancel_rhs_reply(),
         KeyCode::Char('c') if ctrl => return true,
+        // Answering a menu with nothing typed: keys drive the agent's menu.
+        KeyCode::Up if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_key("Up");
+        }
+        KeyCode::Down if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_key("Down");
+        }
+        KeyCode::Left if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_key("Left");
+        }
+        KeyCode::Right if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_key("Right");
+        }
+        KeyCode::Tab if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_key("Tab");
+        }
+        KeyCode::Enter if app.rhs_input.trim().is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_key("Enter");
+        }
         KeyCode::Enter => {
             // Nothing typed: open the session, as Enter does from the
             // bottom box (e.g. to answer a question the agent is showing).
@@ -209,12 +228,6 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
         // Shortcut list and answers: any key closes them.
         _ => return true,
     };
-    if matches!(p.purpose, crate::app::PickPurpose::Proposals)
-        && (key.code == KeyCode::Delete || (key.code == KeyCode::Char('x') && key.modifiers.contains(KeyModifiers::CONTROL)))
-    {
-        app.dismiss_proposal(p);
-        return true;
-    }
     let n = p.visible().len();
     match key.code {
         KeyCode::Esc => return true,
@@ -351,10 +364,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
             }
             KeyCode::Char('P') => {
                 app.start_new_project();
-                return false;
-            }
-            KeyCode::Char('A') => {
-                app.open_proposals();
                 return false;
             }
             KeyCode::Char('R') => {

@@ -1,13 +1,13 @@
 // spawn.rs — Create Kanban tasks from an existing session (#13): sub-tasks
 // linked to it, or standalone follow-ups in a chosen project. Shared by
 // `orchestra spawn` (run by agents inside a session), the TUI's /spawn and
-// /subtask, accepting a proposal, and the PWA's ingest endpoint.
+// /subtask, and the PWA's ingest endpoint.
 
 use std::path::{Path, PathBuf};
 
 use crate::classify::{self, IngestKind};
 use crate::config::Config;
-use crate::db::{Db, Proposal};
+use crate::db::Db;
 use crate::paths;
 use crate::repo;
 use crate::session::{self, Phase, Session};
@@ -154,25 +154,6 @@ pub fn set_title_if_unset(sess_name: &str, title: String) {
     }
 }
 
-/// Turn an accepted proposal into a running task.
-pub fn accept(db: &mut Db, p: &Proposal) -> Result<Session, String> {
-    let sess = create(
-        db,
-        &Request {
-            prompt: p.prompt.clone(),
-            project: p.project.clone(),
-            kind: p.kind,
-            phase: p.phase,
-            parent_id: p.parent_id.clone(),
-            spawned_from: p.spawned_from.clone(),
-            repo_dir: p.repo_dir.clone().map(PathBuf::from),
-            title: None,
-        },
-    )?;
-    db.remove_proposal(p.id);
-    Ok(sess)
-}
-
 // ---------------------------------------------------------------------------
 // `orchestra spawn`
 // ---------------------------------------------------------------------------
@@ -191,14 +172,11 @@ Start a Kanban task from the current orchestra session (or --from).
   --repo <dir>        git repo to branch the worktree from (default: the
                       origin's repo, else the current directory)
   --title <title>     card title (default: generated)
-  --from <session>    origin session name or id (default: this tmux session)
-  --propose           only suggest it: the user accepts or dismisses it in
-                      the Kanban TUI (press A) before anything runs";
+  --from <session>    origin session name or id (default: this tmux session)";
 
 #[derive(Debug, Default, PartialEq)]
 pub struct CliArgs {
     pub sub: bool,
-    pub propose: bool,
     pub phase: Option<Phase>,
     pub kind: Option<IngestKind>,
     pub project: Option<String>,
@@ -216,7 +194,6 @@ pub fn parse_cli(args: &[String]) -> Result<CliArgs, String> {
         let mut val = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
         match arg.as_str() {
             "--sub" => a.sub = true,
-            "--propose" => a.propose = true,
             "--phase" => {
                 let v = val("--phase")?;
                 a.phase = Some(Phase::parse(&v).ok_or_else(|| format!("unknown phase: {v}"))?);
@@ -281,24 +258,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
     let what = if a.sub { "sub-task" } else { "task" };
 
-    if a.propose {
-        let id = db
-            .add_proposal(&Proposal {
-                id: 0,
-                prompt,
-                project: project.clone(),
-                kind,
-                phase,
-                parent_id,
-                spawned_from,
-                repo_dir: repo_dir.map(|p| p.to_string_lossy().to_string()),
-                created_at: 0,
-            })
-            .map_err(|e| e.to_string())?;
-        println!("Proposed {what} #{id} in {project} · {}. The user accepts or dismisses it in the orchestra Kanban (A).", phase.label());
-        return Ok(());
-    }
-
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let sess = create(
         &mut db,
@@ -327,7 +286,6 @@ mod tests {
     fn parses_flags_and_prompt() {
         let a = parse_cli(&s(&["--sub", "--phase", "impl", "--repo", "/r", "plan", "issue", "#11"])).unwrap();
         assert!(a.sub);
-        assert!(!a.propose);
         assert_eq!(a.phase, Some(Phase::Implementation));
         assert_eq!(a.repo, Some(PathBuf::from("/r")));
         assert_eq!(a.prompt, "plan issue #11");

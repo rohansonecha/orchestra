@@ -346,10 +346,8 @@ per task instead of doing the work yourself:
 Write each prompt so a new agent can start without this conversation: include
 the findings, decisions and file paths it needs. Orchestra adds a pointer back
 to this session. Pass --repo when this session is not in the target repo.
-
-When you think a follow-up is worth doing but the user did not ask for it, add
-`--propose`: the user accepts or dismisses it in the Kanban before anything
-runs. `orchestra spawn --help` lists every option.
+Only spawn tasks the user asked for. `orchestra spawn --help` lists every
+option.
 ";
 
 /// Write the orchestra note plus all skills from ~/.orchestra/skills/*.md
