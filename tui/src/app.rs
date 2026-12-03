@@ -63,7 +63,7 @@ pub(crate) struct SentReply {
 pub(crate) enum ViewMode {
     /// Main sessions list (quick questions & ad-hoc sessions).
     Agent,
-    /// Kanban board for projects & tasks (Plan / Implementation / Testing / Review).
+    /// Kanban board for projects & tasks, one column per phase.
     Kanban,
 }
 
@@ -620,7 +620,7 @@ impl App {
                     return None;
                 }
                 let t = self.task_of(s)?;
-                if t.phase != phase {
+                if self.phases.column_of(&t.phase) != phase {
                     return None;
                 }
                 if let Some(proj) = &self.kanban_project {
@@ -646,7 +646,7 @@ impl App {
     /// Column and position of session `idx` on the board, if it is a task
     /// shown under the current project filter.
     pub(crate) fn board_position(&self, idx: usize) -> Option<(String, usize)> {
-        let phase = self.task_of(self.sessions.get(idx)?)?.phase.clone();
+        let phase = self.phases.column_of(&self.task_of(self.sessions.get(idx)?)?.phase).to_string();
         let pos = self.kanban_column_indices(&phase).iter().position(|&i| i == idx)?;
         Some((phase, pos))
     }
@@ -1007,8 +1007,7 @@ impl App {
         }
     }
 
-    /// Create and route an ingested prompt onto the Kanban board (Investigate for
-    /// Bugs & QQs, Plan/Impl/Test/Review for Features & Reviews).
+    /// Create an ingested prompt's task in `phase` on the Kanban board.
     pub(crate) fn route_ingested(
         &mut self,
         prompt: &str,
@@ -1904,19 +1903,25 @@ impl App {
             }
             "phase" => {
                 let words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
-                let listing = words.is_empty() || (words.len() == 1 && words[0] == "list");
-                self.status_message = match phases::exec(&self.db, &words) {
-                    Ok(out) => {
-                        self.reload_phases();
-                        if listing {
-                            let labels: Vec<&str> = self.phases.all().iter().map(|p| p.label.as_str()).collect();
-                            format!("Phases: {}  (orchestra phase list shows details)", labels.join(" → "))
-                        } else {
-                            out.lines().next().unwrap_or_default().to_string()
-                        }
-                    }
-                    Err(e) => e.lines().next().unwrap_or_default().to_string(),
+                let result = phases::exec(&self.db, &words);
+                if result.is_ok() {
+                    self.reload_phases();
+                }
+                let text = match result {
+                    Ok(t) | Err(t) => t,
                 };
+                let text = text.trim_end();
+                if text.lines().count() > 1 {
+                    // `list`, `--help` and usage errors: the full text.
+                    self.overlay = Some(Overlay::Text {
+                        title: "Phases".into(),
+                        subtitle: format!("/phase {}", args.trim()).trim_end().to_string(),
+                        body: text.to_string(),
+                    });
+                    self.status_message.clear();
+                } else {
+                    self.status_message = text.to_string();
+                }
             }
             "issue" => {
                 if args.trim().is_empty() {
@@ -3254,10 +3259,10 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/background", "<prompt> — start a session without opening it"),
     ("/feature", "<prompt> — start a Feature in Kanban"),
     ("/review", "<prompt> — start a Review directly in Kanban's Review column"),
-    ("/bug", "<prompt> — start a Bug investigation in Investigate"),
+    ("/bug", "<prompt> — start a Bug investigation"),
     ("/spawn", "[phase] <prompt> — start a follow-up task from the selected session"),
     ("/subtask", "[phase] <prompt> — start a sub-task of the selected Kanban task"),
-    ("/qq", "<prompt> — ask a Quick Question in Investigate (no worktree)"),
+    ("/qq", "<prompt> — ask a Quick Question (no worktree)"),
     ("/phase", "list | add | rename | move | set | delete — edit the board's phases"),
     ("/issue", "<what went wrong> — draft a GitHub issue for orchestra"),
     ("/theme", "<light|dark> — colors for orchestra and new pi sessions"),
@@ -3314,6 +3319,38 @@ mod tests {
     fn select_in_plan(app: &mut App, pos: usize) {
         app.kanban_phase = "plan".into();
         app.set_col_sel("plan", pos);
+    }
+
+    #[test]
+    fn task_in_unknown_phase_shows_in_plan() {
+        let (mut app, ids) = board_app();
+        app.db.move_phase(&ids[1], "plan", "bogus", None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_column_indices("plan").len(), 3);
+        let b = app.sessions.iter().position(|s| s.name == "b").unwrap();
+        assert_eq!(app.board_position(b).map(|(p, _)| p).as_deref(), Some("plan"));
+        app.select_on_board(b);
+        assert_eq!(selected_name(&app), "b");
+    }
+
+    #[test]
+    fn phase_command_shows_list_in_overlay() {
+        let (mut app, _) = board_app();
+        app.run_command("phase", "list");
+        match &app.overlay {
+            Some(Overlay::Text { title, body, .. }) => {
+                assert_eq!(title, "Phases");
+                assert!(body.contains("implementer") && body.lines().count() == 7, "{body}");
+            }
+            _ => panic!("no overlay"),
+        }
+        app.overlay = None;
+        app.run_command("phase", "rename implementation Build");
+        assert!(app.overlay.is_none());
+        assert_eq!(app.status_message, "Renamed implementation from Implementation to Build.");
+        assert_eq!(app.phases.label("implementation"), "Build");
+        app.run_command("phase", "bogus");
+        assert!(matches!(&app.overlay, Some(Overlay::Text { body, .. }) if body.starts_with("unknown command: bogus")));
     }
 
     #[test]
@@ -3555,11 +3592,12 @@ mod pane_state_tests {
 }
 
 /// `/spawn impl do X` → ("implementation", "do X"); no phase word → the
-/// phase features start in.
+/// phase features start in. Only keys and aliases are phase words: labels
+/// are free text and often verbs ("Build").
 pub(crate) fn split_phase(args: &str, phases: &Phases) -> (String, String) {
     let args = args.trim();
     let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
-    match phases.find(first) {
+    match phases.find_word(first) {
         Some(p) => (p.key.clone(), rest.trim().to_string()),
         None => (phases.for_kind(IngestKind::Feature).key.clone(), args.to_string()),
     }
@@ -3584,8 +3622,16 @@ mod spawn_cmd_tests {
         p.label = "Build".into();
         db.update_phase(&p).unwrap();
         let phases = db.phases();
-        assert_eq!(split_phase("Build add the flag", &phases), ("implementation".into(), "add the flag".into()));
+        assert_eq!(split_phase("Build the parser", &phases), ("plan".into(), "Build the parser".into()));
         assert_eq!(split_phase("impl x", &phases), ("implementation".into(), "x".into()));
+        exec_phase(&db, &["set", "implementation", "aliases", "impl,build"]);
+        let phases = db.phases();
+        assert_eq!(split_phase("build the parser", &phases), ("implementation".into(), "the parser".into()));
+    }
+
+    fn exec_phase(db: &Db, a: &[&str]) {
+        let words: Vec<String> = a.iter().map(|w| w.to_string()).collect();
+        phases::exec(db, &words).unwrap();
     }
 }
 

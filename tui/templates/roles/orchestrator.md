@@ -12,6 +12,8 @@ an answer), answer Rohan directly and skip everything below.
 
 {{PHASES}}
 
+Phases can change while you work; `orchestra phase list` shows the current table.
+
 1. Read the code. Write the three plan documents. Get each path with
    `orchestra task doc plan`, `orchestra task doc impl-plan`,
    `orchestra task doc test-plan` (each writes its template if missing).

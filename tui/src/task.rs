@@ -52,7 +52,8 @@ impl Role {
     }
 }
 
-/// The two points where Rohan approves: before Implementation, before merging.
+/// The two points where Rohan approves: after the plan, before merging.
+/// Which phases need them is the `approval` attribute of each phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalPoint {
     Plan,
@@ -164,8 +165,9 @@ pub fn move_notice(from_label: &str, to_label: &str, caller: &Caller, orchestrat
 }
 
 /// Move a task to another phase. The TUI, the PWA and `orchestra task move`
-/// all go through here. An orchestrator needs an unused plan approval to
-/// cross into Implementation; a move Rohan makes counts as his approval.
+/// all go through here. An orchestrator needs an unused approval for every
+/// gate the move passes (`Phases::gates`); a move Rohan makes counts as his
+/// approval.
 pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Result<Moved, String> {
     let task = db.task(task_id).ok_or_else(|| format!("no task {task_id}"))?;
     let phases = db.phases();
@@ -247,7 +249,7 @@ pub fn start_worker(
     replace: bool,
 ) -> Result<Session, String> {
     if role == Role::Orchestrator {
-        return Err("the orchestrator is the task's Plan session; start an implementer, tester or reviewer".into());
+        return Err("the orchestrator plans the task; start an implementer, tester or reviewer".into());
     }
     let missing = || format!("brief {} is missing or empty", brief.display());
     let brief = std::fs::canonicalize(brief).map_err(|_| missing())?;
@@ -336,7 +338,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| "(no orchestrator)".into());
     let mut out = format!("Task {}  \"{title}\"\n", task.id);
     let phases = db.phases();
-    out.push_str(&format!("{} · {} · {}\n", task.project, task.kind.label(), phases.label(&task.phase)));
+    out.push_str(&format!("{} · {} · {}\n", task.project, task.kind.label(), phases.label(phases.column_of(&task.phase))));
     if let Some(goal) = orch.as_ref().and_then(|s| s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)) {
         out.push_str(&format!("Goal: {}\n", goal.chars().take(100).collect::<String>()));
     }

@@ -36,7 +36,7 @@ check "human move recorded as approval" "$("$BIN" task status $K)" "moved by Roh
 check "feedback add" "$("$BIN" task feedback add $K --kind template --said "tables please" --proposal "templates use tables")" "Recorded feedback #1 (implementation, rohan)."
 check "feedback list" "$("$BIN" task feedback list)" "\"tables please\" → templates use tables"
 check "feedback list by phase" "$("$BIN" task feedback list --phase testing)" "No feedback yet."
-check "worker refuses orchestrator role" "$("$BIN" task worker start $K --role orchestrator --brief /etc/hostname 2>&1 || true)" "the orchestrator is the task's Plan session"
+check "worker refuses orchestrator role" "$("$BIN" task worker start $K --role orchestrator --brief /etc/hostname 2>&1 || true)" "the orchestrator plans the task"
 check "unknown task" "$("$BIN" task status --task zzzzzzzz 2>&1 || true)" "no task"
 check "phase list" "$("$BIN" phase list)" "implementation"
 check "phase list shows approval" "$("$BIN" phase list | grep '^3 ')" " plan "

@@ -180,6 +180,7 @@ fn phases_json(phases: &Phases) -> Vec<Value> {
 fn api_board() -> (u16, &'static str, Vec<u8>) {
     let db = Db::open_default();
     let projects = db.list_projects();
+    let phases = db.phases();
     let tasks_map = db.load_tasks();
     let members = db.load_members();
     let mut sessions = session::load_sessions();
@@ -201,13 +202,13 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "title": s.display_title(),
             "project": t.project,
             "kind": t.kind.as_str(),
-            "phase": t.phase,
+            "phase": phases.column_of(&t.phase),
             "model": s.tag(),
             "status": status,
             "age": ago(s.last_activity.max(s.created_at)),
         }));
     }
-    json_ok(json!({ "projects": projects, "phases": phases_json(&db.phases()), "tasks": tasks }))
+    json_ok(json!({ "projects": projects, "phases": phases_json(&phases), "tasks": tasks }))
 }
 
 fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {

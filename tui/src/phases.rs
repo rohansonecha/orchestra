@@ -145,6 +145,30 @@ impl Phases {
             .or_else(|| self.0.iter().find(|p| p.aliases.iter().any(|a| a.to_lowercase() == w)))
     }
 
+    /// The phase whose key or alias is `word` (labels do not count), ignoring
+    /// case and surrounding spaces. For a word that may be ordinary text, such
+    /// as the first word of a `/spawn` prompt.
+    pub fn find_word(&self, word: &str) -> Option<&Phase> {
+        let w = word.trim().to_lowercase();
+        if w.is_empty() {
+            return None;
+        }
+        self.0
+            .iter()
+            .find(|p| p.key == w)
+            .or_else(|| self.0.iter().find(|p| p.aliases.iter().any(|a| a.to_lowercase() == w)))
+    }
+
+    /// The column a task stored in phase `key` shows in: `key` itself when
+    /// the phase exists, else the phase features start in.
+    pub fn column_of<'a>(&'a self, key: &'a str) -> &'a str {
+        if self.get(key).is_some() {
+            key
+        } else {
+            &self.for_kind(IngestKind::Feature).key
+        }
+    }
+
     /// The label of `key`, or `key` itself when no phase has it.
     pub fn label<'a>(&'a self, key: &'a str) -> &'a str {
         self.get(key).map(|p| p.label.as_str()).unwrap_or(key)
@@ -329,6 +353,16 @@ fn split_args(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
     (words, flags)
 }
 
+/// Refuse any flag not in `allowed`.
+fn only_flags(flags: &HashMap<String, String>, allowed: &[&str]) -> Result<(), String> {
+    let mut bad: Vec<&String> = flags.keys().filter(|f| !allowed.contains(&f.as_str())).collect();
+    bad.sort();
+    match bad.first() {
+        Some(f) => Err(format!("unknown option: {f}\n\n{USAGE}")),
+        None => Ok(()),
+    }
+}
+
 fn resolve<'a>(phases: &'a Phases, word: &str) -> Result<&'a Phase, String> {
     phases.find(word).ok_or_else(|| format!("unknown phase: {word}"))
 }
@@ -423,20 +457,14 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
     let db_err = |e: rusqlite::Error| format!("phase DB write failed: {e}");
     match w.as_slice() {
         [] | ["list"] => {
-            if let Some(f) = flags.keys().next() {
-                return Err(format!("unknown option: {f}\n\n{USAGE}"));
-            }
+            only_flags(&flags, &[])?;
             Ok(list_text(db, &phases))
         }
         ["add", key, label @ ..] => {
             if label.is_empty() {
                 return Err("add needs a key and a label".into());
             }
-            for f in flags.keys() {
-                if !["--after", "--approval", "--worker", "--intake", "--hint"].contains(&f.as_str()) {
-                    return Err(format!("unknown option: {f}\n\n{USAGE}"));
-                }
-            }
+            only_flags(&flags, &["--after", "--approval", "--worker", "--intake", "--hint"])?;
             let key = key.trim().to_string();
             check_key(&key)?;
             check_name(&phases, None, &key)?;
@@ -464,6 +492,7 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
         }
         ["add"] => Err("add needs a key and a label".into()),
         ["rename", phase, label @ ..] if !label.is_empty() => {
+            only_flags(&flags, &[])?;
             let mut p = resolve(&phases, phase)?.clone();
             let new = label.join(" ");
             check_label(&phases, Some(&p.key), &new)?;
@@ -473,6 +502,10 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
         }
         ["rename", ..] => Err("rename needs a phase and a new label".into()),
         ["move", phase] => {
+            only_flags(&flags, &["--after", "--before", "--first"])?;
+            if flags.len() > 1 {
+                return Err("move takes one of --first, --after, --before".into());
+            }
             let p = resolve(&phases, phase)?;
             let mut keys: Vec<String> = phases.all().iter().map(|q| q.key.clone()).filter(|k| *k != p.key).collect();
             let other = |flag: &str| -> Result<usize, String> {
@@ -497,6 +530,7 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
         }
         ["move", ..] => Err("move needs a phase and --after <phase>, --before <phase> or --first".into()),
         ["set", phase, attr, value @ ..] if !value.is_empty() => {
+            only_flags(&flags, &[])?;
             let mut p = resolve(&phases, phase)?.clone();
             let own = p.key.clone();
             let v = value.join(" ");
@@ -533,6 +567,7 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
         }
         ["set", ..] => Err("set needs a phase, an attribute and a value".into()),
         ["delete", phase] => {
+            only_flags(&flags, &[])?;
             let p = resolve(&phases, phase)?;
             db.delete_phase(&p.key)?;
             Ok(format!("Deleted phase {}.\n", p.key))
@@ -599,6 +634,24 @@ mod tests {
         assert_eq!(s.find("Investigate").unwrap().key, "investigate");
         assert!(s.find("bogus").is_none());
         assert!(s.find("").is_none());
+    }
+
+    #[test]
+    fn find_word_skips_labels() {
+        let mut s = Phases::seed();
+        s.0[2].label = "Build".into();
+        assert!(s.find_word("build").is_none());
+        assert_eq!(s.find("build").unwrap().key, "implementation");
+        assert_eq!(s.find_word("impl").unwrap().key, "implementation");
+        assert_eq!(s.find_word(" Review ").unwrap().key, "review");
+        assert!(s.find_word("").is_none());
+    }
+
+    #[test]
+    fn unknown_phase_shows_in_feature_column() {
+        let s = Phases::seed();
+        assert_eq!(s.column_of("testing"), "testing");
+        assert_eq!(s.column_of("bogus"), "plan");
     }
 
     #[test]
@@ -795,6 +848,13 @@ mod tests {
         assert!(err(&["set", "plan", "worker", "orchestrator"]).contains("the orchestrator is not a phase worker"));
         assert!(err(&["move", "plan", "--after", "planning"]).contains("a phase cannot move relative to itself"));
         assert!(err(&["move", "plan"]).contains("needs --after"));
+        assert!(err(&["move", "plan", "--first", "--after", "review"]).contains("move takes one of --first, --after, --before"));
+        assert!(err(&["move", "plan", "--afer", "review"]).contains("unknown option: --afer"));
+        assert!(err(&["set", "plan", "hint", "Ready", "--now"]).contains("unknown option: --now"));
+        assert!(err(&["rename", "plan", "X", "--y"]).contains("unknown option: --y"));
+        assert!(err(&["delete", "plan", "--force"]).contains("unknown option: --force"));
+        assert!(err(&["list", "--all"]).contains("unknown option: --all"));
+        assert!(err(&["add", "qa", "QA", "--aftr", "plan"]).contains("unknown option: --aftr"));
         assert!(err(&["frobnicate"]).contains("unknown command"));
         assert!(err(&["--help"]).starts_with("usage: orchestra phase"));
         // Renaming to its own alias is allowed.
