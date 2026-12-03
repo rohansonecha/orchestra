@@ -11,7 +11,7 @@ use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, disable_raw_mo
 use crate::app::*;
 use crate::commands;
 use crate::line_edit;
-use crate::session::{self, SessionState};
+use crate::session::{self, Phase, SessionState};
 
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     app.sync_rhs_draft();
@@ -196,7 +196,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     app.follow_pending = None;
                     app.input_mode = InputMode::Dispatch;
                     app.kanban_project = proj.clone();
-                    app.kanban_col_sel = [0; 5];
+                    app.kanban_col_sel = [0; Phase::ALL.len()];
                     app.preview_scroll = 0;
                     return;
                 }
@@ -450,12 +450,12 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 let idx = (c as usize) - ('1' as usize);
                 if idx == 0 {
                     app.kanban_project = None;
-                    app.kanban_col_sel = [0; 5];
+                    app.kanban_col_sel = [0; Phase::ALL.len()];
                     app.preview_scroll = 0;
                     return false;
                 } else if let Some(proj) = app.projects.get(idx - 1).cloned() {
                     app.kanban_project = Some(proj);
-                    app.kanban_col_sel = [0; 5];
+                    app.kanban_col_sel = [0; Phase::ALL.len()];
                     app.preview_scroll = 0;
                     return false;
                 }

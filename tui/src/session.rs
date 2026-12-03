@@ -58,15 +58,18 @@ pub enum Phase {
     Implementation,
     Testing,
     Review,
+    /// Merged or otherwise finished; nothing runs in it.
+    Done,
 }
 
 impl Phase {
-    pub const ALL: [Phase; 5] = [
+    pub const ALL: [Phase; 6] = [
         Phase::Investigate,
         Phase::Plan,
         Phase::Implementation,
         Phase::Testing,
         Phase::Review,
+        Phase::Done,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -76,6 +79,7 @@ impl Phase {
             Self::Implementation => "implementation",
             Self::Testing => "testing",
             Self::Review => "review",
+            Self::Done => "done",
         }
     }
 
@@ -86,6 +90,7 @@ impl Phase {
             Self::Implementation => "Implementation",
             Self::Testing => "Testing",
             Self::Review => "Review",
+            Self::Done => "Done",
         }
     }
 
@@ -96,6 +101,7 @@ impl Phase {
             Self::Implementation => 2,
             Self::Testing => 3,
             Self::Review => 4,
+            Self::Done => 5,
         }
     }
 
@@ -118,6 +124,7 @@ impl Phase {
             "impl" | "implementation" | "implement" => Some(Self::Implementation),
             "test" | "testing" => Some(Self::Testing),
             "review" | "reviewing" => Some(Self::Review),
+            "done" | "finished" | "merged" => Some(Self::Done),
             _ => None,
         }
     }
@@ -1144,6 +1151,11 @@ pub fn append_stop_log(logs_dir: &std::path::Path, name: &str, stop: &Stop) {
     }
 }
 
+/// "1 idle minute" or "<n> idle minutes".
+pub fn idle_minutes_text(n: u64) -> String {
+    if n == 1 { "1 idle minute".into() } else { format!("{n} idle minutes") }
+}
+
 /// Kanban RHS label for a stopped session, in local time.
 pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     let Some(stop) = stop else {
@@ -1158,8 +1170,7 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     let by = if stop.reason == StopReason::Command { " by /suspend" } else { "" };
     let idle = match stop.idle_minutes {
         0 => String::new(),
-        1 => " after 1 idle minute".into(),
-        n => format!(" after {n} idle minutes"),
+        n => format!(" after {}", idle_minutes_text(n)),
     };
     format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
 }
@@ -1227,6 +1238,12 @@ mod tests {
     }
 
     #[test]
+    fn idle_minutes_text_plural() {
+        assert_eq!(idle_minutes_text(1), "1 idle minute");
+        assert_eq!(idle_minutes_text(2), "2 idle minutes");
+    }
+
+    #[test]
     fn stopped_label_one_minute() {
         assert!(stopped_label(Some(&stop(StopReason::Idle, 1)), ts(3, 11, 0, 0)).contains("after 1 idle minute ·"));
     }
@@ -1290,7 +1307,9 @@ mod tests {
         assert_eq!(Phase::Investigate.next(), Some(Phase::Plan));
         assert_eq!(Phase::Plan.next(), Some(Phase::Implementation));
         assert_eq!(Phase::Plan.prev(), Some(Phase::Investigate));
-        assert_eq!(Phase::Review.next(), None);
+        assert_eq!(Phase::Review.next(), Some(Phase::Done));
+        assert_eq!(Phase::Done.next(), None);
+        assert_eq!(Phase::parse("merged"), Some(Phase::Done));
         assert_eq!(Phase::Review.prev(), Some(Phase::Testing));
         assert_eq!(Phase::parse("impl"), Some(Phase::Implementation));
         assert_eq!(Phase::parse("Planning"), Some(Phase::Plan));

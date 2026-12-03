@@ -417,7 +417,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             .collect();
         kanban_view::Column {
             phase,
-            default_model: short_target(&app.phase_target(phase)),
+            default_model: if phase == Phase::Done { "finished".into() } else { short_target(&app.phase_target(phase)) },
             cards,
         }
     };
@@ -428,6 +428,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         make_col(Phase::Implementation),
         make_col(Phase::Testing),
         make_col(Phase::Review),
+        make_col(Phase::Done),
     ];
 
     let tick = std::time::SystemTime::now()

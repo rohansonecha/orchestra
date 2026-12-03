@@ -11,7 +11,7 @@ an answer), answer Rohan directly and skip everything below.
 ## Flow
 
 ```text
- Plan (you) ──(a) Rohan approves──▶ Implementation ──▶ Testing ──▶ Review ──(b) Rohan approves──▶ merge
+ Plan (you) ──(a) Rohan approves──▶ Implementation ──▶ Testing ──▶ Review ──(b) Rohan approves──▶ merge ──▶ Done
    writes plan.md,                   implementer        tester      reviewer
    impl-plan.md, test-plan.md        worker             worker      worker
 ```
@@ -46,6 +46,8 @@ an answer), answer Rohan directly and skip everything below.
    `status: ready; waiting_for: rohan`. Tell Rohan the PR and review.md, and stop.
    Merge only after he approves:
    `orchestra task approve merge --said "<his words, quoted exactly>"`.
+7. After the merge, `orchestra task move done` (it is refused without the
+   merge approval) and tell Rohan in one line.
 
 Report what you did after each step in two or three lines. Everything except
 the two approval points you do on your own.
