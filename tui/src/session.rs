@@ -1144,6 +1144,11 @@ pub fn append_stop_log(logs_dir: &std::path::Path, name: &str, stop: &Stop) {
     }
 }
 
+/// "1 idle minute" or "<n> idle minutes".
+pub fn idle_minutes_text(n: u64) -> String {
+    if n == 1 { "1 idle minute".into() } else { format!("{n} idle minutes") }
+}
+
 /// Kanban RHS label for a stopped session, in local time.
 pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     let Some(stop) = stop else {
@@ -1158,8 +1163,7 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     let by = if stop.reason == StopReason::Command { " by /suspend" } else { "" };
     let idle = match stop.idle_minutes {
         0 => String::new(),
-        1 => " after 1 idle minute".into(),
-        n => format!(" after {n} idle minutes"),
+        n => format!(" after {}", idle_minutes_text(n)),
     };
     format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
 }
@@ -1224,6 +1228,12 @@ mod tests {
             "Stopped at 10:40 by /suspend after 5 idle minutes · reply or Enter restarts it"
         );
         assert_eq!(stopped_label(Some(&stop(StopReason::Command, 0)), now), "Stopped at 10:40 by /suspend · reply or Enter restarts it");
+    }
+
+    #[test]
+    fn idle_minutes_text_plural() {
+        assert_eq!(idle_minutes_text(1), "1 idle minute");
+        assert_eq!(idle_minutes_text(2), "2 idle minutes");
     }
 
     #[test]
