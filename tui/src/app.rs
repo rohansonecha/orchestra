@@ -280,8 +280,8 @@ pub(crate) struct App {
     pub(crate) kanban_project: Option<String>,
     /// Currently focused phase column in Kanban.
     pub(crate) kanban_phase: Phase,
-    /// Selected card index within each of the 5 phase columns.
-    pub(crate) kanban_col_sel: [usize; 5],
+    /// Selected card index within each phase column.
+    pub(crate) kanban_col_sel: [usize; Phase::ALL.len()],
     /// The view as last written to view.json (see `save_view`).
     pub(crate) saved_view: crate::view_state::ViewState,
     /// A list row to select once the outside-session scan lists it.
@@ -390,7 +390,7 @@ impl App {
             projects,
             kanban_project: None,
             kanban_phase: Phase::Plan,
-            kanban_col_sel: [0; 5],
+            kanban_col_sel: [0; Phase::ALL.len()],
             saved_view: Default::default(),
             pending_row: None,
             kanban_layout: KanbanLayout::default(),
@@ -900,7 +900,7 @@ impl App {
             Ok(p) => {
                 self.projects = self.db.list_projects();
                 self.kanban_project = Some(p.clone());
-                self.kanban_col_sel = [0; 5];
+                self.kanban_col_sel = [0; Phase::ALL.len()];
                 self.preview_scroll = 0;
                 self.status_message = format!("Project '{p}' ready");
             }

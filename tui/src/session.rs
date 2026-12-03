@@ -58,15 +58,18 @@ pub enum Phase {
     Implementation,
     Testing,
     Review,
+    /// Merged or otherwise finished; nothing runs in it.
+    Done,
 }
 
 impl Phase {
-    pub const ALL: [Phase; 5] = [
+    pub const ALL: [Phase; 6] = [
         Phase::Investigate,
         Phase::Plan,
         Phase::Implementation,
         Phase::Testing,
         Phase::Review,
+        Phase::Done,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -76,6 +79,7 @@ impl Phase {
             Self::Implementation => "implementation",
             Self::Testing => "testing",
             Self::Review => "review",
+            Self::Done => "done",
         }
     }
 
@@ -86,6 +90,7 @@ impl Phase {
             Self::Implementation => "Implementation",
             Self::Testing => "Testing",
             Self::Review => "Review",
+            Self::Done => "Done",
         }
     }
 
@@ -96,6 +101,7 @@ impl Phase {
             Self::Implementation => 2,
             Self::Testing => 3,
             Self::Review => 4,
+            Self::Done => 5,
         }
     }
 
@@ -118,6 +124,7 @@ impl Phase {
             "impl" | "implementation" | "implement" => Some(Self::Implementation),
             "test" | "testing" => Some(Self::Testing),
             "review" | "reviewing" => Some(Self::Review),
+            "done" | "finished" | "merged" => Some(Self::Done),
             _ => None,
         }
     }
@@ -1290,7 +1297,9 @@ mod tests {
         assert_eq!(Phase::Investigate.next(), Some(Phase::Plan));
         assert_eq!(Phase::Plan.next(), Some(Phase::Implementation));
         assert_eq!(Phase::Plan.prev(), Some(Phase::Investigate));
-        assert_eq!(Phase::Review.next(), None);
+        assert_eq!(Phase::Review.next(), Some(Phase::Done));
+        assert_eq!(Phase::Done.next(), None);
+        assert_eq!(Phase::parse("merged"), Some(Phase::Done));
         assert_eq!(Phase::Review.prev(), Some(Phase::Testing));
         assert_eq!(Phase::parse("impl"), Some(Phase::Implementation));
         assert_eq!(Phase::parse("Planning"), Some(Phase::Plan));

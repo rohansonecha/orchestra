@@ -134,6 +134,19 @@ pub fn crosses_plan_gate(from: Phase, to: Phase) -> bool {
     from.index() <= Phase::Plan.index() && to.index() >= Phase::Implementation.index()
 }
 
+/// The approval points a move crosses: the plan gate (a), and the merge
+/// gate (b) when the task moves into Done.
+pub fn gates(from: Phase, to: Phase) -> Vec<ApprovalPoint> {
+    let mut g = Vec::new();
+    if crosses_plan_gate(from, to) {
+        g.push(ApprovalPoint::Plan);
+    }
+    if to == Phase::Done && from != Phase::Done {
+        g.push(ApprovalPoint::Merge);
+    }
+    g
+}
+
 /// Only Rohan and the orchestrator drive a task.
 pub fn may_drive(caller: &Caller, task_id: &str) -> Result<(), String> {
     match caller {
@@ -176,23 +189,28 @@ pub fn move_task(db: &mut Db, task_id: &str, to: Phase, caller: &Caller) -> Resu
         return Err(format!("the task is already in {}", to.label()));
     }
     may_drive(caller, task_id)?;
-    let gate = crosses_plan_gate(task.phase, to);
-    let approval = if gate && *caller == Caller::Member(Role::Orchestrator) {
-        Some(db.unused_approval(task_id, ApprovalPoint::Plan.as_str()).ok_or_else(|| {
-            "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\"".to_string()
-        })?)
-    } else {
-        None
-    };
+    let gates = gates(task.phase, to);
+    let mut approvals = Vec::new();
+    if *caller == Caller::Member(Role::Orchestrator) {
+        for g in &gates {
+            let a = db.unused_approval(task_id, g.as_str()).ok_or_else(|| match g {
+                ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\"".to_string(),
+                ApprovalPoint::Merge => "Rohan has not approved the merge. Ask him at approval point (b), then run: orchestra task approve merge --said \"<his words>\"".to_string(),
+            })?;
+            approvals.push(a);
+        }
+    }
     let orch = db.orchestrator_of(task_id).and_then(|id| spawn::find_session(&id));
     let label = orch.as_ref().map(|s| Target { backend: s.backend, model: s.model.clone() }.label());
     let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| task_id.to_string());
     db.move_phase(task_id, task.phase, to, label.as_deref()).map_err(|e| format!("phase move failed: {e}"))?;
-    if let Some(a) = approval {
+    for a in approvals {
         let _ = db.use_approval(a.id);
     }
-    if let (true, Caller::Human(src)) = (gate, caller) {
-        let _ = db.record_approval(task_id, ApprovalPoint::Plan.as_str(), &format!("moved by Rohan in the {src}"), true);
+    if let Caller::Human(src) = caller {
+        for g in &gates {
+            let _ = db.record_approval(task_id, g.as_str(), &format!("moved by Rohan in the {src}"), true);
+        }
     }
     let notice = move_notice(task.phase, to, caller, orch.as_ref().map(|s| s.name.as_str()));
     Ok(Moved { from: task.phase, to, title, notice })
@@ -661,6 +679,20 @@ mod tests {
         assert!(db.unused_approval(&id, "plan").is_none());
         move_task(&mut db, &id, Phase::Plan, &orch).unwrap();
         assert!(move_task(&mut db, &id, Phase::Implementation, &orch).is_err());
+    }
+
+    #[test]
+    fn orchestrator_needs_merge_approval_for_done() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, Phase::Review);
+        let orch = Caller::Member(Role::Orchestrator);
+        let e = move_task(&mut db, &id, Phase::Done, &orch).unwrap_err();
+        assert!(e.contains("approval point (b)"), "{e}");
+        db.record_approval(&id, "merge", "merge it", false).unwrap();
+        move_task(&mut db, &id, Phase::Done, &orch).unwrap();
+        assert!(db.unused_approval(&id, "merge").is_none());
+        assert_eq!(gates(Phase::Plan, Phase::Done), vec![ApprovalPoint::Plan, ApprovalPoint::Merge]);
+        assert!(gates(Phase::Done, Phase::Review).is_empty());
     }
 
     #[test]

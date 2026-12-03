@@ -173,8 +173,8 @@ pub struct KanbanViewModel {
     pub projects: Vec<String>,
     /// Active project filter: `None` = All projects, `Some(name)` = one project.
     pub active_project: Option<String>,
-    /// Five columns in `Phase::ALL` order (Investigate, Plan, Implementation, Testing, Review).
-    pub columns: [Column; 5],
+    /// One column per phase, in `Phase::ALL` order.
+    pub columns: [Column; Phase::ALL.len()],
     pub selected_phase: Phase,
     pub selected_index: usize,
     /// RHS pane width as a percentage of total width (20..=75).
@@ -1522,6 +1522,7 @@ mod tests {
                 mk(Phase::Implementation, Vec::new()),
                 mk(Phase::Testing, Vec::new()),
                 mk(Phase::Review, Vec::new()),
+                mk(Phase::Done, Vec::new()),
             ],
             selected_phase: Phase::Plan,
             selected_index: 0,
