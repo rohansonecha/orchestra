@@ -88,6 +88,10 @@ pub(crate) struct Activity {
     pub(crate) waiting: bool,
     /// While waiting: the menu the agent is showing, read from its pane.
     pub(crate) menu: Option<Vec<String>>,
+    /// pi / Codex: messages queued for the agent, read from its pane
+    /// (they keep them only in memory). Claude Code's come from its
+    /// transcript instead.
+    pub(crate) queued: Vec<String>,
     pub(crate) looping: bool,
     pub(crate) summary: Option<String>,
     pub(crate) last_active: Option<u64>,
@@ -1123,7 +1127,12 @@ impl App {
             if let Some(p) = &path {
                 self.transcript_paths.insert(sid, p.clone());
             }
-            let state = if live.contains_key(&name) { pane_state(&name) } else { PaneState::Idle };
+            let screen = if live.contains_key(&name) { pane_capture(&name, 12) } else { None };
+            let state = screen.as_deref().map(classify_pane).unwrap_or(PaneState::Idle);
+            let queued = match (&screen, backend) {
+                (Some(t), Backend::Pi | Backend::Codex) => screen_queue(t),
+                _ => Vec::new(),
+            };
             let working = state == PaneState::Working;
             let waiting = state == PaneState::Waiting;
             let menu = if waiting { read_menu(&name).and_then(|(_, m)| m) } else { None };
@@ -1143,7 +1152,7 @@ impl App {
             if working || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
                 self.last_used.insert(name.clone(), Instant::now());
             }
-            self.activity.insert(name, Activity { working, waiting, menu, looping, summary, last_active });
+            self.activity.insert(name, Activity { working, waiting, menu, queued, looping, summary, last_active });
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
@@ -2547,6 +2556,62 @@ pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     (!menu.is_empty()).then_some(menu)
 }
 
+/// Messages queued for a busy pi or Codex agent, as drawn on its screen:
+/// pi lists `Steering: …` / `Follow-up: …` lines above its editor; Codex
+/// lists `↳ …` under "Queued follow-up inputs" or "Messages to be
+/// submitted …". Wrapped lines are joined back together.
+pub(crate) fn screen_queue(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    // Inside an item that may wrap onto more lines.
+    let mut in_item = false;
+    let mut in_codex = false;
+    for line in text.lines() {
+        let t = line.trim();
+        let is_codex_head = t.contains("Queued follow-up inputs") || t.contains("Messages to be submitted");
+        if is_codex_head {
+            in_codex = true;
+            in_item = false;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Steering: ").or_else(|| t.strip_prefix("Follow-up: ")) {
+            out.push(rest.trim().to_string());
+            in_item = true;
+            in_codex = false;
+            continue;
+        }
+        if in_codex {
+            if let Some(rest) = t.strip_prefix("↳ ") {
+                out.push(rest.trim().to_string());
+                in_item = true;
+                continue;
+            }
+        }
+        let ends = t.is_empty()
+            || t.starts_with('↳')
+            || t.starts_with('─')
+            || t.starts_with('›')
+            || t.starts_with('•')
+            || t.contains("edit last queued")
+            || t.contains("to edit all queued");
+        if ends {
+            // A blank line or another `↳` keeps a Codex list open; a hint,
+            // rule or new block ends it.
+            in_item = false;
+            if !(t.is_empty() || t.starts_with('↳')) {
+                in_codex = false;
+            }
+            continue;
+        }
+        if in_item {
+            if let Some(last) = out.last_mut() {
+                last.push(' ');
+                last.push_str(t);
+            }
+        }
+    }
+    out
+}
+
 /// Whether a menu has an option numbered `n` ("❯ 1." or "  2.").
 pub(crate) fn menu_has_option(menu: &[String], n: char) -> bool {
     menu.iter().any(|l| {
@@ -2813,6 +2878,15 @@ mod pane_state_tests {
         assert_eq!(classify_pane(pane), PaneState::Waiting);
         // An idle prompt box is not a menu.
         assert_eq!(classify_pane("● done\n───\n❯ \n───\n  ⏵⏵ auto mode on\n"), PaneState::Idle);
+    }
+
+    #[test]
+    fn pi_and_codex_queues_are_read_from_the_screen() {
+        let pi = "────\n Steering: steer via enter\n Follow-up: follow up that is long and\n wraps onto a second line\n ↳ Alt+Up to edit all queued messages\n── ⠧ Working ────\n────\n";
+        assert_eq!(super::screen_queue(pi), vec!["steer via enter", "follow up that is long and wraps onto a second line"]);
+        let codex = "› Write a story\n› steer via enter\n• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ queued via tab\n  ↳ another one\n    shift+← edit last queued message\n› Ask Codex to do anything\n";
+        assert_eq!(super::screen_queue(codex), vec!["queued via tab", "another one"]);
+        assert!(super::screen_queue("• Working\n› Ask Codex to do anything\n").is_empty());
     }
 
     #[test]

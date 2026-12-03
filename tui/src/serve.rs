@@ -229,6 +229,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     };
     let mut preview = preview;
     preview.extend(kanban_view::queued_lines(s));
+    preview.extend(kanban_view::screen_queued_lines(s));
     let messages: Vec<Value> = preview
         .into_iter()
         .filter(|p| p.kind != PreviewKind::Muted)

@@ -424,7 +424,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         .unwrap_or(0);
 
     let preview = app.kanban_selected().map(|idx| {
-        let lines = app.preview_lines_for(idx);
+        let mut lines = app.preview_lines_for(idx);
+        // pi / Codex keep queued messages on screen only; read with activity.
+        if let Some(a) = app.activity.get(&app.sessions[idx].name) {
+            lines.extend(a.queued.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
+        }
         let s = &app.sessions[idx];
         let t = app.task_of(s);
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");

@@ -58,16 +58,26 @@ pub enum PreviewKind {
     Queued,
 }
 
-/// The messages a session's agent has not taken in yet, as preview lines.
+/// The messages a session's agent has not taken in yet, as preview lines:
+/// Claude Code's from its transcript (Claude sessions only).
 pub fn queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
     if sess.backend != crate::session::Backend::Claude {
         return Vec::new();
     }
     let Some(path) = crate::switch::native_transcript(sess) else { return Vec::new() };
-    crate::history::claude_pending(&path)
-        .into_iter()
-        .map(|text| PreviewLine { kind: PreviewKind::Queued, text })
-        .collect()
+    to_queued(crate::history::claude_pending(&path))
+}
+
+/// pi and Codex keep queued messages in memory; read them off the pane.
+pub fn screen_queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
+    if !matches!(sess.backend, crate::session::Backend::Pi | crate::session::Backend::Codex) {
+        return Vec::new();
+    }
+    crate::app::pane_capture(&sess.name, 12).map(|t| to_queued(crate::app::screen_queue(&t))).unwrap_or_default()
+}
+
+fn to_queued(texts: Vec<String>) -> Vec<PreviewLine> {
+    texts.into_iter().map(|text| PreviewLine { kind: PreviewKind::Queued, text }).collect()
 }
 
 #[derive(Debug, Clone)]
