@@ -77,6 +77,24 @@ pub fn screen_queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
     crate::app::pane_capture(&sess.name, 12).map(|t| to_queued(crate::app::screen_queue(&t))).unwrap_or_default()
 }
 
+/// Add queued messages not shown yet: a text already queued, or among
+/// the last user messages of the thread, is skipped (compared without
+/// whitespace differences, since panes and transcripts wrap text).
+pub fn add_queued(lines: &mut Vec<PreviewLine>, texts: Vec<String>) {
+    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut seen: std::collections::HashSet<String> = lines
+        .iter()
+        .filter(|l| l.kind == PreviewKind::Queued)
+        .map(|l| norm(&l.text))
+        .chain(lines.iter().rev().filter(|l| l.kind == PreviewKind::UserText).take(3).map(|l| norm(&l.text)))
+        .collect();
+    for t in texts {
+        if seen.insert(norm(&t)) {
+            lines.push(PreviewLine { kind: PreviewKind::Queued, text: t });
+        }
+    }
+}
+
 fn to_queued(texts: Vec<String>) -> Vec<PreviewLine> {
     texts.into_iter().map(|text| PreviewLine { kind: PreviewKind::Queued, text }).collect()
 }
@@ -1794,5 +1812,16 @@ mod tests {
         }
         assert!(rows[2].starts_with(" board │ a long"), "{rows:?}");
         assert_eq!(table_cells("| a \\| b | c |"), vec!["a | b", "c"]);
+    }
+
+    #[test]
+    fn a_queued_message_shows_once() {
+        let mut lines = vec![
+            PreviewLine { kind: PreviewKind::UserText, text: "first".into() },
+            PreviewLine { kind: PreviewKind::Queued, text: "also check  the tests".into() },
+        ];
+        add_queued(&mut lines, vec!["also check the tests".into(), "first".into(), "new one".into(), "new one".into()]);
+        let q: Vec<&str> = lines.iter().filter(|l| l.kind == PreviewKind::Queued).map(|l| l.text.as_str()).collect();
+        assert_eq!(q, vec!["also check  the tests", "new one"]);
     }
 }

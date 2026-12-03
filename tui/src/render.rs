@@ -456,13 +456,18 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let card = app.rhs_card().unwrap_or(idx);
         let mut lines = app.preview_lines_for(idx);
         // pi / Codex keep queued messages on screen only; read with activity.
-        if let Some(a) = app.activity.get(&app.sessions[idx].name) {
-            lines.extend(a.queued.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
-        }
-        // Replies still being delivered (the agent may be starting).
-        if let Some(list) = app.sending.get(&app.sessions[idx].name) {
-            lines.extend(list.iter().map(|t| kanban_view::PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t.clone() }));
-        }
+        // Replies still being delivered (the agent may be starting) come
+        // last. One message can be in two of these lists, or already in the
+        // thread, for a moment: show it once.
+        let extra: Vec<String> = app
+            .activity
+            .get(&app.sessions[idx].name)
+            .map(|a| a.queued.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(app.sending.get(&app.sessions[idx].name).cloned().unwrap_or_default())
+            .collect();
+        kanban_view::add_queued(&mut lines, extra);
         let s = &app.sessions[idx];
         let t = app.task_of(s);
         let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
