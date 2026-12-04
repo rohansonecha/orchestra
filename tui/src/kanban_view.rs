@@ -195,6 +195,8 @@ pub struct KanbanViewModel {
     pub rhs_focused: bool,
     /// Full-screen focus view: conversation left, documents right.
     pub focus: bool,
+    /// The board's right-hand panel is closed (its × was clicked).
+    pub rhs_hidden: bool,
     /// Lines scrolled down from the top of the document shown.
     pub doc_scroll: usize,
     /// Keyboard focus is in the document viewer.
@@ -220,6 +222,9 @@ pub struct KanbanLayout {
     pub cards: Vec<(Rect, String, usize)>,
     /// Document tabs: (rect, index into `TaskPreview::doc_tabs`).
     pub rhs_tabs: Vec<(Rect, usize)>,
+    /// The × buttons at the top right of the chat pane and the document pane.
+    pub chat_close: Option<Rect>,
+    pub doc_close: Option<Rect>,
     /// Agents on the agents line: (rect, index into `TaskPreview::agents`).
     pub rhs_agents: Vec<(Rect, usize)>,
     /// Where the conversation and the document are drawn (for the wheel).
@@ -327,7 +332,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     } else if body_h > 0 {
         let rhs_w = ((area.width as u32 * vm.rhs_pct as u32) / 100)
             .clamp(20, area.width.saturating_sub(28).max(20) as u32) as u16;
-        let show_rhs = area.width >= 56;
+        let show_rhs = area.width >= 56 && !vm.rhs_hidden;
         let (board_area, divider_x, rhs_area) = if show_rhs {
             let board_w = area.width.saturating_sub(rhs_w + 1);
             let div_x = area.x + board_w;
@@ -656,10 +661,19 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         }
     };
     Paragraph::new(Line::from(Span::styled(
-        fit(&format!(" {title}"), w),
+        fit(&format!(" {title}"), w.saturating_sub(3)),
         Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
     )))
-    .render(Rect::new(area.x, y, area.width, 1), buf);
+    .render(Rect::new(area.x, y, area.width.saturating_sub(3), 1), buf);
+    // The × button closes this pane.
+    let close = Rect::new(area.right().saturating_sub(2), y, 1, 1);
+    Paragraph::new(Span::styled("×", Style::default().fg(grey()).add_modifier(Modifier::BOLD))).render(close, buf);
+    let hit = Rect::new(close.x.saturating_sub(1), y, 3, 1);
+    if pane == Pane::Docs {
+        layout.doc_close = Some(hit);
+    } else {
+        layout.chat_close = Some(hit);
+    }
     y += 1;
     Paragraph::new(Line::from(Span::styled(fit(&format!(" {meta}"), w), Style::default().fg(grey()))))
         .render(Rect::new(area.x, y, area.width, 1), buf);
@@ -1591,6 +1605,7 @@ mod tests {
             selected_phase: "plan".into(),
             selected_index: 0,
             rhs_pct: 40,
+            rhs_hidden: false,
             dragging_divider: false,
             preview: Some(TaskPreview {
                 menu: None,
@@ -1838,6 +1853,16 @@ mod tests {
         assert_eq!(layout.rhs_agents.iter().map(|(_, i)| *i).collect::<Vec<_>>(), vec![0, 1]);
         let row = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
         assert!(row(" docs: ") < row("agents: "), "the documents line comes first:\n{text}");
+        let x = layout.chat_close.expect("chat × recorded");
+        assert_eq!(buf[(x.x + 1, x.y)].symbol(), "×");
+        assert!(layout.doc_close.is_none(), "no document pane, no document ×");
+
+        let mut vm = vm;
+        vm.rhs_hidden = true;
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, &vm);
+        assert_eq!(layout.rhs_area, Rect::default());
+        assert!(layout.chat_close.is_none());
     }
 
     #[test]

@@ -92,6 +92,8 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     match key.code {
         KeyCode::Esc => app.rhs_escape(),
         KeyCode::Char('c') if ctrl => return true,
+        // D would be typed into the box: Ctrl+D opens the document viewer.
+        KeyCode::Char('d') if ctrl => app.open_doc(),
         // Into the document viewer, when it is on screen.
         KeyCode::Right if shift && app.rhs_input.is_empty() => {
             if app.doc_shown() {
@@ -202,6 +204,18 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         }
     }
     if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+        if lay.doc_close.is_some_and(|r| inside(r, col, row)) {
+            if app.focus_task.is_some() {
+                app.close_focus();
+            } else {
+                app.close_doc();
+            }
+            return;
+        }
+        if lay.chat_close.is_some_and(|r| inside(r, col, row)) {
+            app.close_rhs();
+            return;
+        }
         if let Some(&(_, i)) = lay.rhs_agents.iter().find(|(r, _)| inside(*r, col, row)) {
             if let Some(&a) = app.rhs_agents().get(i) {
                 app.select_agent(a);
@@ -398,6 +412,12 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
     let empty = app.input.is_empty();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    // Ctrl+D opens the document viewer even with a prompt typed.
+    if ctrl && key.code == KeyCode::Char('d') {
+        app.open_doc();
+        return false;
+    }
 
     // Option+← / Option+→ (including macOS Meta+b / Meta+f) moves the
     // selected task between phases when not editing a prompt.

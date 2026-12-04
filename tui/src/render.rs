@@ -50,7 +50,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("F", "focus view: conversation left, documents right; esc back"),
-                    ("D", "open the task's documents next to the chat (Esc closes them)"),
+                    ("D / ctrl+d", "open the task's documents next to the chat; ctrl+d works in the reply box (Esc closes them)"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
                     ("A / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
                     ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
@@ -608,7 +608,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else if app.doc_shown() {
             "replying — enter to send · ↑↓ agent · tab / shift+tab document · shift+→ documents · esc closes the documents".into()
         } else {
-            "replying — enter to send · ↑↓ agent · tab / shift+tab document · shift+→ documents · esc back to board".into()
+            "replying — enter to send · ↑↓ agent · tab / shift+tab document · ctrl+d documents · esc back to board".into()
         }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
@@ -630,6 +630,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         preview_scroll: app.preview_scroll,
         rhs_focused: app.input_mode == InputMode::RhsReply,
         focus: app.focus_task.is_some(),
+        rhs_hidden: app.rhs_hidden,
         doc_scroll: app.doc_scroll,
         doc_focused: app.input_mode == InputMode::DocFocus,
         rhs_input: app.rhs_input.replace('\n', "↵"),

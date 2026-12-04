@@ -329,6 +329,10 @@ pub(crate) struct App {
     /// Where task documents live (~/.orchestra/tasks; tests point it at a
     /// temporary directory).
     pub(crate) tasks_dir: PathBuf,
+    /// The board's right-hand panel was closed with its × button; the
+    /// board takes the full width until a card is clicked or the panel is
+    /// asked for again (reply, documents, focus).
+    pub(crate) rhs_hidden: bool,
     /// When `tidy_tasks` last ran.
     pub(crate) tidied: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
@@ -449,6 +453,7 @@ impl App {
             doc_scroll_owner: None,
             doc_cache: HashMap::new(),
             tasks_dir: crate::paths::tasks_dir(),
+            rhs_hidden: false,
             tidied: None,
             cleaning: None,
             classify_tx,
@@ -814,6 +819,9 @@ impl App {
     pub(crate) fn select_doc(&mut self, d: usize) {
         let Some(t) = self.rhs_task_id() else { return };
         let can_open = self.focus_task.is_some() || self.task_has_docs(&t);
+        if can_open {
+            self.rhs_hidden = false;
+        }
         let v = self.rhs_views.entry(t).or_default();
         v.doc = d.min(crate::docs::DOCS.len() - 1);
         if can_open {
@@ -891,8 +899,22 @@ impl App {
         };
         let Some(t) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else { return };
         self.focus_task = Some(t);
+        self.rhs_hidden = false;
         self.input_mode = InputMode::RhsReply;
         self.status_message.clear();
+    }
+
+    /// The chat pane's × button: in the focus view, back to the board;
+    /// on the board, hide the right-hand panel.
+    pub(crate) fn close_rhs(&mut self) {
+        if self.focus_task.is_some() {
+            self.close_focus();
+            return;
+        }
+        self.rhs_hidden = true;
+        if matches!(self.input_mode, InputMode::RhsReply | InputMode::DocFocus) {
+            self.input_mode = InputMode::Dispatch;
+        }
     }
 
     /// Back to the board, with the focused task's card selected (it may
@@ -1296,6 +1318,7 @@ impl App {
             }
         }
         if let Some(idx) = self.rhs_session() {
+            self.rhs_hidden = false;
             self.input_mode = InputMode::RhsReply;
             self.status_message.clear();
             // Start a stopped agent while the reply is being typed, so it is
@@ -1312,6 +1335,7 @@ impl App {
     /// reply box has the keys. Unlike `start_rhs_reply`, a stopped
     /// orchestrator is not started; sending a reply starts it.
     pub(crate) fn focus_orchestrator_reply(&mut self) {
+        self.rhs_hidden = false;
         if let Some(&orch) = self.rhs_agents().first() {
             self.select_agent(orch);
         }
@@ -3746,6 +3770,42 @@ mod tests {
         app.rhs_escape();
         assert_ne!(app.input_mode, InputMode::RhsReply, "the next Esc goes to the board's prompt");
         assert!(app.interrupted.is_none());
+    }
+
+    #[test]
+    fn ctrl_d_opens_the_viewer_from_the_reply_box() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert!(app.rhs_view().doc_open);
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn close_buttons_close_the_viewer_and_the_panel() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let click = |app: &mut App, r: ratatui::layout::Rect| {
+            crate::keys::handle_mouse(app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE });
+        };
+        let (mut app, _) = task_with_workers();
+        app.open_doc();
+        app.input_mode = InputMode::RhsReply;
+        let (doc_x, chat_x) = (ratatui::layout::Rect::new(70, 2, 3, 1), ratatui::layout::Rect::new(40, 2, 3, 1));
+        app.kanban_layout.doc_close = Some(doc_x);
+        app.kanban_layout.chat_close = Some(chat_x);
+        click(&mut app, doc_x);
+        assert!(!app.rhs_view().doc_open);
+        assert!(!app.rhs_hidden);
+        click(&mut app, chat_x);
+        assert!(app.rhs_hidden);
+        assert_eq!(app.input_mode, InputMode::Dispatch);
+        app.focus_orchestrator_reply();
+        assert!(!app.rhs_hidden, "clicking a card brings the panel back");
+        app.open_focus();
+        click(&mut app, chat_x);
+        assert!(app.focus_task.is_none(), "× in the focus view goes back to the board");
+        assert!(!app.rhs_hidden);
     }
 
     #[test]
