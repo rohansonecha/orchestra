@@ -834,27 +834,17 @@ impl App {
     }
 
     /// Step the document viewer to the next (+1) or previous (-1)
-    /// document. On the board, closed is a stop in the cycle: a closed
-    /// viewer opens on the first (+1) or last (-1) document, and stepping
-    /// past either end closes it. The focus view always shows a document,
-    /// so there it wraps.
+    /// document, wrapping; it never closes the viewer (D and Esc do). A
+    /// closed viewer on the board opens on the first (+1) or last (-1)
+    /// document.
     pub(crate) fn cycle_doc(&mut self, delta: isize) {
         let v = self.rhs_view();
         let n = crate::docs::DOCS.len() as isize;
-        if self.focus_task.is_some() {
-            self.select_doc((v.doc as isize + delta).rem_euclid(n) as usize);
-            return;
-        }
-        if !v.doc_open {
+        if !v.doc_open && self.focus_task.is_none() {
             self.select_doc(if delta > 0 { 0 } else { (n - 1) as usize });
             return;
         }
-        let next = v.doc as isize + delta;
-        if (0..n).contains(&next) {
-            self.select_doc(next as usize);
-        } else {
-            self.toggle_doc();
-        }
+        self.select_doc((v.doc as isize + delta).rem_euclid(n) as usize);
     }
 
     /// Open or close the board panel's document viewer.
@@ -3705,21 +3695,12 @@ mod tests {
         app.cycle_doc(-1);
         assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0));
         app.cycle_doc(-1);
-        assert!(!app.rhs_view().doc_open, "Shift+Tab from plan closes the viewer");
+        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab from plan wraps to review");
+        app.cycle_doc(1);
+        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0), "Tab past review wraps to plan");
+        app.toggle_doc();
         app.cycle_doc(-1);
         assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab when closed opens review");
-        app.cycle_doc(1);
-        assert!(!app.rhs_view().doc_open, "Tab past review closes the viewer");
-    }
-
-    #[test]
-    fn closing_viewer_from_doc_focus_returns_to_reply() {
-        let (mut app, _) = task_with_workers();
-        app.select_doc(3);
-        app.input_mode = InputMode::DocFocus;
-        app.cycle_doc(1);
-        assert!(!app.rhs_view().doc_open);
-        assert_eq!(app.input_mode, InputMode::RhsReply);
     }
 
     #[test]
