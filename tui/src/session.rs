@@ -483,6 +483,10 @@ fn typing_bind_args(version: &str) -> Vec<String> {
 /// pointing at a missing or half-written file.
 pub fn orchestra_bin() -> String {
     let exe = std::env::current_exe().ok();
+    // A test binary must never replace the real ~/.orchestra/bin/orchestra.
+    if cfg!(test) {
+        return exe.map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "orchestra".into());
+    }
     let dst = paths::state_dir().join("bin").join("orchestra");
     if let Some(exe) = &exe {
         let same = std::fs::metadata(exe)

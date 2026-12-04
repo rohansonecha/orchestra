@@ -252,10 +252,10 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             for (rect, phase, idx) in &lay.cards {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
                     app.follow_pending = None;
-                    app.input_mode = InputMode::Dispatch;
                     app.kanban_phase = phase.clone();
                     app.set_col_sel(phase, *idx);
                     app.preview_scroll = 0;
+                    app.focus_orchestrator_reply();
                     return;
                 }
             }

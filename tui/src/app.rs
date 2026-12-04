@@ -1316,6 +1316,16 @@ impl App {
         }
     }
 
+    /// A click on a card: the chat shows the task's orchestrator and the
+    /// reply box has the keys. Unlike `start_rhs_reply`, a stopped
+    /// orchestrator is not started; sending a reply starts it.
+    pub(crate) fn focus_orchestrator_reply(&mut self) {
+        if let Some(&orch) = self.rhs_agents().first() {
+            self.select_agent(orch);
+        }
+        self.input_mode = if self.rhs_session().is_some() { InputMode::RhsReply } else { InputMode::Dispatch };
+    }
+
     pub(crate) fn cancel_rhs_reply(&mut self) {
         if self.focus_task.is_some() {
             self.close_focus();
@@ -3608,6 +3618,19 @@ mod tests {
         let t = app.rhs_task_id().unwrap();
         write_plan(&mut app, &t);
         (app, ids)
+    }
+
+    #[test]
+    fn clicking_a_card_focuses_the_orchestrator_reply() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _) = task_with_workers();
+        app.cycle_agent(1);
+        assert_ne!(app.rhs_session(), Some(0));
+        app.input_mode = InputMode::Dispatch;
+        app.kanban_layout.cards = vec![(ratatui::layout::Rect::new(0, 5, 20, 3), "plan".into(), 0)];
+        crate::keys::handle_mouse(&mut app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 2, row: 6, modifiers: KeyModifiers::NONE });
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert_eq!(app.rhs_session(), Some(0), "the chat shows the orchestrator");
     }
 
     #[test]
