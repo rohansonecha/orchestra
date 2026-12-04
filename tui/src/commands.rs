@@ -181,6 +181,20 @@ fn typed_in_box(screen_e: &str) -> String {
     input_box(&plain).unwrap_or_default().replace('❯', "").trim().to_string()
 }
 
+/// Stop what a session's agent is doing: Esc, the interrupt key of both
+/// Claude Code and pi.
+pub fn interrupt(name: &str) -> Result<(), String> {
+    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ok = Command::new("tmux")
+        .args(["send-keys", "-t", name, "Escape"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok { Ok(()) } else { Err(format!("no tmux session named {name}")) }
+}
+
 /// Interrupt a working agent so the messages queued for it go in now.
 /// Claude Code has a key for exactly that (Ctrl+X Ctrl+S, "send now"): it
 /// stops the turn and sends the queue as the next one. pi and Codex get

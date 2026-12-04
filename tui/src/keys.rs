@@ -76,6 +76,9 @@ pub(crate) fn handle_doc_focus_key(app: &mut App, key: event::KeyEvent) -> bool 
         KeyCode::Home => app.doc_scroll = 0,
         KeyCode::Tab => app.cycle_doc(1),
         KeyCode::BackTab => app.cycle_doc(-1),
+        // Esc closes the board's document viewer; in the focus view, where
+        // the documents always show, it hands the keys back to the reply box.
+        KeyCode::Esc if app.focus_task.is_none() => app.toggle_doc(),
         KeyCode::Esc => app.input_mode = InputMode::RhsReply,
         KeyCode::Left if shift => app.input_mode = InputMode::RhsReply,
         _ => {}

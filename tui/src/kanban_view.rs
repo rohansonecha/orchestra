@@ -596,34 +596,20 @@ fn render_column(
 /// Render a task panel: title, tabs, then the conversation of the chosen
 /// session with the reply box, or the chosen document (`pane` says which
 /// tabs and contents; see `Pane`). Returns the reply box cursor position.
-/// The board's panel: the chat, with the document viewer beside it (panel
-/// at least 70 columns wide) or below it when it is open.
+/// The board's panel: the chat, with the document viewer above it when it
+/// is open.
 fn render_panel(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, layout: &mut KanbanLayout) -> Option<(u16, u16)> {
     if !vm.preview.as_ref().is_some_and(|p| p.doc_open) {
         return render_rhs(buf, area, vm, Pane::Chat, layout);
     }
-    if area.width >= 70 {
-        let left_w = area.width / 2;
-        let left = Rect::new(area.x, area.y, left_w, area.height);
-        let div_x = area.x + left_w;
-        let right = Rect::new(div_x + 1, area.y, area.width.saturating_sub(left_w + 1), area.height);
-        for dy in area.y..area.bottom() {
-            Paragraph::new(Span::styled("│", Style::default().fg(dim()))).render(Rect::new(div_x, dy, 1, 1), buf);
-        }
-        let cur = render_rhs(buf, left, vm, Pane::Chat, layout);
-        render_rhs(buf, right, vm, Pane::Docs, layout);
-        cur
-    } else {
-        let top_h = area.height / 2;
-        let top = Rect::new(area.x, area.y, area.width, top_h);
-        let rule_y = area.y + top_h;
-        let bottom = Rect::new(area.x, rule_y + 1, area.width, area.height.saturating_sub(top_h + 1));
-        Paragraph::new(Line::from(Span::styled("─".repeat(area.width as usize), Style::default().fg(dim()))))
-            .render(Rect::new(area.x, rule_y, area.width, 1), buf);
-        let cur = render_rhs(buf, top, vm, Pane::Chat, layout);
-        render_rhs(buf, bottom, vm, Pane::Docs, layout);
-        cur
-    }
+    let top_h = area.height / 2;
+    let top = Rect::new(area.x, area.y, area.width, top_h);
+    let rule_y = area.y + top_h;
+    let bottom = Rect::new(area.x, rule_y + 1, area.width, area.height.saturating_sub(top_h + 1));
+    Paragraph::new(Line::from(Span::styled("─".repeat(area.width as usize), Style::default().fg(dim()))))
+        .render(Rect::new(area.x, rule_y, area.width, 1), buf);
+    render_rhs(buf, top, vm, Pane::Docs, layout);
+    render_rhs(buf, bottom, vm, Pane::Chat, layout)
 }
 
 fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, layout: &mut KanbanLayout) -> Option<(u16, u16)> {
@@ -1897,34 +1883,23 @@ mod tests {
     }
 
     #[test]
-    fn doc_viewer_beside_chat() {
-        let mut vm = sample_vm();
-        vm.rhs_pct = 75;
-        vm.preview.as_mut().unwrap().doc_open = true;
-        let area = Rect::new(0, 0, 120, 40);
-        let mut buf = Buffer::empty(area);
-        let layout = render(&mut buf, area, &vm);
-        let text = screen(&buf, area);
-        let col = |needle: &str| text.lines().find_map(|l| l.find(needle)).unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"));
-        assert!(col("no shared") > col("Fix the race"), "{text}");
-        assert!(text.contains("implementation"), "{text}");
-        assert!(!text.contains(" docs: "), "{text}");
-        assert!(layout.doc_area.x > layout.convo_area.x);
-    }
-
-    #[test]
-    fn doc_viewer_below_when_narrow() {
-        let mut vm = sample_vm();
-        vm.rhs_pct = 75;
-        vm.preview.as_mut().unwrap().doc_open = true;
-        let area = Rect::new(0, 0, 60, 40);
-        let mut buf = Buffer::empty(area);
-        let layout = render(&mut buf, area, &vm);
-        assert!(layout.rhs_area.width < 70);
-        assert!(layout.convo_area.height > 0 && layout.doc_area.height > 0);
-        assert!(layout.doc_area.y > layout.convo_area.y + layout.convo_area.height, "{layout:?}");
-        assert_eq!(layout.doc_area.x, layout.convo_area.x);
-        assert!(screen(&buf, area).contains("Plan: Fix"));
+    fn doc_viewer_above_chat() {
+        for w in [120, 60] {
+            let mut vm = sample_vm();
+            vm.rhs_pct = 75;
+            vm.preview.as_mut().unwrap().doc_open = true;
+            let area = Rect::new(0, 0, w, 40);
+            let mut buf = Buffer::empty(area);
+            let layout = render(&mut buf, area, &vm);
+            let text = screen(&buf, area);
+            let row = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"));
+            assert!(row("Plan: Fix") < row("Fix the race"), "{text}");
+            assert!(text.contains("implementation"), "{text}");
+            assert!(!text.contains(" docs: "), "{text}");
+            assert!(layout.convo_area.height > 0 && layout.doc_area.height > 0);
+            assert!(layout.convo_area.y > layout.doc_area.y + layout.doc_area.height, "{layout:?}");
+            assert_eq!(layout.doc_area.x, layout.convo_area.x);
+        }
     }
 
     #[test]

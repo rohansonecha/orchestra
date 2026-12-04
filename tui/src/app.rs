@@ -811,15 +811,27 @@ impl App {
     }
 
     /// Step the document viewer to the next (+1) or previous (-1)
-    /// document; wraps. A closed viewer opens on its current document.
+    /// document. On the board, closed is a stop in the cycle: a closed
+    /// viewer opens on the first (+1) or last (-1) document, and stepping
+    /// past either end closes it. The focus view always shows a document,
+    /// so there it wraps.
     pub(crate) fn cycle_doc(&mut self, delta: isize) {
         let v = self.rhs_view();
-        if !v.doc_open && self.focus_task.is_none() {
-            self.select_doc(v.doc);
+        let n = crate::docs::DOCS.len() as isize;
+        if self.focus_task.is_some() {
+            self.select_doc((v.doc as isize + delta).rem_euclid(n) as usize);
             return;
         }
-        let n = crate::docs::DOCS.len() as isize;
-        self.select_doc((v.doc as isize + delta).rem_euclid(n) as usize);
+        if !v.doc_open {
+            self.select_doc(if delta > 0 { 0 } else { (n - 1) as usize });
+            return;
+        }
+        let next = v.doc as isize + delta;
+        if (0..n).contains(&next) {
+            self.select_doc(next as usize);
+        } else {
+            self.toggle_doc();
+        }
     }
 
     /// Open or close the board panel's document viewer.
@@ -1339,27 +1351,40 @@ impl App {
 
     /// Esc in the reply box: with messages queued for a working agent,
     /// interrupt it so they go in now; otherwise leave the reply box.
+    /// Esc in the reply box: when the chosen agent is working or has
+    /// queued messages, interrupt it (and send the queue), as Esc does in
+    /// the agent's own terminal; otherwise leave the reply box for the
+    /// board's prompt (and the focus view for the board). A second Esc
+    /// within 5 s of an interrupt leaves, since the agent's status lags
+    /// the interrupt. (Esc in the document viewer closes the viewer.)
     pub(crate) fn rhs_escape(&mut self) {
-        let Some(idx) = self.rhs_session() else { return self.cancel_rhs_reply() };
-        let sid = self.sessions[idx].id.clone();
-        let just_interrupted = self
-            .interrupted
-            .as_ref()
-            .is_some_and(|(id, t)| id == &sid && t.elapsed() < std::time::Duration::from_secs(5));
-        if just_interrupted || !self.selected_has_queue() {
-            self.interrupted = None;
-            self.cancel_rhs_reply();
-            return;
+        if let Some(idx) = self.rhs_session() {
+            let sid = self.sessions[idx].id.clone();
+            let just_interrupted = self
+                .interrupted
+                .as_ref()
+                .is_some_and(|(id, t)| id == &sid && t.elapsed() < std::time::Duration::from_secs(5));
+            let queued = self.selected_has_queue();
+            let working = self.status_of(&self.sessions[idx]) == crate::agent_view::Status::Working;
+            if !just_interrupted && (queued || working) {
+                self.interrupted = Some((sid.clone(), Instant::now()));
+                let name = self.sessions[idx].name.clone();
+                let backend = self.sessions[idx].backend;
+                self.status_message = if queued {
+                    format!("Interrupted '{}' — sending the queued messages · Esc again leaves the reply box", self.sessions[idx].display_title())
+                } else {
+                    format!("Interrupted '{}' · Esc again leaves the reply box", self.sessions[idx].display_title())
+                };
+                self.preview_cache.remove(&sid);
+                self.activity_scanned = None;
+                std::thread::spawn(move || {
+                    let _ = if queued { commands::interrupt_and_send_queued(&name, backend) } else { commands::interrupt(&name) };
+                });
+                return;
+            }
         }
-        self.interrupted = Some((sid.clone(), Instant::now()));
-        let name = self.sessions[idx].name.clone();
-        let backend = self.sessions[idx].backend;
-        self.status_message = format!("Interrupted '{}' — sending the queued messages · Esc again leaves the reply box", self.sessions[idx].display_title());
-        self.preview_cache.remove(&sid);
-        self.activity_scanned = None;
-        std::thread::spawn(move || {
-            let _ = commands::interrupt_and_send_queued(&name, backend);
-        });
+        self.interrupted = None;
+        self.cancel_rhs_reply();
     }
 
     /// Settle finished RHS replies: drop them from `sending`, and on failure
@@ -3602,8 +3627,23 @@ mod tests {
         app.cycle_doc(1);
         assert_eq!(app.rhs_view().doc, 1);
         app.cycle_doc(-1);
+        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0));
         app.cycle_doc(-1);
-        assert_eq!(app.rhs_view().doc, 3);
+        assert!(!app.rhs_view().doc_open, "Shift+Tab from plan closes the viewer");
+        app.cycle_doc(-1);
+        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab when closed opens review");
+        app.cycle_doc(1);
+        assert!(!app.rhs_view().doc_open, "Tab past review closes the viewer");
+    }
+
+    #[test]
+    fn closing_viewer_from_doc_focus_returns_to_reply() {
+        let (mut app, _) = task_with_workers();
+        app.select_doc(3);
+        app.input_mode = InputMode::DocFocus;
+        app.cycle_doc(1);
+        assert!(!app.rhs_view().doc_open);
+        assert_eq!(app.input_mode, InputMode::RhsReply);
     }
 
     #[test]
@@ -3625,10 +3665,17 @@ mod tests {
         assert_eq!(app.rhs_view().doc, 1);
         crate::keys::handle_doc_focus_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert_eq!(app.input_mode, InputMode::RhsReply);
-        // Closing the viewer while it has focus also returns to the reply box.
-        app.input_mode = InputMode::DocFocus;
-        app.toggle_doc();
-        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert!(!app.rhs_view().doc_open, "Esc closes the board's viewer");
+    }
+
+    #[test]
+    fn reply_esc_leaves_when_agent_idle() {
+        let (mut app, _) = task_with_workers();
+        app.select_doc(0);
+        app.input_mode = InputMode::RhsReply;
+        app.rhs_escape();
+        assert_ne!(app.input_mode, InputMode::RhsReply, "idle agent: Esc goes to the board's prompt");
+        assert!(app.interrupted.is_none());
     }
 
     #[test]

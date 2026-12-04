@@ -50,10 +50,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("F", "focus view: conversation left, documents right; esc back"),
-                    ("D", "open / close the task's documents next to the chat"),
+                    ("D", "open / close the task's documents above the chat (Tab past the last one, or Esc, also closes)"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
                     ("A / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
-                    ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, esc back to the chat"),
+                    ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("M / ctrl+m", "set default model for focused phase"),
@@ -579,20 +579,30 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if app.input_mode == InputMode::NewProject {
         "new project — enter to create · esc to cancel".into()
     } else if app.input_mode == InputMode::DocFocus {
-        "documents — ↑↓ PgUp PgDn scroll · tab / shift+tab next / previous · esc back to the chat".into()
+        if app.focus_task.is_some() {
+            "documents — ↑↓ PgUp PgDn scroll · tab / shift+tab next / previous · esc back to the chat".into()
+        } else {
+            "documents — ↑↓ PgUp PgDn scroll · tab / shift+tab next / previous (past the end closes) · shift+← chat · esc closes".into()
+        }
     } else if app.focus_task.is_some() && app.selected_menu().is_none() {
-        let esc = if app.selected_has_queue() { "esc interrupts and sends the queued messages" } else { "esc back to board" };
+        let esc = if app.selected_has_queue() {
+            "esc interrupts and sends the queued messages"
+        } else if app.rhs_session().is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working) {
+            "esc interrupts the agent"
+        } else {
+            "esc back to board"
+        };
         format!("focus — enter sends to the {} · ↑↓ agent · tab / shift+tab document · shift+→ documents · PgUp PgDn scroll · {esc}",
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
         if app.selected_menu().is_some() {
             "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
+        } else if app.selected_has_queue() {
+            "replying — enter to send · tab document · esc interrupts the agent and sends the queued messages".into()
+        } else if app.rhs_session().is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working) {
+            "replying — enter to send · ↑↓ agent · tab / shift+tab document (past the end closes) · shift+→ documents · esc interrupts the agent".into()
         } else {
-            if app.selected_has_queue() {
-                "replying — enter to send · tab document · esc interrupts the agent and sends the queued messages".into()
-            } else {
-                "replying — enter to send · ↑↓ agent · tab / shift+tab document · shift+→ documents · esc back to board".into()
-            }
+            "replying — enter to send · ↑↓ agent · tab / shift+tab document (past the end closes) · shift+→ documents · esc back to board".into()
         }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
