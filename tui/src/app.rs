@@ -847,17 +847,19 @@ impl App {
         self.select_doc((v.doc as isize + delta).rem_euclid(n) as usize);
     }
 
-    /// Open or close the board panel's document viewer.
-    pub(crate) fn toggle_doc(&mut self) {
+    /// Open the board panel's document viewer (D); it stays on its
+    /// current document. Only Esc closes it (`close_doc`).
+    pub(crate) fn open_doc(&mut self) {
+        let d = self.rhs_view().doc;
+        self.select_doc(d);
+    }
+
+    /// Close the board panel's document viewer (Esc); keyboard focus in
+    /// the viewer goes back to the reply box.
+    pub(crate) fn close_doc(&mut self) {
         let Some(t) = self.rhs_task_id() else { return };
-        let opening = !self.rhs_view().doc_open;
-        if opening && self.focus_task.is_none() && !self.task_has_docs(&t) {
-            self.status_message = NO_DOCS_YET.into();
-            return;
-        }
-        let v = self.rhs_views.entry(t).or_default();
-        v.doc_open = opening;
-        if !v.doc_open && self.input_mode == InputMode::DocFocus {
+        self.rhs_views.entry(t).or_default().doc_open = false;
+        if self.input_mode == InputMode::DocFocus {
             self.input_mode = InputMode::RhsReply;
         }
     }
@@ -1379,12 +1381,15 @@ impl App {
 
     /// Esc in the reply box: with messages queued for a working agent,
     /// interrupt it so they go in now; otherwise leave the reply box.
-    /// Esc in the reply box: when the chosen agent is working or has
-    /// queued messages, interrupt it (and send the queue), as Esc does in
-    /// the agent's own terminal; otherwise leave the reply box for the
-    /// board's prompt (and the focus view for the board). A second Esc
-    /// within 5 s of an interrupt leaves, since the agent's status lags
-    /// the interrupt. (Esc in the document viewer closes the viewer.)
+    /// Esc in the reply box, first match wins:
+    /// 1. the chosen agent is working or has queued messages: interrupt it
+    ///    (and send the queue), as Esc does in the agent's own terminal;
+    /// 2. the board's document viewer is open: close it;
+    /// 3. leave the reply box for the board's prompt (and the focus view
+    ///    for the board).
+    /// A second Esc within 5 s of an interrupt skips step 1, since the
+    /// agent's status lags the interrupt. Esc is the only key that closes
+    /// the document viewer.
     pub(crate) fn rhs_escape(&mut self) {
         if let Some(idx) = self.rhs_session() {
             let sid = self.sessions[idx].id.clone();
@@ -1398,10 +1403,11 @@ impl App {
                 self.interrupted = Some((sid.clone(), Instant::now()));
                 let name = self.sessions[idx].name.clone();
                 let backend = self.sessions[idx].backend;
+                let next = if self.focus_task.is_none() && self.rhs_view().doc_open { "closes the documents" } else { "leaves the reply box" };
                 self.status_message = if queued {
-                    format!("Interrupted '{}' — sending the queued messages · Esc again leaves the reply box", self.sessions[idx].display_title())
+                    format!("Interrupted '{}' — sending the queued messages · Esc again {next}", self.sessions[idx].display_title())
                 } else {
-                    format!("Interrupted '{}' · Esc again leaves the reply box", self.sessions[idx].display_title())
+                    format!("Interrupted '{}' · Esc again {next}", self.sessions[idx].display_title())
                 };
                 self.preview_cache.remove(&sid);
                 self.activity_scanned = None;
@@ -1412,6 +1418,10 @@ impl App {
             }
         }
         self.interrupted = None;
+        if self.focus_task.is_none() && self.rhs_task_id().is_some() && self.rhs_view().doc_open {
+            self.close_doc();
+            return;
+        }
         self.cancel_rhs_reply();
     }
 
@@ -3629,7 +3639,7 @@ mod tests {
         app.tasks_dir = tempfile::tempdir().unwrap().keep();
         app.cycle_doc(1);
         assert!(!app.rhs_view().doc_open);
-        app.toggle_doc();
+        app.open_doc();
         assert!(!app.rhs_view().doc_open);
         app.restore_view(&crate::view_state::ViewState { doc: Some("review".into()), ..Default::default() });
         assert!(!app.rhs_view().doc_open, "a saved open viewer stays closed too");
@@ -3698,7 +3708,7 @@ mod tests {
         assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab from plan wraps to review");
         app.cycle_doc(1);
         assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0), "Tab past review wraps to plan");
-        app.toggle_doc();
+        app.close_doc();
         app.cycle_doc(-1);
         assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab when closed opens review");
     }
@@ -3716,7 +3726,7 @@ mod tests {
     fn doc_focus_esc_returns_to_reply() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = task_with_workers();
-        app.toggle_doc();
+        app.open_doc();
         app.input_mode = InputMode::DocFocus;
         crate::keys::handle_doc_focus_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(app.rhs_view().doc, 1);
@@ -3726,13 +3736,24 @@ mod tests {
     }
 
     #[test]
-    fn reply_esc_leaves_when_agent_idle() {
+    fn reply_esc_closes_viewer_then_leaves_when_agent_idle() {
         let (mut app, _) = task_with_workers();
         app.select_doc(0);
         app.input_mode = InputMode::RhsReply;
         app.rhs_escape();
-        assert_ne!(app.input_mode, InputMode::RhsReply, "idle agent: Esc goes to the board's prompt");
+        assert!(!app.rhs_view().doc_open, "idle agent: the first Esc closes the viewer");
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        app.rhs_escape();
+        assert_ne!(app.input_mode, InputMode::RhsReply, "the next Esc goes to the board's prompt");
         assert!(app.interrupted.is_none());
+    }
+
+    #[test]
+    fn d_only_opens_the_viewer() {
+        let (mut app, _) = task_with_workers();
+        app.open_doc();
+        app.open_doc();
+        assert!(app.rhs_view().doc_open);
     }
 
     #[test]

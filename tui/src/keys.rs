@@ -78,7 +78,7 @@ pub(crate) fn handle_doc_focus_key(app: &mut App, key: event::KeyEvent) -> bool 
         KeyCode::BackTab => app.cycle_doc(-1),
         // Esc closes the board's document viewer; in the focus view, where
         // the documents always show, it hands the keys back to the reply box.
-        KeyCode::Esc if app.focus_task.is_none() => app.toggle_doc(),
+        KeyCode::Esc if app.focus_task.is_none() => app.close_doc(),
         KeyCode::Esc => app.input_mode = InputMode::RhsReply,
         KeyCode::Left if shift => app.input_mode = InputMode::RhsReply,
         _ => {}
@@ -491,7 +491,7 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 return false;
             }
             KeyCode::Char('D') => {
-                app.toggle_doc();
+                app.open_doc();
                 return false;
             }
             KeyCode::Char('A') => {
