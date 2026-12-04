@@ -31,6 +31,9 @@ use crate::switch;
 use crate::teleport;
 use crate::worktree;
 
+/// Shown when the document viewer is asked for on a task with none yet.
+const NO_DOCS_YET: &str = "This task has no documents yet: plan.md and test-plan.md are written in Plan";
+
 /// What a task's panel shows: the chat of one of its agents, and, when
 /// open, the document viewer on one of its documents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -323,6 +326,9 @@ pub(crate) struct App {
     pub(crate) doc_scroll_owner: Option<(String, usize)>,
     /// Task documents read from disk: path → (mtime, text).
     pub(crate) doc_cache: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
+    /// Where task documents live (~/.orchestra/tasks; tests point it at a
+    /// temporary directory).
+    pub(crate) tasks_dir: PathBuf,
     /// When `tidy_tasks` last ran.
     pub(crate) tidied: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
@@ -442,6 +448,7 @@ impl App {
             doc_scroll: 0,
             doc_scroll_owner: None,
             doc_cache: HashMap::new(),
+            tasks_dir: crate::paths::tasks_dir(),
             tidied: None,
             cleaning: None,
             classify_tx,
@@ -803,11 +810,27 @@ impl App {
     }
 
     /// Open the document viewer on document `d` (index into docs::DOCS).
+    /// On the board, a task with no documents yet keeps the viewer closed.
     pub(crate) fn select_doc(&mut self, d: usize) {
         let Some(t) = self.rhs_task_id() else { return };
+        let can_open = self.focus_task.is_some() || self.task_has_docs(&t);
         let v = self.rhs_views.entry(t).or_default();
         v.doc = d.min(crate::docs::DOCS.len() - 1);
-        v.doc_open = true;
+        if can_open {
+            v.doc_open = true;
+        } else {
+            self.status_message = NO_DOCS_YET.into();
+        }
+    }
+
+    /// The path of one of a task's documents.
+    pub(crate) fn doc_path(&self, task_id: &str, spec: &crate::docs::DocSpec) -> PathBuf {
+        self.tasks_dir.join(task_id).join(spec.file)
+    }
+
+    /// Whether any of a task's documents has been written.
+    pub(crate) fn task_has_docs(&self, task_id: &str) -> bool {
+        crate::docs::DOCS.iter().any(|spec| self.doc_path(task_id, spec).exists())
     }
 
     /// Step the document viewer to the next (+1) or previous (-1)
@@ -837,8 +860,13 @@ impl App {
     /// Open or close the board panel's document viewer.
     pub(crate) fn toggle_doc(&mut self) {
         let Some(t) = self.rhs_task_id() else { return };
+        let opening = !self.rhs_view().doc_open;
+        if opening && self.focus_task.is_none() && !self.task_has_docs(&t) {
+            self.status_message = NO_DOCS_YET.into();
+            return;
+        }
         let v = self.rhs_views.entry(t).or_default();
-        v.doc_open = !v.doc_open;
+        v.doc_open = opening;
         if !v.doc_open && self.input_mode == InputMode::DocFocus {
             self.input_mode = InputMode::RhsReply;
         }
@@ -3558,6 +3586,15 @@ mod tests {
     }
 
     /// board_app plus a tester (added first) and an implementer in task a.
+    /// A task's documents directory with plan.md written, under a fresh
+    /// temporary directory that `app.tasks_dir` points at.
+    fn write_plan(app: &mut App, task_id: &str) {
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::create_dir_all(dir.join(task_id)).unwrap();
+        std::fs::write(dir.join(task_id).join("plan.md"), "# Plan\n").unwrap();
+        app.tasks_dir = dir;
+    }
+
     fn task_with_workers() -> (App, Vec<String>) {
         let (mut app, ids) = board_app();
         let t = session("t", SessionState::Idle);
@@ -3568,7 +3605,22 @@ mod tests {
         app.sessions.push(i);
         app.reload_tasks();
         select_in_plan(&mut app, 0);
+        let t = app.rhs_task_id().unwrap();
+        write_plan(&mut app, &t);
         (app, ids)
+    }
+
+    #[test]
+    fn viewer_stays_closed_without_documents() {
+        let (mut app, _) = task_with_workers();
+        app.tasks_dir = tempfile::tempdir().unwrap().keep();
+        app.cycle_doc(1);
+        assert!(!app.rhs_view().doc_open);
+        app.toggle_doc();
+        assert!(!app.rhs_view().doc_open);
+        app.restore_view(&crate::view_state::ViewState { doc: Some("review".into()), ..Default::default() });
+        assert!(!app.rhs_view().doc_open, "a saved open viewer stays closed too");
+        assert!(app.status_message.contains("no documents yet"), "{}", app.status_message);
     }
 
     fn names(app: &App, idx: &[usize]) -> Vec<String> {
@@ -3605,6 +3657,7 @@ mod tests {
         let sessions = app.sessions.iter().map(|s| s.clone_for_read()).collect();
         let db = std::mem::replace(&mut app.db, Db::open_in_memory().unwrap());
         let mut fresh = App::from_parts(db, sessions, None, "/tmp".into(), Config::default());
+        fresh.tasks_dir = app.tasks_dir.clone();
         fresh.restore_view(&v);
         assert_eq!(fresh.rhs_view(), want);
     }

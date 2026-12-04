@@ -50,7 +50,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("F", "focus view: conversation left, documents right; esc back"),
-                    ("D", "open / close the task's documents above the chat (Tab past the last one, or Esc, also closes)"),
+                    ("D", "open / close the task's documents next to the chat (Tab past the last one, or Esc, also closes)"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
                     ("A / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
                     ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
@@ -454,7 +454,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let task_id = app.rhs_task_id();
     let doc = task_id.as_ref().map(|t| {
         let spec = &crate::docs::DOCS[view.doc.min(crate::docs::DOCS.len() - 1)];
-        let path = crate::docs::path(t, spec);
+        let path = app.doc_path(t, spec);
         let text = app.doc_text(&path);
         kanban_view::DocView {
             name: spec.file.to_string(),
@@ -538,7 +538,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         .map(|&j| (String::new(), app.status_of(&app.sessions[j])))
                         .collect();
                     let status = sts.split_first().map(|(first, rest)| kanban_view::task_status(first.1, rest));
-                    kanban_view::RhsTab { label: spec.tab_label(&app.phases), status, exists: crate::docs::path(t, spec).exists() }
+                    kanban_view::RhsTab { label: spec.tab_label(&app.phases), status, exists: app.doc_path(t, spec).exists() }
                 })
                 .collect(),
         };
@@ -555,7 +555,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             agents,
             agent_sel,
             doc_sel: view.doc.min(crate::docs::DOCS.len() - 1),
-            doc_open: !doc_tabs.is_empty() && (view.doc_open || app.focus_task.is_some()),
+            doc_open: app.focus_task.is_some() || (view.doc_open && doc_tabs.iter().any(|t| t.exists)),
             doc_tabs,
             doc: doc.clone(),
             reply_to,
