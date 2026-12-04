@@ -36,9 +36,15 @@ Phases can change while you work; `orchestra phase list` shows the current table
    When the current phase's worker document says `done` (for the tester: and
    every case passes), move to the next phase and start its worker. A phase
    with no worker is yours: do what its label says, then move on.
-5. In the reviewer's phase, run the review rounds between reviewer and
-   implementer (at most 3). Mark anything still open after the last round
-   `needs-you`. Make sure review.md ends with its decision summary.
+   Workers:
+   - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. Start a second agent of a role only for work meant to run in parallel, with `--parallel`.
+   - Before sending a worker a new round, set the status line of the document you send it (e.g. review.md) to `waiting_for: <role>`; orchestra does not stop a worker that a document is waiting for.
+   - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. A worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its workers; about two minutes later, once you are idle, it stops you too and removes merged, clean worktrees (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
+5. In the reviewer's phase, run the review rounds between the same reviewer
+   and the same implementer (at most 3): `orchestra task worker start --role implementer --brief "$(orchestra task doc review)"`
+   sends the implementer review.md; then the same for the reviewer.
+   Mark anything still open after the last round `needs-you`. Make sure
+   review.md ends with its decision summary.
 6. Approval point (b) comes before the phase whose "To enter" says
    `approval (b) merge`. Set review.md's status line to
    `status: ready; waiting_for: rohan`. Tell Rohan the PR and review.md, and stop.

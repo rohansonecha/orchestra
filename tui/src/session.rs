@@ -70,6 +70,8 @@ pub enum StopReason {
     Idle,
     /// The /suspend command.
     Command,
+    /// Its task moved past its phase and its document says done (cleanup.rs).
+    Finished,
 }
 
 /// When and why orchestra stopped a session (App::suspend_session).
@@ -1056,6 +1058,7 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
     let reason = match stop.reason {
         StopReason::Idle => "idle",
         StopReason::Command => "/suspend",
+        StopReason::Finished => "finished",
     };
     format!("{}  session={name}  reason={reason}  idle_minutes={}", local(stop.at).format("%Y-%m-%d %H:%M:%S"), stop.idle_minutes)
 }
@@ -1085,12 +1088,61 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     } else {
         format!("{} at {}", at.format("%b %-d"), at.format("%H:%M"))
     };
+    if stop.reason == StopReason::Finished {
+        return format!("Stopped {when} · work done · reply or Enter restarts it");
+    }
     let by = if stop.reason == StopReason::Command { " by /suspend" } else { "" };
     let idle = match stop.idle_minutes {
         0 => String::new(),
         n => format!(" after {}", idle_minutes_text(n)),
     };
     format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
+}
+
+/// Stop a session's agent: kill its tmux session, mark it Completed, record
+/// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
+pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
+    let _ = Command::new("tmux").args(["kill-session", "-t", &sess.name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
+    sess.state = SessionState::Completed;
+    let stop = Stop { at: unix_now(), reason, idle_minutes };
+    append_stop_log(&paths::state_dir().join("logs"), &sess.name, &stop);
+    sess.stopped = Some(stop);
+    save_session(sess);
+}
+
+/// Start a stopped session's agent again on its own transcript (pi
+/// --continue, claude --resume, codex resume), in its directory, under the
+/// same name, and save it.
+pub fn resume(sess: &mut Session) -> Result<(), String> {
+    if !Path::new(&sess.worktree_path).is_dir() {
+        return Err(format!("{} can't resume: its directory {} is gone", sess.display_title(), sess.worktree_path));
+    }
+    if sess.remote.is_none() {
+        match (sess.backend, crate::switch::native_transcript(sess)) {
+            (_, None) => {} // nothing recorded yet: start fresh with its prompt
+            (Backend::Pi, Some(_)) => sess.origin = Origin::Resumed,
+            (Backend::Claude, Some(_)) => {
+                sess.origin = Origin::Resumed;
+                if sess.external_id.is_none() {
+                    sess.external_id = Some(sess.id.clone());
+                }
+            }
+            (Backend::Codex, Some(_)) => {
+                sess.origin = Origin::Resumed;
+                if sess.external_id.is_none() {
+                    // (codex-open finds it on start if this can't yet)
+                    sess.external_id = crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at).map(|(id, _)| id);
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
+    sess.state = SessionState::Initializing;
+    sess.stopped = None;
+    spawn(sess).map_err(|e| format!("Resume failed: {e}"))?;
+    save_session(sess);
+    Ok(())
 }
 
 pub fn generate_name(prompt: &str) -> String {
@@ -1159,6 +1211,13 @@ mod tests {
     fn idle_minutes_text_plural() {
         assert_eq!(idle_minutes_text(1), "1 idle minute");
         assert_eq!(idle_minutes_text(2), "2 idle minutes");
+    }
+
+    #[test]
+    fn stopped_label_finished() {
+        let l = stopped_label(Some(&stop(StopReason::Finished, 0)), ts(3, 11, 0, 0));
+        assert!(l.contains("work done"), "{l}");
+        assert!(!l.contains("idle"), "{l}");
     }
 
     #[test]

@@ -114,20 +114,23 @@ fn to_queued(texts: Vec<String>) -> Vec<PreviewLine> {
     texts.into_iter().map(|text| PreviewLine { kind: PreviewKind::Queued, text }).collect()
 }
 
-/// One tab of a task's panel: a session (with its status) or a document.
+/// One document tab of a task's document viewer.
 #[derive(Debug, Clone)]
 pub struct RhsTab {
+    /// Phase name: "plan", "implementation", "testing", "review".
     pub label: String,
-    /// Sessions only.
+    /// Combined status of the agents of that phase; None when it has none.
     pub status: Option<Status>,
-    /// Documents only: whether the file exists yet.
+    /// Whether the file exists yet.
     pub exists: bool,
 }
 
-impl RhsTab {
-    pub fn is_doc(&self) -> bool {
-        self.status.is_none()
-    }
+/// One agent on the chat pane's agents line.
+#[derive(Debug, Clone)]
+pub struct AgentChip {
+    /// Role, numbered from the second agent of a role ("implementer 2").
+    pub label: String,
+    pub status: Status,
 }
 
 /// The document the panel shows.
@@ -155,14 +158,16 @@ pub struct TaskPreview {
     pub lines: Vec<PreviewLine>,
     /// While the task needs input: the menu its agent is showing.
     pub menu: Option<Vec<String>>,
-    /// The task's sessions, then its documents.
-    pub tabs: Vec<RhsTab>,
-    /// Index in `tabs` of the session shown (conversation and replies).
-    pub session_tab: usize,
-    /// Index in `tabs` of the document shown, if the task has documents.
-    pub doc_tab: Option<usize>,
-    /// The board's panel shows the document rather than the conversation.
-    pub on_doc: bool,
+    /// The task's agents: orchestrator first, then workers in phase order.
+    pub agents: Vec<AgentChip>,
+    /// Index in `agents` of the agent the chat shows.
+    pub agent_sel: usize,
+    /// The document viewer's tabs, one per phase document; empty without a task.
+    pub doc_tabs: Vec<RhsTab>,
+    /// Index in `doc_tabs` of the document shown.
+    pub doc_sel: usize,
+    /// The document viewer is shown (always in the focus view).
+    pub doc_open: bool,
     pub doc: Option<DocView>,
     /// Who replies go to, e.g. "orchestrator" or "implementer".
     pub reply_to: String,
@@ -192,6 +197,8 @@ pub struct KanbanViewModel {
     pub focus: bool,
     /// Lines scrolled down from the top of the document shown.
     pub doc_scroll: usize,
+    /// Keyboard focus is in the document viewer.
+    pub doc_focused: bool,
     pub rhs_input: String,
     pub rhs_cursor: usize,
     pub overlay: Option<Overlay>,
@@ -211,8 +218,10 @@ pub struct KanbanLayout {
     pub rhs_area: Rect,
     pub project_tabs: Vec<(Rect, Option<String>)>,
     pub cards: Vec<(Rect, String, usize)>,
-    /// Panel tabs: (rect, index into `TaskPreview::tabs`).
+    /// Document tabs: (rect, index into `TaskPreview::doc_tabs`).
     pub rhs_tabs: Vec<(Rect, usize)>,
+    /// Agents on the agents line: (rect, index into `TaskPreview::agents`).
+    pub rhs_agents: Vec<(Rect, usize)>,
     /// Where the conversation and the document are drawn (for the wheel).
     pub convo_area: Rect,
     pub doc_area: Rect,
@@ -223,11 +232,9 @@ pub struct KanbanLayout {
 /// Which part of the task a panel draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
-    /// The board's panel: all tabs, the chosen one below.
-    All,
-    /// Focus view, left: session tabs and the conversation.
-    Sessions,
-    /// Focus view, right: document tabs and the document.
+    /// The chosen agent's conversation and the reply box.
+    Chat,
+    /// The document viewer: document tabs and the document.
     Docs,
 }
 
@@ -315,7 +322,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             Paragraph::new(Span::styled("│", Style::default().fg(dim()))).render(Rect::new(div_x, dy, 1, 1), buf);
         }
         layout.rhs_area = left;
-        rhs_cursor_pos = render_rhs(buf, left, vm, Pane::Sessions, &mut layout);
+        rhs_cursor_pos = render_rhs(buf, left, vm, Pane::Chat, &mut layout);
         render_rhs(buf, right, vm, Pane::Docs, &mut layout);
     } else if body_h > 0 {
         let rhs_w = ((area.width as u32 * vm.rhs_pct as u32) / 100)
@@ -348,7 +355,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             for dy in body_top..body_bottom {
                 Paragraph::new(Span::styled(ch, div_style)).render(Rect::new(dx, dy, 1, 1), buf);
             }
-            rhs_cursor_pos = render_rhs(buf, rhs_area, vm, Pane::All, &mut layout);
+            rhs_cursor_pos = render_panel(buf, rhs_area, vm, &mut layout);
         }
     }
 
@@ -589,6 +596,36 @@ fn render_column(
 /// Render a task panel: title, tabs, then the conversation of the chosen
 /// session with the reply box, or the chosen document (`pane` says which
 /// tabs and contents; see `Pane`). Returns the reply box cursor position.
+/// The board's panel: the chat, with the document viewer beside it (panel
+/// at least 70 columns wide) or below it when it is open.
+fn render_panel(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, layout: &mut KanbanLayout) -> Option<(u16, u16)> {
+    if !vm.preview.as_ref().is_some_and(|p| p.doc_open) {
+        return render_rhs(buf, area, vm, Pane::Chat, layout);
+    }
+    if area.width >= 70 {
+        let left_w = area.width / 2;
+        let left = Rect::new(area.x, area.y, left_w, area.height);
+        let div_x = area.x + left_w;
+        let right = Rect::new(div_x + 1, area.y, area.width.saturating_sub(left_w + 1), area.height);
+        for dy in area.y..area.bottom() {
+            Paragraph::new(Span::styled("│", Style::default().fg(dim()))).render(Rect::new(div_x, dy, 1, 1), buf);
+        }
+        let cur = render_rhs(buf, left, vm, Pane::Chat, layout);
+        render_rhs(buf, right, vm, Pane::Docs, layout);
+        cur
+    } else {
+        let top_h = area.height / 2;
+        let top = Rect::new(area.x, area.y, area.width, top_h);
+        let rule_y = area.y + top_h;
+        let bottom = Rect::new(area.x, rule_y + 1, area.width, area.height.saturating_sub(top_h + 1));
+        Paragraph::new(Line::from(Span::styled("─".repeat(area.width as usize), Style::default().fg(dim()))))
+            .render(Rect::new(area.x, rule_y, area.width, 1), buf);
+        let cur = render_rhs(buf, top, vm, Pane::Chat, layout);
+        render_rhs(buf, bottom, vm, Pane::Docs, layout);
+        cur
+    }
+}
+
 fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, layout: &mut KanbanLayout) -> Option<(u16, u16)> {
     let w = area.width as usize;
     if w < 8 || area.height < 5 {
@@ -609,19 +646,12 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         }
         return None;
     };
-    let show_doc = match pane {
-        Pane::All => prev.on_doc && prev.doc.is_some(),
-        Pane::Sessions => false,
-        Pane::Docs => true,
-    };
-
     let mut y = area.y;
     let (title, meta) = match (pane, &prev.doc) {
         (Pane::Docs, Some(d)) => (d.name.clone(), d.path.clone()),
         (Pane::Docs, None) => ("Documents".to_string(), "this task has no documents".to_string()),
-        (Pane::All, Some(d)) if show_doc => (prev.title.clone(), d.path.clone()),
-        _ => {
-            let badge = if vm.preview_scroll > 0 && !show_doc { " · ↑ scrolled" } else { "" };
+        (Pane::Chat, _) => {
+            let badge = if vm.preview_scroll > 0 { " · ↑ scrolled" } else { "" };
             (prev.title.clone(), format!("{}{badge}", prev.meta))
         }
     };
@@ -635,22 +665,15 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         .render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
-    if prev.tabs.len() > 1 {
-        render_tabs(buf, Rect::new(area.x, y, area.width, 1), prev, pane, &mut layout.rhs_tabs);
+    if pane == Pane::Docs {
+        if !prev.doc_tabs.is_empty() {
+            y = render_doc_tabs(buf, Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)), prev, None, &mut layout.rhs_tabs);
+        }
+        let rule_color = if vm.doc_focused { accent() } else { dim() };
+        Paragraph::new(Line::from(Span::styled("─".repeat(w), Style::default().fg(rule_color))))
+            .render(Rect::new(area.x, y, area.width, 1), buf);
         y += 1;
-    }
-
-    Paragraph::new(rule(area.width)).render(Rect::new(area.x, y, area.width, 1), buf);
-    y += 1;
-
-    if pane == Pane::Docs || show_doc {
-        let body_bottom = if pane == Pane::Docs {
-            area.bottom()
-        } else {
-            // Keep the reply box under a document too.
-            area.bottom().saturating_sub(2)
-        };
-        let body_h = body_bottom.saturating_sub(y) as usize;
+        let body_h = area.bottom().saturating_sub(y) as usize;
         let inner_w = w.saturating_sub(2).max(1);
         let lines = match &prev.doc {
             Some(DocView { text: Some(t), .. }) => render_document(t, inner_w),
@@ -664,22 +687,30 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         for (i, line) in lines.into_iter().skip(start).take(body_h).enumerate() {
             Paragraph::new(line).render(Rect::new(area.x, y + i as u16, area.width, 1), buf);
         }
-        if pane == Pane::Docs {
-            return None;
-        }
+        return None;
     }
+
+    if prev.agents.len() > 1 {
+        y = render_agents(buf, Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)), prev, &mut layout.rhs_agents);
+    }
+    if !prev.doc_open && !vm.focus && !prev.doc_tabs.is_empty() {
+        y = render_doc_tabs(buf, Rect::new(area.x, y, area.width, 1), prev, Some(" docs: "), &mut layout.rhs_tabs);
+    }
+
+    Paragraph::new(rule(area.width)).render(Rect::new(area.x, y, area.width, 1), buf);
+    y += 1;
 
     // Reserve space at the bottom of the panel for the inline reply box:
     // 1 rule + N wrapped reply lines.
     let reply_text_w = w.saturating_sub(3).max(1);
     let (reply_lines, (rcur_line, rcur_col)) = wrap_prompt(&vm.rhs_input, reply_text_w, vm.rhs_cursor);
-    let reply_shown = if show_doc { 1 } else { reply_lines.len().min(MAX_REPLY_LINES) };
+    let reply_shown = reply_lines.len().min(MAX_REPLY_LINES);
     let reply_first = (rcur_line + 1).saturating_sub(reply_shown).min(reply_lines.len() - reply_shown);
     let reply_h = 1 + reply_shown as u16;
     let body_bottom = area.bottom().saturating_sub(reply_h);
     let body_h = body_bottom.saturating_sub(y) as usize;
 
-    if !show_doc && body_h > 0 {
+    if body_h > 0 {
         layout.convo_area = Rect::new(area.x, y, area.width, body_h as u16);
         let inner_w = w.saturating_sub(2).max(1);
         let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) =
@@ -816,58 +847,80 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     Some((area.x + 3 + rcur_col as u16, reply_top + (rcur_line - reply_first) as u16))
 }
 
-/// The tab strip: sessions with a status glyph, then documents (dim until
-/// written). Records each tab's rect for clicks.
-fn render_tabs(buf: &mut Buffer, area: Rect, prev: &TaskPreview, pane: Pane, hits: &mut Vec<(Rect, usize)>) {
-    let active = match pane {
-        Pane::All if prev.on_doc => prev.doc_tab,
-        Pane::Docs => prev.doc_tab,
-        _ => Some(prev.session_tab),
-    };
-    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
-    let mut x = area.x + 1;
-    let mut last_was_session = false;
-    for (i, tab) in prev.tabs.iter().enumerate() {
-        let shown = match pane {
-            Pane::All => true,
-            Pane::Sessions => !tab.is_doc(),
-            Pane::Docs => tab.is_doc(),
-        };
-        if !shown {
-            continue;
-        }
-        if tab.is_doc() && last_was_session {
-            spans.push(Span::styled("│ ", Style::default().fg(dim())));
-            x += 2;
-        }
-        last_was_session = !tab.is_doc();
-        let sel = active == Some(i);
+/// The agents line: " agents: ● orchestrator · ∙ implementer · …", the
+/// chosen agent highlighted, wrapped onto more lines when it does not fit.
+/// Records each name's rect for clicks; returns the next free row.
+fn render_agents(buf: &mut Buffer, area: Rect, prev: &TaskPreview, hits: &mut Vec<(Rect, usize)>) -> u16 {
+    const LEAD: &str = " agents: ";
+    let lead_w = LEAD.chars().count() as u16;
+    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(LEAD, Style::default().fg(grey()))]];
+    let mut x = area.x + lead_w;
+    let mut row = 0u16;
+    for (i, a) in prev.agents.iter().enumerate() {
+        let sel = i == prev.agent_sel;
         let base = if sel {
             Style::default().fg(bright()).bg(selected_bg()).add_modifier(Modifier::BOLD)
-        } else if tab.is_doc() && !tab.exists {
+        } else {
+            Style::default().fg(grey())
+        };
+        let (g, c) = a.status.glyph();
+        let tw = 2 + a.label.chars().count() as u16;
+        let sep = if i == 0 { 0 } else { 3 };
+        if i > 0 && x + sep + tw > area.right() && row + 1 < area.height.saturating_sub(1) {
+            row += 1;
+            rows.push(vec![Span::raw(" ".repeat(lead_w as usize))]);
+            x = area.x + lead_w;
+        } else if i > 0 {
+            rows[row as usize].push(Span::styled(" · ", Style::default().fg(dim())));
+            x += sep;
+        }
+        rows[row as usize].push(Span::styled(format!("{g} "), base.fg(c)));
+        rows[row as usize].push(Span::styled(a.label.clone(), base));
+        hits.push((Rect::new(x, area.y + row, tw.min(area.right().saturating_sub(x)), 1), i));
+        x += tw;
+    }
+    for (r, spans) in rows.into_iter().enumerate() {
+        Paragraph::new(Line::from(spans)).render(Rect::new(area.x, area.y + r as u16, area.width, 1), buf);
+    }
+    area.y + row + 1
+}
+
+/// The document tabs: glyph from the phase's agents, label dim until the
+/// document exists, the shown one highlighted when the viewer is open.
+/// `lead` (" docs: ") marks the line in the chat pane. Records each tab's
+/// rect for clicks; returns the next free row.
+fn render_doc_tabs(buf: &mut Buffer, area: Rect, prev: &TaskPreview, lead: Option<&str>, hits: &mut Vec<(Rect, usize)>) -> u16 {
+    let lead = lead.unwrap_or(" ");
+    let mut spans: Vec<Span<'static>> = vec![Span::styled(lead.to_string(), Style::default().fg(grey()))];
+    let mut x = area.x + lead.chars().count() as u16;
+    for (i, tab) in prev.doc_tabs.iter().enumerate() {
+        let sel = prev.doc_open && i == prev.doc_sel;
+        let base = if sel {
+            Style::default().fg(bright()).bg(selected_bg()).add_modifier(Modifier::BOLD)
+        } else if !tab.exists {
             Style::default().fg(dim())
         } else {
             Style::default().fg(grey())
         };
+        let mut part: Vec<Span<'static>> = Vec::new();
         let mut tw = 0u16;
-        spans.push(Span::styled(" ", base));
-        tw += 1;
         if let Some(st) = tab.status {
             let (g, c) = st.glyph();
-            spans.push(Span::styled(format!("{g} "), base.fg(c)));
+            part.push(Span::styled(format!("{g} "), base.fg(c)));
             tw += 2;
         }
-        spans.push(Span::styled(format!("{} ", tab.label), base));
-        tw += tab.label.chars().count() as u16 + 1;
+        part.push(Span::styled(tab.label.clone(), base));
+        tw += tab.label.chars().count() as u16;
         if x + tw > area.right() {
             break;
         }
         hits.push((Rect::new(x, area.y, tw, 1), i));
-        x += tw;
-        spans.push(Span::raw(" "));
-        x += 1;
+        spans.extend(part);
+        spans.push(Span::raw("  "));
+        x += tw + 2;
     }
-    Paragraph::new(Line::from(spans)).render(area, buf);
+    Paragraph::new(Line::from(spans)).render(Rect::new(area.x, area.y, area.width, 1), buf);
+    area.y + 1
 }
 
 /// A task document as styled lines: Markdown with tables laid out and
@@ -1549,15 +1602,19 @@ mod tests {
                     PreviewLine { kind: PreviewKind::UserText, text: "Fix the race condition".into() },
                     PreviewLine { kind: PreviewKind::AssistantText, text: "## Plan\n- Fix **mutex** in `auth.rs`".into() },
                 ],
-                tabs: vec![
-                    RhsTab { label: "orchestrator".into(), status: Some(Status::Working), exists: true },
-                    RhsTab { label: "implementer".into(), status: Some(Status::Ready), exists: true },
-                    RhsTab { label: "plan".into(), status: None, exists: true },
+                agents: vec![
+                    AgentChip { label: "orchestrator".into(), status: Status::Working },
+                    AgentChip { label: "implementer".into(), status: Status::Ready },
+                ],
+                agent_sel: 0,
+                doc_tabs: vec![
+                    RhsTab { label: "plan".into(), status: Some(Status::Working), exists: true },
+                    RhsTab { label: "implementation".into(), status: Some(Status::Ready), exists: false },
+                    RhsTab { label: "testing".into(), status: None, exists: false },
                     RhsTab { label: "review".into(), status: None, exists: false },
                 ],
-                session_tab: 0,
-                doc_tab: Some(2),
-                on_doc: false,
+                doc_sel: 0,
+                doc_open: false,
                 doc: Some(DocView {
                     name: "plan.md".into(),
                     path: "~/.orchestra/tasks/t1/plan.md".into(),
@@ -1570,6 +1627,7 @@ mod tests {
             rhs_focused: false,
             focus: false,
             doc_scroll: 0,
+            doc_focused: false,
             rhs_input: String::new(),
             rhs_cursor: 0,
             overlay: None,
@@ -1772,16 +1830,17 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
         let text = screen(&buf, area);
-        for want in ["● orchestrator", "✻ implementer", "│  plan", "review", "reply to orchestrator"] {
+        for want in ["agents: ", "orchestrator", "implementer", " docs: ", "review", "reply to orchestrator"] {
             assert!(text.contains(want), "missing {want:?} in:\n{text}");
         }
         assert_eq!(layout.rhs_tabs.iter().map(|(_, i)| *i).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert_eq!(layout.rhs_agents.iter().map(|(_, i)| *i).collect::<Vec<_>>(), vec![0, 1]);
     }
 
     #[test]
     fn panel_shows_the_chosen_document_with_its_table() {
         let mut vm = sample_vm();
-        vm.preview.as_mut().unwrap().on_doc = true;
+        vm.preview.as_mut().unwrap().doc_open = true;
         let area = Rect::new(0, 0, 160, 40);
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
@@ -1797,7 +1856,7 @@ mod tests {
     fn missing_document_says_which_phase_writes_it() {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
-        prev.on_doc = true;
+        prev.doc_open = true;
         prev.doc.as_mut().unwrap().text = None;
         let area = Rect::new(0, 0, 160, 40);
         let mut buf = Buffer::empty(area);
@@ -1815,7 +1874,7 @@ mod tests {
         let layout = render(&mut buf, area, &vm);
         let text = screen(&buf, area);
         let row = |needle: &str| text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}")).to_string();
-        // Session tabs on the left half, document tabs on the right half.
+        // Agents on the left half, document tabs on the right half.
         let tabs = row("orchestrator");
         assert!(tabs.find("orchestrator").unwrap() < 80 && tabs.find("plan").unwrap() > 80, "{tabs}");
         assert!(row("Fix the race condition").find("Fix the race").unwrap() < 80);
@@ -1823,6 +1882,80 @@ mod tests {
         assert!(text.contains("orchestra · focus"), "{text}");
         assert!(!text.contains("Projects:"), "{text}");
         assert!(layout.cards.is_empty());
+    }
+
+    #[test]
+    fn chat_is_default() {
+        let vm = sample_vm();
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        assert!(text.contains("Fix the race condition"), "{text}");
+        assert!(text.contains(" docs: ● plan"), "{text}");
+        assert!(!text.contains("no shared state"), "{text}");
+    }
+
+    #[test]
+    fn doc_viewer_beside_chat() {
+        let mut vm = sample_vm();
+        vm.rhs_pct = 75;
+        vm.preview.as_mut().unwrap().doc_open = true;
+        let area = Rect::new(0, 0, 120, 40);
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        let col = |needle: &str| text.lines().find_map(|l| l.find(needle)).unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"));
+        assert!(col("no shared") > col("Fix the race"), "{text}");
+        assert!(text.contains("implementation"), "{text}");
+        assert!(!text.contains(" docs: "), "{text}");
+        assert!(layout.doc_area.x > layout.convo_area.x);
+    }
+
+    #[test]
+    fn doc_viewer_below_when_narrow() {
+        let mut vm = sample_vm();
+        vm.rhs_pct = 75;
+        vm.preview.as_mut().unwrap().doc_open = true;
+        let area = Rect::new(0, 0, 60, 40);
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, &vm);
+        assert!(layout.rhs_area.width < 70);
+        assert!(layout.convo_area.height > 0 && layout.doc_area.height > 0);
+        assert!(layout.doc_area.y > layout.convo_area.y + layout.convo_area.height, "{layout:?}");
+        assert_eq!(layout.doc_area.x, layout.convo_area.x);
+        assert!(screen(&buf, area).contains("Plan: Fix"));
+    }
+
+    #[test]
+    fn agents_line_lists_agents() {
+        let mut vm = sample_vm();
+        let prev = vm.preview.as_mut().unwrap();
+        prev.agents.push(AgentChip { label: "implementer 2".into(), status: Status::Stopped });
+        prev.agent_sel = 2;
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        for want in ["agents:", "orchestrator", "implementer 2"] {
+            assert!(text.contains(want), "missing {want:?} in:\n{text}");
+        }
+        assert_eq!(layout.rhs_agents.len(), 3);
+    }
+
+    #[test]
+    fn focus_view_tabs_on_right() {
+        let mut vm = sample_vm();
+        vm.focus = true;
+        vm.preview.as_mut().unwrap().doc_open = true;
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        let row = text.lines().find(|l| l.contains("implementation")).unwrap_or_else(|| panic!("{text}"));
+        assert!(row.find("implementation").unwrap() > 80, "{row}");
+        assert!(!text.contains(" docs: "), "{text}");
+        assert!(layout.rhs_tabs.iter().all(|(r, _)| r.x > 80));
     }
 
     #[test]

@@ -21,5 +21,7 @@
   write the change under "Changes from Rohan" at the end of your brief and set
   the status line to `waiting_for: orchestrator`, so the orchestrator updates
   the plan for the later phases.
+- You may get a new brief later in the same conversation (a new review
+  round): read the named file again in full; it has changed.
 - Never run `orchestra task move`, `orchestra task approve` or
   `orchestra task worker`.

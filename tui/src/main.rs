@@ -58,6 +58,7 @@ use ratatui::Terminal;
 mod agent_view;
 mod app;
 mod classify;
+mod cleanup;
 mod command;
 mod commands;
 mod config;

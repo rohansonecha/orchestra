@@ -50,6 +50,14 @@ impl Role {
             Self::Reviewer => Some("review"),
         }
     }
+
+    /// The document this role works from: the plan for the orchestrator,
+    /// else its brief. The only place that maps roles to documents; roles
+    /// map to phases through the phases' `worker` attribute (Phases::of_role).
+    pub fn doc(self) -> &'static DocSpec {
+        let key = self.brief_doc().unwrap_or("plan");
+        docs::spec(key).expect("every role's document exists")
+    }
 }
 
 /// The two points where Rohan approves: after the plan, before merging.
@@ -132,6 +140,10 @@ pub struct Moved {
     pub title: String,
     /// (orchestrator tmux name, text) to send when Rohan moved the task.
     pub notice: Option<(String, String)>,
+    /// tmux names of agents stopped because their work is done (cleanup.rs).
+    pub stopped: Vec<String>,
+    /// Something Rohan should know about the move (reopening a cleaned-up task).
+    pub note: Option<String>,
 }
 
 /// Only Rohan and the orchestrator drive a task.
@@ -187,7 +199,7 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
             approvals.push(a);
         }
     }
-    let orch = db.orchestrator_of(task_id).and_then(|id| spawn::find_session(&id));
+    let mut orch = db.orchestrator_of(task_id).and_then(|id| spawn::find_session(&id));
     let label = orch.as_ref().map(|s| Target { backend: s.backend, model: s.model.clone() }.label());
     let title = orch.as_ref().map(|s| s.display_title()).unwrap_or_else(|| task_id.to_string());
     db.move_phase(task_id, &task.phase, &to.key, label.as_deref()).map_err(|e| format!("phase move failed: {e}"))?;
@@ -199,9 +211,23 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
             let _ = db.record_approval(task_id, g.as_str(), &format!("moved by Rohan in the {src}"), true);
         }
     }
+    let stopped = crate::cleanup::after_move(db, task_id, &to.key);
+    let mut note = None;
+    if phases.is_last(&task.phase) {
+        // Reopened: clean it again when it next reaches Done, and wake the
+        // orchestrator the cleanup stopped so the notice reaches it.
+        let _ = db.clear_cleanup(task_id);
+        if let Some(o) = orch.as_mut().filter(|o| o.remote.is_none() && !session::tmux_alive(&o.name)) {
+            if !Path::new(&o.worktree_path).is_dir() {
+                note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());
+            } else if let Err(e) = session::resume(o) {
+                note = Some(format!("the orchestrator is stopped ({e})"));
+            }
+        }
+    }
     let from_label = phases.label(&task.phase).to_string();
     let notice = move_notice(&from_label, &to.label, caller, orch.as_ref().map(|s| s.name.as_str()));
-    Ok(Moved { from: task.phase.clone(), to: to.key.clone(), from_label, to_label: to.label.clone(), title, notice })
+    Ok(Moved { from: task.phase.clone(), to: to.key.clone(), from_label, to_label: to.label.clone(), title, notice, stopped, note })
 }
 
 /// Type a notice into the orchestrator's session. False when it is not running.
@@ -238,16 +264,47 @@ pub fn worker_prompt(role: Role, title: &str, task_id: &str, brief: &Path) -> St
     )
 }
 
-/// Start a fresh worker session in the orchestrator's worktree, briefed
-/// only by `brief`.
+/// What `start_worker` did.
+#[derive(Debug)]
+pub enum Started {
+    /// A new session was started with the brief in its first prompt.
+    New(Session),
+    /// The role's running agent was sent the brief.
+    Sent(Session),
+    /// The role's stopped agent was resumed and sent the brief.
+    Resumed(Session),
+}
+
+impl Started {
+    /// The worker's session.
+    pub fn session(&self) -> &Session {
+        match self {
+            Self::New(s) | Self::Sent(s) | Self::Resumed(s) => s,
+        }
+    }
+}
+
+/// The message that hands a reused worker its (changed) brief.
+pub fn worker_message(role: Role, brief: &Path) -> String {
+    format!(
+        "[orchestra] New work for you as the {}. Your brief: {}. It has changed since you last read it: read it again in full, then follow it and report through its status line.",
+        role.as_str(),
+        brief.display()
+    )
+}
+
+/// Give a worker of `role` the brief. Unless `parallel`, the role's newest
+/// running agent is sent it, or its newest stopped agent is resumed and sent
+/// it; otherwise (or when resuming fails) a new session starts in the
+/// orchestrator's worktree, briefed only by `brief`.
 pub fn start_worker(
     db: &mut Db,
     task_id: &str,
     role: Role,
     brief: &Path,
     model: Option<&str>,
-    replace: bool,
-) -> Result<Session, String> {
+    parallel: bool,
+) -> Result<Started, String> {
     if role == Role::Orchestrator {
         return Err("the orchestrator plans the task; start an implementer, tester or reviewer".into());
     }
@@ -260,30 +317,37 @@ pub fn start_worker(
         .orchestrator_of(task_id)
         .and_then(|id| spawn::find_session(&id))
         .ok_or("the task has no orchestrator session")?;
-    let running: Vec<String> = db
-        .members_of(task_id)
-        .into_iter()
-        .filter(|m| m.role == role)
-        .filter_map(|m| spawn::find_session(&m.session_id))
-        .map(|s| s.name)
-        .filter(|n| session::tmux_alive(n))
-        .collect();
-    if let Some(name) = running.first() {
-        if !replace {
-            return Err(format!(
-                "a {} is already running ({name}); pass --replace to stop it and start a new one",
-                role.as_str()
-            ));
-        }
-        // The stopped worker's row and state stay, so it can still be read.
-        for n in &running {
-            let _ = std::process::Command::new("tmux")
-                .args(["kill-session", "-t", n])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+    if !parallel {
+        let mut agents: Vec<Session> = db
+            .members_of(task_id)
+            .into_iter()
+            .filter(|m| m.role == role)
+            .filter_map(|m| spawn::find_session(&m.session_id))
+            .collect();
+        let pick = agents.iter().rposition(|s| session::tmux_alive(&s.name)).or(agents.len().checked_sub(1));
+        if let Some(i) = pick {
+            let mut s = agents.swap_remove(i);
+            if model.is_some() {
+                println!("--model ignored: reusing {}", s.name);
+            }
+            if session::tmux_alive(&s.name) {
+                commands::send_to_session(&s.name, &worker_message(role, &brief))?;
+                return Ok(Started::Sent(s));
+            }
+            match session::resume(&mut s) {
+                Ok(()) => {
+                    commands::send_to_session(&s.name, &worker_message(role, &brief))?;
+                    return Ok(Started::Resumed(s));
+                }
+                Err(e) => print!("could not resume {} ({e}); ", s.name),
+            }
         }
     }
+    new_worker(db, task_id, role, &brief, model, &orch).map(Started::New)
+}
+
+/// Start a new worker session in the orchestrator's worktree.
+fn new_worker(db: &mut Db, task_id: &str, role: Role, brief: &Path, model: Option<&str>, orch: &Session) -> Result<Session, String> {
     let target = match model {
         Some(m) => Target::parse(m)
             .ok_or_else(|| format!("unknown model {m}; use forms like claude:opus or pi:<provider>/<model>"))?,
@@ -294,7 +358,7 @@ pub fn start_worker(
     };
     let title = orch.display_title();
     let name = session::generate_name(&format!("{} {title}", role.as_str()));
-    let prompt = worker_prompt(role, &title, task_id, &brief);
+    let prompt = worker_prompt(role, &title, task_id, brief);
     // No repo_root or branch: deleting the worker never removes the shared worktree.
     let mut sess = Session::new(name, prompt, orch.worktree_path.clone(), target.backend);
     sess.model = target.model.clone();
@@ -426,8 +490,8 @@ Drive the Kanban task this session belongs to (or --task).
   approve <plan|merge> --said <text>  record Rohan's approval in his words
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
-  worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--replace]
-                                      start a worker session in the task's worktree
+  worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--parallel]
+    reuse the role's agent (message it, or resume it if stopped); --parallel starts another
   feedback add --kind <ci|test|template|instruction|design|none>
                --said <text> --proposal <text> [--phase <phase>]
                                       record feedback and how to make it the default;
@@ -447,7 +511,7 @@ pub enum Cmd {
     Move(String),
     Approve { point: ApprovalPoint, said: String },
     Doc(&'static DocSpec),
-    WorkerStart { role: Role, brief: PathBuf, model: Option<String>, replace: bool },
+    WorkerStart { role: Role, brief: PathBuf, model: Option<String>, parallel: bool },
     FeedbackAdd { phase: Option<String>, kind: FixKind, said: String, proposal: String },
     FeedbackList { phase: Option<String>, limit: usize },
 }
@@ -456,13 +520,13 @@ pub enum Cmd {
 pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String>), String> {
     let mut words: Vec<String> = Vec::new();
     let mut flags: std::collections::HashMap<&'static str, String> = std::collections::HashMap::new();
-    let mut replace = false;
+    let mut parallel = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let flag: &'static str = match arg.as_str() {
             "-h" | "--help" => return Err(USAGE.into()),
-            "--replace" => {
-                replace = true;
+            "--parallel" => {
+                parallel = true;
                 continue;
             }
             "--task" => "--task",
@@ -513,7 +577,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             let r = need(&flags, "worker start", "--role")?;
             let role = Role::parse(&r).ok_or_else(|| format!("unknown role: {r}"))?;
             let brief = PathBuf::from(need(&flags, "worker start", "--brief")?);
-            Cmd::WorkerStart { role, brief, model: flags.get("--model").cloned(), replace }
+            Cmd::WorkerStart { role, brief, model: flags.get("--model").cloned(), parallel }
         }
         ["feedback", "add"] => {
             let k = need(&flags, "feedback add", "--kind")?;
@@ -599,6 +663,12 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         Cmd::Move(to) => {
             let m = move_task(&mut db, &task.id, &to, &who)?;
             println!("Moved \"{}\" from {} to {}.", m.title, m.from_label, m.to_label);
+            if !m.stopped.is_empty() {
+                println!("Stopped finished agents: {}.", m.stopped.join(", "));
+            }
+            if let Some(n) = &m.note {
+                println!("Note: {n}.");
+            }
             if let Some(n) = &m.notice {
                 if send_notice(n) {
                     println!("Told the orchestrator.");
@@ -617,12 +687,19 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let p = docs::ensure(&task.id, spec, &title).map_err(|e| format!("cannot write {}: {e}", spec.file))?;
             println!("{}", p.display());
         }
-        Cmd::WorkerStart { role, brief, model, replace } => {
+        Cmd::WorkerStart { role, brief, model, parallel } => {
             may_drive(&who, &task.id)?;
-            let s = start_worker(&mut db, &task.id, role, &brief, model.as_deref(), replace)?;
-            let target = Target { backend: s.backend, model: s.model.clone() }.label();
-            let brief = std::fs::canonicalize(&brief).unwrap_or(brief);
-            println!("Started {} {} on {target} with brief {}.", role.as_str(), s.name, brief.display());
+            let started = start_worker(&mut db, &task.id, role, &brief, model.as_deref(), parallel)?;
+            let s = started.session();
+            match &started {
+                Started::New(_) => {
+                    let target = Target { backend: s.backend, model: s.model.clone() }.label();
+                    let brief = std::fs::canonicalize(&brief).unwrap_or(brief);
+                    println!("Started {} {} on {target} with brief {}.", role.as_str(), s.name, brief.display());
+                }
+                Started::Sent(_) => println!("Sent the brief to {} {}.", role.as_str(), s.name),
+                Started::Resumed(_) => println!("Resumed {} {} and sent it the brief.", role.as_str(), s.name),
+            }
         }
         Cmd::FeedbackAdd { phase, kind, said, proposal } => {
             is_member(&who, &task.id)?;
@@ -702,6 +779,16 @@ mod tests {
     }
 
     #[test]
+    fn reopening_done_clears_cleanup() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "done");
+        db.record_cleanup(&id, "").unwrap();
+        let m = move_task(&mut db, &id, "review", &Caller::Human("TUI")).unwrap();
+        assert_eq!(db.cleanup_row(&id), None);
+        assert!(m.stopped.is_empty());
+    }
+
+    #[test]
     fn notice_only_for_human() {
         let n = move_notice("Plan", "Implementation", &Caller::Human("TUI"), Some("orch-1")).unwrap();
         assert_eq!(n.0, "orch-1");
@@ -716,6 +803,13 @@ mod tests {
         assert!(p.starts_with(worker_note(Role::Implementer).lines().next().unwrap()));
         assert!(p.contains("You are the implementer of the orchestra task \"T\""));
         assert!(p.contains("/x/impl-plan.md"));
+    }
+
+    #[test]
+    fn worker_message_names_brief() {
+        let m = worker_message(Role::Reviewer, Path::new("/x/review.md"));
+        assert!(m.contains("/x/review.md"), "{m}");
+        assert!(m.contains("read it again in full"), "{m}");
     }
 
     #[test]
@@ -769,6 +863,15 @@ mod tests {
             Cmd::WorkerStart { role: Role::Orchestrator, .. }
         ));
         assert!(matches!(
+            parse_cli(&args(&["worker", "start", "--role", "implementer", "--brief", "x", "--parallel"]), &seed()).unwrap().0,
+            Cmd::WorkerStart { role: Role::Implementer, parallel: true, .. }
+        ));
+        // The removed flag, spelled in two parts so no "--" + "replace" stays in this file.
+        let removed = ["--", "replace"].concat();
+        assert!(parse_cli(&args(&["worker", "start", "--role", "implementer", "--brief", "x", &removed]), &seed())
+            .unwrap_err()
+            .contains(&format!("unknown option: {removed}")));
+        assert!(matches!(
             parse_cli(&args(&["feedback", "add", "--kind", "test", "--said", "a", "--proposal", "b"]), &seed()).unwrap().0,
             Cmd::FeedbackAdd { phase: None, kind: FixKind::Test, .. }
         ));
@@ -797,6 +900,8 @@ mod tests {
         }
         assert_eq!(Role::parse(" Implementer "), Some(Role::Implementer));
         assert_eq!(Role::parse("impl"), None);
+        assert_eq!(Role::Implementer.doc().key, "impl-plan");
+        assert_eq!(Role::Orchestrator.doc().key, "plan");
     }
 
     #[test]

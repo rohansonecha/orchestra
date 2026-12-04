@@ -312,7 +312,11 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
             task::send_notice(&n);
         });
     }
-    json_ok(json!({ "ok": true, "phase": moved.to, "message": format!("Moved to {}", moved.to_label) }))
+    let mut message = format!("Moved to {}", moved.to_label);
+    if let Some(n) = moved.note {
+        message.push_str(&format!(" — {n}"));
+    }
+    json_ok(json!({ "ok": true, "phase": moved.to, "message": message }))
 }
 
 fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {

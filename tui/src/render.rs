@@ -50,8 +50,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("F", "focus view: conversation left, documents right; esc back"),
-                    ("< > / tab in reply", "next / previous panel tab: orchestrator, workers, plan, impl-plan, test-plan, review"),
-                    ("worker tab", "see the worker's conversation; replies and esc go to that worker; enter opens it"),
+                    ("D", "open / close the task's documents next to the chat"),
+                    ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
+                    ("A / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
+                    ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, esc back to the chat"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("M / ctrl+m", "set default model for focused phase"),
@@ -390,14 +392,23 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     title: s.display_title(),
                     status: status_for(s),
                     model: s.tag(),
+                    // One entry per role, in phase order: "implementer" or "tester ×2".
                     workers: t
                         .map(|r| {
-                            app.task_sessions(&r.id)
+                            let members = app.task_sessions(&r.id);
+                            let mut roles: Vec<Role> = Role::ALL.into_iter().filter(|&role| role != Role::Orchestrator).collect();
+                            roles.sort_by_key(|&role| app.phases.of_role(role).and_then(|p| app.phases.index(&p.key)).unwrap_or(usize::MAX));
+                            roles
                                 .into_iter()
-                                .filter(|&j| app.role_of(&app.sessions[j]) != Some(Role::Orchestrator))
-                                .map(|j| {
-                                    let role = app.role_of(&app.sessions[j]).map(|r| r.as_str()).unwrap_or("worker");
-                                    (role.to_string(), status_for(&app.sessions[j]))
+                                .filter_map(|role| {
+                                    let sts: Vec<(String, Status)> = members
+                                        .iter()
+                                        .filter(|&&j| app.role_of(&app.sessions[j]) == Some(role))
+                                        .map(|&j| (String::new(), status_for(&app.sessions[j])))
+                                        .collect();
+                                    let (first, rest) = sts.split_first()?;
+                                    let label = if sts.len() > 1 { format!("{} ×{}", role.as_str(), sts.len()) } else { role.as_str().to_string() };
+                                    Some((label, kanban_view::task_status(first.1, rest)))
                                 })
                                 .collect()
                         })
@@ -499,29 +510,39 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             None
         };
-        // Tabs: the task's sessions (workers numbered when a role repeats),
-        // then its documents.
-        let tab_list = app.rhs_tabs();
+        // Agents: orchestrator first, then workers in phase order,
+        // numbered from the second agent of a role.
+        let agent_list = app.rhs_agents();
         let mut seen: HashMap<&str, usize> = HashMap::new();
-        let tabs: Vec<kanban_view::RhsTab> = tab_list
+        let agents: Vec<kanban_view::AgentChip> = agent_list
             .iter()
-            .map(|tab| match *tab {
-                RhsTab::Session(j) => {
-                    let r = app.role_of(&app.sessions[j]).map(|r| r.as_str()).unwrap_or("orchestrator");
-                    let n = seen.entry(r).or_insert(0);
-                    *n += 1;
-                    let label = if *n > 1 { format!("{r} {n}") } else { r.to_string() };
-                    kanban_view::RhsTab { label, status: Some(app.status_of(&app.sessions[j])), exists: true }
-                }
-                RhsTab::Doc(d) => {
-                    let spec = &crate::docs::DOCS[d];
-                    let exists = task_id.as_ref().is_some_and(|t| crate::docs::path(t, spec).exists());
-                    kanban_view::RhsTab { label: spec.key.to_string(), status: None, exists }
-                }
+            .map(|&j| {
+                let r = app.role_of(&app.sessions[j]).map(|r| r.as_str()).unwrap_or("orchestrator");
+                let n = seen.entry(r).or_insert(0);
+                *n += 1;
+                let label = if *n > 1 { format!("{r} {n}") } else { r.to_string() };
+                kanban_view::AgentChip { label, status: app.status_of(&app.sessions[j]) }
             })
             .collect();
-        let session_tab = tab_list.iter().position(|&t| t == RhsTab::Session(idx)).unwrap_or(0);
-        let doc_tab = tab_list.iter().position(|&t| t == RhsTab::Doc(view.doc));
+        let agent_sel = agent_list.iter().position(|&j| j == idx).unwrap_or(0);
+        // Document tabs: one per phase document; the glyph is the combined
+        // status of that phase's agents.
+        let doc_tabs: Vec<kanban_view::RhsTab> = match &task_id {
+            None => Vec::new(),
+            Some(t) => crate::docs::DOCS
+                .iter()
+                .map(|spec| {
+                    let sts: Vec<(String, Status)> = agent_list
+                        .iter()
+                        .filter(|&&j| app.role_of(&app.sessions[j]).unwrap_or(Role::Orchestrator).doc().key == spec.key)
+                        .map(|&j| (String::new(), app.status_of(&app.sessions[j])))
+                        .collect();
+                    let status = sts.split_first().map(|(first, rest)| kanban_view::task_status(first.1, rest));
+                    kanban_view::RhsTab { label: spec.tab_label(&app.phases), status, exists: crate::docs::path(t, spec).exists() }
+                })
+                .collect(),
+        };
+        let reply_to = agents.get(agent_sel).map(|a| a.label.clone()).unwrap_or_else(|| role.to_string());
         let others = if idx == card { String::new() } else { format!(" · task: {}", app.sessions[card].display_title()) };
         kanban_view::TaskPreview {
             title: app.sessions[card].display_title(),
@@ -531,12 +552,13 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             tick,
             lines,
             menu: if status == Status::Waiting { app.selected_menu().cloned() } else { None },
-            tabs,
-            session_tab,
-            doc_tab,
-            on_doc: view.on_doc && doc.is_some(),
+            agents,
+            agent_sel,
+            doc_sel: view.doc.min(crate::docs::DOCS.len() - 1),
+            doc_open: !doc_tabs.is_empty() && (view.doc_open || app.focus_task.is_some()),
+            doc_tabs,
             doc: doc.clone(),
-            reply_to: role.to_string(),
+            reply_to,
         }
     });
 
@@ -548,7 +570,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let placeholder = match app.input_mode {
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
-        InputMode::Dispatch | InputMode::RhsReply => "Let's get back to work then!".into(),
+        InputMode::Dispatch | InputMode::RhsReply | InputMode::DocFocus => "Let's get back to work then!".into(),
     };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
@@ -556,24 +578,26 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         "rename — enter to save · esc to cancel".into()
     } else if app.input_mode == InputMode::NewProject {
         "new project — enter to create · esc to cancel".into()
+    } else if app.input_mode == InputMode::DocFocus {
+        "documents — ↑↓ PgUp PgDn scroll · tab / shift+tab next / previous · esc back to the chat".into()
     } else if app.focus_task.is_some() && app.selected_menu().is_none() {
         let esc = if app.selected_has_queue() { "esc interrupts and sends the queued messages" } else { "esc back to board" };
-        format!("focus — enter sends to the {} · tab / shift+tab next / previous tab · PgUp PgDn scroll · {esc}",
+        format!("focus — enter sends to the {} · ↑↓ agent · tab / shift+tab document · shift+→ documents · PgUp PgDn scroll · {esc}",
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
         if app.selected_menu().is_some() {
             "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
         } else {
             if app.selected_has_queue() {
-                "replying — enter to send · tab next tab · esc interrupts the agent and sends the queued messages".into()
+                "replying — enter to send · tab document · esc interrupts the agent and sends the queued messages".into()
             } else {
-                "replying — enter to send · tab / shift+tab next / previous tab · esc back to board".into()
+                "replying — enter to send · ↑↓ agent · tab / shift+tab document · shift+→ documents · esc back to board".into()
             }
         }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · F focus · < > tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
+        "↑↓←→ nav · Enter open · F focus · D docs · < > doc tabs · A agent · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
@@ -591,6 +615,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         rhs_focused: app.input_mode == InputMode::RhsReply,
         focus: app.focus_task.is_some(),
         doc_scroll: app.doc_scroll,
+        doc_focused: app.input_mode == InputMode::DocFocus,
         rhs_input: app.rhs_input.replace('\n', "↵"),
         rhs_cursor: app.rhs_cursor,
         overlay: build_overlay(app),

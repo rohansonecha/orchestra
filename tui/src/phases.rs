@@ -234,6 +234,17 @@ impl Phases {
         self.0.iter().find(|p| p.worker == Some(role))
     }
 
+    /// The phase a role belongs to: a worker's first phase with
+    /// `worker == Some(role)`; the orchestrator's is the phase the plan is
+    /// written in. Used for the stop rule (cleanup.rs), agent order and
+    /// document tabs.
+    pub fn of_role(&self, role: Role) -> Option<&Phase> {
+        match role {
+            Role::Orchestrator => crate::docs::spec("plan").and_then(|d| self.get(d.written_in)),
+            _ => self.for_worker(role),
+        }
+    }
+
     /// (key, hint) of every phase the classifier may pick, in order.
     pub fn classifier_choices(&self) -> Vec<(&str, &str)> {
         self.0.iter().filter(|p| !p.hint.is_empty()).map(|p| (p.key.as_str(), p.hint.as_str())).collect()
@@ -719,6 +730,19 @@ mod tests {
         assert_eq!(s.for_worker(Role::Tester).unwrap().key, "testing");
         assert_eq!(s.for_worker(Role::Reviewer).unwrap().key, "review");
         assert!(s.for_worker(Role::Orchestrator).is_none());
+    }
+
+    #[test]
+    fn of_role_uses_worker_attribute() {
+        let s = Phases::seed();
+        assert_eq!(s.of_role(Role::Orchestrator).unwrap().key, "plan");
+        assert_eq!(s.of_role(Role::Tester).unwrap().key, "testing");
+        let mut v = s.all().to_vec();
+        v.iter_mut().find(|p| p.key == "testing").unwrap().worker = None;
+        v.iter_mut().find(|p| p.key == "review").unwrap().worker = Some(Role::Tester);
+        let moved = Phases::new(v);
+        assert_eq!(moved.of_role(Role::Tester).unwrap().key, "review");
+        assert!(moved.of_role(Role::Reviewer).is_none());
     }
 
     #[test]

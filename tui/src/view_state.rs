@@ -28,9 +28,13 @@ pub struct ViewState {
     /// Task open in the focus view (task id).
     #[serde(default)]
     pub focus: Option<String>,
-    /// The selected task's panel tab: `session:<id>` or `doc:<key>`.
+    /// The chosen agent of the selected task: `session:<id>`. Older files
+    /// may hold `doc:<key>`.
     #[serde(default)]
     pub tab: Option<String>,
+    /// Key of the document open in the task's document viewer; None when closed.
+    #[serde(default)]
+    pub doc: Option<String>,
 }
 
 pub fn file() -> std::path::PathBuf {
@@ -66,7 +70,8 @@ mod tests {
             task: Some("840ff29f".into()),
             row: None,
             focus: Some("t1".into()),
-            tab: Some("doc:plan".into()),
+            tab: Some("session:s1".into()),
+            doc: Some("plan".into()),
         };
         save_to(&f, &v);
         assert_eq!(load_from(&f), v);

@@ -48,6 +48,49 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// `git fetch --quiet <remote> <branch>`, killed after `timeout` if given.
+/// Never prompts for credentials.
+pub fn fetch(dir: &Path, remote: &str, branch: &str, timeout: Option<std::time::Duration>) -> Result<(), String> {
+    let Some(limit) = timeout else {
+        return run(dir, &["fetch", "--quiet", remote, branch]).map(|_| ());
+    };
+    let mut child = Command::new("git")
+        .args(["fetch", "--quiet", remote, branch])
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("git fetch: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => return Ok(()),
+            Ok(Some(st)) => return Err(format!("git fetch {remote} {branch} failed ({st})")),
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("git fetch {remote} {branch} timed out"));
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => return Err(format!("git fetch: {e}")),
+        }
+    }
+}
+
+/// Fetch the branch behind a remote-tracking `base_ref` (`origin/main` →
+/// `git fetch origin main`), so a merge made on GitHub is seen. A local
+/// base ref is left alone. Failures are ignored by callers.
+pub fn fetch_base(repo_root: &Path, base_ref: &str, timeout: std::time::Duration) -> Result<(), String> {
+    let Some((remote, branch)) = base_ref.split_once('/') else { return Ok(()) };
+    let remotes = run(repo_root, &["remote"])?;
+    if !remotes.lines().any(|r| r.trim() == remote) {
+        return Ok(());
+    }
+    fetch(repo_root, remote, branch, Some(timeout))
+}
+
 /// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
 /// branched from the repo's default base (origin/<default>, fetched first).
 pub fn create_worktree(repo: &Repo, name: &str) -> Result<Worktree, String> {
@@ -74,7 +117,7 @@ pub fn create_worktree_from(repo: &Repo, name: &str, base: Option<&str>) -> Resu
 
     let base_ref = base.unwrap_or(&repo.base_ref);
     if let (None, Some(b)) = (base, repo.remote_branch()) {
-        if let Err(e) = run(&repo.root, &["fetch", "--quiet", "origin", b]) {
+        if let Err(e) = fetch(&repo.root, "origin", b, None) {
             // Offline or auth trouble: branch from the last-fetched ref.
             warnings.push(format!("fetch failed, using cached {}: {e}", repo.base_ref));
         }
@@ -232,6 +275,36 @@ pub fn remove_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) -> 
     removed.map(|_| ())
 }
 
+/// True when the worktree has no uncommitted or untracked files. A missing
+/// directory counts as clean.
+pub fn is_clean(worktree: &Path) -> bool {
+    if !worktree.exists() {
+        return true;
+    }
+    run(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
+}
+
+/// True when `branch` is merged into `base_ref`: it is an ancestor of it, or
+/// its whole diff, squashed into one commit, is already on it (squash merge).
+/// Any git failure counts as not merged.
+pub fn is_merged(repo_root: &Path, branch: &str, base_ref: &str) -> bool {
+    if run(repo_root, &["merge-base", "--is-ancestor", branch, base_ref]).is_ok() {
+        return true;
+    }
+    let Ok(base) = run(repo_root, &["merge-base", base_ref, branch]) else { return false };
+    let tree = format!("{branch}^{{tree}}");
+    // Identity only for this throwaway commit object; nothing points at it.
+    let Ok(squash) = run(
+        repo_root,
+        &["-c", "user.name=orchestra", "-c", "user.email=orchestra@localhost", "commit-tree", &tree, "-p", base.trim(), "-m", "squash"],
+    ) else {
+        return false;
+    };
+    let Ok(cherry) = run(repo_root, &["cherry", base_ref, squash.trim()]) else { return false };
+    let lines: Vec<&str> = cherry.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.len() == 1 && lines[0].starts_with('-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +400,53 @@ mod tests {
         remove_worktree(&repo.root, &wt.path, &wt.branch).unwrap();
         assert!(!wt.path.exists());
         assert!(git(&clone, &["rev-parse", "--verify", "--quiet", "refs/heads/worktree-w"]).is_none());
+    }
+
+    fn commit(dir: &Path, file: &str) {
+        std::fs::write(dir.join(file), file).unwrap();
+        crate::repo::tests::sh(dir, &["add", "."]);
+        crate::repo::tests::sh(dir, &["commit", "-q", "-m", file]);
+    }
+
+    #[test]
+    fn is_merged_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let sh = crate::repo::tests::sh;
+        sh(&clone, &["branch", "b"]);
+        assert!(is_merged(&clone, "b", "trunk"));
+        sh(&clone, &["checkout", "-q", "b"]);
+        commit(&clone, "one");
+        assert!(!is_merged(&clone, "b", "trunk"));
+        sh(&clone, &["checkout", "-q", "trunk"]);
+        sh(&clone, &["merge", "-q", "--ff-only", "b"]);
+        assert!(is_merged(&clone, "b", "trunk"));
+    }
+
+    #[test]
+    fn is_merged_squash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let sh = crate::repo::tests::sh;
+        sh(&clone, &["checkout", "-q", "-b", "s"]);
+        commit(&clone, "one");
+        commit(&clone, "two");
+        sh(&clone, &["checkout", "-q", "trunk"]);
+        assert!(!is_merged(&clone, "s", "trunk"));
+        sh(&clone, &["merge", "-q", "--squash", "s"]);
+        sh(&clone, &["commit", "-q", "-m", "squashed"]);
+        assert!(is_merged(&clone, "s", "trunk"));
+    }
+
+    #[test]
+    fn is_clean_sees_untracked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        assert!(is_clean(&clone));
+        std::fs::write(clone.join("new"), "x").unwrap();
+        assert!(!is_clean(&clone));
+        std::fs::remove_file(clone.join("new")).unwrap();
+        assert!(is_clean(&clone));
+        assert!(is_clean(&clone.join("missing")));
     }
 }

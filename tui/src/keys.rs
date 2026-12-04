@@ -30,6 +30,9 @@ pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     if app.input_mode == InputMode::RhsReply {
         return handle_rhs_reply_key(app, key);
     }
+    if app.input_mode == InputMode::DocFocus {
+        return handle_doc_focus_key(app, key);
+    }
 
     match app.mode {
         ViewMode::Agent => handle_agent_key(app, key),
@@ -60,11 +63,38 @@ fn handle_inline_key(
     false
 }
 
+/// Keys while the document viewer has keyboard focus.
+pub(crate) fn handle_doc_focus_key(app: &mut App, key: event::KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    match key.code {
+        KeyCode::Char('c') if ctrl => return true,
+        KeyCode::Up => scroll_doc(app, -1),
+        KeyCode::Down => scroll_doc(app, 1),
+        KeyCode::PageUp => scroll_doc(app, -8),
+        KeyCode::PageDown => scroll_doc(app, 8),
+        KeyCode::Home => app.doc_scroll = 0,
+        KeyCode::Tab => app.cycle_doc(1),
+        KeyCode::BackTab => app.cycle_doc(-1),
+        KeyCode::Esc => app.input_mode = InputMode::RhsReply,
+        KeyCode::Left if shift => app.input_mode = InputMode::RhsReply,
+        _ => {}
+    }
+    false
+}
+
 fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Esc => app.rhs_escape(),
         KeyCode::Char('c') if ctrl => return true,
+        // Into the document viewer, when it is on screen.
+        KeyCode::Right if shift && app.rhs_input.is_empty() => {
+            if app.doc_shown() {
+                app.input_mode = InputMode::DocFocus;
+            }
+        }
         // Answering a menu with nothing typed: keys drive the agent's menu.
         KeyCode::Up if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
             app.send_menu_key("Up");
@@ -81,9 +111,12 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
         KeyCode::Tab if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
             app.send_menu_key("Tab");
         }
-        // Tabs of the panel: the task's sessions and documents.
-        KeyCode::Tab => app.cycle_tab(1),
-        KeyCode::BackTab => app.cycle_tab(-1),
+        // The document viewer's tabs.
+        KeyCode::Tab => app.cycle_doc(1),
+        KeyCode::BackTab => app.cycle_doc(-1),
+        // The agent the chat shows.
+        KeyCode::Up if app.rhs_input.is_empty() => app.cycle_agent(-1),
+        KeyCode::Down if app.rhs_input.is_empty() => app.cycle_agent(1),
         KeyCode::Enter if app.rhs_input.trim().is_empty() && app.selected_menu().is_some() => {
             app.send_menu_key("Enter");
         }
@@ -120,10 +153,10 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     false
 }
 
-/// Scroll what the panel shows by `lines` (down is positive): the chosen
-/// document, else the conversation (whose scroll counts up from the bottom).
+/// Scroll by `lines` (down is positive): the document when it has keyboard
+/// focus, else the conversation (whose scroll counts up from the bottom).
 pub(crate) fn scroll_panel(app: &mut App, lines: isize) {
-    if matches!(app.active_tab(), Some(RhsTab::Doc(_))) {
+    if app.input_mode == InputMode::DocFocus {
         scroll_doc(app, lines);
     } else {
         scroll_convo(app, lines);
@@ -166,11 +199,23 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         }
     }
     if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-        if let Some(&(_, i)) = lay.rhs_tabs.iter().find(|(r, _)| inside(*r, col, row)) {
-            let tabs = app.rhs_tabs();
-            if let Some(&t) = tabs.get(i) {
-                app.select_tab(t);
+        if let Some(&(_, i)) = lay.rhs_agents.iter().find(|(r, _)| inside(*r, col, row)) {
+            if let Some(&a) = app.rhs_agents().get(i) {
+                app.select_agent(a);
             }
+            app.input_mode = InputMode::RhsReply;
+            return;
+        }
+        if let Some(&(_, i)) = lay.rhs_tabs.iter().find(|(r, _)| inside(*r, col, row)) {
+            app.select_doc(i);
+            return;
+        }
+        if lay.doc_area.width > 0 && inside(lay.doc_area, col, row) {
+            app.input_mode = InputMode::DocFocus;
+            return;
+        }
+        if lay.convo_area.width > 0 && inside(lay.convo_area, col, row) {
+            app.input_mode = InputMode::RhsReply;
             return;
         }
         // The focus view has no board: a click anywhere keeps the reply box.
@@ -435,11 +480,19 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 return false;
             }
             KeyCode::Char('<') => {
-                app.cycle_tab(-1);
+                app.cycle_doc(-1);
                 return false;
             }
             KeyCode::Char('>') => {
-                app.cycle_tab(1);
+                app.cycle_doc(1);
+                return false;
+            }
+            KeyCode::Char('D') => {
+                app.toggle_doc();
+                return false;
+            }
+            KeyCode::Char('A') => {
+                app.cycle_agent(1);
                 return false;
             }
             KeyCode::Char(']') => {

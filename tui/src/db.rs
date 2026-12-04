@@ -97,7 +97,20 @@ CREATE TABLE IF NOT EXISTS session_log (
 );
 INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at)
     SELECT session_id, task_id, role, created_at FROM task_sessions;
+CREATE TABLE IF NOT EXISTS cleanups (
+    task_id    TEXT PRIMARY KEY,
+    checked_at INTEGER NOT NULL,
+    kept       TEXT NOT NULL DEFAULT ''
+);
 ";
+
+/// A task's Done cleanup (cleanup.rs): when it last ran, and the worktrees
+/// it kept then, one per line ('' when none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanupRow {
+    pub checked_at: u64,
+    pub kept: String,
+}
 
 /// Rohan's go-ahead at an approval point ("plan" or "merge"), in his words.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -340,6 +353,13 @@ impl Db {
             tx.commit()?;
         }
         self.conn.execute_batch(V2_TABLES)?;
+        // A pre-release build made `cleanups` with only `done_at`; its rows
+        // just mean "checked once", so start the table again.
+        let old_cleanups: i64 =
+            self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('cleanups') WHERE name = 'done_at'", [], |r| r.get(0))?;
+        if old_cleanups > 0 {
+            self.conn.execute_batch("DROP TABLE cleanups")?;
+        }
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
@@ -822,6 +842,33 @@ impl Db {
         .unwrap_or_default()
     }
 
+    /// The task's Done cleanup row, if it has been cleaned up.
+    pub fn cleanup_row(&self, task_id: &str) -> Option<CleanupRow> {
+        self.conn
+            .query_row("SELECT checked_at, kept FROM cleanups WHERE task_id = ?1", params![task_id], |r| {
+                Ok(CleanupRow { checked_at: r.get::<_, i64>(0)? as u64, kept: r.get(1)? })
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Record that the task's Done cleanup ran now and kept `kept`.
+    pub fn record_cleanup(&self, task_id: &str, kept: &str) -> rusqlite::Result<()> {
+        let now = session::unix_now() as i64;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO cleanups (task_id, checked_at, kept) VALUES (?1, ?2, ?3)",
+            params![task_id, now, kept],
+        )?;
+        Ok(())
+    }
+
+    /// Forget a task's cleanup (it left Done), so reaching Done again cleans it again.
+    pub fn clear_cleanup(&self, task_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM cleanups WHERE task_id = ?1", params![task_id])?;
+        Ok(())
+    }
+
     /// A task's phase transitions, oldest first.
     pub fn transitions_for(&self, task_id: &str) -> Vec<PhaseTransition> {
         let Ok(mut stmt) = self.conn.prepare(
@@ -885,6 +932,16 @@ mod tests {
         db.delete_task(&id).unwrap();
         assert!(db.load_tasks().is_empty());
         assert!(db.transitions_for(&id).is_empty());
+    }
+
+    #[test]
+    fn cleanups_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.cleanup_row("t1"), None);
+        db.record_cleanup("t1", "a (b): dirty").unwrap();
+        assert_eq!(db.cleanup_row("t1").unwrap().kept, "a (b): dirty");
+        db.clear_cleanup("t1").unwrap();
+        assert_eq!(db.cleanup_row("t1"), None);
     }
 
     #[test]

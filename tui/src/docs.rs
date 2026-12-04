@@ -18,6 +18,20 @@ pub struct DocSpec {
     pub template: &'static str,
 }
 
+impl DocSpec {
+    /// The role that works from this document (`Role::doc`), if any.
+    pub fn role(&self) -> Option<crate::task::Role> {
+        crate::task::Role::ALL.into_iter().find(|r| r.doc().key == self.key)
+    }
+
+    /// Tab label in the TUI: the lowercase label of its role's phase
+    /// (`Phases::of_role`), else the document key. Renaming a phase renames
+    /// its tab.
+    pub fn tab_label(&self, phases: &crate::phases::Phases) -> String {
+        self.role().and_then(|r| phases.of_role(r)).map(|p| p.label.to_lowercase()).unwrap_or_else(|| self.key.to_string())
+    }
+}
+
 /// Every task document, in the order they are written.
 pub const DOCS: [DocSpec; 4] = [
     DocSpec {
@@ -140,6 +154,21 @@ mod tests {
             assert!(d.template.contains("**Goal:**"), "{}", d.file);
             assert!(d.template.contains("{{title}}"), "{}", d.file);
         }
+    }
+
+    #[test]
+    fn tab_labels_follow_phases() {
+        let seed = crate::phases::Phases::seed();
+        let labels: Vec<String> = DOCS.iter().map(|d| d.tab_label(&seed)).collect();
+        assert_eq!(labels, ["plan", "implementation", "testing", "review"]);
+    }
+
+    #[test]
+    fn tab_label_follows_renamed_phase() {
+        let mut v = crate::phases::Phases::seed().all().to_vec();
+        v.iter_mut().find(|p| p.key == "testing").unwrap().label = "QA".into();
+        let phases = crate::phases::Phases::new(v);
+        assert_eq!(spec("test-plan").unwrap().tab_label(&phases), "qa");
     }
 
     #[test]

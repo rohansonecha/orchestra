@@ -31,22 +31,16 @@ use crate::switch;
 use crate::teleport;
 use crate::worktree;
 
-/// What a task's panel shows: one of its sessions (None = the
-/// orchestrator) and one of its documents; `on_doc` says which of the two
-/// was chosen last. The focus view shows both side by side.
+/// What a task's panel shows: the chat of one of its agents, and, when
+/// open, the document viewer on one of its documents.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct RhsView {
-    pub session: Option<String>,
+    /// Session id of the agent the chat shows; None = the orchestrator.
+    pub agent: Option<String>,
+    /// Index into docs::DOCS of the document viewer's tab.
     pub doc: usize,
-    pub on_doc: bool,
-}
-
-/// One tab of a task's panel: a session (index into `App::sessions`) or a
-/// document (index into `docs::DOCS`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RhsTab {
-    Session(usize),
-    Doc(usize),
+    /// The board panel shows the document viewer next to the chat.
+    pub doc_open: bool,
 }
 
 /// A finished RHS reply delivery (see `App::send_rhs_reply`).
@@ -122,6 +116,8 @@ pub(crate) struct Activity {
     /// transcript instead.
     pub(crate) queued: Vec<String>,
     pub(crate) looping: bool,
+    /// Rohan has its tmux session open.
+    pub(crate) attached: bool,
     pub(crate) summary: Option<String>,
     pub(crate) last_active: Option<u64>,
 }
@@ -220,6 +216,8 @@ pub(crate) enum InputMode {
     NewProject,
     /// Replying directly to the selected task from the Kanban RHS panel.
     RhsReply,
+    /// Keyboard focus in the task's document viewer.
+    DocFocus,
 }
 
 pub(crate) struct App {
@@ -325,6 +323,10 @@ pub(crate) struct App {
     pub(crate) doc_scroll_owner: Option<(String, usize)>,
     /// Task documents read from disk: path → (mtime, text).
     pub(crate) doc_cache: HashMap<PathBuf, (Option<SystemTime>, Option<String>)>,
+    /// When `tidy_tasks` last ran.
+    pub(crate) tidied: Option<Instant>,
+    /// A Done-task cleanup running on a worker thread: (title, report).
+    pub(crate) cleaning: Option<std::sync::mpsc::Receiver<(String, crate::cleanup::Report)>>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Async Haiku short-title updates: `(session_id, title)`.
@@ -440,6 +442,8 @@ impl App {
             doc_scroll: 0,
             doc_scroll_owner: None,
             doc_cache: HashMap::new(),
+            tidied: None,
+            cleaning: None,
             classify_tx,
             classify_rx,
             title_tx,
@@ -480,10 +484,10 @@ impl App {
             task: self.kanban_selected().map(|i| self.sessions[i].id.clone()),
             row: self.rows().get(self.sel).and_then(|r| self.row_key(r)),
             focus: self.focus_task.clone(),
-            tab: match self.active_tab() {
-                Some(RhsTab::Doc(d)) => Some(format!("doc:{}", crate::docs::DOCS[d].key)),
-                Some(RhsTab::Session(i)) => Some(format!("session:{}", self.sessions[i].id)),
-                None => None,
+            tab: self.rhs_view().agent.filter(|_| self.rhs_task_id().is_some()).map(|id| format!("session:{id}")),
+            doc: {
+                let v = self.rhs_view();
+                (v.doc_open && self.rhs_task_id().is_some()).then(|| crate::docs::DOCS[v.doc.min(crate::docs::DOCS.len() - 1)].key.to_string())
             },
         }
     }
@@ -511,13 +515,22 @@ impl App {
             self.focus_task = Some(t.clone());
             self.input_mode = InputMode::RhsReply;
         }
-        let tab = match v.tab.as_deref().and_then(|t| t.split_once(':')) {
-            Some(("doc", key)) => crate::docs::DOCS.iter().position(|d| d.key == key).map(RhsTab::Doc),
-            Some(("session", id)) => self.sessions.iter().position(|s| s.id == id).map(RhsTab::Session),
-            _ => None,
-        };
-        if let Some(t) = tab.filter(|t| self.rhs_tabs().contains(t)) {
-            self.select_tab(t);
+        let doc_index = |key: &str| crate::docs::DOCS.iter().position(|d| d.key == key);
+        match v.tab.as_deref().and_then(|t| t.split_once(':')) {
+            Some(("doc", key)) => {
+                if let Some(d) = doc_index(key) {
+                    self.select_doc(d);
+                }
+            }
+            Some(("session", id)) => {
+                if let Some(i) = self.sessions.iter().position(|s| s.id == id).filter(|i| self.rhs_agents().contains(i)) {
+                    self.select_agent(i);
+                }
+            }
+            _ => {}
+        }
+        if let Some(d) = v.doc.as_deref().and_then(doc_index) {
+            self.select_doc(d);
         }
     }
 
@@ -553,6 +566,11 @@ impl App {
                 if existing.backend != disk.backend || existing.model != disk.model {
                     existing.backend = disk.backend;
                     existing.model = disk.model;
+                }
+                // A stop or resume done outside the TUI (cleanup by the CLI).
+                if existing.stopped != disk.stopped {
+                    existing.stopped = disk.stopped;
+                    existing.state = disk.state;
                 }
             } else {
                 self.sessions.push(disk);
@@ -718,92 +736,105 @@ impl App {
         self.members.get(&self.sessions[i].id).map(|m| m.task_id.clone())
     }
 
-    /// A task's sessions: the orchestrator, then workers oldest first.
+    /// A task's sessions: the orchestrator, then workers in phase order
+    /// (implementer, tester, reviewer), oldest first within a role.
     pub(crate) fn task_sessions(&self, task_id: &str) -> Vec<usize> {
-        let mut v: Vec<(u8, u64, usize)> = self
+        let mut v: Vec<(u8, usize, u64, usize)> = self
             .sessions
             .iter()
             .enumerate()
             .filter_map(|(i, s)| {
                 let m = self.members.get(&s.id)?;
-                (m.task_id == task_id).then_some((u8::from(m.role != Role::Orchestrator), m.created_at, i))
+                let pos = self.phases.of_role(m.role).and_then(|p| self.phases.index(&p.key)).unwrap_or(usize::MAX);
+                (m.task_id == task_id).then_some((u8::from(m.role != Role::Orchestrator), pos, m.created_at, i))
             })
             .collect();
         v.sort();
-        v.into_iter().map(|x| x.2).collect()
+        v.into_iter().map(|x| x.3).collect()
     }
 
     pub(crate) fn rhs_view(&self) -> RhsView {
         self.rhs_task_id().and_then(|t| self.rhs_views.get(&t).cloned()).unwrap_or_default()
     }
 
-    /// The panel's tabs: the task's sessions, then its documents.
-    pub(crate) fn rhs_tabs(&self) -> Vec<RhsTab> {
+    /// The agents of the panel's task, in `task_sessions` order; just the
+    /// card when it has no task.
+    pub(crate) fn rhs_agents(&self) -> Vec<usize> {
         let Some(card) = self.rhs_card() else { return Vec::new() };
         match self.rhs_task_id() {
-            Some(t) => self
-                .task_sessions(&t)
-                .into_iter()
-                .map(RhsTab::Session)
-                .chain((0..crate::docs::DOCS.len()).map(RhsTab::Doc))
-                .collect(),
-            None => vec![RhsTab::Session(card)],
+            Some(t) => self.task_sessions(&t),
+            None => vec![card],
         }
     }
 
     /// The session whose conversation the panel shows and replies go to:
-    /// the chosen worker, else the orchestrator.
+    /// the chosen agent, else the orchestrator.
     pub(crate) fn rhs_session(&self) -> Option<usize> {
         let card = self.rhs_card()?;
-        let task = self.members.get(&self.sessions[card].id).map(|m| m.task_id.clone());
+        let agents = self.rhs_agents();
         self.rhs_view()
-            .session
+            .agent
             .and_then(|id| self.sessions.iter().position(|s| s.id == id))
-            .filter(|&i| task.is_some() && self.members.get(&self.sessions[i].id).map(|m| m.task_id.clone()) == task)
+            .filter(|i| agents.contains(i))
             .or(Some(card))
     }
 
-    /// The tab shown in the board's panel.
-    pub(crate) fn active_tab(&self) -> Option<RhsTab> {
-        let v = self.rhs_view();
-        if v.on_doc && self.rhs_task_id().is_some() {
-            Some(RhsTab::Doc(v.doc.min(crate::docs::DOCS.len() - 1)))
-        } else {
-            self.rhs_session().map(RhsTab::Session)
-        }
-    }
-
-    pub(crate) fn select_tab(&mut self, tab: RhsTab) {
+    /// Show agent `idx` (index into `sessions`) in the panel's chat.
+    pub(crate) fn select_agent(&mut self, idx: usize) {
         let Some(t) = self.rhs_task_id() else { return };
-        let sid = match tab {
-            RhsTab::Session(i) => self.sessions.get(i).map(|s| s.id.clone()),
-            RhsTab::Doc(_) => None,
-        };
+        let Some(card) = self.rhs_card() else { return };
+        let id = (idx != card).then(|| self.sessions.get(idx).map(|s| s.id.clone())).flatten();
         let v = self.rhs_views.entry(t).or_default();
-        match tab {
-            RhsTab::Session(_) => {
-                if v.session != sid || v.on_doc {
-                    self.preview_scroll = 0;
-                }
-                v.session = sid;
-                v.on_doc = false;
-            }
-            RhsTab::Doc(d) => {
-                v.doc = d;
-                v.on_doc = true;
-            }
+        if v.agent != id {
+            self.preview_scroll = 0;
         }
+        v.agent = id;
     }
 
-    /// Show the next (+1) or previous (-1) tab of the panel.
-    pub(crate) fn cycle_tab(&mut self, delta: isize) {
-        let tabs = self.rhs_tabs();
-        if tabs.is_empty() {
+    /// Show the next (+1) or previous (-1) agent in the chat; wraps.
+    pub(crate) fn cycle_agent(&mut self, delta: isize) {
+        let agents = self.rhs_agents();
+        if agents.is_empty() {
             return;
         }
-        let cur = self.active_tab().and_then(|a| tabs.iter().position(|&t| t == a)).unwrap_or(0) as isize;
-        let next = (cur + delta).rem_euclid(tabs.len() as isize) as usize;
-        self.select_tab(tabs[next]);
+        let cur = self.rhs_session().and_then(|i| agents.iter().position(|&a| a == i)).unwrap_or(0) as isize;
+        let next = (cur + delta).rem_euclid(agents.len() as isize) as usize;
+        self.select_agent(agents[next]);
+    }
+
+    /// Open the document viewer on document `d` (index into docs::DOCS).
+    pub(crate) fn select_doc(&mut self, d: usize) {
+        let Some(t) = self.rhs_task_id() else { return };
+        let v = self.rhs_views.entry(t).or_default();
+        v.doc = d.min(crate::docs::DOCS.len() - 1);
+        v.doc_open = true;
+    }
+
+    /// Step the document viewer to the next (+1) or previous (-1)
+    /// document; wraps. A closed viewer opens on its current document.
+    pub(crate) fn cycle_doc(&mut self, delta: isize) {
+        let v = self.rhs_view();
+        if !v.doc_open && self.focus_task.is_none() {
+            self.select_doc(v.doc);
+            return;
+        }
+        let n = crate::docs::DOCS.len() as isize;
+        self.select_doc((v.doc as isize + delta).rem_euclid(n) as usize);
+    }
+
+    /// Open or close the board panel's document viewer.
+    pub(crate) fn toggle_doc(&mut self) {
+        let Some(t) = self.rhs_task_id() else { return };
+        let v = self.rhs_views.entry(t).or_default();
+        v.doc_open = !v.doc_open;
+        if !v.doc_open && self.input_mode == InputMode::DocFocus {
+            self.input_mode = InputMode::RhsReply;
+        }
+    }
+
+    /// The document viewer is on screen: open on the board, or the focus view.
+    pub(crate) fn doc_shown(&self) -> bool {
+        self.rhs_task_id().is_some() && (self.rhs_view().doc_open || self.focus_task.is_some())
     }
 
     /// A task document's text, re-read when the file changes; None when
@@ -895,6 +926,7 @@ impl App {
             }
         };
         self.reload_tasks();
+        self.sync_external_state(&session::tmux_sessions());
         if let Some(n) = moved.notice {
             std::thread::spawn(move || {
                 task::send_notice(&n);
@@ -904,6 +936,9 @@ impl App {
         self.select_on_board(idx);
         self.preview_scroll = 0;
         self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), moved.to_label);
+        if let Some(n) = moved.note {
+            self.status_message.push_str(&format!(" — {n}"));
+        }
     }
 
     /// Open picker to configure the default model for the currently focused phase.
@@ -1387,7 +1422,7 @@ impl App {
             }
         };
         let mut pinned: Vec<RowRef> = (0..self.sessions.len())
-            .filter(|&i| !self.is_task(&self.sessions[i]) && self.session_pinned(&self.sessions[i]))
+            .filter(|&i| !self.is_task(&self.sessions[i]) && self.session_pinned(&self.sessions[i]) && !self.done_worker(i))
             .map(RowRef::Session)
             .collect();
         pinned.extend(
@@ -1397,7 +1432,7 @@ impl App {
         group(
             GroupKey::Sessions,
             (0..self.sessions.len())
-                .filter(|&i| !self.is_task(&self.sessions[i]) && !self.session_pinned(&self.sessions[i]))
+                .filter(|&i| !self.is_task(&self.sessions[i]) && !self.session_pinned(&self.sessions[i]) && !self.done_worker(i))
                 .map(RowRef::Session)
                 .collect(),
         );
@@ -1413,6 +1448,12 @@ impl App {
             group(GroupKey::Outside(backend), items);
         }
         rows
+    }
+
+    /// A session of a task in the last phase (Done): hidden from the
+    /// Sessions list (its state stays on disk for the Done card).
+    fn done_worker(&self, i: usize) -> bool {
+        self.task_of(&self.sessions[i]).is_some_and(|t| self.phases.is_last(&t.phase))
     }
 
     fn pin_keys(s: &Session) -> Vec<String> {
@@ -1578,6 +1619,7 @@ impl App {
                 self.pi_models_rx = None;
             }
         }
+        self.finish_cleanup();
         if self.activity_scanned.is_some_and(|t| t.elapsed().as_millis() < 1500) {
             return;
         }
@@ -1633,7 +1675,7 @@ impl App {
             if working || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
                 self.last_used.insert(name.clone(), Instant::now());
             }
-            self.activity.insert(name, Activity { working, waiting, menu, queued, looping, summary, last_active });
+            self.activity.insert(name, Activity { working, waiting, menu, queued, looping, attached, summary, last_active });
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
@@ -1641,6 +1683,7 @@ impl App {
             self.rescan_import();
         }
         self.suspend_idle();
+        self.tidy_tasks();
     }
 
     pub(crate) fn dispatch_new(&mut self) {
@@ -2273,7 +2316,7 @@ impl App {
                 let s = &self.sessions[i];
                 let recent_write = self.activity.get(&s.name).and_then(|a| a.last_active).is_some_and(|t| now.saturating_sub(t) < after.as_secs());
                 matches!(s.state, SessionState::Working | SessionState::Idle | SessionState::NeedsInput)
-                    && s.remote.is_none()
+                    && crate::cleanup::session_may_stop(self.stop_facts(s))
                     && !recent_write
                     && self.last_used.get(&s.name).is_some_and(|t| t.elapsed() >= after)
             })
@@ -2284,6 +2327,115 @@ impl App {
         }
     }
 
+    /// What `cleanup::session_may_stop` needs to know about a session.
+    pub(crate) fn stop_facts(&self, s: &Session) -> crate::cleanup::StopFacts {
+        use crate::agent_view::Status;
+        let act = self.activity.get(&s.name);
+        let pane = match self.status_of(s) {
+            Status::Working | Status::Starting => PaneState::Working,
+            Status::Waiting => PaneState::Waiting,
+            _ => PaneState::Idle,
+        };
+        crate::cleanup::StopFacts {
+            pane,
+            attached: act.is_some_and(|a| a.attached),
+            looping: act.is_some_and(|a| a.looping),
+            remote: s.remote.is_some(),
+        }
+    }
+
+    /// Every 15 s: stop finished workers and start the cleanup of at most
+    /// one Done task on a worker thread. The decisions are
+    /// `cleanup::plan_tidy`'s; this gathers its input and carries them out.
+    pub(crate) fn tidy_tasks(&mut self) {
+        use crate::agent_view::Status;
+        use crate::cleanup::{TidyMember, TidyTask};
+        if self.tidied.is_some_and(|t| t.elapsed().as_secs() < 15) {
+            return;
+        }
+        self.tidied = Some(Instant::now());
+        let now = session::unix_now();
+        let live = session::tmux_sessions();
+        let mut input = Vec::new();
+        for task in self.tasks.values() {
+            let done = self.phases.is_last(&task.phase);
+            let mut members = Vec::new();
+            if !done {
+                for (sid, m) in self.members.iter().filter(|(_, m)| m.task_id == task.id && m.role != Role::Orchestrator) {
+                    let Some(s) = self.sessions.iter().find(|s| &s.id == sid) else { continue };
+                    let is_live = live.contains_key(&s.name);
+                    members.push(TidyMember {
+                        session_id: sid.clone(),
+                        role: m.role,
+                        live: is_live,
+                        stop: self.stop_facts(s),
+                        // Read the documents only for running agents.
+                        finished: is_live && crate::cleanup::member_finished(&self.phases, task, m.role),
+                        last_write: self.activity.get(&s.name).and_then(|a| a.last_active),
+                    });
+                }
+            }
+            let orchestrator = self
+                .orchestrator_index(&task.id)
+                .map(|i| &self.sessions[i])
+                .filter(|o| self.status_of(o) != Status::Stopped)
+                .map(|o| self.stop_facts(o));
+            input.push(TidyTask {
+                id: task.id.clone(),
+                done,
+                done_at: if done { self.db.transitions_for(&task.id).last().map(|t| t.created_at) } else { None },
+                cleanup: if done { self.db.cleanup_row(&task.id) } else { None },
+                orchestrator,
+                members,
+            });
+        }
+        let plan = crate::cleanup::plan_tidy(&input, now);
+        let mut stopped = Vec::new();
+        for id in &plan.stop {
+            let Some(i) = self.sessions.iter().position(|s| &s.id == id) else { continue };
+            let Some(m) = self.members.get(id) else { continue };
+            let Some(task) = self.tasks.get(&m.task_id) else { continue };
+            let short = task.id.get(..8).unwrap_or(&task.id);
+            let why = format!("task {short} is in {}; {} done", task.phase, m.role.doc().file);
+            crate::cleanup::stop_member(&mut self.sessions[i], &why);
+            self.last_used.remove(&self.sessions[i].name);
+            stopped.push(self.sessions[i].display_title());
+        }
+        if !stopped.is_empty() {
+            self.status_message = format!("Stopped finished agents: {}", stopped.join(", "));
+        }
+        if let (Some(task_id), None) = (plan.clean, &self.cleaning) {
+            let title = self.orchestrator_index(&task_id).map(|i| self.sessions[i].display_title()).unwrap_or_else(|| task_id.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.cleaning = Some(rx);
+            std::thread::spawn(move || {
+                let db = Db::open_default();
+                let _ = tx.send((title, crate::cleanup::cleanup_done(&db, &task_id)));
+            });
+        }
+    }
+
+    /// Take the report of a finished background cleanup (`tidy_tasks`).
+    pub(crate) fn finish_cleanup(&mut self) {
+        let Some(rx) = &self.cleaning else { return };
+        let (title, r) = match rx.try_recv() {
+            Ok(v) => v,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.cleaning = None;
+                return;
+            }
+        };
+        self.cleaning = None;
+        self.status_message = format!(
+            "Cleaned up {title}: {} stopped, {} worktrees removed, {} kept (see ~/.orchestra/logs/cleanup.log)",
+            r.stopped.len(),
+            r.removed.len(),
+            r.kept.len()
+        );
+        self.sync_external_state(&session::tmux_sessions());
+    }
+
     /// Stop a session's agent to free its memory and CPU. It stays listed
     /// as Stopped; Enter resumes the same conversation. Records the stop in
     /// Session.stopped and ~/.orchestra/logs/suspend.log.
@@ -2292,13 +2444,7 @@ impl App {
         let idle_minutes = self.last_used.get(&name).map(|t| t.elapsed().as_secs() / 60).unwrap_or(0);
         self.last_used.remove(&name);
         let s = &mut self.sessions[idx];
-        let _ = Command::new("tmux").args(["kill-session", "-t", &s.name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-        let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", s.name)));
-        s.state = SessionState::Completed;
-        let stop = session::Stop { at: session::unix_now(), reason, idle_minutes };
-        session::append_stop_log(&paths::state_dir().join("logs"), &s.name, &stop);
-        s.stopped = Some(stop);
-        session::save_session(s);
+        session::stop(s, reason, idle_minutes);
         format!("Suspended {}", s.display_title())
     }
 
@@ -2307,38 +2453,13 @@ impl App {
     /// directory, under the same name.
     pub(crate) fn resume_session(&mut self, idx: usize) -> String {
         let sess = &mut self.sessions[idx];
-        if !std::path::Path::new(&sess.worktree_path).is_dir() {
-            return format!("{} can't resume: its directory {} is gone", sess.display_title(), sess.worktree_path);
-        }
-        if sess.remote.is_none() {
-            match (sess.backend, switch::native_transcript(sess)) {
-                (_, None) => {} // nothing recorded yet: start fresh with its prompt
-                (Backend::Pi, Some(_)) => sess.origin = Origin::Resumed,
-                (Backend::Claude, Some(_)) => {
-                    sess.origin = Origin::Resumed;
-                    if sess.external_id.is_none() {
-                        sess.external_id = Some(sess.id.clone());
-                    }
-                }
-                (Backend::Codex, Some(_)) => {
-                    sess.origin = Origin::Resumed;
-                    if sess.external_id.is_none() {
-                        // (codex-open finds it on start if this can't yet)
-                        sess.external_id = switch::discover_codex_thread(&sess.worktree_path, sess.created_at).map(|(id, _)| id);
-                    }
-                }
-            }
-        }
-        let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
-        sess.state = SessionState::Initializing;
-        sess.stopped = None;
-        match session::spawn(sess) {
+        match session::resume(sess) {
             Ok(()) => {
-                session::save_session(sess);
+                let msg = format!("Resuming {}", sess.display_title());
                 self.activity_scanned = None;
-                format!("Resuming {}", sess.display_title())
+                msg
             }
-            Err(e) => format!("Resume failed: {e}"),
+            Err(e) => e,
         }
     }
 
@@ -2424,6 +2545,9 @@ impl App {
             app.input.insert_str(at, t);
             app.cursor_pos += t.chars().count();
         };
+        if self.input_mode == InputMode::DocFocus {
+            self.input_mode = InputMode::RhsReply;
+        }
         if self.input_mode == InputMode::RhsReply {
             let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let at = self.rhs_input.char_indices().nth(self.rhs_cursor).map(|(i, _)| i).unwrap_or(self.rhs_input.len());
@@ -3406,6 +3530,105 @@ mod tests {
         });
         assert_eq!(app.kanban_phase, "review");
         assert_eq!(selected_name(&app), "b");
+    }
+
+    /// board_app plus a tester (added first) and an implementer in task a.
+    fn task_with_workers() -> (App, Vec<String>) {
+        let (mut app, ids) = board_app();
+        let t = session("t", SessionState::Idle);
+        let i = session("i", SessionState::Idle);
+        app.db.add_member(&ids[0], &t.id, Role::Tester).unwrap();
+        app.db.add_member(&ids[0], &i.id, Role::Implementer).unwrap();
+        app.sessions.push(t);
+        app.sessions.push(i);
+        app.reload_tasks();
+        select_in_plan(&mut app, 0);
+        (app, ids)
+    }
+
+    fn names(app: &App, idx: &[usize]) -> Vec<String> {
+        idx.iter().map(|&i| app.sessions[i].name.clone()).collect()
+    }
+
+    #[test]
+    fn rhs_agents_orchestrator_first() {
+        let (app, _) = task_with_workers();
+        assert_eq!(names(&app, &app.rhs_agents()), ["a", "i", "t"]);
+        assert_eq!(app.rhs_session(), Some(0));
+    }
+
+    #[test]
+    fn done_task_workers_hidden_from_rows() {
+        let (mut app, ids) = task_with_workers();
+        let listed = |app: &App, n: &str| app.rows().iter().any(|r| matches!(r, RowRef::Session(i) if app.sessions[*i].name == n));
+        assert!(listed(&app, "i") && listed(&app, "t"));
+        app.db.move_phase(&ids[0], "plan", "done", None).unwrap();
+        app.reload_tasks();
+        assert!(!listed(&app, "i") && !listed(&app, "t"));
+    }
+
+    #[test]
+    fn view_state_roundtrip_agent_and_doc() {
+        let (mut app, _) = task_with_workers();
+        app.cycle_agent(1);
+        assert_eq!(app.rhs_session().map(|i| app.sessions[i].name.clone()).as_deref(), Some("i"));
+        app.select_doc(2);
+        let v = app.view_state();
+        assert_eq!(v.doc.as_deref(), Some("test-plan"));
+        let want = app.rhs_view();
+
+        let sessions = app.sessions.iter().map(|s| s.clone_for_read()).collect();
+        let db = std::mem::replace(&mut app.db, Db::open_in_memory().unwrap());
+        let mut fresh = App::from_parts(db, sessions, None, "/tmp".into(), Config::default());
+        fresh.restore_view(&v);
+        assert_eq!(fresh.rhs_view(), want);
+    }
+
+    #[test]
+    fn old_doc_tab_restores() {
+        let (mut app, _) = task_with_workers();
+        app.restore_view(&crate::view_state::ViewState { tab: Some("doc:review".into()), ..Default::default() });
+        let v = app.rhs_view();
+        assert!(v.doc_open);
+        assert_eq!(v.doc, 3);
+    }
+
+    #[test]
+    fn tab_cycles_documents_and_opens_viewer() {
+        let (mut app, _) = task_with_workers();
+        assert!(!app.rhs_view().doc_open);
+        app.cycle_doc(1);
+        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0));
+        app.cycle_doc(1);
+        assert_eq!(app.rhs_view().doc, 1);
+        app.cycle_doc(-1);
+        app.cycle_doc(-1);
+        assert_eq!(app.rhs_view().doc, 3);
+    }
+
+    #[test]
+    fn up_down_cycle_agents_when_empty() {
+        let (mut app, _) = task_with_workers();
+        app.cycle_agent(-1);
+        assert_eq!(app.rhs_session(), Some(3), "wraps to the tester");
+        app.cycle_agent(1);
+        assert_eq!(app.rhs_session(), Some(0));
+    }
+
+    #[test]
+    fn doc_focus_esc_returns_to_reply() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = task_with_workers();
+        app.toggle_doc();
+        app.input_mode = InputMode::DocFocus;
+        crate::keys::handle_doc_focus_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(app.rhs_view().doc, 1);
+        crate::keys::handle_doc_focus_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        // Closing the viewer while it has focus also returns to the reply box.
+        app.input_mode = InputMode::DocFocus;
+        app.toggle_doc();
+        assert_eq!(app.input_mode, InputMode::RhsReply);
     }
 
     #[test]
