@@ -72,6 +72,9 @@ pub enum PreviewKind {
     /// Sent to a busy agent and not taken in yet; drawn at the bottom,
     /// below the working line, until it shows up in the thread.
     Queued,
+    /// What the agent is doing in its current turn ("Running: ls · 3
+    /// steps"); never drawn in the thread, only as the working line.
+    Activity,
 }
 
 /// The messages a session's agent has not taken in yet, as preview lines:
@@ -728,18 +731,25 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     if body_h > 0 {
         layout.convo_area = Rect::new(area.x, y, area.width, body_h as u16);
         let inner_w = w.saturating_sub(2).max(1);
-        let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) =
-            prev.lines.iter().cloned().partition(|l| l.kind == PreviewKind::Queued);
+        let activity = prev.lines.iter().find(|l| l.kind == PreviewKind::Activity).map(|l| l.text.clone());
+        let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) = prev
+            .lines
+            .iter()
+            .filter(|l| l.kind != PreviewKind::Activity)
+            .cloned()
+            .partition(|l| l.kind == PreviewKind::Queued);
         let mut rendered = render_conversation_lines(&convo, inner_w);
         if matches!(prev.status, Status::Working | Status::Starting) {
             const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let frame = SPINNER[(prev.tick as usize) % SPINNER.len()];
             let color = if prev.status == Status::Working { yellow() } else { accent() };
-            let label = prev.status_label.as_deref().unwrap_or(if prev.status == Status::Working {
-                "Working…"
-            } else {
-                "Starting…"
-            });
+            // While working, the line names the agent's current step.
+            let label = match (prev.status, prev.status_label.as_deref(), activity.as_deref()) {
+                (Status::Working, None | Some("Working…"), Some(a)) => a,
+                (_, Some(l), _) => l,
+                (Status::Working, None, None) => "Working…",
+                _ => "Starting…",
+            };
             rendered.push(Line::from(vec![
                 Span::styled(format!(" {frame} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(color)),
@@ -976,6 +986,7 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
                 render_markdown_block(&pl.text, inner_w, &mut out);
                 out.push(Line::raw(""));
             }
+            PreviewKind::Activity => {}
             PreviewKind::Queued => {
                 let mut first = true;
                 for chunk in wrap_text(&pl.text, inner_w.saturating_sub(2).max(1)) {
@@ -1396,6 +1407,84 @@ fn wrap_text(s: &str, max_w: usize) -> Vec<String> {
     out
 }
 
+/// What the agent is doing in its latest turn, for the working line:
+/// the tool call still waiting for its result ("Running: cargo test"), or
+/// "Thinking…" between calls, with the number of steps (tool calls) the
+/// turn has taken. A turn starts at the latest message the user typed.
+/// None when the turn has made no tool calls yet.
+pub fn current_activity(msgs: &[crate::history::Msg]) -> Option<String> {
+    use crate::history::{Block, Role};
+    let start = msgs
+        .iter()
+        .rposition(|m| m.role == Role::User && m.blocks.iter().any(|b| matches!(b, Block::Text(t) if !t.trim().is_empty())))
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let mut steps = 0usize;
+    let mut open: Vec<&crate::history::Tool> = Vec::new();
+    let mut open_ids: Vec<&str> = Vec::new();
+    for m in &msgs[start..] {
+        for b in &m.blocks {
+            match b {
+                Block::Call { id, tool } => {
+                    steps += 1;
+                    open.push(tool);
+                    open_ids.push(id);
+                }
+                Block::Result { id, .. } => {
+                    if let Some(p) = open_ids.iter().position(|o| o == id) {
+                        open.remove(p);
+                        open_ids.remove(p);
+                    }
+                }
+                Block::Text(_) => {}
+            }
+        }
+    }
+    if steps == 0 {
+        return None;
+    }
+    let now = match open.last() {
+        Some(t) => {
+            let more = if open.len() > 1 { format!(" (+{} more)", open.len() - 1) } else { String::new() };
+            format!("{}{more}", describe_tool(t))
+        }
+        None => "Thinking…".to_string(),
+    };
+    // Long commands are shortened so the step count stays on screen.
+    const MAX: usize = 70;
+    let now = if now.chars().count() > MAX { format!("{}…", now.chars().take(MAX - 1).collect::<String>()) } else { now };
+    let plural = if steps == 1 { "" } else { "s" };
+    Some(format!("{now} · {steps} step{plural}"))
+}
+
+/// One line saying what a tool call does, e.g. "Reading src/app.rs".
+fn describe_tool(t: &crate::history::Tool) -> String {
+    use crate::history::Tool;
+    let first_line = |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let arg = |args: &serde_json::Value, keys: &[&str]| {
+        keys.iter().find_map(|k| args.get(*k).and_then(|v| v.as_str()).map(first_line)).unwrap_or_default()
+    };
+    match t {
+        Tool::Shell { command } => format!("Running: {}", first_line(command)),
+        Tool::Read { path, .. } => format!("Reading {}", crate::app::tilde(std::path::Path::new(path))),
+        Tool::Write { path, .. } => format!("Writing {}", crate::app::tilde(std::path::Path::new(path))),
+        Tool::Edit { path, .. } => format!("Editing {}", crate::app::tilde(std::path::Path::new(path))),
+        Tool::Other { name, args } => match name.as_str() {
+            "WebSearch" => format!("Searching the web: {}", arg(args, &["query"])),
+            "WebFetch" => format!("Fetching {}", arg(args, &["url"])),
+            "Agent" | "Task" => format!("Running a subagent: {}", arg(args, &["description", "prompt"])),
+            "Grep" | "Glob" => format!("Searching files: {}", arg(args, &["pattern"])),
+            "ToolSearch" => "Loading tools".to_string(),
+            "TodoWrite" => "Updating its to-do list".to_string(),
+            "AskUserQuestion" => "Asking you a question".to_string(),
+            _ => {
+                let a = arg(args, &["description", "command", "query", "path", "file_path", "url"]);
+                if a.is_empty() { format!("Using {name}") } else { format!("Using {name}: {a}") }
+            }
+        },
+    }
+}
+
 /// Format a `Vec<history::Msg>` into structured preview items for the RHS viewer.
 /// Shows user prompts and assistant text (hiding tool calls and command
 /// outputs), uniformly across Claude Code, Codex, and pi.
@@ -1567,6 +1656,48 @@ mod tests {
         ];
         let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
         assert_eq!(texts, vec!["q", "before", "interject", "after"]);
+    }
+
+    #[test]
+    fn activity_names_the_current_step() {
+        use crate::history::{Block, Msg, Role, Tool};
+        let user = |t: &str| Msg { role: Role::User, blocks: vec![Block::Text(t.into())] };
+        let call = |id: &str, tool: Tool| Msg { role: Role::Assistant, blocks: vec![Block::Call { id: id.into(), tool }] };
+        let result = |id: &str| Msg { role: Role::User, blocks: vec![Block::Result { id: id.into(), output: "ok".into(), is_error: false }] };
+        let mut msgs = vec![user("old"), call("0", Tool::Shell { command: "x".into() }), result("0"), user("go")];
+        assert_eq!(current_activity(&msgs), None, "no steps in the new turn yet");
+        msgs.push(call("1", Tool::Read { path: "/tmp/a.rs".into(), offset: None, limit: None }));
+        assert_eq!(current_activity(&msgs).as_deref(), Some("Reading /tmp/a.rs · 1 step"));
+        msgs.push(result("1"));
+        assert_eq!(current_activity(&msgs).as_deref(), Some("Thinking… · 1 step"));
+        msgs.push(call("2", Tool::Shell { command: "cargo test\n--release".into() }));
+        msgs.push(call("3", Tool::Other { name: "WebSearch".into(), args: serde_json::json!({"query": "tpu"}) }));
+        assert_eq!(current_activity(&msgs).as_deref(), Some("Searching the web: tpu (+1 more) · 3 steps"));
+        msgs.push(call("4", Tool::Shell { command: "x".repeat(200) }));
+        let a = current_activity(&msgs).unwrap();
+        assert!(a.ends_with("… · 4 steps"), "{a}");
+        assert!(a.chars().count() < 90, "{a}");
+    }
+
+    #[test]
+    fn working_line_shows_the_activity_and_thread_hides_it() {
+        let mut vm = sample_vm();
+        let p = vm.preview.as_mut().unwrap();
+        p.status = Status::Working;
+        p.status_label = Some("Working…".into());
+        p.lines.insert(0, PreviewLine { kind: PreviewKind::Activity, text: "Running: cargo test · 4 steps".into() });
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        assert_eq!(text.matches("Running: cargo test · 4 steps").count(), 1, "{text}");
+        assert!(!text.contains("Working…"), "{text}");
+
+        vm.preview.as_mut().unwrap().status = Status::Ready;
+        vm.preview.as_mut().unwrap().status_label = None;
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        assert!(!screen(&buf, area).contains("Running: cargo test"), "idle: no activity line");
     }
 
     fn sample_vm() -> KanbanViewModel {
