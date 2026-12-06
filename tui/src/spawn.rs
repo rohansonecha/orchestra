@@ -32,6 +32,8 @@ pub struct Request {
     pub repo_dir: Option<PathBuf>,
     /// Display title. None = generate one with Haiku in the background.
     pub title: Option<String>,
+    /// Start on autopilot; false = the project's default mode.
+    pub autopilot: bool,
 }
 
 /// Footer appended to a spawned task's prompt so the new agent knows where
@@ -117,6 +119,9 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     let rec = db
         .create_task(&sess.id, &req.project, req.kind, &req.phase, Some(&label))
         .map_err(|e| format!("task DB write failed: {e}"))?;
+    if req.autopilot {
+        let _ = db.set_task_mode(&rec.id, crate::db::Mode::Autopilot, "started with orchestra spawn --autopilot");
+    }
     if req.parent_id.is_some() || req.spawned_from.is_some() {
         if let Err(e) = db.set_lineage(&rec.id, req.parent_id.as_deref(), req.spawned_from.as_deref()) {
             let _ = db.delete_task(&rec.id);
@@ -173,6 +178,8 @@ Start a Kanban task from the current orchestra session (or --from).
   --repo <dir>        git repo to branch the worktree from (default: the
                       origin's repo, else the current directory)
   --title <title>     card title (default: generated)
+  --autopilot         the orchestrator passes the approval points itself
+                      (default: the project's mode; orchestra task mode)
   --from <session>    origin session name or id (default: this tmux session)";
 
 #[derive(Debug, Default, PartialEq)]
@@ -185,6 +192,7 @@ pub struct CliArgs {
     pub repo: Option<PathBuf>,
     pub title: Option<String>,
     pub from: Option<String>,
+    pub autopilot: bool,
     pub prompt: String,
 }
 
@@ -196,6 +204,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
         let mut val = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
         match arg.as_str() {
             "--sub" => a.sub = true,
+            "--autopilot" => a.autopilot = true,
             "--phase" => {
                 let v = val("--phase")?;
                 a.phase = Some(phases.find(&v).map(|p| p.key.clone()).ok_or_else(|| format!("unknown phase: {v}"))?);
@@ -264,13 +273,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let sess = create(
         &mut db,
-        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title },
+        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title, autopilot: a.autopilot },
     )?;
+    let mode = db.task_for_session(&sess.id).map(|(t, _)| db.task_mode(&t.id).mode).unwrap_or_default();
     println!(
-        "Started {what} \"{}\" ({}) in {project} · {} · {}{}",
+        "Started {what} \"{}\" ({}) in {project} · {} · {} · {}{}",
         sess.display_title(),
         sess.name,
         phases.label(&phase),
+        mode.label(),
         sess.backend.as_str(),
         sess.branch.as_deref().map(|b| format!(" · branch {b}")).unwrap_or_default(),
     );

@@ -102,7 +102,59 @@ CREATE TABLE IF NOT EXISTS cleanups (
     checked_at INTEGER NOT NULL,
     kept       TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS task_modes (
+    task_id    TEXT PRIMARY KEY,
+    mode       TEXT NOT NULL,
+    said       TEXT NOT NULL,
+    set_at     INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_modes (
+    project    TEXT PRIMARY KEY,
+    mode       TEXT NOT NULL,
+    set_at     INTEGER NOT NULL
+);
 ";
+
+/// Whether a task's orchestrator stops at the approval points (Loop, the
+/// default) or approves them itself and tells Rohan (Autopilot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    #[default]
+    Loop,
+    Autopilot,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Loop => "loop",
+            Mode::Autopilot => "autopilot",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Loop => "in the loop",
+            Mode::Autopilot => "autopilot",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+            "loop" | "intheloop" | "manual" => Some(Mode::Loop),
+            "autopilot" | "auto" => Some(Mode::Autopilot),
+            _ => None,
+        }
+    }
+}
+
+/// A task's mode and the words that set it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeRow {
+    pub mode: Mode,
+    pub said: String,
+    pub set_at: u64,
+}
 
 /// A task's Done cleanup (cleanup.rs): when it last ran, and the worktrees
 /// it kept then, one per line ('' when none).
@@ -557,6 +609,15 @@ impl Db {
              VALUES (?1, NULL, ?2, ?3, ?4)",
             params![id, phase, model, now],
         )?;
+        // A new task starts in its project's default mode.
+        let default: Option<String> =
+            tx.query_row("SELECT mode FROM project_modes WHERE project = ?1", params![proj], |r| r.get(0)).ok();
+        if default.as_deref().and_then(Mode::parse) == Some(Mode::Autopilot) {
+            tx.execute(
+                "INSERT OR REPLACE INTO task_modes (task_id, mode, said, set_at) VALUES (?1, 'autopilot', ?2, ?3)",
+                params![id, format!("{proj}'s default mode"), now],
+            )?;
+        }
         tx.commit()?;
         Ok(TaskRecord {
             id,
@@ -723,6 +784,73 @@ impl Db {
         stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// Every task set to autopilot.
+    pub fn autopilot_tasks(&self) -> std::collections::HashSet<String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT task_id FROM task_modes WHERE mode = 'autopilot'") else {
+            return Default::default();
+        };
+        stmt.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()).unwrap_or_default()
+    }
+
+    /// A task's mode; Loop when it was never set.
+    pub fn task_mode(&self, task_id: &str) -> ModeRow {
+        self.conn
+            .query_row("SELECT mode, said, set_at FROM task_modes WHERE task_id = ?1", params![task_id], |r| {
+                let m: String = r.get(0)?;
+                Ok(ModeRow { mode: Mode::parse(&m).unwrap_or_default(), said: r.get(1)?, set_at: r.get::<_, i64>(2)? as u64 })
+            })
+            .unwrap_or(ModeRow { mode: Mode::Loop, said: String::new(), set_at: 0 })
+    }
+
+    pub fn set_task_mode(&self, task_id: &str, mode: Mode, said: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO task_modes (task_id, mode, said, set_at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, mode.as_str(), said, session::unix_now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The mode new tasks in `project` start in.
+    pub fn project_mode(&self, project: &str) -> Mode {
+        self.conn
+            .query_row("SELECT mode FROM project_modes WHERE project = ?1", params![project], |r| r.get::<_, String>(0))
+            .ok()
+            .and_then(|m| Mode::parse(&m))
+            .unwrap_or_default()
+    }
+
+    pub fn set_project_mode(&self, project: &str, mode: Mode) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO project_modes (project, mode, set_at) VALUES (?1, ?2, ?3)",
+            params![project, mode.as_str(), session::unix_now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// How many of `project`'s most recent plan approvals in a row Rohan
+    /// gave on a task in the loop with no feedback recorded on it: plans
+    /// he approved as they were. Used to suggest autopilot as the default.
+    pub fn unchanged_plan_streak(&self, project: &str) -> usize {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT a.task_id,
+                    (SELECT COUNT(*) FROM feedback f WHERE f.task_id = a.task_id)
+             FROM approvals a JOIN tasks t ON t.id = a.task_id
+             WHERE t.project = ?1 AND a.point = 'plan' AND a.said NOT LIKE 'autopilot%'
+             ORDER BY a.created_at DESC, a.id DESC",
+        ) else {
+            return 0;
+        };
+        let rows: Vec<(String, i64)> = stmt
+            .query_map(params![project], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter()
+            .filter(|(t, _)| seen.insert(t.clone()))
+            .take_while(|(_, fb)| *fb == 0)
+            .count()
     }
 
     /// Record Rohan's approval at `point`. `used` marks it consumed at once

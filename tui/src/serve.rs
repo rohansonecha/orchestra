@@ -396,6 +396,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         spawned_from: None,
         repo_dir: None,
         title: None,
+        autopilot: false,
     };
     let sess = match spawn::create(&mut db, &req) {
         Ok(s) => s,

@@ -32,6 +32,8 @@ pub struct TaskCard {
     pub parent: Option<String>,
     /// Number of sub-tasks under this task.
     pub subtasks: usize,
+    /// The task is on autopilot: its orchestrator passes the approval points.
+    pub autopilot: bool,
 }
 
 /// A task's status from its orchestrator's and its workers': needs input
@@ -174,6 +176,9 @@ pub struct TaskPreview {
     pub doc: Option<DocView>,
     /// Who replies go to, e.g. "orchestrator" or "implementer".
     pub reply_to: String,
+    /// The task's mode chip: Some(true) on autopilot, Some(false) in the
+    /// loop, None for a session that is not a task.
+    pub autopilot: Option<bool>,
 }
 
 pub struct KanbanViewModel {
@@ -227,6 +232,8 @@ pub struct KanbanLayout {
     pub rhs_tabs: Vec<(Rect, usize)>,
     /// The × buttons at the top right of the chat pane and the document pane.
     pub chat_close: Option<Rect>,
+    /// The mode chip ("◉ in the loop" / "⏵⏵ autopilot"); a click switches it.
+    pub mode_chip: Option<Rect>,
     pub doc_close: Option<Rect>,
     /// Agents on the agents line: (rect, index into `TaskPreview::agents`).
     pub rhs_agents: Vec<(Rect, usize)>,
@@ -579,8 +586,12 @@ fn render_column(
                 1 => " · 1 sub-task".to_string(),
                 n => format!(" · {n} sub-tasks"),
             };
-            let sub = format!("   {proj_part}{} · {}{kids}", card.model, card.age);
-            let mut spans = vec![Span::styled(fit(&sub, w), Style::default().fg(grey()).bg(bg))];
+            let sub = format!("{proj_part}{} · {}{kids}", card.model, card.age);
+            let lead = if card.autopilot { " ⏵⏵ " } else { "   " };
+            let mut spans = vec![
+                Span::styled(lead, Style::default().fg(accent()).bg(bg)),
+                Span::styled(fit(&sub, w.saturating_sub(4)), Style::default().fg(grey()).bg(bg)),
+            ];
             for (role, st) in &card.workers {
                 let (g, c) = st.glyph();
                 spans.push(Span::styled(" · ", Style::default().fg(grey()).bg(bg)));
@@ -678,8 +689,21 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         layout.chat_close = Some(hit);
     }
     y += 1;
-    Paragraph::new(Line::from(Span::styled(fit(&format!(" {meta}"), w), Style::default().fg(grey()))))
-        .render(Rect::new(area.x, y, area.width, 1), buf);
+    // The chat's meta line ends with the task's mode chip.
+    let chip = match (pane, prev.autopilot) {
+        (Pane::Chat, Some(true)) => Some((" ⏵⏵ autopilot ", accent())),
+        (Pane::Chat, Some(false)) => Some((" ◉ in the loop ", grey())),
+        _ => None,
+    };
+    let chip_w = chip.map(|(c, _)| c.chars().count()).unwrap_or(0);
+    let meta_w = if chip_w + 12 < w { w - chip_w - 1 } else { w };
+    Paragraph::new(Line::from(Span::styled(fit(&format!(" {meta}"), meta_w), Style::default().fg(grey()))))
+        .render(Rect::new(area.x, y, meta_w as u16, 1), buf);
+    if let Some((c, color)) = chip.filter(|_| meta_w < w) {
+        let r = Rect::new(area.right().saturating_sub(chip_w as u16 + 1), y, chip_w as u16, 1);
+        Paragraph::new(Span::styled(c, Style::default().fg(color).add_modifier(Modifier::BOLD).bg(selected_bg()))).render(r, buf);
+        layout.mode_chip = Some(r);
+    }
     y += 1;
 
     if pane == Pane::Docs {
@@ -1726,6 +1750,7 @@ mod tests {
                             age: "2m".into(),
                             parent: Some("Open tickets".into()),
                             subtasks: 0,
+                            autopilot: true,
                         }]
                     } else {
                         Vec::new()
@@ -1769,6 +1794,7 @@ mod tests {
                     missing: "plan.md is written in the Plan phase".into(),
                 }),
                 reply_to: "orchestrator".into(),
+                autopilot: Some(false),
             }),
             preview_scroll: 0,
             rhs_focused: false,
@@ -1984,6 +2010,9 @@ mod tests {
         assert_eq!(layout.rhs_agents.iter().map(|(_, i)| *i).collect::<Vec<_>>(), vec![0, 1]);
         let row = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
         assert!(row(" docs: ") < row("agents: "), "the documents line comes first:\n{text}");
+        assert!(text.contains("◉ in the loop"), "{text}");
+        assert!(layout.mode_chip.is_some());
+        assert!(text.contains("⏵⏵"), "the autopilot card is marked:\n{text}");
         let x = layout.chat_close.expect("chat × recorded");
         assert_eq!(buf[(x.x + 1, x.y)].symbol(), "×");
         assert!(layout.doc_close.is_none(), "no document pane, no document ×");

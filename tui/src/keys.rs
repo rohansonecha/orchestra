@@ -212,6 +212,10 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             return;
         }
+        if lay.mode_chip.is_some_and(|r| inside(r, col, row)) {
+            app.toggle_mode();
+            return;
+        }
         if lay.chat_close.is_some_and(|r| inside(r, col, row)) {
             app.close_rhs();
             return;

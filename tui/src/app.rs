@@ -278,6 +278,8 @@ pub(crate) struct App {
     pub(crate) db: Db,
     /// Kanban tasks by task id.
     pub(crate) tasks: HashMap<String, TaskRecord>,
+    /// Ids of the tasks on autopilot (db task_modes), reloaded with `tasks`.
+    pub(crate) autopilot: std::collections::HashSet<String>,
     /// Which task and role each session has, by session id.
     pub(crate) members: HashMap<String, Member>,
     pub(crate) projects: Vec<String>,
@@ -454,6 +456,7 @@ impl App {
             doc_cache: HashMap::new(),
             tasks_dir: crate::paths::tasks_dir(),
             rhs_hidden: false,
+            autopilot: Default::default(),
             tidied: None,
             cleaning: None,
             classify_tx,
@@ -705,6 +708,7 @@ impl App {
             .or_else(|| self.kanban_selected().map(|i| self.sessions[i].id.clone()));
         self.tasks = self.db.load_tasks();
         self.members = self.db.load_members();
+        self.autopilot = self.db.autopilot_tasks();
         let Some(id) = selected else { return };
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
         match self.board_position(i) {
@@ -902,6 +906,25 @@ impl App {
         self.rhs_hidden = false;
         self.input_mode = InputMode::RhsReply;
         self.status_message.clear();
+    }
+
+    /// Switch the panel's task between in the loop and autopilot (the
+    /// mode chip), and tell its orchestrator.
+    pub(crate) fn toggle_mode(&mut self) {
+        let Some(t) = self.rhs_task_id() else { return };
+        let to = if self.autopilot.contains(&t) { crate::db::Mode::Loop } else { crate::db::Mode::Autopilot };
+        match crate::task::set_mode(&self.db, &t, to, None, &crate::task::Caller::Human("TUI")) {
+            Ok((msg, notice)) => {
+                self.status_message = msg;
+                if let Some(n) = notice {
+                    std::thread::spawn(move || {
+                        crate::task::send_notice(&n);
+                    });
+                }
+            }
+            Err(e) => self.status_message = e,
+        }
+        self.reload_tasks();
     }
 
     /// The chat pane's × button: in the focus view, back to the board;
@@ -1107,6 +1130,7 @@ impl App {
         project: &str,
         confidence: Option<f64>,
     ) {
+        let (prompt, autopilot) = autopilot_prefix(prompt);
         let target = self.phase_target(phase);
         let name = session::generate_name(prompt);
         let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
@@ -1146,6 +1170,9 @@ impl App {
                 return;
             }
         };
+        if autopilot {
+            let _ = self.db.set_task_mode(&rec.id, crate::db::Mode::Autopilot, "started with ! in the board prompt");
+        }
         if let Err(e) = session::spawn(&sess) {
             let _ = self.db.delete_task(&rec.id);
             self.status_message = format!("{} spawn failed: {e}", sess.backend.as_str());
@@ -2014,6 +2041,7 @@ impl App {
                                 spawned_from: Some(origin.id.clone()),
                                 repo_dir: Some(spawn::origin_repo_dir(&origin)),
                                 title: None,
+                                autopilot: false,
                             },
                         )?;
                         Ok(format!("Started {what} {} in {project} · {}", sess.name, phases.label(&phase)))
@@ -3451,6 +3479,15 @@ pub(crate) fn fmt_secs(s: u64) -> String {
 }
 
 /// "~/x" for paths under $HOME.
+/// A board prompt with a leading "!" starts its task on autopilot: the
+/// prompt without the "!", and whether it had one.
+pub(crate) fn autopilot_prefix(prompt: &str) -> (&str, bool) {
+    match prompt.trim_start().strip_prefix('!') {
+        Some(rest) if !rest.trim().is_empty() => (rest.trim_start(), true),
+        _ => (prompt, false),
+    }
+}
+
 pub(crate) fn tilde(p: &std::path::Path) -> String {
     let home = paths::home();
     match p.strip_prefix(&home) {
@@ -3813,6 +3850,30 @@ mod tests {
         click(&mut app, chat_x);
         assert!(app.focus_task.is_none(), "× in the focus view goes back to the board");
         assert!(!app.rhs_hidden);
+    }
+
+    #[test]
+    fn bang_prefix_means_autopilot() {
+        assert_eq!(autopilot_prefix("! fix the label"), ("fix the label", true));
+        assert_eq!(autopilot_prefix("  !fix"), ("fix", true));
+        assert_eq!(autopilot_prefix("fix it!"), ("fix it!", false));
+        assert_eq!(autopilot_prefix("!"), ("!", false));
+    }
+
+    #[test]
+    fn mode_chip_toggles_the_task() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _) = task_with_workers();
+        let t = app.rhs_task_id().unwrap();
+        let chip = ratatui::layout::Rect::new(60, 1, 15, 1);
+        app.kanban_layout.mode_chip = Some(chip);
+        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 62, row: 1, modifiers: KeyModifiers::NONE };
+        crate::keys::handle_mouse(&mut app, click);
+        assert!(app.autopilot.contains(&t));
+        let m = app.db.task_mode(&t);
+        assert_eq!((m.mode, m.said.as_str()), (crate::db::Mode::Autopilot, "set by Rohan in the TUI"));
+        crate::keys::handle_mouse(&mut app, click);
+        assert!(!app.autopilot.contains(&t));
     }
 
     #[test]

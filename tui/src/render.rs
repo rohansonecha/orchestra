@@ -422,6 +422,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     subtasks: t
                         .map(|r| app.tasks.values().filter(|c| c.parent_id.as_deref() == Some(r.id.as_str())).count())
                         .unwrap_or(0),
+                    autopilot: t.is_some_and(|r| app.autopilot.contains(&r.id)),
                 };
                 // The card's glyph is the whole task's: busy while any
                 // worker is, asking while any session asks.
@@ -559,6 +560,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             doc_tabs,
             doc: doc.clone(),
             reply_to,
+            autopilot: task_id.as_ref().map(|t| app.autopilot.contains(t)),
         }
     });
 

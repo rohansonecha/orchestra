@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::app::{pane_state, PaneState};
 use crate::commands;
 use crate::config::Config;
-use crate::db::{Db, TaskRecord};
+use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocSpec};
 use crate::paths;
 use crate::phases::Phases;
@@ -191,6 +191,17 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
     let gates = phases.gates(&task.phase, &to.key);
     let mut approvals = Vec::new();
     if *caller == Caller::Member(Role::Orchestrator) {
+        // On autopilot the orchestrator passes the approval points itself;
+        // the approval row records that, and the words that set autopilot.
+        let mode = db.task_mode(task_id);
+        if mode.mode == Mode::Autopilot {
+            for g in &gates {
+                if db.unused_approval(task_id, g.as_str()).is_none() {
+                    db.record_approval(task_id, g.as_str(), &autopilot_said(&mode), false)
+                        .map_err(|e| format!("task DB write failed: {e}"))?;
+                }
+            }
+        }
         for g in &gates {
             let a = db.unused_approval(task_id, g.as_str()).ok_or_else(|| match g {
                 ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\"".to_string(),
@@ -228,6 +239,54 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
     let from_label = phases.label(&task.phase).to_string();
     let notice = move_notice(&from_label, &to.label, caller, orch.as_ref().map(|s| s.name.as_str()));
     Ok(Moved { from: task.phase.clone(), to: to.key.clone(), from_label, to_label: to.label.clone(), title, notice, stopped, note })
+}
+
+/// The `said` of an approval the orchestrator gave itself on autopilot.
+fn autopilot_said(mode: &crate::db::ModeRow) -> String {
+    let when = if mode.set_at > 0 { format!(" at {}", local_time(mode.set_at)) } else { String::new() };
+    format!("autopilot (set{when}: \"{}\")", mode.said)
+}
+
+/// Switch a task between in the loop and autopilot. Rohan may set either;
+/// the orchestrator may turn autopilot on only by quoting him (`said`), and
+/// may always go back to the loop. Returns what to print and, when Rohan
+/// made the change, a notice for the orchestrator.
+pub fn set_mode(db: &Db, task_id: &str, mode: Mode, said: Option<&str>, caller: &Caller) -> Result<(String, Option<(String, String)>), String> {
+    may_drive(caller, task_id)?;
+    let said = said.map(str::trim).filter(|s| !s.is_empty());
+    let said = match (caller, said) {
+        (_, Some(s)) => s.to_string(),
+        (Caller::Human(src), None) => format!("set by Rohan in the {src}"),
+        (_, None) if mode == Mode::Loop => "the orchestrator went back to the loop".to_string(),
+        _ => return Err("turning autopilot on needs --said \"<Rohan's words>\"".into()),
+    };
+    db.set_task_mode(task_id, mode, &said).map_err(|e| format!("task DB write failed: {e}"))?;
+    let notice = match caller {
+        Caller::Human(_) => orchestrator_session(db, task_id).map(|o| {
+            let text = match mode {
+                Mode::Autopilot => "[orchestra] Rohan switched this task to autopilot: pass the approval points yourself (orchestra records the approval), tell him in one line at each, and carry on. Still stop for anything irreversible or outside the repo, and when a worker is blocked twice.",
+                Mode::Loop => "[orchestra] Rohan switched this task to in the loop: stop and ask him at each approval point again.",
+            };
+            (o.name.clone(), text.to_string())
+        }),
+        _ => None,
+    };
+    Ok((format!("This task is now {}.", mode.label()), notice))
+}
+
+/// After a plan approval: when Rohan has approved several plans in a row
+/// in `project` as they were, suggest making autopilot its default.
+pub fn autopilot_suggestion(db: &Db, project: &str) -> Option<String> {
+    const STREAK: usize = 3;
+    if db.project_mode(project) == Mode::Autopilot {
+        return None;
+    }
+    let n = db.unchanged_plan_streak(project);
+    (n >= STREAK).then(|| {
+        format!(
+            "Rohan approved the last {n} plans in {project} without feedback. Suggest to him in one line: new {project} tasks could start on autopilot (he runs: orchestra task mode --project {project} autopilot)."
+        )
+    })
 }
 
 /// Type a notice into the orchestrator's session. False when it is not running.
@@ -406,6 +465,14 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     if let Some(goal) = orch.as_ref().and_then(|s| s.prompt.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)) {
         out.push_str(&format!("Goal: {}\n", goal.chars().take(100).collect::<String>()));
     }
+    let mode = db.task_mode(&task.id);
+    match mode.mode {
+        Mode::Loop => out.push_str("Mode: in the loop (stop and ask Rohan at each approval point)\n"),
+        Mode::Autopilot => out.push_str(&format!(
+            "Mode: autopilot (pass the approval points yourself and tell Rohan) · {}\n",
+            mode.said
+        )),
+    }
     out.push_str(&format!("\nDocuments  {}/\n", paths::task_dir(&task.id).display()));
     for d in &docs::DOCS {
         let p = docs::path(&task.id, d);
@@ -488,6 +555,11 @@ Drive the Kanban task this session belongs to (or --task).
   list                                every task, one line each
   move <phase>                        a phase key, label or alias (orchestra phase list)
   approve <plan|merge> --said <text>  record Rohan's approval in his words
+  mode [loop|autopilot] [--said <text>]
+                                      show or set the task's mode; autopilot from
+                                      the orchestrator needs --said quoting Rohan
+  mode --project <name> <loop|autopilot>
+                                      the mode new tasks in the project start in
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
   worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--parallel]
@@ -510,6 +582,10 @@ pub enum Cmd {
     /// Phase key.
     Move(String),
     Approve { point: ApprovalPoint, said: String },
+    /// Show (None) or set the task's mode.
+    Mode { mode: Option<Mode>, said: Option<String> },
+    /// Set the mode new tasks in a project start in.
+    ProjectMode { project: String, mode: Mode },
     Doc(&'static DocSpec),
     WorkerStart { role: Role, brief: PathBuf, model: Option<String>, parallel: bool },
     FeedbackAdd { phase: Option<String>, kind: FixKind, said: String, proposal: String },
@@ -538,6 +614,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             "--proposal" => "--proposal",
             "--phase" => "--phase",
             "--limit" => "--limit",
+            "--project" => "--project",
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => {
                 words.push(s.to_string());
@@ -571,6 +648,14 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 return Err("--said must quote Rohan".into());
             }
             Cmd::Approve { point, said }
+        }
+        ["mode"] => Cmd::Mode { mode: None, said: None },
+        ["mode", m] => {
+            let mode = Mode::parse(m).ok_or_else(|| format!("unknown mode: {m}; use loop or autopilot"))?;
+            match flags.get("--project") {
+                Some(p) => Cmd::ProjectMode { project: p.clone(), mode },
+                None => Cmd::Mode { mode: Some(mode), said: flags.get("--said").cloned() },
+            }
         }
         ["doc", d] => Cmd::Doc(docs::spec(d).ok_or_else(|| format!("unknown document: {d}; use plan, impl-plan, test-plan or review"))?),
         ["worker", "start"] => {
@@ -634,6 +719,14 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             print!("{}", list_text(&db));
             return Ok(());
         }
+        Cmd::ProjectMode { project, mode } => {
+            if spawn::current_session().is_some() {
+                return Err("only Rohan sets a project's default mode (run it from a shell, not a task session)".into());
+            }
+            db.set_project_mode(&project, mode).map_err(|e| format!("task DB write failed: {e}"))?;
+            println!("New tasks in {project} start {}.", if mode == Mode::Autopilot { "on autopilot" } else { "in the loop" });
+            return Ok(());
+        }
         Cmd::FeedbackList { phase, limit } => {
             let rows = db.recent_feedback(phase.as_deref(), limit);
             if rows.is_empty() {
@@ -681,6 +774,22 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             may_drive(&who, &task.id)?;
             db.record_approval(&task.id, point.as_str(), &said, false).map_err(|e| format!("task DB write failed: {e}"))?;
             println!("Recorded Rohan's approval for {}.", point.as_str());
+            if let Some(s) = autopilot_suggestion(&db, &task.project) {
+                println!("{s}");
+            }
+        }
+        Cmd::Mode { mode: None, .. } => {
+            let m = db.task_mode(&task.id);
+            println!("This task is {}.", m.mode.label());
+        }
+        Cmd::Mode { mode: Some(mode), said } => {
+            let (msg, notice) = set_mode(&db, &task.id, mode, said.as_deref(), &who)?;
+            println!("{msg}");
+            if let Some(n) = notice {
+                if send_notice(&n) {
+                    println!("Told the orchestrator.");
+                }
+            }
         }
         Cmd::Doc(spec) => {
             let title = orchestrator_session(&db, &task.id).map(|s| s.display_title()).unwrap_or_else(|| task.id.clone());
@@ -713,7 +822,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("task DB write failed: {e}"))?;
             println!("Recorded feedback #{id} ({phase}, {role}).");
         }
-        Cmd::List | Cmd::FeedbackList { .. } => unreachable!("handled before resolving the task"),
+        Cmd::List | Cmd::FeedbackList { .. } | Cmd::ProjectMode { .. } => unreachable!("handled before resolving the task"),
     }
     Ok(())
 }
@@ -753,6 +862,73 @@ mod tests {
         db.record_approval(&id, "merge", "merge it", false).unwrap();
         move_task(&mut db, &id, "done", &orch).unwrap();
         assert!(db.unused_approval(&id, "merge").is_none());
+    }
+
+    #[test]
+    fn autopilot_passes_the_gates_and_records_it() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let orch = Caller::Member(Role::Orchestrator);
+        set_mode(&db, &id, Mode::Autopilot, Some("run it on your own"), &orch).unwrap();
+        move_task(&mut db, &id, "implementation", &orch).unwrap();
+        move_task(&mut db, &id, "review", &orch).unwrap();
+        move_task(&mut db, &id, "done", &orch).unwrap();
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert!(a.iter().all(|x| x.said.starts_with("autopilot") && x.said.contains("run it on your own") && x.used_at.is_some()), "{a:?}");
+        // Back in the loop, the gates hold again.
+        set_mode(&db, &id, Mode::Loop, None, &orch).unwrap();
+        move_task(&mut db, &id, "plan", &orch).unwrap();
+        assert!(move_task(&mut db, &id, "implementation", &orch).unwrap_err().contains("has not approved"));
+    }
+
+    #[test]
+    fn who_may_set_the_mode() {
+        let db = Db::open_in_memory().unwrap();
+        let mut db = db;
+        let id = task_in(&mut db, "plan");
+        let orch = Caller::Member(Role::Orchestrator);
+        assert!(set_mode(&db, &id, Mode::Autopilot, None, &orch).unwrap_err().contains("--said"));
+        assert!(set_mode(&db, &id, Mode::Autopilot, Some("go"), &Caller::Member(Role::Implementer)).is_err());
+        assert!(set_mode(&db, &id, Mode::Autopilot, Some("go"), &Caller::Outsider).is_err());
+        let (msg, _) = set_mode(&db, &id, Mode::Autopilot, None, &Caller::Human("TUI")).unwrap();
+        assert!(msg.contains("autopilot"));
+        assert_eq!(db.task_mode(&id).said, "set by Rohan in the TUI");
+        assert!(status_text(&db, &db.task(&id).unwrap()).contains("Mode: autopilot"));
+    }
+
+    #[test]
+    fn project_default_mode_and_suggestion() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut n = 0;
+        let mut new_task = |db: &mut Db| {
+            n += 1;
+            db.create_task(&format!("o{n}"), "default", IngestKind::Feature, "plan", None).unwrap().id
+        };
+        for _ in 0..3 {
+            let id = new_task(&mut db);
+            db.record_approval(&id, "plan", "looks good", false).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(autopilot_suggestion(&db, "default").unwrap().contains("last 3 plans"));
+        let fb = new_task(&mut db);
+        db.record_approval(&fb, "plan", "ok after changes", false).unwrap();
+        db.add_feedback(&fb, "plan", "orchestrator", "template", "too long", "shorter").unwrap();
+        assert!(autopilot_suggestion(&db, "default").is_none(), "the latest plan had feedback");
+        db.set_project_mode("default", Mode::Autopilot).unwrap();
+        let id = new_task(&mut db);
+        assert_eq!(db.task_mode(&id).mode, Mode::Autopilot, "new tasks take the project's mode");
+        assert!(autopilot_suggestion(&db, "default").is_none());
+    }
+
+    #[test]
+    fn parses_mode_commands() {
+        let p = Phases::seed();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(matches!(parse_cli(&s(&["mode"]), &p).unwrap().0, Cmd::Mode { mode: None, .. }));
+        assert!(matches!(parse_cli(&s(&["mode", "auto", "--said", "go"]), &p).unwrap().0, Cmd::Mode { mode: Some(Mode::Autopilot), said: Some(_) }));
+        assert!(matches!(parse_cli(&s(&["mode", "--project", "Orchestra", "in-the-loop"]), &p).unwrap().0, Cmd::ProjectMode { mode: Mode::Loop, .. }));
+        assert!(parse_cli(&s(&["mode", "sometimes"]), &p).is_err());
     }
 
     #[test]
