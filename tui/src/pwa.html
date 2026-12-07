@@ -62,6 +62,18 @@
   }
   .phase-tab.active { background: var(--surface2); color: var(--blue); }
   .phase-tab .cnt { font-weight: 500; opacity: 0.7; margin-left: 3px; }
+  .phase-tab.hidden-chip { color: var(--dim); font-weight: 500; margin-left: auto; }
+  .phase-tab.hidden-chip.shown { color: var(--muted); background: var(--surface2); }
+  .badge {
+    flex-shrink: 0; margin-left: auto; min-width: 18px; height: 18px; border-radius: 9px;
+    background: var(--blue); color: #fff; font-size: 12px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+  .task-toggle {
+    border: 1px solid var(--border); border-radius: 999px; background: var(--bg); color: var(--muted);
+    font-weight: 600; font-size: 13px; padding: 8px 11px; cursor: pointer; flex-shrink: 0;
+  }
+  .task-toggle.on { background: var(--text); color: var(--bg); border-color: var(--text); }
   main { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 10px 12px 16px; }
   .card {
     background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
@@ -179,7 +191,8 @@
   <div class="phase-tabs" id="phaseTabs"></div>
   <main id="cardList"></main>
   <form class="composer" id="ingestForm">
-    <textarea id="ingestInput" rows="1" placeholder="Let's get back to work then!"></textarea>
+    <button class="task-toggle" type="button" id="taskToggle" title="Start a task directly instead of telling an orchestrator">Task</button>
+    <textarea id="ingestInput" rows="1" placeholder="Tell an orchestrator…"></textarea>
     <button class="send-btn" type="submit" id="ingestBtn">Send</button>
   </form>
 </div>
@@ -207,7 +220,16 @@
 
 <script>
 let PHASES = [];
-let state = { projects: ['default'], tasks: [], project: null, phase: 'plan', openId: null };
+const ORCHESTRATE = { id: 'orchestrate', label: 'Orchestrate' };
+let state = {
+  projects: ['default'], tasks: [], leads: [], needsRohan: [], project: null, phase: 'plan', openId: null,
+  showHidden: false, taskMode: false,
+};
+
+// The tabs shown: Orchestrate, then every phase not hidden (all when shown).
+function visibleTabs() {
+  return [ORCHESTRATE, ...PHASES.filter(p => !p.hidden || state.showHidden)];
+}
 let toastTimer = null;
 
 function toast(msg) {
@@ -264,13 +286,21 @@ async function fetchBoard() {
     const d = await r.json();
     state.projects = d.projects || ['default'];
     state.tasks = d.tasks || [];
+    state.leads = d.leads || [];
+    state.needsRohan = d.needs_rohan || [];
     if (Array.isArray(d.phases) && d.phases.length) PHASES = d.phases;
-    if (PHASES.length && !PHASES.some(p => p.id === state.phase)) state.phase = PHASES[0].id;
+    const tabs = visibleTabs();
+    if (!tabs.some(p => p.id === state.phase)) state.phase = tabs[tabs.length - 1].id;
     renderBoard();
   } catch (e) {}
 }
 
 function filteredTasks(phase) {
+  if (phase === ORCHESTRATE.id) {
+    return state.leads
+      .filter(l => !state.project || l.project === state.project)
+      .map(l => ({ id: l.id, title: l.project, status: l.status, project: l.project, lead: true }));
+  }
   return state.tasks.filter(t => t.phase === phase && (!state.project || t.project === state.project));
 }
 
@@ -286,12 +316,21 @@ function renderBoard() {
   });
 
   const pt = document.getElementById('phaseTabs');
-  pt.innerHTML = PHASES.map(p => {
+  const arrow = state.showHidden ? '◂' : '▸';
+  pt.innerHTML = visibleTabs().map(p => {
     const n = filteredTasks(p.id).length;
-    return `<button class="phase-tab ${state.phase === p.id ? 'active' : ''}" data-phase="${p.id}">${p.label}<span class="cnt">${n}</span></button>`;
-  }).join('');
+    return `<button class="phase-tab ${state.phase === p.id ? 'active' : ''}" data-phase="${p.id}">${esc(p.label)}<span class="cnt">${n}</span></button>`;
+  }).join('') + PHASES.filter(p => p.hidden).map(p =>
+    `<button class="phase-tab hidden-chip ${state.showHidden ? 'shown' : ''}" data-chip="1">${esc(p.label)} ${filteredTasks(p.id).length} ${arrow}</button>`
+  ).join('');
   pt.querySelectorAll('button').forEach(b => b.onclick = () => {
-    state.phase = b.dataset.phase;
+    if (b.dataset.chip) {
+      state.showHidden = !state.showHidden;
+      const tabs = visibleTabs();
+      if (!tabs.some(p => p.id === state.phase)) state.phase = tabs[tabs.length - 1].id;
+    } else {
+      state.phase = b.dataset.phase;
+    }
     renderBoard();
   });
   const activeTab = pt.querySelector('.phase-tab.active');
@@ -300,16 +339,28 @@ function renderBoard() {
   const list = document.getElementById('cardList');
   const cards = filteredTasks(state.phase);
   if (!cards.length) {
-    list.innerHTML = `<div class="empty">No items in ${(PHASES.find(p => p.id === state.phase) || {label: state.phase}).label}.<br>Type below to start one.</div>`;
+    list.innerHTML = state.phase === ORCHESTRATE.id
+      ? `<div class="empty">No project orchestrator yet.<br>Type below; the classifier picks the project's orchestrator.</div>`
+      : `<div class="empty">No items in ${esc((PHASES.find(p => p.id === state.phase) || {label: state.phase}).label)}.<br>Type below to start one.</div>`;
     return;
   }
   const idx = PHASES.findIndex(p => p.id === state.phase);
-  list.innerHTML = cards.map(c => `
+  const needs = new Set(state.needsRohan);
+  list.innerHTML = cards.map(c => c.lead ? `
     <div class="card" data-id="${esc(c.id)}">
       <div class="card-head">
         <span class="dot ${esc(c.status)}"></span>
         <div class="card-title">${esc(c.title)}</div>
         ${c.stuck ? `<div class="card-stuck">⚠ stuck: ${esc(c.stuck)}</div>` : ''}
+      </div>
+      <div class="card-meta"><span>project orchestrator</span></div>
+    </div>
+  ` : `
+    <div class="card" data-id="${esc(c.id)}">
+      <div class="card-head">
+        <span class="dot ${esc(c.status)}"></span>
+        <div class="card-title">${esc(c.title)}</div>
+        ${needs.has(c.task_id) ? '<span class="badge" title="Waiting for you">?</span>' : ''}
       </div>
       <div class="card-meta">
         <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${esc(c.age)}</span>
@@ -337,7 +388,8 @@ async function movePhase(id, phase) {
   });
   const d = await r.json();
   toast(d.message || `Moved to ${phase}`);
-  state.phase = phase;
+  // A move into a hidden column leaves the board on the current tab.
+  if (visibleTabs().some(p => p.id === phase)) state.phase = phase;
   await fetchBoard();
   if (state.openId === id) await loadMessages(id, false);
 }
@@ -354,6 +406,9 @@ async function loadMessages(id, scrollToBottom) {
   const d = await r.json();
   document.getElementById('detailTitle').textContent = d.title;
   document.getElementById('detailModel').textContent = d.model;
+  // A project orchestrator has no phase or project to change.
+  document.getElementById('detailPhase').style.display = d.lead ? 'none' : '';
+  document.getElementById('detailProject').style.display = d.lead ? 'none' : '';
 
   const phSel = document.getElementById('detailPhase');
   phSel.innerHTML = PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join('');
@@ -421,6 +476,13 @@ function autoGrow(el) {
   el.addEventListener('input', () => autoGrow(el));
 });
 
+// Off: the composer talks to a project orchestrator. On: it starts a task.
+document.getElementById('taskToggle').onclick = () => {
+  state.taskMode = !state.taskMode;
+  document.getElementById('taskToggle').classList.toggle('on', state.taskMode);
+  document.getElementById('ingestInput').placeholder = state.taskMode ? 'New task…' : 'Tell an orchestrator…';
+};
+
 document.getElementById('ingestForm').onsubmit = async (e) => {
   e.preventDefault();
   const inp = document.getElementById('ingestInput');
@@ -429,6 +491,24 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
   if (!text) return;
   btn.disabled = true;
   toast('Classifying with SubQ Snap…');
+  if (!state.taskMode) {
+    try {
+      const r = await fetch('/api/lead', {
+        method: 'POST', headers: {'Content-Type':'application/json'},
+        body: JSON.stringify({ text, project: state.project })
+      });
+      const d = await r.json();
+      if (!r.ok) { toast(d.error || 'Failed'); return; }
+      inp.value = ''; autoGrow(inp);
+      state.phase = ORCHESTRATE.id;
+      toast(d.message || 'Sent');
+      await fetchBoard();
+      if (d.id) openTask(d.id);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
   try {
     const r = await fetch('api/ingest', {
       method: 'POST', headers: {'Content-Type':'application/json'},
@@ -437,7 +517,7 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed'); return; }
     inp.value = ''; autoGrow(inp);
-    state.phase = d.phase || state.phase;
+    if (d.phase && visibleTabs().some(p => p.id === d.phase)) state.phase = d.phase;
     toast(d.message || 'Created');
     await fetchBoard();
     if (d.id) openTask(d.id);
@@ -486,12 +566,13 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     const dx = e.changedTouches[0].clientX - sx;
     const dy = e.changedTouches[0].clientY - sy;
     if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
-    const idx = PHASES.findIndex(p => p.id === state.phase);
-    if (dx < 0 && idx < PHASES.length - 1) {
-      state.phase = PHASES[idx + 1].id;
+    const tabs = visibleTabs();
+    const idx = tabs.findIndex(p => p.id === state.phase);
+    if (dx < 0 && idx < tabs.length - 1) {
+      state.phase = tabs[idx + 1].id;
       renderBoard();
     } else if (dx > 0 && idx > 0) {
-      state.phase = PHASES[idx - 1].id;
+      state.phase = tabs[idx - 1].id;
       renderBoard();
     }
   }, { passive: true });

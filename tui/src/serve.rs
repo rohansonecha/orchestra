@@ -15,6 +15,7 @@ use crate::classify::{self, IngestKind};
 use crate::commands;
 use crate::db::Db;
 use crate::kanban_view::{self, PreviewKind};
+use crate::lead;
 use crate::render::ago;
 use crate::phases::Phases;
 use crate::session::{self, Session, SessionState};
@@ -126,6 +127,7 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
         ("GET", "/icon.svg") => (200, "image/svg+xml", ICON_SVG.as_bytes().to_vec()),
         ("GET", "/api/board") => api_board(),
         ("POST", "/api/ingest") => api_ingest(body),
+        ("POST", "/api/lead") => api_lead(body),
         ("POST", "/api/projects") => api_create_project(body),
         _ => {
             if let Some(rest) = path.strip_prefix("/api/tasks/") {
@@ -177,9 +179,9 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
-/// The board's columns for the PWA: `{id, label}` per phase, in order.
+/// The board's columns for the PWA: `{id, label, hidden}` per phase, in order.
 fn phases_json(phases: &Phases) -> Vec<Value> {
-    phases.all().iter().map(|p| json!({"id": p.key, "label": p.label})).collect()
+    phases.all().iter().map(|p| json!({"id": p.key, "label": p.label, "hidden": p.hidden})).collect()
 }
 
 fn api_board() -> (u16, &'static str, Vec<u8>) {
@@ -215,7 +217,80 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
         }));
     }
-    json_ok(json!({ "projects": projects, "phases": phases_json(&phases), "tasks": tasks }))
+    // One card per project orchestrator, in project order.
+    let leads: Vec<Value> = db
+        .leads()
+        .into_iter()
+        .filter_map(|l| {
+            let s = sessions.iter().find(|s| s.id == l.session_id)?;
+            Some(json!({
+                "project": l.project,
+                "id": s.id,
+                "title": s.display_title(),
+                "status": live_status(s, &live),
+            }))
+        })
+        .collect();
+    let needs_rohan: Vec<&String> = tasks_map
+        .values()
+        .filter(|t| !phases.is_last(&t.phase) && lead::needs_rohan(&phases, t))
+        .map(|t| &t.id)
+        .collect();
+    json_ok(json!({
+        "projects": projects,
+        "phases": phases_json(&phases),
+        "tasks": tasks,
+        "leads": leads,
+        "needs_rohan": needs_rohan,
+    }))
+}
+
+/// The project a phone message goes to, and the note to show: the
+/// classifier's pick, else the body's project, else `default`.
+fn pick_lead_project(classified: Result<String, String>, body_project: Option<&str>) -> (String, String) {
+    match classified {
+        Ok(p) => {
+            let note = format!("Snap → {p}");
+            (p, note)
+        }
+        Err(_) => {
+            let p = body_project.filter(|p| !p.trim().is_empty()).unwrap_or("default").to_string();
+            (p, "classifier unavailable".into())
+        }
+    }
+}
+
+/// `POST /api/lead {text, project}`: classify the text to a project and send
+/// it to that project's orchestrator, starting it if needed.
+fn api_lead(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+    let Ok(v) = serde_json::from_slice::<Value>(body) else {
+        return json_err(400, "invalid json");
+    };
+    let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
+    if text.is_empty() {
+        return json_err(400, "empty text");
+    }
+    let mut db = Db::open_default();
+    let classified = if classify::has_subq_key() {
+        classify::classify_project(text, &db.list_projects(), &classify::repo_hints(&db))
+    } else {
+        Err("SUBQ_API_KEY not set".into())
+    };
+    let (project, note) = pick_lead_project(classified, v.get("project").and_then(Value::as_str));
+    let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
+    match lead::ensure(&mut db, &project, &fallback, text) {
+        Ok((s, started)) => {
+            let what = if started { "started" } else { "sent to" };
+            json_ok(json!({
+                "ok": true,
+                "id": s.id,
+                "project": project,
+                "started": started,
+                "message": format!("{note} · {what} the {project} orchestrator"),
+            }))
+        }
+        Err(e) => json_err(500, &format!("Could not reach the {project} orchestrator: {e}")),
+    }
 }
 
 fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
@@ -267,6 +342,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "phase": t.map(|r| r.phase.clone()).unwrap_or_else(|| db.phases().for_kind(IngestKind::Feature).key.clone()),
         "model": s.tag(),
         "status": status,
+        "lead": db.lead_of_session(&s.id),
         "messages": messages,
     }))
 }
@@ -434,9 +510,23 @@ mod tests {
     fn board_json_lists_phases() {
         let v = phases_json(&Phases::seed());
         assert_eq!(v.len(), 6);
-        assert_eq!(v[2], json!({"id": "implementation", "label": "Implementation"}));
+        assert_eq!(v[2], json!({"id": "implementation", "label": "Implementation", "hidden": false}));
+        let hidden: Vec<&str> = v.iter().filter(|p| p["hidden"] == json!(true)).map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(hidden, vec!["done"]);
         let (_, _, body) = route("GET", "/", b"");
         assert!(String::from_utf8_lossy(&body).contains("let PHASES = [];"));
+    }
+
+    #[test]
+    fn lead_route_falls_back_without_key() {
+        assert_eq!(pick_lead_project(Ok("gpu".into()), Some("orchestra")), ("gpu".into(), "Snap → gpu".into()));
+        assert_eq!(
+            pick_lead_project(Err("SUBQ_API_KEY not set".into()), Some("orchestra")),
+            ("orchestra".into(), "classifier unavailable".into())
+        );
+        assert_eq!(pick_lead_project(Err("x".into()), None).0, "default");
+        assert_eq!(pick_lead_project(Err("x".into()), Some("")).0, "default");
+        assert_eq!(route("POST", "/api/lead", b"{\"text\": \" \"}").0, 400);
     }
 
     #[test]
