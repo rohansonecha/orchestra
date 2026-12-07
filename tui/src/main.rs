@@ -138,8 +138,24 @@ fn codex_open_cli() -> anyhow::Result<()> {
     Err(err.into())
 }
 
+/// Themes moved from skypilot/ to pi/themes/; repoint symlinks an older
+/// install.sh made. Runs on every start, so the first run after
+/// `orchestra upgrade` fixes them.
+fn relink_pi_themes(themes_dir: &std::path::Path, checkout: &std::path::Path) {
+    for t in ["orchestra-light", "orchestra-dark"] {
+        let l = themes_dir.join(format!("{t}.json"));
+        let is_link = std::fs::symlink_metadata(&l).is_ok_and(|m| m.file_type().is_symlink());
+        let old = is_link
+            && std::fs::read_link(&l).is_ok_and(|target| target.to_string_lossy().contains("skypilot/pi-theme"));
+        if old && std::fs::remove_file(&l).is_ok() {
+            let _ = std::os::unix::fs::symlink(checkout.join("pi/themes").join(format!("{t}.json")), &l);
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     repo::load_env_file();
+    relink_pi_themes(&paths::home().join(".pi/agent/themes"), &paths::orchestra_checkout());
     // Subcommands
     if let Some(cmd) = std::env::args().nth(1) {
         match cmd.as_str() {
@@ -408,19 +424,13 @@ const RELINK: &str = "for L in \"${ORCHESTRA_BIN_DIR:-/nonexistent}/orchestra\" 
     if [ -L \"$L\" ]; then ln -sf \"$PWD/target/release/orchestra\" \"$L\" 2>/dev/null \
     || sudo -n ln -sf \"$PWD/target/release/orchestra\" \"$L\"; fi; done; true";
 
-/// Repoint pi theme symlinks made by an older install.sh (themes moved
-/// from skypilot/ to pi/themes/). Plain files are left alone.
-const THEME_RELINK: &str = "for T in orchestra-light orchestra-dark; do \
-    L=\"$HOME/.pi/agent/themes/$T.json\"; \
-    if [ -L \"$L\" ]; then ln -sfn \"$PWD/../pi/themes/$T.json\" \"$L\"; fi; done; true";
-
 fn upgrade() -> anyhow::Result<()> {
     println!("Upgrading orchestra...");
 
     let status = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "cd {} && git pull origin main && cd tui && source ~/.cargo/env && cargo build --release && {RELINK} && {THEME_RELINK}",
+            "cd {} && git pull origin main && cd tui && source ~/.cargo/env && cargo build --release && {RELINK}",
             paths::orchestra_checkout().display()
         ))
         .status()?;
@@ -436,3 +446,25 @@ fn upgrade() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relink_pi_themes_repoints_old_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let co = tmp.path().join("co");
+        let themes = tmp.path().join("themes");
+        std::fs::create_dir_all(&themes).unwrap();
+        let dark = themes.join("orchestra-dark.json");
+        std::os::unix::fs::symlink(co.join("skypilot/pi-theme.json"), &dark).unwrap();
+        let light = themes.join("orchestra-light.json");
+        std::fs::write(&light, "{}").unwrap();
+
+        relink_pi_themes(&themes, &co);
+
+        assert_eq!(std::fs::read_link(&dark).unwrap(), co.join("pi/themes/orchestra-dark.json"));
+        assert!(!std::fs::symlink_metadata(&light).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&light).unwrap(), "{}");
+    }
+}
