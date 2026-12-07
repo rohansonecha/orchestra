@@ -55,7 +55,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("↑ in reply", "with messages queued for the agent: take them back into the reply box to edit, as in Claude Code; enter sends them"),
                     ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
-                    ("H / click Done chip", "show or hide hidden columns (Done)"),
+                    ("ctrl+o / click Done chip", "show or hide hidden columns (Done)"),
                     ("Orchestrate column", "one project orchestrator per project; enter or click to talk to it"),
                     ("prompt", "classified to a project and sent to its orchestrator, on any tab"),
                     ("/task [!] [phase] <prompt>", "start a task directly; ! = autopilot"),
@@ -352,6 +352,19 @@ pub(crate) fn ui_agent(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     f.set_cursor_position((cx, cy));
 }
 
+/// The second line of a project orchestrator's card: the tasks that need
+/// Rohan and those running, each only when non-zero; `idle` when neither.
+pub(crate) fn lead_note(need: usize, running: usize) -> String {
+    let mut parts = Vec::new();
+    if need > 0 {
+        parts.push(format!("{need} need you"));
+    }
+    if running > 0 {
+        parts.push(format!("{running} running"));
+    }
+    if parts.is_empty() { "idle".into() } else { parts.join(" · ") }
+}
+
 pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     use agent_view::Status;
 
@@ -462,7 +475,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     subtasks: 0,
                     autopilot: false,
                     stuck: None,
-                    note: Some(format!("{} · {running} running · {need} need you", s.tag())),
+                    note: Some(lead_note(need, running)),
                 }
             })
             .collect();
@@ -680,7 +693,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · F focus · D docs · < > doc tabs · A agent · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · H hidden · ? help".into()
+        "↑↓←→ nav · Enter open · F focus · D docs · < > doc tabs · A agent · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ctrl+o hidden · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
@@ -722,5 +735,16 @@ fn backend_name(b: Backend) -> &'static str {
         Backend::Claude => "Claude Code",
         Backend::Codex => "Codex",
         Backend::Pi => "pi",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn lead_note_drops_zero_counts() {
+        assert_eq!(super::lead_note(0, 0), "idle");
+        assert_eq!(super::lead_note(1, 3), "1 need you · 3 running");
+        assert_eq!(super::lead_note(0, 2), "2 running");
+        assert_eq!(super::lead_note(2, 0), "2 need you");
     }
 }

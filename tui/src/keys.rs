@@ -464,6 +464,11 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.start_new_project();
                 return false;
             }
+            // Show or hide hidden columns (Done), with or without a prompt.
+            KeyCode::Char('o') => {
+                app.toggle_hidden();
+                return false;
+            }
             KeyCode::Char('r') => {
                 app.start_session_rename();
                 return false;
@@ -495,10 +500,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
             }
             KeyCode::Char('P') => {
                 app.start_new_project();
-                return false;
-            }
-            KeyCode::Char('H') => {
-                app.toggle_hidden();
                 return false;
             }
             KeyCode::Char('[') => {

@@ -497,6 +497,30 @@ fn render_board(
     }
 }
 
+/// A card's note, wrapped to the column (`w` wide) in at most 2 lines.
+/// Breaks between its ` · ` parts first, so "3 running" stays together.
+fn note_lines(note: &str, w: usize) -> Vec<String> {
+    let nw = w.saturating_sub(3).max(1);
+    let mut lines: Vec<String> = Vec::new();
+    for part in note.split(" · ") {
+        match lines.last_mut() {
+            Some(last) if last.chars().count() + 3 + part.chars().count() <= nw => {
+                last.push_str(" · ");
+                last.push_str(part);
+            }
+            _ if part.chars().count() <= nw => lines.push(part.to_string()),
+            _ => lines.extend(wrap_text(part, nw)),
+        }
+    }
+    if lines.len() > 2 {
+        lines.truncate(2);
+        if let Some(last) = lines.last_mut() {
+            *last = fit(&format!("{last}…"), nw);
+        }
+    }
+    lines
+}
+
 fn render_column(
     buf: &mut Buffer,
     area: Rect,
@@ -566,8 +590,10 @@ fn render_column(
                     *last = fit(&format!("{last}…"), title_w);
                 }
             }
-            // title lines + optional parent line + 1 meta line + 1 blank separator
-            let h = (tlines.len() as u16) + 2 + u16::from(card.parent.is_some());
+            // title lines + optional parent line + meta line (or note
+            // lines) + 1 blank separator
+            let meta_h = card.note.as_ref().map(|n| note_lines(n, w).len().max(1)).unwrap_or(1) as u16;
+            let h = (tlines.len() as u16) + 1 + meta_h + u16::from(card.parent.is_some());
             (tlines, h)
         })
         .collect();
@@ -628,14 +654,19 @@ fn render_column(
             y += 1;
         }
 
-        if let (Some(note), true) = (&card.note, y < area.bottom()) {
-            let line = Line::from(vec![
-                Span::styled("   ", Style::default().bg(bg)),
-                Span::styled(fit(note, w.saturating_sub(3)), Style::default().fg(grey()).bg(bg)),
-            ])
-            .style(Style::default().bg(bg));
-            Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
-            y += 1;
+        if let Some(note) = &card.note {
+            for nl in note_lines(note, w) {
+                if y >= area.bottom() {
+                    break;
+                }
+                let line = Line::from(vec![
+                    Span::styled("   ", Style::default().bg(bg)),
+                    Span::styled(fit(&nl, w.saturating_sub(3)), Style::default().fg(grey()).bg(bg)),
+                ])
+                .style(Style::default().bg(bg));
+                Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
+                y += 1;
+            }
         } else if y < area.bottom() {
             let proj_part = if vm.active_project.is_none() {
                 format!("{} · ", card.project)
@@ -2006,6 +2037,10 @@ mod tests {
         let (text, _) = render_vm(&vm, 300);
         assert!(text.contains("opus · 3 running · 1 need you"), "{text}");
         assert!(!text.contains("implementer"), "{text}");
+        // A narrow column wraps the note instead of cutting it.
+        vm.columns[1].cards[0].note = Some("1 need you · 3 running".into());
+        let (text, _) = render_vm(&vm, 6 * 20 + 5);
+        assert!(text.contains("1 need you") && text.contains("3 running"), "{text}");
     }
 
     #[test]

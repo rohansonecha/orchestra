@@ -95,9 +95,13 @@ pub fn notice_text(title: &str, task_id: &str, phase_label: &str, text: &str) ->
     format!("[orchestra] {title} ({}, {phase_label}): {text}", short(task_id))
 }
 
-/// What `orchestra project tell` types into a task's orchestrator.
-pub fn relay_text(project: &str, text: &str) -> String {
-    format!("[orchestra] Rohan, via the {project} project orchestrator: \"{text}\"")
+/// What `orchestra project tell` types into a task's orchestrator: relayed
+/// by `project`'s orchestrator, or (None) typed by Rohan in his shell.
+pub fn relay_text(project: Option<&str>, text: &str) -> String {
+    match project {
+        Some(p) => format!("[orchestra] Rohan, via the {p} project orchestrator: \"{text}\""),
+        None => format!("[orchestra] Rohan: \"{text}\""),
+    }
 }
 
 /// What the lead is told when a task of its project reaches the last phase.
@@ -333,7 +337,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if orch.remote.is_none() && !session::tmux_alive(&orch.name) {
                 session::resume(&mut orch)?;
             }
-            commands::send_to_session(&orch.name, &relay_text(&t.project, &text))?;
+            // No current session: Rohan ran it in his own shell.
+            let via = current.as_ref().map(|_| t.project.as_str());
+            commands::send_to_session(&orch.name, &relay_text(via, &text))?;
             println!("Told the orchestrator of \"{}\".", orch.display_title());
         }
         Cmd::Repo { dir, project } => {
@@ -380,9 +386,10 @@ mod tests {
             "[orchestra] Dark theme (01234567, Plan): plan ready for approval: /x/plan.md"
         );
         assert_eq!(
-            relay_text("orchestra", "approve the plan"),
+            relay_text(Some("orchestra"), "approve the plan"),
             "[orchestra] Rohan, via the orchestra project orchestrator: \"approve the plan\""
         );
+        assert_eq!(relay_text(None, "approve the plan"), "[orchestra] Rohan: \"approve the plan\"");
         assert_eq!(done_text("Dark theme"), "[orchestra] Dark theme reached Done.");
     }
 

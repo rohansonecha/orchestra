@@ -425,8 +425,11 @@ pub(crate) fn render_overlay(buf: &mut Buffer, area: Rect, o: &Overlay) {
         Overlay::Help(pairs) => {
             lines.push(Line::from(Span::styled(" Shortcuts", Style::default().fg(grey()))));
             let col = w / 2;
+            // Key column: the longest key + 2, at least 14, at most half a
+            // column; a longer key is cut so two spaces always follow it.
+            let kw = (pairs.iter().map(|(k, _)| width(k)).max().unwrap_or(0) + 2).max(14).min((col / 2).max(3));
             for chunk in pairs.chunks(2) {
-                let cell = |(k, v): &(String, String)| format!("   {:<14}{}", k, v);
+                let cell = |(k, v): &(String, String)| format!("   {}{}", pad(k, kw - 2), " ".repeat(2)) + v;
                 let left = pad(&cell(&chunk[0]), col);
                 let right = chunk.get(1).map(cell).unwrap_or_default();
                 lines.push(Line::from(Span::styled(format!("{left}{right}"), Style::default().fg(text()))));
@@ -485,6 +488,20 @@ mod tests {
 
     fn text_of(buf: &Buffer, y: u16) -> String {
         (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()
+    }
+
+    #[test]
+    fn help_keys_do_not_run_into_text() {
+        let pairs = vec![
+            ("/task [!] [phase] <prompt>".to_string(), "start a task directly".to_string()),
+            ("?".to_string(), "help".to_string()),
+        ];
+        let area = Rect::new(0, 0, 160, 10);
+        let mut buf = Buffer::empty(area);
+        render_overlay(&mut buf, area, &Overlay::Help(pairs));
+        let line = (0..area.height).map(|y| text_of(&buf, y)).find(|l| l.contains("/task")).unwrap();
+        assert!(line.contains("<prompt>  start"), "{line}");
+        assert!(line.contains("?") && line.contains("help"), "{line}");
     }
 
     fn vm(groups: Vec<Group>) -> ViewModel {

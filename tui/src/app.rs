@@ -380,7 +380,7 @@ pub(crate) struct App {
     /// Async Haiku short-title updates: `(session_id, title)`.
     pub(crate) title_tx: std::sync::mpsc::Sender<(String, String)>,
     pub(crate) title_rx: std::sync::mpsc::Receiver<(String, String)>,
-    /// Hidden phases (such as Done) are shown on the board (`H`).
+    /// Hidden phases (such as Done) are shown on the board (ctrl+o).
     pub(crate) show_hidden: bool,
     /// Project orchestrators: session id → project (db project_leads).
     pub(crate) leads: HashMap<String, String>,
@@ -711,7 +711,7 @@ impl App {
         self.fix_board_column();
     }
 
-    /// `H` or a click on a hidden-column chip: show or hide hidden phases.
+    /// ctrl+o or a click on a hidden-column chip: show or hide hidden phases.
     pub(crate) fn toggle_hidden(&mut self) {
         self.show_hidden = !self.show_hidden;
         self.fix_board_column();
@@ -1151,7 +1151,7 @@ impl App {
         self.preview_scroll = 0;
         self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), moved.to_label);
         if !self.show_hidden && self.phases.get(&moved.to).is_some_and(|p| p.hidden) {
-            self.status_message.push_str(" (hidden; H shows it)");
+            self.status_message.push_str(" (hidden; ctrl+o shows it)");
         }
         if let Some(n) = moved.note {
             self.status_message.push_str(&format!(" — {n}"));
@@ -4167,7 +4167,7 @@ mod tests {
         app.select_on_board(b);
         app.kanban_move_task_phase(1);
         assert_eq!(app.db.task(&ids[1]).unwrap().phase, "done");
-        assert!(app.status_message.contains("to Done (hidden; H shows it)"), "{}", app.status_message);
+        assert!(app.status_message.contains("to Done (hidden; ctrl+o shows it)"), "{}", app.status_message);
     }
 
     /// Add a project orchestrator session for `project` to `app`.
@@ -4431,6 +4431,21 @@ mod tests {
         app.rhs_cursor = 0;
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_ne!(app.rhs_session(), before, "nothing queued: Up chooses the agent");
+    }
+
+    #[test]
+    fn typing_h_goes_to_the_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = board_app();
+        assert!(app.input.is_empty());
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "H");
+        assert!(!app.show_hidden);
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(app.show_hidden);
+        assert_eq!(app.input, "H", "ctrl+o works with text in the prompt");
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        assert!(!app.show_hidden);
     }
 
     #[test]

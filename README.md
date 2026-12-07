@@ -53,7 +53,7 @@ The first group is your orchestra sessions. Below it are the Claude Code, Codex 
 
 The board's first column, **Orchestrate**, holds one long-lived orchestrator per project. Type in the bottom bar and press Enter: a classifier (SubQ Snap) picks the project from your text, on any tab, and sends it to that project's orchestrator. The orchestrator is started on the first message, in the project's repo root (the repo of its newest task, else orchestra's repo; `orchestra project repo <dir>` changes it), with the Plan phase's agent and model. It starts tasks with `orchestra spawn` (Investigate for questions, Plan for changes), sets their mode from what you said, tracks them with `orchestra project status`, tells you when a task needs your approval or reached Done, and passes your answers to the task's orchestrator. It never edits code, moves cards or approves.
 
-Done is hidden: `H`, or a click on the `Done 12 ▸` chip, shows it as the last column.
+Done is hidden: ctrl+o, or a click on the `Done 12 ▸` chip, shows it as the last column.
 
 ```text
  Projects: All  default  orchestra  gpu-manager                          Done 12 ▸
@@ -193,7 +193,7 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | Ctrl+P | Pin the selected session to the Pinned group at the top, or unpin it |
 | Ctrl+R | Rename the selected session |
 | Ctrl+X twice | Delete the selected session |
-| H on the board, or a click on the `Done 12 ▸` chip | Show or hide hidden columns (Done) |
+| Ctrl+O on the board, or a click on the `Done 12 ▸` chip | Show or hide hidden columns (Done) |
 | Enter with text in the bottom bar | Send it to the project orchestrator the classifier picks |
 | ← / → on a group heading | Collapse or expand the group (remembered) |
 | / | Commands, with completions (Tab completes) |

@@ -97,9 +97,9 @@ the two approval points you do on your own; on autopilot, those too.
 
 - Never run `orchestra task approve` or `orchestra task mode autopilot`
   unless Rohan said so in this conversation. `--said` quotes him.
-- A message that starts with `[orchestra] Rohan, via the <project> project
-  orchestrator:` carries Rohan's words. Treat the quoted words as his;
-  `--said` quotes them.
+- A message that starts with `[orchestra] Rohan:` or `[orchestra] Rohan, via
+  the <project> project orchestrator:` carries Rohan's words. Treat the quoted
+  words as his; `--said` quotes them.
 - Any other notice that starts with `[orchestra]` comes from orchestra, not Rohan.
   If Rohan moved the card himself, the move is his approval; carry on from the
   new phase.
