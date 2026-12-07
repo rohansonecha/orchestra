@@ -361,7 +361,11 @@ pub(crate) fn lead_note(need: usize, running: usize) -> Option<String> {
     if running > 0 {
         parts.push(format!("{running} running"));
     }
-    if parts.is_empty() { None } else { Some(parts.join(" · ")) }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
 }
 
 /// The second line of a project orchestrator's card. It describes the
@@ -802,7 +806,10 @@ mod tests {
     #[test]
     fn lead_note_drops_zero_counts() {
         assert_eq!(super::lead_note(0, 0), None);
-        assert_eq!(super::lead_note(1, 3).as_deref(), Some("1 need you · 3 running"));
+        assert_eq!(
+            super::lead_note(1, 3).as_deref(),
+            Some("1 need you · 3 running")
+        );
         assert_eq!(super::lead_note(0, 2).as_deref(), Some("2 running"));
         assert_eq!(super::lead_note(2, 0).as_deref(), Some("2 need you"));
     }
