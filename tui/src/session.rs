@@ -299,12 +299,26 @@ option.
 Sessions that belong to a Kanban task can see it with `orchestra task status`.
 ";
 
-/// The orchestra note, the orchestrator note for a task's orchestrator,
-/// then each skill.
-pub(crate) fn system_prompt_text(orchestrator: bool, skills: &[String], phases: &crate::phases::Phases) -> String {
+/// The system prompt of a project's orchestrator ("lead").
+const LEAD_NOTE: &str = include_str!("../templates/roles/project-orchestrator.md");
+
+/// Which role note a session's system prompt carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PromptRole {
+    Plain,
+    TaskOrchestrator,
+    /// The orchestrator of this project.
+    Lead(String),
+}
+
+/// The orchestra note, the role note (task or project orchestrator), then
+/// each skill.
+pub(crate) fn system_prompt_text(role: PromptRole, skills: &[String], phases: &crate::phases::Phases) -> String {
     let mut parts: Vec<String> = vec![ORCHESTRA_NOTE.to_string()];
-    if orchestrator {
-        parts.push(crate::task::orchestrator_note(phases));
+    match role {
+        PromptRole::Plain => {}
+        PromptRole::TaskOrchestrator => parts.push(crate::task::orchestrator_note(phases)),
+        PromptRole::Lead(p) => parts.push(LEAD_NOTE.replace("{{project}}", &p)),
     }
     parts.extend(skills.iter().cloned());
     parts.join("\n---\n\n")
@@ -329,8 +343,14 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
         }
     }
     let db = crate::db::Db::open_default();
-    let orchestrator = db.task_for_session(id).is_some_and(|(_, r)| r == crate::task::Role::Orchestrator);
-    let content = system_prompt_text(orchestrator, &skills, &db.phases());
+    let role = if let Some(p) = db.lead_of_session(id) {
+        PromptRole::Lead(p)
+    } else if db.task_for_session(id).is_some_and(|(_, r)| r == crate::task::Role::Orchestrator) {
+        PromptRole::TaskOrchestrator
+    } else {
+        PromptRole::Plain
+    };
+    let content = system_prompt_text(role, &skills, &db.phases());
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -1238,15 +1258,21 @@ mod tests {
     }
 
     #[test]
-    fn system_prompt_includes_orchestrator_note_only_for_orchestrators() {
+    fn system_prompt_role_notes() {
         let seed = crate::phases::Phases::seed();
-        let with = system_prompt_text(true, &["S".into()], &seed);
+        let with = system_prompt_text(PromptRole::TaskOrchestrator, &["S".into()], &seed);
         let note = with.find("# You are the orchestrator of this Kanban task").unwrap();
         assert!(note < with.rfind('S').unwrap());
         assert!(with.starts_with("# Orchestra Session"));
         assert!(with.contains("| implementation | Implementation | approval (a) plan | implementer | impl-plan |"));
         assert!(!with.contains("{{PHASES}}"));
-        assert!(!system_prompt_text(false, &[], &seed).contains("You are the orchestrator"));
+        let plain = system_prompt_text(PromptRole::Plain, &[], &seed);
+        assert!(!plain.contains("You are the orchestrator"));
+        assert!(!plain.contains("project orchestrator of"));
+        let lead = system_prompt_text(PromptRole::Lead("orchestra".into()), &[], &seed);
+        assert!(lead.contains("# You are the project orchestrator of orchestra"));
+        assert!(!lead.contains("{{project}}"));
+        assert!(!lead.contains("# You are the orchestrator of this Kanban task"));
     }
 
     fn sess(backend: Backend, prompt: &str) -> Session {
