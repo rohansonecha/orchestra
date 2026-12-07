@@ -1266,6 +1266,7 @@ mod tests {
         assert!(with.starts_with("# Orchestra Session"));
         assert!(with.contains("| implementation | Implementation | approval (a) plan | implementer | impl-plan |"));
         assert!(!with.contains("{{PHASES}}"));
+        assert!(with.contains("orchestra project notify"));
         let plain = system_prompt_text(PromptRole::Plain, &[], &seed);
         assert!(!plain.contains("You are the orchestrator"));
         assert!(!plain.contains("project orchestrator of"));
