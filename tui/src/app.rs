@@ -3917,8 +3917,10 @@ fn line_above_input<'a>(lines: &[&'a str]) -> Option<&'a str> {
 /// Claude Code lists running subagents under its status bar, one row
 /// each, indented two spaces: "  ● main", "  ◯ general-purpose  Checking
 /// … 6m 49s · ↓ 270.7k tokens". Returns the pane's lines without those
-/// rows, and whether any row other than `main` shows a live timer and
-/// token count. Rows are only looked for after the last input line
+/// rows, and whether any row other than `main` is listed: Claude drops a
+/// subagent's row when it finishes, and a row waiting on its own shell
+/// ("waiting on 1 shell · … · since 10:13 PM") shows no timer. Rows are
+/// only looked for after the last input line
 /// (a line starting with "❯").
 fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     let lines: Vec<&str> = text.lines().collect();
@@ -3934,7 +3936,7 @@ fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     for (i, l) in lines.iter().enumerate() {
         if i > input && row(l) {
             let name = l.trim_start()[4..].trim_start(); // both glyphs are 3 bytes + space
-            if !name.starts_with("main") && (l.contains(" · ↓ ") || l.contains(" · ↑ ")) && l.trim_end().ends_with("tokens") {
+            if !name.starts_with("main") {
                 live = true;
             }
             continue;
@@ -5036,6 +5038,10 @@ mod pane_state_tests {
         // the old waiting line and no agent rows are left (tester, round 2).
         let reports = "✻ Waiting for 1 background agent to finish\n● Agent \"Sleep 150 seconds (2)\" finished · 2m 36s\n● Both agents have now run sleep 150.\n● Agent \"Sleep 150 seconds (1, retry)\" finished · 2m 33s\n────────\n❯ are they done yet?\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents\n";
         assert_eq!(classify_pane(reports), PaneState::Idle);
+        // One agent reported below the waiting line; the other is still
+        // listed, waiting on its own shell, with no timer (tester, round 3).
+        let shell_row = "✻ Waiting for 1 background agent to finish\n● Agent \"Sleep 150 seconds (1)\" finished · 2m 37s\n────────\n❯ are they done yet?\n────────\n  ⏵⏵ auto mode on · 1 shell · /tasks to see subagents · ← 2 agents · ↓ to manage\n  ● main\n  ◯ general-purpose  waiting on 1 shell · Sleep 150 seconds (2, retry) · since 10:13 PM\n";
+        assert_eq!(classify_pane(shell_row), PaneState::Working);
     }
 }
 
