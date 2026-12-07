@@ -60,7 +60,7 @@ pub(crate) struct SentReply {
 pub(crate) struct PulledQueue {
     pub(crate) session: String,
     pub(crate) sid: String,
-    pub(crate) result: Result<Vec<String>, String>,
+    pub(crate) result: commands::Pulled,
 }
 
 /// `text` on one line, runs of whitespace made single spaces.
@@ -1547,16 +1547,15 @@ impl App {
             if let Some(a) = self.activity.get_mut(&p.session) {
                 a.queued.clear();
             }
-            let texts = match p.result {
-                Err(e) => {
-                    self.status_message = format!("Could not take back the queued messages: {e}");
-                    continue;
-                }
-                Ok(texts) => texts,
-            };
+            let commands::Pulled { texts, count, error } = p.result;
+            let n = count.max(texts.len());
+            let took = if n == 1 { "Took back the queued message".to_string() } else { format!("Took back {n} queued messages") };
             let t = flat(&texts.join(" "));
             if t.is_empty() {
-                self.status_message = "Nothing was queued any more".into();
+                self.status_message = match error {
+                    Some(e) => format!("Could not take back the queued messages: {e}"),
+                    None => "Nothing was queued any more".into(),
+                };
                 continue;
             }
             let join = |old: &str| if old.trim().is_empty() { t.clone() } else { format!("{t} {}", old.trim_start()) };
@@ -1568,10 +1567,10 @@ impl App {
                 d.0 = join(&d.0);
                 d.1 = d.0.chars().count();
             }
-            self.status_message = if texts.len() == 1 {
-                "Took back the queued message — edit it and press Enter to send".into()
-            } else {
-                format!("Took back {} queued messages — edit and press Enter to send", texts.len())
+            self.status_message = match error {
+                Some(e) => format!("{took}; then: {e}"),
+                None if n == 1 => format!("{took} — edit it and press Enter to send"),
+                None => format!("{took} — edit and press Enter to send"),
             };
         }
     }
@@ -4020,6 +4019,31 @@ mod tests {
         assert!(app.pulling.is_none(), "no agent queue: nothing to pull from the agent");
     }
 
+    fn pulled(texts: &[&str], error: Option<&str>) -> commands::Pulled {
+        commands::Pulled { texts: texts.iter().map(|t| t.to_string()).collect(), count: texts.len(), error: error.map(str::to_string) }
+    }
+
+    #[test]
+    fn pulled_queue_status_names_count_and_error() {
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
+        app.rhs_owner = Some(sid.clone());
+        let mut run = |p: commands::Pulled| {
+            app.rhs_input.clear();
+            app.pulled_tx.send(PulledQueue { session: name.clone(), sid: sid.clone(), result: p }).unwrap();
+            app.poll_pulled();
+            (app.status_message.clone(), app.rhs_input.clone())
+        };
+        assert_eq!(run(pulled(&["a"], None)).0, "Took back the queued message — edit it and press Enter to send");
+        assert_eq!(run(pulled(&["a", "b"], None)).0, "Took back 2 queued messages — edit and press Enter to send");
+        assert_eq!(run(commands::Pulled { texts: vec!["a\nb".into()], count: 2, error: None }).0, "Took back 2 queued messages — edit and press Enter to send");
+        assert_eq!(run(pulled(&["a"], Some("boom"))), ("Took back the queued message; then: boom".into(), "a".into()));
+        assert_eq!(run(pulled(&["a", "b"], Some("boom"))).0, "Took back 2 queued messages; then: boom");
+        assert_eq!(run(pulled(&[], Some("boom"))), ("Could not take back the queued messages: boom".into(), String::new()));
+        assert_eq!(run(pulled(&[], None)).0, "Nothing was queued any more");
+    }
+
     #[test]
     fn pulled_queue_goes_before_typed_text() {
         let (mut app, _) = task_with_workers();
@@ -4028,7 +4052,7 @@ mod tests {
         app.rhs_owner = Some(sid.clone());
         app.rhs_input = "typed".into();
         app.pulling = Some(sid.clone());
-        app.pulled_tx.send(PulledQueue { session: name, sid, result: Ok(vec!["a\nb".into(), "c".into()]) }).unwrap();
+        app.pulled_tx.send(PulledQueue { session: name, sid, result: pulled(&["a\nb", "c"], None) }).unwrap();
         app.poll_pulled();
         assert_eq!(app.rhs_input, "a b c typed");
         assert_eq!(app.rhs_cursor, "a b c typed".chars().count());
@@ -4043,7 +4067,7 @@ mod tests {
         app.rhs_input = "typed".into();
         let other = app.sessions.iter().position(|s| s.name == "t").unwrap();
         let (sid, name) = (app.sessions[other].id.clone(), app.sessions[other].name.clone());
-        app.pulled_tx.send(PulledQueue { session: name, sid: sid.clone(), result: Ok(vec!["a\nb".into(), "c".into()]) }).unwrap();
+        app.pulled_tx.send(PulledQueue { session: name, sid: sid.clone(), result: pulled(&["a\nb", "c"], None) }).unwrap();
         app.poll_pulled();
         assert_eq!(app.rhs_drafts[&sid].0, "a b c");
         assert_eq!(app.rhs_input, "typed");

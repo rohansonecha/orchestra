@@ -338,13 +338,34 @@ pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Resu
     Err(format!("typed into {name}, but it did not take the message; open the session and press Enter"))
 }
 
+/// What `pull_queued` took back: the texts, oldest first; how many queued
+/// messages they hold (pi returns all of them as one text); and the error
+/// that stopped it, if any. Texts that came back before an error are kept,
+/// since they are no longer in the agent's queue.
+#[derive(Debug, Default, PartialEq)]
+pub struct Pulled {
+    pub texts: Vec<String>,
+    pub count: usize,
+    pub error: Option<String>,
+}
+
 /// Take the messages queued for a working agent back out of its queue,
 /// oldest first, leaving its input box empty and the turn running.
 /// Claude Code: Up; pi: Alt+Up; Codex: Shift+← once per message. The
 /// agent's box is then cleared with Ctrl+U and Backspace (never Esc,
-/// which interrupts). Ok(empty) when nothing is queued any more.
-pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> Result<Vec<String>, String> {
+/// which interrupts). Nothing in `texts` when nothing is queued any more.
+pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> Pulled {
     let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut out = Pulled::default();
+    if let Err(e) = pull_queued_into(name, backend, transcript, &mut out) {
+        out.error = Some(e);
+    }
+    out
+}
+
+/// `pull_queued` without the lock: each text goes into `out` as soon as it
+/// is out of the agent's queue, so an error later keeps it.
+fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out: &mut Pulled) -> Result<(), String> {
     let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
     let key = |k: &str| -> Result<(), String> {
         let ok = Command::new("tmux")
@@ -385,9 +406,9 @@ pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> R
     };
     match backend {
         Backend::Claude => {
-            let Some(path) = transcript else { return Ok(vec![]) };
+            let Some(path) = transcript else { return Ok(()) };
             if history::claude_pending(path).is_empty() {
-                return Ok(vec![]);
+                return Ok(());
             }
             key("Up")?;
             let text = wait_box()?;
@@ -403,29 +424,33 @@ pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> R
             if !popped {
                 return Err("the queued messages went in before they could be taken back".into());
             }
-            Ok(vec![text])
+            out.texts.push(text);
+            out.count = 1;
+            Ok(())
         }
         Backend::Pi => {
             if crate::app::screen_queue(&capture(name).unwrap_or_default()).is_empty() {
-                return Ok(vec![]);
+                return Ok(());
             }
             key("M-Up")?;
             let text = wait_box()?;
-            clear_box()?;
-            Ok(vec![text])
+            out.texts.push(text);
+            out.count = 1;
+            clear_box()
         }
         Backend::Codex => {
-            let mut out = Vec::new();
             for _ in 0..10 {
                 if crate::app::screen_queue(&capture(name).unwrap_or_default()).is_empty() {
                     break;
                 }
                 key("S-Left")?;
                 let t = wait_box()?;
+                // Newest comes back first.
+                out.texts.insert(0, t);
+                out.count += 1;
                 clear_box()?;
-                out.insert(0, t);
             }
-            Ok(out)
+            Ok(())
         }
     }
 }
@@ -762,11 +787,11 @@ mod tests {
         let got = pull_queued(&name, backend, transcript.as_deref());
         eprintln!("pull_queued: {got:?}");
         match std::env::var("QTEST_EXPECT").ok().as_deref() {
-            Some("empty") => assert_eq!(got, Ok(vec![])),
-            Some("err") => assert!(got.is_err(), "{got:?}"),
+            Some("empty") => assert_eq!(got, Pulled::default()),
+            Some("err") => assert!(got.error.is_some(), "{got:?}"),
             Some(n) => {
                 let n: usize = n.parse().expect("QTEST_EXPECT: empty, err or a count");
-                assert_eq!(got.as_ref().map(Vec::len), Ok(n), "{got:?}");
+                assert_eq!((got.count, &got.error), (n, &None), "{got:?}");
             }
             None => {}
         }
