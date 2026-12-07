@@ -10,6 +10,7 @@ use std::time::Duration;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
 use crate::classify::IngestKind;
+use crate::docwatch::{Wait, WaitState};
 use crate::paths;
 use crate::phases::{target_spec, Phase, Phases};
 use crate::session;
@@ -102,12 +103,21 @@ CREATE TABLE IF NOT EXISTS cleanups (
     checked_at INTEGER NOT NULL,
     kept       TEXT NOT NULL DEFAULT ''
 );
+-- unused since doc_waits (kept: existing DBs have it)
 CREATE TABLE IF NOT EXISTS doc_notices (
     task_id    TEXT NOT NULL,
     doc        TEXT NOT NULL,
     line       TEXT NOT NULL,
     at         INTEGER NOT NULL,
     PRIMARY KEY (task_id, doc)
+);
+CREATE TABLE IF NOT EXISTS doc_waits (
+    task_id TEXT NOT NULL, doc TEXT NOT NULL, line TEXT NOT NULL,
+    role TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY (task_id, doc)
+);
+CREATE TABLE IF NOT EXISTS watcher_lease (
+    id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, beat INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS task_modes (
     task_id    TEXT PRIMARY KEY,
@@ -793,20 +803,59 @@ impl Db {
             .unwrap_or_default()
     }
 
-    /// The status line the orchestrator was last told about for a task's
-    /// document (docwatch.rs).
-    pub fn doc_notice(&self, task_id: &str, doc: &str) -> Option<String> {
+    /// The doc_waits row of a task's document (docwatch.rs).
+    pub fn doc_wait(&self, task_id: &str, doc: &str) -> Option<Wait> {
         self.conn
-            .query_row("SELECT line FROM doc_notices WHERE task_id = ?1 AND doc = ?2", params![task_id, doc], |r| r.get(0))
+            .query_row(
+                "SELECT line, role, state, at FROM doc_waits WHERE task_id = ?1 AND doc = ?2",
+                params![task_id, doc],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+            )
             .ok()
+            .and_then(|(line, role, state, at)| {
+                Some(Wait { line, role: Role::parse(&role)?, state: WaitState::parse(&state)?, at: at as u64 })
+            })
     }
 
-    pub fn set_doc_notice(&self, task_id: &str, doc: &str, line: &str) -> rusqlite::Result<()> {
+    pub fn set_doc_wait(&self, task_id: &str, doc: &str, w: &Wait) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO doc_notices (task_id, doc, line, at) VALUES (?1, ?2, ?3, ?4)",
-            params![task_id, doc, line, session::unix_now() as i64],
+            "INSERT OR REPLACE INTO doc_waits (task_id, doc, line, role, state, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![task_id, doc, w.line, w.role.as_str(), w.state.as_str(), w.at as i64],
         )?;
         Ok(())
+    }
+
+    pub fn clear_doc_wait(&self, task_id: &str, doc: &str) {
+        let _ = self.conn.execute("DELETE FROM doc_waits WHERE task_id = ?1 AND doc = ?2", params![task_id, doc]);
+    }
+
+    /// Stuck documents by task id: (doc key, role waited on).
+    pub fn stuck_docs(&self) -> HashMap<String, Vec<(String, Role)>> {
+        let mut out: HashMap<String, Vec<(String, Role)>> = HashMap::new();
+        let Ok(mut stmt) = self.conn.prepare("SELECT task_id, doc, role FROM doc_waits WHERE state = 'stuck' ORDER BY task_id, doc")
+        else {
+            return out;
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)));
+        for (task, doc, role) in rows.into_iter().flatten().flatten() {
+            if let Some(role) = Role::parse(&role) {
+                out.entry(task).or_default().push((doc, role));
+            }
+        }
+        out
+    }
+
+    /// Take or renew the single watcher's lease (watch.rs). True when `pid`
+    /// holds it: it held it already, or the holder's beat is over 30 s old.
+    pub fn take_watcher_lease(&self, pid: u32, now: u64) -> bool {
+        self.conn
+            .execute(
+                "INSERT INTO watcher_lease (id, pid, beat) VALUES (1, ?1, ?2) \
+                 ON CONFLICT(id) DO UPDATE SET pid = excluded.pid, beat = excluded.beat \
+                 WHERE watcher_lease.pid = excluded.pid OR watcher_lease.beat < ?2 - 30",
+                params![pid as i64, now as i64],
+            )
+            .is_ok_and(|n| n == 1)
     }
 
     /// Every task set to autopilot.
@@ -1049,6 +1098,35 @@ mod tests {
     use super::*;
     use crate::session::Backend;
     use rusqlite::Connection;
+
+    #[test]
+    fn doc_waits_round_trip() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.doc_wait("t1", "review").is_none());
+        let w = Wait { line: "ready; reviewer; 1".into(), role: Role::Reviewer, state: WaitState::Told, at: 5 };
+        db.set_doc_wait("t1", "review", &w).unwrap();
+        assert_eq!(db.doc_wait("t1", "review"), Some(w.clone()));
+        assert!(db.stuck_docs().is_empty());
+        db.set_doc_wait("t1", "review", &Wait { state: WaitState::Stuck, ..w.clone() }).unwrap();
+        db.set_doc_wait("t1", "plan", &Wait { role: Role::Orchestrator, ..w.clone() }).unwrap();
+        let stuck = db.stuck_docs();
+        assert_eq!(stuck.len(), 1);
+        assert_eq!(stuck["t1"], vec![("review".to_string(), Role::Reviewer)]);
+        db.clear_doc_wait("t1", "review");
+        assert!(db.doc_wait("t1", "review").is_none());
+        assert!(db.stuck_docs().is_empty());
+    }
+
+    #[test]
+    fn watcher_lease_is_exclusive() {
+        let db = Db::open_in_memory().unwrap();
+        let now = 1000;
+        assert!(db.take_watcher_lease(1, now));
+        assert!(!db.take_watcher_lease(2, now + 10), "beat is fresh");
+        assert!(db.take_watcher_lease(2, now + 31), "beat is stale");
+        assert!(!db.take_watcher_lease(1, now + 32), "pid 1 renews only while it holds it");
+        assert!(db.take_watcher_lease(2, now + 33), "the holder renews");
+    }
 
     #[test]
     fn projects_tasks_and_transitions() {

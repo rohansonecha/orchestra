@@ -1953,48 +1953,6 @@ impl App {
         }
         self.suspend_idle();
         self.tidy_tasks();
-        self.watch_docs();
-    }
-
-    /// Tell orchestrators about documents handed back to them (docwatch.rs),
-    /// resuming a stopped orchestrator first. Every 5 seconds.
-    pub(crate) fn watch_docs(&mut self) {
-        if self.docs_watched.is_some_and(|t| t.elapsed().as_secs() < 5) {
-            return;
-        }
-        self.docs_watched = Some(Instant::now());
-        let now = session::unix_now();
-        let live = session::tmux_sessions();
-        let tasks: Vec<(String, String)> = self
-            .tasks
-            .values()
-            .filter(|t| !self.phases.is_last(&t.phase))
-            .map(|t| (t.id.clone(), t.phase.clone()))
-            .collect();
-        for (task_id, _) in tasks {
-            let dir = self.tasks_dir.join(&task_id);
-            let due = crate::docwatch::due(&dir, |doc| self.db.doc_notice(&task_id, doc), now);
-            if due.is_empty() {
-                continue;
-            }
-            let Some(i) = self.orchestrator_index(&task_id) else { continue };
-            // Recorded before sending, so a slow send is never repeated.
-            for (doc, line, _) in &due {
-                let _ = self.db.set_doc_notice(&task_id, doc, line);
-            }
-            let mut orch = self.sessions[i].clone_for_read();
-            let stopped = !live.contains_key(&orch.name);
-            let texts: Vec<String> = due.into_iter().map(|(_, _, t)| t).collect();
-            self.status_message = format!("Told '{}': {}", orch.display_title(), texts.join(" "));
-            std::thread::spawn(move || {
-                if stopped && session::resume(&mut orch).is_err() {
-                    return;
-                }
-                for t in texts {
-                    let _ = commands::send_to_session(&orch.name, &t);
-                }
-            });
-        }
     }
 
     pub(crate) fn dispatch_new(&mut self) {

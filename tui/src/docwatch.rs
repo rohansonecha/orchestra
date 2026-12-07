@@ -1,36 +1,26 @@
-// docwatch.rs — Tell a task's orchestrator when a worker hands a document
-// back. Workers report by rewriting their document's status line
-// (`> status: done; waiting_for: orchestrator; round: 1`); without a
-// notice the orchestrator, idle between turns, never looks.
+// docwatch.rs — Decide whom a task document's status line waits on and
+// what to send them. Pure: the watcher (watch.rs) reads the documents and
+// the sessions, calls `decide`, and carries the decision out.
 //
-// The TUI checks every few seconds. A status line that waits for the
-// orchestrator, or says blocked, is sent once (db doc_notices remembers
-// the line told), and a stopped orchestrator is resumed to receive it.
+// A status line that waits on a role reaches that role's session (resumed
+// when stopped), gets one reminder after 10 idle minutes, and is then
+// marked stuck. db doc_waits holds one row per (task, document).
 
 use std::path::Path;
 
-use crate::docs::{self, DocStatus};
+use crate::docs::DocStatus;
+use crate::task::Role;
 
 /// Documents whose status lines changed less than this long ago may be
-/// told about on first sight (a TUI that was not running missed them);
+/// told about on first sight (a watcher that was not running missed them);
 /// older ones are taken as already handled.
 pub const FRESH_SECS: u64 = 24 * 3600;
-
-/// The notice for a document's status, or None when it is not for the
-/// orchestrator or was already told (`told` is the line last sent).
-pub fn notice_for(file: &str, st: &DocStatus, told: Option<&str>) -> Option<(String, String)> {
-    let line = format!("{}; {}; {}", st.state, st.waiting_for, st.round);
-    let for_orchestrator = st.waiting_for == "orchestrator" || st.state == "blocked";
-    if !for_orchestrator || told == Some(line.as_str()) {
-        return None;
-    }
-    let what = if st.state == "blocked" {
-        format!("{file} says blocked (waiting for {}, round {})", st.waiting_for, st.round)
-    } else {
-        format!("{file} is {} and waiting for you (round {})", st.state, st.round)
-    };
-    Some((line, format!("[orchestra] {what}. Run orchestra task status, read {file}, and carry on.")))
-}
+/// A worker's notice waits this long after the line changed.
+pub const WORKER_GRACE_SECS: u64 = 60;
+/// Idle time before the reminder, and again before stuck.
+pub const REMIND_SECS: u64 = 600;
+/// A busy role restarts the clock at most this often.
+pub const TOUCH_SECS: u64 = 60;
 
 /// Whether a file changed within `FRESH_SECS` of `now`.
 pub fn fresh(path: &Path, now: u64) -> bool {
@@ -41,23 +31,179 @@ pub fn fresh(path: &Path, now: u64) -> bool {
         .is_some_and(|d| now.saturating_sub(d.as_secs()) < FRESH_SECS)
 }
 
-/// Every notice due for `task_id`'s documents in `dir`: (doc key, line,
-/// notice text).
-pub fn due(dir: &Path, told: impl Fn(&str) -> Option<String>, now: u64) -> Vec<(String, String, String)> {
-    let mut out = Vec::new();
-    for d in &docs::DOCS {
-        let p = dir.join(d.file);
-        let Some(st) = docs::read_status(&p) else { continue };
-        let prev = told(d.key);
-        // Never told about this document: only if it changed recently.
-        if prev.is_none() && !fresh(&p, now) {
-            continue;
-        }
-        if let Some((line, text)) = notice_for(d.file, &st, prev.as_deref()) {
-            out.push((d.key.to_string(), line, text));
+/// What the waiting role's session is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Agent {
+    Missing,
+    Stopped,
+    Idle,
+    Working,
+    Asking,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaitState {
+    Told,
+    Reminded,
+    Stuck,
+    Ignored,
+}
+
+impl WaitState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Told => "told",
+            Self::Reminded => "reminded",
+            Self::Stuck => "stuck",
+            Self::Ignored => "ignored",
         }
     }
-    out
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "told" => Some(Self::Told),
+            "reminded" => Some(Self::Reminded),
+            "stuck" => Some(Self::Stuck),
+            "ignored" => Some(Self::Ignored),
+            _ => None,
+        }
+    }
+}
+
+/// A row of db doc_waits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub line: String,
+    pub role: Role,
+    pub state: WaitState,
+    pub at: u64,
+}
+
+/// One document as read now.
+pub struct Doc<'a> {
+    pub file: &'a str,
+    pub path: &'a Path,
+    pub status: &'a DocStatus,
+    pub changed_at: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Send {
+    Notice,
+    Reminder,
+    /// The worker role has no session: told to the orchestrator.
+    NoWorker,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Decision {
+    Nothing,
+    /// Delete the doc_waits row.
+    Clear,
+    /// Write the row, send nothing.
+    Store(Wait),
+    /// Write the row, then send.
+    Send { to: Role, send: Send, row: Wait },
+}
+
+/// The status line as stored: "{state}; {waiting_for}; {round}".
+pub fn status_line(st: &DocStatus) -> String {
+    format!("{}; {}; {}", st.state, st.waiting_for, st.round)
+}
+
+/// The role a status line waits on: nobody for drafts, the orchestrator
+/// when blocked, else the named role.
+pub fn waiting_role(st: &DocStatus) -> Option<Role> {
+    match st.state.as_str() {
+        "draft" => None,
+        "blocked" => Some(Role::Orchestrator),
+        _ => Role::parse(&st.waiting_for),
+    }
+}
+
+/// What to do about `doc` given its doc_waits `row` and what the waiting
+/// role's session (`waiting`) and the orchestrator are doing.
+pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent, now: u64) -> Decision {
+    let Some(role) = waiting_role(doc.status) else {
+        return if row.is_some() { Decision::Clear } else { Decision::Nothing };
+    };
+    let line = status_line(doc.status);
+    let wait = |state: WaitState| Wait { line: line.clone(), role, state, at: now };
+    let worker_missing = role != Role::Orchestrator && waiting == Agent::Missing;
+
+    let Some(row) = row.filter(|r| r.line == line) else {
+        // A new line.
+        if row.is_none() && now.saturating_sub(doc.changed_at) >= FRESH_SECS {
+            return Decision::Store(wait(WaitState::Ignored));
+        }
+        if role == Role::Orchestrator {
+            if waiting == Agent::Asking {
+                return Decision::Nothing;
+            }
+            return Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: wait(WaitState::Told) };
+        }
+        if worker_missing {
+            if orchestrator == Agent::Asking {
+                return Decision::Nothing;
+            }
+            return Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, row: wait(WaitState::Told) };
+        }
+        if now.saturating_sub(doc.changed_at) < WORKER_GRACE_SECS || matches!(waiting, Agent::Working | Agent::Asking) {
+            return Decision::Nothing;
+        }
+        return Decision::Send { to: role, send: Send::Notice, row: wait(WaitState::Told) };
+    };
+
+    if !matches!(row.state, WaitState::Told | WaitState::Reminded) {
+        return Decision::Nothing;
+    }
+    let target = if worker_missing { orchestrator } else { waiting };
+    let since = now.saturating_sub(row.at);
+    if target == Agent::Working && since >= TOUCH_SECS {
+        return Decision::Store(Wait { at: now, ..row.clone() });
+    }
+    if matches!(target, Agent::Idle | Agent::Stopped | Agent::Missing) && since >= REMIND_SECS {
+        return match row.state {
+            WaitState::Told => {
+                let (to, send) = if worker_missing { (Role::Orchestrator, Send::NoWorker) } else { (role, Send::Reminder) };
+                Decision::Send { to, send, row: wait(WaitState::Reminded) }
+            }
+            _ => Decision::Store(wait(WaitState::Stuck)),
+        };
+    }
+    Decision::Nothing
+}
+
+/// The text sent to `to` about `doc`, which waits on `role`.
+pub fn text(send: &Send, to: Role, role: Role, doc: &Doc) -> String {
+    let st = doc.status;
+    let file = doc.file;
+    let notice = || {
+        if to == Role::Orchestrator {
+            if st.state == "blocked" {
+                format!(
+                    "[orchestra] {file} says blocked (waiting for {}, round {}). Run orchestra task status and act on every document waiting for you.",
+                    st.waiting_for, st.round
+                )
+            } else {
+                format!(
+                    "[orchestra] {file} is {} and waiting for you (round {}). Run orchestra task status and act on every document waiting for you.",
+                    st.state, st.round
+                )
+            }
+        } else {
+            crate::task::worker_message(role, doc.path)
+        }
+    };
+    match send {
+        Send::Notice => notice(),
+        Send::Reminder => format!("[orchestra] Reminder: {}", notice().trim_start_matches("[orchestra] ")),
+        Send::NoWorker => format!(
+            "[orchestra] {file} waits for the {r}, but the task has no {r} session. Start one: orchestra task worker start --role {r} --brief {}",
+            doc.path.display(),
+            r = role.as_str()
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -68,29 +214,143 @@ mod tests {
         DocStatus { state: state.into(), waiting_for: w.into(), round }
     }
 
-    #[test]
-    fn only_hand_backs_and_blocks_are_told_once() {
-        assert!(notice_for("impl-plan.md", &st("in_progress", "implementer", 1), None).is_none());
-        assert!(notice_for("plan.md", &st("ready", "rohan", 0), None).is_none());
-        let (line, text) = notice_for("impl-plan.md", &st("done", "orchestrator", 1), None).unwrap();
-        assert!(text.contains("impl-plan.md is done and waiting for you (round 1)"), "{text}");
-        assert!(notice_for("impl-plan.md", &st("done", "orchestrator", 1), Some(&line)).is_none());
-        assert!(notice_for("review.md", &st("done", "orchestrator", 2), Some(&line)).is_some(), "a new round is told again");
-        assert!(notice_for("test-plan.md", &st("blocked", "tester", 1), None).unwrap().1.contains("says blocked"));
+    const NOW: u64 = 1_000_000;
+
+    fn doc<'a>(file: &'a str, status: &'a DocStatus, changed_at: u64) -> Doc<'a> {
+        Doc { file, path: Path::new("/t/review.md"), status, changed_at }
+    }
+
+    fn row(status: &DocStatus, role: Role, state: WaitState, at: u64) -> Wait {
+        Wait { line: status_line(status), role, state, at }
     }
 
     #[test]
-    fn due_reads_the_documents() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("impl-plan.md"), "> status: done; waiting_for: orchestrator; round: 1\n# x\n").unwrap();
-        std::fs::write(d.path().join("plan.md"), "> status: ready; waiting_for: rohan; round: 0\n").unwrap();
-        let now = crate::session::unix_now();
-        let got = due(d.path(), |_| None, now);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, "impl-plan");
-        // Already told: nothing.
-        assert!(due(d.path(), |k| (k == "impl-plan").then(|| got[0].1.clone()), now).is_empty());
-        // Stale and never told: taken as handled.
-        assert!(due(d.path(), |_| None, now + FRESH_SECS + 10).is_empty());
+    fn draft_waits_on_nobody() {
+        assert_eq!(waiting_role(&st("draft", "orchestrator", 0)), None);
+        assert_eq!(waiting_role(&st("blocked", "tester", 1)), Some(Role::Orchestrator));
+        assert_eq!(waiting_role(&st("ready", "rohan", 0)), None);
+        assert_eq!(waiting_role(&st("ready", "reviewer", 1)), Some(Role::Reviewer));
+    }
+
+    #[test]
+    fn orchestrator_told_at_once_unless_asking() {
+        let s = st("done", "orchestrator", 1);
+        let d = doc("impl-plan.md", &s, NOW);
+        let told = row(&s, Role::Orchestrator, WaitState::Told, NOW);
+        assert_eq!(
+            decide(&d, None, Agent::Idle, Agent::Idle, NOW),
+            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: told.clone() }
+        );
+        assert_eq!(decide(&d, None, Agent::Asking, Agent::Asking, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, None, Agent::Stopped, Agent::Stopped, NOW),
+            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: told }
+        );
+        let t = text(&Send::Notice, Role::Orchestrator, Role::Orchestrator, &d);
+        assert!(t.contains("impl-plan.md is done and waiting for you (round 1)"), "{t}");
+        let b = st("blocked", "tester", 1);
+        let t = text(&Send::Notice, Role::Orchestrator, Role::Orchestrator, &doc("test-plan.md", &b, NOW));
+        assert!(t.contains("says blocked"), "{t}");
+    }
+
+    #[test]
+    fn worker_told_after_grace_when_idle_or_stopped() {
+        let s = st("ready", "reviewer", 1);
+        assert_eq!(decide(&doc("review.md", &s, NOW - 10), None, Agent::Idle, Agent::Idle, NOW), Decision::Nothing);
+        let d = doc("review.md", &s, NOW - 61);
+        let told = row(&s, Role::Reviewer, WaitState::Told, NOW);
+        assert_eq!(
+            decide(&d, None, Agent::Idle, Agent::Idle, NOW),
+            Decision::Send { to: Role::Reviewer, send: Send::Notice, row: told.clone() }
+        );
+        assert_eq!(decide(&d, None, Agent::Working, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, None, Agent::Stopped, Agent::Idle, NOW),
+            Decision::Send { to: Role::Reviewer, send: Send::Notice, row: told }
+        );
+        let t = text(&Send::Notice, Role::Reviewer, Role::Reviewer, &d);
+        assert!(t.contains("/t/review.md") && t.contains("as the reviewer"), "{t}");
+    }
+
+    #[test]
+    fn missing_worker_tells_orchestrator() {
+        let s = st("ready", "reviewer", 1);
+        let d = doc("review.md", &s, NOW);
+        let got = decide(&d, None, Agent::Missing, Agent::Idle, NOW);
+        assert_eq!(
+            got,
+            Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, row: row(&s, Role::Reviewer, WaitState::Told, NOW) }
+        );
+        assert_eq!(decide(&d, None, Agent::Missing, Agent::Asking, NOW), Decision::Nothing);
+        let t = text(&Send::NoWorker, Role::Orchestrator, Role::Reviewer, &d);
+        assert!(t.contains("orchestra task worker start --role reviewer"), "{t}");
+    }
+
+    #[test]
+    fn one_reminder_then_stuck() {
+        let s = st("ready", "reviewer", 1);
+        let d = doc("review.md", &s, NOW - 700);
+        let told = row(&s, Role::Reviewer, WaitState::Told, NOW - 601);
+        assert_eq!(
+            decide(&d, Some(&told), Agent::Idle, Agent::Idle, NOW),
+            Decision::Send { to: Role::Reviewer, send: Send::Reminder, row: row(&s, Role::Reviewer, WaitState::Reminded, NOW) }
+        );
+        let reminded = row(&s, Role::Reviewer, WaitState::Reminded, NOW - 601);
+        assert_eq!(
+            decide(&d, Some(&reminded), Agent::Idle, Agent::Idle, NOW),
+            Decision::Store(row(&s, Role::Reviewer, WaitState::Stuck, NOW))
+        );
+        let stuck = row(&s, Role::Reviewer, WaitState::Stuck, NOW - 601);
+        assert_eq!(decide(&d, Some(&stuck), Agent::Idle, Agent::Idle, NOW), Decision::Nothing);
+        let t = text(&Send::Reminder, Role::Reviewer, Role::Reviewer, &d);
+        assert!(t.starts_with("[orchestra] Reminder: New work"), "{t}");
+        // A missing worker: the orchestrator is reminded with NoWorker.
+        assert!(matches!(
+            decide(&d, Some(&told), Agent::Missing, Agent::Idle, NOW),
+            Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, .. }
+        ));
+    }
+
+    #[test]
+    fn working_restarts_the_clock() {
+        let s = st("ready", "reviewer", 1);
+        let d = doc("review.md", &s, NOW - 700);
+        let told = row(&s, Role::Reviewer, WaitState::Told, NOW - 601);
+        assert_eq!(
+            decide(&d, Some(&told), Agent::Working, Agent::Idle, NOW),
+            Decision::Store(row(&s, Role::Reviewer, WaitState::Told, NOW))
+        );
+        let recent = row(&s, Role::Reviewer, WaitState::Told, NOW - 30);
+        assert_eq!(decide(&d, Some(&recent), Agent::Working, Agent::Idle, NOW), Decision::Nothing);
+    }
+
+    #[test]
+    fn old_docs_are_not_woken() {
+        let s = st("done", "orchestrator", 1);
+        let d = doc("impl-plan.md", &s, NOW - FRESH_SECS - 1);
+        let ignored = row(&s, Role::Orchestrator, WaitState::Ignored, NOW);
+        assert_eq!(decide(&d, None, Agent::Idle, Agent::Idle, NOW), Decision::Store(ignored.clone()));
+        assert_eq!(decide(&d, Some(&ignored), Agent::Idle, Agent::Idle, NOW + 5000), Decision::Nothing);
+    }
+
+    #[test]
+    fn new_line_replaces_stuck() {
+        let old = st("done", "orchestrator", 1);
+        let new = st("done", "orchestrator", 2);
+        let stuck = row(&old, Role::Orchestrator, WaitState::Stuck, NOW - 5000);
+        let d = doc("impl-plan.md", &new, NOW - FRESH_SECS - 1);
+        assert_eq!(
+            decide(&d, Some(&stuck), Agent::Idle, Agent::Idle, NOW),
+            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&new, Role::Orchestrator, WaitState::Told, NOW) }
+        );
+    }
+
+    #[test]
+    fn no_wait_clears_row() {
+        let s = st("ready", "rohan", 0);
+        let d = doc("plan.md", &s, NOW);
+        let r = Wait { line: "x".into(), role: Role::Orchestrator, state: WaitState::Told, at: NOW };
+        assert_eq!(decide(&d, Some(&r), Agent::Idle, Agent::Idle, NOW), Decision::Clear);
+        assert_eq!(decide(&d, None, Agent::Idle, Agent::Idle, NOW), Decision::Nothing);
     }
 }

@@ -352,6 +352,19 @@ pub fn worker_message(role: Role, brief: &Path) -> String {
     )
 }
 
+/// The member of `role` a task's work goes to: its newest live session,
+/// else its newest session.
+pub fn pick_worker(db: &Db, task_id: &str, role: Role) -> Option<Session> {
+    let mut agents: Vec<Session> = db
+        .members_of(task_id)
+        .into_iter()
+        .filter(|m| m.role == role)
+        .filter_map(|m| spawn::find_session(&m.session_id))
+        .collect();
+    let i = agents.iter().rposition(|s| session::tmux_alive(&s.name)).or(agents.len().checked_sub(1))?;
+    Some(agents.swap_remove(i))
+}
+
 /// Give a worker of `role` the brief. Unless `parallel`, the role's newest
 /// running agent is sent it, or its newest stopped agent is resumed and sent
 /// it; otherwise (or when resuming fails) a new session starts in the
@@ -377,15 +390,7 @@ pub fn start_worker(
         .and_then(|id| spawn::find_session(&id))
         .ok_or("the task has no orchestrator session")?;
     if !parallel {
-        let mut agents: Vec<Session> = db
-            .members_of(task_id)
-            .into_iter()
-            .filter(|m| m.role == role)
-            .filter_map(|m| spawn::find_session(&m.session_id))
-            .collect();
-        let pick = agents.iter().rposition(|s| session::tmux_alive(&s.name)).or(agents.len().checked_sub(1));
-        if let Some(i) = pick {
-            let mut s = agents.swap_remove(i);
+        if let Some(mut s) = pick_worker(db, task_id, role) {
             if model.is_some() {
                 println!("--model ignored: reusing {}", s.name);
             }
