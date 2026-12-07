@@ -46,6 +46,11 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
+    crate::watch::ensure();
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+        crate::watch::ensure();
+    });
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = handle_conn(stream);

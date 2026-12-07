@@ -49,6 +49,7 @@ mod spawn;
 mod switch;
 mod task;
 mod view_state;
+mod watch;
 mod worktree;
 
 use app::{pane_working, App, InputMode};
@@ -206,7 +207,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            "watch" => return watch::run(),
             "task" => {
+                watch::ensure();
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = task::run_cli(&a) {
                     eprintln!("{e}");
