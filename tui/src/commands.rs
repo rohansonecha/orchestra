@@ -450,13 +450,15 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
             Ok(())
         }
         Backend::Pi => {
-            if crate::app::screen_queue(&capture(name).unwrap_or_default()).is_empty() {
+            // Alt+Up brings every queued message back as one box of text.
+            let queued = crate::app::screen_queue(&capture(name).unwrap_or_default()).len();
+            if queued == 0 {
                 return Ok(());
             }
             key("M-Up")?;
             let text = wait_box()?;
             out.texts.push(text);
-            out.count = 1;
+            out.count = queued;
             clear_box()
         }
         Backend::Codex => {
