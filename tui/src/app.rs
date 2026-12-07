@@ -26,7 +26,7 @@ use crate::keys::attach_to_session;
 use crate::paths;
 use crate::rename;
 use crate::repo::{self, Repo};
-use crate::phases::{self, Phases};
+use crate::phases::{self, Phases, ORCHESTRATE_KEY};
 use crate::session::{self, Backend, Origin, Session, SessionState};
 use crate::spawn;
 use crate::switch;
@@ -214,6 +214,19 @@ pub(crate) struct ClassifyDone {
     pub(crate) project: Option<String>,
 }
 
+/// A board prompt classified to a project, from the worker thread.
+pub(crate) struct LeadRoute {
+    pub(crate) text: String,
+    pub(crate) result: Result<String, String>,
+}
+
+/// A message delivered to (or a failure to reach) a project orchestrator.
+pub(crate) struct LeadDone {
+    pub(crate) project: String,
+    pub(crate) note: String,
+    pub(crate) result: Result<(Session, bool), String>,
+}
+
 /// A finished /btw or /recap, from the worker thread.
 pub(crate) struct SideAnswer {
     pub(crate) session: String,
@@ -367,6 +380,16 @@ pub(crate) struct App {
     /// Async Haiku short-title updates: `(session_id, title)`.
     pub(crate) title_tx: std::sync::mpsc::Sender<(String, String)>,
     pub(crate) title_rx: std::sync::mpsc::Receiver<(String, String)>,
+    /// Hidden phases (such as Done) are shown on the board (`H`).
+    pub(crate) show_hidden: bool,
+    /// Project orchestrators: session id → project (db project_leads).
+    pub(crate) leads: HashMap<String, String>,
+    /// Ids of tasks whose current document waits for Rohan.
+    pub(crate) needs_rohan: HashSet<String>,
+    pub(crate) lead_route_tx: std::sync::mpsc::Sender<LeadRoute>,
+    pub(crate) lead_route_rx: std::sync::mpsc::Receiver<LeadRoute>,
+    pub(crate) lead_tx: std::sync::mpsc::Sender<LeadDone>,
+    pub(crate) lead_rx: std::sync::mpsc::Receiver<LeadDone>,
 }
 
 impl App {
@@ -411,6 +434,9 @@ impl App {
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
         let (pulled_tx, pulled_rx) = std::sync::mpsc::channel();
+        let (lead_route_tx, lead_route_rx) = std::sync::mpsc::channel();
+        let (lead_tx, lead_rx) = std::sync::mpsc::channel();
+        let leads = db.leads().into_iter().map(|l| (l.session_id, l.project)).collect();
         let tasks = db.load_tasks();
         let members = db.load_members();
         let projects = db.list_projects();
@@ -492,6 +518,13 @@ impl App {
             classify_rx,
             title_tx,
             title_rx,
+            show_hidden: false,
+            leads,
+            needs_rohan: HashSet::new(),
+            lead_route_tx,
+            lead_route_rx,
+            lead_tx,
+            lead_rx,
         }
     }
 
@@ -533,6 +566,7 @@ impl App {
                 let v = self.rhs_view();
                 (v.doc_open && self.rhs_task_id().is_some()).then(|| crate::docs::DOCS[v.doc.min(crate::docs::DOCS.len() - 1)].key.to_string())
             },
+            show_hidden: self.show_hidden,
         }
     }
 
@@ -543,9 +577,13 @@ impl App {
             self.mode = ViewMode::Kanban;
         }
         self.kanban_project = v.project.clone().filter(|p| self.projects.contains(p));
-        if let Some(ph) = v.phase.as_deref().and_then(|w| self.phases.find(w)) {
+        self.show_hidden = v.show_hidden;
+        if v.phase.as_deref() == Some(ORCHESTRATE_KEY) {
+            self.kanban_phase = ORCHESTRATE_KEY.into();
+        } else if let Some(ph) = v.phase.as_deref().and_then(|w| self.phases.find(w)) {
             self.kanban_phase = ph.key.clone();
         }
+        self.fix_board_column();
         // The task may have moved column since: follow it.
         if let Some(i) = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id)) {
             self.select_on_board(i);
@@ -645,13 +683,56 @@ impl App {
         })
     }
 
-    /// Reload the phase list from the db. A focused column that no longer
-    /// exists falls back to the first phase.
+    /// True when the session is a project's orchestrator (Orchestrate column).
+    pub(crate) fn is_lead(&self, s: &Session) -> bool {
+        self.leads.contains_key(&s.id)
+    }
+
+    /// The board's columns, in order: Orchestrate, then the phases shown.
+    pub(crate) fn board_columns(&self) -> Vec<String> {
+        let mut cols = vec![ORCHESTRATE_KEY.to_string()];
+        cols.extend(self.phases.visible(self.show_hidden).into_iter().map(|p| p.key.clone()));
+        cols
+    }
+
+    /// A focused column that is not on the board (deleted or hidden) falls
+    /// back to the last board column.
+    fn fix_board_column(&mut self) {
+        let cols = self.board_columns();
+        if !cols.contains(&self.kanban_phase) {
+            self.kanban_phase = cols.last().cloned().unwrap_or_else(|| ORCHESTRATE_KEY.into());
+        }
+    }
+
+    /// Reload the phase list from the db. A focused column that is no
+    /// longer on the board falls back to the last board column.
     pub(crate) fn reload_phases(&mut self) {
         self.phases = self.db.phases();
-        if self.phases.get(&self.kanban_phase).is_none() {
-            self.kanban_phase = self.phases.first().key.clone();
-        }
+        self.fix_board_column();
+    }
+
+    /// `H` or a click on a hidden-column chip: show or hide hidden phases.
+    pub(crate) fn toggle_hidden(&mut self) {
+        self.show_hidden = !self.show_hidden;
+        self.fix_board_column();
+        // The main loop's save_view writes it to view.json.
+        self.status_message = if self.show_hidden {
+            "Showing hidden columns".into()
+        } else {
+            let labels: Vec<&str> = self.phases.all().iter().filter(|p| p.hidden).map(|p| p.label.as_str()).collect();
+            format!("Hiding {}", labels.join(", "))
+        };
+    }
+
+    /// The project the board prompt goes to when the classifier cannot
+    /// pick one: the open project tab, else `default`.
+    pub(crate) fn fallback_project(&self) -> String {
+        self.kanban_project.clone().unwrap_or_else(|| "default".into())
+    }
+
+    /// The orchestrator a plain prompt goes to without a classifier.
+    pub(crate) fn lead_target_without_classifier(&self) -> String {
+        self.fallback_project()
     }
 
     /// Selected card index in the focused column.
@@ -674,6 +755,19 @@ impl App {
     /// Indices into `self.sessions` for Kanban items in `phase`
     /// matching the active project filter.
     pub(crate) fn kanban_column_indices(&self, phase: &str) -> Vec<usize> {
+        if phase == ORCHESTRATE_KEY {
+            let projects: Vec<&String> = match &self.kanban_project {
+                Some(p) => vec![p],
+                None => self.projects.iter().collect(),
+            };
+            return projects
+                .into_iter()
+                .filter_map(|p| self.sessions.iter().position(|s| self.leads.get(&s.id) == Some(p)))
+                .collect();
+        }
+        if !self.show_hidden && self.phases.get(phase).is_some_and(|p| p.hidden) {
+            return Vec::new();
+        }
         self.sessions
             .iter()
             .enumerate()
@@ -708,7 +802,15 @@ impl App {
     /// Column and position of session `idx` on the board, if it is a task
     /// shown under the current project filter.
     pub(crate) fn board_position(&self, idx: usize) -> Option<(String, usize)> {
-        let phase = self.phases.column_of(&self.task_of(self.sessions.get(idx)?)?.phase).to_string();
+        let s = self.sessions.get(idx)?;
+        let phase = if self.is_lead(s) {
+            ORCHESTRATE_KEY.to_string()
+        } else {
+            self.phases.column_of(&self.task_of(s)?.phase).to_string()
+        };
+        if !self.board_columns().contains(&phase) {
+            return None;
+        }
         let pos = self.kanban_column_indices(&phase).iter().position(|&i| i == idx)?;
         Some((phase, pos))
     }
@@ -738,6 +840,7 @@ impl App {
         self.tasks = self.db.load_tasks();
         self.members = self.db.load_members();
         self.autopilot = self.db.autopilot_tasks();
+        self.leads = self.db.leads().into_iter().map(|l| (l.session_id, l.project)).collect();
         let Some(id) = selected else { return };
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
         match self.board_position(i) {
@@ -981,10 +1084,11 @@ impl App {
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         self.follow_pending = None;
-        let cur_i = self.phases.index(&self.kanban_phase).unwrap_or(0);
-        let next = (cur_i as isize + delta).clamp(0, self.phases.len() as isize - 1) as usize;
+        let cols = self.board_columns();
+        let cur_i = cols.iter().position(|c| *c == self.kanban_phase).unwrap_or(0);
+        let next = (cur_i as isize + delta).clamp(0, cols.len() as isize - 1) as usize;
         if next != cur_i {
-            self.kanban_phase = self.phases.all()[next].key.clone();
+            self.kanban_phase = cols[next].clone();
             let len = self.kanban_column_indices(&self.kanban_phase).len();
             let sel = if len > 0 { self.col_sel().min(len - 1) } else { 0 };
             let key = self.kanban_phase.clone();
@@ -1016,6 +1120,10 @@ impl App {
             self.status_message = "No task selected to move".into();
             return;
         };
+        if self.is_lead(&self.sessions[idx]) {
+            self.status_message = "The project orchestrator stays in Orchestrate".into();
+            return;
+        }
         let Some(cur) = self.task_of(&self.sessions[idx]).cloned() else { return };
         // A task in an unknown phase sits in the feature column; move from there.
         let col = self.phases.column_of(&cur.phase);
@@ -1042,6 +1150,9 @@ impl App {
         self.select_on_board(idx);
         self.preview_scroll = 0;
         self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), moved.to_label);
+        if !self.show_hidden && self.phases.get(&moved.to).is_some_and(|p| p.hidden) {
+            self.status_message.push_str(" (hidden; H shows it)");
+        }
         if let Some(n) = moved.note {
             self.status_message.push_str(&format!(" — {n}"));
         }
@@ -1109,7 +1220,11 @@ impl App {
     /// `SUBQ_API_KEY` is set, else fall back to the active view's default.
     pub(crate) fn ingest_prompt(&mut self, prompt: &str) {
         let active_proj = self.kanban_project.clone();
-        let fallback_phase = self.kanban_phase.clone();
+        let fallback_phase = if self.kanban_phase == ORCHESTRATE_KEY {
+            self.phases.for_kind(IngestKind::Feature).key.clone()
+        } else {
+            self.kanban_phase.clone()
+        };
         if classify::has_subq_key() {
             let prompt_owned = prompt.to_string();
             let projects = self.projects.clone();
@@ -1132,6 +1247,100 @@ impl App {
             let proj = active_proj.unwrap_or_else(|| "default".to_string());
             let kind = self.phases.typed_kind(&fallback_phase);
             self.route_ingested(prompt, kind, &fallback_phase, &proj, None);
+        }
+    }
+
+    /// `/task [!] [phase] <prompt>`: start a task directly. A first word
+    /// that names a phase puts it there; otherwise the classifier (or the
+    /// focused column) picks, as a plain prompt did before.
+    pub(crate) fn start_task_command(&mut self, text: &str) {
+        let (bang, body) = match text.trim_start().strip_prefix('!') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, text.trim()),
+        };
+        let (first, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
+        let rest = rest.trim();
+        match self.phases.find_word(first).map(|p| p.key.clone()) {
+            Some(phase) if !rest.is_empty() => {
+                let prompt = if bang { format!("!{rest}") } else { rest.to_string() };
+                let project = self.fallback_project();
+                let kind = self.phases.typed_kind(&phase);
+                self.route_ingested(&prompt, kind, &phase, &project, None);
+            }
+            _ => self.ingest_prompt(text),
+        }
+    }
+
+    /// A plain board prompt: the classifier picks the project from the
+    /// text and it goes to that project's orchestrator. Without a key, to
+    /// the open tab's project.
+    pub(crate) fn route_to_lead(&mut self, text: &str) {
+        if !classify::has_subq_key() {
+            self.send_to_lead(self.lead_target_without_classifier(), text.to_string(), "classifier unavailable");
+            return;
+        }
+        let projects = self.projects.clone();
+        let hints = classify::repo_hints(&self.db);
+        let tx = self.lead_route_tx.clone();
+        let text = text.to_string();
+        self.clear_input();
+        self.status_message = "Classifying…".into();
+        std::thread::spawn(move || {
+            let result = classify::classify_project(&text, &projects, &hints);
+            let _ = tx.send(LeadRoute { text, result });
+        });
+    }
+
+    pub(crate) fn poll_lead_routes(&mut self) {
+        while let Ok(r) = self.lead_route_rx.try_recv() {
+            match r.result {
+                Ok(p) => {
+                    let note = format!("Snap → {p}");
+                    self.send_to_lead(p, r.text, &note);
+                }
+                Err(_) => self.send_to_lead(self.fallback_project(), r.text, "classifier unavailable"),
+            }
+        }
+    }
+
+    /// Send `text` to `project`'s orchestrator on a worker thread, starting
+    /// it when it has none.
+    pub(crate) fn send_to_lead(&mut self, project: String, text: String, note: &str) {
+        let fallback = self.repo.as_ref().map(|r| r.root.clone()).unwrap_or_else(|| self.launch_dir.clone());
+        let tx = self.lead_tx.clone();
+        let note = note.to_string();
+        self.clear_input();
+        self.status_message = format!("{note} · sending to the {project} orchestrator…");
+        std::thread::spawn(move || {
+            let mut db = Db::open_default();
+            let result = crate::lead::ensure(&mut db, &project, &fallback, &text);
+            let _ = tx.send(LeadDone { project, note, result });
+        });
+    }
+
+    pub(crate) fn poll_leads(&mut self) {
+        while let Ok(done) = self.lead_rx.try_recv() {
+            let p = &done.project;
+            match done.result {
+                Ok((s, new)) => {
+                    self.status_message = if new {
+                        format!("{} · started the {p} orchestrator", done.note)
+                    } else {
+                        format!("{} · sent to the {p} orchestrator", done.note)
+                    };
+                    let id = s.id.clone();
+                    if !self.sessions.iter().any(|x| x.id == id) {
+                        self.sessions.push(s);
+                    }
+                    self.projects = self.db.list_projects();
+                    self.reload_tasks();
+                    self.activity_scanned = None;
+                    if let Some(i) = self.sessions.iter().position(|x| x.id == id) {
+                        self.select_on_board(i);
+                    }
+                }
+                Err(e) => self.status_message = format!("Could not reach the {p} orchestrator: {e}"),
+            }
         }
     }
 
@@ -1690,7 +1899,10 @@ impl App {
             }
         };
         let mut pinned: Vec<RowRef> = (0..self.sessions.len())
-            .filter(|&i| !self.is_task(&self.sessions[i]) && self.session_pinned(&self.sessions[i]) && !self.done_worker(i))
+            .filter(|&i| {
+                let s = &self.sessions[i];
+                !self.is_task(s) && !self.is_lead(s) && self.session_pinned(s) && !self.done_worker(i)
+            })
             .map(RowRef::Session)
             .collect();
         pinned.extend(
@@ -1700,7 +1912,10 @@ impl App {
         group(
             GroupKey::Sessions,
             (0..self.sessions.len())
-                .filter(|&i| !self.is_task(&self.sessions[i]) && !self.session_pinned(&self.sessions[i]) && !self.done_worker(i))
+                .filter(|&i| {
+                    let s = &self.sessions[i];
+                    !self.is_task(s) && !self.is_lead(s) && !self.session_pinned(s) && !self.done_worker(i)
+                })
                 .map(RowRef::Session)
                 .collect(),
         );
@@ -1875,6 +2090,8 @@ impl App {
     pub(crate) fn refresh_activity(&mut self) {
         self.poll_side_answer();
         self.poll_spawns();
+        self.poll_lead_routes();
+        self.poll_leads();
         self.poll_sent();
         self.poll_pulled();
         self.finish_switches();
@@ -1893,6 +2110,13 @@ impl App {
             return;
         }
         self.activity_scanned = Some(Instant::now());
+        self.needs_rohan = self
+            .tasks
+            .values()
+            .filter(|t| !self.phases.is_last(&t.phase))
+            .filter(|t| crate::lead::needs_rohan_in(&self.tasks_dir.join(&t.id), &self.phases, t))
+            .map(|t| t.id.clone())
+            .collect();
         // Codex sessions orchestra started: record their thread id once
         // Codex has picked it, so the list and restarts match by id.
         for s in self.sessions.iter_mut().filter(|s| s.backend == Backend::Codex && s.external_id.is_none()) {
@@ -2050,8 +2274,11 @@ impl App {
                     None => "Select a session to switch first".to_string(),
                 };
             }
+            command::DispatchCommand::Task { text } => {
+                self.start_task_command(&text);
+            }
             command::DispatchCommand::PlainPrompt { text } => {
-                self.ingest_prompt(&text);
+                self.route_to_lead(&text);
             }
         }
     }
@@ -3910,8 +4137,105 @@ mod tests {
     }
 
     #[test]
+    fn done_is_hidden_until_toggled() {
+        let (mut app, ids) = board_app();
+        app.db.move_phase(&ids[0], "plan", "done", None).unwrap();
+        app.reload_tasks();
+        assert_eq!(
+            app.board_columns(),
+            vec!["orchestrate", "investigate", "plan", "implementation", "testing", "review"]
+        );
+        assert!(app.kanban_column_indices("done").is_empty());
+        assert_eq!(app.board_position(0), None);
+        app.toggle_hidden();
+        assert!(app.show_hidden);
+        assert_eq!(app.status_message, "Showing hidden columns");
+        assert_eq!(app.kanban_column_indices("done"), vec![0]);
+        assert_eq!(app.board_columns().len(), 7);
+        app.kanban_phase = "done".into();
+        app.toggle_hidden();
+        assert_eq!(app.status_message, "Hiding Done");
+        assert_eq!(app.kanban_phase, "review", "a hidden focused column falls back to the last board column");
+    }
+
+    #[test]
+    fn move_into_hidden_column_says_so() {
+        let (mut app, ids) = board_app();
+        app.db.move_phase(&ids[1], "plan", "review", None).unwrap();
+        app.reload_tasks();
+        let b = app.sessions.iter().position(|s| s.name == "b").unwrap();
+        app.select_on_board(b);
+        app.kanban_move_task_phase(1);
+        assert_eq!(app.db.task(&ids[1]).unwrap().phase, "done");
+        assert!(app.status_message.contains("to Done (hidden; H shows it)"), "{}", app.status_message);
+    }
+
+    /// Add a project orchestrator session for `project` to `app`.
+    fn add_lead(app: &mut App, project: &str) -> usize {
+        let s = session(&format!("lead-{project}"), SessionState::Idle);
+        app.db.set_lead(project, &s.id, "/tmp").unwrap();
+        app.sessions.push(s);
+        app.projects = app.db.list_projects();
+        app.reload_tasks();
+        app.sessions.len() - 1
+    }
+
+    #[test]
+    fn orchestrate_column_holds_leads() {
+        let (mut app, _) = board_app();
+        let o = add_lead(&mut app, "orchestra");
+        let g = add_lead(&mut app, "gpu");
+        assert!(app.is_lead(&app.sessions[o]));
+        app.kanban_project = Some("orchestra".into());
+        assert_eq!(app.kanban_column_indices(ORCHESTRATE_KEY), vec![o]);
+        app.kanban_project = None;
+        // In All: one per project, in project-list order (default, gpu, orchestra).
+        assert_eq!(app.kanban_column_indices(ORCHESTRATE_KEY), vec![g, o]);
+        app.select_on_board(o);
+        assert_eq!(app.kanban_phase, ORCHESTRATE_KEY);
+        assert_eq!(app.kanban_selected(), Some(o));
+        app.kanban_move_task_phase(1);
+        assert_eq!(app.status_message, "The project orchestrator stays in Orchestrate");
+        app.kanban_project = Some("default".into());
+        assert!(app.kanban_column_indices(ORCHESTRATE_KEY).is_empty());
+    }
+
+    #[test]
+    fn leads_are_not_in_sessions_list() {
+        let (mut app, _) = board_app();
+        let o = add_lead(&mut app, "orchestra");
+        let plain = session("plain", SessionState::Idle);
+        app.sessions.push(plain);
+        let rows = app.rows();
+        assert!(rows.contains(&RowRef::Session(app.sessions.len() - 1)));
+        assert!(!rows.contains(&RowRef::Session(o)));
+    }
+
+    #[test]
+    fn plain_prompt_without_key_goes_to_open_tab_project() {
+        let (mut app, _) = board_app();
+        app.kanban_project = Some("orchestra".into());
+        assert_eq!(app.lead_target_without_classifier(), "orchestra");
+        app.kanban_project = None;
+        assert_eq!(app.lead_target_without_classifier(), "default");
+    }
+
+    #[test]
+    fn move_col_starts_at_orchestrate() {
+        let (mut app, _) = board_app();
+        app.kanban_move_col(-10);
+        assert_eq!(app.kanban_phase, ORCHESTRATE_KEY);
+        app.kanban_move_col(10);
+        assert_eq!(app.kanban_phase, "review");
+        app.toggle_hidden();
+        app.kanban_move_col(10);
+        assert_eq!(app.kanban_phase, "done");
+    }
+
+    #[test]
     fn view_state_roundtrip_agent_and_doc() {
         let (mut app, _) = task_with_workers();
+        app.show_hidden = true;
         app.cycle_agent(1);
         assert_eq!(app.rhs_session().map(|i| app.sessions[i].name.clone()).as_deref(), Some("i"));
         app.select_doc(2);
@@ -3925,6 +4249,7 @@ mod tests {
         fresh.tasks_dir = app.tasks_dir.clone();
         fresh.restore_view(&v);
         assert_eq!(fresh.rhs_view(), want);
+        assert!(v.show_hidden && fresh.show_hidden);
     }
 
     #[test]

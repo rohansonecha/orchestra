@@ -68,8 +68,39 @@ pub fn has_subq_key() -> bool {
     std::env::var("SUBQ_API_KEY").is_ok_and(|k| !k.trim().is_empty())
 }
 
-/// Build the SubQ System One request payload.
-pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&str>, phases: &Phases) -> Value {
+/// The `project` question: one choice per project. `repo_hints` are
+/// (project, repo dir) pairs that name each project's repo in its choice.
+fn project_question(projects: &[String], repo_hints: &[(String, String)]) -> Value {
+    let mut crit = Map::new();
+    for p in projects {
+        if p == "default" {
+            crit.insert(p.clone(), json!("General or does not clearly match another named project"));
+        } else if let Some((_, dir)) = repo_hints.iter().find(|(hp, _)| hp == p) {
+            crit.insert(p.clone(), json!(format!("Relates to project '{p}' (repo {dir})")));
+        } else {
+            crit.insert(p.clone(), json!(format!("Relates to project '{p}'")));
+        }
+    }
+    json!({
+        "type": "choice",
+        "instructions": "Which project does this prompt belong to?",
+        "criteria": crit
+    })
+}
+
+fn model() -> String {
+    std::env::var("SUBQ_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
+
+/// Build the SubQ System One request payload. The `project` question is
+/// asked when `ask_project` and there is more than one project.
+pub fn build_request(
+    prompt: &str,
+    projects: &[String],
+    phases: &Phases,
+    ask_project: bool,
+    repo_hints: &[(String, String)],
+) -> Value {
     let mut questions = Map::new();
     questions.insert(
         "kind".into(),
@@ -100,33 +131,62 @@ pub fn build_request(prompt: &str, projects: &[String], active_project: Option<&
         );
     }
 
-    // Only ask Snap to pick a project when the user is viewing "All" and
-    // has multiple projects to choose from.
-    if active_project.is_none() && projects.len() > 1 {
-        let mut crit = Map::new();
-        for p in projects {
-            if p == "default" {
-                crit.insert(p.clone(), json!("General or does not clearly match another named project"));
-            } else {
-                crit.insert(p.clone(), json!(format!("Relates to project '{p}'")));
-            }
-        }
-        questions.insert(
-            "project".into(),
-            json!({
-                "type": "choice",
-                "instructions": "Which project does this prompt belong to?",
-                "criteria": crit
-            }),
-        );
+    if ask_project && projects.len() > 1 {
+        questions.insert("project".into(), project_question(projects, repo_hints));
     }
 
-    let model = std::env::var("SUBQ_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| DEFAULT_MODEL.to_string());
     json!({
-        "model": model,
+        "model": model(),
         "state": prompt,
         "questions": questions,
     })
+}
+
+/// The payload that asks only which project `prompt` belongs to.
+pub fn build_project_request(prompt: &str, projects: &[String], repo_hints: &[(String, String)]) -> Value {
+    let mut questions = Map::new();
+    questions.insert("project".into(), project_question(projects, repo_hints));
+    json!({
+        "model": model(),
+        "state": prompt,
+        "questions": questions,
+    })
+}
+
+/// The project a project-only response picked, when confident and known.
+pub fn parse_project_response(body: &str, projects: &[String]) -> Result<String, String> {
+    let v: Value = serde_json::from_str(body).map_err(|e| format!("bad JSON from SubQ: {e}"))?;
+    if let Some(detail) = v.get("detail") {
+        let msg = detail.get("message").and_then(Value::as_str).unwrap_or("API error");
+        return Err(format!("SubQ error: {msg}"));
+    }
+    let a = v.get("answers").and_then(|a| a.get("project")).ok_or("missing project answer")?;
+    let conf = a.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+    let choice = a.get("choice").and_then(Value::as_str).ok_or("missing project.choice")?;
+    if conf < 0.55 {
+        return Err(format!("unsure of the project ({choice}, {conf:.2})"));
+    }
+    projects.iter().find(|p| p.as_str() == choice).cloned().ok_or_else(|| format!("unknown project '{choice}'"))
+}
+
+/// Which of `projects` `prompt` belongs to, for the board prompt and the
+/// phone composer. One project needs no call. Errors when the key is
+/// missing, the call fails or the answer is unsure.
+pub fn classify_project(prompt: &str, projects: &[String], repo_hints: &[(String, String)]) -> Result<String, String> {
+    if projects.len() <= 1 {
+        return Ok(projects.first().cloned().unwrap_or_else(|| "default".into()));
+    }
+    let body = post(&build_project_request(prompt, projects, repo_hints))?;
+    parse_project_response(&body, projects)
+}
+
+/// (project, repo dir with `~`) for every project whose orchestrator repo is
+/// known (lead::known_repo).
+pub fn repo_hints(db: &crate::db::Db) -> Vec<(String, String)> {
+    db.list_projects()
+        .into_iter()
+        .filter_map(|p| crate::lead::known_repo(db, &p).map(|r| (p, crate::app::tilde(&r))))
+        .collect()
 }
 
 /// Parse a SubQ System One JSON response into a `Classification`.
@@ -192,13 +252,19 @@ pub fn classify_prompt(
     fallback_phase: &str,
     phases: &Phases,
 ) -> Result<Classification, String> {
+    let payload = build_request(prompt, projects, phases, active_project.is_none(), &[]);
+    let text = post(&payload)?;
+    parse_response(&text, active_project, fallback_phase, phases)
+}
+
+/// POST `payload` to SubQ System One; returns the response body.
+fn post(payload: &Value) -> Result<String, String> {
     let key = std::env::var("SUBQ_API_KEY").map_err(|_| "SUBQ_API_KEY not set".to_string())?;
     let key = key.trim();
     if key.is_empty() {
         return Err("SUBQ_API_KEY is empty".into());
     }
-    let payload = build_request(prompt, projects, active_project, phases);
-    let body_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
 
     let mut child = Command::new("curl")
         .args([
@@ -229,8 +295,7 @@ pub fn classify_prompt(
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("SubQ request failed: {}", err.trim()));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_response(&text, active_project, fallback_phase, phases)
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 /// Ask Claude Haiku for a 2–4 word title for `prompt` (run on a worker thread).
@@ -340,11 +405,45 @@ mod tests {
 
     #[test]
     fn build_request_lists_hinted_phases() {
-        let v = build_request("x", &[], None, &Phases::seed());
+        let v = build_request("x", &[], &Phases::seed(), true, &[]);
         let mut keys: Vec<&String> = v["questions"]["phase"]["criteria"].as_object().unwrap().keys().collect();
         keys.sort();
         assert_eq!(keys, vec!["implementation", "plan", "review", "testing"]);
         assert!(v["questions"]["phase"]["criteria"]["plan"].as_str().unwrap().starts_with("Needs design"));
+    }
+
+    fn projects() -> Vec<String> {
+        vec!["default".into(), "orchestra".into(), "gpu".into()]
+    }
+
+    #[test]
+    fn project_question_always_asked_for_leads() {
+        let s = Phases::seed();
+        assert!(build_request("x", &projects(), &s, true, &[]).get("questions").unwrap().get("project").is_some());
+        assert!(build_request("x", &projects(), &s, false, &[]).get("questions").unwrap().get("project").is_none());
+        assert!(build_request("x", &projects()[..1], &s, true, &[]).get("questions").unwrap().get("project").is_none());
+        let only = build_project_request("x", &projects(), &[]);
+        let q = only["questions"].as_object().unwrap();
+        assert_eq!(q.keys().collect::<Vec<_>>(), vec!["project"]);
+    }
+
+    #[test]
+    fn project_criteria_name_the_repo() {
+        let hints = vec![("orchestra".to_string(), "~/orchestra".to_string())];
+        let v = build_project_request("x", &projects(), &hints);
+        let c = &v["questions"]["project"]["criteria"];
+        assert_eq!(c["orchestra"], "Relates to project 'orchestra' (repo ~/orchestra)");
+        assert_eq!(c["gpu"], "Relates to project 'gpu'");
+        assert!(c["default"].as_str().unwrap().starts_with("General"));
+    }
+
+    #[test]
+    fn parses_project_answer() {
+        let body = |c: &str, conf: f64| format!(r#"{{"answers": {{"project": {{"choice": "{c}", "confidence": {conf}}}}}}}"#);
+        assert_eq!(parse_project_response(&body("gpu", 0.9), &projects()).unwrap(), "gpu");
+        assert!(parse_project_response(&body("gpu", 0.3), &projects()).unwrap_err().contains("unsure"));
+        assert!(parse_project_response(&body("nope", 0.9), &projects()).unwrap_err().contains("unknown project"));
+        assert_eq!(classify_project("x", &["solo".to_string()], &[]).unwrap(), "solo");
     }
 
     #[test]

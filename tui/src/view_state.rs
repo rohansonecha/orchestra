@@ -35,6 +35,9 @@ pub struct ViewState {
     /// Key of the document open in the task's document viewer; None when closed.
     #[serde(default)]
     pub doc: Option<String>,
+    /// Hidden columns (such as Done) are shown on the board.
+    #[serde(default)]
+    pub show_hidden: bool,
 }
 
 pub fn file() -> std::path::PathBuf {
@@ -72,6 +75,7 @@ mod tests {
             focus: Some("t1".into()),
             tab: Some("session:s1".into()),
             doc: Some("plan".into()),
+            show_hidden: true,
         };
         save_to(&f, &v);
         assert_eq!(load_from(&f), v);

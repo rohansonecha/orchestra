@@ -128,8 +128,8 @@ fn current_doc_status_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> Opti
     docs::read_status(&dir.join(docs::spec(key)?.file))
 }
 
-#[cfg(test)]
-fn needs_rohan_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> bool {
+/// `needs_rohan` for documents in `dir` (the task's document directory).
+pub(crate) fn needs_rohan_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> bool {
     current_doc_status_in(dir, phases, task).is_some_and(|s| s.waiting_for == "rohan")
 }
 
@@ -155,6 +155,7 @@ pub fn status_text(db: &Db, project: &str) -> String {
     let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().filter(|t| t.project == project).collect();
     tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
     let last = phases.all().last().map(|p| p.key.clone()).unwrap_or_default();
+    let by_lead: Vec<String> = lead.as_ref().map(|l| db.tasks_spawned_from(&l.session_id)).unwrap_or_default();
     let (done, open): (Vec<&TaskRecord>, Vec<&TaskRecord>) = tasks.iter().partition(|t| t.phase == last);
     if open.is_empty() {
         out.push_str("No open tasks.\n");
@@ -172,10 +173,7 @@ pub fn status_text(db: &Db, project: &str) -> String {
             _ => "stopped",
         };
         let waiting = current_doc_status(&phases, t).map(|s| s.waiting_for).unwrap_or_else(|| "-".into());
-        let star = match (&t.spawned_from, &lead) {
-            (Some(f), Some(l)) if *f == l.session_id => "*",
-            _ => "",
-        };
+        let star = if by_lead.contains(&t.id) { "*" } else { "" };
         let title = orch.map(|s| s.display_title()).unwrap_or_else(|| short(&t.id));
         out.push_str(&format!(
             "{}  {:<12} {:<11} {:<8} {:<14} {star}{title}\n",

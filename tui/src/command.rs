@@ -42,6 +42,9 @@ pub enum DispatchCommand {
     /// A session command (/code-review, /simplify, /loop, /btw, ...): see
     /// commands.rs. `args` is everything after the command word.
     Session { name: String, args: String },
+    /// `/task [!] [phase] <prompt>` — start a task directly instead of
+    /// telling a project orchestrator.
+    Task { text: String },
     /// A `/`-prefixed command we don't recognize. The raw text is kept so
     /// the caller can surface "unknown command: /foo".
     Unknown { raw: String },
@@ -92,6 +95,7 @@ pub fn parse(input: &str) -> DispatchCommand {
         | "feature" | "review" | "bug" | "qq" | "suspend" | "spawn" | "subtask" => {
             DispatchCommand::Session { name: cmd.to_string(), args: rest.to_string() }
         }
+        "task" if !rest.is_empty() => DispatchCommand::Task { text: rest.to_string() },
         // No target: open the picker.
         "switch" => DispatchCommand::Switch { target: rest.to_string() },
         _ => DispatchCommand::Unknown { raw: trimmed.to_string() },
@@ -108,6 +112,14 @@ mod tests {
             parse("fix the login bug"),
             DispatchCommand::PlainPrompt { text: "fix the login bug".to_string() }
         );
+    }
+
+    #[test]
+    fn parses_task_command() {
+        assert_eq!(parse("/task plan add a flag"), DispatchCommand::Task { text: "plan add a flag".into() });
+        assert_eq!(parse("/task !fix it"), DispatchCommand::Task { text: "!fix it".into() });
+        assert_eq!(parse("/task"), DispatchCommand::Unknown { raw: "/task".into() });
+        assert_eq!(parse("/task   "), DispatchCommand::Unknown { raw: "/task".into() });
     }
 
     #[test]
