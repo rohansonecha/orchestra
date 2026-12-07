@@ -27,10 +27,15 @@ pub struct Phase {
     pub aliases: Vec<String>,
     /// Default agent/model; None = global default.
     pub model: Option<Target>,
+    /// Left off the board unless Rohan shows hidden columns.
+    pub hidden: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Phases(Vec<Phase>);
+
+/// Key of the board's fixed first column (project orchestrators); never a phase.
+pub const ORCHESTRATE_KEY: &str = "orchestrate";
 
 /// The spec a target is stored as: `claude`, `claude:opus`, `pi:<provider>/<model>`.
 pub fn target_spec(t: &Target) -> String {
@@ -58,12 +63,15 @@ fn seed_row(
         hint: hint.into(),
         aliases: aliases.iter().map(|a| a.to_string()).collect(),
         model: None,
+        hidden: false,
     }
 }
 
 impl Phases {
     /// The six phases a new database starts with.
     pub fn seed() -> Phases {
+        let mut done = seed_row("done", "Done", Some(ApprovalPoint::Merge), None, &[], "", &["finished", "merged"]);
+        done.hidden = true;
         Phases(vec![
             seed_row("investigate", "Investigate", None, None, &[IngestKind::Bug, IngestKind::Qq], "", &["investigation", "triage"]),
             seed_row(
@@ -102,7 +110,7 @@ impl Phases {
                 "Reviewing an existing PR, diff, or completed implementation",
                 &["reviewing"],
             ),
-            seed_row("done", "Done", Some(ApprovalPoint::Merge), None, &[], "", &["finished", "merged"]),
+            done,
         ])
     }
 
@@ -113,6 +121,12 @@ impl Phases {
 
     pub fn all(&self) -> &[Phase] {
         &self.0
+    }
+
+    /// The phases the board shows: every phase when `show_hidden`, else
+    /// those not hidden.
+    pub fn visible(&self, show_hidden: bool) -> Vec<&Phase> {
+        self.0.iter().filter(|p| show_hidden || !p.hidden).collect()
     }
 
     pub fn len(&self) -> usize {
@@ -304,6 +318,9 @@ fn check_name(phases: &Phases, own_key: Option<&str>, word: &str) -> Result<(), 
     if w.is_empty() {
         return Err("a phase name cannot be empty".into());
     }
+    if w == ORCHESTRATE_KEY {
+        return Err("\"orchestrate\" names the board's Orchestrate column".into());
+    }
     for p in phases.all() {
         if Some(p.key.as_str()) == own_key {
             continue;
@@ -334,11 +351,12 @@ Edit the Kanban board's phases. <phase> is a key, label or alias.
   rename <phase> <label…>                  change the label; the key stays
   move <phase> --after <phase> | --before <phase> | --first
   set <phase> <attribute> <value…>         attribute: label, approval, worker,
-                                           intake, hint, aliases, model
+                                           intake, hint, aliases, model, hidden
   delete <phase>                           refused while any task is in it
 
   <kinds> is a comma list of feature, bug, review, qq, or none.
-  model takes a target such as claude:opus or pi:<provider>/<model>, or none.";
+  model takes a target such as claude:opus or pi:<provider>/<model>, or none.
+  hidden takes yes or no; a hidden phase is left off the board until shown.";
 
 /// Positional words, and each `--flag` with the words after it up to the
 /// next flag (joined by one space).
@@ -432,14 +450,14 @@ fn dash(s: &str) -> &str {
 fn list_text(db: &Db, phases: &Phases) -> String {
     let counts = db.phase_task_counts();
     let mut out = format!(
-        "{:<3}{:<16}{:<18}{:<10}{:<13}{:<15}{:<12}{:<7}{:<24}{}\n",
-        "#", "key", "label", "to enter", "worker", "intake", "classifier", "tasks", "model", "aliases"
+        "{:<3}{:<16}{:<18}{:<10}{:<13}{:<15}{:<12}{:<7}{:<8}{:<24}{}\n",
+        "#", "key", "label", "to enter", "worker", "intake", "classifier", "tasks", "hidden", "model", "aliases"
     );
     for (i, p) in phases.all().iter().enumerate() {
         let intake = p.intake.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
         let model = p.model.as_ref().map(target_spec).unwrap_or_default();
         let line = format!(
-            "{:<3}{:<16}{:<18}{:<10}{:<13}{:<15}{:<12}{:<7}{:<24}{}",
+            "{:<3}{:<16}{:<18}{:<10}{:<13}{:<15}{:<12}{:<7}{:<8}{:<24}{}",
             i + 1,
             p.key,
             p.label,
@@ -448,6 +466,7 @@ fn list_text(db: &Db, phases: &Phases) -> String {
             dash(&intake),
             if p.hint.is_empty() { "-" } else { "yes" },
             counts.get(&p.key).copied().unwrap_or(0),
+            if p.hidden { "yes" } else { "-" },
             dash(&model),
             dash(&p.aliases.join(",")),
         );
@@ -497,6 +516,7 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
                 hint: flags.get("--hint").cloned().filter(|h| h != "none").unwrap_or_default(),
                 aliases: Vec::new(),
                 model: None,
+                hidden: false,
             };
             db.insert_phase(&p, index).map_err(db_err)?;
             Ok(format!("Added phase {key} ({label}) at position {}.\n", index + 1))
@@ -567,9 +587,16 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
                     p.aliases = aliases;
                 }
                 "model" => p.model = parse_model(&v)?,
+                "hidden" => {
+                    p.hidden = match v.trim().to_ascii_lowercase().as_str() {
+                        "yes" | "true" | "on" => true,
+                        "no" | "false" | "off" => false,
+                        _ => return Err("hidden takes yes or no".into()),
+                    }
+                }
                 other => {
                     return Err(format!(
-                        "unknown attribute: {other}; use label, approval, worker, intake, hint, aliases or model"
+                        "unknown attribute: {other}; use label, approval, worker, intake, hint, aliases, model or hidden"
                     ))
                 }
             }
@@ -628,6 +655,8 @@ mod tests {
         assert!(s.get("implementation").unwrap().intake.is_empty());
         assert_eq!(s.get("done").unwrap().aliases, vec!["finished", "merged"]);
         assert!(s.all().iter().all(|p| p.model.is_none()));
+        let hidden: Vec<&str> = s.all().iter().filter(|p| p.hidden).map(|p| p.key.as_str()).collect();
+        assert_eq!(hidden, vec!["done"]);
         assert_eq!(s.first().key, "investigate");
         assert_eq!(Phases::new(Vec::new()), s);
         assert!(s.is_last("done") && !s.is_last("review"));
@@ -780,6 +809,38 @@ mod tests {
         let impl_line = out.lines().find(|l| l.contains("implementation")).unwrap();
         assert!(impl_line.contains("Implementation") && impl_line.contains(" plan ") && impl_line.contains("implementer"), "{impl_line}");
         assert!(out.lines().next().unwrap().starts_with("#"));
+        assert!(out.lines().next().unwrap().contains("hidden"));
+        let col = out.lines().next().unwrap().find("hidden").unwrap();
+        let done_line = out.lines().find(|l| l.contains("Done")).unwrap();
+        assert_eq!(&done_line[col..col + 3], "yes", "{done_line}");
+        assert_eq!(&impl_line[col..col + 1], "-", "{impl_line}");
+    }
+
+    #[test]
+    fn set_hidden_and_visible() {
+        let db = Db::open_in_memory().unwrap();
+        assert_eq!(db.phases().visible(false).len(), 5);
+        assert_eq!(db.phases().visible(true).len(), 6);
+        assert_eq!(exec(&db, &args(&["set", "done", "hidden", "no"])).unwrap(), "Set hidden of done to no.\n");
+        assert_eq!(db.phases().visible(false).len(), 6);
+        exec(&db, &args(&["set", "done", "hidden", "yes"])).unwrap();
+        assert_eq!(db.phases().visible(false).len(), 5);
+        assert!(exec(&db, &args(&["set", "done", "hidden", "maybe"])).unwrap_err().contains("hidden takes yes or no"));
+    }
+
+    #[test]
+    fn orchestrate_is_reserved() {
+        let db = Db::open_in_memory().unwrap();
+        for a in [
+            &["add", "orchestrate", "X"][..],
+            &["add", "qa", "Orchestrate"],
+            &["rename", "plan", "orchestrate"],
+            &["set", "plan", "aliases", "orchestrate"],
+            &["set", "plan", "label", "Orchestrate"],
+        ] {
+            let e = exec(&db, &args(a)).unwrap_err();
+            assert!(e.contains("names the board's Orchestrate column"), "{a:?}: {e}");
+        }
     }
 
     #[test]

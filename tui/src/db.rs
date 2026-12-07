@@ -20,7 +20,8 @@ use crate::task::{ApprovalPoint, Role};
 /// Current database layout. Version 1 keyed tasks by session id; version 2
 /// gives each task its own id and records each session's role in it.
 /// Version 3 adds the `phases` table.
-pub const SCHEMA_VERSION: i64 = 3;
+/// Version 4 adds `phases.hidden` and `project_leads`.
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Version 3: the Kanban phases, in order. Empty text = none.
 const PHASES_TABLE: &str = "
@@ -33,9 +34,14 @@ CREATE TABLE IF NOT EXISTS phases (
     intake   TEXT NOT NULL DEFAULT '',
     hint     TEXT NOT NULL DEFAULT '',
     aliases  TEXT NOT NULL DEFAULT '',
-    model    TEXT
+    model    TEXT,
+    hidden   INTEGER NOT NULL DEFAULT 0
 );
 ";
+
+/// Version 4: each project's orchestrator ("lead") session and the repo it
+/// starts in.
+const LEADS_TABLE: &str = "CREATE TABLE IF NOT EXISTS project_leads (project TEXT PRIMARY KEY, session_id TEXT NOT NULL, repo TEXT NOT NULL, created_at INTEGER NOT NULL);";
 
 /// Version 2 task tables. Every statement is idempotent.
 const V2_TABLES: &str = "
@@ -302,8 +308,8 @@ fn migrate_v2(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(PHASES_TABLE)?;
     for (i, p) in Phases::seed().all().iter().enumerate() {
         tx.execute(
-            "INSERT OR IGNORE INTO phases (key, label, position, approval, worker, intake, hint, aliases, model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT OR IGNORE INTO phases (key, label, position, approval, worker, intake, hint, aliases, model, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 p.key,
                 p.label,
@@ -314,6 +320,7 @@ fn migrate_v2(tx: &Transaction) -> rusqlite::Result<()> {
                 p.hint,
                 p.aliases.join(","),
                 p.model.as_ref().map(target_spec),
+                p.hidden as i64,
             ],
         )?;
     }
@@ -322,6 +329,16 @@ fn migrate_v2(tx: &Transaction) -> rusqlite::Result<()> {
              WHERE key IN (SELECT phase FROM phase_defaults);
          UPDATE tasks SET phase = 'plan' WHERE phase NOT IN (SELECT key FROM phases);",
     )
+}
+
+/// Version 3 → 4: add `phases.hidden` and hide Done.
+fn migrate_v3(tx: &Transaction) -> rusqlite::Result<()> {
+    let has: i64 =
+        tx.query_row("SELECT COUNT(*) FROM pragma_table_info('phases') WHERE name = 'hidden'", [], |r| r.get(0))?;
+    if has == 0 {
+        tx.execute_batch("ALTER TABLE phases ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")?;
+    }
+    tx.execute_batch("UPDATE phases SET hidden = 1 WHERE key = 'done'")
 }
 
 fn phase_from_row(r: &rusqlite::Row) -> rusqlite::Result<Phase> {
@@ -339,7 +356,20 @@ fn phase_from_row(r: &rusqlite::Row) -> rusqlite::Result<Phase> {
         hint: r.get(5)?,
         aliases: aliases.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect(),
         model: model.as_deref().and_then(Target::parse),
+        hidden: r.get::<_, i64>(8)? != 0,
     })
+}
+
+/// A project's orchestrator session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeadRow {
+    pub project: String,
+    pub session_id: String,
+    pub repo: String,
+}
+
+fn lead_from_row(r: &rusqlite::Row) -> rusqlite::Result<LeadRow> {
+    Ok(LeadRow { project: r.get(0)?, session_id: r.get(1)?, repo: r.get(2)? })
 }
 
 pub struct Db {
@@ -399,6 +429,12 @@ impl Db {
                 let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
             }
         }
+        if self.user_version()? == 3 {
+            if let Some(p) = path {
+                let backup = format!("{}.v3-backup", p.display());
+                let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
+            }
+        }
         {
             let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -415,9 +451,13 @@ impl Db {
                 }
                 tx.execute_batch("PRAGMA user_version = 2")?;
             }
-            if version < SCHEMA_VERSION {
+            if version < 3 {
                 migrate_v2(&tx)?;
                 tx.execute_batch("PRAGMA user_version = 3")?;
+            }
+            if version < SCHEMA_VERSION {
+                migrate_v3(&tx)?;
+                tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
             }
             tx.commit()?;
         }
@@ -430,6 +470,7 @@ impl Db {
             self.conn.execute_batch("DROP TABLE cleanups")?;
         }
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
+        self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
         Ok(())
@@ -717,7 +758,7 @@ impl Db {
         let rows = self
             .conn
             .prepare(
-                "SELECT key, label, approval, worker, intake, hint, aliases, model FROM phases ORDER BY position, key",
+                "SELECT key, label, approval, worker, intake, hint, aliases, model, hidden FROM phases ORDER BY position, key",
             )
             .and_then(|mut stmt| stmt.query_map([], phase_from_row).map(|rows| rows.flatten().collect::<Vec<_>>()))
             .unwrap_or_default();
@@ -728,8 +769,8 @@ impl Db {
     pub fn insert_phase(&self, p: &Phase, index: usize) -> rusqlite::Result<()> {
         let mut keys: Vec<String> = self.phases().all().iter().map(|q| q.key.clone()).collect();
         self.conn.execute(
-            "INSERT INTO phases (key, label, position, approval, worker, intake, hint, aliases, model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO phases (key, label, position, approval, worker, intake, hint, aliases, model, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 p.key,
                 p.label,
@@ -740,6 +781,7 @@ impl Db {
                 p.hint,
                 p.aliases.join(","),
                 p.model.as_ref().map(target_spec),
+                p.hidden as i64,
             ],
         )?;
         keys.insert(index.min(keys.len()), p.key.clone());
@@ -749,7 +791,8 @@ impl Db {
     /// Write every attribute of `p` except its key and position.
     pub fn update_phase(&self, p: &Phase) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE phases SET label = ?2, approval = ?3, worker = ?4, intake = ?5, hint = ?6, aliases = ?7, model = ?8
+            "UPDATE phases SET label = ?2, approval = ?3, worker = ?4, intake = ?5, hint = ?6, aliases = ?7, model = ?8,
+                 hidden = ?9
              WHERE key = ?1",
             params![
                 p.key,
@@ -760,6 +803,7 @@ impl Db {
                 p.hint,
                 p.aliases.join(","),
                 p.model.as_ref().map(target_spec),
+                p.hidden as i64,
             ],
         )?;
         Ok(())
@@ -1069,6 +1113,80 @@ impl Db {
         Ok(())
     }
 
+    /// The orchestrator of `project`, if it has one.
+    pub fn lead(&self, project: &str) -> Option<LeadRow> {
+        self.conn
+            .query_row(
+                "SELECT project, session_id, repo FROM project_leads WHERE project = ?1",
+                params![project],
+                lead_from_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Every project orchestrator, by project.
+    pub fn leads(&self) -> Vec<LeadRow> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT project, session_id, repo FROM project_leads ORDER BY project")
+        else {
+            return Vec::new();
+        };
+        stmt.query_map([], lead_from_row).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// The project whose orchestrator is `session_id`.
+    pub fn lead_of_session(&self, session_id: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT project FROM project_leads WHERE session_id = ?1", params![session_id], |r| r.get(0))
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Make `session_id` the orchestrator of `project`, replacing any other.
+    pub fn set_lead(&self, project: &str, session_id: &str, repo: &str) -> rusqlite::Result<()> {
+        let proj = self.ensure_project(project)?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO project_leads (project, session_id, repo, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![proj, session_id, repo, session::unix_now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Change the directory `project`'s orchestrator starts in.
+    pub fn set_lead_repo(&self, project: &str, repo: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE project_leads SET repo = ?2 WHERE project = ?1", params![project, repo])?;
+        Ok(())
+    }
+
+    pub fn delete_lead(&self, project: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM project_leads WHERE project = ?1", params![project])?;
+        Ok(())
+    }
+
+    /// Ids of the tasks spawned from `session_id`.
+    pub fn tasks_spawned_from(&self, session_id: &str) -> Vec<String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT id FROM tasks WHERE spawned_from = ?1 ORDER BY created_at") else {
+            return Vec::new();
+        };
+        stmt.query_map(params![session_id], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+    }
+
+    /// When `task_id` last entered `phase`.
+    pub fn entered_at(&self, task_id: &str, phase: &str) -> Option<u64> {
+        self.conn
+            .query_row(
+                "SELECT created_at FROM phase_transitions WHERE task_id = ?1 AND to_phase = ?2 ORDER BY id DESC LIMIT 1",
+                params![task_id, phase],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|t| t as u64)
+    }
+
     /// A task's phase transitions, oldest first.
     pub fn transitions_for(&self, task_id: &str) -> Vec<PhaseTransition> {
         let Ok(mut stmt) = self.conn.prepare(
@@ -1186,9 +1304,9 @@ mod tests {
     }
 
     #[test]
-    fn fresh_db_is_v3() {
+    fn fresh_db_is_v4() {
         let db = Db::open_in_memory().unwrap();
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 4);
         assert_eq!(db.phases(), Phases::seed());
         assert!(db.has_column("tasks", "id").unwrap());
         assert!(!db.has_column("tasks", "session_id").unwrap());
@@ -1247,7 +1365,7 @@ mod tests {
         assert_eq!(db.task_for_session("s1"), Some((tasks["s1"].clone(), Role::Orchestrator)));
         assert_eq!(db.transitions_for("s1").len(), 2);
         assert!(db.transitions_for("gone").is_empty());
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 4);
         assert!(dir.path().join("orchestra.db.v1-backup").exists());
         drop(db);
 
@@ -1277,8 +1395,9 @@ mod tests {
             .unwrap();
         }
         let db = Db::open(&path).unwrap();
-        assert_eq!(db.user_version().unwrap(), 3);
+        assert_eq!(db.user_version().unwrap(), 4);
         assert_eq!(db.phases().len(), 6);
+        assert!(db.phases().get("done").unwrap().hidden);
         assert_eq!(db.phase_target("plan"), Target::parse("claude:opus"));
         let tasks = db.load_tasks();
         assert_eq!(tasks["t1"].phase, "plan");
@@ -1290,10 +1409,80 @@ mod tests {
         drop(db);
 
         let again = Db::open(&path).unwrap();
-        assert_eq!(again.user_version().unwrap(), 3);
+        assert_eq!(again.user_version().unwrap(), 4);
         assert_eq!(again.load_tasks().len(), 3);
         assert_eq!(again.phases().len(), 6);
         assert_eq!(again.phase_target("plan"), Target::parse("claude:opus"));
+    }
+
+    #[test]
+    fn v3_database_migrates_to_v4() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);").unwrap();
+            conn.execute_batch(V2_TABLES).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE phases (
+                     key TEXT PRIMARY KEY, label TEXT NOT NULL, position INTEGER NOT NULL,
+                     approval TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '',
+                     intake TEXT NOT NULL DEFAULT '', hint TEXT NOT NULL DEFAULT '',
+                     aliases TEXT NOT NULL DEFAULT '', model TEXT);
+                 INSERT INTO phases (key, label, position) VALUES ('plan', 'Plan', 0), ('done', 'Done', 1);
+                 INSERT INTO projects VALUES ('default', 1);
+                 INSERT INTO tasks (id, project, kind, phase, created_at, updated_at) VALUES
+                     ('t1', 'default', 'feature', 'done', 1, 1);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.user_version().unwrap(), 4);
+        assert!(db.phases().get("done").unwrap().hidden);
+        assert!(!db.phases().get("plan").unwrap().hidden);
+        assert_eq!(db.load_tasks().len(), 1);
+        assert!(dir.path().join("orchestra.db.v3-backup").exists());
+        assert!(db.leads().is_empty());
+        drop(db);
+        let again = Db::open(&path).unwrap();
+        assert_eq!(again.user_version().unwrap(), 4);
+        assert!(again.phases().get("done").unwrap().hidden);
+    }
+
+    #[test]
+    fn leads_roundtrip() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.lead("orchestra").is_none());
+        db.set_lead("orchestra", "s1", "/repo").unwrap();
+        db.set_lead("gpu", "s2", "/gpu").unwrap();
+        assert_eq!(
+            db.lead("orchestra"),
+            Some(LeadRow { project: "orchestra".into(), session_id: "s1".into(), repo: "/repo".into() })
+        );
+        assert!(db.list_projects().contains(&"orchestra".to_string()));
+        let projects: Vec<String> = db.leads().into_iter().map(|l| l.project).collect();
+        assert_eq!(projects, vec!["gpu", "orchestra"]);
+        assert_eq!(db.lead_of_session("s2").as_deref(), Some("gpu"));
+        assert!(db.lead_of_session("nope").is_none());
+        db.set_lead_repo("orchestra", "/other").unwrap();
+        assert_eq!(db.lead("orchestra").unwrap().repo, "/other");
+        db.set_lead("orchestra", "s3", "/repo").unwrap();
+        assert_eq!(db.lead("orchestra").unwrap().session_id, "s3");
+        assert!(db.lead_of_session("s1").is_none());
+        db.delete_lead("gpu").unwrap();
+        assert_eq!(db.leads().len(), 1);
+    }
+
+    #[test]
+    fn spawned_from_and_entered_at() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.create_task("a", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        db.set_lineage(&a, None, Some("lead1")).unwrap();
+        assert_eq!(db.tasks_spawned_from("lead1"), vec![a.clone()]);
+        assert!(db.entered_at(&a, "done").is_none());
+        db.move_phase(&a, "plan", "done", None).unwrap();
+        assert!(db.entered_at(&a, "done").is_some());
     }
 
     #[test]
@@ -1302,6 +1491,7 @@ mod tests {
         let mut p = db.phases().get("testing").unwrap().clone();
         p.label = "QA".into();
         p.aliases = vec!["qa-check".into()];
+        p.hidden = true;
         db.update_phase(&p).unwrap();
         assert_eq!(db.phases().get("testing"), Some(&p));
         let keys = ["done", "review", "testing", "implementation", "plan", "investigate"].map(String::from);
