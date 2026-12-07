@@ -70,6 +70,8 @@ Done is hidden: ctrl+o, or a click on the `Done 12 ▸` chip, shows it as the la
 
 A task whose plan or review waits for you shows `?` and counts in its orchestrator card's "need you".
 
+Every project has a card in Orchestrate, even before its orchestrator starts. Such a card says `not started`; select it and press Enter (or click it), and your first message there starts the orchestrator.
+
 #### Using the bottom bar
 
 ```text
