@@ -36,7 +36,7 @@ pub fn known_repo(db: &Db, project: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(row.repo));
     }
     let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().filter(|t| t.project == project).collect();
-    tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     tasks.iter().find_map(|t| {
         db.orchestrator_of(&t.id).and_then(|id| spawn::find_session(&id)).and_then(|s| s.repo_root).map(PathBuf::from)
     })
