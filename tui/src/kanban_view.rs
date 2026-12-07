@@ -179,6 +179,9 @@ pub struct TaskPreview {
     /// The task's mode chip: Some(true) on autopilot, Some(false) in the
     /// loop, None for a session that is not a task.
     pub autopilot: Option<bool>,
+    /// Background work the agent left running after its turn ("2 shells,
+    /// 1 monitor"), shown under the thread while it is not working.
+    pub background: Option<String>,
 }
 
 pub struct KanbanViewModel {
@@ -777,6 +780,11 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
             rendered.push(Line::from(vec![
                 Span::styled(format!(" {frame} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
                 Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(color)),
+            ]));
+        } else if let (Some(bg), false) = (&prev.background, prev.status == Status::Waiting) {
+            rendered.push(Line::from(vec![
+                Span::styled(" ◌ ", Style::default().fg(accent())),
+                Span::styled(fit(&format!("Running in the background: {bg}"), inner_w.saturating_sub(3)), Style::default().fg(grey())),
             ]));
         } else if prev.status == Status::Waiting {
             let label = prev.status_label.as_deref().unwrap_or("Needs input");
@@ -1795,6 +1803,7 @@ mod tests {
                 }),
                 reply_to: "orchestrator".into(),
                 autopilot: Some(false),
+                background: None,
             }),
             preview_scroll: 0,
             rhs_focused: false,

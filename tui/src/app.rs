@@ -123,6 +123,9 @@ pub(crate) struct Activity {
     pub(crate) attached: bool,
     pub(crate) summary: Option<String>,
     pub(crate) last_active: Option<u64>,
+    /// Claude Code: background work left running after its turn, from its
+    /// status bar, e.g. "2 shells, 1 monitor".
+    pub(crate) background: Option<String>,
 }
 
 /// One choice in the agent/model picker.
@@ -1779,6 +1782,7 @@ impl App {
             };
             let working = state == PaneState::Working;
             let waiting = state == PaneState::Waiting;
+            let background = screen.as_deref().and_then(background_work);
             let menu = if waiting { read_menu(&name).and_then(|(_, m)| m) } else { None };
             let (summary, last_active) = match &path {
                 Some(p) => (
@@ -1793,10 +1797,12 @@ impl App {
             };
             let looping = live.contains_key(&commands::loop_tmux_name(&name));
             let attached = live.get(&name).copied().unwrap_or(false);
-            if working || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
+            // Background shells and monitors keep a session from being
+            // suspended as idle; suspending would kill them.
+            if working || background.is_some() || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
                 self.last_used.insert(name.clone(), Instant::now());
             }
-            self.activity.insert(name, Activity { working, waiting, menu, queued, looping, attached, summary, last_active });
+            self.activity.insert(name, Activity { working, waiting, menu, queued, looping, attached, summary, last_active, background });
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
@@ -3418,6 +3424,31 @@ pub(crate) fn menu_has_option(menu: &[String], n: char) -> bool {
     })
 }
 
+/// Background work Claude Code lists in its status bar after a turn, e.g.
+/// "2 shells, 1 monitor" from "⏵⏵ auto mode on · 2 shells, 1 monitor · …".
+/// Only the last 3 non-empty lines (the status bar) are read.
+pub(crate) fn background_work(text: &str) -> Option<String> {
+    const KINDS: [&str; 4] = ["shell", "monitor", "background task", "task"];
+    let tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
+    for line in tail {
+        let mut found: Vec<String> = Vec::new();
+        for part in line.split(['·', ',']) {
+            let p = part.trim();
+            let Some((n, rest)) = p.split_once(' ') else { continue };
+            let Ok(n) = n.parse::<u32>() else { continue };
+            let rest = rest.trim_end_matches(" still running").trim();
+            let kind = KINDS.iter().find(|k| rest == **k || rest.strip_suffix('s') == Some(**k));
+            if let (Some(_), true) = (kind, n > 0) {
+                found.push(format!("{n} {rest}"));
+            }
+        }
+        if !found.is_empty() {
+            return Some(found.join(", "));
+        }
+    }
+    None
+}
+
 /// Claude Code's working line, drawn above its input box while a turn
 /// runs: a spinner glyph, a verb ending in "…", then the elapsed time,
 /// e.g. "✶ Doodling… (2m 43s · ↓ 9.3k tokens)". When the turn ends it
@@ -4092,6 +4123,14 @@ mod pane_state_tests {
     }
 
     #[test]
+    fn background_work_is_read_from_the_status_bar() {
+        let pane = "✻ Crunched for 24s · done 6:29 PM · 2 shells, 1 monitor still running\n───\n❯ \n───\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells, 1 monitor · ⧉ GLM-5.3 on\n";
+        assert_eq!(super::background_work(pane).as_deref(), Some("2 shells, 1 monitor"));
+        assert_eq!(super::background_work("❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n"), None);
+        assert_eq!(super::background_work("I ran 3 shells earlier\nmore\nmore\nmore\n❯ \n  ⏵⏵ auto mode on\n"), None);
+    }
+
+    #[test]
     fn interrupt_hint_is_working() {
         let pane = "Enter to select\n✢ Thinking…\n❯ \n  ⏵⏵ auto mode on · esc to interrupt\n";
         // A long status bar cuts "esc to interrupt" short; the spinner
@@ -4101,6 +4140,10 @@ mod pane_state_tests {
         let done = "✻ Crunched for 2m 14s · done 6:28 PM · 2 shells, 2 monitors still running\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells, 2 monitors · ⧉ GLM-5.3 o\n";
         assert_ne!(classify_pane(done), PaneState::Working);
         assert_ne!(classify_pane("· Use the … (in a list)\n❯ \n"), PaneState::Working);
+        // The verb changes from turn to turn; any word counts.
+        for line in ["✢ Thinking…", "· Crafting… (12s · esc …)", "✳ Clauding… (1m 3s)", "✽ Moseying… (4s · ↑ 1.2k tokens)", "* Spelunking…"] {
+            assert_eq!(classify_pane(&format!("{line}\n\n❯ \n  ⏵⏵ auto mode on · ← 2 agents · PR #1 · esc …\n")), PaneState::Working, "{line}");
+        }
         assert_eq!(classify_pane(pane), PaneState::Working);
     }
 }

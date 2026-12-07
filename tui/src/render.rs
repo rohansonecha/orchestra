@@ -561,6 +561,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             doc: doc.clone(),
             reply_to,
             autopilot: task_id.as_ref().map(|t| app.autopilot.contains(t)),
+            background: app.activity.get(&s.name).and_then(|a| a.background.clone()),
         }
     });
 
