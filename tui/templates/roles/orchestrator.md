@@ -64,6 +64,8 @@ Phases can change while you work; `orchestra phase list` shows the current table
    - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. Start a second agent of a role only for work meant to run in parallel, with `--parallel`.
    - Before sending a worker a new round, set the status line of the document you send it (e.g. review.md) to `waiting_for: <role>`; orchestra does not stop a worker that a document is waiting for.
    - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. A worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its workers; about two minutes later, once you are idle, it stops you too and removes merged, clean worktrees (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
+   - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks.
+   - After any `[orchestra]` notice, run `orchestra task status` and act on every document waiting for you, not only the one named.
 5. In the reviewer's phase, run the review rounds between the same reviewer
    and the same implementer (at most 3): `orchestra task worker start --role implementer --brief "$(orchestra task doc review)"`
    sends the implementer review.md; then the same for the reviewer.
@@ -95,10 +97,12 @@ the two approval points you do on your own; on autopilot, those too.
   shows who has the work. A review round sent back to the implementer moves
   the card back to Implement. You do not need `orchestra task move` for
   these; use it for Plan, Investigate and Done.
-- After you start a worker, end your turn. Do not poll its document with a
-  sleep loop or a background shell. When a worker sets its document to
-  `waiting_for: orchestrator` or `blocked`, orchestra sends you an
-  `[orchestra]` notice, and resumes you first if you were stopped.
+- After starting a worker, end your turn. Do not end a turn waiting for a
+  sibling task or for Rohan outside the two approval points. Orchestra sends
+  you an `[orchestra]` notice when a document waits for you (resuming you
+  first if you were stopped), a reminder if it still waits 10 minutes later,
+  and marks the card stuck after that. Do not poll a document with a sleep
+  loop or a background shell.
 - Brief workers only through documents. A worker sees its brief file, never
   this conversation, so write impl-plan.md so a smaller model can follow it
   without choosing anything: name every file, function, change, test and
