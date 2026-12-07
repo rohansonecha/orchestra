@@ -245,7 +245,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 "id": s.id,
                 "title": s.display_title(),
                 "status": live_status(s, &live),
-                "note": crate::render::lead_note(need, running),
+                "note": crate::render::lead_card_note(need, running, true),
             }))
         })
         .collect();
