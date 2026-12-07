@@ -713,7 +713,7 @@ fn follow_worker(db: &mut Db, task_id: &str, phase: &str, role: Role, who: &Call
 }
 
 /// The task named by `--task`, else the task of this tmux session.
-fn resolve(db: &Db, key: Option<&str>) -> Result<TaskRecord, String> {
+pub(crate) fn resolve(db: &Db, key: Option<&str>) -> Result<TaskRecord, String> {
     match key {
         Some(k) => db
             .find_task(k)

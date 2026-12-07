@@ -37,6 +37,7 @@ mod history;
 mod import;
 mod kanban_view;
 mod keys;
+mod lead;
 mod line_edit;
 mod paths;
 mod phases;
@@ -212,6 +213,14 @@ fn main() -> anyhow::Result<()> {
                 watch::ensure();
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = task::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "project" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = lead::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }

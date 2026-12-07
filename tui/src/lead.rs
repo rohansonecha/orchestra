@@ -1,0 +1,454 @@
+// lead.rs — Project orchestrators ("leads"): one long-lived agent per
+// project that starts tasks, sets their mode and reports to Rohan. Creating,
+// finding and messaging them, and the `orchestra project` CLI.
+
+use std::path::{Path, PathBuf};
+
+use crate::commands;
+use crate::config::Config;
+use crate::db::{Db, Mode, TaskRecord};
+use crate::docs::{self, DocStatus};
+use crate::phases::Phases;
+use crate::repo;
+use crate::session::{self, Session};
+use crate::spawn;
+use crate::switch::Target;
+use crate::task::{self, Role};
+
+/// tmux name of `project`'s orchestrator: `lead-` and the project,
+/// lowercased, with anything but `[a-z0-9-]` replaced by `-`; at most 40
+/// characters.
+pub fn tmux_name(project: &str) -> String {
+    let body: String = project
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' { c } else { '-' })
+        .collect();
+    format!("lead-{body}").chars().take(40).collect()
+}
+
+/// The repo `project`'s orchestrator runs in, when one is known: the stored
+/// lead repo, else the repo of the session of the project's newest task
+/// that has one.
+pub fn known_repo(db: &Db, project: &str) -> Option<PathBuf> {
+    if let Some(row) = db.lead(project).filter(|r| !r.repo.is_empty()) {
+        return Some(PathBuf::from(row.repo));
+    }
+    let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().filter(|t| t.project == project).collect();
+    tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    tasks.iter().find_map(|t| {
+        db.orchestrator_of(&t.id).and_then(|id| spawn::find_session(&id)).and_then(|s| s.repo_root).map(PathBuf::from)
+    })
+}
+
+/// `known_repo`, else `fallback`.
+pub fn repo_for(db: &Db, project: &str, fallback: &Path) -> PathBuf {
+    known_repo(db, project).unwrap_or_else(|| fallback.to_path_buf())
+}
+
+/// `project`'s orchestrator session, if it has one.
+pub fn session(db: &Db, project: &str) -> Option<Session> {
+    db.lead(project).and_then(|row| spawn::find_session(&row.session_id))
+}
+
+/// Send `first_message` to `project`'s orchestrator, resuming it when
+/// stopped and starting it when it has none. Returns its session and
+/// whether it is new.
+pub fn ensure(db: &mut Db, project: &str, fallback_repo: &Path, first_message: &str) -> Result<(Session, bool), String> {
+    if let Some(mut s) = session(db, project) {
+        if !session::tmux_alive(&s.name) {
+            session::resume(&mut s)?;
+        }
+        commands::send_to_session(&s.name, first_message)?;
+        return Ok((s, false));
+    }
+    let project = db.ensure_project(project).map_err(|e| format!("project DB write failed: {e}"))?;
+    let target = db.phase_target("plan").unwrap_or_else(|| {
+        let config = Config::load();
+        Target { backend: config.default_backend, model: config.model_for(config.default_backend) }
+    });
+    let repo = repo_for(db, &project, fallback_repo);
+    let root = repo::detect_for_launch(&repo).map(|r| r.root).unwrap_or(repo);
+    let root = root.to_string_lossy().to_string();
+    // No repo_root or branch: the lead works in the main checkout and
+    // deleting it never removes a worktree.
+    let mut sess = Session::new(tmux_name(&project), first_message.to_string(), root.clone(), target.backend);
+    sess.model = target.model.clone();
+    sess.title = Some(format!("{project} orchestrator"));
+    // The row exists before the agent starts, so its system prompt is the lead's.
+    db.set_lead(&project, &sess.id, &root).map_err(|e| format!("lead DB write failed: {e}"))?;
+    if let Err(e) = session::spawn(&sess) {
+        let _ = db.delete_lead(&project);
+        return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
+    }
+    session::save_session(&sess);
+    Ok((sess, true))
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// What a task orchestrator's `orchestra project notify` types into the lead.
+pub fn notice_text(title: &str, task_id: &str, phase_label: &str, text: &str) -> String {
+    format!("[orchestra] {title} ({}, {phase_label}): {text}", short(task_id))
+}
+
+/// What `orchestra project tell` types into a task's orchestrator.
+pub fn relay_text(project: &str, text: &str) -> String {
+    format!("[orchestra] Rohan, via the {project} project orchestrator: \"{text}\"")
+}
+
+/// What the lead is told when a task of its project reaches the last phase.
+pub fn done_text(title: &str) -> String {
+    format!("[orchestra] {title} reached Done.")
+}
+
+/// The status line of the document a task is on now: review.md from the
+/// reviewer's phase on, else plan.md.
+pub fn current_doc_status(phases: &Phases, task: &TaskRecord) -> Option<DocStatus> {
+    let spec = docs::spec("plan")?;
+    let dir = docs::path(&task.id, spec).parent()?.to_path_buf();
+    current_doc_status_in(&dir, phases, task)
+}
+
+/// True when the task's current document waits for Rohan.
+pub fn needs_rohan(phases: &Phases, task: &TaskRecord) -> bool {
+    current_doc_status(phases, task).is_some_and(|s| s.waiting_for == "rohan")
+}
+
+fn current_doc_status_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> Option<DocStatus> {
+    let at = phases.index(&task.phase);
+    let review_from = phases.for_worker(Role::Reviewer).and_then(|p| phases.index(&p.key));
+    let key = match (at, review_from) {
+        (Some(a), Some(r)) if a >= r => "review",
+        _ => "plan",
+    };
+    docs::read_status(&dir.join(docs::spec(key)?.file))
+}
+
+#[cfg(test)]
+fn needs_rohan_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> bool {
+    current_doc_status_in(dir, phases, task).is_some_and(|s| s.waiting_for == "rohan")
+}
+
+fn task_title(db: &Db, task: &TaskRecord) -> String {
+    db.orchestrator_of(&task.id)
+        .and_then(|id| spawn::find_session(&id))
+        .map(|s| s.display_title())
+        .unwrap_or_else(|| short(&task.id))
+}
+
+/// `orchestra project status`: the project's open tasks, then those that
+/// reached the last phase in the last 7 days.
+pub fn status_text(db: &Db, project: &str) -> String {
+    let phases = db.phases();
+    let lead = db.lead(project);
+    let lead_sess = lead.as_ref().and_then(|r| spawn::find_session(&r.session_id));
+    let mode = match db.project_mode(project) {
+        Mode::Loop => "in the loop",
+        Mode::Autopilot => "autopilot",
+    };
+    let lead_name = lead_sess.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "none".into());
+    let mut out = format!("Project {project} · default mode: {mode} · lead: {lead_name}\n");
+    let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().filter(|t| t.project == project).collect();
+    tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    let last = phases.all().last().map(|p| p.key.clone()).unwrap_or_default();
+    let (done, open): (Vec<&TaskRecord>, Vec<&TaskRecord>) = tasks.iter().partition(|t| t.phase == last);
+    if open.is_empty() {
+        out.push_str("No open tasks.\n");
+    }
+    for t in &open {
+        let orch = db.orchestrator_of(&t.id).and_then(|id| spawn::find_session(&id));
+        let state = match &orch {
+            Some(s) if session::tmux_alive(&s.name) => {
+                if crate::app::pane_working(&s.name) {
+                    "working"
+                } else {
+                    "idle"
+                }
+            }
+            _ => "stopped",
+        };
+        let waiting = current_doc_status(&phases, t).map(|s| s.waiting_for).unwrap_or_else(|| "-".into());
+        let star = match (&t.spawned_from, &lead) {
+            (Some(f), Some(l)) if *f == l.session_id => "*",
+            _ => "",
+        };
+        let title = orch.map(|s| s.display_title()).unwrap_or_else(|| short(&t.id));
+        out.push_str(&format!(
+            "{}  {:<12} {:<11} {:<8} {:<14} {star}{title}\n",
+            short(&t.id),
+            phases.label(&t.phase),
+            db.task_mode(&t.id).mode.label(),
+            state,
+            waiting,
+        ));
+    }
+    let week_ago = session::unix_now().saturating_sub(7 * 24 * 3600);
+    let recent: Vec<&&TaskRecord> =
+        done.iter().filter(|t| db.entered_at(&t.id, &last).is_some_and(|at| at >= week_ago)).collect();
+    if !recent.is_empty() {
+        out.push_str("Done in the last 7 days:\n");
+        for t in recent {
+            out.push_str(&format!("{}  {}\n", short(&t.id), task_title(db, t)));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// `orchestra project`
+// ---------------------------------------------------------------------------
+
+pub const USAGE: &str = "\
+usage: orchestra project <command>
+
+Talk to a project's orchestrator (one long-lived agent per project, shown in
+the board's Orchestrate column).
+
+  status [--project <p>]              the project's open tasks and those done in
+                                      the last 7 days
+  start [--project <p>] [<text…>]     send the text to the project's orchestrator,
+                                      starting it if needed
+  notify <text…>                      (task orchestrators) tell the project's
+                                      orchestrator about this task
+  tell <task> <text…>                 (Rohan or the project orchestrator) pass
+                                      Rohan's words to the task's orchestrator
+  repo <dir> [--project <p>]          the directory the project's orchestrator
+                                      starts in (takes effect at its next start)
+
+  --project defaults to the project of this session (its lead or its task),
+  else default.";
+
+/// A parsed `orchestra project` command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cmd {
+    Status { project: Option<String> },
+    Start { project: Option<String>, text: Option<String> },
+    Notify { text: String },
+    Tell { task: String, text: String },
+    Repo { dir: PathBuf, project: Option<String> },
+}
+
+pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut project = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-h" | "--help" => return Err(USAGE.into()),
+            "--project" => project = Some(it.next().cloned().ok_or("--project needs a value")?),
+            s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
+            s => words.push(s.to_string()),
+        }
+    }
+    let rest = |from: usize| words[from..].join(" ").trim().to_string();
+    let first = words.first().map(String::as_str);
+    match first {
+        None => Err(USAGE.into()),
+        Some("status") if words.len() == 1 => Ok(Cmd::Status { project }),
+        Some("start") => {
+            let t = rest(1);
+            Ok(Cmd::Start { project, text: (!t.is_empty()).then_some(t) })
+        }
+        Some("notify") => {
+            if project.is_some() {
+                return Err("notify tells this task's project; drop --project".into());
+            }
+            let text = rest(1);
+            if text.is_empty() {
+                return Err("notify needs a text".into());
+            }
+            Ok(Cmd::Notify { text })
+        }
+        Some("tell") => {
+            let task = words.get(1).cloned().ok_or("tell needs a task and a text")?;
+            let text = rest(2);
+            if text.is_empty() {
+                return Err("tell needs a task and a text".into());
+            }
+            Ok(Cmd::Tell { task, text })
+        }
+        Some("repo") if words.len() == 2 => Ok(Cmd::Repo { dir: PathBuf::from(&words[1]), project }),
+        Some("repo") => Err("repo needs one directory".into()),
+        _ => Err(format!("unknown command: {}\n\n{USAGE}", words.join(" "))),
+    }
+}
+
+/// The project named by `--project`, else the one this session leads, else
+/// this session's task's project, else `default`.
+fn this_project(db: &Db, flag: Option<String>, current: Option<&Session>) -> String {
+    flag.or_else(|| current.and_then(|s| db.lead_of_session(&s.id)))
+        .or_else(|| current.and_then(|s| db.task_for_session(&s.id)).map(|(t, _)| t.project))
+        .unwrap_or_else(|| "default".into())
+}
+
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let cmd = parse_cli(args)?;
+    let mut db = Db::open_default();
+    let current = spawn::current_session();
+    match cmd {
+        Cmd::Status { project } => {
+            let p = this_project(&db, project, current.as_ref());
+            print!("{}", status_text(&db, &p));
+        }
+        Cmd::Start { project, text } => {
+            let p = this_project(&db, project, current.as_ref());
+            let text = text.unwrap_or_else(|| "Run orchestra project status and wait for Rohan.".into());
+            let cwd = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
+            let (s, new) = ensure(&mut db, &p, &cwd, &text)?;
+            if new {
+                println!("Started the {p} orchestrator ({})", s.name);
+            } else {
+                println!("Sent to the {p} orchestrator ({})", s.name);
+            }
+        }
+        Cmd::Notify { text } => {
+            let (t, _) = current
+                .as_ref()
+                .and_then(|s| db.task_for_session(&s.id))
+                .ok_or("notify runs inside a task's session")?;
+            let p = t.project.clone();
+            let phases = db.phases();
+            let msg = notice_text(&task_title(&db, &t), &t.id, phases.label(&t.phase), &text);
+            match session(&db, &p).filter(|s| session::tmux_alive(&s.name)) {
+                Some(s) => {
+                    commands::send_to_session(&s.name, &msg)?;
+                    println!("Told the {p} orchestrator.");
+                }
+                None => println!("The {p} orchestrator is not running; it will see the task in orchestra project status."),
+            }
+        }
+        Cmd::Tell { task: key, text } => {
+            let t = task::resolve(&db, Some(&key))?;
+            if let Some(s) = &current {
+                if db.lead_of_session(&s.id).as_deref() != Some(t.project.as_str()) {
+                    return Err(format!("only Rohan or the {} project orchestrator can tell a task", t.project));
+                }
+            }
+            let mut orch = db
+                .orchestrator_of(&t.id)
+                .and_then(|id| spawn::find_session(&id))
+                .ok_or("the task has no orchestrator session")?;
+            if orch.remote.is_none() && !session::tmux_alive(&orch.name) {
+                session::resume(&mut orch)?;
+            }
+            commands::send_to_session(&orch.name, &relay_text(&t.project, &text))?;
+            println!("Told the orchestrator of \"{}\".", orch.display_title());
+        }
+        Cmd::Repo { dir, project } => {
+            let p = this_project(&db, project, current.as_ref());
+            let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            if !dir.is_dir() {
+                return Err(format!("{} is not a directory", dir.display()));
+            }
+            let d = dir.to_string_lossy().to_string();
+            let res = if db.lead(&p).is_some() {
+                db.set_lead_repo(&p, &d)
+            } else {
+                // No orchestrator yet: an empty session id names none, and
+                // `ensure` replaces the row when it starts one.
+                db.set_lead(&p, "", &d)
+            };
+            res.map_err(|e| format!("lead DB write failed: {e}"))?;
+            println!("The {p} orchestrator now starts in {d}.");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::classify::IngestKind;
+
+    fn args(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tmux_name_sanitizes() {
+        assert_eq!(tmux_name("GPU Manager"), "lead-gpu-manager");
+        assert_eq!(tmux_name("orchestra"), "lead-orchestra");
+        assert_eq!(tmux_name(&"x".repeat(60)).chars().count(), 40);
+    }
+
+    #[test]
+    fn texts() {
+        assert_eq!(
+            notice_text("Dark theme", "0123456789abcdef", "Plan", "plan ready for approval: /x/plan.md"),
+            "[orchestra] Dark theme (01234567, Plan): plan ready for approval: /x/plan.md"
+        );
+        assert_eq!(
+            relay_text("orchestra", "approve the plan"),
+            "[orchestra] Rohan, via the orchestra project orchestrator: \"approve the plan\""
+        );
+        assert_eq!(done_text("Dark theme"), "[orchestra] Dark theme reached Done.");
+    }
+
+    #[test]
+    fn current_doc_is_review_from_review_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let phases = Phases::seed();
+        let mut db = Db::open_in_memory().unwrap();
+        let mut t = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
+        std::fs::write(dir.path().join("plan.md"), "> status: ready; waiting_for: rohan; round: 1\n\n# P\n").unwrap();
+        assert!(needs_rohan_in(dir.path(), &phases, &t));
+        t.phase = "review".into();
+        assert!(!needs_rohan_in(dir.path(), &phases, &t), "review.md is missing");
+        std::fs::write(dir.path().join("review.md"), "> status: in_progress; waiting_for: reviewer; round: 1\n").unwrap();
+        assert!(!needs_rohan_in(dir.path(), &phases, &t));
+        assert_eq!(current_doc_status_in(dir.path(), &phases, &t).unwrap().waiting_for, "reviewer");
+        t.phase = "done".into();
+        assert_eq!(current_doc_status_in(dir.path(), &phases, &t).unwrap().waiting_for, "reviewer");
+    }
+
+    #[test]
+    fn status_text_lists_open_and_done() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = db.create_task("o1", "orchestra", IngestKind::Feature, "plan", None).unwrap().id;
+        let b = db.create_task("o2", "orchestra", IngestKind::Feature, "review", None).unwrap().id;
+        db.create_task("o3", "other", IngestKind::Feature, "plan", None).unwrap();
+        db.set_lead("orchestra", "lead-sess", "/r").unwrap();
+        db.set_lineage(&a, None, Some("lead-sess")).unwrap();
+        db.move_phase(&b, "review", "done", None).unwrap();
+        let out = status_text(&db, "orchestra");
+        assert!(out.starts_with("Project orchestra · default mode: in the loop · lead: none\n"), "{out}");
+        // UUID v7 ids made in the same millisecond share their first 8
+        // characters, so check the sections by position.
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 4, "{out}");
+        let open = lines[1];
+        assert!(open.starts_with(&a[..8]), "{open}");
+        assert!(open.contains("Plan") && open.contains("in the loop") && open.contains("stopped"), "{open}");
+        assert!(open.ends_with(&format!("*{}", &a[..8])), "{open}");
+        assert_eq!(lines[2], "Done in the last 7 days:");
+        assert_eq!(lines[3], format!("{}  {}", &b[..8], &b[..8]));
+        assert!(status_text(&db, "empty").contains("No open tasks."));
+    }
+
+    #[test]
+    fn parse() {
+        let e = |a: &[&str]| parse_cli(&args(a)).unwrap_err();
+        assert!(e(&["notify"]).contains("notify needs a text"));
+        assert!(e(&["tell"]).contains("tell needs a task"));
+        assert!(e(&["tell", "abc"]).contains("tell needs a task"));
+        assert!(e(&["repo"]).contains("repo needs one directory"));
+        assert!(e(&["bogus"]).contains("unknown command"));
+        assert!(e(&["--help"]).starts_with("usage: orchestra project"));
+        assert!(e(&["status", "--x"]).contains("unknown option"));
+        assert_eq!(parse_cli(&args(&["status"])).unwrap(), Cmd::Status { project: None });
+        assert_eq!(
+            parse_cli(&args(&["start", "--project", "gpu", "look", "at", "this"])).unwrap(),
+            Cmd::Start { project: Some("gpu".into()), text: Some("look at this".into()) }
+        );
+        assert_eq!(parse_cli(&args(&["start"])).unwrap(), Cmd::Start { project: None, text: None });
+        assert_eq!(
+            parse_cli(&args(&["tell", "abc12345", "go", "ahead"])).unwrap(),
+            Cmd::Tell { task: "abc12345".into(), text: "go ahead".into() }
+        );
+        assert_eq!(parse_cli(&args(&["notify", "blocked:", "x"])).unwrap(), Cmd::Notify { text: "blocked: x".into() });
+    }
+}
