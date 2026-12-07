@@ -3920,11 +3920,15 @@ fn line_above_input<'a>(lines: &[&'a str]) -> Option<&'a str> {
 /// rows, and whether any row other than `main` is listed: Claude drops a
 /// subagent's row when it finishes, and a row waiting on its own shell
 /// ("waiting on 1 shell · … · since 10:13 PM") shows no timer. Rows are
-/// only looked for after the last input line
-/// (a line starting with "❯").
+/// only read after the input box's bottom rule (the first line starting
+/// with "─" after the last "❯" line), so a multi-line draft in the box
+/// is not read as rows.
 fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let Some(input) = lines.iter().rposition(|l| l.starts_with('❯')) else {
+        return (lines, false);
+    };
+    let Some(rule) = lines[input + 1..].iter().position(|l| l.trim_start().starts_with('─')).map(|p| input + 1 + p) else {
         return (lines, false);
     };
     let row = |l: &str| l.starts_with("  ") && {
@@ -3934,9 +3938,9 @@ fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     let mut kept = Vec::with_capacity(lines.len());
     let mut live = false;
     for (i, l) in lines.iter().enumerate() {
-        if i > input && row(l) {
+        if i > rule && row(l) {
             let name = l.trim_start()[4..].trim_start(); // both glyphs are 3 bytes + space
-            if !name.starts_with("main") {
+            if name.split_whitespace().next() != Some("main") {
                 live = true;
             }
             continue;
@@ -3962,8 +3966,6 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     // (`live_agent`) are the signal, and they go when the agents finish.
     let agents_wait = line_above_input(&lines).is_some_and(claude_agents_wait_line);
     if near_bottom
-        || agents_wait
-        || live_agent
         || text.contains("esc to interrupt")
         || text.contains("Working...")
         || text.contains(" Working ─")
@@ -3974,8 +3976,10 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     }
     // Claude Code draws its question and permission menus at the bottom of
     // the pane with a key hint as the last line. Only look there, so output
-    // that merely mentions these words higher up does not count.
-    let tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
+    // that merely mentions these words higher up does not count. The agent
+    // rows are dropped first, so they cannot push the hint out of the tail,
+    // and a menu wins over the agent-derived Working below.
+    let tail: Vec<&str> = lines.iter().copied().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
     if tail.iter().any(|l| l.contains("Esc to cancel") || l.contains("Enter to select") || l.contains("Do you want to proceed?")) {
         return PaneState::Waiting;
     }
@@ -3987,9 +3991,12 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         let d: String = t.chars().take_while(char::is_ascii_digit).collect();
         !d.is_empty() && t[d.len()..].starts_with(". ")
     };
-    let tail5: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(5).collect();
+    let tail5: Vec<&str> = lines.iter().copied().rev().filter(|l| !l.trim().is_empty()).take(5).collect();
     if tail5.iter().any(|l| l.trim_start().starts_with('❯') && numbered(l)) {
         return PaneState::Waiting;
+    }
+    if agents_wait || live_agent {
+        return PaneState::Working;
     }
     PaneState::Idle
 }
@@ -5042,6 +5049,19 @@ mod pane_state_tests {
         // listed, waiting on its own shell, with no timer (tester, round 3).
         let shell_row = "✻ Waiting for 1 background agent to finish\n● Agent \"Sleep 150 seconds (1)\" finished · 2m 37s\n────────\n❯ are they done yet?\n────────\n  ⏵⏵ auto mode on · 1 shell · /tasks to see subagents · ← 2 agents · ↓ to manage\n  ● main\n  ◯ general-purpose  waiting on 1 shell · Sleep 150 seconds (2, retry) · since 10:13 PM\n";
         assert_eq!(classify_pane(shell_row), PaneState::Working);
+    }
+
+    #[test]
+    fn agent_rows_only_below_input_box() {
+        // R1: a multi-line draft whose second line starts with "●" is not a row.
+        let draft = "✻ Brewed for 3s · done 9:00 PM\n────────\n❯ is this right?\n  ● The KServe report is in.\n────────\n  ⏵⏵ auto mode on\n";
+        assert_eq!(classify_pane(draft), PaneState::Idle);
+        // R2: a permission menu wins over listed agent rows.
+        let menu = "● Bash(rm -rf build)\n Do you want to proceed?\n❯ 1. Yes\n  2. No\n Esc to cancel\n────────\n  ⏵⏵ auto mode on · ← 2 agents\n  ● main\n  ◯ general-purpose  waiting on 1 shell · x · since 10:13 PM\n";
+        assert_eq!(classify_pane(menu), PaneState::Waiting);
+        // R3: an agent whose name starts with "main" is still a subagent.
+        let maintainer = "● ok\n────────\n❯ \n────────\n  ⏵⏵ auto mode on\n  ● main\n  ◯ maintainer  Checking x… 1m 2s · ↓ 3.1k tokens\n";
+        assert_eq!(classify_pane(maintainer), PaneState::Working);
     }
 }
 
