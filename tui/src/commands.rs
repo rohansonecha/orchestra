@@ -700,4 +700,66 @@ mod tests {
         assert!(body.contains("Last status line: Switch failed: x"));
         assert!(!body.contains(&paths::home().display().to_string()));
     }
+
+    // Live checks of `pull_queued` against a real agent in a scratch tmux
+    // session. Run with `QTEST_SESSION=<tmux session> cargo test --release
+    // -- --ignored live_pull_queued_<agent> --nocapture`. Optional:
+    // QTEST_TRANSCRIPT (Claude's transcript; default: the newest
+    // ~/.claude/projects/*qtest*/*.jsonl) and QTEST_EXPECT: `empty`, `err`
+    // or the number of messages expected back.
+    fn live_pull(backend: Backend) {
+        let name = std::env::var("QTEST_SESSION").expect("set QTEST_SESSION");
+        let transcript = std::env::var("QTEST_TRANSCRIPT").ok().map(std::path::PathBuf::from).or_else(|| {
+            if backend != Backend::Claude {
+                return None;
+            }
+            let projects = paths::home().join(".claude/projects");
+            let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+            for d in std::fs::read_dir(projects).ok()?.flatten() {
+                if !d.file_name().to_string_lossy().contains("qtest") {
+                    continue;
+                }
+                for f in std::fs::read_dir(d.path()).ok()?.flatten() {
+                    let p = f.path();
+                    if p.extension().is_some_and(|e| e == "jsonl") {
+                        let t = f.metadata().ok()?.modified().ok()?;
+                        if newest.as_ref().is_none_or(|(n, _)| t > *n) {
+                            newest = Some((t, p));
+                        }
+                    }
+                }
+            }
+            newest.map(|(_, p)| p)
+        });
+        eprintln!("transcript: {transcript:?}");
+        let got = pull_queued(&name, backend, transcript.as_deref());
+        eprintln!("pull_queued: {got:?}");
+        match std::env::var("QTEST_EXPECT").ok().as_deref() {
+            Some("empty") => assert_eq!(got, Ok(vec![])),
+            Some("err") => assert!(got.is_err(), "{got:?}"),
+            Some(n) => {
+                let n: usize = n.parse().expect("QTEST_EXPECT: empty, err or a count");
+                assert_eq!(got.as_ref().map(Vec::len), Ok(n), "{got:?}");
+            }
+            None => {}
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_pull_queued_claude() {
+        live_pull(Backend::Claude);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_pull_queued_pi() {
+        live_pull(Backend::Pi);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_pull_queued_codex() {
+        live_pull(Backend::Codex);
+    }
 }
