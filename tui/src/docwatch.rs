@@ -20,6 +20,8 @@ pub const FRESH_SECS: u64 = 24 * 3600;
 pub const WORKER_GRACE_SECS: u64 = 60;
 /// Idle time before the reminder, and again before stuck.
 pub const REMIND_SECS: u64 = 600;
+/// Wait before sending again after one failed delivery.
+pub const RETRY_SECS: u64 = 60;
 
 /// What the waiting role's session is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,9 @@ pub enum WaitState {
     /// The told session worked after the notice: nothing more until the
     /// line changes.
     Acked,
+    /// One delivery failed (resume failed, agent exited, nothing typed):
+    /// sent again after `RETRY_SECS`; a second failure stores Stuck.
+    Retry,
 }
 
 impl WaitState {
@@ -50,6 +55,7 @@ impl WaitState {
             Self::Stuck => "stuck",
             Self::Ignored => "ignored",
             Self::Acked => "acked",
+            Self::Retry => "retry",
         }
     }
 
@@ -60,6 +66,7 @@ impl WaitState {
             "stuck" => Some(Self::Stuck),
             "ignored" => Some(Self::Ignored),
             "acked" => Some(Self::Acked),
+            "retry" => Some(Self::Retry),
             _ => None,
         }
     }
@@ -153,7 +160,7 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
         return Decision::Send { to: role, send: Send::Notice, row: wait(WaitState::Told) };
     };
 
-    if !matches!(row.state, WaitState::Told | WaitState::Reminded) {
+    if !matches!(row.state, WaitState::Told | WaitState::Reminded | WaitState::Retry) {
         return Decision::Nothing;
     }
     let target = if worker_missing { orchestrator } else { waiting };
@@ -161,6 +168,15 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
     // A turn after the notice means it was received.
     if target == Agent::Working {
         return Decision::Store(wait(WaitState::Acked));
+    }
+    if row.state == WaitState::Retry {
+        // The first send again; the row stays Retry, so a second failure
+        // ends in Stuck (watch::deliver).
+        if matches!(target, Agent::Idle | Agent::Stopped | Agent::Missing) && since >= RETRY_SECS {
+            let (to, send) = if worker_missing { (Role::Orchestrator, Send::NoWorker) } else { (role, Send::Notice) };
+            return Decision::Send { to, send, row: wait(WaitState::Retry) };
+        }
+        return Decision::Nothing;
     }
     if matches!(target, Agent::Idle | Agent::Stopped | Agent::Missing) && since >= REMIND_SECS {
         return match row.state {
@@ -334,6 +350,27 @@ mod tests {
         assert_eq!(decide(&d, Some(&acked), Agent::Idle, Agent::Idle, NOW + 601), Decision::Nothing);
         let reminded = row(&s, Role::Reviewer, WaitState::Reminded, NOW - 601);
         assert_eq!(decide(&d, Some(&reminded), Agent::Working, Agent::Idle, NOW), Decision::Store(acked));
+    }
+
+    #[test]
+    fn a_failed_delivery_is_retried_once() {
+        let s = st("ready", "reviewer", 1);
+        let d = doc("review.md", &s, NOW - 700);
+        let retry = |at| row(&s, Role::Reviewer, WaitState::Retry, at);
+        assert_eq!(decide(&d, Some(&retry(NOW - 30)), Agent::Stopped, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, Some(&retry(NOW - 61)), Agent::Stopped, Agent::Idle, NOW),
+            Decision::Send { to: Role::Reviewer, send: Send::Notice, row: retry(NOW) }
+        );
+        assert_eq!(
+            decide(&d, Some(&retry(NOW - 61)), Agent::Working, Agent::Idle, NOW),
+            Decision::Store(row(&s, Role::Reviewer, WaitState::Acked, NOW))
+        );
+        // A missing worker: the orchestrator gets NoWorker again.
+        assert!(matches!(
+            decide(&d, Some(&retry(NOW - 61)), Agent::Missing, Agent::Idle, NOW),
+            Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, .. }
+        ));
     }
 
     #[test]

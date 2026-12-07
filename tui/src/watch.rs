@@ -8,7 +8,9 @@
 // (resuming a stopped session first). When the binary is rebuilt it
 // re-execs itself.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::{pane_state, PaneState};
@@ -96,6 +98,24 @@ fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// Sessions with a `deliver` running. A later tick leaves their documents
+/// alone until it ends, so it never types into a session being resumed.
+static DELIVERING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+fn delivering(name: &str) -> bool {
+    DELIVERING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(name))
+}
+
+fn set_delivering(name: &str, on: bool) {
+    let mut g = DELIVERING.lock().unwrap_or_else(|e| e.into_inner());
+    let set = g.get_or_insert_with(HashSet::new);
+    if on {
+        set.insert(name.to_string());
+    } else {
+        set.remove(name);
+    }
+}
+
 /// One text to type into a session, and the doc_waits row it came from.
 struct Pending {
     task_id: String,
@@ -152,6 +172,9 @@ pub fn tick(db: &Db, now: u64) {
                     let Some(role) = role else { continue };
                     let target = if to == Role::Orchestrator { orch.as_ref() } else { worker.as_ref() };
                     let Some(s) = target.map(Session::clone_for_read) else { continue };
+                    if delivering(&s.name) {
+                        continue; // picked up after the running deliver ends
+                    }
                     let text = docwatch::text(&send, to, role, &doc);
                     // Recorded before sending, so a slow send is never repeated.
                     let _ = db.set_doc_wait(&t.id, spec.key, &w);
@@ -166,39 +189,64 @@ pub fn tick(db: &Db, now: u64) {
         }
     }
     for (s, pending) in sends {
-        std::thread::spawn(move || deliver(s, pending));
+        set_delivering(&s.name, true);
+        std::thread::spawn(move || {
+            let name = s.name.clone();
+            deliver(s, pending);
+            set_delivering(&name, false);
+        });
     }
 }
 
-/// Resume `s` if stopped, then type each pending text in order. A send
-/// that fails clears its doc_waits row, so a later tick tries again.
+/// Resume `s` if stopped, then type each pending text in order. A
+/// delivery that fails marks its doc_waits row Retry (decide sends again
+/// after `RETRY_SECS`), or Stuck when it was Retry already.
 fn deliver(mut s: Session, pending: Vec<Pending>) {
-    let fail = |pending: &[Pending], why: String| {
-        log(&why);
-        let db = Db::open_default();
-        for p in pending {
-            db.clear_doc_wait(&p.task_id, p.doc);
-        }
-    };
     if !session::tmux_alive(&s.name) {
         let started = Instant::now();
         if let Err(e) = session::resume(&mut s) {
-            return fail(&pending, format!("could not resume {}: {e}", s.name));
+            return failed(&pending, &format!("could not resume {}: {e}", s.name));
         }
         // An agent that exits within 5 s leaves the wrapper's "Press Enter"
         // prompt; typing there would restart it and drop the text.
         commands::wait_until_ready(&s.name);
         std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
-        if commands::capture(&s.name).is_none_or(|t| t.contains("exited right after starting")) {
+        let mut screen = commands::capture(&s.name);
+        if screen.is_none() {
+            std::thread::sleep(Duration::from_secs(1));
+            screen = commands::capture(&s.name);
+        }
+        let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
+        if exited || !session::tmux_alive(&s.name) {
             // Stopped again, so the next try resumes it afresh.
             let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &s.name]).status();
-            return fail(&pending, format!("resume failed: agent exited ({})", s.name));
+            return failed(&pending, &format!("resume failed: agent exited ({})", s.name));
         }
     }
     for p in pending {
-        if let Err(e) = commands::send_to_session(&s.name, &p.text) {
-            fail(std::slice::from_ref(&p), format!("could not send to {}: {e}", s.name));
+        match commands::send_to_session(&s.name, &p.text) {
+            Ok(()) => {}
+            // The text is in the input box: count it as delivered, so it
+            // is not typed again.
+            Err(e) if e.starts_with("typed into") => log(&format!("sent to {} but not taken: {e}", s.name)),
+            Err(e) => failed(std::slice::from_ref(&p), &format!("could not send to {}: {e}", s.name)),
         }
+    }
+}
+
+/// Count a failed delivery in each row: Retry the first time, Stuck the
+/// second.
+fn failed(pending: &[Pending], why: &str) {
+    log(why);
+    let db = Db::open_default();
+    let now = session::unix_now();
+    for p in pending {
+        let Some(w) = db.doc_wait(&p.task_id, p.doc) else { continue };
+        let state = if w.state == WaitState::Retry { WaitState::Stuck } else { WaitState::Retry };
+        if state == WaitState::Stuck {
+            log(&format!("{} {} stuck: could not deliver", &p.task_id[..p.task_id.len().min(8)], p.doc));
+        }
+        let _ = db.set_doc_wait(&p.task_id, p.doc, &docwatch::Wait { state, at: now, ..w });
     }
 }
 
