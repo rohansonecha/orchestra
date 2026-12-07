@@ -34,6 +34,8 @@ pub struct Request {
     pub title: Option<String>,
     /// Start on autopilot; false = the project's default mode.
     pub autopilot: bool,
+    /// Rohan's words that asked for autopilot (recorded with `autopilot`).
+    pub said: Option<String>,
 }
 
 /// Footer appended to a spawned task's prompt so the new agent knows where
@@ -120,7 +122,8 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         .create_task(&sess.id, &req.project, req.kind, &req.phase, Some(&label))
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if req.autopilot {
-        let _ = db.set_task_mode(&rec.id, crate::db::Mode::Autopilot, "started with orchestra spawn --autopilot");
+        let said = req.said.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("started with orchestra spawn --autopilot");
+        let _ = db.set_task_mode(&rec.id, crate::db::Mode::Autopilot, said);
     }
     if req.parent_id.is_some() || req.spawned_from.is_some() {
         if let Err(e) = db.set_lineage(&rec.id, req.parent_id.as_deref(), req.spawned_from.as_deref()) {
@@ -180,6 +183,7 @@ Start a Kanban task from the current orchestra session (or --from).
   --title <title>     card title (default: generated)
   --autopilot         the orchestrator passes the approval points itself
                       (default: the project's mode; orchestra task mode)
+  --said <text>       Rohan's words that asked for autopilot (recorded with --autopilot)
   --from <session>    origin session name or id (default: this tmux session)";
 
 #[derive(Debug, Default, PartialEq)]
@@ -193,6 +197,7 @@ pub struct CliArgs {
     pub title: Option<String>,
     pub from: Option<String>,
     pub autopilot: bool,
+    pub said: Option<String>,
     pub prompt: String,
 }
 
@@ -217,6 +222,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
             "--repo" => a.repo = Some(PathBuf::from(val("--repo")?)),
             "--title" => a.title = Some(val("--title")?),
             "--from" => a.from = Some(val("--from")?),
+            "--said" => a.said = Some(val("--said")?),
             "-h" | "--help" => return Err(USAGE.into()),
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => words.push(s.to_string()),
@@ -225,6 +231,9 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
     a.prompt = words.join(" ").trim().to_string();
     if a.prompt.is_empty() {
         return Err(USAGE.into());
+    }
+    if a.said.is_some() && !a.autopilot {
+        return Err("--said goes with --autopilot".into());
     }
     Ok(a)
 }
@@ -245,6 +254,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .project
         .clone()
         .or_else(|| origin_task.as_ref().map(|t| t.project.clone()))
+        .or_else(|| origin.as_ref().and_then(|o| db.lead_of_session(&o.id)))
         .unwrap_or_else(|| "default".into());
     let phase = a.phase.clone().unwrap_or_else(|| phases.for_kind(IngestKind::Feature).key.clone());
     let kind = a.kind.unwrap_or_else(|| phases.default_kind(&phase));
@@ -273,7 +283,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let sess = create(
         &mut db,
-        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title, autopilot: a.autopilot },
+        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title, autopilot: a.autopilot, said: a.said.clone() },
     )?;
     let mode = db.task_for_session(&sess.id).map(|(t, _)| db.task_mode(&t.id).mode).unwrap_or_default();
     println!(
@@ -313,6 +323,19 @@ mod tests {
         assert_eq!(parse_cli(&s(&["--phase", "later", "x"]), &seed).unwrap_err(), "unknown phase: later");
         assert!(parse_cli(&s(&["x", "--phase"]), &seed).is_err());
         assert_eq!(parse_cli(&s(&["x"]), &seed).unwrap().phase, None);
+    }
+
+    #[test]
+    fn parses_said() {
+        let a = parse_cli(&s(&["--autopilot", "--said", "run it yourself", "fix", "it"]), &Phases::seed()).unwrap();
+        assert!(a.autopilot);
+        assert_eq!(a.said.as_deref(), Some("run it yourself"));
+        assert_eq!(a.prompt, "fix it");
+    }
+
+    #[test]
+    fn said_needs_autopilot() {
+        assert_eq!(parse_cli(&s(&["--said", "go", "x"]), &Phases::seed()).unwrap_err(), "--said goes with --autopilot");
     }
 
     #[test]

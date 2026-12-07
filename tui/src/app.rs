@@ -1033,7 +1033,7 @@ impl App {
         };
         self.reload_tasks();
         self.sync_external_state(&session::tmux_sessions());
-        if let Some(n) = moved.notice {
+        for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
             std::thread::spawn(move || {
                 task::send_notice(&n);
             });
@@ -2205,6 +2205,7 @@ impl App {
                                 repo_dir: Some(spawn::origin_repo_dir(&origin)),
                                 title: None,
                                 autopilot: false,
+                                said: None,
                             },
                         )?;
                         Ok(format!("Started {what} {} in {project} · {}", sess.name, phases.label(&phase)))

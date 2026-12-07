@@ -314,7 +314,7 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         Ok(m) => m,
         Err(e) => return json_err(400, &e),
     };
-    if let Some(n) = moved.notice {
+    for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
         std::thread::spawn(move || {
             task::send_notice(&n);
         });
@@ -404,6 +404,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         repo_dir: None,
         title: None,
         autopilot: false,
+        said: None,
     };
     let sess = match spawn::create(&mut db, &req) {
         Ok(s) => s,

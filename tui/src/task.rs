@@ -124,6 +124,8 @@ pub enum Caller {
     Human(&'static str),
     /// A session of the task, in this role.
     Member(Role),
+    /// The orchestrator of the task's project (lead.rs).
+    Lead(String),
     /// A session that is not part of the task.
     Outsider,
 }
@@ -140,6 +142,9 @@ pub struct Moved {
     pub title: String,
     /// (orchestrator tmux name, text) to send when Rohan moved the task.
     pub notice: Option<(String, String)>,
+    /// (project orchestrator tmux name, text) to send when the task reached
+    /// the last phase and its project has an orchestrator.
+    pub lead_notice: Option<(String, String)>,
     /// tmux names of agents stopped because their work is done (cleanup.rs).
     pub stopped: Vec<String>,
     /// Something Rohan should know about the move (reopening a cleaned-up task).
@@ -151,6 +156,7 @@ pub fn may_drive(caller: &Caller, task_id: &str) -> Result<(), String> {
     match caller {
         Caller::Human(_) | Caller::Member(Role::Orchestrator) => Ok(()),
         Caller::Member(r) => Err(format!("only the orchestrator can do that; this session is the task's {}", r.as_str())),
+        Caller::Lead(_) => Err("the project orchestrator does not drive tasks; relay Rohan's words with: orchestra project tell <task> \"<his words>\"".into()),
         Caller::Outsider => Err(format!("this session is not part of task {task_id}")),
     }
 }
@@ -158,7 +164,7 @@ pub fn may_drive(caller: &Caller, task_id: &str) -> Result<(), String> {
 /// Any member of the task, or Rohan. Used only by `feedback add`.
 pub fn is_member(caller: &Caller, task_id: &str) -> Result<(), String> {
     match caller {
-        Caller::Human(_) | Caller::Member(_) => Ok(()),
+        Caller::Human(_) | Caller::Member(_) | Caller::Lead(_) => Ok(()),
         Caller::Outsider => Err(format!("this session is not part of task {task_id}")),
     }
 }
@@ -238,7 +244,22 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
     }
     let from_label = phases.label(&task.phase).to_string();
     let notice = move_notice(&from_label, &to.label, caller, orch.as_ref().map(|s| s.name.as_str()));
-    Ok(Moved { from: task.phase.clone(), to: to.key.clone(), from_label, to_label: to.label.clone(), title, notice, stopped, note })
+    let lead_notice = if phases.is_last(&to.key) {
+        crate::lead::session(db, &task.project).map(|l| (l.name, crate::lead::done_text(&title)))
+    } else {
+        None
+    };
+    Ok(Moved {
+        from: task.phase.clone(),
+        to: to.key.clone(),
+        from_label,
+        to_label: to.label.clone(),
+        title,
+        notice,
+        lead_notice,
+        stopped,
+        note,
+    })
 }
 
 /// The `said` of an approval the orchestrator gave itself on autopilot.
@@ -248,29 +269,38 @@ fn autopilot_said(mode: &crate::db::ModeRow) -> String {
 }
 
 /// Switch a task between in the loop and autopilot. Rohan may set either;
-/// the orchestrator may turn autopilot on only by quoting him (`said`), and
-/// may always go back to the loop. Returns what to print and, when Rohan
-/// made the change, a notice for the orchestrator.
+/// the task's orchestrator and its project's orchestrator may turn autopilot
+/// on only by quoting him (`said`), and may always go back to the loop.
+/// Returns what to print and, when Rohan or the project orchestrator made the
+/// change, a notice for the task's orchestrator.
 pub fn set_mode(db: &Db, task_id: &str, mode: Mode, said: Option<&str>, caller: &Caller) -> Result<(String, Option<(String, String)>), String> {
-    may_drive(caller, task_id)?;
+    match caller {
+        Caller::Human(_) | Caller::Member(Role::Orchestrator) | Caller::Lead(_) => {}
+        other => may_drive(other, task_id)?,
+    }
     let said = said.map(str::trim).filter(|s| !s.is_empty());
     let said = match (caller, said) {
         (_, Some(s)) => s.to_string(),
         (Caller::Human(src), None) => format!("set by Rohan in the {src}"),
+        (Caller::Lead(p), None) if mode == Mode::Loop => format!("the {p} project orchestrator went back to the loop"),
         (_, None) if mode == Mode::Loop => "the orchestrator went back to the loop".to_string(),
         _ => return Err("turning autopilot on needs --said \"<Rohan's words>\"".into()),
     };
     db.set_task_mode(task_id, mode, &said).map_err(|e| format!("task DB write failed: {e}"))?;
-    let notice = match caller {
-        Caller::Human(_) => orchestrator_session(db, task_id).map(|o| {
-            let text = match mode {
-                Mode::Autopilot => "[orchestra] Rohan switched this task to autopilot: pass the approval points yourself (orchestra records the approval), tell him in one line at each, and carry on. Still stop for anything irreversible or outside the repo, and when a worker is blocked twice.",
-                Mode::Loop => "[orchestra] Rohan switched this task to in the loop: stop and ask him at each approval point again.",
-            };
-            (o.name.clone(), text.to_string())
-        }),
+    let who = match caller {
+        Caller::Human(_) => Some("Rohan"),
+        Caller::Lead(_) => Some("the project orchestrator"),
         _ => None,
     };
+    let notice = who.and_then(|who| {
+        orchestrator_session(db, task_id).map(|o| {
+            let text = match mode {
+                Mode::Autopilot => format!("[orchestra] {who} switched this task to autopilot: pass the approval points yourself (orchestra records the approval), tell him in one line at each, and carry on. Still stop for anything irreversible or outside the repo, and when a worker is blocked twice."),
+                Mode::Loop => format!("[orchestra] {who} switched this task to in the loop: stop and ask him at each approval point again."),
+            };
+            (o.name.clone(), text)
+        })
+    });
     Ok((format!("This task is now {}.", mode.label()), notice))
 }
 
@@ -732,7 +762,10 @@ fn caller(db: &Db, task_id: &str) -> Caller {
         None => Caller::Human("shell"),
         Some(s) => match db.task_for_session(&s.id) {
             Some((t, role)) if t.id == task_id => Caller::Member(role),
-            _ => Caller::Outsider,
+            _ => match (db.task(task_id), db.lead_of_session(&s.id)) {
+                (Some(t), Some(p)) if t.project == p => Caller::Lead(p),
+                _ => Caller::Outsider,
+            },
         },
     }
 }
@@ -795,6 +828,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     println!("The orchestrator is not running; it will see the move in orchestra task status.");
                 }
             }
+            if let Some(n) = &m.lead_notice {
+                if send_notice(n) {
+                    println!("Told the project orchestrator.");
+                }
+            }
         }
         Cmd::Approve { point, said } => {
             may_drive(&who, &task.id)?;
@@ -844,6 +882,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let phase = phase.unwrap_or_else(|| task.phase.clone());
             let role = match &who {
                 Caller::Member(r) => r.as_str(),
+                Caller::Lead(_) => "project orchestrator",
                 _ => "rohan",
             };
             let id = db
@@ -983,6 +1022,37 @@ mod tests {
         assert!(matches!(parse_cli(&s(&["mode", "auto", "--said", "go"]), &p).unwrap().0, Cmd::Mode { mode: Some(Mode::Autopilot), said: Some(_) }));
         assert!(matches!(parse_cli(&s(&["mode", "--project", "Orchestra", "in-the-loop"]), &p).unwrap().0, Cmd::ProjectMode { mode: Mode::Loop, .. }));
         assert!(parse_cli(&s(&["mode", "sometimes"]), &p).is_err());
+    }
+
+    #[test]
+    fn lead_can_set_mode_but_not_drive() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let lead = Caller::Lead("default".into());
+        let e = move_task(&mut db, &id, "investigate", &lead).unwrap_err();
+        assert!(e.contains("does not drive tasks"), "{e}");
+        assert!(may_drive(&lead, &id).is_err());
+        assert!(is_member(&lead, &id).is_ok());
+        assert!(set_mode(&db, &id, Mode::Autopilot, None, &lead).unwrap_err().contains("--said"));
+        set_mode(&db, &id, Mode::Autopilot, Some("run it yourself"), &lead).unwrap();
+        assert_eq!(db.task_mode(&id).said, "run it yourself");
+        set_mode(&db, &id, Mode::Loop, None, &lead).unwrap();
+        assert_eq!(db.task_mode(&id).said, "the default project orchestrator went back to the loop");
+    }
+
+    #[test]
+    fn move_to_done_notices_the_lead() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "review");
+        // No lead for the project: no notice.
+        let m = move_task(&mut db, &id, "done", &Caller::Human("TUI")).unwrap();
+        assert!(m.lead_notice.is_none());
+        // A lead row whose session is not on disk is not running either.
+        db.set_lead("default", "no-such-session", "/r").unwrap();
+        move_task(&mut db, &id, "review", &Caller::Human("TUI")).unwrap();
+        let m = move_task(&mut db, &id, "done", &Caller::Human("TUI")).unwrap();
+        assert!(m.lead_notice.is_none());
+        assert_eq!(crate::lead::done_text(&m.title), format!("[orchestra] {} reached Done.", m.title));
     }
 
     #[test]
