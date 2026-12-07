@@ -338,6 +338,14 @@ pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Resu
     Err(format!("typed into {name}, but it did not take the message; open the session and press Enter"))
 }
 
+/// Whether an input box's `text` holds every one of `pending`, ignoring
+/// whitespace (the box wraps lines and joins messages with newlines).
+fn box_holds_all(text: &str, pending: &[String]) -> bool {
+    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let got = squash(text);
+    pending.iter().all(|p| got.contains(&squash(p)))
+}
+
 /// What `pull_queued` took back: the texts, oldest first; how many queued
 /// messages they hold (pi returns all of them as one text); and the error
 /// that stopped it, if any. Texts that came back before an error are kept,
@@ -407,25 +415,38 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
     match backend {
         Backend::Claude => {
             let Some(path) = transcript else { return Ok(()) };
-            if history::claude_pending(path).is_empty() {
+            // The exact texts, from the transcript: the screen shows only
+            // what fits, wrapped, with pastes collapsed.
+            let pending = history::claude_pending(path);
+            if pending.is_empty() {
                 return Ok(());
             }
             key("Up")?;
             let text = wait_box()?;
             let mut popped = false;
-            for _ in 0..10 {
+            for _ in 0..20 {
                 if history::claude_last_queue_op(path).as_deref() == Some("popAll") {
                     popped = true;
                     break;
                 }
                 pause(150);
             }
-            clear_box()?;
-            if !popped {
-                return Err("the queued messages went in before they could be taken back".into());
+            // A late transcript write is not a failed pull: the box holding
+            // every pending text shows the queue came back too.
+            let taken = popped || box_holds_all(&text, &pending);
+            if taken {
+                out.count = pending.len();
+                out.texts = pending;
+            } else {
+                // Up recalled something else (or the queue went in): keep
+                // what came back rather than delete it.
+                out.texts.push(text);
+                out.count = 1;
             }
-            out.texts.push(text);
-            out.count = 1;
+            clear_box()?;
+            if !taken {
+                return Err("the queued messages may have gone in already; check before sending".into());
+            }
             Ok(())
         }
         Backend::Pi => {
@@ -710,6 +731,14 @@ mod tests {
     fn typed_in_box_reads_pi_editor_with_colours() {
         let screen = "\x1b[38;2;215;119;87m── ⠏ Working ──────────────────────────\x1b[39m\n\x1b[39mpi one\npi two\x1b[7m \x1b[0m\n\x1b[38;2;215;119;87m──────────────────────────────\x1b[39m\n";
         assert_eq!(typed_in_box(screen), "pi one\npi two");
+    }
+
+    #[test]
+    fn box_holds_all_ignores_wrapping() {
+        let pending = vec!["first queued: also mention the moon".to_string(), "second: see https://example.com/a/very/long/path".to_string()];
+        assert!(box_holds_all("first queued: also\n  mention the moon\n  second: see https://example.com/a/very/lo\n  ng/path", &pending));
+        assert!(!box_holds_all("first queued: also mention the moon", &pending));
+        assert!(!box_holds_all("an old prompt from history", &pending));
     }
 
     #[test]
