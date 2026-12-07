@@ -154,7 +154,8 @@ fn still_in_box(screen: &str, text: &str) -> bool {
 }
 
 /// A screen captured with escape codes (`-e`), without dim text and
-/// without escape codes; newlines are kept.
+/// without escape codes; newlines are kept. Colour codes (`38;2;r;g;b`,
+/// `38;5;n`) are skipped whole, so their numbers are not read as attributes.
 fn strip_dim(screen_e: &str) -> String {
     let mut plain = String::new();
     let mut dim = false;
@@ -166,12 +167,17 @@ fn strip_dim(screen_e: &str) -> String {
             for d in chars.by_ref() {
                 if d.is_ascii_alphabetic() {
                     if d == 'm' {
-                        for part in code.split(';') {
-                            match part {
+                        let parts: Vec<&str> = code.split(';').collect();
+                        let mut i = 0;
+                        while i < parts.len() {
+                            match parts[i] {
+                                "38" | "48" if parts.get(i + 1) == Some(&"5") => i += 2,
+                                "38" | "48" if parts.get(i + 1) == Some(&"2") => i += 4,
                                 "2" => dim = true,
                                 "" | "0" | "22" => dim = false,
                                 _ => {}
                             }
+                            i += 1;
                         }
                     }
                     break;
@@ -658,6 +664,27 @@ mod tests {
     fn codex_box_is_empty_on_placeholder() {
         let screen = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n  \x1b[38;2;246;226;183mGPT-6-Astra high\x1b[39m · /tmp/cc\n";
         assert_eq!(codex_box(screen), "");
+    }
+
+    #[test]
+    fn strip_dim_keeps_truecolor_text() {
+        assert!(strip_dim("\x1b[38;2;215;119;87m────\x1b[39m\n").contains("────"));
+    }
+
+    #[test]
+    fn strip_dim_keeps_256_colour_2() {
+        assert_eq!(strip_dim("\x1b[38;5;2mgreen\x1b[39m"), "green");
+    }
+
+    #[test]
+    fn strip_dim_still_drops_dim() {
+        assert_eq!(strip_dim("a\x1b[2mb\x1b[0mc"), "ac");
+    }
+
+    #[test]
+    fn typed_in_box_reads_pi_editor_with_colours() {
+        let screen = "\x1b[38;2;215;119;87m── ⠏ Working ──────────────────────────\x1b[39m\n\x1b[39mpi one\npi two\x1b[7m \x1b[0m\n\x1b[38;2;215;119;87m──────────────────────────────\x1b[39m\n";
+        assert_eq!(typed_in_box(screen), "pi one\npi two");
     }
 
     #[test]
