@@ -49,23 +49,81 @@ Run `orchestra` inside any git repo. It opens on the session list:
 
 The first group is your orchestra sessions. Below it are the Claude Code, Codex and pi sessions you started outside orchestra in this repo.
 
-### 2. Start a task
+### 2. Talk to the project orchestrator
 
-Type a prompt and press Enter. orchestra creates a worktree at `.orchestra/worktrees/<name>` on a new branch off the latest `origin/main`, starts the agent there in its own tmux session, and gives it your prompt. The new row shows **Starting**, then **Working** while the agent runs, and **Ready** when it is waiting for you.
+The board's first column, **Orchestrate**, holds one long-lived orchestrator per project. Type in the bottom bar and press Enter: a classifier (SubQ Snap) picks the project from your text, on any tab, and sends it to that project's orchestrator. The orchestrator is started on the first message, in the project's repo root (the repo of its newest task, else orchestra's repo; `orchestra project repo <dir>` changes it), with the Plan phase's agent and model. It starts tasks with `orchestra spawn` (Investigate for questions, Plan for changes), sets their mode from what you said, tracks them with `orchestra project status`, tells you when a task needs your approval or reached Done, and passes your answers to the task's orchestrator. It never edits code, moves cards or approves.
+
+Done is hidden: `H`, or a click on the `Done 12 ▸` chip, shows it as the last column.
+
+```text
+ Projects: All  default  orchestra  gpu-manager                          Done 12 ▸
+ ───────────────────────────────────────────────────────────────────────────────────
+  Orchestrate (1) │ Investigate (3) │ Plan (4)  │ Implement (1) │ Test (0) │ Review (6)
+  project lead    │ claude          │ opus      │ claude        │ claude   │ claude
+ ─────────────────│─────────────────│───────────│───────────────│──────────│───────────
+ ▸● orchestra     │ ● Why does …    │ ? Hidden  │ ● Attach …    │ —        │ …
+    opus · 3 run- │                 │   columns │               │          │
+    ning · 1 needs│                 │           │               │          │
+ ───────────────────────────────────────────────────────────────────────────────────
+ ❯ Tell an orchestrator… (the classifier picks the project)  · /task starts a task
+```
+
+A task whose plan or review waits for you shows `?` and counts in its orchestrator card's "need you".
+
+#### Using the bottom bar
+
+```text
+ ❯ <text>                      → classifier picks the project → that project's orchestrator (started if needed)
+ ❯ /task <prompt>              → a task, phase picked by the classifier or the focused column
+ ❯ /task plan <prompt>         → a task in Plan
+ ❯ /task !<prompt>             → a task on autopilot
+ ❯ /spawn, /subtask, /model …  → unchanged slash commands
+```
+
+| You want to | Type in the bottom bar |
+|---|---|
+| Ask a question, start an investigation | `why do Codex sessions lose their title?` → the orchestrator starts an Investigate session |
+| Get a change made | `add a dark theme to the phone page, run it yourself` → a task in Plan, on autopilot |
+| Check progress | `what's waiting on me?` → it runs `orchestra project status` and answers |
+| Approve without opening the card | `approve the dark theme plan` → it passes your words to that task's orchestrator |
+| Skip the orchestrator | `/task plan <prompt>` |
+
+- The status line says where the text went: `Snap → orchestra · sent to the orchestra orchestrator`.
+- Without `SUBQ_API_KEY`, or when the classifier fails, the text goes to the open tab's project, else `default`.
+- Wrong project: tell that orchestrator "this is for gpu-manager"; it hands your words over with `orchestra project start --project gpu-manager "<your words>"`.
+- Talking to one task is unchanged: click its card and type in the reply box on the right.
+- On the phone page, the composer does the same; its `Task` toggle starts a task directly.
+
+#### Project orchestrator vs task orchestrator
+
+| | Task orchestrator | Project orchestrator |
+|---|---|---|
+| Scope | one task | every task of one project |
+| Lifetime | until the task is Done | long-lived; one per project |
+| Worktree | its own branch | none; the repo root |
+| Writes | plan documents, briefs | nothing in the repo |
+| Starts | workers (`orchestra task worker start`) | tasks (`orchestra spawn`) |
+| Moves cards, approves | yes | no |
+| Sets task mode | its own task | tasks of its project |
+| Talks to Rohan about | its task | what to start, progress, approvals waiting, what finished |
+
+### 3. Start a task
+
+Type `/task <prompt>` and press Enter (a plain prompt goes to the project orchestrator, above). orchestra creates a worktree at `.orchestra/worktrees/<name>` on a new branch off the latest `origin/main`, starts the agent there in its own tmux session, and gives it your prompt. The new row shows **Starting**, then **Working** while the agent runs, and **Ready** when it is waiting for you.
 
 - `/claude <prompt>` or `/codex <prompt>` starts that agent for one task; `/backend codex` makes it the default.
 - `/model` opens a picker for the default agent and model of new sessions.
 - A multi-line paste stays in the prompt as a `[Pasted text #1 +12 lines]` token and is sent in full.
 
-### 3. Watch and steer a session
+### 4. Watch and steer a session
 
 Press Enter on a session to open it full screen. It looks exactly like the agent on its own, and you talk to it as usual. Press ← on an empty prompt to come back to the list; the session keeps running. Scroll with the mouse wheel, and start typing to jump back to the prompt.
 
-### 4. Pick up work from another agent
+### 5. Pick up work from another agent
 
 Select a session under "Claude Code · not in orchestra" (or Codex, or pi) and press Enter. It resumes in its own agent and its own directory, and is now one of your sessions. Press Ctrl+F instead to pick any agent or model (Claude Code, Codex, or any pi model) and fork a copy into a new worktree started from the commit the original is on. You continue the same conversation on another model while the original stays untouched. Ctrl+F also works on any of your own sessions: it makes a branch of the session, with its conversation and uncommitted work, running on the agent or model you pick.
 
-### 5. Move a session to another agent or model
+### 6. Move a session to another agent or model
 
 Select a session and press Ctrl+S:
 
@@ -82,13 +140,13 @@ Select a session and press Ctrl+S:
 
 Pick one (number keys work, and typing filters the list). The row shows **Switching** for a moment, then the session continues in the new agent with its whole conversation: what you asked, what the agent did, which commands it ran and what they printed. If you later switch back, the first agent gets its own original transcript back, plus only the turns that happened since.
 
-### 6. Ask without interrupting, or get a second opinion
+### 7. Ask without interrupting, or get a second opinion
 
 - `/btw what did the last test run print?` answers from a copy of the session's conversation and leaves the session alone.
 - `/recap` gives a one-line summary of where a session stands.
 - `/code-review` starts a separate, read-only reviewer on the session's worktree using your default agent. Codex or a pi model can review work Claude Code did, or the other way round.
 
-### 7. Branch, repeat, clean up
+### 8. Branch, repeat, clean up
 
 - `/spawn plan look into the flaky upgrade test` starts a new task from the selected session in the same Kanban project. `/subtask` does the same but links the new task under the selected one, so its card shows `↳ <parent>` and the parent shows how many sub-tasks it has. A leading phase word (a phase key or alias, e.g. `impl`) picks the column; Plan is the default. Before starting, orchestra asks a side model to pull the context the new task needs out of the parent conversation, and adds a pointer to the parent's transcript.
 - Agents can do the same from inside a session with `orchestra spawn`, so you can say "start a plan session for each of these issues" and keep working.
@@ -135,6 +193,8 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | Ctrl+P | Pin the selected session to the Pinned group at the top, or unpin it |
 | Ctrl+R | Rename the selected session |
 | Ctrl+X twice | Delete the selected session |
+| H on the board, or a click on the `Done 12 ▸` chip | Show or hide hidden columns (Done) |
+| Enter with text in the bottom bar | Send it to the project orchestrator the classifier picks |
 | ← / → on a group heading | Collapse or expand the group (remembered) |
 | / | Commands, with completions (Tab completes) |
 | ? on an empty prompt | Shortcuts |
@@ -148,6 +208,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 
 | Command | What it does |
 |---|---|
+| `/task [!] [phase] <prompt>` | Start a task directly instead of telling a project orchestrator; `!` = autopilot |
 | `/claude`, `/codex`, `/pi <prompt>` | Start a session on that agent |
 | `/background <prompt>` | Start a session without opening it |
 | `/backend <pi\|claude\|codex>` | Default agent for new sessions |
@@ -168,7 +229,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/theme <light\|dark>` | Colors for orchestra and new pi sessions |
 | `/bug <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
 
-On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] <prompt>` (start a task from the session it runs in; see `orchestra spawn --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; see `orchestra phase --help`), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
+On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] [--autopilot [--said TEXT]] <prompt>` (start a task from the session it runs in; `--said` records your words that asked for autopilot; see `orchestra spawn --help`), `orchestra project status|start|notify|tell|repo` (talk to a project's orchestrator; see `orchestra project --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; `orchestra phase set <phase> hidden yes|no` hides a column; see `orchestra phase --help`), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
 ### Worktrees
 
