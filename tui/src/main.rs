@@ -408,13 +408,19 @@ const RELINK: &str = "for L in \"${ORCHESTRA_BIN_DIR:-/nonexistent}/orchestra\" 
     if [ -L \"$L\" ]; then ln -sf \"$PWD/target/release/orchestra\" \"$L\" 2>/dev/null \
     || sudo -n ln -sf \"$PWD/target/release/orchestra\" \"$L\"; fi; done; true";
 
+/// Repoint pi theme symlinks made by an older install.sh (themes moved
+/// from skypilot/ to pi/themes/). Plain files are left alone.
+const THEME_RELINK: &str = "for T in orchestra-light orchestra-dark; do \
+    L=\"$HOME/.pi/agent/themes/$T.json\"; \
+    if [ -L \"$L\" ]; then ln -sfn \"$PWD/../pi/themes/$T.json\" \"$L\"; fi; done; true";
+
 fn upgrade() -> anyhow::Result<()> {
     println!("Upgrading orchestra...");
 
     let status = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "cd {} && git pull origin main && cd tui && source ~/.cargo/env && cargo build --release && {RELINK}",
+            "cd {} && git pull origin main && cd tui && source ~/.cargo/env && cargo build --release && {RELINK} && {THEME_RELINK}",
             paths::orchestra_checkout().display()
         ))
         .status()?;

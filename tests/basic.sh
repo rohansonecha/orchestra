@@ -15,9 +15,8 @@
 # tui-use writes to. We use `tmux detach-client` directly to test the
 # detach behavior, and separately verify the keybinding is set.
 #
-# Run on the test box (via tests/run-on-staging.sh):
+# Kills every tmux session: run only on a scratch machine or container.
 #   bash ~/orchestra/tests/basic.sh
-# Do NOT run directly on main-box — it kills all tmux sessions.
 
 set -euo pipefail
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # install.sh — Install orchestra, an agent orchestration platform for Claude Code,
-# Codex and pi (TUI + pi + pi look + SkyPilot CLI).
+# Codex and pi (TUI + pi + pi look).
 #
 # One-liner (public repo):
 #   curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install.sh | bash
@@ -150,16 +150,6 @@ if [ "$SKIP_DEPS" != "1" ]; then
       || die "pi install failed (npm global not writable and no passwordless sudo)"
   fi
   ok "pi"
-
-  if ! need_cmd sky; then
-    info "Installing SkyPilot CLI..."
-    if need_cmd pip3; then
-      pip3 install --upgrade "skypilot[kubernetes]"
-    else
-      die "pip3 not found. Install Python 3 first."
-    fi
-  fi
-  ok "sky"
 else
   step "Skipping dependency installs (SKIP_DEPS=1)"
   # shellcheck disable=SC1091
@@ -251,8 +241,8 @@ ok "~/.orchestra/skills → $ORCHESTRA_HOME/skills"
 # quiet startup. Existing pi settings are kept; only missing keys are added.
 mkdir -p "$HOME/.pi/agent/extensions" "$HOME/.pi/agent/themes"
 ln -sfn "$ORCHESTRA_HOME/pi/extensions/claude-look.ts" "$HOME/.pi/agent/extensions/claude-look.ts"
-ln -sfn "$ORCHESTRA_HOME/skypilot/pi-theme-light.json" "$HOME/.pi/agent/themes/orchestra-light.json"
-ln -sfn "$ORCHESTRA_HOME/skypilot/pi-theme.json" "$HOME/.pi/agent/themes/orchestra-dark.json"
+ln -sfn "$ORCHESTRA_HOME/pi/themes/orchestra-light.json" "$HOME/.pi/agent/themes/orchestra-light.json"
+ln -sfn "$ORCHESTRA_HOME/pi/themes/orchestra-dark.json" "$HOME/.pi/agent/themes/orchestra-dark.json"
 python3 - "$HOME/.pi/agent/settings.json" <<'PY' || warn "could not update pi settings"
 import json, os, sys
 p = sys.argv[1]
@@ -277,8 +267,7 @@ ${BOLD}${GREEN}Done!${RESET} Next steps:
 
   1. Fill in secrets:        ${CYAN}\$EDITOR $ORCHESTRA_HOME/private/env${RESET}
   2. Add pi model config:    ${CYAN}cp $ORCHESTRA_HOME/pi/models.json.example $ORCHESTRA_HOME/private/models.json${RESET} ${DIM}(edit host)${RESET}
-  3. Launch the main box:    ${CYAN}source $ORCHESTRA_HOME/private/env && sky launch --infra "\$SKY_INFRA" -c main-box $ORCHESTRA_HOME/skypilot/main-box.yaml${RESET}
-  4. Run the TUI:            ${CYAN}orchestra${RESET}
+  3. Run the TUI:            ${CYAN}orchestra${RESET}
 
 ${DIM}Docs: https://github.com/${ORCHESTRA_REPO}${RESET}
 EOF

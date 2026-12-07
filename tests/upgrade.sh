@@ -15,9 +15,8 @@
 # Ctrl+C) because tmux attach reads from /dev/tty, not the PTY that
 # tui-use writes to. We use `tmux detach-client` directly to test detach.
 #
-# Run on the test box (via tests/run-on-staging.sh):
+# Kills every tmux session: run only on a scratch machine or container.
 #   bash ~/orchestra/tests/upgrade.sh
-# Do NOT run directly on main-box — it kills all tmux sessions.
 
 set -euo pipefail
 
