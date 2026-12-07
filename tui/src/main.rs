@@ -253,6 +253,32 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            "resume" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if a.is_empty() || a.len() > 2 {
+                    eprintln!("usage: orchestra resume <session> [text]\n\nRestart a stopped session (e.g. an orchestrator stopped for being idle) on its own transcript, then send it the text, if given.");
+                    std::process::exit(2);
+                }
+                let Some(mut s) = spawn::find_session(&a[0]) else {
+                    eprintln!("no session named {}", a[0]);
+                    std::process::exit(1);
+                };
+                if session::tmux_alive(&s.name) {
+                    println!("{} is already running.", s.name);
+                } else if let Err(e) = session::resume(&mut s) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                } else {
+                    println!("Resumed {}.", s.name);
+                }
+                if let Some(text) = a.get(1) {
+                    if let Err(e) = commands::send_to_session(&s.name, text) {
+                        eprintln!("{e}");
+                        std::process::exit(1);
+                    }
+                }
+                return Ok(());
+            }
             "send" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if a.len() != 2 {
