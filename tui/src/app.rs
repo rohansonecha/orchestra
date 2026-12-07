@@ -636,12 +636,22 @@ impl App {
         }
         self.projects = self.db.list_projects();
         self.reload_phases();
-        let on_disk = session::load_sessions_with(live);
+        self.merge_disk_sessions(session::load_sessions_with(live));
+    }
+
+    /// Take changes made outside the TUI (the CLI, another process) from the
+    /// saved sessions, matched by id.
+    pub(crate) fn merge_disk_sessions(&mut self, on_disk: Vec<Session>) {
         for disk in on_disk {
             if self.switching.contains_key(&disk.name) {
                 continue;
             }
             if let Some(existing) = self.sessions.iter_mut().find(|s| s.id == disk.id) {
+                // A rename outside the TUI, such as `orchestra project forget`
+                // moving the old lead aside.
+                if existing.name != disk.name {
+                    existing.name = disk.name.clone();
+                }
                 if existing.title != disk.title {
                     existing.title = disk.title;
                 }
@@ -4514,6 +4524,37 @@ mod tests {
         app.open_doc();
         app.open_doc();
         assert!(app.rhs_view().doc_open);
+    }
+
+    #[test]
+    fn capital_d_goes_to_the_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = task_with_workers();
+        assert!(app.input.is_empty());
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "D");
+        assert!(!app.rhs_view().doc_open);
+    }
+
+    #[test]
+    fn capital_a_goes_to_the_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = task_with_workers();
+        let shown = app.rhs_session();
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "A");
+        assert_eq!(app.rhs_session(), shown, "the shown agent stays");
+    }
+
+    #[test]
+    fn disk_rename_is_followed() {
+        let (mut app, _) = board_app();
+        let id = app.sessions[0].id.clone();
+        let mut disk = session("a-0123abcd", SessionState::Idle);
+        disk.id = id.clone();
+        app.merge_disk_sessions(vec![disk]);
+        assert_eq!(app.sessions.len(), 3);
+        assert_eq!(app.sessions.iter().find(|s| s.id == id).unwrap().name, "a-0123abcd");
     }
 
     #[test]

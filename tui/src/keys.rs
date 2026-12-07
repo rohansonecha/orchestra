@@ -518,14 +518,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.cycle_doc(1);
                 return false;
             }
-            KeyCode::Char('D') => {
-                app.open_doc();
-                return false;
-            }
-            KeyCode::Char('A') => {
-                app.cycle_agent(1);
-                return false;
-            }
             KeyCode::Char(']') => {
                 app.resize_kanban_rhs(-4);
                 return false;

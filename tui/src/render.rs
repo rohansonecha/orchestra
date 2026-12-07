@@ -49,9 +49,9 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
                     ("F", "focus view: conversation left, documents right; esc back"),
-                    ("D / ctrl+d", "open the task's documents next to the chat; ctrl+d works in the reply box (Esc closes them)"),
+                    ("tab / shift+tab / ctrl+d", "show the task's documents next to the chat; × closes them"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
-                    ("A / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
+                    ("click / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
                     ("↑ in reply", "with messages queued for the agent: take them back into the reply box to edit, as in Claude Code; enter sends them"),
                     ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
@@ -693,7 +693,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · F focus · D docs · < > doc tabs · A agent · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ctrl+o hidden · ? help".into()
+        "↑↓←→ nav · Enter open · F focus · < > doc tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ctrl+o hidden · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
