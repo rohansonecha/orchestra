@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # install.sh — Install orchestra, an agent orchestration platform for Claude Code,
-# Codex and pi (TUI + pi + pi look + OpenClaw + SkyPilot CLI).
+# Codex and pi (TUI + pi + pi look + SkyPilot CLI).
 #
 # One-liner (public repo):
 #   curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install.sh | bash
@@ -105,14 +105,6 @@ node_ok_for_pi() {
   [ "$major" -gt 22 ] || { [ "$major" = "22" ] && [ "$minor" -ge 19 ]; }
 }
 
-# OpenClaw requires Node >=24.16 <25 || >=26.1.
-node_ok_for_openclaw() {
-  local major minor
-  major="$(node -p 'process.versions.node.split(".")[0]')"
-  minor="$(node -p 'process.versions.node.split(".")[1]')"
-  { [ "$major" = "24" ] && [ "$minor" -ge 16 ]; } || [ "$major" -ge 26 ]
-}
-
 install_rust() {
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
   # shellcheck disable=SC1091
@@ -158,17 +150,6 @@ if [ "$SKIP_DEPS" != "1" ]; then
       || die "pi install failed (npm global not writable and no passwordless sudo)"
   fi
   ok "pi"
-
-  if ! need_cmd openclaw; then
-    if node_ok_for_openclaw; then
-      info "Installing OpenClaw..."
-      npm_global openclaw@latest \
-        || warn "OpenClaw install failed — install manually: npm install -g openclaw@latest"
-    else
-      warn "OpenClaw requires Node >=24.16 (you have $(node --version)) — skipping. Upgrade Node, then: npm install -g openclaw@latest"
-    fi
-  fi
-  need_cmd openclaw && ok "openclaw" || true
 
   if ! need_cmd sky; then
     info "Installing SkyPilot CLI..."
