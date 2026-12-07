@@ -3418,8 +3418,33 @@ pub(crate) fn menu_has_option(menu: &[String], n: char) -> bool {
     })
 }
 
+/// Claude Code's working line, drawn above its input box while a turn
+/// runs: a spinner glyph, a verb ending in "…", then the elapsed time,
+/// e.g. "✶ Doodling… (2m 43s · ↓ 9.3k tokens)". When the turn ends it
+/// becomes "✻ Crunched for 2m 14s", with no "…".
+fn claude_spinner_line(line: &str) -> bool {
+    let t = line.trim_start();
+    let mut chars = t.chars();
+    let Some(glyph) = chars.next() else { return false };
+    if glyph.is_alphanumeric() || !matches!(glyph, '·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗') {
+        return false;
+    }
+    let rest = chars.as_str().trim_start();
+    let Some((verb, after)) = rest.split_once('…') else { return false };
+    !verb.is_empty()
+        && verb.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-')
+        // "(2m 43s · …)" or "(12s)": the parenthesis opens with the elapsed time.
+        && (after.strip_prefix(" (").is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) || after.trim().is_empty())
+}
+
 pub(crate) fn classify_pane(text: &str) -> PaneState {
-    if text.contains("esc to interrupt")
+    // The spinner sits just above the input box; looking only near the
+    // bottom keeps output that quotes it higher up from counting. A long
+    // status bar can cut "esc to interrupt" short, so the spinner is
+    // checked as well.
+    let near_bottom = text.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(claude_spinner_line);
+    if near_bottom
+        || text.contains("esc to interrupt")
         || text.contains("Working...")
         || text.contains(" Working ─")
         || text.contains(" Working ━")
@@ -4069,6 +4094,13 @@ mod pane_state_tests {
     #[test]
     fn interrupt_hint_is_working() {
         let pane = "Enter to select\n✢ Thinking…\n❯ \n  ⏵⏵ auto mode on · esc to interrupt\n";
+        // A long status bar cuts "esc to interrupt" short; the spinner
+        // line still says the agent is working.
+        let cut = "● Got it.\n\n✶ Doodling… (2m 43s · ↓ 12.2k tokens · thought for 2s)\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · ⧉ GLM-5.3 on Ironwood: Ag… · esc …\n";
+        assert_eq!(classify_pane(cut), PaneState::Working);
+        let done = "✻ Crunched for 2m 14s · done 6:28 PM · 2 shells, 2 monitors still running\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells, 2 monitors · ⧉ GLM-5.3 o\n";
+        assert_ne!(classify_pane(done), PaneState::Working);
+        assert_ne!(classify_pane("· Use the … (in a list)\n❯ \n"), PaneState::Working);
         assert_eq!(classify_pane(pane), PaneState::Working);
     }
 }
