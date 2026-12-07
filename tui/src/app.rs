@@ -1,6 +1,6 @@
 // app.rs — application state and logic: the session list, import view,
 // pickers and overlays, dispatch and slash-command handling, switching,
-// teleport, suspend and delete. Key handling lives in keys.rs, drawing in
+// suspend and delete. Key handling lives in keys.rs, drawing in
 // render.rs, startup and the CLI subcommands in main.rs.
 
 use std::collections::{HashMap, HashSet};
@@ -28,7 +28,6 @@ use crate::phases::{self, Phases};
 use crate::session::{self, Backend, Origin, Session, SessionState};
 use crate::spawn;
 use crate::switch;
-use crate::teleport;
 use crate::worktree;
 
 /// Shown when the document viewer is asked for on a task with none yet.
@@ -179,8 +178,6 @@ pub(crate) enum Overlay {
     Text { title: String, subtitle: String, body: String },
     /// /bug draft waiting for Enter to file it.
     Bug { title: String, body: String },
-    /// /teleport plan waiting for Enter to launch it.
-    Teleport { session: String, plan: teleport::Plan },
 }
 
 /// A finished switch or fork, from its worker thread. Converting a long
@@ -1851,7 +1848,7 @@ impl App {
             let texts: Vec<String> = due.into_iter().map(|(_, _, t)| t).collect();
             self.status_message = format!("Told '{}': {}", orch.display_title(), texts.join(" "));
             std::thread::spawn(move || {
-                if stopped && orch.remote.is_none() && session::resume(&mut orch).is_err() {
+                if stopped && session::resume(&mut orch).is_err() {
                     return;
                 }
                 for t in texts {
@@ -2161,67 +2158,8 @@ impl App {
                 let msg = self.suspend_session(i, session::StopReason::Command);
                 self.status_message = format!("{msg} — its conversation is kept; Enter resumes it");
             }
-            "teleport" => {
-                let Some(i) = need(self) else { return };
-                if args.trim() == "back" {
-                    self.status_message = self.teleport_back(i);
-                    return;
-                }
-                if let Some(r) = &self.sessions[i].remote {
-                    self.status_message = format!("{} already runs on {} — /teleport back to bring it home", self.sessions[i].name, r.cluster);
-                    return;
-                }
-                match teleport::plan(&self.sessions[i], args) {
-                    Ok(plan) => self.overlay = Some(Overlay::Teleport { session: self.sessions[i].name.clone(), plan }),
-                    Err(e) => self.status_message = format!("/teleport: {e}"),
-                }
-            }
             _ => {}
         }
-    }
-
-    /// Launch a confirmed /teleport plan: the pane runs `sky launch`, then
-    /// becomes an ssh view of the session's tmux on the box.
-    pub(crate) fn teleport_launch(&mut self, name: &str, plan: teleport::Plan) {
-        let Some(i) = self.sessions.iter().position(|s| s.name == name) else { return };
-        let sess = &mut self.sessions[i];
-        let _ = Command::new("tmux").args(["kill-session", "-t", name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-        let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
-        sess.remote = Some(plan.remote.clone());
-        sess.state = SessionState::Initializing;
-        if let Err(e) = session::spawn_with(sess, Some(&plan.launch)) {
-            sess.remote = None;
-            self.status_message = format!("Teleport failed to start: {e}");
-            return;
-        }
-        session::save_session(sess);
-        self.status_message = format!(
-            "Launching {} on {} — open the session to watch; stop the box later with: {}sky down {}",
-            plan.cluster, plan.infra, teleport::sky_env(), plan.cluster
-        );
-    }
-
-    /// /teleport back: copy the transcript and changed files home, then
-    /// resume locally. The cluster is left running for you to stop.
-    pub(crate) fn teleport_back(&mut self, i: usize) -> String {
-        let Some(remote) = self.sessions[i].remote.clone() else {
-            return format!("{} runs locally already", self.sessions[i].name);
-        };
-        let sess = &mut self.sessions[i];
-        let local = switch::native_transcript(sess).unwrap_or_else(|| sess.pi_session_dir().join("teleported.jsonl"));
-        let cmds = teleport::back_commands(sess, &remote, &local).join(" && ");
-        let name = sess.name.clone();
-        let _ = Command::new("tmux").args(["kill-session", "-t", &name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-        let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
-        sess.remote = None;
-        sess.origin = Origin::Resumed;
-        sess.state = SessionState::Initializing;
-        if let Err(e) = session::spawn_with(sess, Some(&cmds)) {
-            sess.remote = Some(remote);
-            return format!("Teleport back failed to start: {e}");
-        }
-        session::save_session(sess);
-        format!("Bringing {name} home from {} — the box is still up: sky down {}", remote.cluster, remote.cluster)
     }
 
     /// /branch: a new session with a copy of this one's conversation and
@@ -2516,7 +2454,6 @@ impl App {
             pane,
             attached: act.is_some_and(|a| a.attached),
             looping: act.is_some_and(|a| a.looping),
-            remote: s.remote.is_some(),
         }
     }
 
@@ -3628,7 +3565,6 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/issue", "<what went wrong> — draft a GitHub issue for orchestra"),
     ("/theme", "<light|dark> — colors for orchestra and new pi sessions"),
     ("/suspend", "stop the selected session's agent to free memory; Enter resumes it"),
-    ("/teleport", "[infra] — move the selected session to a SkyPilot box; /teleport back"),
     ("/rename", "<name> — rename the selected session"),
 ];
 

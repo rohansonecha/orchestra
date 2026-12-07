@@ -16,7 +16,6 @@ use crate::phases::Phase;
 use crate::session::{self, Backend, Session, SessionState};
 use crate::switch;
 use crate::task::Role;
-use crate::teleport;
 
 pub(crate) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     // Some terminals reserve the last row for the cursor.
@@ -98,21 +97,6 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
             subtitle: format!("Title: {title}"),
             body: body.clone(),
         }),
-        Some(Overlay::Teleport { session, plan }) => Some(agent_view::Overlay::Text {
-            title: format!("Teleport {session} to {}", plan.infra),
-            subtitle: format!("API server {} · cluster {}", plan.endpoint, plan.cluster),
-            body: {
-                let mut b = String::from("This launches a SkyPilot cluster and resumes the session there. It sends:\n");
-                for l in &plan.sends {
-                    b.push_str(&format!("  • {l}\n"));
-                }
-                for w in &plan.warnings {
-                    b.push_str(&format!("\n⚠ {w}\n"));
-                }
-                b.push_str(&format!("\nThe cluster costs money until you stop it: {}sky down {}\nTask file: {}", teleport::sky_env(), plan.cluster, plan.yaml.display()));
-                b
-            },
-        }),
         Some(Overlay::Picker(p)) => {
             let vis = p.visible();
             let current = app.picker_current(&p.purpose, &vis.iter().map(|o| (*o).clone()).collect::<Vec<_>>());
@@ -192,9 +176,6 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
                 },
                 meta: {
                     let mut m = agent.label();
-                    if let Some(r) = &s.remote {
-                        m = format!("☁ {} · {m}", r.cluster);
-                    }
                     if act.is_some_and(|a| a.looping) {
                         m = format!("↻ {m}");
                     }
@@ -310,8 +291,6 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         app.status_message.clone()
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
-    } else if matches!(app.overlay, Some(Overlay::Teleport { .. })) {
-        "enter to launch · esc to cancel".into()
     } else if matches!(app.overlay, Some(Overlay::Bug { .. })) {
         "enter to file this issue (public) · esc to cancel".into()
     } else if matches!(app.overlay, Some(Overlay::Text { .. })) {

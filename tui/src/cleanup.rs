@@ -77,14 +77,13 @@ pub struct StopFacts {
     pub attached: bool,
     /// It has a /loop.
     pub looping: bool,
-    pub remote: bool,
 }
 
 /// Orchestra stops a session on its own (idle suspend, finished worker) only
 /// when its pane is idle (not mid-turn, not on a question), nobody has it
-/// open, it has no /loop and it runs here.
+/// open and it has no /loop.
 pub fn session_may_stop(f: StopFacts) -> bool {
-    f.pane == PaneState::Idle && !f.attached && !f.looping && !f.remote
+    f.pane == PaneState::Idle && !f.attached && !f.looping
 }
 
 /// Stop a member's agent and log why.
@@ -94,7 +93,7 @@ pub fn stop_member(sess: &mut Session, why: &str) {
 }
 
 /// After a task moved to `to` (CLI, PWA or TUI): stop its finished workers,
-/// or every worker when it moved to Done. Only running, local agents whose
+/// or every worker when it moved to Done. Only running agents whose
 /// pane is idle are stopped. The orchestrator is left alone: a Done task is
 /// cleaned up later by the TUI (App::tidy_tasks), once the orchestrator has
 /// had its notice and gone idle. Returns the names stopped.
@@ -109,7 +108,7 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
             continue;
         }
         let Some(mut sess) = spawn::find_session(&m.session_id) else { continue };
-        if sess.remote.is_some() || !session::tmux_alive(&sess.name) || pane_state(&sess.name) != PaneState::Idle {
+        if !session::tmux_alive(&sess.name) || pane_state(&sess.name) != PaneState::Idle {
             continue;
         }
         let why = if done {
@@ -309,7 +308,7 @@ mod tests {
     }
 
     fn idle() -> StopFacts {
-        StopFacts { pane: PaneState::Idle, attached: false, looping: false, remote: false }
+        StopFacts { pane: PaneState::Idle, attached: false, looping: false }
     }
 
     #[test]
@@ -319,7 +318,6 @@ mod tests {
         assert!(!session_may_stop(StopFacts { pane: PaneState::Working, ..idle() }));
         assert!(!session_may_stop(StopFacts { attached: true, ..idle() }));
         assert!(!session_may_stop(StopFacts { looping: true, ..idle() }));
-        assert!(!session_may_stop(StopFacts { remote: true, ..idle() }));
     }
 
     const NOW: u64 = 1_000_000;

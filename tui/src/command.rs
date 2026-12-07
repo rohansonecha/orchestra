@@ -89,7 +89,7 @@ pub fn parse(input: &str) -> DispatchCommand {
             _ => DispatchCommand::Unknown { raw: trimmed.to_string() },
         },
         "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw" | "recap" | "issue"
-        | "feature" | "review" | "bug" | "qq" | "teleport" | "suspend" | "spawn" | "subtask" => {
+        | "feature" | "review" | "bug" | "qq" | "suspend" | "spawn" | "subtask" => {
             DispatchCommand::Session { name: cmd.to_string(), args: rest.to_string() }
         }
         // No target: open the picker.
@@ -114,6 +114,11 @@ mod tests {
     fn empty_is_plain() {
         assert_eq!(parse(""), DispatchCommand::PlainPrompt { text: String::new() });
         assert_eq!(parse("   "), DispatchCommand::PlainPrompt { text: String::new() });
+    }
+
+    #[test]
+    fn teleport_is_unknown() {
+        assert!(matches!(parse("/teleport k8s"), DispatchCommand::Unknown { .. }));
     }
 
     #[test]

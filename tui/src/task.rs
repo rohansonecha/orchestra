@@ -228,7 +228,7 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
         // Reopened: clean it again when it next reaches Done, and wake the
         // orchestrator the cleanup stopped so the notice reaches it.
         let _ = db.clear_cleanup(task_id);
-        if let Some(o) = orch.as_mut().filter(|o| o.remote.is_none() && !session::tmux_alive(&o.name)) {
+        if let Some(o) = orch.as_mut().filter(|o| !session::tmux_alive(&o.name)) {
             if !Path::new(&o.worktree_path).is_dir() {
                 note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());
             } else if let Err(e) = session::resume(o) {

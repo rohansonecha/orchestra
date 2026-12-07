@@ -343,14 +343,6 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
             }
             return true;
         }
-        Overlay::Teleport { session, plan } => {
-            match key.code {
-                KeyCode::Enter => app.teleport_launch(&session, plan),
-                KeyCode::Esc => app.status_message = "Teleport cancelled — nothing was launched".into(),
-                _ => app.overlay = Some(Overlay::Teleport { session, plan }),
-            }
-            return true;
-        }
         // Shortcut list and answers: any key closes them.
         _ => return true,
     };

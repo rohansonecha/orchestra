@@ -82,7 +82,6 @@ mod session;
 mod spawn;
 mod switch;
 mod task;
-mod teleport;
 mod view_state;
 mod worktree;
 
@@ -407,7 +406,6 @@ fn describe_view(app: &App) -> String {
         Some(app::Overlay::Picker(_)) => "picker",
         Some(app::Overlay::Text { .. }) => "text",
         Some(app::Overlay::Bug { .. }) => "bug report",
-        Some(app::Overlay::Teleport { .. }) => "teleport",
     };
     format!(
         "{:?} view, input mode {:?}, overlay {overlay}, row {} of {}, prompt {} chars",

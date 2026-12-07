@@ -167,7 +167,6 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/import`, `/import all` | Jump to outside sessions; show them from every directory |
 | `/theme <light\|dark>` | Colors for orchestra and new pi sessions |
 | `/bug <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
-| `/teleport [infra]`, `/teleport back` | Move the selected session to a SkyPilot cluster and back (experimental, see below) |
 
 On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] <prompt>` (start a task from the session it runs in; see `orchestra spawn --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; see `orchestra phase --help`), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
@@ -237,8 +236,6 @@ orchestra runs anywhere you have a terminal. To keep sessions running on a remot
 4. Launch it: `source private/env && sky launch --infra "$SKY_INFRA" -c main-box skypilot/main-box.yaml`
 5. Connect and run it: `ssh main-box`, then `orchestra`. The box sets `ORCHESTRA_WORK_REPO`, so sessions get worktrees in its work repo.
 
-`/teleport` moves a single session to its own SkyPilot cluster and back. Before launching, it always shows the API server, the cluster and everything it will send. It passes secrets by name only, and it can use its own API server (`SKY_API_ENDPOINT` with `ORCHESTRA_SKY_API_TOKEN` or `ORCHESTRA_SKY_TOKEN_FILE` in `~/.orchestra/env`) without touching `~/.sky/config.yaml`. It is experimental: the plan and the task file are tested, but a real launch is not yet.
-
 ## Architecture
 
 ```
@@ -276,7 +273,6 @@ orchestra/
 │   ├── db.rs            # ~/.orchestra/orchestra.db: projects, tasks, task sessions, phase moves
 │   ├── phases.rs        # Kanban phases as data; orchestra phase
 │   ├── coverage.rs      # orchestra roi
-│   ├── teleport.rs      # /teleport (experimental)
 │   ├── worktree.rs      # worktrees, .worktreeinclude
 │   ├── repo.rs          # finds the repo and its default branch
 │   ├── line_edit.rs     # prompt editing keys
@@ -304,7 +300,6 @@ orchestra/
 - **Better Codex coverage:** translate Codex's multi-step `exec` programs into individual tool calls instead of text. `orchestra roi` lists which calls fall back to text most often.
 - **Handoff summaries:** have an agent summarize its decisions before a switch, to carry over what hidden reasoning and encrypted compaction can't.
 - **Chat entrypoints:** dispatch and check on sessions from Slack or Telegram.
-- **Teleport:** validate real launches, and make moving sessions between machines routine.
 
 ## License
 

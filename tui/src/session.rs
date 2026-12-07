@@ -121,9 +121,6 @@ pub struct Session {
     /// the first switch). See switch.rs.
     #[serde(default)]
     pub segments: Vec<Segment>,
-    /// Set while the session runs on a SkyPilot box (/teleport).
-    #[serde(default)]
-    pub remote: Option<crate::teleport::Remote>,
     /// Display name shown in the list (Ctrl+R / /rename). Independent of
     /// `name`, which is the tmux session, worktree and branch identity.
     #[serde(default)]
@@ -166,7 +163,6 @@ impl Session {
             branch: None,
             external_id: None,
             segments: Vec::new(),
-            remote: None,
             title: None,
             stopped: None,
         }
@@ -352,11 +348,6 @@ pub struct Launch {
 }
 
 pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
-    if let Some(remote) = &sess.remote {
-        // The agent runs on the box; this pane is an ssh view of it.
-        let attach = crate::teleport::pane_command(sess, remote, None);
-        return Launch { first: attach.clone(), restart: attach };
-    }
     let prompt_arg = if sess.prompt.trim().is_empty() || sess.origin != Origin::New {
         String::new()
     } else {
@@ -698,12 +689,6 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
 /// user can return to the orchestra TUI without killing the agent. Use
 /// Escape to interrupt agent operations.
 pub fn spawn(sess: &Session) -> std::io::Result<()> {
-    spawn_with(sess, None)
-}
-
-/// Like `spawn`, running `pre` in the pane first (a `sky launch`, or the
-/// copy back from a box); the agent starts only if it succeeds.
-pub fn spawn_with(sess: &Session, pre: Option<&str>) -> std::io::Result<()> {
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
@@ -711,10 +696,7 @@ pub fn spawn_with(sess: &Session, pre: Option<&str>) -> std::io::Result<()> {
         Backend::Pi | Backend::Claude => write_system_prompt(&sess.id),
         Backend::Codex => None,
     };
-    let mut launch = launch_commands(sess, system_prompt.as_deref());
-    if let Some(pre) = pre {
-        launch.first = format!("{{ {pre}; }} && {}", launch.first);
-    }
+    let launch = launch_commands(sess, system_prompt.as_deref());
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
     let env_file = sq(&paths::env_file().to_string_lossy());
@@ -753,7 +735,7 @@ pub fn spawn_with(sess: &Session, pre: Option<&str>) -> std::io::Result<()> {
     // Write ~/.tmux.conf if it doesn't exist. The tmux server reads this
     // file on startup (before creating any sessions), so settings like
     // default-terminal are applied before the session's PTY is created.
-    // The main-box has TERM=dumb, so without this, tmux defaults to
+    // Some hosts set TERM=dumb, so without this, tmux defaults to
     // "screen" (8 colors) causing weird highlighting in agent output.
     let left_check = left_key_check();
     let tmux_conf = paths::home().join(".tmux.conf");
@@ -1122,22 +1104,20 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
     if !Path::new(&sess.worktree_path).is_dir() {
         return Err(format!("{} can't resume: its directory {} is gone", sess.display_title(), sess.worktree_path));
     }
-    if sess.remote.is_none() {
-        match (sess.backend, crate::switch::native_transcript(sess)) {
-            (_, None) => {} // nothing recorded yet: start fresh with its prompt
-            (Backend::Pi, Some(_)) => sess.origin = Origin::Resumed,
-            (Backend::Claude, Some(_)) => {
-                sess.origin = Origin::Resumed;
-                if sess.external_id.is_none() {
-                    sess.external_id = Some(sess.id.clone());
-                }
+    match (sess.backend, crate::switch::native_transcript(sess)) {
+        (_, None) => {} // nothing recorded yet: start fresh with its prompt
+        (Backend::Pi, Some(_)) => sess.origin = Origin::Resumed,
+        (Backend::Claude, Some(_)) => {
+            sess.origin = Origin::Resumed;
+            if sess.external_id.is_none() {
+                sess.external_id = Some(sess.id.clone());
             }
-            (Backend::Codex, Some(_)) => {
-                sess.origin = Origin::Resumed;
-                if sess.external_id.is_none() {
-                    // (codex-open finds it on start if this can't yet)
-                    sess.external_id = crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at).map(|(id, _)| id);
-                }
+        }
+        (Backend::Codex, Some(_)) => {
+            sess.origin = Origin::Resumed;
+            if sess.external_id.is_none() {
+                // (codex-open finds it on start if this can't yet)
+                sess.external_id = crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at).map(|(id, _)| id);
             }
         }
     }
@@ -1283,6 +1263,15 @@ mod tests {
         assert_eq!(s.backend, Backend::Pi);
         assert_eq!(s.origin, Origin::New);
         assert!(s.branch.is_none());
+    }
+
+    #[test]
+    fn state_json_with_remote_still_loads() {
+        // Sessions saved before /teleport was removed may carry "remote".
+        let old = r#"{"name":"a","prompt":"p","worktree_path":"/tmp","created_at":1,"last_activity":1,
+            "state":"Working","remote":{"cluster":"orch-a","infra":"k8s","endpoint":null}}"#;
+        let s: Session = serde_json::from_str(old).unwrap();
+        assert_eq!(s.name, "a");
     }
 
     #[test]
