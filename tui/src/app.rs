@@ -3901,6 +3901,14 @@ fn claude_agents_wait_line(line: &str) -> bool {
     rest.starts_with(" background agent to finish") || rest.starts_with(" background agents to finish")
 }
 
+/// A line Claude Code draws at column 0 for the turn's status: a spinner
+/// glyph and a space, e.g. "✶ Doodling… (2m)", "✻ Waiting for 1 background
+/// agent to finish" or "✻ Brewed for 6s · done 10:02 PM".
+fn turn_status_line(line: &str) -> bool {
+    let mut chars = line.chars();
+    matches!(chars.next(), Some('·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗')) && chars.next() == Some(' ')
+}
+
 /// Claude Code lists running subagents under its status bar, one row
 /// each, indented two spaces: "  ● main", "  ◯ general-purpose  Checking
 /// … 6m 49s · ↓ 270.7k tokens". Returns the pane's lines without those
@@ -3921,7 +3929,7 @@ fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     for (i, l) in lines.iter().enumerate() {
         if i > input && row(l) {
             let name = l.trim_start()[4..].trim_start(); // both glyphs are 3 bytes + space
-            if !name.starts_with("main") && l.contains(" · ↓ ") && l.trim_end().ends_with("tokens") {
+            if !name.starts_with("main") && (l.contains(" · ↓ ") || l.contains(" · ↑ ")) && l.trim_end().ends_with("tokens") {
                 live = true;
             }
             continue;
@@ -3941,7 +3949,9 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     let (lines, live_agent) = split_agent_list(text);
     let near_bottom = lines.iter().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| claude_spinner_line(l));
     // Waiting on background subagents is still a running turn.
-    let agents_wait = lines.iter().any(|l| claude_agents_wait_line(l));
+    // Claude leaves old waiting lines in the transcript, so only the last
+    // turn-status line (a spinner glyph at column 0) counts.
+    let agents_wait = lines.iter().rev().find(|l| turn_status_line(l)).is_some_and(|l| claude_agents_wait_line(l));
     if near_bottom
         || agents_wait
         || live_agent
@@ -4998,6 +5008,23 @@ mod pane_state_tests {
             long.push_str(&format!("  ◯ general-purpose  task {i}\n"));
         }
         assert_eq!(classify_pane(&long), PaneState::Working);
+    }
+
+    #[test]
+    fn stale_waiting_line_is_not_working() {
+        // Claude keeps old waiting lines in the transcript; the turn that
+        // followed ended. Trimmed from a live capture (tester, round 1).
+        let ended = "› Message from @general-purpose (ctrl+o to expand)\n● Only one of the two waits happened.\n✻ Waiting for 1 background agent to finish\n● Agent \"Sleep 150 seconds (1)\" finished · 2m 42s\n● Both agents are now finished.\n✻ Brewed for 6s · done 10:02 PM\n────────\n❯\u{a0}are they done yet?\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · /tasks to see subagents · ← 2 agents\n";
+        assert_eq!(classify_pane(ended), PaneState::Idle);
+        // A main turn that ended while agents still wait on their shells.
+        let shells = "✻ Waiting for 2 background agents to finish\n● Started both.\n✻ Worked for 17s · done 9:51 PM · 2 shells still running\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(shells), PaneState::Idle);
+        // An earlier "done" line followed by a new waiting line is Working.
+        let again = "✻ Brewed for 6s · done 10:02 PM\n● Relaunching agent 2.\n✻ Waiting for 1 background agent to finish\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(again), PaneState::Working);
+        // Live agent rows can show "↑" instead of "↓".
+        let up = "● ok\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n  ● main\n  ◯ general-purpose  Sleep 150 seconds (1)   1s · ↑ 42.1k tokens\n";
+        assert_eq!(classify_pane(up), PaneState::Working);
     }
 }
 
