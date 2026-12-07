@@ -134,28 +134,30 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
     let worker_missing = role != Role::Orchestrator && waiting == Agent::Missing;
 
     let Some(row) = row.filter(|r| r.line == line) else {
-        // A new line.
+        // A new line. Not told yet: drop the row of the old line, so the
+        // old text is told again if the line comes back to it.
+        let not_yet = || if row.is_some() { Decision::Clear } else { Decision::Nothing };
         if row.is_none() && now.saturating_sub(doc.changed_at) >= FRESH_SECS {
             return Decision::Store(wait(WaitState::Ignored));
         }
         if role == Role::Orchestrator {
             if waiting == Agent::Asking {
-                return Decision::Nothing;
+                return not_yet();
             }
             return Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: wait(WaitState::Told) };
         }
         // The orchestrator writes the line before `worker start` returns.
         if now.saturating_sub(doc.changed_at) < WORKER_GRACE_SECS {
-            return Decision::Nothing;
+            return not_yet();
         }
         if worker_missing {
             if orchestrator == Agent::Asking {
-                return Decision::Nothing;
+                return not_yet();
             }
             return Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, row: wait(WaitState::Told) };
         }
         if matches!(waiting, Agent::Working | Agent::Asking) {
-            return Decision::Nothing;
+            return not_yet();
         }
         return Decision::Send { to: role, send: Send::Notice, row: wait(WaitState::Told) };
     };
@@ -371,6 +373,54 @@ mod tests {
             decide(&d, Some(&retry(NOW - 61)), Agent::Missing, Agent::Idle, NOW),
             Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, .. }
         ));
+    }
+
+    #[test]
+    fn a_line_that_comes_back_is_told_again() {
+        let a = st("done", "orchestrator", 3);
+        let b = st("ready", "reviewer", 3);
+        let told_a = row(&a, Role::Orchestrator, WaitState::Told, NOW - 100);
+        let d = doc("review.md", &b, NOW - 70);
+        assert_eq!(decide(&d, Some(&told_a), Agent::Working, Agent::Idle, NOW), Decision::Clear);
+        let d = doc("review.md", &a, NOW);
+        assert_eq!(
+            decide(&d, None, Agent::Idle, Agent::Idle, NOW),
+            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&a, Role::Orchestrator, WaitState::Told, NOW) }
+        );
+    }
+
+    #[test]
+    fn same_line_after_a_reviewer_round_is_told_again() {
+        let back = st("done", "orchestrator", 3);
+        let out = st("ready", "reviewer", 3);
+        let mut stored: Option<Wait> = None;
+        // Apply a decision to the stored row, as watch::tick does.
+        let apply = |d: &Decision, stored: &mut Option<Wait>| match d {
+            Decision::Clear => *stored = None,
+            Decision::Store(w) | Decision::Send { row: w, .. } => *stored = Some(w.clone()),
+            Decision::Nothing => {}
+        };
+        // (1) Handed back: the orchestrator is told.
+        let d1 = decide(&doc("review.md", &back, NOW), stored.as_ref(), Agent::Idle, Agent::Idle, NOW);
+        assert_eq!(
+            d1,
+            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&back, Role::Orchestrator, WaitState::Told, NOW) }
+        );
+        apply(&d1, &mut stored);
+        // (2) Sent to the reviewer, who works: the old row goes.
+        let t2 = NOW + 100;
+        let d2 = decide(&doc("review.md", &out, t2 - 70), stored.as_ref(), Agent::Working, Agent::Idle, t2);
+        assert_ne!(d2, Decision::Nothing, "keeping the step-1 row would hide step 3");
+        assert_eq!(d2, Decision::Clear);
+        apply(&d2, &mut stored);
+        assert!(stored.is_none());
+        // (3) The exact same line as step 1 comes back: told again.
+        let t3 = NOW + 1000;
+        let d3 = decide(&doc("review.md", &back, t3), stored.as_ref(), Agent::Idle, Agent::Idle, t3);
+        assert_eq!(
+            d3,
+            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&back, Role::Orchestrator, WaitState::Told, t3) }
+        );
     }
 
     #[test]
