@@ -119,6 +119,9 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
         // The document viewer's tabs.
         KeyCode::Tab => app.cycle_doc(1),
         KeyCode::BackTab => app.cycle_doc(-1),
+        // Messages queued for the agent: Up takes them back to edit, as in
+        // Claude Code. With nothing queued, Up and Down choose the agent.
+        KeyCode::Up if app.rhs_input.is_empty() && app.rhs_has_queued() => app.pull_back_queued(),
         // The agent the chat shows.
         KeyCode::Up if app.rhs_input.is_empty() => app.cycle_agent(-1),
         KeyCode::Down if app.rhs_input.is_empty() => app.cycle_agent(1),

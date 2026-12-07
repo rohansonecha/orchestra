@@ -5,6 +5,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU8;
+use std::sync::Arc;
 use std::process::Command;
 use std::time::{Instant, SystemTime};
 
@@ -52,6 +54,18 @@ pub(crate) struct SentReply {
     pub(crate) title: String,
     pub(crate) text: String,
     pub(crate) result: Result<(), String>,
+}
+
+/// Queued messages taken back from an agent (see `App::pull_back_queued`).
+pub(crate) struct PulledQueue {
+    pub(crate) session: String,
+    pub(crate) sid: String,
+    pub(crate) result: Result<Vec<String>, String>,
+}
+
+/// `text` on one line, runs of whitespace made single spaces.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Which TUI view is active (toggled with Tab).
@@ -259,8 +273,13 @@ pub(crate) struct App {
     pub(crate) spawn_tx: std::sync::mpsc::Sender<Result<String, String>>,
     pub(crate) spawn_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     /// Replies typed in the RHS that are still being delivered, by session
-    /// name; shown in the preview until the agent takes them.
-    pub(crate) sending: HashMap<String, Vec<String>>,
+    /// name, each with its send state (`commands::SEND_PENDING` …); shown in
+    /// the preview until the agent takes them.
+    pub(crate) sending: HashMap<String, Vec<(String, Arc<AtomicU8>)>>,
+    /// The session id whose queued messages are being taken back.
+    pub(crate) pulling: Option<String>,
+    pub(crate) pulled_tx: std::sync::mpsc::Sender<PulledQueue>,
+    pub(crate) pulled_rx: std::sync::mpsc::Receiver<PulledQueue>,
     /// Last Esc interrupt from the reply box (session id, when): a second
     /// Esc soon after leaves the reply box instead of interrupting again.
     pub(crate) interrupted: Option<(String, Instant)>,
@@ -389,6 +408,7 @@ impl App {
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
+        let (pulled_tx, pulled_rx) = std::sync::mpsc::channel();
         let tasks = db.load_tasks();
         let members = db.load_members();
         let projects = db.list_projects();
@@ -420,6 +440,9 @@ impl App {
             spawn_tx,
             spawn_rx,
             sending: HashMap::new(),
+            pulling: None,
+            pulled_tx,
+            pulled_rx,
             interrupted: None,
             sent_tx,
             sent_rx,
@@ -1420,10 +1443,11 @@ impl App {
         self.preview_cache.remove(&sid);
         self.activity_scanned = None;
         self.status_message = format!("Sending reply to '{title}'…");
-        self.sending.entry(name.clone()).or_default().push(text.clone());
+        let state = Arc::new(AtomicU8::new(commands::SEND_PENDING));
+        self.sending.entry(name.clone()).or_default().push((text.clone(), state.clone()));
         let tx = self.sent_tx.clone();
         std::thread::spawn(move || {
-            let result = commands::send_to_session(&name, &text);
+            let result = commands::send_to_session_claimed(&name, &text, &state);
             let _ = tx.send(SentReply { session: name, sid, title, text, result });
         });
     }
@@ -1441,6 +1465,110 @@ impl App {
         !act.queued.is_empty()
             || self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
+    }
+
+    /// Whether the agent the chat shows has messages queued for it that Up
+    /// can take back: undelivered replies, pi/Codex's on-screen queue, or
+    /// Claude Code's transcript queue (as cached for the chat).
+    pub(crate) fn rhs_has_queued(&self) -> bool {
+        let Some(idx) = self.rhs_session() else { return false };
+        let s = &self.sessions[idx];
+        self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
+            || self.activity.get(&s.name).is_some_and(|a| !a.queued.is_empty())
+            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
+    }
+
+    /// Up in an empty reply box with messages queued: take them back to edit,
+    /// as Up does in Claude Code. Undelivered replies come back at once; the
+    /// agent's own queue comes back from a thread (see `poll_pulled`).
+    pub(crate) fn pull_back_queued(&mut self) {
+        let Some(idx) = self.rhs_session() else { return };
+        if self.pulling.is_some() {
+            self.status_message = "Still taking back the queued messages…".into();
+            return;
+        }
+        let name = self.sessions[idx].name.clone();
+        let sid = self.sessions[idx].id.clone();
+        let backend = self.sessions[idx].backend;
+        let mut taken: Vec<String> = Vec::new();
+        if let Some(list) = self.sending.get_mut(&name) {
+            list.retain(|(text, state)| {
+                if commands::claim_send(state, commands::SEND_CANCELLED) {
+                    taken.push(text.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            if list.is_empty() {
+                self.sending.remove(&name);
+            }
+        }
+        if !taken.is_empty() {
+            let t = flat(&taken.join(" "));
+            self.rhs_input = if self.rhs_input.trim().is_empty() { t } else { format!("{} {t}", self.rhs_input.trim_end()) };
+            self.rhs_cursor = self.rhs_input.chars().count();
+        }
+        let agent_has = self.activity.get(&name).is_some_and(|a| !a.queued.is_empty())
+            || self.preview_cache.get(&sid).is_some_and(|(_, l)| l.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued));
+        if agent_has {
+            self.pulling = Some(sid.clone());
+            let transcript = (backend == Backend::Claude).then(|| switch::native_transcript(&self.sessions[idx])).flatten();
+            let tx = self.pulled_tx.clone();
+            let (session, psid) = (name.clone(), sid.clone());
+            std::thread::spawn(move || {
+                let result = commands::pull_queued(&session, backend, transcript.as_deref());
+                let _ = tx.send(PulledQueue { session, sid: psid, result });
+            });
+        }
+        self.status_message = if agent_has {
+            "Taking back the queued messages…".into()
+        } else if taken.len() == 1 {
+            "Took back the undelivered reply — edit it and press Enter to send".into()
+        } else {
+            format!("Took back {} undelivered replies — edit and press Enter to send", taken.len())
+        };
+        self.preview_cache.remove(&sid);
+        self.activity_scanned = None;
+    }
+
+    /// Settle finished `pull_back_queued` threads: put the taken-back
+    /// messages in front of that session's reply text.
+    pub(crate) fn poll_pulled(&mut self) {
+        while let Ok(p) = self.pulled_rx.try_recv() {
+            self.pulling = None;
+            self.preview_cache.remove(&p.sid);
+            self.activity_scanned = None;
+            if let Some(a) = self.activity.get_mut(&p.session) {
+                a.queued.clear();
+            }
+            let texts = match p.result {
+                Err(e) => {
+                    self.status_message = format!("Could not take back the queued messages: {e}");
+                    continue;
+                }
+                Ok(texts) => texts,
+            };
+            let t = flat(&texts.join(" "));
+            if t.is_empty() {
+                self.status_message = "Nothing was queued any more".into();
+                continue;
+            }
+            let join = |old: &str| if old.trim().is_empty() { t.clone() } else { format!("{t} {}", old.trim_start()) };
+            if self.rhs_owner.as_deref() == Some(p.sid.as_str()) {
+                self.rhs_input = join(&self.rhs_input);
+                self.rhs_cursor = self.rhs_input.chars().count();
+            } else {
+                let d = self.rhs_drafts.entry(p.sid).or_default();
+                d.0 = join(&d.0);
+                d.1 = d.0.chars().count();
+            }
+            self.status_message = if texts.len() == 1 {
+                "Took back the queued message — edit it and press Enter to send".into()
+            } else {
+                format!("Took back {} queued messages — edit and press Enter to send", texts.len())
+            };
+        }
     }
 
     /// Esc in the reply box: with messages queued for a working agent,
@@ -1493,8 +1621,14 @@ impl App {
     /// put the text back in that task's reply box so nothing is lost.
     pub(crate) fn poll_sent(&mut self) {
         while let Ok(done) = self.sent_rx.try_recv() {
+            // Taken back by Up: already out of `sending` and in the reply box.
+            if done.result.as_ref().err().map(String::as_str) == Some(commands::SEND_CANCELLED_ERR) {
+                self.preview_cache.remove(&done.sid);
+                self.activity_scanned = None;
+                continue;
+            }
             if let Some(list) = self.sending.get_mut(&done.session) {
-                if let Some(p) = list.iter().position(|t| t == &done.text) {
+                if let Some(p) = list.iter().position(|(t, _)| t == &done.text) {
                     list.remove(p);
                 }
                 if list.is_empty() {
@@ -1735,6 +1869,7 @@ impl App {
         self.poll_side_answer();
         self.poll_spawns();
         self.poll_sent();
+        self.poll_pulled();
         self.finish_switches();
         self.finish_classifications();
         self.finish_titles();
@@ -3854,6 +3989,87 @@ mod tests {
         app.rhs_escape();
         assert_ne!(app.input_mode, InputMode::RhsReply, "the next Esc goes to the board's prompt");
         assert!(app.interrupted.is_none());
+    }
+
+    fn queued_state(v: u8) -> Arc<AtomicU8> {
+        Arc::new(AtomicU8::new(v))
+    }
+
+    #[test]
+    fn up_takes_back_undelivered_replies() {
+        use std::sync::atomic::Ordering;
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let idx = app.rhs_session().unwrap();
+        let name = app.sessions[idx].name.clone();
+        let (s1, s2, s3) = (queued_state(commands::SEND_PENDING), queued_state(commands::SEND_TYPING), queued_state(commands::SEND_PENDING));
+        app.sending.insert(name.clone(), vec![("first".into(), s1.clone()), ("typing".into(), s2.clone()), ("second".into(), s3.clone())]);
+        app.pull_back_queued();
+        assert_eq!(app.rhs_input, "first second");
+        assert_eq!(app.rhs_cursor, "first second".chars().count());
+        let left: Vec<&str> = app.sending[&name].iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(left, ["typing"]);
+        assert_eq!(s1.load(Ordering::SeqCst), commands::SEND_CANCELLED);
+        assert_eq!(s3.load(Ordering::SeqCst), commands::SEND_CANCELLED);
+        assert_eq!(s2.load(Ordering::SeqCst), commands::SEND_TYPING);
+        assert!(app.pulling.is_none(), "no agent queue: nothing to pull from the agent");
+    }
+
+    #[test]
+    fn pulled_queue_goes_before_typed_text() {
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
+        app.rhs_owner = Some(sid.clone());
+        app.rhs_input = "typed".into();
+        app.pulling = Some(sid.clone());
+        app.pulled_tx.send(PulledQueue { session: name, sid, result: Ok(vec!["a\nb".into(), "c".into()]) }).unwrap();
+        app.poll_pulled();
+        assert_eq!(app.rhs_input, "a b c typed");
+        assert_eq!(app.rhs_cursor, "a b c typed".chars().count());
+        assert!(app.pulling.is_none());
+    }
+
+    #[test]
+    fn pulled_queue_for_another_agent_goes_to_its_draft() {
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        app.rhs_owner = Some(app.sessions[idx].id.clone());
+        app.rhs_input = "typed".into();
+        let other = app.sessions.iter().position(|s| s.name == "t").unwrap();
+        let (sid, name) = (app.sessions[other].id.clone(), app.sessions[other].name.clone());
+        app.pulled_tx.send(PulledQueue { session: name, sid: sid.clone(), result: Ok(vec!["a\nb".into(), "c".into()]) }).unwrap();
+        app.poll_pulled();
+        assert_eq!(app.rhs_drafts[&sid].0, "a b c");
+        assert_eq!(app.rhs_input, "typed");
+    }
+
+    #[test]
+    fn rhs_has_queued_counts_undelivered_replies_while_idle() {
+        let (mut app, _) = task_with_workers();
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        assert!(!app.activity.contains_key(&name));
+        app.sending.insert(name.clone(), vec![("x".into(), queued_state(commands::SEND_PENDING))]);
+        assert!(app.rhs_has_queued());
+        app.sending.clear();
+        assert!(!app.rhs_has_queued());
+    }
+
+    #[test]
+    fn up_in_reply_box_takes_back_queue_before_cycling() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let before = app.rhs_session();
+        let name = app.sessions[before.unwrap()].name.clone();
+        app.sending.insert(name, vec![("edit me".into(), queued_state(commands::SEND_PENDING))]);
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(app.rhs_input, "edit me");
+        assert_eq!(app.rhs_session(), before, "the agent is unchanged");
+        app.rhs_input.clear();
+        app.rhs_cursor = 0;
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_ne!(app.rhs_session(), before, "nothing queued: Up chooses the agent");
     }
 
     #[test]

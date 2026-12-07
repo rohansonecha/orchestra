@@ -612,6 +612,18 @@ pub fn claude_pending(path: &Path) -> Vec<String> {
     open.into_iter().flatten().filter(|t| !t.is_empty()).collect()
 }
 
+/// The `operation` of the newest queue-operation entry in a Claude Code
+/// transcript ("enqueue", "remove", "dequeue", "popAll"), if any.
+pub fn claude_last_queue_op(path: &Path) -> Option<String> {
+    let lines = read_lines(path).ok()?;
+    lines
+        .iter()
+        .rev()
+        .find(|e| e.get("type").and_then(Value::as_str) == Some("queue-operation"))
+        .and_then(|e| e.get("operation").and_then(Value::as_str))
+        .map(str::to_string)
+}
+
 /// The text of an `enqueue` queue operation the user typed (not a task
 /// notification or agent message, which also pass through the queue).
 fn enqueued_prompt(e: &Value) -> Option<String> {
@@ -1307,6 +1319,25 @@ mod tests {
         let lines = crate::kanban_view::format_conversation(&read_claude_for(&cc, 0, Reader::Human).unwrap());
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[2].kind, crate::kanban_view::PreviewKind::Muted);
+    }
+
+    #[test]
+    fn claude_last_queue_op_is_the_newest() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        let op = |o: &str| json!({"type":"queue-operation","operation":o,"content":"x"});
+        write_jsonl(&cc, &[
+            json!({"type":"user","message":{"content":"fix it"}}),
+            op("enqueue"),
+            op("enqueue"),
+            op("popAll"),
+            op("popAll"),
+            json!({"type":"assistant","message":{"content":"ok"}}),
+        ]);
+        assert_eq!(claude_last_queue_op(&cc).as_deref(), Some("popAll"));
+        let none = tmp.path().join("none.jsonl");
+        write_jsonl(&none, &[json!({"type":"user","message":{"content":"fix it"}})]);
+        assert_eq!(claude_last_queue_op(&none), None);
     }
 
     #[test]

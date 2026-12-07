@@ -5,6 +5,7 @@
 
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::history;
 use crate::paths;
@@ -82,6 +83,11 @@ fn capture(name: &str) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+fn capture_e(name: &str) -> Option<String> {
+    let out = Command::new("tmux").args(["capture-pane", "-p", "-e", "-t", name]).stderr(Stdio::null()).output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 /// Wait until a session that is still starting can take input: its ready
 /// marker exists, then its screen stops changing (Claude Code resuming a
 /// long transcript keeps redrawing for a few seconds). Returns at once for
@@ -121,12 +127,13 @@ fn wait_until_ready(name: &str) {
 }
 
 /// The text of the agent's input box, when the screen has one: the lines
-/// between the last two horizontal rules (Claude Code draws its box so).
+/// between the last two horizontal rules. Claude Code draws its box between
+/// two rules; pi's top rule may carry a label, e.g. `── ⠏ Working ───`.
 fn input_box(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
     let is_rule = |l: &str| {
         let t = l.trim();
-        t.chars().count() >= 20 && t.chars().all(|c| c == '─')
+        t.chars().count() >= 20 && t.starts_with("──") && t.ends_with('─')
     };
     let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_rule(l)).map(|(i, _)| i).collect();
     let (&a, &b) = (rules.get(rules.len().checked_sub(2)?)?, rules.last()?);
@@ -146,10 +153,9 @@ fn still_in_box(screen: &str, text: &str) -> bool {
     !tail.is_empty() && squash(&input).contains(&tail)
 }
 
-/// The input box text on a screen captured with escape codes (`-e`),
-/// without dim text (Claude Code's suggested next prompt, which is not
-/// something the user typed) and without the prompt marker.
-fn typed_in_box(screen_e: &str) -> String {
+/// A screen captured with escape codes (`-e`), without dim text and
+/// without escape codes; newlines are kept.
+fn strip_dim(screen_e: &str) -> String {
     let mut plain = String::new();
     let mut dim = false;
     let mut chars = screen_e.chars().peekable();
@@ -178,7 +184,46 @@ fn typed_in_box(screen_e: &str) -> String {
             plain.push(c);
         }
     }
-    input_box(&plain).unwrap_or_default().replace('❯', "").trim().to_string()
+    plain
+}
+
+/// Claude Code's placeholder in its input box while messages are queued.
+const CLAUDE_QUEUE_PLACEHOLDER: &str = "Press up to edit queued messages";
+
+/// The input box text on a screen captured with escape codes (`-e`),
+/// without dim text (Claude Code's suggested next prompt, which is not
+/// something the user typed) and without the prompt marker.
+fn typed_in_box(screen_e: &str) -> String {
+    let text = input_box(&strip_dim(screen_e)).unwrap_or_default().replace('❯', "").trim().to_string();
+    if text == CLAUDE_QUEUE_PLACEHOLDER { String::new() } else { text }
+}
+
+/// The text in Codex's composer, on a screen captured with `-e`: the last
+/// line starting with `›` (dim placeholder dropped), plus the lines that
+/// continue it (two-space indent, no escape codes), joined with spaces.
+fn codex_box(screen_e: &str) -> String {
+    let lines: Vec<&str> = screen_e.lines().collect();
+    let Some(i) = lines.iter().rposition(|l| strip_dim(l).trim_start().starts_with('›')) else {
+        return String::new();
+    };
+    let first = strip_dim(lines[i]);
+    let mut text = first.trim_start().trim_start_matches('›').trim().to_string();
+    for raw in &lines[i + 1..] {
+        if raw.trim().is_empty() || !raw.starts_with("  ") || raw.contains('\x1b') {
+            break;
+        }
+        text.push(' ');
+        text.push_str(raw.trim());
+    }
+    text.trim().to_string()
+}
+
+/// The text in an agent's input box, on a screen captured with `-e`.
+fn box_text(screen_e: &str, backend: Backend) -> String {
+    match backend {
+        Backend::Codex => codex_box(screen_e),
+        _ => typed_in_box(screen_e),
+    }
 }
 
 /// Stop what a session's agent is doing: Esc, the interrupt key of both
@@ -229,13 +274,36 @@ pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), Str
     Ok(())
 }
 
+/// The state of a reply on its way to an agent. The send thread claims
+/// TYPING before it types; Up claims CANCELLED. Only one claim wins.
+pub const SEND_PENDING: u8 = 0;
+pub const SEND_CANCELLED: u8 = 1;
+pub const SEND_TYPING: u8 = 2;
+/// The error a cancelled send returns.
+pub const SEND_CANCELLED_ERR: &str = "taken back before it was typed";
+
+/// Claim a pending reply for the sender or for Up; true if this call won.
+pub fn claim_send(state: &AtomicU8, to: u8) -> bool {
+    state.compare_exchange(SEND_PENDING, to, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
 /// Type `text` into a session's agent and submit it. Waits for an agent
 /// that is still starting, and presses Enter again if the text is still
 /// in the input box (an agent busy loading or treating a fast Enter as
 /// part of a paste drops it).
 pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
+    send_to_session_claimed(name, text, &AtomicU8::new(SEND_PENDING))
+}
+
+/// `send_to_session` for a reply whose send `state` Up may claim first
+/// (see `claim_send`): then nothing is typed and it returns
+/// `SEND_CANCELLED_ERR`.
+pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Result<(), String> {
     let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     wait_until_ready(name);
+    if !claim_send(state, SEND_TYPING) {
+        return Err(SEND_CANCELLED_ERR.into());
+    }
     let ok = Command::new("tmux")
         .args(["send-keys", "-t", name, "-l", text])
         .stdout(Stdio::null())
@@ -262,6 +330,98 @@ pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
         }
     }
     Err(format!("typed into {name}, but it did not take the message; open the session and press Enter"))
+}
+
+/// Take the messages queued for a working agent back out of its queue,
+/// oldest first, leaving its input box empty and the turn running.
+/// Claude Code: Up; pi: Alt+Up; Codex: Shift+← once per message. The
+/// agent's box is then cleared with Ctrl+U and Backspace (never Esc,
+/// which interrupts). Ok(empty) when nothing is queued any more.
+pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> Result<Vec<String>, String> {
+    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+    let key = |k: &str| -> Result<(), String> {
+        let ok = Command::new("tmux")
+            .args(["send-keys", "-t", name, k])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?
+            .success();
+        if ok { Ok(()) } else { Err(format!("no tmux session named {name}")) }
+    };
+    let read = || -> Result<String, String> {
+        capture_e(name).map(|s| box_text(&s, backend)).ok_or_else(|| format!("no tmux session named {name}"))
+    };
+    if !read()?.is_empty() {
+        return Err("the agent's input box already has text in it".into());
+    }
+    let wait_box = || -> Result<String, String> {
+        for _ in 0..14 {
+            pause(150);
+            let t = read()?;
+            if !t.is_empty() {
+                return Ok(t);
+            }
+        }
+        Err("the queued messages did not come back to the agent's input box".into())
+    };
+    let clear_box = || -> Result<(), String> {
+        for _ in 0..60 {
+            key("C-u")?;
+            key("BSpace")?;
+            pause(80);
+            if read()?.is_empty() {
+                return Ok(());
+            }
+        }
+        Err("could not clear the agent's input box".into())
+    };
+    match backend {
+        Backend::Claude => {
+            let Some(path) = transcript else { return Ok(vec![]) };
+            if history::claude_pending(path).is_empty() {
+                return Ok(vec![]);
+            }
+            key("Up")?;
+            let text = wait_box()?;
+            let mut popped = false;
+            for _ in 0..10 {
+                if history::claude_last_queue_op(path).as_deref() == Some("popAll") {
+                    popped = true;
+                    break;
+                }
+                pause(150);
+            }
+            clear_box()?;
+            if !popped {
+                return Err("the queued messages went in before they could be taken back".into());
+            }
+            Ok(vec![text])
+        }
+        Backend::Pi => {
+            if crate::app::screen_queue(&capture(name).unwrap_or_default()).is_empty() {
+                return Ok(vec![]);
+            }
+            key("M-Up")?;
+            let text = wait_box()?;
+            clear_box()?;
+            Ok(vec![text])
+        }
+        Backend::Codex => {
+            let mut out = Vec::new();
+            for _ in 0..10 {
+                if crate::app::screen_queue(&capture(name).unwrap_or_default()).is_empty() {
+                    break;
+                }
+                key("S-Left")?;
+                let t = wait_box()?;
+                clear_box()?;
+                out.insert(0, t);
+            }
+            Ok(out)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,6 +633,42 @@ mod tests {
     }
 
     use super::*;
+
+    const RULE30: &str = "──────────────────────────────";
+
+    #[test]
+    fn input_box_reads_pi_editor_under_a_labelled_rule() {
+        let pi = " Restored 2 queued messages to editor\n── ⠏ Working ──────────────────────────────────────────\npi one\npi two\n───────────────────────────────────────────────────────\n/tmp/cc\n0.2%/1.0M (auto)                        zai-org/GLM-5.3\n";
+        assert_eq!(input_box(pi).as_deref(), Some("pi one\npi two"));
+    }
+
+    #[test]
+    fn typed_in_box_drops_claude_queue_placeholder() {
+        let screen = format!("{RULE30}\n❯ Press up to edit queued messages\n{RULE30}\n");
+        assert_eq!(typed_in_box(&screen), "");
+    }
+
+    #[test]
+    fn codex_box_reads_wrapped_text() {
+        let screen = "\x1b[1m›\x1b[0m tab three is a longer line that should wrap\n  on\n  \x1b[38;2;246;226;183mGPT-6-Astra high\x1b[39m · /tmp/cc\n  \x1b[1mtab\x1b[0m to queue message\n";
+        assert_eq!(codex_box(screen), "tab three is a longer line that should wrap on");
+    }
+
+    #[test]
+    fn codex_box_is_empty_on_placeholder() {
+        let screen = "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n  \x1b[38;2;246;226;183mGPT-6-Astra high\x1b[39m · /tmp/cc\n";
+        assert_eq!(codex_box(screen), "");
+    }
+
+    #[test]
+    fn claim_send_has_one_winner() {
+        let s = AtomicU8::new(SEND_PENDING);
+        assert!(claim_send(&s, SEND_CANCELLED));
+        assert!(!claim_send(&s, SEND_TYPING));
+        let s = AtomicU8::new(SEND_PENDING);
+        assert!(claim_send(&s, SEND_TYPING));
+        assert!(!claim_send(&s, SEND_CANCELLED));
+    }
 
     #[test]
     fn intervals_and_loop_args() {

@@ -185,6 +185,9 @@ pub struct TaskPreview {
     /// Background work the agent left running after its turn ("2 shells,
     /// 1 monitor"), shown under the thread while it is not working.
     pub background: Option<String>,
+    /// Messages are queued for the agent that Up in the reply box takes
+    /// back to edit.
+    pub queued_editable: bool,
 }
 
 pub struct KanbanViewModel {
@@ -866,11 +869,8 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         }
         if !queued.is_empty() {
             rendered.push(Line::raw(""));
-            rendered.push(Line::from(Span::styled(
-                format!(" queued · taken in at the agent's next step ({})", queued.len()),
-                Style::default().fg(dim()),
-            )));
             rendered.extend(render_conversation_lines(&queued, inner_w));
+            rendered.push(Line::from(Span::styled(" ⎿ Queued · ↑ to edit · esc to send now", Style::default().fg(dim()))));
         }
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
@@ -892,7 +892,9 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         .fg(if vm.rhs_focused { accent() } else { dim() })
         .add_modifier(if vm.rhs_focused { Modifier::BOLD } else { Modifier::empty() });
     if vm.rhs_input.is_empty() {
-        let ph = if vm.rhs_focused {
+        let ph = if vm.rhs_focused && prev.queued_editable {
+            "Press up to edit queued messages".to_string()
+        } else if vm.rhs_focused {
             format!("reply to {}… (Enter send · Esc back)", prev.reply_to)
         } else {
             format!("click here to reply to {}…", prev.reply_to)
@@ -1869,6 +1871,7 @@ mod tests {
                 reply_to: "orchestrator".into(),
                 autopilot: Some(false),
                 background: None,
+                queued_editable: false,
             }),
             preview_scroll: 0,
             rhs_focused: false,
@@ -1932,8 +1935,25 @@ mod tests {
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
             .collect();
         let find = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("missing {needle:?}"));
-        assert!(find("Working…") < find("queued · taken in"));
-        assert!(find("queued · taken in") < find("also check the tests"));
+        assert!(find("Working…") < find("also check the tests"));
+        assert!(find("also check the tests") < find("Queued · ↑ to edit · esc to send now"));
+        assert!(!rows.iter().any(|r| r.contains("taken in at the agent's next step")));
+    }
+
+    #[test]
+    fn reply_placeholder_offers_queue_edit() {
+        let mut vm = sample_vm();
+        vm.rhs_focused = true;
+        vm.rhs_input = String::new();
+        vm.preview.as_mut().unwrap().queued_editable = true;
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        let _ = render(&mut buf, area, &vm);
+        let text: String = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("Press up to edit queued messages"), "{text}");
     }
 
     #[test]

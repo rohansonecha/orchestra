@@ -52,6 +52,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("D / ctrl+d", "open the task's documents next to the chat; ctrl+d works in the reply box (Esc closes them)"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
                     ("A / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
+                    ("↑ in reply", "with messages queued for the agent: take them back into the reply box to edit, as in Claude Code; enter sends them"),
                     ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
@@ -462,7 +463,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             .map(|a| a.queued.clone())
             .unwrap_or_default()
             .into_iter()
-            .chain(app.sending.get(&app.sessions[idx].name).cloned().unwrap_or_default())
+            .chain(app.sending.get(&app.sessions[idx].name).map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()).unwrap_or_default())
             .collect();
         kanban_view::add_queued(&mut lines, extra);
         let s = &app.sessions[idx];
@@ -541,6 +542,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             reply_to,
             autopilot: task_id.as_ref().map(|t| app.autopilot.contains(t)),
             background: app.activity.get(&s.name).and_then(|a| a.background.clone()),
+            queued_editable: app.rhs_has_queued(),
         }
     });
 
@@ -554,6 +556,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         InputMode::NewProject => "new project name".into(),
         InputMode::Dispatch | InputMode::RhsReply | InputMode::DocFocus => "Let's get back to work then!".into(),
     };
+    let arrows = if app.rhs_has_queued() { "↑ edits the queued messages · ↓ agent" } else { "↑↓ agent" };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
     } else if app.input_mode == InputMode::Rename {
@@ -574,23 +577,23 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             "esc back to board"
         };
-        format!("focus — enter sends to the {} · ↑↓ agent · tab / shift+tab document · shift+→ documents · PgUp PgDn scroll · {esc}",
+        format!("focus — enter sends to the {} · {arrows} · tab / shift+tab document · shift+→ documents · PgUp PgDn scroll · {esc}",
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
         if app.selected_menu().is_some() {
             "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
         } else if app.selected_has_queue() {
-            "replying — enter to send · tab document · esc interrupts the agent and sends the queued messages".into()
+            "replying — enter to send · ↑ edits the queued messages · tab document · esc interrupts the agent and sends the queued messages".into()
         } else if app.rhs_session().is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working) {
             if app.doc_shown() {
-                "replying — enter to send · ↑↓ agent · tab / shift+tab document · esc interrupts the agent · shift+→ then esc closes the documents".into()
+                format!("replying — enter to send · {arrows} · tab / shift+tab document · esc interrupts the agent · shift+→ then esc closes the documents")
             } else {
-                "replying — enter to send · ↑↓ agent · tab / shift+tab document · shift+→ documents · esc interrupts the agent".into()
+                format!("replying — enter to send · {arrows} · tab / shift+tab document · shift+→ documents · esc interrupts the agent")
             }
         } else if app.doc_shown() {
-            "replying — enter to send · ↑↓ agent · tab / shift+tab document · shift+→ documents · esc closes the documents".into()
+            format!("replying — enter to send · {arrows} · tab / shift+tab document · shift+→ documents · esc closes the documents")
         } else {
-            "replying — enter to send · ↑↓ agent · tab / shift+tab document · ctrl+d documents · esc back to board".into()
+            format!("replying — enter to send · {arrows} · tab / shift+tab document · ctrl+d documents · esc back to board")
         }
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
