@@ -61,6 +61,8 @@ pub struct Column {
     pub label: String,
     /// Short label for this phase's default agent/model.
     pub default_model: String,
+    /// A click on the model line picks the phase's default agent and model.
+    pub model_pick: bool,
     pub cards: Vec<TaskCard>,
     /// Drawn (dim, wrapped) in place of "(empty)" when there are no cards.
     pub empty_hint: Option<String>,
@@ -250,6 +252,9 @@ pub struct KanbanLayout {
     /// The hidden-column chips at the right end of the Projects row.
     pub hidden_chip: Option<Rect>,
     pub cards: Vec<(Rect, String, usize)>,
+    /// Each column's model line that a click opens the model picker from:
+    /// (rect, phase key).
+    pub column_models: Vec<(Rect, String)>,
     /// Document tabs: (rect, index into `TaskPreview::doc_tabs`).
     pub rhs_tabs: Vec<(Rect, usize)>,
     /// The × buttons at the top right of the chat pane and the document pane.
@@ -400,7 +405,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         layout.divider_x = divider_x;
         layout.rhs_area = rhs_area;
 
-        render_board(buf, board_area, vm, &mut layout.cards);
+        render_board(buf, board_area, vm, &mut layout.cards, &mut layout.column_models);
 
         if let Some(dx) = divider_x {
             let div_style = if vm.dragging_divider || vm.rhs_focused {
@@ -469,6 +474,7 @@ fn render_board(
     area: Rect,
     vm: &KanbanViewModel,
     card_hits: &mut Vec<(Rect, String, usize)>,
+    model_hits: &mut Vec<(Rect, String)>,
 ) {
     if area.width < 12 || area.height < 3 {
         return;
@@ -485,7 +491,7 @@ fn render_board(
         let col_w = base_w + if (ci as u16) < rem { 1 } else { 0 };
         let col_rect = Rect::new(cx, area.y, col_w, area.height);
         let is_active_col = col.key == vm.selected_phase;
-        render_column(buf, col_rect, col, is_active_col, vm, card_hits);
+        render_column(buf, col_rect, col, is_active_col, vm, card_hits, model_hits);
         cx += col_w;
         if ci + 1 < vm.columns.len() && cx < area.right() {
             for dy in area.y..area.bottom() {
@@ -528,6 +534,7 @@ fn render_column(
     active_col: bool,
     vm: &KanbanViewModel,
     card_hits: &mut Vec<(Rect, String, usize)>,
+    model_hits: &mut Vec<(Rect, String)>,
 ) {
     let w = area.width as usize;
     if w < 4 || area.height < 3 {
@@ -545,9 +552,18 @@ fn render_column(
         .render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
-    let model_text = format!(" {}", col.default_model);
-    Paragraph::new(Line::from(Span::styled(fit(&model_text, w), Style::default().fg(dim()))))
-        .render(Rect::new(area.x, y, area.width, 1), buf);
+    let model_rect = Rect::new(area.x, y, area.width, 1);
+    if col.model_pick {
+        // Keep the ▾ visible when the label is cut.
+        let model_text = format!("{} ▾", fit(&format!(" {}", col.default_model), w.saturating_sub(2)));
+        Paragraph::new(Line::from(Span::styled(model_text, Style::default().fg(grey()))))
+            .render(model_rect, buf);
+        model_hits.push((model_rect, col.key.clone()));
+    } else {
+        let model_text = format!(" {}", col.default_model);
+        Paragraph::new(Line::from(Span::styled(fit(&model_text, w), Style::default().fg(dim()))))
+            .render(model_rect, buf);
+    }
     y += 1;
 
     let rule_color = if active_col { accent() } else { dim() };
@@ -1891,6 +1907,7 @@ mod tests {
             key: p.key.clone(),
             label: p.label.clone(),
             default_model: "pi · gemini-4-neon".into(),
+            model_pick: p.key != "done",
             cards,
             empty_hint: None,
         };
@@ -2003,6 +2020,32 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         (text, layout)
+    }
+
+    #[test]
+    fn column_model_line_is_a_hit_target() {
+        let mut vm = sample_vm();
+        vm.columns.insert(
+            0,
+            Column {
+                key: crate::phases::ORCHESTRATE_KEY.into(),
+                label: "Orchestrate".into(),
+                default_model: "project leads".into(),
+                model_pick: false,
+                cards: Vec::new(),
+                empty_hint: None,
+            },
+        );
+        vm.show_hidden = true;
+        let (text, layout) = render_vm(&vm, 200);
+        assert!(text.contains("pi · gemini-… ▾"), "{text}");
+        assert!(!text.contains("project leads ▾"), "{text}");
+        let keys: Vec<&str> = layout.column_models.iter().map(|(_, k)| k.as_str()).collect();
+        assert!(keys.contains(&"plan"), "{keys:?}");
+        assert!(!keys.contains(&crate::phases::ORCHESTRATE_KEY), "{keys:?}");
+        assert!(!keys.contains(&"done"), "{keys:?}");
+        let plan = layout.column_models.iter().find(|(_, k)| k == "plan").unwrap().0;
+        assert_eq!(plan.height, 1);
     }
 
     #[test]

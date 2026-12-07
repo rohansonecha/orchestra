@@ -264,6 +264,12 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.toggle_hidden();
                 return;
             }
+            if let Some((_, phase)) =
+                lay.column_models.iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            {
+                app.open_phase_model_picker(phase);
+                return;
+            }
             for (rect, proj) in &lay.project_tabs {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
                     app.follow_pending = None;
@@ -448,12 +454,8 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.open_switch_picker();
                 return false;
             }
-            KeyCode::Char('m') => {
-                app.open_phase_model_picker();
-                return false;
-            }
             KeyCode::Char('f') => {
-                app.open_fork_picker();
+                app.open_focus();
                 return false;
             }
             KeyCode::Char('p') => {
@@ -494,20 +496,8 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 app.overlay = Some(Overlay::Help);
                 return false;
             }
-            KeyCode::Char('M') => {
-                app.open_phase_model_picker();
-                return false;
-            }
-            KeyCode::Char('P') => {
-                app.start_new_project();
-                return false;
-            }
             KeyCode::Char('[') => {
                 app.resize_kanban_rhs(4);
-                return false;
-            }
-            KeyCode::Char('F') => {
-                app.open_focus();
                 return false;
             }
             KeyCode::Char('<') => {

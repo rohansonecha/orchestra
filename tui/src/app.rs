@@ -1169,8 +1169,8 @@ impl App {
     }
 
     /// Open picker to configure the default model for the currently focused phase.
-    pub(crate) fn open_phase_model_picker(&mut self) {
-        self.open_picker(PickPurpose::PhaseDefault(self.kanban_phase.clone()));
+    pub(crate) fn open_phase_model_picker(&mut self, phase: &str) {
+        self.open_picker(PickPurpose::PhaseDefault(phase.to_string()));
     }
 
     /// Open picker to move the selected task to another project.
@@ -4544,6 +4544,56 @@ mod tests {
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
         assert_eq!(app.input, "A");
         assert_eq!(app.rhs_session(), shown, "the shown agent stays");
+    }
+
+    #[test]
+    fn m_types_into_the_bar() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = board_app();
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "M");
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn capital_p_goes_to_the_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = board_app();
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "P");
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn click_on_column_model_opens_its_picker() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _) = board_app();
+        let r = ratatui::layout::Rect::new(30, 3, 20, 1);
+        app.kanban_layout.column_models = vec![(r, "plan".into())];
+        crate::keys::handle_mouse(&mut app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 2, row: r.y, modifiers: KeyModifiers::NONE });
+        match &app.overlay {
+            Some(Overlay::Picker(p)) => assert_eq!(p.purpose, PickPurpose::PhaseDefault("plan".into())),
+            _ => panic!("no picker"),
+        }
+    }
+
+    #[test]
+    fn capital_f_goes_to_the_prompt() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = board_app();
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        assert_eq!(app.input, "F");
+        assert!(app.focus_task.is_none());
+    }
+
+    #[test]
+    fn ctrl_f_on_the_board_opens_focus() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.focus_task.is_some());
+        assert!(app.overlay.is_none());
     }
 
     #[test]

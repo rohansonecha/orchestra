@@ -48,7 +48,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
-                    ("F", "focus view: conversation left, documents right; esc back"),
+                    ("ctrl+f", "focus view: conversation left, documents right; esc back"),
                     ("tab / shift+tab / ctrl+d", "show the task's documents next to the chat; × closes them"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
                     ("click / ↑↓ in reply", "choose the agent the chat shows: orchestrator, implementer, tester, reviewer"),
@@ -60,10 +60,9 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("prompt", "classified to a project and sent to its orchestrator, on any tab"),
                     ("/task [!] [phase] <prompt>", "start a task directly; ! = autopilot"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
-                    ("M / ctrl+m", "set default model for focused phase"),
-                    ("ctrl+f", "fork task to another agent or model"),
+                    ("click claude · opus", "under a column name: pick that column's default agent and model"),
                     ("ctrl+p", "move task to another project"),
-                    ("P / ctrl+n", "create new project"),
+                    ("ctrl+n", "create a new project (or ask in the bar: \"create a project for …\")"),
                     ("1–9 / click tab", "filter by project (1 = All)"),
                     ("[ ] / drag │", "resize conversation pane"),
                     ("PgUp / PgDn", "scroll conversation preview"),
@@ -441,6 +440,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             } else {
                 short_target(&app.phase_target(&p.key))
             },
+            model_pick: !app.phases.is_last(&p.key),
             cards,
             empty_hint: None,
         }
@@ -483,6 +483,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             key: ORCHESTRATE_KEY.into(),
             label: "Orchestrate".into(),
             default_model: "project leads".into(),
+            model_pick: false,
             cards,
             empty_hint: Some("type below; the classifier picks the project's orchestrator".into()),
         }
@@ -693,7 +694,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · F focus · < > doc tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ctrl+o hidden · ? help".into()
+        "↑↓←→ nav · Enter open · ctrl+f focus · < > doc tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · ctrl+p project · ctrl+o hidden · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
