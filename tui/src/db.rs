@@ -847,7 +847,7 @@ impl Db {
 
     /// Take or renew the single watcher's lease (watch.rs). True when `pid`
     /// holds it: it held it already, or the holder's beat is over 30 s old.
-    pub fn take_watcher_lease(&self, pid: u32, now: u64) -> bool {
+    pub fn take_watcher_lease(&self, pid: u32, now: u64) -> rusqlite::Result<bool> {
         self.conn
             .execute(
                 "INSERT INTO watcher_lease (id, pid, beat) VALUES (1, ?1, ?2) \
@@ -855,7 +855,7 @@ impl Db {
                  WHERE watcher_lease.pid = excluded.pid OR watcher_lease.beat < ?2 - 30",
                 params![pid as i64, now as i64],
             )
-            .is_ok_and(|n| n == 1)
+            .map(|n| n == 1)
     }
 
     /// Every task set to autopilot.
@@ -1121,11 +1121,11 @@ mod tests {
     fn watcher_lease_is_exclusive() {
         let db = Db::open_in_memory().unwrap();
         let now = 1000;
-        assert!(db.take_watcher_lease(1, now));
-        assert!(!db.take_watcher_lease(2, now + 10), "beat is fresh");
-        assert!(db.take_watcher_lease(2, now + 31), "beat is stale");
-        assert!(!db.take_watcher_lease(1, now + 32), "pid 1 renews only while it holds it");
-        assert!(db.take_watcher_lease(2, now + 33), "the holder renews");
+        assert!(db.take_watcher_lease(1, now).unwrap());
+        assert!(!db.take_watcher_lease(2, now + 10).unwrap(), "beat is fresh");
+        assert!(db.take_watcher_lease(2, now + 31).unwrap(), "beat is stale");
+        assert!(!db.take_watcher_lease(1, now + 32).unwrap(), "pid 1 renews only while it holds it");
+        assert!(db.take_watcher_lease(2, now + 33).unwrap(), "the holder renews");
     }
 
     #[test]

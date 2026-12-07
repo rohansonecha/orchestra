@@ -78,7 +78,7 @@ pub fn review_prompt(target: &str) -> String {
 /// or land in the same input box.
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn capture(name: &str) -> Option<String> {
+pub fn capture(name: &str) -> Option<String> {
     let out = Command::new("tmux").args(["capture-pane", "-p", "-t", name]).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -92,7 +92,7 @@ fn capture_e(name: &str) -> Option<String> {
 /// marker exists, then its screen stops changing (Claude Code resuming a
 /// long transcript keeps redrawing for a few seconds). Returns at once for
 /// a session that was already running.
-fn wait_until_ready(name: &str) {
+pub fn wait_until_ready(name: &str) {
     let marker = paths::sessions_dir().join(format!("{name}.ready"));
     if marker.exists() {
         return;

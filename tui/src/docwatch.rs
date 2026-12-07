@@ -3,8 +3,9 @@
 // the sessions, calls `decide`, and carries the decision out.
 //
 // A status line that waits on a role reaches that role's session (resumed
-// when stopped), gets one reminder after 10 idle minutes, and is then
-// marked stuck. db doc_waits holds one row per (task, document).
+// when stopped). A session that starts a turn after the notice has it
+// (acked); one that stays idle gets one reminder after 10 minutes, and is
+// then marked stuck. db doc_waits holds one row per (task, document).
 
 use std::path::Path;
 
@@ -19,8 +20,6 @@ pub const FRESH_SECS: u64 = 24 * 3600;
 pub const WORKER_GRACE_SECS: u64 = 60;
 /// Idle time before the reminder, and again before stuck.
 pub const REMIND_SECS: u64 = 600;
-/// A busy role restarts the clock at most this often.
-pub const TOUCH_SECS: u64 = 60;
 
 /// What the waiting role's session is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +37,9 @@ pub enum WaitState {
     Reminded,
     Stuck,
     Ignored,
+    /// The told session worked after the notice: nothing more until the
+    /// line changes.
+    Acked,
 }
 
 impl WaitState {
@@ -47,6 +49,7 @@ impl WaitState {
             Self::Reminded => "reminded",
             Self::Stuck => "stuck",
             Self::Ignored => "ignored",
+            Self::Acked => "acked",
         }
     }
 
@@ -56,6 +59,7 @@ impl WaitState {
             "reminded" => Some(Self::Reminded),
             "stuck" => Some(Self::Stuck),
             "ignored" => Some(Self::Ignored),
+            "acked" => Some(Self::Acked),
             _ => None,
         }
     }
@@ -133,13 +137,17 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
             }
             return Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: wait(WaitState::Told) };
         }
+        // The orchestrator writes the line before `worker start` returns.
+        if now.saturating_sub(doc.changed_at) < WORKER_GRACE_SECS {
+            return Decision::Nothing;
+        }
         if worker_missing {
             if orchestrator == Agent::Asking {
                 return Decision::Nothing;
             }
             return Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, row: wait(WaitState::Told) };
         }
-        if now.saturating_sub(doc.changed_at) < WORKER_GRACE_SECS || matches!(waiting, Agent::Working | Agent::Asking) {
+        if matches!(waiting, Agent::Working | Agent::Asking) {
             return Decision::Nothing;
         }
         return Decision::Send { to: role, send: Send::Notice, row: wait(WaitState::Told) };
@@ -150,8 +158,9 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
     }
     let target = if worker_missing { orchestrator } else { waiting };
     let since = now.saturating_sub(row.at);
-    if target == Agent::Working && since >= TOUCH_SECS {
-        return Decision::Store(Wait { at: now, ..row.clone() });
+    // A turn after the notice means it was received.
+    if target == Agent::Working {
+        return Decision::Store(wait(WaitState::Acked));
     }
     if matches!(target, Agent::Idle | Agent::Stopped | Agent::Missing) && since >= REMIND_SECS {
         return match row.state {
@@ -276,7 +285,9 @@ mod tests {
     #[test]
     fn missing_worker_tells_orchestrator() {
         let s = st("ready", "reviewer", 1);
-        let d = doc("review.md", &s, NOW);
+        // The orchestrator may still be starting the worker.
+        assert_eq!(decide(&doc("review.md", &s, NOW - 10), None, Agent::Missing, Agent::Idle, NOW), Decision::Nothing);
+        let d = doc("review.md", &s, NOW - 61);
         let got = decide(&d, None, Agent::Missing, Agent::Idle, NOW);
         assert_eq!(
             got,
@@ -313,16 +324,16 @@ mod tests {
     }
 
     #[test]
-    fn working_restarts_the_clock() {
+    fn working_acks_the_notice() {
         let s = st("ready", "reviewer", 1);
         let d = doc("review.md", &s, NOW - 700);
-        let told = row(&s, Role::Reviewer, WaitState::Told, NOW - 601);
-        assert_eq!(
-            decide(&d, Some(&told), Agent::Working, Agent::Idle, NOW),
-            Decision::Store(row(&s, Role::Reviewer, WaitState::Told, NOW))
-        );
-        let recent = row(&s, Role::Reviewer, WaitState::Told, NOW - 30);
-        assert_eq!(decide(&d, Some(&recent), Agent::Working, Agent::Idle, NOW), Decision::Nothing);
+        let told = row(&s, Role::Reviewer, WaitState::Told, NOW - 30);
+        let acked = row(&s, Role::Reviewer, WaitState::Acked, NOW);
+        assert_eq!(decide(&d, Some(&told), Agent::Working, Agent::Idle, NOW), Decision::Store(acked.clone()));
+        // Idle long after: no reminder, no stuck.
+        assert_eq!(decide(&d, Some(&acked), Agent::Idle, Agent::Idle, NOW + 601), Decision::Nothing);
+        let reminded = row(&s, Role::Reviewer, WaitState::Reminded, NOW - 601);
+        assert_eq!(decide(&d, Some(&reminded), Agent::Working, Agent::Idle, NOW), Decision::Store(acked));
     }
 
     #[test]

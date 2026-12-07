@@ -66,6 +66,7 @@ Phases can change while you work; `orchestra phase list` shows the current table
    - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. A worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its workers; about two minutes later, once you are idle, it stops you too and removes merged, clean worktrees (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
    - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks.
    - After any `[orchestra]` notice, run `orchestra task status` and act on every document waiting for you, not only the one named.
+   - After acting on a worker's `done` document, set its status line to `waiting_for: none`.
 5. In the reviewer's phase, run the review rounds between the same reviewer
    and the same implementer (at most 3): `orchestra task worker start --role implementer --brief "$(orchestra task doc review)"`
    sends the implementer review.md; then the same for the reviewer.

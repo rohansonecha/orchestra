@@ -42,8 +42,9 @@ fn short(task_id: &str) -> &str {
 
 /// A worker is finished when the task has moved past its role's phase
 /// (`Phases::of_role`, compared by position), its document says done, and
-/// no task document is waiting for its role (`waited_for`: a review round
-/// sent to the implementer marks review.md `waiting_for: implementer`). The
+/// no task document waits on its role (`waited_for`, docwatch::waiting_role:
+/// a review round sent to the implementer marks review.md
+/// `waiting_for: implementer`; blocked and draft lines wait on no worker). The
 /// orchestrator is never finished; an unknown phase or a role without a
 /// phase is not finished.
 pub fn worker_finished(phases: &Phases, role: Role, task_phase: &str, doc_state: Option<&str>, waited_for: bool) -> bool {
@@ -53,7 +54,7 @@ pub fn worker_finished(phases: &Phases, role: Role, task_phase: &str, doc_state:
     role != Role::Orchestrator && !waited_for && task_at > role_at && doc_state == Some("done")
 }
 
-/// True when any of the task's documents has `waiting_for: <role>`.
+/// True when a document of the task waits on `role` (docwatch::waiting_role).
 pub fn waited_for(task_id: &str, role: Role) -> bool {
     waited_for_in(&paths::task_dir(task_id), role)
 }

@@ -9,7 +9,7 @@
 // re-execs itself.
 
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::app::{pane_state, PaneState};
 use crate::commands;
@@ -60,11 +60,15 @@ pub fn run() -> anyhow::Result<()> {
     log(&format!("started (pid {})", std::process::id()));
     loop {
         let now = session::unix_now();
-        if !db.take_watcher_lease(std::process::id(), now) {
-            log("another watcher holds the lease; exiting");
-            return Ok(());
+        match db.take_watcher_lease(std::process::id(), now) {
+            Ok(true) => tick(&db, now),
+            Ok(false) => {
+                log("another watcher holds the lease; exiting");
+                return Ok(());
+            }
+            // A DB busy past its timeout: try again next tick.
+            Err(e) => log(&format!("could not take the lease ({e}); skipping this tick")),
         }
-        tick(&db, now);
         if mtime(&exe) != built {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
@@ -92,9 +96,18 @@ fn unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// One text to type into a session, and the doc_waits row it came from.
+struct Pending {
+    task_id: String,
+    doc: &'static str,
+    text: String,
+}
+
 /// One pass over every open task's documents.
 pub fn tick(db: &Db, now: u64) {
     let phases = db.phases();
+    // Sends grouped by session, so a stopped session is resumed once.
+    let mut sends: Vec<(Session, Vec<Pending>)> = Vec::new();
     for t in db.load_tasks().values() {
         if phases.is_last(&t.phase) {
             continue;
@@ -126,10 +139,11 @@ pub fn tick(db: &Db, now: u64) {
                 Decision::Nothing => {}
                 Decision::Clear => db.clear_doc_wait(&t.id, spec.key),
                 Decision::Store(w) => {
-                    // Stuck and Ignored are stored once; Told/Reminded only move the clock.
+                    // Stuck, Ignored and Acked are stored once per line.
                     match w.state {
                         WaitState::Stuck => log(&format!("{short} {} stuck on the {}", spec.file, w.role.as_str())),
                         WaitState::Ignored => log(&format!("{short} {} ignored (old)", spec.file)),
+                        WaitState::Acked => log(&format!("{short} {} acked by the {}", spec.file, w.role.as_str())),
                         _ => {}
                     }
                     let _ = db.set_doc_wait(&t.id, spec.key, &w);
@@ -137,24 +151,53 @@ pub fn tick(db: &Db, now: u64) {
                 Decision::Send { to, send, row: w } => {
                     let Some(role) = role else { continue };
                     let target = if to == Role::Orchestrator { orch.as_ref() } else { worker.as_ref() };
-                    let Some(mut s) = target.map(Session::clone_for_read) else { continue };
+                    let Some(s) = target.map(Session::clone_for_read) else { continue };
                     let text = docwatch::text(&send, to, role, &doc);
                     // Recorded before sending, so a slow send is never repeated.
                     let _ = db.set_doc_wait(&t.id, spec.key, &w);
                     log(&format!("{short} {} {send:?} to {} ({})", spec.file, s.name, to.as_str()));
-                    std::thread::spawn(move || {
-                        if !session::tmux_alive(&s.name) {
-                            if let Err(e) = session::resume(&mut s) {
-                                log(&format!("could not resume {}: {e}", s.name));
-                                return;
-                            }
-                        }
-                        if let Err(e) = commands::send_to_session(&s.name, &text) {
-                            log(&format!("could not send to {}: {e}", s.name));
-                        }
-                    });
+                    let p = Pending { task_id: t.id.clone(), doc: spec.key, text };
+                    match sends.iter_mut().find(|(o, _)| o.name == s.name) {
+                        Some((_, v)) => v.push(p),
+                        None => sends.push((s, vec![p])),
+                    }
                 }
             }
+        }
+    }
+    for (s, pending) in sends {
+        std::thread::spawn(move || deliver(s, pending));
+    }
+}
+
+/// Resume `s` if stopped, then type each pending text in order. A send
+/// that fails clears its doc_waits row, so a later tick tries again.
+fn deliver(mut s: Session, pending: Vec<Pending>) {
+    let fail = |pending: &[Pending], why: String| {
+        log(&why);
+        let db = Db::open_default();
+        for p in pending {
+            db.clear_doc_wait(&p.task_id, p.doc);
+        }
+    };
+    if !session::tmux_alive(&s.name) {
+        let started = Instant::now();
+        if let Err(e) = session::resume(&mut s) {
+            return fail(&pending, format!("could not resume {}: {e}", s.name));
+        }
+        // An agent that exits within 5 s leaves the wrapper's "Press Enter"
+        // prompt; typing there would restart it and drop the text.
+        commands::wait_until_ready(&s.name);
+        std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
+        if commands::capture(&s.name).is_none_or(|t| t.contains("exited right after starting")) {
+            // Stopped again, so the next try resumes it afresh.
+            let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &s.name]).status();
+            return fail(&pending, format!("resume failed: agent exited ({})", s.name));
+        }
+    }
+    for p in pending {
+        if let Err(e) = commands::send_to_session(&s.name, &p.text) {
+            fail(std::slice::from_ref(&p), format!("could not send to {}: {e}", s.name));
         }
     }
 }
