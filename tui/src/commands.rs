@@ -463,7 +463,14 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
         }
         Backend::Codex => {
             for _ in 0..10 {
-                if crate::app::screen_queue(&capture(name).unwrap_or_default()).is_empty() {
+                let items = crate::app::screen_queue_items(&capture(name).unwrap_or_default());
+                let Some(&(steer, _)) = items.last() else { break };
+                // Shift+← brings back only Tab-queued follow-ups, newest
+                // first; a steer goes in at Codex's next step.
+                if steer {
+                    if out.texts.is_empty() {
+                        return Err("Codex takes steers in at its next step; they cannot be taken back".into());
+                    }
                     break;
                 }
                 key("S-Left")?;

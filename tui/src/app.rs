@@ -3488,7 +3488,15 @@ pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
 /// lists `↳ …` under "Queued follow-up inputs" or "Messages to be
 /// submitted …". Wrapped lines are joined back together.
 pub(crate) fn screen_queue(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    screen_queue_items(text).into_iter().map(|(_, t)| t).collect()
+}
+
+/// `screen_queue` with each item marked true when it is a steer (pi's
+/// `Steering:`, Codex's "Messages to be submitted") rather than a follow-up.
+pub(crate) fn screen_queue_items(text: &str) -> Vec<(bool, String)> {
+    let mut out: Vec<(bool, String)> = Vec::new();
+    // Under Codex's steer list rather than its follow-up list.
+    let mut codex_steer = false;
     // Inside an item that may wrap onto more lines.
     let mut in_item = false;
     let mut in_codex = false;
@@ -3497,18 +3505,25 @@ pub(crate) fn screen_queue(text: &str) -> Vec<String> {
         let is_codex_head = t.contains("Queued follow-up inputs") || t.contains("Messages to be submitted");
         if is_codex_head {
             in_codex = true;
+            codex_steer = t.contains("Messages to be submitted");
             in_item = false;
             continue;
         }
-        if let Some(rest) = t.strip_prefix("Steering: ").or_else(|| t.strip_prefix("Follow-up: ")) {
-            out.push(rest.trim().to_string());
+        if let Some(rest) = t.strip_prefix("Steering: ") {
+            out.push((true, rest.trim().to_string()));
+            in_item = true;
+            in_codex = false;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Follow-up: ") {
+            out.push((false, rest.trim().to_string()));
             in_item = true;
             in_codex = false;
             continue;
         }
         if in_codex {
             if let Some(rest) = t.strip_prefix("↳ ") {
-                out.push(rest.trim().to_string());
+                out.push((codex_steer, rest.trim().to_string()));
                 in_item = true;
                 continue;
             }
@@ -3530,7 +3545,7 @@ pub(crate) fn screen_queue(text: &str) -> Vec<String> {
             continue;
         }
         if in_item {
-            if let Some(last) = out.last_mut() {
+            if let Some((_, last)) = out.last_mut() {
                 last.push(' ');
                 last.push_str(t);
             }
@@ -4361,6 +4376,14 @@ mod pane_state_tests {
         let codex = "› Write a story\n› steer via enter\n• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ queued via tab\n  ↳ another one\n    shift+← edit last queued message\n› Ask Codex to do anything\n";
         assert_eq!(super::screen_queue(codex), vec!["queued via tab", "another one"]);
         assert!(super::screen_queue("• Working\n› Ask Codex to do anything\n").is_empty());
+    }
+
+    #[test]
+    fn queue_items_mark_steers() {
+        let pi = "────\n Steering: steer via enter\n Follow-up: a follow up\n ↳ Alt+Up to edit all queued messages\n── ⠧ Working ────\n";
+        assert_eq!(super::screen_queue_items(pi), vec![(true, "steer via enter".into()), (false, "a follow up".into())]);
+        let codex = "• Working (7s • esc to interrupt)\n• Messages to be submitted after next tool call\n  ↳ a steer\n• Queued follow-up inputs\n  ↳ queued via tab\n    shift+← edit last queued message\n› Ask Codex to do anything\n";
+        assert_eq!(super::screen_queue_items(codex), vec![(true, "a steer".into()), (false, "queued via tab".into())]);
     }
 
     #[test]
