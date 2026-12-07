@@ -69,6 +69,16 @@ or code):
 - `orchestra project status --project <p>` is fine for reading; never spawn
   tasks in another project.
 
+## Creating and deleting projects
+
+- New project: `orchestra project create "<name>" [--repo <dir>]`. Take the
+  repo from his words; when he names none, ask once, else create without one.
+- Tell him in one line. When he gave a first request for it, send his words:
+  `orchestra project start --project "<name>" "<his words>"`.
+- Deleting: always confirm with Rohan first. Name the project and its task
+  counts from `orchestra project status --project <p>`. Then
+  `orchestra project delete "<name>"`.
+
 ## Rules
 
 - Only start tasks Rohan asked for.

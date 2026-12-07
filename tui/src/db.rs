@@ -713,6 +713,41 @@ impl Db {
     }
 
     /// Move a task to another project (creating the project if needed).
+    /// Delete project `name`: move its finished tasks (in the last phase) to
+    /// `default`, then drop its lead row, mode and project row, in one
+    /// transaction. Refuses `default` and a project with open tasks.
+    /// Returns the number of tasks moved.
+    pub fn delete_project(&mut self, name: &str) -> Result<usize, String> {
+        if name == "default" {
+            return Err("the default project cannot be deleted".into());
+        }
+        let last = self.phases().all().last().map(|p| p.key.clone()).unwrap_or_default();
+        let db_err = |e: rusqlite::Error| format!("project DB write failed: {e}");
+        let tx = self.conn.transaction().map_err(db_err)?;
+        let exists: bool = tx
+            .query_row("SELECT 1 FROM projects WHERE name = ?1", params![name], |_| Ok(()))
+            .is_ok();
+        if !exists {
+            return Err(format!("no project named {name}"));
+        }
+        let open: i64 = tx
+            .query_row("SELECT COUNT(*) FROM tasks WHERE project = ?1 AND phase != ?2", params![name, last], |r| r.get(0))
+            .map_err(db_err)?;
+        if open > 0 {
+            return Err(format!("project {name} has {open} open task(s); finish or move them first (ctrl+p on the card)"));
+        }
+        let now = session::unix_now() as i64;
+        tx.execute("INSERT OR IGNORE INTO projects (name, created_at) VALUES ('default', ?1)", params![now]).map_err(db_err)?;
+        let moved = tx
+            .execute("UPDATE tasks SET project = 'default', updated_at = ?2 WHERE project = ?1", params![name, now])
+            .map_err(db_err)?;
+        tx.execute("DELETE FROM project_leads WHERE project = ?1", params![name]).map_err(db_err)?;
+        tx.execute("DELETE FROM project_modes WHERE project = ?1", params![name]).map_err(db_err)?;
+        tx.execute("DELETE FROM projects WHERE name = ?1", params![name]).map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
+        Ok(moved)
+    }
+
     pub fn move_project(&self, task_id: &str, project: &str) -> rusqlite::Result<String> {
         let proj = self.ensure_project(project)?;
         let now = session::unix_now() as i64;

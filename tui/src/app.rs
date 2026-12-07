@@ -634,9 +634,18 @@ impl App {
             self.focus_task = None;
             self.input_mode = InputMode::Dispatch;
         }
-        self.projects = self.db.list_projects();
+        self.reload_projects();
         self.reload_phases();
         self.merge_disk_sessions(session::load_sessions_with(live));
+    }
+
+    /// Re-read the projects; a tab whose project was deleted outside the
+    /// TUI (orchestra project delete) falls back to All.
+    pub(crate) fn reload_projects(&mut self) {
+        self.projects = self.db.list_projects();
+        if self.kanban_project.as_ref().is_some_and(|p| !self.projects.contains(p)) {
+            self.kanban_project = None;
+        }
     }
 
     /// Take changes made outside the TUI (the CLI, another process) from the
@@ -4594,6 +4603,17 @@ mod tests {
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
         assert!(app.focus_task.is_some());
         assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn deleted_project_tab_falls_back_to_all() {
+        let (mut app, _) = board_app();
+        app.db.ensure_project("gpu").unwrap();
+        app.projects = app.db.list_projects();
+        app.kanban_project = Some("gpu".into());
+        app.db.delete_project("gpu").unwrap();
+        app.reload_projects();
+        assert!(app.kanban_project.is_none());
     }
 
     #[test]

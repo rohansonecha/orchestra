@@ -296,6 +296,10 @@ the board's Orchestrate column).
   repo <dir> [--project <p>]          the directory the project's orchestrator
                                       starts in (takes effect when the
                                       orchestrator is next created)
+  create <name> [--repo <dir>]        create a project (its orchestrator starts
+                                      on its first message, in <dir> if given)
+  delete <name>                       delete a project with no open tasks; its
+                                      finished tasks move to default
   forget [--project <p>]              stop the project's orchestrator and drop
                                       it; the next message creates a new one
                                       (its transcript stays in the sessions)
@@ -312,22 +316,29 @@ pub enum Cmd {
     Tell { task: String, text: String },
     Repo { dir: PathBuf, project: Option<String> },
     Forget { project: Option<String> },
+    Create { name: String, repo: Option<PathBuf> },
+    Delete { name: String },
 }
 
 pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     let mut words: Vec<String> = Vec::new();
     let mut project = None;
+    let mut repo = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => return Err(USAGE.into()),
             "--project" => project = Some(it.next().cloned().ok_or("--project needs a value")?),
+            "--repo" => repo = Some(PathBuf::from(it.next().ok_or("--repo needs a value")?)),
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => words.push(s.to_string()),
         }
     }
     let rest = |from: usize| words[from..].join(" ").trim().to_string();
     let first = words.first().map(String::as_str);
+    if repo.is_some() && first != Some("create") {
+        return Err("--repo goes with create".into());
+    }
     match first {
         None => Err(USAGE.into()),
         Some("status") if words.len() == 1 => Ok(Cmd::Status { project }),
@@ -356,7 +367,57 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
         Some("repo") if words.len() == 2 => Ok(Cmd::Repo { dir: PathBuf::from(&words[1]), project }),
         Some("repo") => Err("repo needs one directory".into()),
         Some("forget") if words.len() == 1 => Ok(Cmd::Forget { project }),
+        Some("create") => Ok(Cmd::Create { name: check_project_name(&rest(1))?, repo }),
+        Some("delete") => {
+            let name = rest(1);
+            if name.is_empty() {
+                return Err("delete needs a project name".into());
+            }
+            Ok(Cmd::Delete { name })
+        }
         _ => Err(format!("unknown command: {}\n\n{USAGE}", words.join(" "))),
+    }
+}
+
+/// A project name: 1–40 letters, digits, `-`, `_` or spaces, and not `All`
+/// (the board's tab for every project).
+pub(crate) fn check_project_name(name: &str) -> Result<String, String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("create needs a project name".into());
+    }
+    if n.chars().count() > 40 {
+        return Err("a project name has at most 40 characters".into());
+    }
+    if !n.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')) {
+        return Err(format!("project names use letters, digits, -, _ and spaces: {n}"));
+    }
+    if n.eq_ignore_ascii_case("all") {
+        return Err("All is the board's tab for every project; pick another name".into());
+    }
+    Ok(n.to_string())
+}
+
+/// Create project `name`, with `repo` (canonical) as its orchestrator's
+/// directory when given.
+pub(crate) fn create_project(db: &Db, name: &str, repo: Option<&str>) -> Result<(), String> {
+    if db.list_projects().iter().any(|p| p == name) {
+        return Err(format!("project {name} already exists"));
+    }
+    db.ensure_project(name).map_err(|e| format!("project DB write failed: {e}"))?;
+    if let Some(d) = repo {
+        db.set_lead(name, "", d).map_err(|e| format!("lead DB write failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Only Rohan's shell and project orchestrators manage projects.
+fn may_manage_projects(db: &Db, current: Option<&Session>) -> Result<(), String> {
+    match current {
+        Some(s) if db.lead_of_session(&s.id).is_none() && db.task_for_session(&s.id).is_some() => {
+            Err("only Rohan or a project orchestrator manages projects".into())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -446,6 +507,40 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 ),
                 _ => println!("The {p} orchestrator now starts in {d}."),
             }
+        }
+        Cmd::Create { name, repo } => {
+            may_manage_projects(&db, current.as_ref())?;
+            let repo = match repo {
+                Some(dir) => {
+                    let d = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    if !d.is_dir() {
+                        return Err(format!("{} is not a directory", d.display()));
+                    }
+                    Some(d.to_string_lossy().to_string())
+                }
+                None => None,
+            };
+            create_project(&db, &name, repo.as_deref())?;
+            match repo {
+                Some(d) => println!("Created project {name} with repo {d}"),
+                None => println!("Created project {name}"),
+            }
+        }
+        Cmd::Delete { name } => {
+            may_manage_projects(&db, current.as_ref())?;
+            if current.as_ref().and_then(|s| db.lead_of_session(&s.id)).as_deref() == Some(name.as_str()) {
+                return Err("ask another project's orchestrator, or run it from a shell".into());
+            }
+            let lead = session(&db, &name);
+            let moved = db.delete_project(&name)?;
+            if let Some(s) = lead.filter(|s| session::tmux_alive(&s.name)) {
+                let _ = std::process::Command::new("tmux")
+                    .args(["kill-session", "-t", &s.name])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            println!("Deleted project {name}; moved {moved} finished task(s) to default");
         }
         Cmd::Forget { project } => {
             let p = this_project(&db, project, current.as_ref());
@@ -557,6 +652,13 @@ mod tests {
         assert!(e(&["tell", "abc"]).contains("tell needs a task"));
         assert!(e(&["repo"]).contains("repo needs one directory"));
         assert!(e(&["forget", "x"]).contains("unknown command"));
+        assert!(e(&["status", "--repo", "/x"]).contains("--repo goes with create"));
+        assert!(e(&["delete"]).contains("delete needs a project name"));
+        assert_eq!(
+            parse_cli(&args(&["create", "web", "site", "--repo", "/src/web"])).unwrap(),
+            Cmd::Create { name: "web site".into(), repo: Some(PathBuf::from("/src/web")) }
+        );
+        assert_eq!(parse_cli(&args(&["delete", "web", "site"])).unwrap(), Cmd::Delete { name: "web site".into() });
         assert_eq!(parse_cli(&args(&["forget", "--project", "gpu"])).unwrap(), Cmd::Forget { project: Some("gpu".into()) });
         assert!(e(&["bogus"]).contains("unknown command"));
         assert!(e(&["--help"]).starts_with("usage: orchestra project"));
@@ -682,5 +784,29 @@ mod tests {
         db.set_lead("gpu", "winner", "/r").unwrap();
         db.delete_lead_if("gpu", "loser").unwrap();
         assert_eq!(db.lead("gpu").unwrap().session_id, "winner");
+    }
+
+    #[test]
+    fn create_and_delete_project() {
+        let mut db = Db::open_in_memory().unwrap();
+        create_project(&db, "web", Some("/src/web")).unwrap();
+        assert!(db.list_projects().contains(&"web".to_string()));
+        assert_eq!(db.lead("web").unwrap().repo, "/src/web");
+        assert_eq!(db.lead("web").unwrap().session_id, "");
+        assert_eq!(create_project(&db, "web", None).unwrap_err(), "project web already exists");
+        for bad in ["", "  ", "All", "all", "a/b", "x;rm", &"x".repeat(41)] {
+            assert!(check_project_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(check_project_name(" GPU manager_2 ").unwrap(), "GPU manager_2");
+        assert_eq!(db.delete_project("default").unwrap_err(), "the default project cannot be deleted");
+        let open = db.create_task("o1", "web", IngestKind::Feature, "plan", None).unwrap().id;
+        let err = db.delete_project("web").unwrap_err();
+        assert!(err.contains("project web has 1 open task(s)"), "{err}");
+        db.move_phase(&open, "plan", "done", None).unwrap();
+        assert_eq!(db.delete_project("web").unwrap(), 1);
+        assert!(!db.list_projects().contains(&"web".to_string()));
+        assert!(db.lead("web").is_none());
+        assert_eq!(db.load_tasks()[&open].project, "default");
+        assert!(db.delete_project("web").unwrap_err().contains("no project named web"));
     }
 }

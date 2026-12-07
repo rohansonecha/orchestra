@@ -74,7 +74,7 @@ fn project_question(projects: &[String], repo_hints: &[(String, String)]) -> Val
     let mut crit = Map::new();
     for p in projects {
         if p == "default" {
-            crit.insert(p.clone(), json!("General or does not clearly match another named project"));
+            crit.insert(p.clone(), json!("General, about orchestra's projects themselves (creating or deleting a project), or does not clearly match another named project"));
         } else if let Some((_, dir)) = repo_hints.iter().find(|(hp, _)| hp == p) {
             crit.insert(p.clone(), json!(format!("Relates to project '{p}' (repo {dir})")));
         } else {
@@ -435,6 +435,13 @@ mod tests {
         assert_eq!(c["orchestra"], "Relates to project 'orchestra' (repo ~/orchestra)");
         assert_eq!(c["gpu"], "Relates to project 'gpu'");
         assert!(c["default"].as_str().unwrap().starts_with("General"));
+    }
+
+    #[test]
+    fn default_criterion_covers_project_admin() {
+        let v = build_project_request("create a project for the website", &projects(), &[]);
+        let c = v["questions"]["project"]["criteria"]["default"].as_str().unwrap();
+        assert!(c.contains("creating or deleting a project"), "{c}");
     }
 
     #[test]
