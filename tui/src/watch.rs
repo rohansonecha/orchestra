@@ -29,13 +29,21 @@ pub fn tmux_name() -> String {
 }
 
 /// Start the watcher in tmux unless it is running.
+///
+/// Orchestra's tmux setup turns `remain-on-exit` on globally, so a watcher
+/// that exited leaves its session behind with a dead pane. `ensure` kills
+/// such a session and starts a new one, and turns `remain-on-exit` off for
+/// the watcher's own session so that its next exit ends the session.
 pub fn ensure() {
     if cfg!(test) {
         return;
     }
     let name = tmux_name();
-    if session::tmux_alive(&name) {
+    if watcher_running(&name) {
         return;
+    }
+    if session::tmux_alive(&name) {
+        let _ = tmux(&["kill-session", "-t", &name]);
     }
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = std::process::Command::new("tmux")
@@ -48,6 +56,23 @@ pub fn ensure() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+    let _ = tmux(&["set-option", "-t", &name, "remain-on-exit", "off"]);
+}
+
+/// True when the tmux session `name` exists and its pane is not dead.
+pub fn watcher_running(name: &str) -> bool {
+    if !session::tmux_alive(name) {
+        return false;
+    }
+    let out = std::process::Command::new("tmux")
+        .args(["display-message", "-p", "-t", name, "#{pane_dead}"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0")
+}
+
+fn tmux(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
+    std::process::Command::new("tmux").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -60,13 +85,22 @@ pub fn run() -> anyhow::Result<()> {
     let built = mtime(&exe);
     let db = Db::open_default();
     log(&format!("started (pid {})", std::process::id()));
+    // Refused leases in a row. A watcher started just after another one
+    // exited waits out the old lease (30 s) before giving up.
+    let mut refused = 0;
     loop {
         let now = session::unix_now();
         match db.take_watcher_lease(std::process::id(), now) {
-            Ok(true) => tick(&db, now),
+            Ok(true) => {
+                refused = 0;
+                tick(&db, now);
+            }
             Ok(false) => {
-                log("another watcher holds the lease; exiting");
-                return Ok(());
+                refused += 1;
+                if refused >= 7 {
+                    log("another watcher holds the lease; exiting");
+                    return Ok(());
+                }
             }
             // A DB busy past its timeout: try again next tick.
             Err(e) => log(&format!("could not take the lease ({e}); skipping this tick")),
@@ -75,7 +109,9 @@ pub fn run() -> anyhow::Result<()> {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
             let e = std::process::Command::new(&exe).arg("watch").exec();
-            log(&format!("re-exec failed: {e}"));
+            // Exit: the session ends and the next `ensure` starts afresh.
+            log(&format!("re-exec failed: {e}; exiting"));
+            return Ok(());
         }
         std::thread::sleep(Duration::from_secs(5));
     }
