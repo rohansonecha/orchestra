@@ -52,18 +52,89 @@ pub fn session(db: &Db, project: &str) -> Option<Session> {
     db.lead(project).and_then(|row| spawn::find_session(&row.session_id))
 }
 
+/// The side effects `ensure` has, so tests can run it without tmux or the
+/// sessions directory.
+pub(crate) struct Ops<'a> {
+    /// Is the tmux session with this name running?
+    pub alive: &'a dyn Fn(&str) -> bool,
+    /// The saved session with this id or tmux name.
+    pub saved: &'a dyn Fn(&str) -> Option<Session>,
+    pub spawn: &'a dyn Fn(&Session) -> Result<(), String>,
+    pub resume: &'a dyn Fn(&mut Session) -> Result<(), String>,
+    pub send: &'a dyn Fn(&str, &str) -> Result<(), String>,
+    pub save: &'a dyn Fn(&Session),
+}
+
+/// Hold `~/.orchestra/locks/<name>.lock` until the returned file is dropped.
+/// Serializes `ensure` for one tmux name across threads and processes (the
+/// TUI, `orchestra serve`, `orchestra project start`).
+fn lock(name: &str) -> Result<std::fs::File, String> {
+    let dir = crate::paths::state_dir().join("locks");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{name}.lock"));
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    f.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(f)
+}
+
 /// Send `first_message` to `project`'s orchestrator, resuming it when
 /// stopped and starting it when it has none. Returns its session and
 /// whether it is new.
 pub fn ensure(db: &mut Db, project: &str, fallback_repo: &Path, first_message: &str) -> Result<(Session, bool), String> {
-    if let Some(mut s) = session(db, project) {
-        if !session::tmux_alive(&s.name) {
-            session::resume(&mut s)?;
+    let _lock = lock(&tmux_name(project))?;
+    let ops = Ops {
+        alive: &session::tmux_alive,
+        saved: &spawn::find_session,
+        spawn: &|s| session::spawn(s).map_err(|e| e.to_string()),
+        resume: &session::resume,
+        send: &commands::send_to_session,
+        save: &session::save_session,
+    };
+    ensure_with(db, project, fallback_repo, first_message, &ops)
+}
+
+/// `ensure` with its side effects in `ops`; the caller holds the lock.
+pub(crate) fn ensure_with(
+    db: &mut Db,
+    project: &str,
+    fallback_repo: &Path,
+    first_message: &str,
+    ops: &Ops,
+) -> Result<(Session, bool), String> {
+    if let Some(mut s) = db.lead(project).and_then(|row| (ops.saved)(&row.session_id)) {
+        if !(ops.alive)(&s.name) {
+            (ops.resume)(&mut s)?;
         }
-        commands::send_to_session(&s.name, first_message)?;
+        (ops.send)(&s.name, first_message)?;
         return Ok((s, false));
     }
     let project = db.ensure_project(project).map_err(|e| format!("project DB write failed: {e}"))?;
+    let name = tmux_name(&project);
+    // A session already holds the name: adopt it when it is this project's
+    // orchestrator that lost its row; refuse when it is anything else.
+    if let Some(mut s) = (ops.saved)(&name) {
+        let owner = db.lead_of_session(&s.id);
+        let ours = owner.as_deref() == Some(project.as_str())
+            || (owner.is_none() && s.title.as_deref() == Some(format!("{project} orchestrator").as_str()));
+        if ours {
+            db.set_lead(&project, &s.id, &s.worktree_path).map_err(|e| format!("lead DB write failed: {e}"))?;
+            if !(ops.alive)(&s.name) {
+                (ops.resume)(&mut s)?;
+            }
+            (ops.send)(&s.name, first_message)?;
+            return Ok((s, false));
+        }
+        if (ops.alive)(&name) || owner.is_some() {
+            return Err(in_use(&name));
+        }
+    } else if (ops.alive)(&name) {
+        return Err(in_use(&name));
+    }
     let target = db.phase_target("plan").unwrap_or_else(|| {
         let config = Config::load();
         Target { backend: config.default_backend, model: config.model_for(config.default_backend) }
@@ -73,17 +144,21 @@ pub fn ensure(db: &mut Db, project: &str, fallback_repo: &Path, first_message: &
     let root = root.to_string_lossy().to_string();
     // No repo_root or branch: the lead works in the main checkout and
     // deleting it never removes a worktree.
-    let mut sess = Session::new(tmux_name(&project), first_message.to_string(), root.clone(), target.backend);
+    let mut sess = Session::new(name, first_message.to_string(), root.clone(), target.backend);
     sess.model = target.model.clone();
     sess.title = Some(format!("{project} orchestrator"));
     // The row exists before the agent starts, so its system prompt is the lead's.
     db.set_lead(&project, &sess.id, &root).map_err(|e| format!("lead DB write failed: {e}"))?;
-    if let Err(e) = session::spawn(&sess) {
-        let _ = db.delete_lead(&project);
+    if let Err(e) = (ops.spawn)(&sess) {
+        let _ = db.delete_lead_if(&project, &sess.id);
         return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
     }
-    session::save_session(&sess);
+    (ops.save)(&sess);
     Ok((sess, true))
+}
+
+fn in_use(name: &str) -> String {
+    format!("tmux session {name} is in use by another project or session; rename the project or kill that session")
 }
 
 fn short(id: &str) -> String {
@@ -219,7 +294,11 @@ the board's Orchestrate column).
   tell <task> <text…>                 (Rohan or the project orchestrator) pass
                                       Rohan's words to the task's orchestrator
   repo <dir> [--project <p>]          the directory the project's orchestrator
-                                      starts in (takes effect at its next start)
+                                      starts in (takes effect when the
+                                      orchestrator is next created)
+  forget [--project <p>]              stop the project's orchestrator and drop
+                                      it; the next message creates a new one
+                                      (its transcript stays in the sessions)
 
   --project defaults to the project of this session (its lead or its task),
   else default.";
@@ -232,6 +311,7 @@ pub enum Cmd {
     Notify { text: String },
     Tell { task: String, text: String },
     Repo { dir: PathBuf, project: Option<String> },
+    Forget { project: Option<String> },
 }
 
 pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
@@ -275,6 +355,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
         }
         Some("repo") if words.len() == 2 => Ok(Cmd::Repo { dir: PathBuf::from(&words[1]), project }),
         Some("repo") => Err("repo needs one directory".into()),
+        Some("forget") if words.len() == 1 => Ok(Cmd::Forget { project }),
         _ => Err(format!("unknown command: {}\n\n{USAGE}", words.join(" "))),
     }
 }
@@ -349,6 +430,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 return Err(format!("{} is not a directory", dir.display()));
             }
             let d = dir.to_string_lossy().to_string();
+            let running = session(&db, &p);
             let res = if db.lead(&p).is_some() {
                 db.set_lead_repo(&p, &d)
             } else {
@@ -357,7 +439,40 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 db.set_lead(&p, "", &d)
             };
             res.map_err(|e| format!("lead DB write failed: {e}"))?;
-            println!("The {p} orchestrator now starts in {d}.");
+            match running {
+                Some(s) if s.worktree_path != d => println!(
+                    "The {p} orchestrator already runs in {}; run orchestra project forget to restart it in {d}.",
+                    s.worktree_path
+                ),
+                _ => println!("The {p} orchestrator now starts in {d}."),
+            }
+        }
+        Cmd::Forget { project } => {
+            let p = this_project(&db, project, current.as_ref());
+            let Some(mut s) = session(&db, &p) else {
+                println!("The {p} project has no orchestrator.");
+                return Ok(());
+            };
+            if current.as_ref().is_some_and(|c| c.id == s.id) {
+                return Err("an orchestrator cannot forget itself; Rohan runs this in his own shell".into());
+            }
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &s.name])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            // The next orchestrator gets the same tmux name and sessions/<name>
+            // directory; move this one's aside so its files stay.
+            let dir = crate::paths::sessions_dir();
+            let old = s.name.clone();
+            s.name = format!("{old}-{}", short(&s.id));
+            std::fs::rename(dir.join(&old), dir.join(&s.name))
+                .map_err(|e| format!("cannot move {}: {e}", dir.join(&old).display()))?;
+            session::save_session(&s);
+            // Keep the repo for the next one.
+            let repo = db.lead(&p).map(|r| r.repo).unwrap_or_default();
+            db.set_lead(&p, "", &repo).map_err(|e| format!("lead DB write failed: {e}"))?;
+            println!("Stopped and dropped the {p} orchestrator; its files are in {}. The next message starts a new one.", dir.join(&s.name).display());
         }
     }
     Ok(())
@@ -441,6 +556,8 @@ mod tests {
         assert!(e(&["tell"]).contains("tell needs a task"));
         assert!(e(&["tell", "abc"]).contains("tell needs a task"));
         assert!(e(&["repo"]).contains("repo needs one directory"));
+        assert!(e(&["forget", "x"]).contains("unknown command"));
+        assert_eq!(parse_cli(&args(&["forget", "--project", "gpu"])).unwrap(), Cmd::Forget { project: Some("gpu".into()) });
         assert!(e(&["bogus"]).contains("unknown command"));
         assert!(e(&["--help"]).starts_with("usage: orchestra project"));
         assert!(e(&["status", "--x"]).contains("unknown option"));
@@ -455,5 +572,115 @@ mod tests {
             Cmd::Tell { task: "abc12345".into(), text: "go ahead".into() }
         );
         assert_eq!(parse_cli(&args(&["notify", "blocked:", "x"])).unwrap(), Cmd::Notify { text: "blocked: x".into() });
+    }
+
+    /// Saved sessions by name, live tmux names, and what `ensure_with` did.
+    struct Fake {
+        saved: Vec<Session>,
+        alive: Vec<String>,
+        spawn_err: bool,
+        spawned: std::cell::RefCell<Vec<String>>,
+        sent: std::cell::RefCell<Vec<(String, String)>>,
+    }
+
+    impl Fake {
+        fn new(saved: Vec<Session>, alive: &[&str]) -> Self {
+            Fake {
+                saved,
+                alive: alive.iter().map(|s| s.to_string()).collect(),
+                spawn_err: false,
+                spawned: Default::default(),
+                sent: Default::default(),
+            }
+        }
+
+        fn run(&self, db: &mut Db, project: &str) -> Result<(Session, bool), String> {
+            let alive = |n: &str| self.alive.iter().any(|a| a == n);
+            let saved = |k: &str| self.saved.iter().find(|s| s.id == k || s.name == k).map(dup);
+            let spawn = |s: &Session| {
+                self.spawned.borrow_mut().push(s.name.clone());
+                if self.spawn_err { Err("boom".to_string()) } else { Ok(()) }
+            };
+            let resume = |_: &mut Session| Ok(());
+            let send = |n: &str, t: &str| {
+                self.sent.borrow_mut().push((n.to_string(), t.to_string()));
+                Ok(())
+            };
+            let save = |_: &Session| {};
+            let ops = Ops { alive: &alive, saved: &saved, spawn: &spawn, resume: &resume, send: &send, save: &save };
+            ensure_with(db, project, Path::new("/nonexistent-repo"), "hi", &ops)
+        }
+    }
+
+    /// Session is not Clone; copy it through its saved form.
+    fn dup(s: &Session) -> Session {
+        serde_json::from_str(&serde_json::to_string(s).unwrap()).unwrap()
+    }
+
+    fn sess(name: &str, title: &str) -> Session {
+        let mut s = Session::new(name.into(), String::new(), "/r".into(), crate::session::Backend::Claude);
+        s.title = Some(title.into());
+        s
+    }
+
+    #[test]
+    fn ensure_adopts_its_own_orchestrator_without_a_row() {
+        let mut db = Db::open_in_memory().unwrap();
+        let orphan = sess("lead-gpu", "gpu orchestrator");
+        let f = Fake::new(vec![dup(&orphan)], &["lead-gpu"]);
+        let (s, new) = f.run(&mut db, "gpu").unwrap();
+        assert!(!new);
+        assert_eq!(s.id, orphan.id);
+        assert_eq!(db.lead("gpu").unwrap().session_id, orphan.id);
+        assert!(f.spawned.borrow().is_empty());
+        assert_eq!(f.sent.borrow().as_slice(), &[("lead-gpu".to_string(), "hi".to_string())]);
+    }
+
+    #[test]
+    fn ensure_refuses_a_name_held_by_something_else() {
+        let mut db = Db::open_in_memory().unwrap();
+        // Another project whose name sanitizes to the same tmux name.
+        let other = sess("lead-gpu", "GPU orchestrator");
+        db.set_lead("GPU", &other.id, "/r").unwrap();
+        let f = Fake::new(vec![other], &["lead-gpu"]);
+        let err = f.run(&mut db, "gpu").unwrap_err();
+        assert!(err.contains("tmux session lead-gpu is in use"), "{err}");
+        assert!(db.lead("gpu").is_none());
+        // A live tmux session orchestra knows nothing about.
+        let f = Fake::new(vec![], &["lead-web"]);
+        assert!(f.run(&mut db, "web").unwrap_err().contains("in use"));
+        // A saved session with another title.
+        let f = Fake::new(vec![sess("lead-api", "something else")], &["lead-api"]);
+        assert!(f.run(&mut db, "api").unwrap_err().contains("in use"));
+        assert!(f.spawned.borrow().is_empty());
+    }
+
+    #[test]
+    fn ensure_resumes_or_starts() {
+        let mut db = Db::open_in_memory().unwrap();
+        let f = Fake::new(vec![], &[]);
+        let (s, new) = f.run(&mut db, "gpu").unwrap();
+        assert!(new);
+        assert_eq!(s.name, "lead-gpu");
+        assert_eq!(db.lead("gpu").unwrap().session_id, s.id);
+        let f = Fake::new(vec![dup(&s)], &["lead-gpu"]);
+        let (again, new) = f.run(&mut db, "gpu").unwrap();
+        assert!(!new);
+        assert_eq!(again.id, s.id);
+        assert_eq!(f.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn failed_spawn_drops_only_its_own_row() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut f = Fake::new(vec![], &[]);
+        f.spawn_err = true;
+        let err = f.run(&mut db, "gpu").unwrap_err();
+        assert!(err.contains("spawn failed: boom"), "{err}");
+        assert!(db.lead("gpu").is_none());
+        // A row another caller wrote meanwhile stays.
+        db.set_lead("gpu", "winner", "/r").unwrap();
+        db.delete_lead_if("gpu", "loser").unwrap();
+        assert_eq!(db.lead("gpu").unwrap().session_id, "winner");
     }
 }

@@ -1160,8 +1160,12 @@ impl Db {
         Ok(())
     }
 
-    pub fn delete_lead(&self, project: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM project_leads WHERE project = ?1", params![project])?;
+    /// Delete `project`'s lead row only while it still names `session_id`.
+    pub fn delete_lead_if(&self, project: &str, session_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM project_leads WHERE project = ?1 AND session_id = ?2",
+            params![project, session_id],
+        )?;
         Ok(())
     }
 
@@ -1470,7 +1474,9 @@ mod tests {
         db.set_lead("orchestra", "s3", "/repo").unwrap();
         assert_eq!(db.lead("orchestra").unwrap().session_id, "s3");
         assert!(db.lead_of_session("s1").is_none());
-        db.delete_lead("gpu").unwrap();
+        db.delete_lead_if("gpu", "other").unwrap();
+        assert_eq!(db.leads().len(), 2, "another session's row stays");
+        db.delete_lead_if("gpu", "s2").unwrap();
         assert_eq!(db.leads().len(), 1);
     }
 

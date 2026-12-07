@@ -2431,7 +2431,7 @@ impl App {
                                 spawned_from: Some(origin.id.clone()),
                                 repo_dir: Some(spawn::origin_repo_dir(&origin)),
                                 title: None,
-                                autopilot: false,
+                                mode: None,
                                 said: None,
                             },
                         )?;

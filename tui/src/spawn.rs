@@ -32,9 +32,9 @@ pub struct Request {
     pub repo_dir: Option<PathBuf>,
     /// Display title. None = generate one with Haiku in the background.
     pub title: Option<String>,
-    /// Start on autopilot; false = the project's default mode.
-    pub autopilot: bool,
-    /// Rohan's words that asked for autopilot (recorded with `autopilot`).
+    /// The task's mode; None = the project's default mode.
+    pub mode: Option<crate::db::Mode>,
+    /// Rohan's words that asked for `mode` (recorded with it).
     pub said: Option<String>,
 }
 
@@ -121,9 +121,16 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     let rec = db
         .create_task(&sess.id, &req.project, req.kind, &req.phase, Some(&label))
         .map_err(|e| format!("task DB write failed: {e}"))?;
-    if req.autopilot {
-        let said = req.said.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("started with orchestra spawn --autopilot");
-        let _ = db.set_task_mode(&rec.id, crate::db::Mode::Autopilot, said);
+    if let Some(mode) = req.mode {
+        let flag = match mode {
+            crate::db::Mode::Autopilot => "started with orchestra spawn --autopilot",
+            crate::db::Mode::Loop => "started with orchestra spawn --loop",
+        };
+        let said = req.said.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(flag);
+        if let Err(e) = db.set_task_mode(&rec.id, mode, said) {
+            let _ = db.delete_task(&rec.id);
+            return Err(format!("task DB write failed: {e}"));
+        }
     }
     if req.parent_id.is_some() || req.spawned_from.is_some() {
         if let Err(e) = db.set_lineage(&rec.id, req.parent_id.as_deref(), req.spawned_from.as_deref()) {
@@ -182,8 +189,10 @@ Start a Kanban task from the current orchestra session (or --from).
                       origin's repo, else the current directory)
   --title <title>     card title (default: generated)
   --autopilot         the orchestrator passes the approval points itself
-                      (default: the project's mode; orchestra task mode)
-  --said <text>       Rohan's words that asked for autopilot (recorded with --autopilot)
+  --loop              the orchestrator waits for Rohan at the approval points
+                      (default for both: the project's mode; orchestra task mode)
+  --said <text>       Rohan's words that asked for the mode (recorded with
+                      --autopilot or --loop)
   --from <session>    origin session name or id (default: this tmux session)";
 
 #[derive(Debug, Default, PartialEq)]
@@ -197,8 +206,22 @@ pub struct CliArgs {
     pub title: Option<String>,
     pub from: Option<String>,
     pub autopilot: bool,
+    pub r#loop: bool,
     pub said: Option<String>,
     pub prompt: String,
+}
+
+impl CliArgs {
+    /// The mode the flags ask for; None = the project's default.
+    pub fn mode(&self) -> Option<crate::db::Mode> {
+        if self.autopilot {
+            Some(crate::db::Mode::Autopilot)
+        } else if self.r#loop {
+            Some(crate::db::Mode::Loop)
+        } else {
+            None
+        }
+    }
 }
 
 pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
@@ -210,6 +233,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
         match arg.as_str() {
             "--sub" => a.sub = true,
             "--autopilot" => a.autopilot = true,
+            "--loop" => a.r#loop = true,
             "--phase" => {
                 let v = val("--phase")?;
                 a.phase = Some(phases.find(&v).map(|p| p.key.clone()).ok_or_else(|| format!("unknown phase: {v}"))?);
@@ -232,8 +256,11 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
     if a.prompt.is_empty() {
         return Err(USAGE.into());
     }
-    if a.said.is_some() && !a.autopilot {
-        return Err("--said goes with --autopilot".into());
+    if a.autopilot && a.r#loop {
+        return Err("pick one of --loop and --autopilot".into());
+    }
+    if a.said.is_some() && !a.autopilot && !a.r#loop {
+        return Err("--said goes with --autopilot or --loop".into());
     }
     Ok(a)
 }
@@ -283,7 +310,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let sess = create(
         &mut db,
-        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title, autopilot: a.autopilot, said: a.said.clone() },
+        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title, mode: a.mode(), said: a.said.clone() },
     )?;
     let mode = db.task_for_session(&sess.id).map(|(t, _)| db.task_mode(&t.id).mode).unwrap_or_default();
     println!(
@@ -335,7 +362,14 @@ mod tests {
 
     #[test]
     fn said_needs_autopilot() {
-        assert_eq!(parse_cli(&s(&["--said", "go", "x"]), &Phases::seed()).unwrap_err(), "--said goes with --autopilot");
+        assert_eq!(parse_cli(&s(&["--said", "go", "x"]), &Phases::seed()).unwrap_err(), "--said goes with --autopilot or --loop");
+        let a = parse_cli(&s(&["--loop", "--said", "wait for me", "x"]), &Phases::seed()).unwrap();
+        assert_eq!((a.mode(), a.said.as_deref()), (Some(crate::db::Mode::Loop), Some("wait for me")));
+        assert_eq!(parse_cli(&s(&["x"]), &Phases::seed()).unwrap().mode(), None);
+        assert_eq!(
+            parse_cli(&s(&["--loop", "--autopilot", "x"]), &Phases::seed()).unwrap_err(),
+            "pick one of --loop and --autopilot"
+        );
     }
 
     #[test]

@@ -217,24 +217,37 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
         }));
     }
+    let needs_rohan: Vec<&String> = tasks_map
+        .values()
+        .filter(|t| !phases.is_last(&t.phase) && lead::needs_rohan(&phases, t))
+        .map(|t| &t.id)
+        .collect();
+    // Tasks with a session at work, for the lead cards' notes.
+    let working: std::collections::HashSet<&str> = sessions
+        .iter()
+        .filter(|s| live_status(s, &live) == "working")
+        .filter_map(|s| members.get(&s.id).map(|m| m.task_id.as_str()))
+        .collect();
     // One card per project orchestrator, in project order.
     let leads: Vec<Value> = db
         .leads()
         .into_iter()
         .filter_map(|l| {
             let s = sessions.iter().find(|s| s.id == l.session_id)?;
+            let open = tasks_map.values().filter(|t| t.project == l.project && !phases.is_last(&t.phase));
+            let (mut need, mut running) = (0, 0);
+            for t in open {
+                need += usize::from(needs_rohan.contains(&&t.id));
+                running += usize::from(working.contains(t.id.as_str()));
+            }
             Some(json!({
                 "project": l.project,
                 "id": s.id,
                 "title": s.display_title(),
                 "status": live_status(s, &live),
+                "note": crate::render::lead_note(need, running),
             }))
         })
-        .collect();
-    let needs_rohan: Vec<&String> = tasks_map
-        .values()
-        .filter(|t| !phases.is_last(&t.phase) && lead::needs_rohan(&phases, t))
-        .map(|t| &t.id)
         .collect();
     json_ok(json!({
         "projects": projects,
@@ -479,7 +492,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         spawned_from: None,
         repo_dir: None,
         title: None,
-        autopilot: false,
+        mode: None,
         said: None,
     };
     let sess = match spawn::create(&mut db, &req) {

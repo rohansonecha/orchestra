@@ -32,7 +32,7 @@ or approve.
 | Rohan said | You run |
 |---|---|
 | autopilot ("run it yourself", "don't wait for me") | `orchestra spawn … --autopilot --said "<his words, quoted exactly>"` |
-| in the loop | no flag; when the project default is autopilot, also `orchestra task mode loop --task <id>` after spawning |
+| in the loop ("wait for me", "I want to see the plan") | `orchestra spawn … --loop --said "<his words, quoted exactly>"` |
 | nothing | no flag: the project default (`orchestra project status` shows it) |
 | nothing, and the work touches production, deletes data or leaves the repo | ask him first |
 
