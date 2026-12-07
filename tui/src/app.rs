@@ -771,6 +771,39 @@ impl App {
         })
     }
 
+    /// The Orchestrate column's cards: every project under the project
+    /// filter, with its orchestrator's session, or None when it has not
+    /// started yet (its first message starts it).
+    pub(crate) fn orchestrate_slots(&self) -> Vec<(String, Option<usize>)> {
+        let projects: Vec<&String> = match &self.kanban_project {
+            Some(p) => vec![p],
+            None => self.projects.iter().collect(),
+        };
+        projects
+            .into_iter()
+            .map(|p| (p.clone(), self.sessions.iter().position(|s| self.leads.get(&s.id) == Some(p))))
+            .collect()
+    }
+
+    /// Number of cards in board column `phase`.
+    pub(crate) fn column_len(&self, phase: &str) -> usize {
+        if phase == ORCHESTRATE_KEY {
+            self.orchestrate_slots().len()
+        } else {
+            self.kanban_column_indices(phase).len()
+        }
+    }
+
+    /// The project whose not-yet-started orchestrator card is selected.
+    pub(crate) fn selected_unstarted_lead(&self) -> Option<String> {
+        if self.kanban_phase != ORCHESTRATE_KEY || self.focus_task.is_some() {
+            return None;
+        }
+        let slots = self.orchestrate_slots();
+        let (p, idx) = slots.get(self.col_sel().min(slots.len().checked_sub(1)?))?;
+        idx.is_none().then(|| p.clone())
+    }
+
     /// Indices into `self.sessions` for Kanban items in `phase`
     /// matching the active project filter.
     pub(crate) fn kanban_column_indices(&self, phase: &str) -> Vec<usize> {
@@ -810,6 +843,10 @@ impl App {
 
     /// Currently selected Kanban task's session index, if any.
     pub(crate) fn kanban_selected(&self) -> Option<usize> {
+        if self.kanban_phase == ORCHESTRATE_KEY {
+            let slots = self.orchestrate_slots();
+            return slots.get(self.col_sel().min(slots.len().checked_sub(1)?))?.1;
+        }
         let col = self.kanban_column_indices(&self.kanban_phase);
         if col.is_empty() {
             return None;
@@ -830,7 +867,11 @@ impl App {
         if !self.board_columns().contains(&phase) {
             return None;
         }
-        let pos = self.kanban_column_indices(&phase).iter().position(|&i| i == idx)?;
+        let pos = if phase == ORCHESTRATE_KEY {
+            self.orchestrate_slots().iter().position(|(_, i)| *i == Some(idx))?
+        } else {
+            self.kanban_column_indices(&phase).iter().position(|&i| i == idx)?
+        };
         Some((phase, pos))
     }
 
@@ -1108,7 +1149,7 @@ impl App {
         let next = (cur_i as isize + delta).clamp(0, cols.len() as isize - 1) as usize;
         if next != cur_i {
             self.kanban_phase = cols[next].clone();
-            let len = self.kanban_column_indices(&self.kanban_phase).len();
+            let len = self.column_len(&self.kanban_phase);
             let sel = if len > 0 { self.col_sel().min(len - 1) } else { 0 };
             let key = self.kanban_phase.clone();
             self.set_col_sel(&key, sel);
@@ -1119,7 +1160,7 @@ impl App {
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
         self.follow_pending = None;
         let ci = self.kanban_phase.clone();
-        let len = self.kanban_column_indices(&ci).len();
+        let len = self.column_len(&ci);
         if len == 0 {
             self.set_col_sel(&ci, 0);
             return;
@@ -1633,7 +1674,8 @@ impl App {
         if let Some(&orch) = self.rhs_agents().first() {
             self.select_agent(orch);
         }
-        self.input_mode = if self.rhs_session().is_some() { InputMode::RhsReply } else { InputMode::Dispatch };
+        let replyable = self.rhs_session().is_some() || self.selected_unstarted_lead().is_some();
+        self.input_mode = if replyable { InputMode::RhsReply } else { InputMode::Dispatch };
     }
 
     pub(crate) fn cancel_rhs_reply(&mut self) {
@@ -1659,6 +1701,13 @@ impl App {
             return;
         }
         let Some(idx) = self.rhs_session() else {
+            // A project orchestrator that has not started: this starts it.
+            if let Some(project) = self.selected_unstarted_lead() {
+                self.rhs_input.clear();
+                self.rhs_cursor = 0;
+                self.send_to_lead(project, text, "Reply");
+                return;
+            }
             self.status_message = "No task selected".into();
             return;
         };
@@ -4197,6 +4246,28 @@ mod tests {
         app.projects = app.db.list_projects();
         app.reload_tasks();
         app.sessions.len() - 1
+    }
+
+    #[test]
+    fn orchestrate_shows_every_project_even_before_its_orchestrator_starts() {
+        let (mut app, _) = board_app();
+        let o = add_lead(&mut app, "orchestra");
+        app.kanban_project = None;
+        // default has tasks but no orchestrator yet: it still gets a card.
+        let slots = app.orchestrate_slots();
+        assert_eq!(slots, vec![("default".to_string(), None), ("orchestra".to_string(), Some(o))]);
+        assert_eq!(app.column_len(ORCHESTRATE_KEY), 2);
+        app.kanban_phase = ORCHESTRATE_KEY.into();
+        app.set_col_sel(ORCHESTRATE_KEY, 0);
+        assert_eq!(app.kanban_selected(), None);
+        assert_eq!(app.selected_unstarted_lead().as_deref(), Some("default"));
+        // Clicking the card focuses the reply box, which starts it.
+        app.focus_orchestrator_reply();
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        app.kanban_move_row(1);
+        assert_eq!(app.kanban_selected(), Some(o));
+        assert_eq!(app.selected_unstarted_lead(), None);
+        assert_eq!(app.board_position(o), Some((ORCHESTRATE_KEY.to_string(), 1)));
     }
 
     #[test]

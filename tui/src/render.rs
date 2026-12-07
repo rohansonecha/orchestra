@@ -449,11 +449,9 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     // The Orchestrate column: one card per project orchestrator.
     let lead_col = || -> kanban_view::Column {
         let cards = app
-            .kanban_column_indices(ORCHESTRATE_KEY)
+            .orchestrate_slots()
             .into_iter()
-            .map(|i| {
-                let s = &app.sessions[i];
-                let project = app.leads.get(&s.id).cloned().unwrap_or_default();
+            .map(|(project, slot)| {
                 let open: Vec<&crate::db::TaskRecord> =
                     app.tasks.values().filter(|t| t.project == project && !app.phases.is_last(&t.phase)).collect();
                 let running = open
@@ -463,6 +461,24 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     })
                     .count();
                 let need = open.iter().filter(|t| app.needs_rohan.contains(&t.id)).count();
+                let Some(i) = slot else {
+                    let note = lead_note(need, running);
+                    let note = if note == "idle" { "not started".to_string() } else { format!("{note} · not started") };
+                    return kanban_view::TaskCard {
+                        title: project.clone(),
+                        status: Status::Stopped,
+                        model: String::new(),
+                        workers: Vec::new(),
+                        project,
+                        age: String::new(),
+                        parent: None,
+                        subtasks: 0,
+                        autopilot: false,
+                        stuck: None,
+                        note: Some(note),
+                    };
+                };
+                let s = &app.sessions[i];
                 let ts = app.activity.get(&s.name).and_then(|a| a.last_active).unwrap_or(s.last_activity);
                 kanban_view::TaskCard {
                     title: project.clone(),
@@ -638,6 +654,37 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             background: app.activity.get(&s.name).and_then(|a| a.background.clone()),
             queued_editable: app.rhs_has_queued(),
         }
+    });
+    // A project orchestrator that has not started: an empty chat whose
+    // first message starts it.
+    let preview = preview.or_else(|| {
+        app.selected_unstarted_lead().map(|project| {
+            let target = short_target(&app.phase_target("plan"));
+            kanban_view::TaskPreview {
+                title: format!("{project} orchestrator"),
+                meta: format!("{project} · Orchestrate · not started · {target}"),
+                status: Status::Stopped,
+                status_label: None,
+                tick,
+                lines: vec![kanban_view::PreviewLine {
+                    kind: kanban_view::PreviewKind::Muted,
+                    text: format!(
+                        "The {project} orchestrator has not started. Type a message below to start it: it starts tasks for {project}, tracks them and tells you when one needs you."
+                    ),
+                }],
+                menu: None,
+                agents: Vec::new(),
+                agent_sel: 0,
+                doc_sel: 0,
+                doc_open: false,
+                doc_tabs: Vec::new(),
+                doc: None,
+                reply_to: format!("{project} orchestrator"),
+                autopilot: None,
+                background: None,
+                queued_editable: false,
+            }
+        })
     });
 
     let repo_label = match &app.repo {

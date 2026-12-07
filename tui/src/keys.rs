@@ -562,6 +562,9 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
             if app.input.trim().is_empty() {
                 if let Some(idx) = app.kanban_selected() {
                     open_session_idx(app, idx);
+                } else if app.selected_unstarted_lead().is_some() {
+                    // Nothing to open yet: type its first message.
+                    app.focus_orchestrator_reply();
                 }
             } else {
                 app.dispatch_new();
