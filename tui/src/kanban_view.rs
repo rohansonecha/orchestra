@@ -36,6 +36,8 @@ pub struct TaskCard {
     pub autopilot: bool,
     /// Documents stuck waiting on a role, e.g. "review.md → reviewer".
     pub stuck: Option<String>,
+    /// Drawn in grey in place of the project/model/age/workers line.
+    pub note: Option<String>,
 }
 
 /// A task's status from its orchestrator's and its workers': needs input
@@ -60,6 +62,8 @@ pub struct Column {
     /// Short label for this phase's default agent/model.
     pub default_model: String,
     pub cards: Vec<TaskCard>,
+    /// Drawn (dim, wrapped) in place of "(empty)" when there are no cards.
+    pub empty_hint: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -201,6 +205,11 @@ pub struct KanbanViewModel {
     pub active_project: Option<String>,
     /// One column per phase, in board order.
     pub columns: Vec<Column>,
+    /// (label, task count) of each hidden phase, for the chips on the
+    /// Projects row.
+    pub hidden_chips: Vec<(String, usize)>,
+    /// Hidden phases are shown (the chips read ◂).
+    pub show_hidden: bool,
     /// Key of the focused column.
     pub selected_phase: String,
     pub selected_index: usize,
@@ -238,6 +247,8 @@ pub struct KanbanLayout {
     pub board_area: Rect,
     pub rhs_area: Rect,
     pub project_tabs: Vec<(Rect, Option<String>)>,
+    /// The hidden-column chips at the right end of the Projects row.
+    pub hidden_chip: Option<Rect>,
     pub cards: Vec<(Rect, String, usize)>,
     /// Document tabs: (rect, index into `TaskPreview::doc_tabs`).
     pub rhs_tabs: Vec<(Rect, usize)>,
@@ -295,6 +306,17 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     if !vm.focus {
         let mut tab_spans: Vec<Span<'static>> = vec![Span::styled(" Projects: ", Style::default().fg(grey()))];
         let mut tx = area.x + 11;
+        // Hidden-column chips, right-aligned; the project tabs stop before them.
+        let arrow = if vm.show_hidden { "◂" } else { "▸" };
+        let chips = vm
+            .hidden_chips
+            .iter()
+            .map(|(label, n)| format!(" {label} {n} {arrow} "))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chips_w = chips.chars().count() as u16;
+        let chips_x = area.right().saturating_sub(chips_w + 1);
+        let tabs_end = if chips.is_empty() { area.right() } else { chips_x };
         let tab_items: Vec<(Option<String>, String)> = std::iter::once((None, "All".to_string()))
             .chain(vm.projects.iter().map(|p| (Some(p.clone()), p.clone())))
             .collect();
@@ -302,7 +324,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             let active = vm.active_project == proj_opt;
             let text_str = format!(" {label} ");
             let tw = text_str.chars().count() as u16;
-            if tx + tw >= area.right().saturating_sub(2) {
+            if tx + tw >= tabs_end.saturating_sub(2) {
                 break;
             }
             let style = if active {
@@ -316,6 +338,15 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             tx += tw + 1;
         }
         Paragraph::new(Line::from(tab_spans)).render(Rect::new(area.x, y, area.width, 1), buf);
+        if !chips.is_empty() && chips_x > area.x + 11 {
+            let style = if vm.show_hidden {
+                Style::default().fg(bright()).bg(selected_bg())
+            } else {
+                Style::default().fg(grey())
+            };
+            Paragraph::new(Line::from(Span::styled(chips, style))).render(Rect::new(chips_x, y, chips_w, 1), buf);
+            layout.hidden_chip = Some(Rect::new(chips_x, y, chips_w, 1));
+        }
         y += 1;
     }
 
@@ -501,6 +532,17 @@ fn render_column(
     y += 1;
 
     if col.cards.is_empty() {
+        if let Some(hint) = &col.empty_hint {
+            for line in wrap_text(hint, w.saturating_sub(2).max(1)) {
+                if y >= area.bottom() {
+                    break;
+                }
+                Paragraph::new(Line::from(Span::styled(fit(&format!(" {line}"), w), Style::default().fg(dim()))))
+                    .render(Rect::new(area.x, y, area.width, 1), buf);
+                y += 1;
+            }
+            return;
+        }
         if y < area.bottom() {
             let empty_msg = if active_col { " (empty)" } else { " —" };
             Paragraph::new(Line::from(Span::styled(fit(empty_msg, w), Style::default().fg(dim()))))
@@ -586,7 +628,15 @@ fn render_column(
             y += 1;
         }
 
-        if y < area.bottom() {
+        if let (Some(note), true) = (&card.note, y < area.bottom()) {
+            let line = Line::from(vec![
+                Span::styled("   ", Style::default().bg(bg)),
+                Span::styled(fit(note, w.saturating_sub(3)), Style::default().fg(grey()).bg(bg)),
+            ])
+            .style(Style::default().bg(bg));
+            Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
+            y += 1;
+        } else if y < area.bottom() {
             let proj_part = if vm.active_project.is_none() {
                 format!("{} · ", card.project)
             } else {
@@ -1811,6 +1861,7 @@ mod tests {
             label: p.label.clone(),
             default_model: "pi · gemini-4-neon".into(),
             cards,
+            empty_hint: None,
         };
         KanbanViewModel {
             repo_label: "~/orchestra".into(),
@@ -1833,6 +1884,7 @@ mod tests {
                             subtasks: 0,
                             autopilot: true,
                             stuck: None,
+                            note: None,
                         }]
                     } else {
                         Vec::new()
@@ -1840,6 +1892,8 @@ mod tests {
                     mk(p, cards)
                 })
                 .collect(),
+            hidden_chips: Vec::new(),
+            show_hidden: false,
             selected_phase: "plan".into(),
             selected_index: 0,
             rhs_pct: 40,
@@ -1907,6 +1961,51 @@ mod tests {
         assert_eq!(layout.cards[0].1, "plan");
         assert_eq!(layout.cards[0].2, 0);
         assert!(layout.rhs_area.width >= 20);
+    }
+
+    fn render_vm(vm: &KanbanViewModel, w: u16) -> (String, KanbanLayout) {
+        let area = Rect::new(0, 0, w, 30);
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, vm);
+        let text = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (text, layout)
+    }
+
+    #[test]
+    fn hidden_chip_is_drawn_and_hit() {
+        let mut vm = sample_vm();
+        vm.hidden_chips = vec![("Done".into(), 12)];
+        let (text, layout) = render_vm(&vm, 160);
+        assert!(text.contains("Done 12 ▸"), "{text}");
+        let chip = layout.hidden_chip.unwrap();
+        assert_eq!(chip.y, 1);
+        assert!(chip.right() <= 160 && chip.x > 100, "{chip:?}");
+        vm.show_hidden = true;
+        assert!(render_vm(&vm, 160).0.contains("Done 12 ◂"));
+        vm.hidden_chips.clear();
+        assert!(render_vm(&vm, 160).1.hidden_chip.is_none());
+    }
+
+    #[test]
+    fn empty_hint_shows() {
+        let mut vm = sample_vm();
+        vm.columns[0].empty_hint = Some("type below to start".into());
+        vm.rhs_hidden = true;
+        let (text, _) = render_vm(&vm, 200);
+        assert!(text.contains("type below to start"), "{text}");
+    }
+
+    #[test]
+    fn card_note_replaces_meta_line() {
+        let mut vm = sample_vm();
+        vm.columns[1].cards[0].note = Some("opus · 3 running · 1 need you".into());
+        vm.rhs_hidden = true;
+        let (text, _) = render_vm(&vm, 300);
+        assert!(text.contains("opus · 3 running · 1 need you"), "{text}");
+        assert!(!text.contains("implementer"), "{text}");
     }
 
     #[test]

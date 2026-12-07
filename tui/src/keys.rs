@@ -260,6 +260,10 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     return;
                 }
             }
+            if lay.hidden_chip.is_some_and(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()) {
+                app.toggle_hidden();
+                return;
+            }
             for (rect, proj) in &lay.project_tabs {
                 if col >= rect.x && col < rect.right() && row >= rect.y && row < rect.bottom() {
                     app.follow_pending = None;
@@ -491,6 +495,10 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
             }
             KeyCode::Char('P') => {
                 app.start_new_project();
+                return false;
+            }
+            KeyCode::Char('H') => {
+                app.toggle_hidden();
                 return false;
             }
             KeyCode::Char('[') => {

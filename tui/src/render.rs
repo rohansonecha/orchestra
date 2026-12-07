@@ -12,7 +12,7 @@ use crate::commands;
 use crate::import::ExternalSession;
 use crate::kanban_view;
 use crate::classify::IngestKind;
-use crate::phases::Phase;
+use crate::phases::{Phase, ORCHESTRATE_KEY};
 use crate::session::{self, Backend, Session, SessionState};
 use crate::switch;
 use crate::task::Role;
@@ -55,6 +55,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("↑ in reply", "with messages queued for the agent: take them back into the reply box to edit, as in Claude Code; enter sends them"),
                     ("shift+→ / click", "focus the documents: ↑↓ PgUp PgDn scroll, tab next, shift+← back to the chat, esc closes them"),
                     ("opt+← / opt+→", "move task to prev / next phase"),
+                    ("H / click Done chip", "show or hide hidden columns (Done)"),
+                    ("Orchestrate column", "one project orchestrator per project; enter or click to talk to it"),
+                    ("prompt", "classified to a project and sent to its orchestrator, on any tab"),
+                    ("/task [!] [phase] <prompt>", "start a task directly; ! = autopilot"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("M / ctrl+m", "set default model for focused phase"),
                     ("ctrl+f", "fork task to another agent or model"),
@@ -404,10 +408,15 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         .unwrap_or(0),
                     autopilot: t.is_some_and(|r| app.autopilot.contains(&r.id)),
                     stuck: t.and_then(|r| app.stuck.get(&r.id)).and_then(|v| crate::docwatch::stuck_text(v)),
+                    note: None,
                 };
                 // The card's glyph is the whole task's: busy while any
                 // worker is, asking while any session asks.
                 card.status = kanban_view::task_status(card.status, &card.workers);
+                // A document waiting for Rohan asks for him even while idle.
+                if t.is_some_and(|r| app.needs_rohan.contains(&r.id)) && card.status != Status::Working {
+                    card.status = Status::Waiting;
+                }
                 card
             })
             .collect();
@@ -420,10 +429,76 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                 short_target(&app.phase_target(&p.key))
             },
             cards,
+            empty_hint: None,
         }
     };
 
-    let columns: Vec<_> = app.phases.all().iter().map(make_col).collect();
+    // The Orchestrate column: one card per project orchestrator.
+    let lead_col = || -> kanban_view::Column {
+        let cards = app
+            .kanban_column_indices(ORCHESTRATE_KEY)
+            .into_iter()
+            .map(|i| {
+                let s = &app.sessions[i];
+                let project = app.leads.get(&s.id).cloned().unwrap_or_default();
+                let open: Vec<&crate::db::TaskRecord> =
+                    app.tasks.values().filter(|t| t.project == project && !app.phases.is_last(&t.phase)).collect();
+                let running = open
+                    .iter()
+                    .filter(|t| {
+                        app.task_sessions(&t.id).iter().any(|&j| status_for(&app.sessions[j]) == Status::Working)
+                    })
+                    .count();
+                let need = open.iter().filter(|t| app.needs_rohan.contains(&t.id)).count();
+                let ts = app.activity.get(&s.name).and_then(|a| a.last_active).unwrap_or(s.last_activity);
+                kanban_view::TaskCard {
+                    title: project.clone(),
+                    status: status_for(s),
+                    model: s.tag(),
+                    workers: Vec::new(),
+                    project,
+                    age: ago(ts),
+                    parent: None,
+                    subtasks: 0,
+                    autopilot: false,
+                    stuck: None,
+                    note: Some(format!("{} · {running} running · {need} need you", s.tag())),
+                }
+            })
+            .collect();
+        kanban_view::Column {
+            key: ORCHESTRATE_KEY.into(),
+            label: "Orchestrate".into(),
+            default_model: "project leads".into(),
+            cards,
+            empty_hint: Some("type below; the classifier picks the project's orchestrator".into()),
+        }
+    };
+
+    let columns: Vec<_> = app
+        .board_columns()
+        .iter()
+        .map(|k| match app.phases.get(k) {
+            Some(p) => make_col(p),
+            None => lead_col(),
+        })
+        .collect();
+    // One chip per hidden phase; the count follows the project filter.
+    let hidden_chips: Vec<(String, usize)> = app
+        .phases
+        .all()
+        .iter()
+        .filter(|p| p.hidden)
+        .map(|p| {
+            let n = app
+                .tasks
+                .values()
+                .filter(|t| app.phases.column_of(&t.phase) == p.key)
+                .filter(|t| app.kanban_project.as_ref().is_none_or(|k| &t.project == k))
+                .count();
+            (p.label.clone(), n)
+        })
+        .collect();
 
     let tick = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -469,11 +544,15 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         kanban_view::add_queued(&mut lines, extra);
         let s = &app.sessions[idx];
         let t = app.task_of(s);
-        let proj = t.map(|r| r.project.as_str()).unwrap_or("default");
-        let phase_lbl = t
-            .map(|r| app.phases.label(&r.phase).to_string())
-            .unwrap_or_else(|| app.phases.for_kind(IngestKind::Feature).label.clone());
-        let role = app.role_of(s).map(|r| r.as_str()).unwrap_or("orchestrator");
+        let lead = app.leads.get(&s.id);
+        let proj = t.map(|r| r.project.as_str()).or(lead.map(String::as_str)).unwrap_or("default");
+        let phase_lbl = if lead.is_some() {
+            "Orchestrate".to_string()
+        } else {
+            t.map(|r| app.phases.label(&r.phase).to_string())
+                .unwrap_or_else(|| app.phases.for_kind(IngestKind::Feature).label.clone())
+        };
+        let role = if lead.is_some() { "project orchestrator" } else { app.role_of(s).map(|r| r.as_str()).unwrap_or("orchestrator") };
         let status = app.status_of(s);
         let status_label = if let Some(target) = app.switching.get(&s.name) {
             Some(format!("Switching to {target}…"))
@@ -551,11 +630,13 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         Some(r) => tilde(&r.root),
         None => tilde(&app.launch_dir),
     };
-    let qq_count = app.sessions.iter().filter(|s| !app.is_task(s)).count();
+    let qq_count = app.sessions.iter().filter(|s| !app.is_task(s) && !app.is_lead(s)).count();
     let placeholder = match app.input_mode {
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
-        InputMode::Dispatch | InputMode::RhsReply | InputMode::DocFocus => "Let's get back to work then!".into(),
+        InputMode::Dispatch | InputMode::RhsReply | InputMode::DocFocus => {
+            "Tell an orchestrator… (the classifier picks the project)  · /task starts a task".into()
+        }
     };
     let arrows = if app.rhs_has_queued() { "↑ edits the queued messages · ↓ agent" } else { "↑↓ agent" };
     let footer = if !app.status_message.is_empty() {
@@ -599,7 +680,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
         "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
-        "↑↓←→ nav · Enter open · F focus · D docs · < > doc tabs · A agent · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · ? help".into()
+        "↑↓←→ nav · Enter open · F focus · D docs · < > doc tabs · A agent · opt+←→ move phase · ctrl+r rename · ctrl+s model · M phase model · ctrl+p project · P new proj · H hidden · ? help".into()
     };
 
     let vm = kanban_view::KanbanViewModel {
@@ -608,6 +689,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         projects: app.projects.clone(),
         active_project: app.kanban_project.clone(),
         columns,
+        hidden_chips,
+        show_hidden: app.show_hidden,
         selected_phase: app.kanban_phase.clone(),
         selected_index: app.col_sel(),
         rhs_pct: app.config.kanban_rhs_pct(),
