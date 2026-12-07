@@ -1473,7 +1473,10 @@ impl App {
     pub(crate) fn rhs_has_queued(&self) -> bool {
         let Some(idx) = self.rhs_session() else { return false };
         let s = &self.sessions[idx];
-        self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
+        // Only replies not yet being typed: Up cannot take the others back.
+        self.sending.get(&s.name).is_some_and(|l| {
+            l.iter().any(|(_, st)| st.load(std::sync::atomic::Ordering::SeqCst) == commands::SEND_PENDING)
+        })
             || self.activity.get(&s.name).is_some_and(|a| !a.queued.is_empty())
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
     }
@@ -1523,6 +1526,8 @@ impl App {
         }
         self.status_message = if agent_has {
             "Taking back the queued messages…".into()
+        } else if taken.is_empty() {
+            "The reply is being typed into the agent".into()
         } else if taken.len() == 1 {
             "Took back the undelivered reply — edit it and press Enter to send".into()
         } else {
@@ -4053,6 +4058,18 @@ mod tests {
         assert!(app.rhs_has_queued());
         app.sending.clear();
         assert!(!app.rhs_has_queued());
+    }
+
+    #[test]
+    fn a_reply_being_typed_is_not_editable() {
+        let (mut app, _) = task_with_workers();
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        app.sending.insert(name.clone(), vec![("x".into(), queued_state(commands::SEND_TYPING))]);
+        assert!(!app.rhs_has_queued(), "Up cannot take back a reply being typed");
+        app.pull_back_queued();
+        assert_eq!(app.status_message, "The reply is being typed into the agent");
+        assert!(app.rhs_input.is_empty());
+        assert_eq!(app.sending[&name].len(), 1);
     }
 
     #[test]
