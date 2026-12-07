@@ -77,6 +77,9 @@ pub enum PreviewKind {
     /// What the agent is doing in its current turn ("Running: ls · 3
     /// steps"); never drawn in the thread, only as the working line.
     Activity,
+    /// A command the agent left running in the background (not shown as
+    /// a conversation line; it names the background work).
+    Background,
 }
 
 /// The messages a session's agent has not taken in yet, as preview lines:
@@ -759,10 +762,12 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         layout.convo_area = Rect::new(area.x, y, area.width, body_h as u16);
         let inner_w = w.saturating_sub(2).max(1);
         let activity = prev.lines.iter().find(|l| l.kind == PreviewKind::Activity).map(|l| l.text.clone());
+        let bg_cmds: Vec<String> =
+            prev.lines.iter().filter(|l| l.kind == PreviewKind::Background).map(|l| l.text.clone()).collect();
         let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) = prev
             .lines
             .iter()
-            .filter(|l| l.kind != PreviewKind::Activity)
+            .filter(|l| !matches!(l.kind, PreviewKind::Activity | PreviewKind::Background))
             .cloned()
             .partition(|l| l.kind == PreviewKind::Queued);
         let mut rendered = render_conversation_lines(&convo, inner_w);
@@ -786,6 +791,16 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
                 Span::styled(" ◌ ", Style::default().fg(accent())),
                 Span::styled(fit(&format!("Running in the background: {bg}"), inner_w.saturating_sub(3)), Style::default().fg(grey())),
             ]));
+            // What each background command is, newest first. The pane's
+            // count caps the list: an ended command may still look running
+            // in the transcript.
+            let count: usize = bg.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok()).sum();
+            for c in bg_cmds.iter().rev().take(count.min(3)) {
+                rendered.push(Line::from(vec![
+                    Span::raw("   "),
+                    Span::styled(fit(&format!("$ {c}"), inner_w.saturating_sub(3)), Style::default().fg(grey())),
+                ]));
+            }
         } else if prev.status == Status::Waiting {
             let label = prev.status_label.as_deref().unwrap_or("Needs input");
             rendered.push(Line::from(vec![
@@ -1018,7 +1033,7 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
                 render_markdown_block(&pl.text, inner_w, &mut out);
                 out.push(Line::raw(""));
             }
-            PreviewKind::Activity => {}
+            PreviewKind::Activity | PreviewKind::Background => {}
             PreviewKind::Queued => {
                 let mut first = true;
                 for chunk in wrap_text(&pl.text, inner_w.saturating_sub(2).max(1)) {
@@ -1490,6 +1505,35 @@ pub fn current_activity(msgs: &[crate::history::Msg]) -> Option<String> {
 }
 
 /// One line saying what a tool call does, e.g. "Reading src/app.rs".
+/// Commands the agent started in the background that have not reported
+/// back yet, oldest first. Claude Code answers such a call with "Command
+/// running in background with ID: <id>", and later sends a
+/// <task-notification> naming the id when it ends.
+pub fn background_commands(msgs: &[crate::history::Msg]) -> Vec<String> {
+    use crate::history::{Block, Tool};
+    const MARK: &str = "running in background with ID: ";
+    let mut calls: Vec<(&str, &str)> = Vec::new();
+    let mut running: Vec<(String, String)> = Vec::new();
+    for m in msgs {
+        for b in &m.blocks {
+            match b {
+                Block::Call { id, tool: Tool::Shell { command } } => calls.push((id, command)),
+                Block::Result { id, output, .. } => {
+                    let Some(at) = output.find(MARK) else { continue };
+                    let bg: String = output[at + MARK.len()..].chars().take_while(|c| c.is_alphanumeric()).collect();
+                    if let Some((_, cmd)) = calls.iter().find(|(c, _)| c == id) {
+                        let first = cmd.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+                        running.push((bg, first));
+                    }
+                }
+                Block::Text(t) if t.contains("task-notification") => running.retain(|(bg, _)| !t.contains(bg.as_str())),
+                _ => {}
+            }
+        }
+    }
+    running.into_iter().map(|(_, c)| c).collect()
+}
+
 fn describe_tool(t: &crate::history::Tool) -> String {
     use crate::history::Tool;
     let first_line = |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
@@ -1658,6 +1702,27 @@ mod tests {
     fn two_answers_show_with_their_questions() {
         let out = format_answers("User has answered your questions: \"A?\"=\"x\", \"B?\"=\"y\". You can now continue.");
         assert_eq!(out, "A? → x\nB? → y");
+    }
+
+    #[test]
+    fn background_commands_are_named_until_they_report() {
+        use crate::history::{Block, Msg, Role, Tool};
+        let call = |id: &str, c: &str| Block::Call { id: id.into(), tool: Tool::Shell { command: c.into() } };
+        let bg = |id: &str, b: &str| Block::Result {
+            id: id.into(),
+            output: format!("Command running in background with ID: {b}. Output is being written to: /tmp/x"),
+            is_error: false,
+        };
+        let mut msgs = vec![
+            Msg { role: Role::Assistant, blocks: vec![call("1", "until done; do sleep 30; done\necho ok"), call("2", "cargo watch")] },
+            Msg { role: Role::User, blocks: vec![bg("1", "b8gzyx86b"), bg("2", "q1")] },
+        ];
+        assert_eq!(background_commands(&msgs), vec!["until done; do sleep 30; done", "cargo watch"]);
+        msgs.push(Msg {
+            role: Role::User,
+            blocks: vec![Block::Text("<task-notification><task-id>b8gzyx86b</task-id><status>completed</status>".into())],
+        });
+        assert_eq!(background_commands(&msgs), vec!["cargo watch"]);
     }
 
     #[test]

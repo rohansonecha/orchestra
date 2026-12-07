@@ -1281,6 +1281,9 @@ impl App {
                     if let Some(a) = kanban_view::current_activity(&msgs) {
                         v.push(PreviewLine { kind: kanban_view::PreviewKind::Activity, text: a });
                     }
+                    for c in kanban_view::background_commands(&msgs) {
+                        v.push(PreviewLine { kind: kanban_view::PreviewKind::Background, text: c });
+                    }
                     v
                 }
                 _ => {

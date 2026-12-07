@@ -240,7 +240,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     preview.extend(kanban_view::screen_queued_lines(s));
     let messages: Vec<Value> = preview
         .into_iter()
-        .filter(|p| !matches!(p.kind, PreviewKind::Muted | PreviewKind::Activity))
+        .filter(|p| !matches!(p.kind, PreviewKind::Muted | PreviewKind::Activity | PreviewKind::Background))
         .map(|p| {
             json!({
                 "role": match p.kind {

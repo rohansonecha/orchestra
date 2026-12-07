@@ -90,6 +90,10 @@ the two approval points you do on your own; on autopilot, those too.
   If Rohan moved the card himself, the move is his approval; carry on from the
   new phase.
 - Only you move the task. Workers never run `orchestra task move`.
+- After you start a worker, end your turn. Do not poll its document with a
+  sleep loop or a background shell. When a worker sets its document to
+  `waiting_for: orchestrator` or `blocked`, orchestra sends you an
+  `[orchestra]` notice, and resumes you first if you were stopped.
 - Brief workers only through documents. A worker sees its brief file, never
   this conversation, so write impl-plan.md so a smaller model can follow it
   without choosing anything: name every file, function, change, test and
