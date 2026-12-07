@@ -222,7 +222,7 @@ Global instructions can be shared across agents: pi reads `~/.pi/agent/AGENTS.md
 curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install.sh | bash
 ```
 
-This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. pi needs Node 22.19 or newer (24 recommended); the installer stops with a message if your Node is older. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` and `~/orchestra/private` is never overwritten.
+This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. pi needs Node 22.19 or newer (24 recommended); the installer stops with a message if your Node is older. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` is never overwritten.
 
 After an upgrade that changes the database, restart the TUI and `orchestra serve`: an older binary still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`.
 
@@ -231,7 +231,7 @@ After an upgrade that changes the database, restart the TUI and `orchestra serve
 orchestra runs on one machine and orchestrates many agents there. A typical setup is a remote devbox you SSH into:
 
 1. Install orchestra on the devbox with the command above.
-2. Put endpoints and tokens in `~/.orchestra/env` (for example `ORCHESTRA_WORK_REPO`, the repo new sessions get worktrees in when you start orchestra outside a git repo).
+2. Put endpoints and tokens in `~/.orchestra/env` (for example `ORCHESTRA_WORK_REPO`, the repo new sessions get worktrees in when you start orchestra outside a git repo). (install.sh creates it from `env.example`.)
 3. SSH in, start or attach a tmux session, and run `orchestra`. Agent sessions keep running in their own tmux sessions when you disconnect; run `orchestra` again to pick them up.
 
 Remote agents (the OpenClaw gateway, SkyPilot sub-agent boxes and main box, and `/teleport`) were removed in the commit "Remove /teleport" and the three after it. The parent of "Remove /teleport" (`git log --grep="Remove /teleport"`) still has them.
@@ -283,11 +283,10 @@ orchestra/
 ├── pi/
 │   ├── extensions/claude-look.ts   # Claude Code-style tool rendering for pi
 │   ├── themes/                     # orchestra-dark and orchestra-light pi themes
-│   ├── agents/                     # pi agent definitions
 │   └── models.json.example         # OpenAI-compatible provider template
 ├── docs/switching-agents.md        # what carries over in a switch, and why
 ├── skills/              # orchestra skills, loaded into sessions
-├── private.example/     # templates for private config (env)
+├── env.example         # template for ~/.orchestra/env
 ├── tests/
 └── install.sh
 ```

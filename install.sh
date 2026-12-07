@@ -13,7 +13,7 @@
 #   bash install.sh
 #
 # Re-running is safe — it updates the repo, rebuilds the TUI, and upgrades
-# CLI deps. Config in private/ and ~/.orchestra is never overwritten.
+# CLI deps. Config in ~/.orchestra is never overwritten.
 #
 # Env knobs:
 #   ORCHESTRA_HOME     clone location        (default: ~/orchestra)
@@ -225,12 +225,11 @@ esac
 step "Bootstrapping config"
 mkdir -p "$HOME/.orchestra"
 
-if [ ! -d "$ORCHESTRA_HOME/private" ] && [ -d "$ORCHESTRA_HOME/private.example" ]; then
-  cp -R "$ORCHESTRA_HOME/private.example" "$ORCHESTRA_HOME/private"
-  [ -f "$ORCHESTRA_HOME/private/env.example" ] && mv "$ORCHESTRA_HOME/private/env.example" "$ORCHESTRA_HOME/private/env"
-  ok "created $ORCHESTRA_HOME/private/ from template"
+if [ ! -f "$HOME/.orchestra/env" ]; then
+  cp "$ORCHESTRA_HOME/env.example" "$HOME/.orchestra/env"
+  ok "created ~/.orchestra/env from env.example"
 else
-  ok "private/ already exists — left untouched"
+  ok "~/.orchestra/env already exists — left untouched"
 fi
 
 [ -L "$HOME/.orchestra/skills" ] || ln -sfn "$ORCHESTRA_HOME/skills" "$HOME/.orchestra/skills"
@@ -265,8 +264,8 @@ cat <<EOF
 
 ${BOLD}${GREEN}Done!${RESET} Next steps:
 
-  1. Fill in secrets:        ${CYAN}\$EDITOR $ORCHESTRA_HOME/private/env${RESET}
-  2. Add pi model config:    ${CYAN}cp $ORCHESTRA_HOME/pi/models.json.example $ORCHESTRA_HOME/private/models.json${RESET} ${DIM}(edit host)${RESET}
+  1. Fill in secrets:        ${CYAN}\$EDITOR ~/.orchestra/env${RESET}
+  2. Add pi model config:    ${CYAN}cp $ORCHESTRA_HOME/pi/models.json.example ~/.pi/agent/models.json${RESET} ${DIM}(edit host)${RESET}
   3. Run the TUI:            ${CYAN}orchestra${RESET}
 
 ${DIM}Docs: https://github.com/${ORCHESTRA_REPO}${RESET}
