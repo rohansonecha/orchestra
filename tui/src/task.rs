@@ -478,6 +478,10 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
             mode.said
         )),
     }
+    for (key, role) in db.stuck_docs().remove(&task.id).unwrap_or_default() {
+        let file = docs::spec(&key).map_or(key.clone(), |d| d.file.to_string());
+        out.push_str(&format!("Stuck: {file} has waited for the {} with no answer after one reminder\n", role.as_str()));
+    }
     out.push_str(&format!("\nDocuments  {}/\n", paths::task_dir(&task.id).display()));
     for d in &docs::DOCS {
         let p = docs::path(&task.id, d);

@@ -22,15 +22,6 @@ pub const REMIND_SECS: u64 = 600;
 /// A busy role restarts the clock at most this often.
 pub const TOUCH_SECS: u64 = 60;
 
-/// Whether a file changed within `FRESH_SECS` of `now`.
-pub fn fresh(path: &Path, now: u64) -> bool {
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .is_some_and(|d| now.saturating_sub(d.as_secs()) < FRESH_SECS)
-}
-
 /// What the waiting role's session is doing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Agent {
@@ -204,6 +195,16 @@ pub fn text(send: &Send, to: Role, role: Role, doc: &Doc) -> String {
             r = role.as_str()
         ),
     }
+}
+
+/// Stuck documents as shown on a card: "review.md → reviewer, ...";
+/// None when there are none. Entries are (doc key, role).
+pub fn stuck_text(stuck: &[(String, Role)]) -> Option<String> {
+    let parts: Vec<String> = stuck
+        .iter()
+        .map(|(key, role)| format!("{} → {}", crate::docs::spec(key).map_or(key.as_str(), |d| d.file), role.as_str()))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 #[cfg(test)]

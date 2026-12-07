@@ -60,7 +60,16 @@ pub fn waited_for(task_id: &str, role: Role) -> bool {
 
 /// `waited_for` over the documents in `dir`.
 fn waited_for_in(dir: &std::path::Path, role: Role) -> bool {
-    docs::DOCS.iter().filter_map(|d| docs::read_status(&dir.join(d.file))).any(|st| st.waiting_for == role.as_str())
+    role_waited_on(dir, role)
+}
+
+/// True when any document in `dir` waits on `role` (docwatch::waiting_role:
+/// `blocked` waits on the orchestrator, `draft` on nobody).
+pub fn role_waited_on(dir: &std::path::Path, role: Role) -> bool {
+    docs::DOCS
+        .iter()
+        .filter_map(|d| docs::read_status(&dir.join(d.file)))
+        .any(|st| crate::docwatch::waiting_role(&st) == Some(role))
 }
 
 /// `worker_finished` for a task member, reading its documents.
@@ -77,13 +86,15 @@ pub struct StopFacts {
     pub attached: bool,
     /// It has a /loop.
     pub looping: bool,
+    /// A document of its open task waits on its role.
+    pub waited_on: bool,
 }
 
 /// Orchestra stops a session on its own (idle suspend, finished worker) only
 /// when its pane is idle (not mid-turn, not on a question), nobody has it
-/// open and it has no /loop.
+/// open, it has no /loop and no document waits on it.
 pub fn session_may_stop(f: StopFacts) -> bool {
-    f.pane == PaneState::Idle && !f.attached && !f.looping
+    f.pane == PaneState::Idle && !f.attached && !f.looping && !f.waited_on
 }
 
 /// Stop a member's agent and log why.
@@ -308,7 +319,7 @@ mod tests {
     }
 
     fn idle() -> StopFacts {
-        StopFacts { pane: PaneState::Idle, attached: false, looping: false }
+        StopFacts { pane: PaneState::Idle, attached: false, looping: false, waited_on: false }
     }
 
     #[test]
@@ -318,6 +329,17 @@ mod tests {
         assert!(!session_may_stop(StopFacts { pane: PaneState::Working, ..idle() }));
         assert!(!session_may_stop(StopFacts { attached: true, ..idle() }));
         assert!(!session_may_stop(StopFacts { looping: true, ..idle() }));
+        assert!(!session_may_stop(StopFacts { waited_on: true, ..idle() }));
+    }
+
+    #[test]
+    fn role_waited_on_reads_blocked_and_skips_draft() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("plan.md"), "> status: draft; waiting_for: orchestrator; round: 0\n").unwrap();
+        assert!(!role_waited_on(d.path(), Role::Orchestrator), "a draft waits on nobody");
+        std::fs::write(d.path().join("test-plan.md"), "> status: blocked; waiting_for: tester; round: 1\n").unwrap();
+        assert!(role_waited_on(d.path(), Role::Orchestrator), "blocked waits on the orchestrator");
+        assert!(!role_waited_on(d.path(), Role::Tester));
     }
 
     const NOW: u64 = 1_000_000;

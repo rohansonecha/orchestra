@@ -354,8 +354,10 @@ pub(crate) struct App {
     /// board takes the full width until a card is clicked or the panel is
     /// asked for again (reply, documents, focus).
     pub(crate) rhs_hidden: bool,
-    /// When `watch_docs` last ran.
+    /// When `watch_tick` last ran.
     pub(crate) docs_watched: Option<Instant>,
+    /// Stuck documents by task id: (doc key, role), from db doc_waits.
+    pub(crate) stuck: HashMap<String, Vec<(String, Role)>>,
     /// When `tidy_tasks` last ran.
     pub(crate) tidied: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
@@ -484,6 +486,7 @@ impl App {
             autopilot: Default::default(),
             tidied: None,
             docs_watched: None,
+            stuck: HashMap::new(),
             cleaning: None,
             classify_tx,
             classify_rx,
@@ -1953,6 +1956,18 @@ impl App {
         }
         self.suspend_idle();
         self.tidy_tasks();
+        self.watch_tick();
+    }
+
+    /// Every 5 s: keep the watcher (watch.rs) running and read which
+    /// documents are stuck, for the cards.
+    pub(crate) fn watch_tick(&mut self) {
+        if self.docs_watched.is_some_and(|t| t.elapsed().as_secs() < 5) {
+            return;
+        }
+        self.docs_watched = Some(Instant::now());
+        crate::watch::ensure();
+        self.stuck = self.db.stuck_docs();
     }
 
     pub(crate) fn dispatch_new(&mut self) {
@@ -2547,10 +2562,15 @@ impl App {
             Status::Waiting => PaneState::Waiting,
             _ => PaneState::Idle,
         };
+        let waited_on = self.members.get(&s.id).is_some_and(|m| {
+            self.tasks.get(&m.task_id).is_some_and(|t| !self.phases.is_last(&t.phase))
+                && crate::cleanup::role_waited_on(&self.tasks_dir.join(&m.task_id), m.role)
+        });
         crate::cleanup::StopFacts {
             pane,
             attached: act.is_some_and(|a| a.attached),
             looping: act.is_some_and(|a| a.looping),
+            waited_on,
         }
     }
 
@@ -2589,7 +2609,8 @@ impl App {
                 .orchestrator_index(&task.id)
                 .map(|i| &self.sessions[i])
                 .filter(|o| self.status_of(o) != Status::Stopped)
-                .map(|o| self.stop_facts(o));
+                // Done tasks are cleaned up whatever their documents say.
+                .map(|o| crate::cleanup::StopFacts { waited_on: false, ..self.stop_facts(o) });
             input.push(TidyTask {
                 id: task.id.clone(),
                 done,

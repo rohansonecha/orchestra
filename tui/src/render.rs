@@ -403,6 +403,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         .map(|r| app.tasks.values().filter(|c| c.parent_id.as_deref() == Some(r.id.as_str())).count())
                         .unwrap_or(0),
                     autopilot: t.is_some_and(|r| app.autopilot.contains(&r.id)),
+                    stuck: t.and_then(|r| app.stuck.get(&r.id)).and_then(|v| crate::docwatch::stuck_text(v)),
                 };
                 // The card's glyph is the whole task's: busy while any
                 // worker is, asking while any session asks.

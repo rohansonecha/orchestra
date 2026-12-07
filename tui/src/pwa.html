@@ -79,6 +79,7 @@
   .dot.starting { background: var(--accent); animation: pulse 1.2s infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
   .card-title { font-weight: 600; font-size: 15px; line-height: 1.35; word-break: break-word; }
+  .card-stuck { color: #e5484d; font-size: 13px; }
   .card-meta {
     margin-top: 6px; padding-left: 17px; font-size: 12px; color: var(--muted);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -308,6 +309,7 @@ function renderBoard() {
       <div class="card-head">
         <span class="dot ${esc(c.status)}"></span>
         <div class="card-title">${esc(c.title)}</div>
+        ${c.stuck ? `<div class="card-stuck">⚠ stuck: ${esc(c.stuck)}</div>` : ''}
       </div>
       <div class="card-meta">
         <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${esc(c.age)}</span>

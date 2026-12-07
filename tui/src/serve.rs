@@ -188,6 +188,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     let phases = db.phases();
     let tasks_map = db.load_tasks();
     let members = db.load_members();
+    let stuck = db.stuck_docs();
     let mut sessions = session::load_sessions();
     let live = session::tmux_sessions();
     for s in &mut sessions {
@@ -211,6 +212,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "model": s.tag(),
             "status": status,
             "age": ago(s.last_activity.max(s.created_at)),
+            "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
         }));
     }
     json_ok(json!({ "projects": projects, "phases": phases_json(&phases), "tasks": tasks }))

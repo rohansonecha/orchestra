@@ -34,6 +34,8 @@ pub struct TaskCard {
     pub subtasks: usize,
     /// The task is on autopilot: its orchestrator passes the approval points.
     pub autopilot: bool,
+    /// Documents stuck waiting on a role, e.g. "review.md → reviewer".
+    pub stuck: Option<String>,
 }
 
 /// A task's status from its orchestrator's and its workers': needs input
@@ -606,6 +608,10 @@ fn render_column(
                 spans.push(Span::styled(" · ", Style::default().fg(grey()).bg(bg)));
                 spans.push(Span::styled(format!("{g} "), Style::default().fg(c).bg(bg)));
                 spans.push(Span::styled(role.clone(), Style::default().fg(grey()).bg(bg)));
+            }
+            if let Some(stuck) = &card.stuck {
+                spans.push(Span::styled(" · ", Style::default().fg(grey()).bg(bg)));
+                spans.push(Span::styled(format!("⚠ stuck: {stuck}"), Style::default().fg(Color::Red).bg(bg)));
             }
             let line2 = Line::from(spans).style(Style::default().bg(bg));
             Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -1826,6 +1832,7 @@ mod tests {
                             parent: Some("Open tickets".into()),
                             subtasks: 0,
                             autopilot: true,
+                            stuck: None,
                         }]
                     } else {
                         Vec::new()
@@ -2088,6 +2095,18 @@ mod tests {
         (0..area.height)
             .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
             .collect()
+    }
+
+    #[test]
+    fn card_shows_stuck() {
+        let mut vm = sample_vm();
+        vm.rhs_hidden = true;
+        vm.columns.iter_mut().find(|c| c.key == "plan").unwrap().cards[0].stuck = Some("review.md → reviewer".into());
+        let area = Rect::new(0, 0, 900, 30);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        assert!(text.contains("⚠ stuck: review.md → reviewer"), "{text}");
     }
 
     #[test]
