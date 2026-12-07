@@ -71,7 +71,7 @@ Phases can change while you work; `orchestra phase list` shows the current table
    - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. Start a second agent of a role only for work meant to run in parallel, with `--parallel`.
    - Before sending a worker a new round, set the status line of the document you send it (e.g. review.md) to `waiting_for: <role>`; orchestra does not stop a worker that a document is waiting for.
    - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. A worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its workers; about two minutes later, once you are idle, it stops you too and removes merged, clean worktrees (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
-   - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks.
+   - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks. When this task truly cannot go on without another, say so in one line with `orchestra project notify "blocked: <one line>"` and end your turn.
    - After any `[orchestra]` notice, run `orchestra task status` and act on every document waiting for you, not only the one named.
    - After acting on a worker's `done` document, set its status line to `waiting_for: none`.
 5. In the reviewer's phase, run the review rounds between the same reviewer
@@ -113,7 +113,9 @@ the two approval points you do on your own; on autopilot, those too.
   sibling task or for Rohan outside the two approval points. Orchestra sends
   you an `[orchestra]` notice when a document waits for you (resuming you
   first if you were stopped), a reminder if it still waits 10 minutes later,
-  and marks the card stuck after that. Do not poll a document with a sleep
+  and marks the card stuck after that. Nothing watches a document waiting
+  for Rohan: the `orchestra project notify` at each approval point is how he
+  hears of it, through the project orchestrator. Do not poll a document with a sleep
   loop or a background shell.
 - Brief workers only through documents. A worker sees its brief file, never
   this conversation, so write impl-plan.md so a smaller model can follow it
