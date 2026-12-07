@@ -3901,12 +3901,17 @@ fn claude_agents_wait_line(line: &str) -> bool {
     rest.starts_with(" background agent to finish") || rest.starts_with(" background agents to finish")
 }
 
-/// A line Claude Code draws at column 0 for the turn's status: a spinner
-/// glyph and a space, e.g. "✶ Doodling… (2m)", "✻ Waiting for 1 background
-/// agent to finish" or "✻ Brewed for 6s · done 10:02 PM".
-fn turn_status_line(line: &str) -> bool {
-    let mut chars = line.chars();
-    matches!(chars.next(), Some('·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗')) && chars.next() == Some(' ')
+/// The last non-empty line above the input box's top rule: where Claude
+/// Code draws its spinner or waiting line while a turn runs. `lines` must
+/// have the agent list already dropped. None if there is no input box.
+fn line_above_input<'a>(lines: &[&'a str]) -> Option<&'a str> {
+    let input = lines.iter().rposition(|l| l.starts_with('❯'))?;
+    let mut above = lines[..input].iter().rev().filter(|l| !l.trim().is_empty());
+    let rule = above.next()?;
+    if !rule.trim_start().starts_with('─') {
+        return None;
+    }
+    above.next().copied()
 }
 
 /// Claude Code lists running subagents under its status bar, one row
@@ -3949,9 +3954,11 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     let (lines, live_agent) = split_agent_list(text);
     let near_bottom = lines.iter().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| claude_spinner_line(l));
     // Waiting on background subagents is still a running turn.
-    // Claude leaves old waiting lines in the transcript, so only the last
-    // turn-status line (a spinner glyph at column 0) counts.
-    let agents_wait = lines.iter().rev().find(|l| turn_status_line(l)).is_some_and(|l| claude_agents_wait_line(l));
+    // Claude leaves old waiting lines in the transcript, and prints agent
+    // reports below a live one. So the waiting line counts only right above
+    // the input box; once reports push it up, the live agent rows
+    // (`live_agent`) are the signal, and they go when the agents finish.
+    let agents_wait = line_above_input(&lines).is_some_and(claude_agents_wait_line);
     if near_bottom
         || agents_wait
         || live_agent
@@ -5025,6 +5032,10 @@ mod pane_state_tests {
         // Live agent rows can show "↑" instead of "↓".
         let up = "● ok\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n  ● main\n  ◯ general-purpose  Sleep 150 seconds (1)   1s · ↑ 42.1k tokens\n";
         assert_eq!(classify_pane(up), PaneState::Working);
+        // The final turn ended with no "done" line: agent reports sit below
+        // the old waiting line and no agent rows are left (tester, round 2).
+        let reports = "✻ Waiting for 1 background agent to finish\n● Agent \"Sleep 150 seconds (2)\" finished · 2m 36s\n● Both agents have now run sleep 150.\n● Agent \"Sleep 150 seconds (1, retry)\" finished · 2m 33s\n────────\n❯ are they done yet?\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents\n";
+        assert_eq!(classify_pane(reports), PaneState::Idle);
     }
 }
 
