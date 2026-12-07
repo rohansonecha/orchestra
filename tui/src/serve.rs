@@ -518,6 +518,14 @@ mod tests {
     }
 
     #[test]
+    fn page_fetches_use_relative_paths() {
+        // The page is served behind path prefixes (code-server's /proxy/<port>/).
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        assert!(!page.contains("fetch('/") && !page.contains("fetch(`/") && !page.contains("fetch(\"/"));
+    }
+
+    #[test]
     fn lead_route_falls_back_without_key() {
         assert_eq!(pick_lead_project(Ok("gpu".into()), Some("orchestra")), ("gpu".into(), "Snap → gpu".into()));
         assert_eq!(

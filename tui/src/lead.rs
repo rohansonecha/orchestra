@@ -334,7 +334,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .orchestrator_of(&t.id)
                 .and_then(|id| spawn::find_session(&id))
                 .ok_or("the task has no orchestrator session")?;
-            if orch.remote.is_none() && !session::tmux_alive(&orch.name) {
+            if !session::tmux_alive(&orch.name) {
                 session::resume(&mut orch)?;
             }
             // No current session: Rohan ran it in his own shell.

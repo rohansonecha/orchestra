@@ -493,7 +493,7 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
   toast('Classifying with SubQ Snap…');
   if (!state.taskMode) {
     try {
-      const r = await fetch('/api/lead', {
+      const r = await fetch('api/lead', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ text, project: state.project })
       });
