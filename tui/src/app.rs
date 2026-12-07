@@ -3616,8 +3616,8 @@ pub(crate) fn paste_token(n: usize, text: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PaneState {
     Idle,
-    /// Mid-turn: every agent shows an interrupt hint while working
-    /// ("esc to interrupt", pi's "Working...").
+    /// Mid-turn: an interrupt hint ("esc to interrupt", pi's "Working..."),
+    /// Claude's spinner line, or Claude waiting on background subagents.
     Working,
     /// Stopped on a question or permission prompt until the user answers.
     Waiting,
@@ -3882,13 +3882,69 @@ fn claude_spinner_line(line: &str) -> bool {
         && (after.strip_prefix(" (").is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) || after.trim().is_empty())
 }
 
+/// Claude Code's line while a turn waits on background subagents,
+/// e.g. "✻ Waiting for 3 background agents to finish". It has no "…",
+/// so `claude_spinner_line` does not match it. Claude draws it at
+/// column 0; the same words indented are quoted text, not the line.
+fn claude_agents_wait_line(line: &str) -> bool {
+    let mut chars = line.chars();
+    let Some(glyph) = chars.next() else { return false };
+    if !matches!(glyph, '·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗') {
+        return false;
+    }
+    let Some(rest) = chars.as_str().trim_start().strip_prefix("Waiting for ") else { return false };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    let rest = &rest[digits.len()..];
+    rest.starts_with(" background agent to finish") || rest.starts_with(" background agents to finish")
+}
+
+/// Claude Code lists running subagents under its status bar, one row
+/// each, indented two spaces: "  ● main", "  ◯ general-purpose  Checking
+/// … 6m 49s · ↓ 270.7k tokens". Returns the pane's lines without those
+/// rows, and whether any row other than `main` shows a live timer and
+/// token count. Rows are only looked for after the last input line
+/// (a line starting with "❯").
+fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(input) = lines.iter().rposition(|l| l.starts_with('❯')) else {
+        return (lines, false);
+    };
+    let row = |l: &str| l.starts_with("  ") && {
+        let t = l.trim_start();
+        t.starts_with("● ") || t.starts_with("◯ ")
+    };
+    let mut kept = Vec::with_capacity(lines.len());
+    let mut live = false;
+    for (i, l) in lines.iter().enumerate() {
+        if i > input && row(l) {
+            let name = l.trim_start()[4..].trim_start(); // both glyphs are 3 bytes + space
+            if !name.starts_with("main") && l.contains(" · ↓ ") && l.trim_end().ends_with("tokens") {
+                live = true;
+            }
+            continue;
+        }
+        kept.push(*l);
+    }
+    (kept, live)
+}
+
 pub(crate) fn classify_pane(text: &str) -> PaneState {
     // The spinner sits just above the input box; looking only near the
     // bottom keeps output that quotes it higher up from counting. A long
     // status bar can cut "esc to interrupt" short, so the spinner is
     // checked as well.
-    let near_bottom = text.lines().rev().filter(|l| !l.trim().is_empty()).take(12).any(claude_spinner_line);
+    // The agent list under the status bar is dropped first, so a long
+    // list does not push the spinner out of the 12-line window.
+    let (lines, live_agent) = split_agent_list(text);
+    let near_bottom = lines.iter().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| claude_spinner_line(l));
+    // Waiting on background subagents is still a running turn.
+    let agents_wait = lines.iter().any(|l| claude_agents_wait_line(l));
     if near_bottom
+        || agents_wait
+        || live_agent
         || text.contains("esc to interrupt")
         || text.contains("Working...")
         || text.contains(" Working ─")
@@ -4911,6 +4967,37 @@ mod pane_state_tests {
             assert_eq!(classify_pane(&format!("{line}\n\n❯ \n  ⏵⏵ auto mode on · ← 2 agents · PR #1 · esc …\n")), PaneState::Working, "{line}");
         }
         assert_eq!(classify_pane(pane), PaneState::Working);
+    }
+
+    #[test]
+    fn waiting_on_background_agents_is_working() {
+        // Captured from investigate--read-only--no-5961 while it waited on 2 agents.
+        let three = "✻ Waiting for 3 background agents to finish\n\n› Message from @general-purpose (ctrl+o to expand)\n\n● The KServe and feature-plugin report is in. Still waiting on the router-source and subq-prod agents.\n\n● Agent \"KServe + feature-plugin EPP wiring\" finished · 4m 13s\n\n────────\n❯ check if subq's config uses the flat format\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents · ↓ to manage\n  ● main\n  ◯ general-purpose  Checking defaultDecodeProfile d… 6m 49s · ↓ 270.7k tokens\n  ◯ general-purpose  Parsing EPP OTel spans in spans… 6m 49s · ↓ 142.8k tokens\n";
+        assert_eq!(classify_pane(three), PaneState::Working);
+        // Singular form, one agent row.
+        let one = "● Router-source and KServe reports are both in.\n✻ Waiting for 1 background agent to finish\n────────\n❯ check if subq's config uses the flat format\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · /tasks to see subagents · ← 2 agents…\n  ● main\n  ◯ general-purpose  Checking digi node flannel netw… 7m 31s · ↓ 149.1k tokens\n";
+        assert_eq!(classify_pane(one), PaneState::Working);
+        // The waiting line alone (agent list scrolled off or hidden).
+        let no_rows = "✻ Waiting for 2 background agents to finish\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(no_rows), PaneState::Working);
+        // A live agent row alone (waiting line pushed out of the capture).
+        let rows_only = "● ok\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n  ● main\n  ◯ Explore  Reading files… 1m 2s · ↓ 3.1k tokens\n";
+        assert_eq!(classify_pane(rows_only), PaneState::Working);
+        // A finished session still shows "← 2 agents" in its status bar.
+        let done = "  ready for review.\n✻ Brewed for 34s · done 8:39 PM\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents\n";
+        assert_eq!(classify_pane(done), PaneState::Idle);
+        // The words quoted inside assistant text are indented: not the line.
+        let quoted = "● The pane showed:\n  ✻ Waiting for 3 background agents to finish\n  and the dot was green.\n✻ Cogitated for 5s · done 9:01 PM\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(quoted), PaneState::Idle);
+        // "main" alone is not a live subagent.
+        let main_only = "✻ Brewed for 3s · done 9:00 PM\n❯ \n  ⏵⏵ auto mode on\n  ● main\n";
+        assert_eq!(classify_pane(main_only), PaneState::Idle);
+        // A long agent list must not push the ordinary spinner out of the window.
+        let mut long = String::from("✶ Thinking… (12s · ↓ 1.2k tokens)\n────────\n❯ \n────────\n  ⏵⏵ auto mode on\n  ● main\n");
+        for i in 0..15 {
+            long.push_str(&format!("  ◯ general-purpose  task {i}\n"));
+        }
+        assert_eq!(classify_pane(&long), PaneState::Working);
     }
 }
 
