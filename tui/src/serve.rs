@@ -27,12 +27,12 @@ const PWA_HTML: &str = include_str!("pwa.html");
 const MANIFEST_JSON: &str = r##"{
   "name": "Orchestra",
   "short_name": "Orchestra",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#141413",
   "theme_color": "#d77757",
   "icons": [
-    { "src": "/icon.svg", "sizes": "any", "type": "image/svg+xml" }
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml" }
   ]
 }"##;
 

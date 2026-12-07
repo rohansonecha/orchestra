@@ -8,8 +8,8 @@
 <meta name="apple-mobile-web-app-title" content="Orchestra">
 <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)">
 <meta name="theme-color" content="#faf9f5" media="(prefers-color-scheme: light)">
-<link rel="manifest" href="/manifest.json">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon.svg">
 <title>Orchestra</title>
 <style>
   :root {
@@ -259,7 +259,7 @@ function renderMd(md) {
 
 async function fetchBoard() {
   try {
-    const r = await fetch('/api/board');
+    const r = await fetch('api/board');
     const d = await r.json();
     state.projects = d.projects || ['default'];
     state.tasks = d.tasks || [];
@@ -329,7 +329,7 @@ function renderBoard() {
 }
 
 async function movePhase(id, phase) {
-  const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/phase`, {
+  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/phase`, {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ phase })
   });
@@ -347,7 +347,7 @@ async function openTask(id) {
 }
 
 async function loadMessages(id, scrollToBottom) {
-  const r = await fetch(`/api/tasks/${encodeURIComponent(id)}/messages`);
+  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/messages`);
   if (!r.ok) return;
   const d = await r.json();
   document.getElementById('detailTitle').textContent = d.title;
@@ -360,7 +360,7 @@ async function loadMessages(id, scrollToBottom) {
   const prSel = document.getElementById('detailProject');
   prSel.innerHTML = state.projects.map(p => `<option value="${esc(p)}" ${p === d.project ? 'selected' : ''}>${esc(p)}</option>`).join('');
   prSel.onchange = async () => {
-    await fetch(`/api/tasks/${encodeURIComponent(id)}/project`, {
+    await fetch(`api/tasks/${encodeURIComponent(id)}/project`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ project: prSel.value })
     });
@@ -401,7 +401,7 @@ document.getElementById('backBtn').onclick = () => {
 document.getElementById('newProjBtn').onclick = async () => {
   const name = prompt('New project name:');
   if (!name || !name.trim()) return;
-  await fetch('/api/projects', {
+  await fetch('api/projects', {
     method: 'POST', headers: {'Content-Type':'application/json'},
     body: JSON.stringify({ name: name.trim() })
   });
@@ -428,7 +428,7 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
   btn.disabled = true;
   toast('Classifying with SubQ Snap…');
   try {
-    const r = await fetch('/api/ingest', {
+    const r = await fetch('api/ingest', {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ prompt: text, project: state.project })
     });
@@ -453,7 +453,7 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   if (!text) return;
   btn.disabled = true;
   try {
-    const r = await fetch(`/api/tasks/${encodeURIComponent(state.openId)}/reply`, {
+    const r = await fetch(`api/tasks/${encodeURIComponent(state.openId)}/reply`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
       body: JSON.stringify({ text })
     });
