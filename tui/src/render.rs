@@ -351,9 +351,9 @@ pub(crate) fn ui_agent(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     f.set_cursor_position((cx, cy));
 }
 
-/// The second line of a project orchestrator's card: the tasks that need
-/// Rohan and those running, each only when non-zero; `idle` when neither.
-pub(crate) fn lead_note(need: usize, running: usize) -> String {
+/// The task counts on a project orchestrator's card: the tasks that need
+/// Rohan and those running, each only when non-zero; `None` when neither.
+pub(crate) fn lead_note(need: usize, running: usize) -> Option<String> {
     let mut parts = Vec::new();
     if need > 0 {
         parts.push(format!("{need} need you"));
@@ -361,7 +361,23 @@ pub(crate) fn lead_note(need: usize, running: usize) -> String {
     if running > 0 {
         parts.push(format!("{running} running"));
     }
-    if parts.is_empty() { "idle".into() } else { parts.join(" · ") }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
+/// The second line of a project orchestrator's card. It describes the
+/// project's tasks only; the status dot shows the orchestrator's own state,
+/// so the text never says `idle` or `working`.
+pub(crate) fn lead_card_note(need: usize, running: usize, started: bool) -> String {
+    match (lead_note(need, running), started) {
+        (None, true) => "no tasks running".into(),
+        (Some(n), true) => n,
+        (None, false) => "not started".into(),
+        (Some(n), false) => format!("{n} · not started"),
+    }
 }
 
 pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
@@ -462,8 +478,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     .count();
                 let need = open.iter().filter(|t| app.needs_rohan.contains(&t.id)).count();
                 let Some(i) = slot else {
-                    let note = lead_note(need, running);
-                    let note = if note == "idle" { "not started".to_string() } else { format!("{note} · not started") };
+                    let note = lead_card_note(need, running, false);
                     return kanban_view::TaskCard {
                         title: project.clone(),
                         status: Status::Stopped,
@@ -491,7 +506,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     subtasks: 0,
                     autopilot: false,
                     stuck: None,
-                    note: Some(lead_note(need, running)),
+                    note: Some(lead_card_note(need, running, true)),
                 }
             })
             .collect();
@@ -790,9 +805,30 @@ fn backend_name(b: Backend) -> &'static str {
 mod tests {
     #[test]
     fn lead_note_drops_zero_counts() {
-        assert_eq!(super::lead_note(0, 0), "idle");
-        assert_eq!(super::lead_note(1, 3), "1 need you · 3 running");
-        assert_eq!(super::lead_note(0, 2), "2 running");
-        assert_eq!(super::lead_note(2, 0), "2 need you");
+        assert_eq!(super::lead_note(0, 0), None);
+        assert_eq!(
+            super::lead_note(1, 3).as_deref(),
+            Some("1 need you · 3 running")
+        );
+        assert_eq!(super::lead_note(0, 2).as_deref(), Some("2 running"));
+        assert_eq!(super::lead_note(2, 0).as_deref(), Some("2 need you"));
+    }
+
+    // An orchestrator that is generating with no tasks running had an orange
+    // dot and the text `idle`. The card text describes tasks only, so it never
+    // names the orchestrator's state, started or not.
+    #[test]
+    fn lead_card_note_never_names_orchestrator_state() {
+        use super::lead_card_note;
+        assert_eq!(lead_card_note(0, 0, true), "no tasks running");
+        assert_eq!(lead_card_note(1, 3, true), "1 need you · 3 running");
+        assert_eq!(lead_card_note(0, 0, false), "not started");
+        assert_eq!(lead_card_note(0, 2, false), "2 running · not started");
+        for (need, running) in [(0, 0), (1, 0), (0, 1), (2, 3)] {
+            for started in [true, false] {
+                let n = lead_card_note(need, running, started);
+                assert!(!n.contains("idle") && !n.contains("working"), "{n}");
+            }
+        }
     }
 }
