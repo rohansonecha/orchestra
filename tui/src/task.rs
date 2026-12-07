@@ -686,6 +686,23 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
     Ok((cmd, key))
 }
 
+/// Put the task in the phase of the worker the orchestrator hands work to,
+/// so the board shows who has it: a review round sent back to the
+/// implementer moves the card back to Implement, and the next review
+/// round moves it to Review again. Moving forward still passes the
+/// approval gates, so the implementer cannot start before the plan is
+/// approved. Only the orchestrator's handoffs move the card.
+fn follow_worker(db: &mut Db, task_id: &str, phase: &str, role: Role, who: &Caller) -> Result<Option<Moved>, String> {
+    if *who != Caller::Member(Role::Orchestrator) {
+        return Ok(None);
+    }
+    let to = match db.phases().all().iter().find(|p| p.worker == Some(role)) {
+        Some(p) if p.key != phase => p.key.clone(),
+        _ => return Ok(None),
+    };
+    move_task(db, task_id, &to, who).map(Some)
+}
+
 /// The task named by `--task`, else the task of this tmux session.
 fn resolve(db: &Db, key: Option<&str>) -> Result<TaskRecord, String> {
     match key {
@@ -798,6 +815,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::WorkerStart { role, brief, model, parallel } => {
             may_drive(&who, &task.id)?;
+            if let Some(m) = follow_worker(&mut db, &task.id, &task.phase, role, &who)? {
+                println!("Moved the task from {} to {}: the {} has the work now.", m.from_label, m.to_label, role.as_str());
+            }
             let started = start_worker(&mut db, &task.id, role, &brief, model.as_deref(), parallel)?;
             let s = started.session();
             match &started {
@@ -835,6 +855,31 @@ mod tests {
 
     fn task_in(db: &mut Db, phase: &str) -> String {
         db.create_task("o1", "default", IngestKind::Feature, phase, None).unwrap().id
+    }
+
+    #[test]
+    fn the_card_follows_the_worker_the_orchestrator_hands_work_to() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let orch = Caller::Member(Role::Orchestrator);
+        let phase = |db: &Db| db.task(&id).unwrap().phase;
+        // Forward moves still pass the gates: no implementer before the plan is approved.
+        assert!(follow_worker(&mut db, &id, "plan", Role::Implementer, &orch).unwrap_err().contains("has not approved"));
+        assert_eq!(phase(&db), "plan");
+        db.record_approval(&id, "plan", "go", false).unwrap();
+        follow_worker(&mut db, &id, "plan", Role::Implementer, &orch).unwrap().unwrap();
+        assert_eq!(phase(&db), "implementation");
+        follow_worker(&mut db, &id, "implementation", Role::Tester, &orch).unwrap().unwrap();
+        follow_worker(&mut db, &id, "testing", Role::Reviewer, &orch).unwrap().unwrap();
+        assert_eq!(phase(&db), "review");
+        // A review round sent back to the implementer moves the card back.
+        let m = follow_worker(&mut db, &id, "review", Role::Implementer, &orch).unwrap().unwrap();
+        assert_eq!((m.from.as_str(), m.to.as_str()), ("review", "implementation"));
+        assert_eq!(phase(&db), "implementation");
+        // Already there, or not the orchestrator: no move.
+        assert!(follow_worker(&mut db, &id, "implementation", Role::Implementer, &orch).unwrap().is_none());
+        assert!(follow_worker(&mut db, &id, "implementation", Role::Reviewer, &Caller::Human("shell")).unwrap().is_none());
+        assert_eq!(phase(&db), "implementation");
     }
 
     #[test]

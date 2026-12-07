@@ -90,6 +90,11 @@ the two approval points you do on your own; on autopilot, those too.
   If Rohan moved the card himself, the move is his approval; carry on from the
   new phase.
 - Only you move the task. Workers never run `orchestra task move`.
+- `orchestra task worker start --role R` moves the card to R's phase
+  (Implement, Test or Review) before it hands over the brief, so the board
+  shows who has the work. A review round sent back to the implementer moves
+  the card back to Implement. You do not need `orchestra task move` for
+  these; use it for Plan, Investigate and Done.
 - After you start a worker, end your turn. Do not poll its document with a
   sleep loop or a background shell. When a worker sets its document to
   `waiting_for: orchestrator` or `blocked`, orchestra sends you an
