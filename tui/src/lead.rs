@@ -379,6 +379,37 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     }
 }
 
+/// The directory a new orchestrator for `project` starts in: its stored
+/// repo (or its newest task's). `default` may fall back to `cwd`.
+pub(crate) fn start_repo(db: &Db, project: &str, cwd: &Path) -> Result<PathBuf, String> {
+    match known_repo(db, project) {
+        Some(r) => Ok(r),
+        None if project == "default" => Ok(cwd.to_path_buf()),
+        None => Err(format!("project {project} has no repo yet; run orchestra project repo <dir> --project {project} first")),
+    }
+}
+
+fn kill_tmux(name: &str) {
+    let _ = std::process::Command::new("tmux")
+        .args(["kill-session", "-t", name])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Move `s`'s files in `dir` from `<name>` to `<name>-<id8>` and rename it,
+/// so a new orchestrator can take the name and this one is never adopted.
+/// Returns the new directory.
+pub(crate) fn move_aside_in(dir: &Path, s: &mut Session) -> Result<PathBuf, String> {
+    let old = dir.join(&s.name);
+    s.name = format!("{}-{}", s.name, short(&s.id));
+    let new = dir.join(&s.name);
+    std::fs::rename(&old, &new).map_err(|e| format!("cannot move {}: {e}", old.display()))?;
+    let json = serde_json::to_string_pretty(&*s).map_err(|e| e.to_string())?;
+    std::fs::write(new.join("state.json"), json).map_err(|e| format!("cannot write {}: {e}", new.display()))?;
+    Ok(new)
+}
+
 /// A project name: 1–40 letters, digits, `-`, `_` or spaces, and not `All`
 /// (the board's tab for every project).
 pub(crate) fn check_project_name(name: &str) -> Result<String, String> {
@@ -442,7 +473,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let p = this_project(&db, project, current.as_ref());
             let text = text.unwrap_or_else(|| "Run orchestra project status and wait for Rohan.".into());
             let cwd = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
-            let (s, new) = ensure(&mut db, &p, &cwd, &text)?;
+            // Creating a lead needs the project's repo; this shell's directory
+            // is often another project's.
+            let fallback = if session(&db, &p).is_some() { cwd } else { start_repo(&db, &p, &cwd)? };
+            let (s, new) = ensure(&mut db, &p, &fallback, &text)?;
             if new {
                 println!("Started the {p} orchestrator ({})", s.name);
             } else {
@@ -533,12 +567,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             }
             let lead = session(&db, &name);
             let moved = db.delete_project(&name)?;
-            if let Some(s) = lead.filter(|s| session::tmux_alive(&s.name)) {
-                let _ = std::process::Command::new("tmux")
-                    .args(["kill-session", "-t", &s.name])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+            if let Some(mut s) = lead {
+                kill_tmux(&s.name);
+                // A project created later with this name must not adopt it.
+                move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
             }
             println!("Deleted project {name}; moved {moved} finished task(s) to default");
         }
@@ -551,23 +583,12 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if current.as_ref().is_some_and(|c| c.id == s.id) {
                 return Err("an orchestrator cannot forget itself; Rohan runs this in his own shell".into());
             }
-            let _ = std::process::Command::new("tmux")
-                .args(["kill-session", "-t", &s.name])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
-            // The next orchestrator gets the same tmux name and sessions/<name>
-            // directory; move this one's aside so its files stay.
-            let dir = crate::paths::sessions_dir();
-            let old = s.name.clone();
-            s.name = format!("{old}-{}", short(&s.id));
-            std::fs::rename(dir.join(&old), dir.join(&s.name))
-                .map_err(|e| format!("cannot move {}: {e}", dir.join(&old).display()))?;
-            session::save_session(&s);
+            kill_tmux(&s.name);
+            let moved_to = move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
             // Keep the repo for the next one.
             let repo = db.lead(&p).map(|r| r.repo).unwrap_or_default();
             db.set_lead(&p, "", &repo).map_err(|e| format!("lead DB write failed: {e}"))?;
-            println!("Stopped and dropped the {p} orchestrator; its files are in {}. The next message starts a new one.", dir.join(&s.name).display());
+            println!("Stopped and dropped the {p} orchestrator; its files are in {}. The next message starts a new one.", moved_to.display());
         }
     }
     Ok(())
@@ -808,5 +829,40 @@ mod tests {
         assert!(db.lead("web").is_none());
         assert_eq!(db.load_tasks()[&open].project, "default");
         assert!(db.delete_project("web").unwrap_err().contains("no project named web"));
+    }
+
+    #[test]
+    fn start_needs_a_repo_for_a_new_lead() {
+        let db = Db::open_in_memory().unwrap();
+        create_project(&db, "web", None).unwrap();
+        let cwd = Path::new("/somewhere");
+        let err = start_repo(&db, "web", cwd).unwrap_err();
+        assert_eq!(err, "project web has no repo yet; run orchestra project repo <dir> --project web first");
+        assert_eq!(start_repo(&db, "default", cwd).unwrap(), cwd);
+        db.set_lead("web", "", "/src/web").unwrap();
+        assert_eq!(start_repo(&db, "web", cwd).unwrap(), PathBuf::from("/src/web"));
+    }
+
+    #[test]
+    fn recreated_project_gets_a_new_orchestrator() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        create_project(&db, "web", Some("/src/web")).unwrap();
+        let (mut old, _) = Fake::new(vec![], &[]).run(&mut db, "web").unwrap();
+        std::fs::create_dir_all(dir.path().join(&old.name)).unwrap();
+        // What delete does: drop the project, move the lead's files aside.
+        db.delete_project("web").unwrap();
+        let moved = move_aside_in(dir.path(), &mut old).unwrap();
+        assert!(!dir.path().join("lead-web").exists());
+        let on_disk: Session = serde_json::from_str(&std::fs::read_to_string(moved.join("state.json")).unwrap()).unwrap();
+        assert_eq!(on_disk.name, old.name);
+        assert!(old.name.starts_with("lead-web-"), "{}", old.name);
+        create_project(&db, "web", Some("/src/web")).unwrap();
+        let f = Fake::new(vec![old], &[]);
+        let saved_id = f.saved[0].id.clone();
+        let (s, new) = f.run(&mut db, "web").unwrap();
+        assert!(new, "a new session, not the deleted project's");
+        assert_ne!(s.id, saved_id);
+        assert_eq!(s.name, "lead-web");
     }
 }

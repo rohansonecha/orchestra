@@ -72,7 +72,10 @@ or code):
 ## Creating and deleting projects
 
 - New project: `orchestra project create "<name>" [--repo <dir>]`. Take the
-  repo from his words; when he names none, ask once, else create without one.
+  repo from his words.
+- No repo named: when he also gave a first request for it, ask for the repo
+  before creating it (its orchestrator cannot start without one). With no
+  first request, ask once, else create without one.
 - Tell him in one line. When he gave a first request for it, send his words:
   `orchestra project start --project "<name>" "<his words>"`.
 - Deleting: always confirm with Rohan first. Name the project and its task
