@@ -1,49 +1,15 @@
 // orchestra — Terminal UI for managing parallel coding agent sessions
 // (pi, Claude Code, Codex), each in its own git worktree.
 //
-// Two-level TUI (Design_Document.md §9):
-//   - Agent View (default): the classic session list + dispatch input, scoped to one
-//     agent (the Main Agent for now; sub-agents are read-only).
-//   - Tree View: spatial graph of the agent/session hierarchy (Tab).
-//
-// Keybindings — Tree View:
-//   ←/→         — parent / nearest child (depth traversal)
-//   ↑/↓         — previous/next node at the same depth
-//   Enter       — enter node: agent → Agent View, session → tmux attach
-//   Tab         — switch to Agent View (scoped to selected agent)
-//   d           — toggle detail pane
-//   n           — rename selected node (inline)
-//   r           — reload tree from disk
-//   x           — tear down selected agent (sky down) / session (tmux kill)
-//   q/Ctrl+C    — quit
-//
-// Keybindings — Agent View (the classic list TUI):
-//   Up/Down     — navigate session list
-//   Enter       — dispatch new session (if input non-empty) or attach
-//   i           — import Claude Code / Codex sessions (empty input)
-//   x / q       — delete session / quit (empty input only)
-//   Right       — move cursor right / attach to session (empty input)
-//   Left        — move cursor left (detach inside tmux only at column 0)
-//   Alt+Left    — jump to previous word
-//   Alt+Right   — jump to next word
-//   Alt+Delete  — delete previous word
-//   Tab/Esc     — return to Tree View
-//   Ctrl+C      — quit
-//
-// Keybindings — Import View:
-//   Up/Down     — navigate
-//   Enter       — resume with its own CLI (claude --resume / codex resume)
-//   p           — fork the transcript into a new pi session
-//   a           — toggle this repo / all repos
-//   Esc/Tab     — back to Agent View
+// Views (Tab switches between the first two):
+//   - Agent View (default): the session list and the prompt.
+//   - Kanban View: the task board.
+//   - Import View: Claude Code / Codex / pi sessions not in orchestra.
+// Key handling lives in keys.rs; README.md lists the shortcuts.
 //
 // Sessions dispatched inside a git repo get a worktree at
 // <repo>/.orchestra/worktrees/<name> (see worktree.rs). The repo is the one
 // orchestra was launched from.
-//
-// The TUI is a pure reader of the tree store at ~/.orchestra/tree/. If the
-// store is absent (collector not running), it synthesizes a tree in memory
-// from the session list so Tree View is never empty on first run.
 
 use std::io;
 use std::process::Command;
@@ -327,9 +293,9 @@ fn main() -> anyhow::Result<()> {
             terminal.clear()?;
             app.needs_clear = false;
         }
-        // Session state (one tmux call per session) and the tree (disk
-        // reads) refresh about once a second, and right after returning
-        // from a session — not on every keystroke, which made typing lag.
+        // Session state (one tmux call per session) refreshes about once a
+        // second, and right after returning from a session — not on every
+        // keystroke, which made typing lag.
         if returned || last_refresh.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
             health::phase(health::REFRESH);
             let live = session::tmux_sessions();

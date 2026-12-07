@@ -139,7 +139,7 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | / | Commands, with completions (Tab completes) |
 | ? on an empty prompt | Shortcuts |
 | Esc | Clear the prompt |
-| Tab | Tree view |
+| Tab | Kanban board |
 | Ctrl+C | Quit |
 
 Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual editing keys: Option+Delete, Ctrl+W or Ctrl+Backspace delete a word; Cmd+Delete or Ctrl+U delete to the start of the line; Ctrl+K deletes to the end; Ctrl+A / Ctrl+E or Home / End jump; Option or Ctrl with ← / → move by word.
@@ -260,7 +260,7 @@ orchestra/
 │   ├── main.rs          # startup, terminal setup, CLI subcommands
 │   ├── app.rs           # application state: sessions, pickers, dispatch, commands
 │   ├── keys.rs          # key handling for every view and input mode
-│   ├── render.rs        # drawing: list, tree, overlays, footer
+│   ├── render.rs        # drawing: list, board, overlays, footer
 │   ├── agent_view.rs    # the session list, picker and panels
 │   ├── session.rs       # sessions, agent launch commands, tmux setup
 │   ├── history.rs       # reads and writes each agent's transcript format; tool mapping
@@ -278,7 +278,7 @@ orchestra/
 │   ├── line_edit.rs     # prompt editing keys
 │   ├── config.rs        # ~/.orchestra/config.json
 │   ├── view_state.rs    # ~/.orchestra/view.json: the view, board project, selection, focus and panel tab, restored on start
-│   └── …                # tree view, rename, paths
+│   └── …                # rename, paths, cleanup, serve
 ├── tui/templates/       # task document templates and role notes (built into the binary)
 ├── pi/
 │   ├── extensions/claude-look.ts   # Claude Code-style tool rendering for pi
@@ -286,7 +286,6 @@ orchestra/
 │   └── models.json.example         # OpenAI-compatible provider template
 ├── docs/switching-agents.md        # what carries over in a switch, and why
 ├── skypilot/            # main box and test box YAMLs, pi themes
-├── tree-view/           # agent tree collector and SkyPilot sub-agent tooling
 ├── skills/              # orchestra skills, loaded into sessions
 ├── openclaw-skills/     # skills for the OpenClaw gateway
 ├── private.example/     # templates for private config (OpenClaw, env)
