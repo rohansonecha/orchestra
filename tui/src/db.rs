@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS cleanups (
     checked_at INTEGER NOT NULL,
     kept       TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS doc_notices (
+    task_id    TEXT NOT NULL,
+    doc        TEXT NOT NULL,
+    line       TEXT NOT NULL,
+    at         INTEGER NOT NULL,
+    PRIMARY KEY (task_id, doc)
+);
 CREATE TABLE IF NOT EXISTS task_modes (
     task_id    TEXT PRIMARY KEY,
     mode       TEXT NOT NULL,
@@ -784,6 +791,22 @@ impl Db {
         stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
             .map(|rows| rows.flatten().collect())
             .unwrap_or_default()
+    }
+
+    /// The status line the orchestrator was last told about for a task's
+    /// document (docwatch.rs).
+    pub fn doc_notice(&self, task_id: &str, doc: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT line FROM doc_notices WHERE task_id = ?1 AND doc = ?2", params![task_id, doc], |r| r.get(0))
+            .ok()
+    }
+
+    pub fn set_doc_notice(&self, task_id: &str, doc: &str, line: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO doc_notices (task_id, doc, line, at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, doc, line, session::unix_now() as i64],
+        )?;
+        Ok(())
     }
 
     /// Every task set to autopilot.

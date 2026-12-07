@@ -65,6 +65,7 @@ mod config;
 mod coverage;
 mod db;
 mod docs;
+mod docwatch;
 mod health;
 mod history;
 mod import;
