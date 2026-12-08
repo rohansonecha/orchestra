@@ -202,6 +202,18 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
+/// A task card's status from its orchestrator's (`own`) and every session
+/// of the task: waiting if any asks, working if any works, else its own.
+fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
+    if own == "waiting" || all.contains(&"waiting") {
+        "waiting"
+    } else if own == "working" || all.contains(&"working") {
+        "working"
+    } else {
+        own
+    }
+}
+
 /// The board's columns for the PWA: `{id, label, hidden}` per phase, in order.
 fn phases_json(phases: &Phases) -> Vec<Value> {
     phases
@@ -224,6 +236,16 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
         s.refresh_state(&live);
     }
 
+    // Each session's status, grouped by task, for the cards' dots.
+    let mut by_task: std::collections::HashMap<&str, Vec<&'static str>> = Default::default();
+    for s in &sessions {
+        if let Some(m) = members.get(&s.id) {
+            by_task
+                .entry(m.task_id.as_str())
+                .or_default()
+                .push(live_status(s, &live));
+        }
+    }
     // One card per task: its orchestrator session.
     let mut tasks = Vec::new();
     for s in &sessions {
@@ -233,7 +255,10 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
         let Some(t) = tasks_map.get(&m.task_id) else {
             continue;
         };
-        let status = live_status(s, &live);
+        let status = card_status(
+            live_status(s, &live),
+            by_task.get(t.id.as_str()).map(Vec::as_slice).unwrap_or(&[]),
+        );
         tasks.push(json!({
             "id": s.id,
             "task_id": t.id,
@@ -582,6 +607,17 @@ mod tests {
     fn percent_decode_handles_ids() {
         assert_eq!(percent_decode("abc-123"), "abc-123");
         assert_eq!(percent_decode("hello%20world"), "hello world");
+    }
+
+    #[test]
+    fn card_status_is_the_whole_tasks() {
+        assert_eq!(
+            card_status("ready", &["ready", "working", "stopped"]),
+            "working"
+        );
+        assert_eq!(card_status("ready", &["working", "waiting"]), "waiting");
+        assert_eq!(card_status("stopped", &["stopped"]), "stopped");
+        assert_eq!(card_status("starting", &["ready"]), "starting");
     }
 
     #[test]

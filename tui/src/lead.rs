@@ -357,6 +357,51 @@ pub(crate) fn task_title(db: &Db, task: &TaskRecord) -> String {
         .unwrap_or_else(|| short(&task.id))
 }
 
+/// One session's state for `orchestra project status`.
+fn live_state(s: &Session) -> &'static str {
+    if !session::tmux_alive(&s.name) {
+        return "stopped";
+    }
+    match crate::app::pane_state(&s.name) {
+        crate::app::PaneState::Working => "working",
+        crate::app::PaneState::Waiting => "waiting",
+        crate::app::PaneState::Idle => "idle",
+    }
+}
+
+/// A task's state from all its sessions (role, state): `waiting (<roles>)`
+/// if any session asks, else `working (<roles>)` if any works, else its
+/// orchestrator's own `idle` or `stopped`.
+pub(crate) fn task_state(sessions: &[(Role, &str)]) -> String {
+    for want in ["waiting", "working"] {
+        let mut roles: Vec<&str> = Vec::new();
+        for (r, st) in sessions {
+            if *st == want && !roles.contains(&r.as_str()) {
+                roles.push(r.as_str());
+            }
+        }
+        if !roles.is_empty() {
+            return format!("{want} ({})", roles.join(", "));
+        }
+    }
+    sessions
+        .iter()
+        .find(|(r, _)| *r == Role::Orchestrator)
+        .map(|(_, st)| st.to_string())
+        .unwrap_or_else(|| "stopped".into())
+}
+
+/// When a task entered its phase: `HH:MM` today, else `Mon DD`.
+fn since(at: u64, now: u64) -> String {
+    use chrono::TimeZone;
+    let local = |t: u64| chrono::Local.timestamp_opt(t as i64, 0).single();
+    match (local(at), local(now)) {
+        (Some(a), Some(n)) if a.date_naive() == n.date_naive() => a.format("%H:%M").to_string(),
+        (Some(a), _) => a.format("%b %d").to_string(),
+        _ => String::new(),
+    }
+}
+
 /// `orchestra project status`: the project's open tasks, then those that
 /// reached the last phase in the last 7 days.
 pub fn status_text(db: &Db, project: &str) -> String {
@@ -398,34 +443,36 @@ pub fn status_text(db: &Db, project: &str) -> String {
     if open.is_empty() {
         out.push_str("No open tasks.\n");
     }
+    let now = session::unix_now();
+    out.push_str(&format!(
+        "{:<8}  {:<18} {:<11} {:<24} {:<14} title\n",
+        "task", "phase since", "mode", "state", "waits for"
+    ));
     for t in &open {
-        let orch = db
-            .orchestrator_of(&t.id)
-            .and_then(|id| spawn::find_session(&id));
-        let state = match &orch {
-            Some(s) if session::tmux_alive(&s.name) => {
-                if crate::app::pane_working(&s.name) {
-                    "working"
-                } else {
-                    "idle"
-                }
-            }
-            _ => "stopped",
-        };
+        // Every session of the task, so a worker at work shows while the
+        // task's orchestrator sits idle.
+        let sessions: Vec<(Role, &'static str)> = db
+            .members_of(&t.id)
+            .into_iter()
+            .filter_map(|m| spawn::find_session(&m.session_id).map(|s| (m.role, live_state(&s))))
+            .collect();
+        let state = task_state(&sessions);
         let waiting = current_doc_status(&phases, t)
             .map(|s| s.waiting_for)
             .unwrap_or_else(|| "-".into());
         let star = if by_lead.contains(&t.id) { "*" } else { "" };
-        let title = orch
-            .map(|s| s.display_title())
-            .unwrap_or_else(|| short(&t.id));
+        let phase = match db.entered_at(&t.id, &t.phase) {
+            Some(at) => format!("{} {}", phases.label(&t.phase), since(at, now)),
+            None => phases.label(&t.phase).to_string(),
+        };
         out.push_str(&format!(
-            "{}  {:<12} {:<11} {:<8} {:<14} {star}{title}\n",
+            "{}  {:<18} {:<11} {:<24} {:<14} {star}{}\n",
             short(&t.id),
-            phases.label(&t.phase),
+            phase,
             db.task_mode(&t.id).mode.label(),
             state,
             waiting,
+            task_title(db, t),
         ));
     }
     let week_ago = session::unix_now().saturating_sub(7 * 24 * 3600);
@@ -1003,6 +1050,55 @@ mod tests {
     }
 
     #[test]
+    fn task_state_names_the_working_roles() {
+        use Role::*;
+        // The orchestrator sits idle while its tester works.
+        assert_eq!(
+            task_state(&[(Orchestrator, "idle"), (Tester, "working")]),
+            "working (tester)"
+        );
+        assert_eq!(
+            task_state(&[
+                (Orchestrator, "working"),
+                (Implementer, "stopped"),
+                (Reviewer, "working")
+            ]),
+            "working (orchestrator, reviewer)"
+        );
+        // A session asking a question comes first.
+        assert_eq!(
+            task_state(&[
+                (Orchestrator, "idle"),
+                (Tester, "working"),
+                (Reviewer, "waiting")
+            ]),
+            "waiting (reviewer)"
+        );
+        // Idle only when no session works.
+        assert_eq!(
+            task_state(&[
+                (Orchestrator, "idle"),
+                (Tester, "idle"),
+                (Implementer, "stopped")
+            ]),
+            "idle"
+        );
+        assert_eq!(task_state(&[(Tester, "idle")]), "stopped");
+        assert_eq!(task_state(&[]), "stopped");
+    }
+
+    #[test]
+    fn since_shows_the_time_today_else_the_date() {
+        let now = 1_765_000_000;
+        assert_eq!(since(now - 60, now).len(), 5, "{}", since(now - 60, now));
+        assert!(
+            since(now - 3 * 86_400, now).contains(' '),
+            "{}",
+            since(now - 3 * 86_400, now)
+        );
+    }
+
+    #[test]
     fn status_text_lists_open_and_done() {
         let mut db = Db::open_in_memory().unwrap();
         let a = db
@@ -1026,16 +1122,23 @@ mod tests {
         // UUID v7 ids made in the same millisecond share their first 8
         // characters, so check the sections by position.
         let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 4, "{out}");
-        let open = lines[1];
+        assert_eq!(lines.len(), 5, "{out}");
+        assert!(
+            lines[1].starts_with("task") && lines[1].contains("phase since"),
+            "{out}"
+        );
+        let open = lines[2];
         assert!(open.starts_with(&a[..8]), "{open}");
         assert!(
-            open.contains("Plan") && open.contains("in the loop") && open.contains("stopped"),
+            open.contains("Plan ") && open.contains("in the loop") && open.contains("stopped"),
             "{open}"
         );
+        // The phase carries the time the task entered it.
+        let at = db.entered_at(&a, "plan").unwrap();
+        assert!(open.contains(&format!("Plan {}", since(at, at))), "{open}");
         assert!(open.ends_with(&format!("*{}", &a[..8])), "{open}");
-        assert_eq!(lines[2], "Done in the last 7 days:");
-        assert_eq!(lines[3], format!("{}  {}", &b[..8], &b[..8]));
+        assert_eq!(lines[3], "Done in the last 7 days:");
+        assert_eq!(lines[4], format!("{}  {}", &b[..8], &b[..8]));
         assert!(status_text(&db, "empty").contains("No open tasks."));
     }
 

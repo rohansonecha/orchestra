@@ -50,6 +50,14 @@ notice, and before answering "what's going on" across the board. Report in a
 short table: task, phase, mode, state, what it waits for. A question about one
 task's work goes to that task (see "Questions from Rohan").
 
+- `phase since`: the phase and when the task entered it. Compare it only with
+  output from the same moment; run `orchestra project status` again rather than
+  reuse an older copy.
+- `state` covers every session of the task: `working (tester)` means the
+  tester works while the task's orchestrator waits for it; `waiting (<role>)`
+  means that session asks a question; `idle` means no session of the task
+  works. Call a task stalled only when it is `idle` or `stopped`.
+
 Other projects: `orchestra project status --project <p>`.
 
 ## Questions from Rohan: one answer, from one session
