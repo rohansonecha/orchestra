@@ -2524,6 +2524,13 @@ mod tests {
     }
 
     #[test]
+    fn delivered_echo_hidden_once_in_thread() {
+        let mut lines = vec![PreviewLine { kind: PreviewKind::UserText, text: "new message".into() }];
+        add_queued(&mut lines, vec!["new  message".into()]);
+        assert!(lines.iter().all(|l| l.kind != PreviewKind::Queued));
+    }
+
+    #[test]
     fn a_working_worker_makes_the_card_working() {
         let w = |st| vec![("implementer".to_string(), st)];
         assert_eq!(task_status(Status::Ready, &w(Status::Working)), Status::Working);
