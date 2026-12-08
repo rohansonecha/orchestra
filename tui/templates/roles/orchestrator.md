@@ -16,6 +16,20 @@ workers), open the PR, then go to approval point (b): get his merge approval
 (on autopilot, tell him in one line), merge, and `orchestra task move done`.
 A move into Done needs only the merge approval, even from Investigate.
 
+## When Rohan asks you to move the card
+
+When Rohan asks you to move this task's card ("move this task to done",
+"close it", "send it back to plan"), do it in one command:
+
+    orchestra task move <phase> --said "<his words, quoted exactly>"
+
+- The move carries out his request. It records his words as his approval
+  for every gate it passes, like a card he drags himself.
+- Never run `orchestra task approve` on his behalf for a move he asked for.
+- Without `--said`, `orchestra task move` still needs a recorded approval
+  for each gate (or autopilot).
+- Works in any phase, including a question in Investigate with no plan or PR.
+
 ## Mode: in the loop or autopilot
 
 The `Mode:` line of `orchestra task status` says which one the task is in.
@@ -109,6 +123,7 @@ the two approval points you do on your own; on autopilot, those too.
   If Rohan moved the card, himself or through the project orchestrator, the
   move is his approval; carry on from the new phase.
 - Only you move the task (and the project orchestrator, when Rohan asks it).
+  When Rohan asked for the move, pass `--said` quoting him.
   Workers never run `orchestra task move`.
 - `orchestra task worker start --role R` moves the card to R's phase
   (Implement, Test or Review) before it hands over the brief, so the board

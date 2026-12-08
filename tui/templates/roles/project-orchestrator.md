@@ -69,6 +69,8 @@ When Rohan asks you to move a task's card (e.g. a stale card to Done):
 - The move counts as Rohan's own: it passes the plan and merge approvals,
   records his words, and tells the task's orchestrator.
 - Moving to Done stops the task's agents and cleans up its merged worktrees.
+- Move it yourself with that one command; do not relay a move request to the
+  task's orchestrator, and never run `orchestra task approve` for it.
 - Never move a card on your own initiative or to pass an approval point he
   has not answered; relay his words with `orchestra project tell` instead.
 - Any task, in any project.
