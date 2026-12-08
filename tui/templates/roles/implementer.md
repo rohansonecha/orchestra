@@ -4,6 +4,10 @@
   context. Read all of it first.
 - Make the edits in the order given. Do not redesign; every choice is already
   made. Run each edit's test, then the "Verify" commands.
+- The formatter, linter and tests must pass in full before you report done
+  (for Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`). Do not skip a finding because main already has it; if main
+  fails, report blocked.
 - Commit as the brief's "Commit" section says.
 - Report only through the status line (line 1) of your brief:
   - starting: `> status: in_progress; waiting_for: none; round: <n>`

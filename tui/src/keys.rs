@@ -300,7 +300,6 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             // Clicking anywhere outside the RHS panel returns focus to the bottom box.
             app.input_mode = InputMode::Dispatch;
-            return;
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if app.dragging_divider && lay.total_area.width > 0 {
@@ -315,23 +314,21 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                 app.config.save();
             }
         }
-        MouseEventKind::ScrollUp => {
+        MouseEventKind::ScrollUp
             if col >= lay.rhs_area.x
                 && col < lay.rhs_area.right()
                 && row >= lay.rhs_area.y
-                && row < lay.rhs_area.bottom()
-            {
-                app.preview_scroll = app.preview_scroll.saturating_add(3);
-            }
+                && row < lay.rhs_area.bottom() =>
+        {
+            app.preview_scroll = app.preview_scroll.saturating_add(3);
         }
-        MouseEventKind::ScrollDown => {
+        MouseEventKind::ScrollDown
             if col >= lay.rhs_area.x
                 && col < lay.rhs_area.right()
                 && row >= lay.rhs_area.y
-                && row < lay.rhs_area.bottom()
-            {
-                app.preview_scroll = app.preview_scroll.saturating_sub(3);
-            }
+                && row < lay.rhs_area.bottom() =>
+        {
+            app.preview_scroll = app.preview_scroll.saturating_sub(3);
         }
         _ => {}
     }

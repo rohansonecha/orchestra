@@ -25,6 +25,8 @@
 
 ## Verify
 
+Include the repo's formatter, linter and tests (for Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`). Each must pass in full: no exception for findings already on main.
+
 ```bash
 <exact commands, from the repo root; each must pass>
 ```
