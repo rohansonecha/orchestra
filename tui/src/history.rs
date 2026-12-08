@@ -680,6 +680,12 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
             push(msgs, Role::User, Block::Text(t));
         }
     };
+    // Where each prompt's text began, keyed by its parent row. A second
+    // prompt with the same parent replaces the first: Esc before any reply
+    // (or /rewind) puts the prompt back in the box, and what is sent next
+    // forks from the same parent. Only the newest branch is the
+    // conversation, so the old one is cut.
+    let mut forks: HashMap<String, Cut> = HashMap::new();
     for e in &main[start..] {
         let content = e.pointer("/message/content").unwrap_or(&Value::Null);
         match e.get("type").and_then(Value::as_str) {
@@ -694,6 +700,19 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
                     continue;
                 }
                 if let Some(t) = claude_user_text(e) {
+                    let parent = e
+                        .get("parentUuid")
+                        .and_then(Value::as_str)
+                        .filter(|_| !has_tool_result(content));
+                    if let Some(parent) = parent {
+                        if let Some(&cut) = forks.get(parent) {
+                            cut_at(&mut msgs, cut);
+                            queued.clear();
+                            forks.retain(|_, c| *c <= cut);
+                        } else {
+                            forks.insert(parent.to_string(), cut_point(&msgs));
+                        }
+                    }
                     push(&mut msgs, Role::User, Block::Text(t));
                 }
                 for p in content.as_array().into_iter().flatten() {
@@ -753,6 +772,29 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
     }
     flush(&mut msgs, &mut queued);
     Ok(msgs)
+}
+
+/// A position in a message list: how many messages, and how many blocks
+/// of the last one.
+type Cut = (usize, usize);
+
+fn has_tool_result(content: &Value) -> bool {
+    content.as_array().is_some_and(|a| {
+        a.iter()
+            .any(|p| p.get("type").and_then(Value::as_str) == Some("tool_result"))
+    })
+}
+
+fn cut_point(msgs: &[Msg]) -> Cut {
+    (msgs.len(), msgs.last().map_or(0, |m| m.blocks.len()))
+}
+
+/// Drop everything after `cut` (see `cut_point`).
+fn cut_at(msgs: &mut Vec<Msg>, (n, blocks): Cut) {
+    msgs.truncate(n);
+    if let Some(m) = msgs.last_mut() {
+        m.blocks.truncate(blocks);
+    }
 }
 
 /// Messages the user sent to a busy Claude Code session that it has not
@@ -1892,6 +1934,74 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["fix it", "still waiting"]);
+    }
+
+    #[test]
+    fn claude_rewound_prompt_is_drawn_once() {
+        // Esc before any reply put the prompt back in the box, a queued
+        // message was joined to it, and the box was sent again: two rows with
+        // the same parent (seen in lead-personal-site on 2026-12-08).
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        let first = "try to match the formatting here for each blog https://taruntrivedi3.github.io/writing.html where each blog has a bounding box, the way there is a title first at the left an dthe image on the right";
+        let again = format!("{first}auto taks ^");
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"hi"}}),
+                json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"content":[{"type":"text","text":"hello"}]}}),
+                json!({"type":"user","uuid":"u2","parentUuid":"a1","message":{"content":first}}),
+                json!({"type":"user","uuid":"u3","parentUuid":"a1","message":{"content":again}}),
+                json!({"type":"assistant","uuid":"a2","parentUuid":"u3","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
+                json!({"type":"user","uuid":"u4","parentUuid":"a2","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}),
+                json!({"type":"user","uuid":"u5","parentUuid":"u4","message":{"content":[{"type":"text","text":"[Request interrupted by user for tool use]"}]}}),
+                json!({"type":"user","uuid":"u6","parentUuid":"u5","message":{"content":"next"}}),
+            ],
+        );
+        for reader in [Reader::Human, Reader::Agent] {
+            let texts: Vec<String> = read_claude_for(&cc, 0, reader)
+                .unwrap()
+                .iter()
+                .flat_map(|m| &m.blocks)
+                .filter_map(|b| match b {
+                    Block::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                texts,
+                vec![
+                    "hi".to_string(),
+                    "hello".into(),
+                    again.clone(),
+                    "[Request interrupted by user for tool use]".into(),
+                    "next".into(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn claude_rewound_prompt_after_a_result_keeps_the_result() {
+        // The replaced prompt joined the user turn holding a tool result:
+        // only the prompt is cut, the result stays.
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"content":"go"}}),
+                json!({"type":"assistant","uuid":"a1","parentUuid":"u1","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}),
+                json!({"type":"user","uuid":"u2","parentUuid":"a1","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"x"}]}}),
+                json!({"type":"user","uuid":"u3","parentUuid":"u2","message":{"content":"old"}}),
+                json!({"type":"user","uuid":"u4","parentUuid":"u2","message":{"content":"new"}}),
+            ],
+        );
+        let msgs = read_claude_for(&cc, 0, Reader::Human).unwrap();
+        let last = &msgs.last().unwrap().blocks;
+        assert!(matches!(&last[0], Block::Result { id, .. } if id == "t1"));
+        assert!(matches!(&last[1], Block::Text(t) if t == "new"));
+        assert_eq!(last.len(), 2);
     }
 
     #[test]

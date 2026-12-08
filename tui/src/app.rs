@@ -57,6 +57,11 @@ pub(crate) struct SentReply {
     pub(crate) sid: String,
     pub(crate) title: String,
     pub(crate) text: String,
+    /// User lines of the cached thread holding `text` when Enter was
+    /// pressed (see `App::user_copies`): the echo is drawn until there are
+    /// more. Counted at send, since by delivery the thread may already
+    /// hold the reply.
+    pub(crate) before: usize,
     pub(crate) result: Result<(), String>,
 }
 
@@ -2046,6 +2051,7 @@ impl App {
         self.mark_preview_stale(&sid);
         self.activity_scanned = None;
         self.status_message = format!("Sending reply to '{title}'…");
+        let before = self.user_copies(&sid, &text);
         let state = Arc::new(AtomicU8::new(commands::SEND_PENDING));
         self.sending
             .entry(name.clone())
@@ -2059,6 +2065,7 @@ impl App {
                 sid,
                 title,
                 text,
+                before,
                 result,
             });
         });
@@ -2421,11 +2428,10 @@ impl App {
             self.activity_scanned = None;
             match done.result {
                 Ok(()) => {
-                    let before = self.user_copies(&done.sid, &done.text);
                     self.delivered
                         .entry(done.session.clone())
                         .or_default()
-                        .push((done.text.clone(), Instant::now(), before));
+                        .push((done.text.clone(), Instant::now(), done.before));
                     self.status_message = format!("Sent reply to '{}'", done.title);
                 }
                 Err(e) => {
@@ -6136,6 +6142,7 @@ mod tests {
                 sid: sid.clone(),
                 title: "a".into(),
                 text: "new message".into(),
+                before: 0,
                 result: Ok(()),
             })
             .unwrap();
@@ -6256,6 +6263,7 @@ mod tests {
                 sid: sid.clone(),
                 title: "a".into(),
                 text: "yes".into(),
+                before: 1,
                 result: Ok(()),
             })
             .unwrap();
@@ -6263,6 +6271,43 @@ mod tests {
         assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["yes"]);
         app.preview_cache
             .insert(sid, (None, vec![user("yes"), answer, user("yes")]));
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
+    }
+
+    #[test]
+    fn reply_already_in_thread_at_delivery_not_drawn_twice() {
+        // The thread reloaded with the reply before its send thread
+        // finished: the echo is counted from when Enter was pressed, so the
+        // reply is drawn once.
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let name = app.sessions[idx].name.clone();
+        let text = "try to match the formatting here for each blog https://taruntrivedi3.github.io/writing.html where each blog has a bounding box, the way there is a title first at the left an dthe image on the right";
+        app.preview_cache.insert(
+            sid.clone(),
+            (
+                None,
+                vec![PreviewLine {
+                    kind: PreviewKind::UserText,
+                    text: text.into(),
+                }],
+            ),
+        );
+        app.preview_loading.insert(sid.clone());
+        app.sent_tx
+            .send(SentReply {
+                session: name,
+                sid,
+                title: "a".into(),
+                text: text.into(),
+                before: 0,
+                result: Ok(()),
+            })
+            .unwrap();
+        app.poll_sent();
         assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
     }
 
