@@ -2029,9 +2029,11 @@ impl App {
     pub(crate) fn preview_lines_for(&mut self, idx: usize) -> Vec<PreviewLine> {
         let id = self.sessions[idx].id.clone();
         let prompt = self.sessions[idx].prompt.clone();
-        let mtime = self.transcript_mtime(&id);
+        let known = self.transcript_mtime(&id);
         if let Some((cached_mtime, lines)) = self.preview_cache.get(&id) {
             let cached_mtime = *cached_mtime;
+            // Not read by the poller yet: the loaded thread is current.
+            let mtime = known.unwrap_or(cached_mtime);
             let out = lines.clone();
             if !self.preview_stale.contains(&id)
                 && cached_mtime == mtime
@@ -2061,15 +2063,17 @@ impl App {
         v
     }
 
-    /// Session `id`'s transcript mtime: as the poller last read it, or
-    /// read now in tests (no poller).
-    fn transcript_mtime(&self, id: &str) -> Option<SystemTime> {
+    /// Session `id`'s transcript mtime: as the poller last read it (None
+    /// when it has not read it yet), or read now in tests (no poller).
+    fn transcript_mtime(&self, id: &str) -> Option<Option<SystemTime>> {
         if self.poller.is_some() {
-            return self.transcript_mtimes.get(id).copied().flatten();
+            return self.transcript_mtimes.get(id).copied();
         }
-        self.transcript_paths
-            .get(id)
-            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
+        Some(
+            self.transcript_paths
+                .get(id)
+                .and_then(|p| std::fs::metadata(p).ok()?.modified().ok()),
+        )
     }
 
     fn spawn_preview_load(&mut self, idx: usize) {
@@ -3027,7 +3031,14 @@ impl App {
             if let Some(p) = &s.path {
                 self.transcript_paths.insert(s.id.clone(), p.clone());
             }
-            self.transcript_mtimes.insert(s.id.clone(), s.mtime);
+            // The watcher reads the panel's transcript more often; an older
+            // read here would make the chat reload it.
+            let watched = self.watch_target.as_ref().is_some_and(|w| {
+                w.session_id.as_deref() == Some(s.id.as_str()) && w.transcript.is_some()
+            });
+            if !watched {
+                self.transcript_mtimes.insert(s.id.clone(), s.mtime);
+            }
             // Codex sessions orchestra started: record their thread id once
             // Codex has picked it, so the list and restarts match by id.
             if let Some(id) = s.codex_id {
@@ -5738,7 +5749,7 @@ mod tests {
         assert!(act.working);
         assert_eq!(act.last_active, Some(5000));
         assert_eq!(act.summary.as_deref(), Some("did a thing"));
-        assert_eq!(app.transcript_mtime(&id), Some(at));
+        assert_eq!(app.transcript_mtime(&id), Some(Some(at)));
         assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/a.jsonl"));
     }
 
