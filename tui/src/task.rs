@@ -124,7 +124,7 @@ pub enum Caller {
     Human(&'static str),
     /// A session of the task, in this role.
     Member(Role),
-    /// The orchestrator of the task's project (lead.rs).
+    /// A project orchestrator (lead.rs), of any project; the String is its own project.
     Lead(String),
     /// A session that is not part of the task.
     Outsider,
@@ -198,9 +198,9 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
     move_task_said(db, task_id, to, caller, None)
 }
 
-/// `move_task` with Rohan's words. The project orchestrator may move a task
-/// of its project only with Rohan's quoted words (`said`); its move counts as
-/// his approval, like a card he moves himself.
+/// `move_task` with Rohan's words. A project orchestrator may move any task
+/// only with Rohan's quoted words (`said`); its move counts as his approval,
+/// like a card he moves himself.
 pub fn move_task_said(db: &mut Db, task_id: &str, to: &str, caller: &Caller, said: Option<&str>) -> Result<Moved, String> {
     let said = said.map(str::trim).filter(|s| !s.is_empty());
     let task = db.task(task_id).ok_or_else(|| format!("no task {task_id}"))?;
@@ -274,7 +274,7 @@ pub fn move_task_said(db: &mut Db, task_id: &str, to: &str, caller: &Caller, sai
     }
     let from_label = phases.label(&task.phase).to_string();
     let notice = move_notice(&from_label, &to.label, caller, said, orch.as_ref().map(|s| s.name.as_str()));
-    let lead_notice = if phases.is_last(&to.key) && !matches!(caller, Caller::Lead(_)) {
+    let lead_notice = if phases.is_last(&to.key) && lead_hears_done(caller, &task.project) {
         crate::lead::session(db, &task.project).map(|l| (l.name, crate::lead::done_text(&title)))
     } else {
         None
@@ -789,16 +789,28 @@ pub(crate) fn resolve(db: &Db, key: Option<&str>) -> Result<TaskRecord, String> 
 
 /// Who is running this command, relative to the task.
 fn caller(db: &Db, task_id: &str) -> Caller {
-    match spawn::current_session() {
-        None => Caller::Human("shell"),
-        Some(s) => match db.task_for_session(&s.id) {
-            Some((t, role)) if t.id == task_id => Caller::Member(role),
-            _ => match (db.task(task_id), db.lead_of_session(&s.id)) {
-                (Some(t), Some(p)) if t.project == p => Caller::Lead(p),
-                _ => Caller::Outsider,
-            },
+    caller_for(db, task_id, spawn::current_session().map(|s| s.id).as_deref())
+}
+
+/// `caller` for the session `session_id` (None: Rohan's shell). A
+/// session of the task is a member; a project orchestrator of any
+/// project is `Lead` for every task (projects only group tasks for
+/// Rohan); any other session is an outsider.
+pub(crate) fn caller_for(db: &Db, task_id: &str, session_id: Option<&str>) -> Caller {
+    let Some(id) = session_id else { return Caller::Human("shell") };
+    match db.task_for_session(id) {
+        Some((t, role)) if t.id == task_id => Caller::Member(role),
+        _ => match db.lead_of_session(id) {
+            Some(p) => Caller::Lead(p),
+            None => Caller::Outsider,
         },
     }
+}
+
+/// Whether the task's project orchestrator is told the task reached the
+/// last phase: always, except when that same orchestrator moved it.
+fn lead_hears_done(caller: &Caller, task_project: &str) -> bool {
+    !matches!(caller, Caller::Lead(p) if p == task_project)
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
@@ -1115,11 +1127,34 @@ mod tests {
     }
 
     #[test]
-    fn other_projects_lead_is_an_outsider_for_moves() {
+    fn any_projects_lead_is_a_lead() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "review");
-        let e = move_task_said(&mut db, &id, "done", &Caller::Outsider, Some("x")).unwrap_err();
+        db.set_lead("gpu", "s-gpu", "/r").unwrap();
+        assert_eq!(caller_for(&db, &id, Some("s-gpu")), Caller::Lead("gpu".into()));
+        assert_eq!(caller_for(&db, &id, Some("o1")), Caller::Member(Role::Orchestrator));
+        assert_eq!(caller_for(&db, &id, Some("stranger")), Caller::Outsider);
+        assert_eq!(caller_for(&db, &id, None), Caller::Human("shell"));
+        // Another task's orchestrator that leads nothing stays an outsider.
+        let other = db.create_task("o2", "gpu", IngestKind::Feature, "plan", None).unwrap().id;
+        assert_ne!(other, id);
+        assert_eq!(caller_for(&db, &id, Some("o2")), Caller::Outsider);
+        move_task_said(&mut db, &id, "done", &Caller::Lead("gpu".into()), Some("close it")).unwrap();
+        assert_eq!(db.task(&id).unwrap().phase, "done");
+        let a = db.approvals_for(&id);
+        let merge = a.iter().find(|a| a.point == "merge").unwrap();
+        assert_eq!(merge.said, "\"close it\" (moved by the gpu project orchestrator)");
+        let fresh = db.create_task("o3", "default", IngestKind::Feature, "review", None).unwrap().id;
+        let e = move_task_said(&mut db, &fresh, "done", &Caller::Outsider, Some("x")).unwrap_err();
         assert!(e.contains("not part of task"), "{e}");
+    }
+
+    #[test]
+    fn done_notice_skips_only_the_movers_own_lead() {
+        assert!(!lead_hears_done(&Caller::Lead("default".into()), "default"));
+        assert!(lead_hears_done(&Caller::Lead("gpu".into()), "default"));
+        assert!(lead_hears_done(&Caller::Human("TUI"), "default"));
+        assert!(lead_hears_done(&Caller::Member(Role::Orchestrator), "default"));
     }
 
     #[test]

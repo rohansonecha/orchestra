@@ -1272,6 +1272,8 @@ mod tests {
         assert!(!plain.contains("project orchestrator of"));
         let lead = system_prompt_text(PromptRole::Lead("orchestra".into()), &[], &seed);
         assert!(lead.contains("# You are the project orchestrator of orchestra"));
+        assert!(lead.contains("any task of any project"));
+        assert!(!lead.contains("never spawn tasks in another project"));
         assert!(!lead.contains("{{project}}"));
         assert!(!lead.contains("# You are the orchestrator of this Kanban task"));
     }
