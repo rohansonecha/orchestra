@@ -362,9 +362,11 @@ pub(crate) struct App {
     /// messages were taken back...). The cached lines are still drawn until
     /// the reload lands, so the chat never blanks.
     pub(crate) preview_stale: HashSet<String>,
-    /// Replies delivered to a session (by tmux name) and when, drawn after
-    /// the chat until the transcript shows them (see `rhs_pending_texts`).
-    pub(crate) delivered: HashMap<String, Vec<(String, Instant)>>,
+    /// Replies delivered to a session (by tmux name): text, when, and how
+    /// many user lines of the cached thread had that text at delivery. Drawn
+    /// after the chat until the thread holds more copies than that (see
+    /// `rhs_pending_texts`).
+    pub(crate) delivered: HashMap<String, Vec<(String, Instant, usize)>>,
     pub(crate) preview_tx: std::sync::mpsc::Sender<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
     pub(crate) preview_rx: std::sync::mpsc::Receiver<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
@@ -1801,15 +1803,12 @@ impl App {
     /// on-screen queue, replies still being delivered, then replies delivered
     /// in the last `DELIVERED_ECHO` (until the transcript shows them;
     /// `add_queued` drops any already in the thread). A delivered reply is
-    /// dropped once any user line of the cached thread has its text, as
-    /// `add_queued` only checks the last 3.
+    /// dropped once the cached thread holds more user lines with its text
+    /// than it did at delivery, so a repeated "yes" still shows, and several
+    /// quick replies are not checked against only the last 3 user lines.
     pub(crate) fn rhs_pending_texts(&self, idx: usize) -> Vec<String> {
         let name = &self.sessions[idx].name;
-        let in_thread: HashSet<String> = self
-            .preview_cache
-            .get(&self.sessions[idx].id)
-            .map(|(_, lines)| lines.iter().filter(|l| l.kind == kanban_view::PreviewKind::UserText).map(|l| flat(&l.text)).collect())
-            .unwrap_or_default();
+        let sid = &self.sessions[idx].id;
         let queued = self.activity.get(name).map(|a| a.queued.clone()).unwrap_or_default();
         let sending = self.sending.get(name).map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let delivered = self
@@ -1817,12 +1816,21 @@ impl App {
             .get(name)
             .map(|l| {
                 l.iter()
-                    .filter(|(t, at)| at.elapsed() < DELIVERED_ECHO && !in_thread.contains(&flat(t)))
-                    .map(|(t, _)| t.clone())
+                    .filter(|(t, at, before)| at.elapsed() < DELIVERED_ECHO && self.user_copies(sid, t) <= *before)
+                    .map(|(t, _, _)| t.clone())
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
         queued.into_iter().chain(sending).chain(delivered).collect()
+    }
+
+    /// How many user lines of session `sid`'s cached thread have `text`
+    /// (whitespace ignored); 0 with no cache entry.
+    fn user_copies(&self, sid: &str, text: &str) -> usize {
+        let t = flat(text);
+        self.preview_cache
+            .get(sid)
+            .map_or(0, |(_, lines)| lines.iter().filter(|l| l.kind == kanban_view::PreviewKind::UserText && flat(&l.text) == t).count())
     }
 
     /// Up in an empty reply box with messages queued: take them back to edit,
@@ -1977,7 +1985,7 @@ impl App {
     /// put the text back in that task's reply box so nothing is lost.
     pub(crate) fn poll_sent(&mut self) {
         self.delivered.retain(|_, l| {
-            l.retain(|(_, at)| at.elapsed() < DELIVERED_ECHO);
+            l.retain(|(_, at, _)| at.elapsed() < DELIVERED_ECHO);
             !l.is_empty()
         });
         while let Ok(done) = self.sent_rx.try_recv() {
@@ -1999,7 +2007,8 @@ impl App {
             self.activity_scanned = None;
             match done.result {
                 Ok(()) => {
-                    self.delivered.entry(done.session.clone()).or_default().push((done.text.clone(), Instant::now()));
+                    let before = self.user_copies(&done.sid, &done.text);
+                    self.delivered.entry(done.session.clone()).or_default().push((done.text.clone(), Instant::now(), before));
                     self.status_message = format!("Sent reply to '{}'", done.title);
                 }
                 Err(e) => {
@@ -4915,7 +4924,27 @@ mod tests {
         let name = app.sessions[idx].name.clone();
         let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
         app.preview_cache.insert(sid, (None, vec![user("first"), user("second"), user("third"), user("fourth")]));
-        app.delivered.insert(name, vec![("first".into(), Instant::now())]);
+        app.delivered.insert(name, vec![("first".into(), Instant::now(), 0)]);
+        assert!(app.rhs_pending_texts(idx).is_empty());
+    }
+
+    #[test]
+    fn repeated_reply_echo_shown_until_new_copy_in_thread() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let name = app.sessions[idx].name.clone();
+        let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
+        let answer = PreviewLine { kind: PreviewKind::AssistantText, text: "done".into() };
+        app.preview_cache.insert(sid.clone(), (None, vec![user("yes"), answer.clone()]));
+        app.sent_tx
+            .send(SentReply { session: name.clone(), sid: sid.clone(), title: "a".into(), text: "yes".into(), result: Ok(()) })
+            .unwrap();
+        app.poll_sent();
+        assert_eq!(app.rhs_pending_texts(idx), vec!["yes".to_string()]);
+        app.preview_cache.insert(sid, (None, vec![user("yes"), answer, user("yes")]));
         assert!(app.rhs_pending_texts(idx).is_empty());
     }
 
