@@ -1001,6 +1001,33 @@ mod tests {
     }
 
     #[test]
+    fn investigate_to_done_needs_only_the_merge_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "investigate");
+        let orch = Caller::Member(Role::Orchestrator);
+        let e = move_task(&mut db, &id, "done", &orch).unwrap_err();
+        assert!(e.contains("approval point (b)"), "{e}");
+        assert_eq!(db.task(&id).unwrap().phase, "investigate");
+        db.record_approval(&id, "merge", "merge it", false).unwrap();
+        move_task(&mut db, &id, "done", &orch).unwrap();
+        assert_eq!(db.task(&id).unwrap().phase, "done");
+        assert!(db.unused_approval(&id, "merge").is_none());
+    }
+
+    #[test]
+    fn skipping_into_an_ungated_phase_still_needs_the_plan_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "investigate");
+        let orch = Caller::Member(Role::Orchestrator);
+        // A merge approval does not stand in for the plan on the way to Test.
+        db.record_approval(&id, "merge", "merge it", false).unwrap();
+        let e = move_task(&mut db, &id, "testing", &orch).unwrap_err();
+        assert!(e.contains("approval point (a)"), "{e}");
+        let e = move_task(&mut db, &id, "implementation", &orch).unwrap_err();
+        assert!(e.contains("approval point (a)"), "{e}");
+    }
+
+    #[test]
     fn autopilot_passes_the_gates_and_records_it() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");

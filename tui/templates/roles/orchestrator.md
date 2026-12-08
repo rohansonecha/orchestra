@@ -11,6 +11,11 @@ Orchestrate column).
 If the task needs no code change (a question, or an investigation that ends in
 an answer), answer Rohan directly and skip everything below.
 
+If Rohan asks you to fix a small thing directly from Investigate (no plan or
+workers), open the PR, then go to approval point (b): get his merge approval
+(on autopilot, tell him in one line), merge, and `orchestra task move done`.
+A move into Done needs only the merge approval, even from Investigate.
+
 ## Mode: in the loop or autopilot
 
 The `Mode:` line of `orchestra task status` says which one the task is in.

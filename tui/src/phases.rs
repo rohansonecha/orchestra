@@ -200,9 +200,13 @@ impl Phases {
         self.0.last().is_some_and(|p| p.key == key)
     }
 
-    /// The approvals a move from `from` to `to` needs: those of every phase
-    /// after `from` up to and including `to`, in order. Backward moves and
-    /// moves to an unknown phase need none.
+    /// The approvals a move from `from` to `to` needs. A move into a phase
+    /// with its own approval needs only that one: a task that never entered
+    /// the phases it skips (e.g. Investigate straight to Done) needs only the
+    /// merge approval. A move into a phase without one needs the approvals
+    /// of every phase after `from` up to `to`, in order, so skipping into
+    /// Test still needs the plan approval. Backward moves and moves to an
+    /// unknown phase need none.
     pub fn gates(&self, from: &str, to: &str) -> Vec<ApprovalPoint> {
         let f = self.index(from).map(|i| i as isize).unwrap_or(-1);
         let Some(t) = self.index(to) else { return Vec::new() };
@@ -210,6 +214,9 @@ impl Phases {
         let mut out = Vec::new();
         if t <= f {
             return out;
+        }
+        if let Some(a) = self.0[t as usize].approval {
+            return vec![a];
         }
         for p in &self.0[(f + 1) as usize..=t as usize] {
             if let Some(a) = p.approval {
@@ -718,7 +725,8 @@ mod tests {
         assert!(s.gates("review", "plan").is_empty());
         assert!(s.gates("investigate", "plan").is_empty());
         assert_eq!(s.gates("review", "done"), vec![Merge]);
-        assert_eq!(s.gates("plan", "done"), vec![Plan, Merge]);
+        assert_eq!(s.gates("plan", "done"), vec![Merge]);
+        assert_eq!(s.gates("investigate", "done"), vec![Merge]);
         assert!(s.gates("done", "review").is_empty());
         assert_eq!(s.gates("bogus", "implementation"), vec![Plan]);
         assert!(s.gates("plan", "bogus").is_empty());
