@@ -43,6 +43,7 @@ mod lead;
 mod line_edit;
 mod paths;
 mod phases;
+mod poller;
 mod rename;
 mod render;
 mod repo;
@@ -355,34 +356,58 @@ fn main() -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
+    // File, tmux and sqlite reads run on the poller's threads; the loop
+    // only applies their results, so a slow read never holds up a key.
+    app.poller = Some(poller::start());
+    app.view_saver = Some(view_state::spawn_saver(view_state::file()));
     health::start();
 
-    let mut last_refresh: Option<Instant> = None;
+    let frame_log = std::env::var_os("ORCHESTRA_FRAME_LOG");
+    // A frame is timed from the input that started it (or the loop pass
+    // when none did) to the end of its draw: the lag Rohan sees.
+    let mut input_frame: Option<health::FrameTimer> = None;
     'main: loop {
+        let mut frame = input_frame.take().unwrap_or_default();
         let returned = app.needs_clear;
         if app.needs_clear {
             terminal.clear()?;
             app.needs_clear = false;
         }
-        // Session state (one tmux call per session) refreshes about once a
-        // second, and right after returning from a session — not on every
-        // keystroke, which made typing lag.
-        if returned || last_refresh.is_none_or(|t| t.elapsed().as_millis() >= 1000) {
-            health::phase(health::REFRESH);
-            let live = session::tmux_sessions();
-            app.sync_external_state(&live);
-            for sess in &mut app.sessions {
-                sess.refresh_state(&live);
-            }
-            last_refresh = Some(Instant::now());
-        }
+        // Session state is reloaded about once a second, and right after
+        // returning from a session, on the poller's thread.
+        health::phase(health::REFRESH);
+        app.poll_background();
+        app.refresh_sessions(returned);
+        frame.mark("refresh");
         health::phase(health::ACTIVITY);
         app.refresh_activity();
+        frame.mark("activity");
         health::phase(health::DRAW);
         app.sync_rhs_draft();
         app.save_view();
-        terminal.draw(|f| ui(f, &mut app))?;
-        health::loop_done(describe_view(&app));
+        frame.mark("save view");
+        let mut built = None;
+        terminal.draw(|f| {
+            ui(f, &mut app);
+            built = Some(Instant::now());
+        })?;
+        if let Some(b) = built {
+            frame.mark("draw");
+            health::profile("flush", b);
+        }
+        let view = describe_view(&app);
+        frame.finish(&view);
+        if let Some(p) = &frame_log {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+            {
+                let _ = writeln!(f, "{}", frame.summary());
+            }
+        }
+        health::loop_done(view);
         health::phase(health::IDLE);
 
         // Wait for input, then handle everything already queued before the
@@ -395,6 +420,7 @@ fn main() -> anyhow::Result<()> {
             200
         };
         if event::poll(std::time::Duration::from_millis(poll_ms))? {
+            let mut f = health::FrameTimer::new();
             loop {
                 let ev = event::read()?;
                 if let Event::Paste(text) = &ev {
@@ -434,11 +460,18 @@ fn main() -> anyhow::Result<()> {
                     break;
                 }
             }
+            // Time spent in a session is not lag.
+            if !app.needs_clear {
+                f.mark("input");
+                input_frame = Some(f);
+            }
         }
     }
 
     restore_terminal();
     health::stop();
+    // The saver thread may not have written the last view yet.
+    view_state::save_to(&view_state::file(), &app.view_state());
     session::save_sessions(&app.sessions);
     Ok(())
 }

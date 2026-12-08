@@ -226,7 +226,7 @@ impl Session {
     }
 
     fn ready_path(&self) -> PathBuf {
-        paths::sessions_dir().join(format!("{}.ready", self.name))
+        ready_marker(&self.name)
     }
 
     /// Check if the session is ready to attach (the agent UI has rendered).
@@ -246,18 +246,37 @@ impl Session {
             }
             return;
         }
-        self.state = if self.is_ready() {
+        let ready = self.is_ready()
+            || !still_starting(tmux_session_created(&self.name), unix_now()) && {
+                // Its marker never came (another spawn removed it, or its
+                // watcher died): a session this old is not starting, and an
+                // agent idle at its prompt would show "Starting…" for good.
+                let _ = std::fs::write(self.ready_path(), "");
+                true
+            };
+        self.set_state(live, ready);
+    }
+
+    /// Set the state from a `tmux_sessions()` snapshot and whether the
+    /// agent is ready (read off the main loop, see poller::refresh).
+    pub fn set_state(&mut self, live: &HashMap<String, bool>, ready: bool) {
+        if !live.contains_key(&self.name) {
+            if self.state != SessionState::Failed {
+                self.state = SessionState::Completed;
+            }
+            return;
+        }
+        self.state = if ready {
             SessionState::Working
-        } else if still_starting(tmux_session_created(&self.name), unix_now()) {
-            SessionState::Initializing
         } else {
-            // Its marker never came (another spawn removed it, or its
-            // watcher died): a session this old is not starting, and an
-            // agent idle at its prompt would show "Starting…" for good.
-            let _ = std::fs::write(self.ready_path(), "");
-            SessionState::Working
+            SessionState::Initializing
         };
     }
+}
+
+/// The marker spawn's watcher writes once session `name`'s agent is ready.
+pub fn ready_marker(name: &str) -> PathBuf {
+    paths::sessions_dir().join(format!("{name}.ready"))
 }
 
 /// Seconds after its tmux session is created that a session without a

@@ -7,6 +7,11 @@
 // (other than while a session is open). If orchestra stops responding,
 // those files say whether the loop is stuck, where, and whether keys still
 // arrive.
+//
+// Each frame is also timed, from the input that started it to the end of
+// its draw (FrameTimer). A frame of SLOW_FRAME_MS or more appends a
+// "slow frame:" entry to hangs.log with the time of each step. With
+// ORCHESTRA_FRAME_LOG=<file>, every frame's timing is appended to <file>.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -123,4 +128,110 @@ pub fn start() {
 /// Remove this process's status file (on quit).
 pub fn stop() {
     let _ = std::fs::remove_file(status_path());
+}
+
+/// Frames slower than this are logged to hangs.log with a per-step
+/// breakdown.
+pub const SLOW_FRAME_MS: u128 = 100;
+
+/// Times the steps of one main-loop pass. `mark` ends the current step;
+/// `finish` logs the pass to hangs.log when it took `SLOW_FRAME_MS` or
+/// more (at most one line every 10 seconds), so slow frames show which
+/// step was slow.
+pub struct FrameTimer {
+    start: std::time::Instant,
+    last: std::time::Instant,
+    steps: Vec<(&'static str, u128)>,
+}
+
+static LAST_SLOW_LOG: AtomicU64 = AtomicU64::new(0);
+static PROFILE: Mutex<Vec<(&'static str, u128)>> = Mutex::new(Vec::new());
+
+impl Default for FrameTimer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameTimer {
+    pub fn new() -> Self {
+        let now = std::time::Instant::now();
+        if let Ok(mut p) = PROFILE.lock() {
+            p.clear();
+        }
+        FrameTimer {
+            start: now,
+            last: now,
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn mark(&mut self, step: &'static str) {
+        let now = std::time::Instant::now();
+        self.steps.push((step, (now - self.last).as_micros()));
+        self.last = now;
+    }
+
+    /// Total time so far, in milliseconds.
+    pub fn total_ms(&self) -> u128 {
+        self.start.elapsed().as_millis()
+    }
+
+    /// One line: "total 123 ms: refresh 1.2, draw 120.0 (inside draw:
+    /// render 118.0)", in ms; steps under 0.1 ms are left out.
+    pub fn summary(&self) -> String {
+        let fmt = |v: &[(&str, u128)]| {
+            v.iter()
+                .filter(|(_, us)| *us >= 100)
+                .map(|(s, us)| format!("{s} {:.1}", *us as f64 / 1000.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let inner = PROFILE.lock().map(|p| fmt(&p)).unwrap_or_default();
+        let mut s = format!("total {} ms: {}", self.total_ms(), fmt(&self.steps));
+        if !inner.is_empty() {
+            s.push_str(&format!(" (steps: {inner})"));
+        }
+        s
+    }
+
+    pub fn finish(&self, view: &str) {
+        if self.total_ms() < SLOW_FRAME_MS {
+            return;
+        }
+        let now = now_ms();
+        if now.saturating_sub(LAST_SLOW_LOG.load(Ordering::Relaxed)) < 10_000 {
+            return;
+        }
+        LAST_SLOW_LOG.store(now, Ordering::Relaxed);
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(paths::state_dir().join("logs").join("hangs.log"))
+        {
+            let when = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            let _ = writeln!(
+                f,
+                "--- {when}\npid: {}\nslow frame: {}\nview: {view}\n",
+                std::process::id(),
+                self.summary()
+            );
+        }
+    }
+}
+
+/// Record a step inside the draw (render code has no FrameTimer at hand).
+pub fn profile(step: &'static str, since: std::time::Instant) {
+    if let Ok(mut p) = PROFILE.lock() {
+        p.push((step, since.elapsed().as_micros()));
+    }
+}
+
+/// Run `f`, recording how long it took as `step` (see `profile`).
+pub fn timed<T>(step: &'static str, f: impl FnOnce() -> T) -> T {
+    let t = std::time::Instant::now();
+    let out = f();
+    profile(step, t);
+    out
 }

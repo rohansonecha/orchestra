@@ -18,7 +18,6 @@ use crate::command;
 use crate::commands;
 use crate::config::{self, Config};
 use crate::db::{Db, Member, TaskRecord};
-use crate::history;
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
 use crate::keys::attach_to_session;
@@ -419,11 +418,11 @@ pub(crate) struct App {
     /// board takes the full width until a card is clicked or the panel is
     /// asked for again (reply, documents, focus).
     pub(crate) rhs_hidden: bool,
-    /// When `watch_tick` last ran.
+    /// When the activity scan last read the stuck documents.
     pub(crate) docs_watched: Option<Instant>,
     /// Stuck documents by task id: (doc key, role), from db doc_waits.
     pub(crate) stuck: HashMap<String, Vec<(String, Role)>>,
-    /// When `tidy_tasks` last ran.
+    /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
     pub(crate) cleaning: Option<std::sync::mpsc::Receiver<(String, crate::cleanup::Report)>>,
@@ -442,6 +441,28 @@ pub(crate) struct App {
     pub(crate) lead_route_rx: std::sync::mpsc::Receiver<LeadRoute>,
     pub(crate) lead_tx: std::sync::mpsc::Sender<LeadDone>,
     pub(crate) lead_rx: std::sync::mpsc::Receiver<LeadDone>,
+    /// The threads that do the board's file, tmux and sqlite reads (see
+    /// poller.rs). None in tests, which read in place.
+    pub(crate) poller: Option<crate::poller::Poller>,
+    /// When sessions, tasks and phases were last asked for, and whether
+    /// that reload is still running.
+    pub(crate) refreshed: Option<Instant>,
+    pub(crate) refresh_pending: bool,
+    /// When tasks, projects or phases were last reloaded here, or a
+    /// session deleted (a reload asked for before then is dropped).
+    pub(crate) reloaded_here: Option<Instant>,
+    /// An activity scan is running.
+    pub(crate) activity_pending: bool,
+    /// Transcript mtimes by session id, from the poller.
+    pub(crate) transcript_mtimes: HashMap<String, Option<SystemTime>>,
+    /// The panel files the watcher follows.
+    pub(crate) watch_target: Option<crate::poller::WatchTarget>,
+    /// (task id, role) of open tasks whose documents wait on that role.
+    pub(crate) waited_on: HashSet<(String, Role)>,
+    /// Adopted sessions the list shows, for their summaries.
+    pub(crate) externals_shown: Vec<(Backend, PathBuf)>,
+    /// The thread that writes view.json (None in tests: written in place).
+    pub(crate) view_saver: Option<std::sync::mpsc::Sender<crate::view_state::ViewState>>,
 }
 
 impl App {
@@ -593,6 +614,16 @@ impl App {
             lead_route_rx,
             lead_tx,
             lead_rx,
+            poller: None,
+            refreshed: None,
+            refresh_pending: false,
+            reloaded_here: None,
+            activity_pending: false,
+            transcript_mtimes: HashMap::new(),
+            watch_target: None,
+            waited_on: HashSet::new(),
+            externals_shown: Vec::new(),
+            view_saver: None,
         }
     }
 
@@ -717,7 +748,12 @@ impl App {
     pub(crate) fn save_view(&mut self) {
         let v = self.view_state();
         if v != self.saved_view {
-            crate::view_state::save_to(&crate::view_state::file(), &v);
+            match &self.view_saver {
+                Some(tx) => {
+                    let _ = tx.send(v.clone());
+                }
+                None => crate::view_state::save_to(&crate::view_state::file(), &v),
+            }
             self.saved_view = v;
         }
     }
@@ -726,6 +762,14 @@ impl App {
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
         self.reload_tasks();
+        self.drop_lost_focus();
+        self.reload_projects();
+        self.reload_phases();
+        self.merge_disk_sessions(session::load_sessions_with(live));
+    }
+
+    /// A focused task deleted outside the TUI leaves the focus view.
+    fn drop_lost_focus(&mut self) {
         if self
             .focus_task
             .as_ref()
@@ -734,15 +778,133 @@ impl App {
             self.focus_task = None;
             self.input_mode = InputMode::Dispatch;
         }
-        self.reload_projects();
-        self.reload_phases();
-        self.merge_disk_sessions(session::load_sessions_with(live));
+    }
+
+    /// Sessions, tasks, projects and phases about once a second (and at
+    /// once when `force`, such as on returning from a session). With the
+    /// poller the reads run on its thread and `poll_background` applies
+    /// them; without it (tests) they run here.
+    pub(crate) fn refresh_sessions(&mut self, force: bool) {
+        let due = force
+            || self
+                .refreshed
+                .is_none_or(|t| t.elapsed().as_millis() >= 1000);
+        if !due {
+            return;
+        }
+        let Some(p) = &self.poller else {
+            self.refreshed = Some(Instant::now());
+            let live = session::tmux_sessions();
+            self.sync_external_state(&live);
+            for sess in &mut self.sessions {
+                sess.refresh_state(&live);
+            }
+            return;
+        };
+        if self.refresh_pending {
+            return;
+        }
+        let names = self.sessions.iter().map(|s| s.name.clone()).collect();
+        if p.requests
+            .send(crate::poller::Request::Refresh(names))
+            .is_ok()
+        {
+            self.refresh_pending = true;
+            self.refreshed = Some(Instant::now());
+        }
+    }
+
+    /// Take a reload read by the poller (see `refresh_sessions`).
+    pub(crate) fn apply_refresh(&mut self, r: crate::poller::RefreshScan) {
+        self.apply_tasks(r.tasks, r.members, r.autopilot, r.leads);
+        self.drop_lost_focus();
+        self.apply_projects(r.projects);
+        self.phases = r.phases;
+        self.fix_board_column();
+        self.merge_disk_sessions(r.disk);
+        for sess in &mut self.sessions {
+            let ready = r.ready.contains(&sess.name);
+            sess.set_state(&r.live, ready);
+        }
+    }
+
+    /// Take what the poller's threads read: reloads, activity scans and
+    /// the panel's transcript and documents. Also tells the watcher which
+    /// files the panel shows now. No I/O: called every loop pass.
+    pub(crate) fn poll_background(&mut self) {
+        let Some(p) = &self.poller else { return };
+        let replies: Vec<crate::poller::Reply> = p.replies.try_iter().collect();
+        for r in replies {
+            match r {
+                crate::poller::Reply::Refresh(r) => {
+                    self.refresh_pending = false;
+                    // Read before a change made here (a move, a delete):
+                    // it would undo the change on screen until the next
+                    // reload. Ask again at once instead.
+                    if self
+                        .reloaded_here
+                        .is_some_and(|t| self.refreshed.is_none_or(|asked| t >= asked))
+                    {
+                        self.refreshed = None;
+                        continue;
+                    }
+                    crate::health::timed("apply refresh", || self.apply_refresh(*r));
+                }
+                crate::poller::Reply::Activity(a) => {
+                    self.activity_pending = false;
+                    crate::health::timed("apply activity", || self.apply_activity(*a));
+                }
+                crate::poller::Reply::Watched(w) => {
+                    if let Some(sid) = w.session_id {
+                        self.transcript_mtimes.insert(sid, w.mtime);
+                    }
+                    for (path, m, text) in w.docs {
+                        self.doc_cache.insert(path, (m, text));
+                    }
+                }
+            }
+        }
+        let target = self.panel_watch_target();
+        if self.watch_target.as_ref() != Some(&target) {
+            if let Some(p) = &self.poller {
+                let _ = p.watch.send(target.clone());
+            }
+            self.watch_target = Some(target);
+        }
+    }
+
+    /// The panel's transcript and documents.
+    fn panel_watch_target(&self) -> crate::poller::WatchTarget {
+        let sid = self.rhs_session().map(|i| self.sessions[i].id.clone());
+        let transcript = sid
+            .as_ref()
+            .and_then(|s| self.transcript_paths.get(s).cloned());
+        let docs = self
+            .rhs_task_id()
+            .map(|t| {
+                crate::docs::DOCS
+                    .iter()
+                    .map(|spec| self.doc_path(&t, spec))
+                    .collect()
+            })
+            .unwrap_or_default();
+        crate::poller::WatchTarget {
+            session_id: sid,
+            transcript,
+            docs,
+        }
     }
 
     /// Re-read the projects; a tab whose project was deleted outside the
     /// TUI (orchestra project delete) falls back to All.
     pub(crate) fn reload_projects(&mut self) {
-        self.projects = self.db.list_projects();
+        self.reloaded_here = Some(Instant::now());
+        let projects = self.db.list_projects();
+        self.apply_projects(projects);
+    }
+
+    fn apply_projects(&mut self, projects: Vec<String>) {
+        self.projects = projects;
         if self
             .kanban_project
             .as_ref()
@@ -844,7 +1006,9 @@ impl App {
     /// Reload the phase list from the db. A focused column that is no
     /// longer on the board falls back to the last board column.
     pub(crate) fn reload_phases(&mut self) {
-        self.phases = self.db.phases();
+        self.reloaded_here = Some(Instant::now());
+        let phases = self.db.phases();
+        self.phases = phases;
         self.fix_board_column();
     }
 
@@ -1039,16 +1203,29 @@ impl App {
     /// bottom prompt bar has focus and holds text the column does not change (a new prompt goes to
     /// the column on screen); the follow waits until the bar is empty.
     pub(crate) fn reload_tasks(&mut self) {
+        self.reloaded_here = Some(Instant::now());
+        let (tasks, members) = (self.db.load_tasks(), self.db.load_members());
+        let (autopilot, leads) = (self.db.autopilot_tasks(), self.db.leads());
+        self.apply_tasks(tasks, members, autopilot, leads);
+    }
+
+    /// Take tasks, members, autopilot tasks and leads as read from the db
+    /// (see `reload_tasks`).
+    pub(crate) fn apply_tasks(
+        &mut self,
+        tasks: HashMap<String, TaskRecord>,
+        members: HashMap<String, Member>,
+        autopilot: HashSet<String>,
+        leads: Vec<crate::db::LeadRow>,
+    ) {
         let selected = self
             .follow_pending
             .take()
             .or_else(|| self.kanban_selected().map(|i| self.sessions[i].id.clone()));
-        self.tasks = self.db.load_tasks();
-        self.members = self.db.load_members();
-        self.autopilot = self.db.autopilot_tasks();
-        self.leads = self
-            .db
-            .leads()
+        self.tasks = tasks;
+        self.members = members;
+        self.autopilot = autopilot;
+        self.leads = leads
             .into_iter()
             .map(|l| (l.session_id, l.project))
             .collect();
@@ -1253,6 +1430,23 @@ impl App {
     /// The document viewer is on screen: open on the board, or the focus view.
     pub(crate) fn doc_shown(&self) -> bool {
         self.rhs_task_id().is_some() && (self.rhs_view().doc_open || self.focus_task.is_some())
+    }
+
+    /// A task document's text for drawing: as the poller's watcher last
+    /// read it (no I/O), or read now in tests (no poller).
+    pub(crate) fn doc_shown_text(&mut self, path: &std::path::Path) -> Option<String> {
+        if self.poller.is_some() {
+            return self.doc_cache.get(path).and_then(|(_, t)| t.clone());
+        }
+        self.doc_text(path)
+    }
+
+    /// Whether a task document exists, for drawing (see `doc_shown_text`).
+    pub(crate) fn doc_exists(&self, path: &std::path::Path) -> bool {
+        if self.poller.is_some() {
+            return self.doc_cache.get(path).is_some_and(|(m, _)| m.is_some());
+        }
+        path.exists()
     }
 
     /// A task document's text, re-read when the file changes; None when
@@ -1835,12 +2029,11 @@ impl App {
     pub(crate) fn preview_lines_for(&mut self, idx: usize) -> Vec<PreviewLine> {
         let id = self.sessions[idx].id.clone();
         let prompt = self.sessions[idx].prompt.clone();
-        let mtime = self
-            .transcript_paths
-            .get(&id)
-            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+        let known = self.transcript_mtime(&id);
         if let Some((cached_mtime, lines)) = self.preview_cache.get(&id) {
             let cached_mtime = *cached_mtime;
+            // Not read by the poller yet: the loaded thread is current.
+            let mtime = known.unwrap_or(cached_mtime);
             let out = lines.clone();
             if !self.preview_stale.contains(&id)
                 && cached_mtime == mtime
@@ -1868,6 +2061,19 @@ impl App {
             text: "Loading conversation…".into(),
         });
         v
+    }
+
+    /// Session `id`'s transcript mtime: as the poller last read it (None
+    /// when it has not read it yet), or read now in tests (no poller).
+    fn transcript_mtime(&self, id: &str) -> Option<Option<SystemTime>> {
+        if self.poller.is_some() {
+            return self.transcript_mtimes.get(id).copied();
+        }
+        Some(
+            self.transcript_paths
+                .get(id)
+                .and_then(|p| std::fs::metadata(p).ok()?.modified().ok()),
+        )
     }
 
     fn spawn_preview_load(&mut self, idx: usize) {
@@ -2667,25 +2873,6 @@ impl App {
         }
     }
 
-    /// Transcript's latest reply line, cached by mtime.
-    pub(crate) fn summary_for(
-        &mut self,
-        backend: Backend,
-        path: &std::path::Path,
-    ) -> Option<String> {
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
-        if let Some((t, s)) = self.summaries.get(path) {
-            if *t == mtime {
-                return s.clone();
-            }
-        }
-        let s = history::last_assistant_text(backend, path);
-        self.summaries
-            .insert(path.to_path_buf(), (mtime, s.clone()));
-        s
-    }
-
-    /// Refresh working/idle state and summaries (throttled; cheap).
     pub(crate) fn poll_side_answer(&mut self) {
         let Some(rx) = &self.side_rx else { return };
         let Ok(ans) = rx.try_recv() else { return };
@@ -2722,17 +2909,17 @@ impl App {
     }
 
     pub(crate) fn refresh_activity(&mut self) {
-        self.poll_side_answer();
-        self.poll_spawns();
-        self.poll_lead_routes();
-        self.poll_leads();
-        self.poll_sent();
-        self.poll_pulled();
-        self.finish_switches();
-        self.finish_classifications();
-        self.finish_titles();
-        self.finish_previews();
-        self.finish_import_scan();
+        crate::health::timed("poll_side_answer", || self.poll_side_answer());
+        crate::health::timed("poll_spawns", || self.poll_spawns());
+        crate::health::timed("poll_lead_routes", || self.poll_lead_routes());
+        crate::health::timed("poll_leads", || self.poll_leads());
+        crate::health::timed("poll_sent", || self.poll_sent());
+        crate::health::timed("poll_pulled", || self.poll_pulled());
+        crate::health::timed("finish_switches", || self.finish_switches());
+        crate::health::timed("finish_classifications", || self.finish_classifications());
+        crate::health::timed("finish_titles", || self.finish_titles());
+        crate::health::timed("finish_previews", || self.finish_previews());
+        crate::health::timed("finish_import_scan", || self.finish_import_scan());
         if let Some(rx) = &self.pi_models_rx {
             if let Ok(m) = rx.try_recv() {
                 self.pi_models = Some(m);
@@ -2740,143 +2927,175 @@ impl App {
             }
         }
         self.finish_cleanup();
-        if self
-            .activity_scanned
-            .is_some_and(|t| t.elapsed().as_millis() < 1500)
+        if self.activity_pending
+            || self
+                .activity_scanned
+                .is_some_and(|t| t.elapsed().as_millis() < 1500)
         {
             return;
         }
         self.activity_scanned = Some(Instant::now());
-        let approvals = self.db.last_approvals();
-        self.needs_rohan = self
-            .tasks
-            .values()
-            .filter(|t| !self.phases.is_last(&t.phase))
-            .filter(|t| {
-                crate::lead::needs_rohan_in(
-                    &self.tasks_dir.join(&t.id),
-                    &self.phases,
-                    t,
-                    &approvals,
-                )
-            })
-            .map(|t| t.id.clone())
-            .collect();
-        // Codex sessions orchestra started: record their thread id once
-        // Codex has picked it, so the list and restarts match by id.
-        for s in self
-            .sessions
-            .iter_mut()
-            .filter(|s| s.backend == Backend::Codex && s.external_id.is_none())
-        {
-            if let Some((id, _)) = switch::discover_codex_thread(&s.worktree_path, s.created_at) {
-                s.external_id = Some(id);
-                session::save_session(s);
+        let watch_docs = self.docs_watched.is_none_or(|t| t.elapsed().as_secs() >= 5);
+        if watch_docs {
+            self.docs_watched = Some(Instant::now());
+        }
+        let tidy = self.tidied.is_none_or(|t| t.elapsed().as_secs() >= 15);
+        if tidy {
+            self.tidied = Some(Instant::now());
+        }
+        let req = crate::health::timed("scan request", || self.activity_request(watch_docs, tidy));
+        match &self.poller {
+            Some(p) => {
+                if p.requests
+                    .send(crate::poller::Request::Activity(Box::new(req)))
+                    .is_ok()
+                {
+                    self.activity_pending = true;
+                }
+            }
+            None => {
+                let mut summaries = std::mem::take(&mut self.summaries);
+                let scan = crate::poller::activity(&self.db, req, &mut summaries);
+                self.summaries = summaries;
+                self.apply_activity(scan);
             }
         }
-        let live = session::tmux_sessions();
-        let rhs_name = self.rhs_session().map(|i| self.sessions[i].name.clone());
-        let names: Vec<(String, String, Backend, Option<PathBuf>)> = self
+    }
+
+    /// What the activity scan reads: every session, the open tasks and
+    /// the adopted sessions the list shows.
+    fn activity_request(&self, watch_docs: bool, tidy: bool) -> crate::poller::ActivityRequest {
+        let sessions = self
             .sessions
             .iter()
             .map(|s| {
-                let is_live = live.contains_key(&s.name);
-                let path = if !is_live {
-                    self.transcript_paths
-                        .get(&s.id)
-                        .cloned()
-                        .or_else(|| switch::native_transcript(s))
-                } else {
-                    switch::native_transcript(s)
-                };
-                (s.id.clone(), s.name.clone(), s.backend, path)
+                let known_path = self.transcript_paths.get(&s.id).cloned();
+                let stopped = matches!(s.state, SessionState::Completed | SessionState::Failed);
+                let find_codex_id = s.backend == Backend::Codex && s.external_id.is_none();
+                crate::poller::ScanSession {
+                    id: s.id.clone(),
+                    name: s.name.clone(),
+                    backend: s.backend,
+                    session: (!stopped || known_path.is_none() || find_codex_id)
+                        .then(|| s.clone_for_read()),
+                    known_path,
+                    find_codex_id,
+                }
             })
             .collect();
-        for (sid, name, backend, path) in names {
-            if let Some(p) = &path {
-                self.transcript_paths.insert(sid, p.clone());
+        let open: Vec<TaskRecord> = self
+            .tasks
+            .values()
+            .filter(|t| !self.phases.is_last(&t.phase))
+            .cloned()
+            .collect();
+        let mut members: Vec<(String, Role)> = self
+            .members
+            .values()
+            .filter(|m| open.iter().any(|t| t.id == m.task_id))
+            .map(|m| (m.task_id.clone(), m.role))
+            .collect();
+        members.sort_by(|a, b| (&a.0, a.1.as_str()).cmp(&(&b.0, b.1.as_str())));
+        members.dedup();
+        crate::poller::ActivityRequest {
+            sessions,
+            panel: self.rhs_session().map(|i| self.sessions[i].name.clone()),
+            tasks: open,
+            members,
+            phases: self.phases.clone(),
+            tasks_dir: self.tasks_dir.clone(),
+            externals: self.externals_shown.clone(),
+            watch_docs,
+            tidy: tidy.then(|| {
+                self.tasks
+                    .values()
+                    .filter(|t| self.phases.is_last(&t.phase))
+                    .map(|t| t.id.clone())
+                    .collect()
+            }),
+        }
+    }
+
+    /// Take an activity scan (see `refresh_activity`).
+    pub(crate) fn apply_activity(&mut self, scan: crate::poller::ActivityScan) {
+        self.needs_rohan = scan.needs_rohan;
+        self.waited_on = scan.waited_on;
+        if let Some(stuck) = scan.stuck {
+            self.stuck = stuck;
+        }
+        for (path, m, sum) in scan.summaries {
+            self.summaries.insert(path, (m, sum));
+        }
+        let rhs_name = self.rhs_session().map(|i| self.sessions[i].name.clone());
+        for s in scan.sessions {
+            if let Some(p) = &s.path {
+                self.transcript_paths.insert(s.id.clone(), p.clone());
             }
-            let screen = if live.contains_key(&name) {
-                pane_capture(&name, 12)
-            } else {
-                None
-            };
-            let state = screen
-                .as_deref()
-                .map(classify_pane)
-                .unwrap_or(PaneState::Idle);
-            if rhs_name.as_deref() == Some(name.as_str()) {
-                self.pane_reply = if backend == Backend::Claude
-                    && state == PaneState::Idle
-                    && live.contains_key(&name)
+            // The watcher reads the panel's transcript more often; an older
+            // read here would make the chat reload it.
+            let watched = self.watch_target.as_ref().is_some_and(|w| {
+                w.session_id.as_deref() == Some(s.id.as_str()) && w.transcript.is_some()
+            });
+            if !watched {
+                self.transcript_mtimes.insert(s.id.clone(), s.mtime);
+            }
+            // Codex sessions orchestra started: record their thread id once
+            // Codex has picked it, so the list and restarts match by id.
+            if let Some(id) = s.codex_id {
+                if let Some(sess) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|x| x.id == s.id && x.external_id.is_none())
                 {
-                    pane_capture_joined(&name, 400)
-                        .as_deref()
-                        .and_then(pane_last_reply)
-                        .map(|(prompt, reply)| {
-                            let same = self.pane_reply.as_ref().filter(|p| {
-                                p.session == name && p.prompt == prompt && p.reply == reply
-                            });
-                            let seen = same.map_or(1, |p| p.seen.saturating_add(1));
-                            PaneReply {
-                                session: name.clone(),
-                                prompt,
-                                reply,
-                                seen,
-                            }
-                        })
-                } else {
-                    None
-                };
+                    sess.external_id = Some(id);
+                    session::save_session(sess);
+                }
             }
-            let queued = match (&screen, backend) {
-                (Some(t), Backend::Pi | Backend::Codex) => screen_queue(t),
-                _ => Vec::new(),
-            };
-            let working = state == PaneState::Working;
-            let waiting = state == PaneState::Waiting;
-            let background = screen.as_deref().and_then(background_work);
-            let menu = if waiting {
-                read_menu(&name).and_then(|(_, m)| m)
-            } else {
-                None
-            };
-            let (summary, last_active) = match &path {
-                Some(p) => (
-                    self.summary_for(backend, p),
-                    std::fs::metadata(p)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs()),
-                ),
-                None => (None, None),
-            };
-            let looping = live.contains_key(&commands::loop_tmux_name(&name));
-            let attached = live.get(&name).copied().unwrap_or(false);
+            if scan.panel.as_deref() == Some(s.name.as_str()) {
+                let name = &s.name;
+                self.pane_reply = s.pane_reply.map(|(prompt, reply)| {
+                    let same = self
+                        .pane_reply
+                        .as_ref()
+                        .filter(|p| &p.session == name && p.prompt == prompt && p.reply == reply);
+                    let seen = same.map_or(1, |p| p.seen.saturating_add(1));
+                    PaneReply {
+                        session: name.clone(),
+                        prompt,
+                        reply,
+                        seen,
+                    }
+                });
+            }
+            let working = s.state == PaneState::Working;
+            let waiting = s.state == PaneState::Waiting;
             // Background shells and monitors keep a session from being
             // suspended as idle; suspending would kill them.
             if working
-                || background.is_some()
-                || looping
-                || attached
-                || self.switching.contains_key(&name)
-                || !self.last_used.contains_key(&name)
+                || s.background.is_some()
+                || s.looping
+                || s.attached
+                || self.switching.contains_key(&s.name)
+                || !self.last_used.contains_key(&s.name)
             {
-                self.last_used.insert(name.clone(), Instant::now());
+                self.last_used.insert(s.name.clone(), Instant::now());
             }
+            let last_active = s
+                .mtime
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
             self.activity.insert(
-                name,
+                s.name,
                 Activity {
                     working,
                     waiting,
-                    menu,
-                    queued,
-                    looping,
-                    attached,
-                    summary,
+                    menu: s.menu,
+                    queued: s.queued,
+                    looping: s.looping,
+                    attached: s.attached,
+                    summary: s.summary,
                     last_active,
-                    background,
+                    background: s.background,
                 },
             );
         }
@@ -2899,19 +3118,9 @@ impl App {
             self.rescan_import();
         }
         self.suspend_idle();
-        self.tidy_tasks();
-        self.watch_tick();
-    }
-
-    /// Every 5 s: keep the watcher (watch.rs) running and read which
-    /// documents are stuck, for the cards.
-    pub(crate) fn watch_tick(&mut self) {
-        if self.docs_watched.is_some_and(|t| t.elapsed().as_secs() < 5) {
-            return;
+        if let Some(facts) = &scan.tidy {
+            self.tidy_tasks(facts, &scan.live);
         }
-        self.docs_watched = Some(Instant::now());
-        crate::watch::ensure();
-        self.stuck = self.db.stuck_docs();
     }
 
     pub(crate) fn dispatch_new(&mut self) {
@@ -3668,7 +3877,7 @@ impl App {
             self.tasks
                 .get(&m.task_id)
                 .is_some_and(|t| !self.phases.is_last(&t.phase))
-                && crate::cleanup::role_waited_on(&self.tasks_dir.join(&m.task_id), m.role)
+                && self.waited_on.contains(&(m.task_id.clone(), m.role))
         });
         crate::cleanup::StopFacts {
             pane,
@@ -3681,15 +3890,14 @@ impl App {
     /// Every 15 s: stop finished workers and start the cleanup of at most
     /// one Done task on a worker thread. The decisions are
     /// `cleanup::plan_tidy`'s; this gathers its input and carries them out.
-    pub(crate) fn tidy_tasks(&mut self) {
+    pub(crate) fn tidy_tasks(
+        &mut self,
+        facts: &crate::poller::TidyFacts,
+        live: &HashMap<String, bool>,
+    ) {
         use crate::agent_view::Status;
         use crate::cleanup::{TidyMember, TidyTask};
-        if self.tidied.is_some_and(|t| t.elapsed().as_secs() < 15) {
-            return;
-        }
-        self.tidied = Some(Instant::now());
         let now = session::unix_now();
-        let live = session::tmux_sessions();
         let mut input = Vec::new();
         for task in self.tasks.values() {
             let done = self.phases.is_last(&task.phase);
@@ -3709,9 +3917,7 @@ impl App {
                         role: m.role,
                         live: is_live,
                         stop: self.stop_facts(s),
-                        // Read the documents only for running agents.
-                        finished: is_live
-                            && crate::cleanup::member_finished(&self.phases, task, m.role),
+                        finished: is_live && facts.finished.contains(&(task.id.clone(), m.role)),
                         last_write: self.activity.get(&s.name).and_then(|a| a.last_active),
                     });
                 }
@@ -3728,19 +3934,8 @@ impl App {
             input.push(TidyTask {
                 id: task.id.clone(),
                 done,
-                done_at: if done {
-                    self.db
-                        .transitions_for(&task.id)
-                        .last()
-                        .map(|t| t.created_at)
-                } else {
-                    None
-                },
-                cleanup: if done {
-                    self.db.cleanup_row(&task.id)
-                } else {
-                    None
-                },
+                done_at: facts.done.get(&task.id).and_then(|d| d.0),
+                cleanup: facts.done.get(&task.id).and_then(|d| d.1.clone()),
                 orchestrator,
                 members,
             });
@@ -4506,7 +4701,9 @@ impl App {
             self.reload_tasks();
         }
 
-        // 4. Remove from the in-memory session list.
+        // 4. Remove from the in-memory session list. A reload already
+        // running may have read it from disk: drop that reload.
+        self.reloaded_here = Some(Instant::now());
         let before = self.sessions.len();
         self.sessions.retain(|s| s.name != name);
         let removed = self.sessions.len() < before;
@@ -5466,6 +5663,94 @@ mod tests {
             App::from_parts(db, sessions, None, "/tmp".into(), Config::default()),
             ids,
         )
+    }
+
+    /// A reload read from the db as it is now, plus `disk` sessions.
+    fn refresh_scan(app: &App, disk: Vec<Session>) -> crate::poller::RefreshScan {
+        crate::poller::RefreshScan {
+            live: HashMap::new(),
+            disk,
+            ready: HashSet::new(),
+            tasks: app.db.load_tasks(),
+            members: app.db.load_members(),
+            autopilot: app.db.autopilot_tasks(),
+            leads: app.db.leads(),
+            projects: app.db.list_projects(),
+            phases: app.db.phases(),
+        }
+    }
+
+    #[test]
+    fn a_reload_read_before_a_change_here_is_dropped() {
+        let (mut app, _) = board_app();
+        let (p, tx) = crate::poller::tests::fake();
+        app.poller = Some(p);
+        // Asked for, then a session was deleted here: the reply may still
+        // hold the deleted session and must not bring it back.
+        app.refreshed = Some(Instant::now());
+        app.refresh_pending = true;
+        app.reloaded_here = Some(Instant::now());
+        let ghost = session("ghost", SessionState::Idle);
+        let scan = refresh_scan(&app, vec![ghost.clone_for_read()]);
+        tx.send(crate::poller::Reply::Refresh(Box::new(scan)))
+            .unwrap();
+        app.poll_background();
+        assert!(!app.sessions.iter().any(|s| s.name == "ghost"));
+        assert!(app.refreshed.is_none(), "a new reload is due at once");
+        assert!(!app.refresh_pending);
+
+        // A reload asked for after the change is taken.
+        app.refreshed = Some(Instant::now());
+        let scan = refresh_scan(&app, vec![ghost]);
+        tx.send(crate::poller::Reply::Refresh(Box::new(scan)))
+            .unwrap();
+        app.poll_background();
+        let g = app.sessions.iter().find(|s| s.name == "ghost").unwrap();
+        assert_eq!(g.state, SessionState::Completed, "not live in tmux");
+    }
+
+    #[test]
+    fn an_activity_scan_sets_status_and_transcript_mtime() {
+        let (mut app, _) = board_app();
+        let (p, tx) = crate::poller::tests::fake();
+        app.poller = Some(p);
+        app.activity_pending = true;
+        let id = app.sessions[0].id.clone();
+        let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5000);
+        let scan = crate::poller::ActivityScan {
+            live: HashMap::new(),
+            tidy: None,
+            sessions: vec![crate::poller::SessionScan {
+                id: id.clone(),
+                name: "a".into(),
+                path: Some("/tmp/a.jsonl".into()),
+                mtime: Some(at),
+                state: PaneState::Working,
+                queued: Vec::new(),
+                background: None,
+                menu: None,
+                summary: Some("did a thing".into()),
+                looping: false,
+                attached: false,
+                codex_id: None,
+                pane_reply: None,
+            }],
+            panel: None,
+            needs_rohan: HashSet::new(),
+            waited_on: HashSet::new(),
+            stuck: None,
+            summaries: Vec::new(),
+        };
+        tx.send(crate::poller::Reply::Activity(Box::new(scan)))
+            .unwrap();
+        app.poll_background();
+        assert!(!app.activity_pending);
+        let act = &app.activity["a"];
+        assert!(act.working);
+        assert_eq!(act.last_active, Some(5000));
+        assert_eq!(act.summary.as_deref(), Some("did a thing"));
+        assert_eq!(app.transcript_mtime(&id), Some(Some(at)));
+        assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/a.jsonl"));
     }
 
     fn selected_name(app: &App) -> &str {
