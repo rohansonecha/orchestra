@@ -323,7 +323,7 @@ fn clean_title(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
     let t = line
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '*' | '#' | ' '))
-        .trim_end_matches(|c: char| matches!(c, '.' | ':' | ';' | '!' | '?'))
+        .trim_end_matches(['.', ':', ';', '!', '?'])
         .trim();
     if t.is_empty() {
         return None;

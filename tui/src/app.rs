@@ -266,6 +266,10 @@ pub(crate) enum InputMode {
     DocFocus,
 }
 
+/// A finished async preview load: session id, transcript path, transcript
+/// mtime, rendered lines.
+pub(crate) type PreviewLoad = (String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>);
+
 pub(crate) struct App {
     pub(crate) sessions: Vec<Session>,
     pub(crate) list_state: ListState,
@@ -367,8 +371,8 @@ pub(crate) struct App {
     /// after the chat until the thread holds more copies than that (see
     /// `rhs_pending_texts`).
     pub(crate) delivered: HashMap<String, Vec<(String, Instant, usize)>>,
-    pub(crate) preview_tx: std::sync::mpsc::Sender<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
-    pub(crate) preview_rx: std::sync::mpsc::Receiver<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
+    pub(crate) preview_tx: std::sync::mpsc::Sender<PreviewLoad>,
+    pub(crate) preview_rx: std::sync::mpsc::Receiver<PreviewLoad>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
     pub(crate) preview_scroll: usize,
     /// Inline reply buffer for the Kanban RHS panel.
@@ -1965,6 +1969,7 @@ impl App {
     /// 2. the board's document viewer is open: close it;
     /// 3. leave the reply box for the board's prompt (and the focus view
     ///    for the board).
+    ///
     /// A second Esc within 5 s of an interrupt skips step 1, since the
     /// agent's status lags the interrupt. Esc is the only key that closes
     /// the document viewer.
@@ -3832,11 +3837,11 @@ pub(crate) fn mark_highlights(ansi: &str) -> String {
                             }
                             i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
                         }
-                        c if c.parse::<u8>().is_ok_and(|n| (40..=47).contains(&n) || (100..=107).contains(&n)) => {
-                            if !bg {
-                                out.push(HL_ON);
-                                bg = true;
-                            }
+                        c if !bg
+                            && c.parse::<u8>().is_ok_and(|n| (40..=47).contains(&n) || (100..=107).contains(&n)) =>
+                        {
+                            out.push(HL_ON);
+                            bg = true;
                         }
                         _ => {}
                     }

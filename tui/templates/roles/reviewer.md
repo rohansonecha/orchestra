@@ -7,6 +7,8 @@
   following its template: issues R1, R2, … sorted by severity, each with where
   it fits in the goal, what is wrong, what triggers it and how likely, and the
   fix.
+- A formatter, linter or test failure is an issue, even if main already has
+  it.
 - In later rounds, answer each issue's thread and set its status to resolved,
   withdrawn, or keep it open.
 - Report only through the status line (line 1) of review.md:
