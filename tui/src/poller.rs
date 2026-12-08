@@ -19,7 +19,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use crate::app::{self, PaneState};
-use crate::db::{CleanupRow, Db, LeadRow, Member, TaskRecord};
+use crate::db::{BoardRead, CleanupRow, Db, TaskRecord};
 use crate::phases::Phases;
 use crate::session::{self, Backend, Session};
 use crate::switch;
@@ -102,12 +102,9 @@ pub struct RefreshScan {
     pub disk: Vec<Session>,
     /// Live sessions whose agent is ready (their marker exists).
     pub ready: HashSet<String>,
-    pub tasks: HashMap<String, TaskRecord>,
-    pub members: HashMap<String, Member>,
-    pub autopilot: HashSet<String>,
-    pub leads: Vec<LeadRow>,
-    pub projects: Vec<String>,
-    pub phases: Phases,
+    /// Tasks, members, projects and phases; None when the read failed
+    /// (SQLite busy or an I/O error), and the board keeps what it has.
+    pub board: Option<BoardRead>,
 }
 
 /// The panel's files to follow.
@@ -206,12 +203,7 @@ pub fn refresh(db: &Db, names: &[String]) -> RefreshScan {
         live,
         disk,
         ready,
-        tasks: db.load_tasks(),
-        members: db.load_members(),
-        autopilot: db.autopilot_tasks(),
-        leads: db.leads(),
-        projects: db.list_projects(),
-        phases: db.phases(),
+        board: db.read_board().ok(),
     }
 }
 
