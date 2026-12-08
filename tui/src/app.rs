@@ -1800,15 +1800,27 @@ impl App {
     /// Messages drawn after the chat's thread for session `idx`: pi/Codex's
     /// on-screen queue, replies still being delivered, then replies delivered
     /// in the last `DELIVERED_ECHO` (until the transcript shows them;
-    /// `add_queued` drops any already in the thread).
+    /// `add_queued` drops any already in the thread). A delivered reply is
+    /// dropped once any user line of the cached thread has its text, as
+    /// `add_queued` only checks the last 3.
     pub(crate) fn rhs_pending_texts(&self, idx: usize) -> Vec<String> {
         let name = &self.sessions[idx].name;
+        let in_thread: HashSet<String> = self
+            .preview_cache
+            .get(&self.sessions[idx].id)
+            .map(|(_, lines)| lines.iter().filter(|l| l.kind == kanban_view::PreviewKind::UserText).map(|l| flat(&l.text)).collect())
+            .unwrap_or_default();
         let queued = self.activity.get(name).map(|a| a.queued.clone()).unwrap_or_default();
         let sending = self.sending.get(name).map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()).unwrap_or_default();
         let delivered = self
             .delivered
             .get(name)
-            .map(|l| l.iter().filter(|(_, at)| at.elapsed() < DELIVERED_ECHO).map(|(t, _)| t.clone()).collect::<Vec<_>>())
+            .map(|l| {
+                l.iter()
+                    .filter(|(t, at)| at.elapsed() < DELIVERED_ECHO && !in_thread.contains(&flat(t)))
+                    .map(|(t, _)| t.clone())
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default();
         queued.into_iter().chain(sending).chain(delivered).collect()
     }
@@ -1866,6 +1878,10 @@ impl App {
             format!("Took back {} undelivered replies — edit and press Enter to send", taken.len())
         };
         self.mark_preview_stale(&sid);
+        // Up took the queue back: stop drawing it as queued while the reload runs.
+        if let Some((_, l)) = self.preview_cache.get_mut(&sid) {
+            l.retain(|l| l.kind != kanban_view::PreviewKind::Queued);
+        }
         self.activity_scanned = None;
     }
 
@@ -1875,6 +1891,10 @@ impl App {
         while let Ok(p) = self.pulled_rx.try_recv() {
             self.pulling = None;
             self.mark_preview_stale(&p.sid);
+            // Up took the queue back: stop drawing it as queued while the reload runs.
+            if let Some((_, l)) = self.preview_cache.get_mut(&p.sid) {
+                l.retain(|l| l.kind != kanban_view::PreviewKind::Queued);
+            }
             self.activity_scanned = None;
             if let Some(a) = self.activity.get_mut(&p.session) {
                 a.queued.clear();
@@ -4873,6 +4893,54 @@ mod tests {
         assert_eq!(list.len(), 1);
         list[0].1 = Instant::now() - DELIVERED_ECHO - std::time::Duration::from_secs(1);
         assert!(app.rhs_pending_texts(idx).is_empty());
+        // The load in flight at send time lands; the chat is still stale, so
+        // the next draw starts another load.
+        app.preview_tx
+            .send((sid.clone(), None, None, vec![PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() }]))
+            .unwrap();
+        app.finish_previews();
+        assert!(!app.preview_loading.contains(&sid));
+        app.preview_lines_for(idx);
+        assert!(app.preview_loading.contains(&sid));
+        assert!(!app.preview_stale.contains(&sid));
+    }
+
+    #[test]
+    fn delivered_reply_hidden_once_anywhere_in_thread() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let name = app.sessions[idx].name.clone();
+        let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
+        app.preview_cache.insert(sid, (None, vec![user("first"), user("second"), user("third"), user("fourth")]));
+        app.delivered.insert(name, vec![("first".into(), Instant::now())]);
+        assert!(app.rhs_pending_texts(idx).is_empty());
+    }
+
+    #[test]
+    fn taken_back_queue_not_drawn_as_queued() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
+        app.preview_cache.insert(
+            sid.clone(),
+            (
+                None,
+                vec![
+                    PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() },
+                    PreviewLine { kind: PreviewKind::Queued, text: "queued one".into() },
+                ],
+            ),
+        );
+        assert!(app.rhs_has_queued());
+        app.pulled_tx.send(PulledQueue { session: name, sid: sid.clone(), result: pulled(&["queued one"], None) }).unwrap();
+        app.poll_pulled();
+        assert!(!app.rhs_has_queued());
+        let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["earlier question"]);
     }
 
     #[test]
