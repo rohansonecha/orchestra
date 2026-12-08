@@ -33,6 +33,8 @@ check "status shows missing doc" "$("$BIN" task status $K)" "impl-plan.md  missi
 check "approve needs --said" "$("$BIN" task approve plan $K 2>&1 || true)" "--said"
 check "human move" "$("$BIN" task move implementation $K)" "from Plan to Implementation"
 check "human move recorded as approval" "$("$BIN" task status $K)" "moved by Rohan in the shell"
+check "move accepts --said" "$("$BIN" task move testing $K --said "go on")" "from Implementation to Testing"
+check "move back" "$("$BIN" task move implementation $K)" "from Testing to Implementation"
 check "feedback add" "$("$BIN" task feedback add $K --kind template --said "tables please" --proposal "templates use tables")" "Recorded feedback #1 (implementation, rohan)."
 check "feedback list" "$("$BIN" task feedback list)" "\"tables please\" → templates use tables"
 check "feedback list by phase" "$("$BIN" task feedback list --phase testing)" "No feedback yet."

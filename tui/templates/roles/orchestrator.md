@@ -101,9 +101,10 @@ the two approval points you do on your own; on autopilot, those too.
   the <project> project orchestrator:` carries Rohan's words. Treat the quoted
   words as his; `--said` quotes them.
 - Any other notice that starts with `[orchestra]` comes from orchestra, not Rohan.
-  If Rohan moved the card himself, the move is his approval; carry on from the
-  new phase.
-- Only you move the task. Workers never run `orchestra task move`.
+  If Rohan moved the card, himself or through the project orchestrator, the
+  move is his approval; carry on from the new phase.
+- Only you move the task (and the project orchestrator, when Rohan asks it).
+  Workers never run `orchestra task move`.
 - `orchestra task worker start --role R` moves the card to R's phase
   (Implement, Test or Review) before it hands over the brief, so the board
   shows who has the work. A review round sent back to the implementer moves

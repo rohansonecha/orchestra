@@ -169,13 +169,21 @@ pub fn is_member(caller: &Caller, task_id: &str) -> Result<(), String> {
     }
 }
 
-/// The message the orchestrator gets when Rohan moves its task himself.
-pub fn move_notice(from_label: &str, to_label: &str, caller: &Caller, orchestrator_tmux: Option<&str>) -> Option<(String, String)> {
+/// The message the orchestrator gets when Rohan moves its task, himself or
+/// through the project orchestrator.
+pub fn move_notice(from_label: &str, to_label: &str, caller: &Caller, said: Option<&str>, orchestrator_tmux: Option<&str>) -> Option<(String, String)> {
     match (caller, orchestrator_tmux) {
         (Caller::Human(_), Some(name)) => Some((
             name.to_string(),
             format!(
                 "[orchestra] Rohan moved this task from {from_label} to {to_label}. Run orchestra task status, then carry on from the {to_label} phase."
+            ),
+        )),
+        (Caller::Lead(p), Some(name)) => Some((
+            name.to_string(),
+            format!(
+                "[orchestra] Rohan, via the {p} project orchestrator: \"{}\". He moved this task from {from_label} to {to_label}. Run orchestra task status, then carry on from the {to_label} phase.",
+                said.unwrap_or("")
             ),
         )),
         _ => None,
@@ -187,13 +195,27 @@ pub fn move_notice(from_label: &str, to_label: &str, caller: &Caller, orchestrat
 /// gate the move passes (`Phases::gates`); a move Rohan makes counts as his
 /// approval.
 pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Result<Moved, String> {
+    move_task_said(db, task_id, to, caller, None)
+}
+
+/// `move_task` with Rohan's words. The project orchestrator may move a task
+/// of its project only with Rohan's quoted words (`said`); its move counts as
+/// his approval, like a card he moves himself.
+pub fn move_task_said(db: &mut Db, task_id: &str, to: &str, caller: &Caller, said: Option<&str>) -> Result<Moved, String> {
+    let said = said.map(str::trim).filter(|s| !s.is_empty());
     let task = db.task(task_id).ok_or_else(|| format!("no task {task_id}"))?;
     let phases = db.phases();
     let to = phases.get(to).ok_or_else(|| format!("unknown phase: {to}"))?;
     if to.key == task.phase {
         return Err(format!("the task is already in {}", to.label));
     }
-    may_drive(caller, task_id)?;
+    match caller {
+        Caller::Lead(_) if said.is_none() => {
+            return Err("a project orchestrator moves a card only when Rohan asks: pass --said \"<his words, quoted exactly>\"".into())
+        }
+        Caller::Lead(_) => {}
+        other => may_drive(other, task_id)?,
+    }
     let gates = phases.gates(&task.phase, &to.key);
     let mut approvals = Vec::new();
     if *caller == Caller::Member(Role::Orchestrator) {
@@ -223,10 +245,18 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
     for a in approvals {
         let _ = db.use_approval(a.id);
     }
-    if let Caller::Human(src) = caller {
-        for g in &gates {
-            let _ = db.record_approval(task_id, g.as_str(), &format!("moved by Rohan in the {src}"), true);
+    match caller {
+        Caller::Human(src) => {
+            for g in &gates {
+                let _ = db.record_approval(task_id, g.as_str(), &format!("moved by Rohan in the {src}"), true);
+            }
         }
+        Caller::Lead(p) => {
+            for g in &gates {
+                let _ = db.record_approval(task_id, g.as_str(), &format!("\"{}\" (moved by the {p} project orchestrator)", said.unwrap_or("")), true);
+            }
+        }
+        _ => {}
     }
     let stopped = crate::cleanup::after_move(db, task_id, &to.key);
     let mut note = None;
@@ -243,8 +273,8 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
         }
     }
     let from_label = phases.label(&task.phase).to_string();
-    let notice = move_notice(&from_label, &to.label, caller, orch.as_ref().map(|s| s.name.as_str()));
-    let lead_notice = if phases.is_last(&to.key) {
+    let notice = move_notice(&from_label, &to.label, caller, said, orch.as_ref().map(|s| s.name.as_str()));
+    let lead_notice = if phases.is_last(&to.key) && !matches!(caller, Caller::Lead(_)) {
         crate::lead::session(db, &task.project).map(|l| (l.name, crate::lead::done_text(&title)))
     } else {
         None
@@ -592,7 +622,8 @@ Drive the Kanban task this session belongs to (or --task).
 
   status                              phase, sessions and roles, documents, approvals
   list                                every task, one line each
-  move <phase>                        a phase key, label or alias (orchestra phase list)
+  move <phase> [--said <text>]        a phase key, label or alias (orchestra phase list);
+                                      the project orchestrator must pass --said quoting Rohan
   approve <plan|merge> --said <text>  record Rohan's approval in his words
   mode [loop|autopilot] [--said <text>]
                                       show or set the task's mode; autopilot from
@@ -618,8 +649,8 @@ Drive the Kanban task this session belongs to (or --task).
 pub enum Cmd {
     Status,
     List,
-    /// Phase key.
-    Move(String),
+    /// Phase key, and Rohan's words when the project orchestrator moves the card.
+    Move { to: String, said: Option<String> },
     Approve { point: ApprovalPoint, said: String },
     /// Show (None) or set the task's mode.
     Mode { mode: Option<Mode>, said: Option<String> },
@@ -678,7 +709,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
         [] => return Err(USAGE.into()),
         ["status"] => Cmd::Status,
         ["list"] => Cmd::List,
-        ["move", p] => Cmd::Move(find(p)?),
+        ["move", p] => Cmd::Move { to: find(p)?, said: flags.get("--said").cloned() },
         ["move"] => return Err("move needs a phase".into()),
         ["approve", p] => {
             let point = ApprovalPoint::parse(p).ok_or_else(|| format!("unknown approval point: {p}; use plan or merge"))?;
@@ -812,8 +843,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let who = caller(&db, &task.id);
     match cmd {
         Cmd::Status => print!("{}", status_text(&db, &task)),
-        Cmd::Move(to) => {
-            let m = move_task(&mut db, &task.id, &to, &who)?;
+        Cmd::Move { to, said } => {
+            let m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
             println!("Moved \"{}\" from {} to {}.", m.title, m.from_label, m.to_label);
             if !m.stopped.is_empty() {
                 println!("Stopped finished agents: {}.", m.stopped.join(", "));
@@ -1025,12 +1056,12 @@ mod tests {
     }
 
     #[test]
-    fn lead_can_set_mode_but_not_drive() {
+    fn lead_can_set_mode_and_move_only_with_said() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");
         let lead = Caller::Lead("default".into());
         let e = move_task(&mut db, &id, "investigate", &lead).unwrap_err();
-        assert!(e.contains("does not drive tasks"), "{e}");
+        assert!(e.contains("only when Rohan asks"), "{e}");
         assert!(may_drive(&lead, &id).is_err());
         assert!(is_member(&lead, &id).is_ok());
         assert!(set_mode(&db, &id, Mode::Autopilot, None, &lead).unwrap_err().contains("--said"));
@@ -1038,6 +1069,57 @@ mod tests {
         assert_eq!(db.task_mode(&id).said, "run it yourself");
         set_mode(&db, &id, Mode::Loop, None, &lead).unwrap();
         assert_eq!(db.task_mode(&id).said, "the default project orchestrator went back to the loop");
+    }
+
+    #[test]
+    fn lead_move_needs_said() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "review");
+        let lead = Caller::Lead("default".into());
+        for said in [None, Some("  ")] {
+            let e = move_task_said(&mut db, &id, "done", &lead, said).unwrap_err();
+            assert!(e.contains("only when Rohan asks"), "{e}");
+        }
+        assert_eq!(db.task(&id).unwrap().phase, "review");
+        assert!(db.approvals_for(&id).is_empty());
+    }
+
+    #[test]
+    fn lead_move_with_said_passes_gates_as_rohan() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let lead = Caller::Lead("default".into());
+        move_task_said(&mut db, &id, "implementation", &lead, Some("move it on")).unwrap();
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].point, "plan");
+        assert_eq!(a[0].said, "\"move it on\" (moved by the default project orchestrator)");
+        assert!(a[0].used_at.is_some());
+        move_task_said(&mut db, &id, "review", &lead, Some("review it")).unwrap();
+        assert_eq!(db.approvals_for(&id).len(), 1);
+        db.set_lead("default", "no-such-session", "/r").unwrap();
+        let m = move_task_said(&mut db, &id, "done", &lead, Some("close it, it's stale")).unwrap();
+        assert_eq!(db.task(&id).unwrap().phase, "done");
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert_eq!(a[1].point, "merge");
+        assert!(m.lead_notice.is_none());
+    }
+
+    #[test]
+    fn lead_cannot_approve_or_start_workers() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let e = may_drive(&Caller::Lead("default".into()), &id).unwrap_err();
+        assert!(e.contains("does not drive tasks"), "{e}");
+    }
+
+    #[test]
+    fn other_projects_lead_is_an_outsider_for_moves() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "review");
+        let e = move_task_said(&mut db, &id, "done", &Caller::Outsider, Some("x")).unwrap_err();
+        assert!(e.contains("not part of task"), "{e}");
     }
 
     #[test]
@@ -1089,12 +1171,16 @@ mod tests {
     }
 
     #[test]
-    fn notice_only_for_human() {
-        let n = move_notice("Plan", "Implementation", &Caller::Human("TUI"), Some("orch-1")).unwrap();
+    fn notice_for_rohan_and_the_lead() {
+        let n = move_notice("Plan", "Implementation", &Caller::Human("TUI"), None, Some("orch-1")).unwrap();
         assert_eq!(n.0, "orch-1");
         assert!(n.1.starts_with("[orchestra] Rohan moved this task from Plan to Implementation"), "{}", n.1);
-        assert!(move_notice("Plan", "Implementation", &Caller::Member(Role::Orchestrator), Some("orch-1")).is_none());
-        assert!(move_notice("Plan", "Implementation", &Caller::Human("TUI"), None).is_none());
+        assert!(move_notice("Plan", "Implementation", &Caller::Member(Role::Orchestrator), None, Some("orch-1")).is_none());
+        assert!(move_notice("Plan", "Implementation", &Caller::Human("TUI"), None, None).is_none());
+        let n = move_notice("Review", "Done", &Caller::Lead("gpu".into()), Some("close it"), Some("orch-1")).unwrap();
+        assert_eq!(n.0, "orch-1");
+        assert!(n.1.starts_with("[orchestra] Rohan, via the gpu project orchestrator: \"close it\". He moved this task from Review to Done."), "{}", n.1);
+        assert!(move_notice("Review", "Done", &Caller::Outsider, Some("x"), Some("orch-1")).is_none());
     }
 
     #[test]
@@ -1153,7 +1239,11 @@ mod tests {
 
     #[test]
     fn parse_cli_commands() {
-        assert!(matches!(parse_cli(&args(&["move", "impl"]), &seed()).unwrap().0, Cmd::Move(k) if k == "implementation"));
+        assert!(matches!(parse_cli(&args(&["move", "impl"]), &seed()).unwrap().0, Cmd::Move { to: k, said: None } if k == "implementation"));
+        assert!(matches!(
+            parse_cli(&args(&["move", "done", "--said", "close it"]), &seed()).unwrap().0,
+            Cmd::Move { to, said: Some(s) } if to == "done" && s == "close it"
+        ));
         let (c, k) = parse_cli(&args(&["status", "--task", "abc12345"]), &seed()).unwrap();
         assert!(matches!(c, Cmd::Status));
         assert_eq!(k.as_deref(), Some("abc12345"));
@@ -1224,7 +1314,7 @@ mod tests {
         p.label = "Build".into();
         db.update_phase(&p).unwrap();
         let (cmd, _) = parse_cli(&args(&["move", "build"]), &db.phases()).unwrap();
-        assert!(matches!(&cmd, Cmd::Move(k) if k == "implementation"), "{cmd:?}");
+        assert!(matches!(&cmd, Cmd::Move { to: k, .. } if k == "implementation"), "{cmd:?}");
         let id = task_in(&mut db, "plan");
         let m = move_task(&mut db, &id, "implementation", &Caller::Human("shell")).unwrap();
         assert_eq!((m.from_label.as_str(), m.to_label.as_str()), ("Plan", "Build"));
