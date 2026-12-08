@@ -1799,14 +1799,36 @@ impl App {
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
     }
 
-    /// Messages drawn after the chat's thread for session `idx`: pi/Codex's
-    /// on-screen queue, replies still being delivered, then replies delivered
-    /// in the last `DELIVERED_ECHO` (until the transcript shows them;
-    /// `add_queued` drops any already in the thread). A delivered reply is
-    /// dropped once the cached thread holds more user lines with its text
-    /// than it did at delivery, so a repeated "yes" still shows, and several
-    /// quick replies are not checked against only the last 3 user lines.
-    pub(crate) fn rhs_pending_texts(&self, idx: usize) -> Vec<String> {
+    /// The chat's lines for session `idx`: the cached thread, then the
+    /// messages not in it yet, drawn as queued (see `rhs_pending_texts`).
+    /// Queued and sending texts go through `add_queued`, which skips any
+    /// among the last 3 user lines (a reply can be in the thread while still
+    /// listed in `sending`). Delivered texts are already filtered by count,
+    /// so a repeated "yes" is drawn even when the last user line is "yes".
+    pub(crate) fn rhs_chat_lines(&mut self, idx: usize) -> Vec<PreviewLine> {
+        let mut lines = self.preview_lines_for(idx);
+        if self.status_of(&self.sessions[idx]) == agent_view::Status::Ready {
+            if let Some(pr) = self.pane_reply.as_ref().filter(|p| p.session == self.sessions[idx].name && p.seen >= 2) {
+                kanban_view::add_pane_reply(&mut lines, &pr.prompt, &pr.reply);
+            }
+        }
+        let (pending, delivered) = self.rhs_pending_texts(idx);
+        kanban_view::add_queued(&mut lines, pending);
+        for t in delivered {
+            if !lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued && flat(&l.text) == flat(&t)) {
+                lines.push(PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t });
+            }
+        }
+        lines
+    }
+
+    /// Messages drawn after the chat's thread for session `idx`, as two
+    /// lists. First: pi/Codex's on-screen queue, then replies still being
+    /// delivered. Second: replies delivered in the last `DELIVERED_ECHO`,
+    /// until the cached thread holds more user lines with their text than it
+    /// did at delivery (so a repeated "yes" still shows, and several quick
+    /// replies are not checked against only the last 3 user lines).
+    pub(crate) fn rhs_pending_texts(&self, idx: usize) -> (Vec<String>, Vec<String>) {
         let name = &self.sessions[idx].name;
         let sid = &self.sessions[idx].id;
         let queued = self.activity.get(name).map(|a| a.queued.clone()).unwrap_or_default();
@@ -1821,7 +1843,7 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        queued.into_iter().chain(sending).chain(delivered).collect()
+        (queued.into_iter().chain(sending).collect(), delivered)
     }
 
     /// How many user lines of session `sid`'s cached thread have `text`
@@ -4896,12 +4918,12 @@ mod tests {
         let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
         assert_eq!(texts, vec!["earlier question", "earlier answer"]);
         assert!(app.preview_stale.contains(&sid));
-        assert_eq!(app.rhs_pending_texts(idx), vec!["new message".to_string()]);
+        assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["new message"]);
         assert!(!app.rhs_has_queued());
         let list = app.delivered.get_mut(&name).unwrap();
         assert_eq!(list.len(), 1);
         list[0].1 = Instant::now() - DELIVERED_ECHO - std::time::Duration::from_secs(1);
-        assert!(app.rhs_pending_texts(idx).is_empty());
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
         // The load in flight at send time lands; the chat is still stale, so
         // the next draw starts another load.
         app.preview_tx
@@ -4925,7 +4947,7 @@ mod tests {
         let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
         app.preview_cache.insert(sid, (None, vec![user("first"), user("second"), user("third"), user("fourth")]));
         app.delivered.insert(name, vec![("first".into(), Instant::now(), 0)]);
-        assert!(app.rhs_pending_texts(idx).is_empty());
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
     }
 
     #[test]
@@ -4938,14 +4960,21 @@ mod tests {
         let name = app.sessions[idx].name.clone();
         let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
         let answer = PreviewLine { kind: PreviewKind::AssistantText, text: "done".into() };
+        // Approving twice in a row: "yes" is the last user line.
         app.preview_cache.insert(sid.clone(), (None, vec![user("yes"), answer.clone()]));
+        app.preview_loading.insert(sid.clone());
         app.sent_tx
             .send(SentReply { session: name.clone(), sid: sid.clone(), title: "a".into(), text: "yes".into(), result: Ok(()) })
             .unwrap();
         app.poll_sent();
-        assert_eq!(app.rhs_pending_texts(idx), vec!["yes".to_string()]);
+        assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["yes"]);
         app.preview_cache.insert(sid, (None, vec![user("yes"), answer, user("yes")]));
-        assert!(app.rhs_pending_texts(idx).is_empty());
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
+    }
+
+    /// Texts of the lines drawn as queued.
+    fn queued_texts(lines: &[PreviewLine]) -> Vec<String> {
+        lines.iter().filter(|l| l.kind == kanban_view::PreviewKind::Queued).map(|l| l.text.clone()).collect()
     }
 
     #[test]
