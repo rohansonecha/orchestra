@@ -32,10 +32,10 @@ use crate::spawn;
 use crate::switch;
 use crate::worktree;
 
-/// Shown when the document viewer is asked for on a task with none yet.
 /// How long a delivered reply stays drawn while the transcript catches up.
 const DELIVERED_ECHO: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Shown when the document viewer is asked for on a task with none yet.
 const NO_DOCS_YET: &str = "This task has no documents yet: plan.md and test-plan.md are written in Plan";
 
 /// What a task's panel shows: the chat of one of its agents, and, when
