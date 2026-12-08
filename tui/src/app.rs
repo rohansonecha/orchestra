@@ -4046,7 +4046,10 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
 
 /// Joins the screen lines Claude Code wrapped at the pane width back into
 /// paragraphs. Blank lines, list items, headings, table rows, box drawing
-/// and code fences keep their own lines.
+/// and code fences keep their own lines. A line joins the one above only at
+/// the paragraph's own indent (after the marker for a list item). Code
+/// blocks, which the pane draws indented and without fences, are never
+/// joined.
 fn unwrap_pane_text(lines: &[&str]) -> String {
     let starts_block = |l: &str| {
         let t = l.trim_start();
@@ -4059,17 +4062,34 @@ fn unwrap_pane_text(lines: &[&str]) -> String {
             || (digits > 0 && t[digits..].starts_with(". "))
             || t.chars().next().is_some_and(|c| ('\u{2500}'..='\u{257f}').contains(&c))
     };
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    // Where a wrapped continuation of `l` would start.
+    let text_indent = |l: &str| {
+        let t = l.trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        let marker = if t.starts_with("- ") || t.starts_with("* ") {
+            2
+        } else if digits > 0 && t[digits..].starts_with(". ") {
+            digits + 2
+        } else {
+            0
+        };
+        // An indented line that is not a list item is code: nothing joins it.
+        (marker > 0 || indent(l) == 0).then_some(indent(l) + marker)
+    };
     let mut out: Vec<String> = Vec::new();
     let mut fence = false;
-    let mut joinable = false;
+    // The indent a line needs to join the paragraph above; None if it can't.
+    let mut join_at: Option<usize> = None;
     for &l in lines {
         if l.trim_start().starts_with("```") {
             fence = !fence;
             out.push(l.to_string());
-            joinable = false;
-        } else if fence || l.is_empty() || starts_block(l) || !joinable {
+            join_at = None;
+        } else if fence || l.is_empty() || starts_block(l) || join_at != Some(indent(l)) {
             out.push(l.to_string());
-            joinable = !fence && !l.is_empty() && !l.trim_start().starts_with('|') && !l.trim_start().starts_with('#');
+            let t = l.trim_start();
+            join_at = (!fence && !l.is_empty() && !t.starts_with('|') && !t.starts_with('#')).then(|| text_indent(l)).flatten();
         } else if let Some(last) = out.last_mut() {
             last.push(' ');
             last.push_str(l.trim_start());
@@ -4271,6 +4291,13 @@ mod tests {
         let text = "❯ q\n\n● The first line of a long paragraph that      \n  wraps at the pane width.      \n\n  Steps:   \n  - one   \n  - two\n  1. three\n\n────────\n❯ \n────────\n";
         let (_, reply) = pane_last_reply(text).unwrap();
         assert_eq!(reply, "The first line of a long paragraph that wraps at the pane width.\n\nSteps:\n- one\n- two\n1. three");
+    }
+
+    #[test]
+    fn pane_last_reply_keeps_code_block_lines() {
+        let text = "❯ q\n\n● Run these:\n\n    cd x\n    cargo test\n\n  - a list item that wraps\n    onto a second line\n\n────────\n❯ \n────────\n";
+        let (_, reply) = pane_last_reply(text).unwrap();
+        assert_eq!(reply, "Run these:\n\n  cd x\n  cargo test\n\n- a list item that wraps onto a second line");
     }
 
     fn session(name: &str, state: SessionState) -> Session {
