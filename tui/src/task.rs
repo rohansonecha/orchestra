@@ -215,9 +215,11 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
     move_task_said(db, task_id, to, caller, None)
 }
 
-/// `move_task` with Rohan's words. A project orchestrator may move any task
-/// only with Rohan's quoted words (`said`); its move counts as his approval,
-/// like a card he moves himself.
+/// `move_task` with Rohan's words (`said`). A project orchestrator may move
+/// any task only with them. When the task's orchestrator or a project
+/// orchestrator passes them, the move carries out Rohan's request: it records
+/// his words as the approval for every gate it passes, like a card he moves
+/// himself, so no separate `orchestra task approve` is needed.
 pub fn move_task_said(
     db: &mut Db,
     task_id: &str,
@@ -245,7 +247,7 @@ pub fn move_task_said(
     }
     let gates = phases.gates(&task.phase, &to.key);
     let mut approvals = Vec::new();
-    if *caller == Caller::Member(Role::Orchestrator) {
+    if *caller == Caller::Member(Role::Orchestrator) && said.is_none() {
         // On autopilot the orchestrator passes the approval points itself;
         // the approval row records that, and the words that set autopilot.
         let mode = db.task_mode(task_id);
@@ -259,8 +261,8 @@ pub fn move_task_said(
         }
         for g in &gates {
             let a = db.unused_approval(task_id, g.as_str()).ok_or_else(|| match g {
-                ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\"".to_string(),
-                ApprovalPoint::Merge => "Rohan has not approved the merge. Ask him at approval point (b), then run: orchestra task approve merge --said \"<his words>\"".to_string(),
+                ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, quoted exactly>\"".to_string(),
+                ApprovalPoint::Merge => "Rohan has not approved the merge. Ask him at approval point (b), then run: orchestra task approve merge --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, quoted exactly>\"".to_string(),
             })?;
             approvals.push(a);
         }
@@ -306,6 +308,18 @@ pub fn move_task_said(
                     ),
                     true,
                 );
+            }
+        }
+        Caller::Member(Role::Orchestrator) => {
+            if let Some(s) = said {
+                for g in &gates {
+                    let _ = db.record_approval(
+                        task_id,
+                        g.as_str(),
+                        &format!("\"{s}\" (moved by the orchestrator)"),
+                        true,
+                    );
+                }
             }
         }
         _ => {}
@@ -774,7 +788,9 @@ Drive the Kanban task this session belongs to (or --task).
   status                              phase, sessions and roles, documents, approvals
   list                                every task, one line each
   move <phase> [--said <text>]        a phase key, label or alias (orchestra phase list);
-                                      the project orchestrator must pass --said quoting Rohan
+                                      when Rohan asked for the move, --said quotes him and
+                                      counts as his approval for every gate it passes;
+                                      the project orchestrator must pass --said
   approve <plan|merge> --said <text>  record Rohan's approval in his words
   mode [loop|autopilot] [--said <text>]
                                       show or set the task's mode; autopilot from
@@ -1324,6 +1340,56 @@ mod tests {
         move_task(&mut db, &id, "done", &orch).unwrap();
         assert_eq!(db.task(&id).unwrap().phase, "done");
         assert!(db.unused_approval(&id, "merge").is_none());
+    }
+
+    #[test]
+    fn orchestrator_move_with_said_counts_as_rohans_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "investigate");
+        let orch = Caller::Member(Role::Orchestrator);
+        // Without his words the gate holds, and a blank --said is none.
+        for said in [None, Some("  ")] {
+            let e = move_task_said(&mut db, &id, "done", &orch, said).unwrap_err();
+            assert!(e.contains("approval point (b)"), "{e}");
+            assert!(e.contains("orchestra task move <phase> --said"), "{e}");
+        }
+        assert_eq!(db.task(&id).unwrap().phase, "investigate");
+        assert!(db.approvals_for(&id).is_empty());
+        let m =
+            move_task_said(&mut db, &id, "done", &orch, Some("move this task to done")).unwrap();
+        assert_eq!(db.task(&id).unwrap().phase, "done");
+        assert!(m.notice.is_none());
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert_eq!(a[0].point, "merge");
+        assert_eq!(
+            a[0].said,
+            "\"move this task to done\" (moved by the orchestrator)"
+        );
+        assert!(a[0].used_at.is_some());
+        // The plan gate too.
+        move_task_said(&mut db, &id, "plan", &orch, None).unwrap();
+        move_task_said(&mut db, &id, "testing", &orch, Some("skip to test")).unwrap();
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 2, "{a:?}");
+        assert_eq!(a[1].point, "plan");
+        assert_eq!(a[1].said, "\"skip to test\" (moved by the orchestrator)");
+    }
+
+    #[test]
+    fn workers_cannot_move_even_with_said() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "review");
+        let e = move_task_said(
+            &mut db,
+            &id,
+            "done",
+            &Caller::Member(Role::Implementer),
+            Some("move it"),
+        )
+        .unwrap_err();
+        assert!(e.contains("only the orchestrator"), "{e}");
+        assert!(db.approvals_for(&id).is_empty());
     }
 
     #[test]
