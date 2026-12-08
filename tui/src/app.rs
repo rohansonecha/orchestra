@@ -1287,11 +1287,20 @@ impl App {
 
     /// Switch the panel's task between in the loop and autopilot (the
     /// mode chip), and tell its orchestrator.
+    /// The chip shows the new mode on the next frame: the in-memory set
+    /// changes first, then the DB write; a failed write puts the old mode
+    /// back and says why in the bar.
     pub(crate) fn toggle_mode(&mut self) {
-        let Some(t) = self.rhs_task_id() else { return };
-        let to = if self.autopilot.contains(&t) {
+        let Some(t) = self.rhs_task_id() else {
+            self.status_message = "Mode not changed: the panel shows no task".into();
+            return;
+        };
+        let was_autopilot = self.autopilot.contains(&t);
+        let to = if was_autopilot {
+            self.autopilot.remove(&t);
             crate::db::Mode::Loop
         } else {
+            self.autopilot.insert(t.clone());
             crate::db::Mode::Autopilot
         };
         match crate::task::set_mode(&self.db, &t, to, None, &crate::task::Caller::Human("TUI")) {
@@ -1302,10 +1311,17 @@ impl App {
                         crate::task::send_notice(&n);
                     });
                 }
+                self.reload_tasks();
             }
-            Err(e) => self.status_message = e,
+            Err(e) => {
+                if was_autopilot {
+                    self.autopilot.insert(t);
+                } else {
+                    self.autopilot.remove(&t);
+                }
+                self.status_message = format!("Mode not changed: {e}");
+            }
         }
-        self.reload_tasks();
     }
 
     /// The chat pane's × button: in the focus view, back to the board;
@@ -6502,6 +6518,96 @@ mod tests {
         assert_eq!(autopilot_prefix("  !fix"), ("fix", true));
         assert_eq!(autopilot_prefix("fix it!"), ("fix it!", false));
         assert_eq!(autopilot_prefix("!"), ("!", false));
+    }
+
+    /// Draw the whole TUI and return each row of the screen as text.
+    fn draw_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::render::ui(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect()
+    }
+
+    /// Screen column and row where `text` is drawn.
+    fn find_text(rows: &[String], text: &str) -> Option<(u16, u16)> {
+        rows.iter().enumerate().find_map(|(y, line)| {
+            line.find(text)
+                .map(|i| (line[..i].chars().count() as u16, y as u16))
+        })
+    }
+
+    #[test]
+    fn clicking_the_drawn_mode_chip_switches_it_on_the_next_frame() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let click = |app: &mut App, (x, y): (u16, u16)| {
+            crate::keys::handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+        };
+        // Board and focus view, with and without the plan document open,
+        // at narrow and wide terminals.
+        for (doc, focus) in [(false, false), (true, false), (false, true), (true, true)] {
+            for w in [100u16, 160, 250] {
+                let (mut app, _) = task_with_workers();
+                if doc {
+                    app.open_doc();
+                }
+                if focus {
+                    app.open_focus();
+                }
+                let t = app.rhs_task_id().unwrap();
+                let case = format!("doc={doc} focus={focus} w={w}");
+                let rows = draw_rows(&mut app, w, 40);
+                let at = find_text(&rows, "in the loop").unwrap_or_else(|| panic!("{case}"));
+                click(&mut app, at);
+                assert_eq!(
+                    app.db.task_mode(&t).mode,
+                    crate::db::Mode::Autopilot,
+                    "{case}"
+                );
+                let rows = draw_rows(&mut app, w, 40);
+                let at = find_text(&rows, "autopilot").unwrap_or_else(|| panic!("{case}"));
+                assert!(find_text(&rows, "in the loop").is_none(), "{case}");
+                click(&mut app, at);
+                assert_eq!(app.db.task_mode(&t).mode, crate::db::Mode::Loop, "{case}");
+                let rows = draw_rows(&mut app, w, 40);
+                assert!(find_text(&rows, "in the loop").is_some(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_mode_switch_says_so_and_keeps_the_mode() {
+        let (mut app, _) = task_with_workers();
+        let t = app.rhs_task_id().unwrap();
+        app.db.break_task_modes_for_test();
+        app.toggle_mode();
+        assert!(!app.autopilot.contains(&t));
+        assert!(
+            app.status_message
+                .starts_with("Mode not changed: task DB write failed"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn the_mode_chip_with_no_task_says_so() {
+        let (mut app, _) = board_app();
+        app.kanban_phase = "implementation".into();
+        app.toggle_mode();
+        assert_eq!(
+            app.status_message,
+            "Mode not changed: the panel shows no task"
+        );
     }
 
     #[test]

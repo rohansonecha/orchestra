@@ -402,6 +402,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 if let Event::Mouse(mouse) = ev {
                     handle_mouse(&mut app, mouse);
+                    // Show what a click did now: mouse capture also reports
+                    // pointer motion, which would keep this batch going.
+                    if matches!(mouse.kind, event::MouseEventKind::Down(_)) {
+                        break;
+                    }
                 }
                 if let Event::Key(key) = ev {
                     health::key(format!("{:?} {:?} {:?}", key.code, key.modifiers, key.kind));
