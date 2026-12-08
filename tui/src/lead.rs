@@ -217,9 +217,79 @@ pub fn notice_text(title: &str, task_id: &str, phase_label: &str, text: &str) ->
 /// (None) typed by Rohan in his shell.
 pub fn relay_text(project: Option<&str>, text: &str) -> String {
     match project {
-        Some(p) => format!("[orchestra] Rohan, via the {p} project orchestrator: \"{text}\""),
+        Some(p) => format!(
+            "[orchestra] Rohan, via the {p} project orchestrator: \"{text}\" \
+             (Answer with orchestra project notify \"<your answer>\": Rohan reads \
+             the project orchestrator, not this session.)"
+        ),
         None => format!("[orchestra] Rohan: \"{text}\""),
     }
+}
+
+/// The marker a relayed `orchestra project tell` leaves in the task's
+/// directory until the task's orchestrator answers with `orchestra project
+/// notify`. It holds the tell's unix time; `orchestra watch` forwards the
+/// orchestrator's last message when the answer never comes.
+pub fn reply_owed_path(task_id: &str) -> PathBuf {
+    crate::paths::task_dir(task_id).join("reply-owed")
+}
+
+pub fn set_reply_owed(task_id: &str, now: u64) {
+    let p = reply_owed_path(task_id);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(p, now.to_string());
+}
+
+pub fn clear_reply_owed(task_id: &str) {
+    let _ = std::fs::remove_file(reply_owed_path(task_id));
+}
+
+/// When the reply owed by `task_id` was asked for, if one is owed.
+pub fn reply_owed_since(task_id: &str) -> Option<u64> {
+    std::fs::read_to_string(reply_owed_path(task_id))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Longest quote of a task orchestrator's last message in
+/// `unanswered_text`.
+const QUOTE_CHARS: usize = 1500;
+
+/// What the lead is told when a task's orchestrator went quiet after a
+/// relayed tell without `orchestra project notify`: its last message, on
+/// one line (a newline typed into a session would send it early).
+pub fn unanswered_text(
+    title: &str,
+    task_id: &str,
+    phase_label: &str,
+    asking: bool,
+    last: Option<&str>,
+) -> String {
+    let state = if asking {
+        "is waiting for an answer in its session"
+    } else {
+        "stopped working"
+    };
+    let head = format!(
+        "[orchestra] {title} ({}, {phase_label}) {state} without answering your \
+         message with orchestra project notify.",
+        short(task_id)
+    );
+    let Some(last) = last else {
+        return format!("{head} It has no last message to quote.");
+    };
+    let flat = last.split_whitespace().collect::<Vec<_>>().join(" ");
+    let quote: String = if flat.chars().count() > QUOTE_CHARS {
+        let cut: String = flat.chars().take(QUOTE_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        flat
+    };
+    format!("{head} Its last message: \"{quote}\"")
 }
 
 /// What the lead is told when a task of its project reaches the last phase.
@@ -280,7 +350,7 @@ pub(crate) fn needs_rohan_in(
     !matches!((approved, written), (Some(a), Some(w)) if *a >= w)
 }
 
-fn task_title(db: &Db, task: &TaskRecord) -> String {
+pub(crate) fn task_title(db: &Db, task: &TaskRecord) -> String {
     db.orchestrator_of(&task.id)
         .and_then(|id| spawn::find_session(&id))
         .map(|s| s.display_title())
@@ -647,6 +717,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .as_ref()
                 .and_then(|s| db.task_for_session(&s.id))
                 .ok_or("notify runs inside a task's session")?;
+            clear_reply_owed(&t.id);
             let p = t.project.clone();
             let phases = db.phases();
             let msg = notice_text(&task_title(&db, &t), &t.id, phases.label(&t.phase), &text);
@@ -669,6 +740,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 session::resume(&mut orch)?;
             }
             commands::send_to_session(&orch.name, &relay_text(via.as_deref(), &text))?;
+            if via.is_some() {
+                set_reply_owed(&t.id, session::unix_now());
+            }
             println!("Told the orchestrator of \"{}\".", orch.display_title());
         }
         Cmd::Repo { dir, project } => {
@@ -785,7 +859,9 @@ mod tests {
         );
         assert_eq!(
             relay_text(Some("orchestra"), "approve the plan"),
-            "[orchestra] Rohan, via the orchestra project orchestrator: \"approve the plan\""
+            "[orchestra] Rohan, via the orchestra project orchestrator: \"approve the plan\" \
+             (Answer with orchestra project notify \"<your answer>\": Rohan reads \
+             the project orchestrator, not this session.)"
         );
         assert_eq!(
             relay_text(None, "approve the plan"),
@@ -795,6 +871,28 @@ mod tests {
             done_text("Dark theme"),
             "[orchestra] Dark theme reached Done."
         );
+    }
+
+    #[test]
+    fn unanswered_quotes_the_last_message_on_one_line() {
+        let t = unanswered_text(
+            "TPUs",
+            "0123456789",
+            "Investigate",
+            false,
+            Some("a\n\nb  c"),
+        );
+        assert_eq!(
+            t,
+            "[orchestra] TPUs (01234567, Investigate) stopped working without answering \
+             your message with orchestra project notify. Its last message: \"a b c\""
+        );
+        let asking = unanswered_text("T", "0123456789", "Plan", true, None);
+        assert!(asking.contains("is waiting for an answer in its session"));
+        assert!(asking.ends_with("It has no last message to quote."));
+        let long = unanswered_text("T", "0123456789", "Plan", false, Some(&"x".repeat(2000)));
+        assert!(long.ends_with("…\""));
+        assert!(!long.contains(&"x".repeat(QUOTE_CHARS + 1)));
     }
 
     #[test]
@@ -811,10 +909,9 @@ mod tests {
         assert!(tell_via(&db, Some("o1"))
             .unwrap_err()
             .contains("only Rohan or a project orchestrator"));
-        assert_eq!(
-            relay_text(Some("gpu"), "hi"),
-            "[orchestra] Rohan, via the gpu project orchestrator: \"hi\""
-        );
+        assert!(relay_text(Some("gpu"), "hi").starts_with(
+            "[orchestra] Rohan, via the gpu project orchestrator: \"hi\" (Answer with"
+        ));
     }
 
     #[test]

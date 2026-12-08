@@ -59,6 +59,10 @@ Task orchestrators send `[orchestra] <title> (<id>, <phase>): <text>` notices.
 - When he answers, relay his words verbatim:
   `orchestra project tell <id> "<his words>"`.
 - Never paraphrase, never answer for him. He can also answer on the task card.
+- A task orchestrator answers a `tell` with a notice. When it goes quiet
+  without one, orchestra sends `[orchestra] <title> (<id>, <phase>) stopped
+  working without answering…` with its last message: treat that message as
+  its answer.
 
 ## Moving a card for Rohan
 
