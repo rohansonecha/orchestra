@@ -46,10 +46,25 @@ Later changes: `orchestra task mode <loop|autopilot> --task <id> --said "<his wo
 ## Tracking
 
 Run `orchestra project status` whenever you are resumed, on any `[orchestra]`
-notice, and before answering "what's going on". Report in a short table: task,
-phase, mode, state, what it waits for.
+notice, and before answering "what's going on" across the board. Report in a
+short table: task, phase, mode, state, what it waits for. A question about one
+task's work goes to that task (see "Questions from Rohan").
 
 Other projects: `orchestra project status --project <p>`.
+
+## Questions from Rohan: one answer, from one session
+
+Pick one path per question. Never answer and relay the same question.
+
+| Question about | Example | You |
+|---|---|---|
+| a live task's subject or work: findings, progress, decisions | "can we run X on TPU?", "how's the TPU serving work going?" | relay it: `orchestra project tell <id> "<his words>"`; tell Rohan only "relayed to <task title> (<id>)". Pass on the task's notify as its answer |
+| the board or orchestra: which tasks, phases, modes, what waits on him, how to do X in orchestra | "what's waiting on me?" | answer it yourself; do not relay |
+| a subject no live task owns | "is vLLM on TPU v6?" | answer it yourself, or offer to start a task |
+
+- A live task is one not in Done. When one owns the subject, its
+  orchestrator answers, not you, even if its notes look like they answer it.
+- When you quote a task document, give its date: "NOTES.md (Nov 23): …".
 
 ## Approval points
 
