@@ -163,7 +163,12 @@ impl Mode {
     }
 
     pub fn parse(s: &str) -> Option<Mode> {
-        match s.trim().to_ascii_lowercase().replace(['-', '_', ' '], "").as_str() {
+        match s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', '_', ' '], "")
+            .as_str()
+        {
             "loop" | "intheloop" | "manual" => Some(Mode::Loop),
             "autopilot" | "auto" => Some(Mode::Autopilot),
             _ => None,
@@ -246,7 +251,8 @@ pub struct PhaseTransition {
     pub created_at: u64,
 }
 
-const TASK_COLUMNS: &str = "id, project, kind, phase, created_at, updated_at, parent_id, spawned_from";
+const TASK_COLUMNS: &str =
+    "id, project, kind, phase, created_at, updated_at, parent_id, spawned_from";
 
 fn task_from_row(r: &rusqlite::Row) -> rusqlite::Result<TaskRecord> {
     let kind_str: String = r.get(2)?;
@@ -279,7 +285,10 @@ fn member_from_row(r: &rusqlite::Row) -> rusqlite::Result<Member> {
 fn migrate_v1(tx: &Transaction) -> rusqlite::Result<()> {
     // Older version 1 databases lack these columns; the error when one
     // already exists is expected.
-    let _ = tx.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'", []);
+    let _ = tx.execute(
+        "ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'feature'",
+        [],
+    );
     let _ = tx.execute("ALTER TABLE tasks ADD COLUMN parent_id TEXT", []);
     let _ = tx.execute("ALTER TABLE tasks ADD COLUMN spawned_from TEXT", []);
     tx.execute_batch(
@@ -333,8 +342,11 @@ fn migrate_v2(tx: &Transaction) -> rusqlite::Result<()> {
 
 /// Version 3 → 4: add `phases.hidden` and hide Done.
 fn migrate_v3(tx: &Transaction) -> rusqlite::Result<()> {
-    let has: i64 =
-        tx.query_row("SELECT COUNT(*) FROM pragma_table_info('phases') WHERE name = 'hidden'", [], |r| r.get(0))?;
+    let has: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('phases') WHERE name = 'hidden'",
+        [],
+        |r| r.get(0),
+    )?;
     if has == 0 {
         tx.execute_batch("ALTER TABLE phases ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0")?;
     }
@@ -354,7 +366,12 @@ fn phase_from_row(r: &rusqlite::Row) -> rusqlite::Result<Phase> {
         worker: Role::parse(&worker),
         intake: intake.split(',').filter_map(IngestKind::parse).collect(),
         hint: r.get(5)?,
-        aliases: aliases.split(',').map(str::trim).filter(|a| !a.is_empty()).map(str::to_string).collect(),
+        aliases: aliases
+            .split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(str::to_string)
+            .collect(),
         model: model.as_deref().and_then(Target::parse),
         hidden: r.get::<_, i64>(8)? != 0,
     })
@@ -369,7 +386,11 @@ pub struct LeadRow {
 }
 
 fn lead_from_row(r: &rusqlite::Row) -> rusqlite::Result<LeadRow> {
-    Ok(LeadRow { project: r.get(0)?, session_id: r.get(1)?, repo: r.get(2)? })
+    Ok(LeadRow {
+        project: r.get(0)?,
+        session_id: r.get(1)?,
+        repo: r.get(2)?,
+    })
 }
 
 pub struct Db {
@@ -381,7 +402,8 @@ impl Db {
     /// Falls back to an in-memory DB if disk open fails so the TUI never panics.
     pub fn open_default() -> Self {
         let _ = std::fs::create_dir_all(paths::state_dir());
-        Self::open(&paths::db_file()).unwrap_or_else(|_| Self::open_in_memory().expect("in-memory sqlite"))
+        Self::open(&paths::db_file())
+            .unwrap_or_else(|_| Self::open_in_memory().expect("in-memory sqlite"))
     }
 
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -436,7 +458,9 @@ impl Db {
             }
         }
         {
-            let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if version < 2 {
                 let has_v1: i64 = tx.query_row(
@@ -464,8 +488,11 @@ impl Db {
         self.conn.execute_batch(V2_TABLES)?;
         // A pre-release build made `cleanups` with only `done_at`; its rows
         // just mean "checked once", so start the table again.
-        let old_cleanups: i64 =
-            self.conn.query_row("SELECT COUNT(*) FROM pragma_table_info('cleanups') WHERE name = 'done_at'", [], |r| r.get(0))?;
+        let old_cleanups: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('cleanups') WHERE name = 'done_at'",
+            [],
+            |r| r.get(0),
+        )?;
         if old_cleanups > 0 {
             self.conn.execute_batch("DROP TABLE cleanups")?;
         }
@@ -517,13 +544,20 @@ impl Db {
             .flatten()
             .flatten()
             .collect::<Vec<_>>();
-        if rows.is_empty() { vec!["default".into()] } else { rows }
+        if rows.is_empty() {
+            vec!["default".into()]
+        } else {
+            rows
+        }
     }
 
     /// All tasks, keyed by task id.
     pub fn load_tasks(&self) -> HashMap<String, TaskRecord> {
         let mut out = HashMap::new();
-        let Ok(mut stmt) = self.conn.prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks")) else {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks"))
+        else {
             return out;
         };
         let Ok(rows) = stmt.query_map([], task_from_row) else {
@@ -538,7 +572,11 @@ impl Db {
     /// The task with exactly this id.
     pub fn task(&self, id: &str) -> Option<TaskRecord> {
         self.conn
-            .query_row(&format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"), params![id], task_from_row)
+            .query_row(
+                &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?1"),
+                params![id],
+                task_from_row,
+            )
             .optional()
             .ok()
             .flatten()
@@ -553,15 +591,25 @@ impl Db {
         if key.len() < 8 {
             return None;
         }
-        let mut matches: Vec<TaskRecord> =
-            self.load_tasks().into_values().filter(|t| t.id.starts_with(key)).collect();
-        if matches.len() == 1 { matches.pop() } else { None }
+        let mut matches: Vec<TaskRecord> = self
+            .load_tasks()
+            .into_values()
+            .filter(|t| t.id.starts_with(key))
+            .collect();
+        if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        }
     }
 
     /// Every session's task and role, keyed by session id.
     pub fn load_members(&self) -> HashMap<String, Member> {
         let mut out = HashMap::new();
-        let Ok(mut stmt) = self.conn.prepare("SELECT session_id, task_id, role, created_at FROM task_sessions") else {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT session_id, task_id, role, created_at FROM task_sessions")
+        else {
             return out;
         };
         let Ok(rows) = stmt.query_map([], member_from_row) else {
@@ -616,7 +664,12 @@ impl Db {
 
     /// Add a session to a task. A second orchestrator is refused by the
     /// `one_orchestrator_per_task` index.
-    pub fn add_member(&mut self, task_id: &str, session_id: &str, role: Role) -> rusqlite::Result<()> {
+    pub fn add_member(
+        &mut self,
+        task_id: &str,
+        session_id: &str,
+        role: Role,
+    ) -> rusqlite::Result<()> {
         let now = session::unix_now() as i64;
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -632,7 +685,10 @@ impl Db {
 
     /// Take a session out of its task.
     pub fn remove_member(&self, session_id: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM task_sessions WHERE session_id = ?1", params![session_id])?;
+        self.conn.execute(
+            "DELETE FROM task_sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
         Ok(())
     }
 
@@ -668,8 +724,13 @@ impl Db {
             params![id, phase, model, now],
         )?;
         // A new task starts in its project's default mode.
-        let default: Option<String> =
-            tx.query_row("SELECT mode FROM project_modes WHERE project = ?1", params![proj], |r| r.get(0)).ok();
+        let default: Option<String> = tx
+            .query_row(
+                "SELECT mode FROM project_modes WHERE project = ?1",
+                params![proj],
+                |r| r.get(0),
+            )
+            .ok();
         if default.as_deref().and_then(Mode::parse) == Some(Mode::Autopilot) {
             tx.execute(
                 "INSERT OR REPLACE INTO task_modes (task_id, mode, said, set_at) VALUES (?1, 'autopilot', ?2, ?3)",
@@ -721,29 +782,58 @@ impl Db {
         if name == "default" {
             return Err("the default project cannot be deleted".into());
         }
-        let last = self.phases().all().last().map(|p| p.key.clone()).unwrap_or_default();
+        let last = self
+            .phases()
+            .all()
+            .last()
+            .map(|p| p.key.clone())
+            .unwrap_or_default();
         let db_err = |e: rusqlite::Error| format!("project DB write failed: {e}");
         let tx = self.conn.transaction().map_err(db_err)?;
         let exists: bool = tx
-            .query_row("SELECT 1 FROM projects WHERE name = ?1", params![name], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM projects WHERE name = ?1",
+                params![name],
+                |_| Ok(()),
+            )
             .is_ok();
         if !exists {
             return Err(format!("no project named {name}"));
         }
         let open: i64 = tx
-            .query_row("SELECT COUNT(*) FROM tasks WHERE project = ?1 AND phase != ?2", params![name, last], |r| r.get(0))
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE project = ?1 AND phase != ?2",
+                params![name, last],
+                |r| r.get(0),
+            )
             .map_err(db_err)?;
         if open > 0 {
             return Err(format!("project {name} has {open} open task(s); finish or move them first (ctrl+p on the card)"));
         }
         let now = session::unix_now() as i64;
-        tx.execute("INSERT OR IGNORE INTO projects (name, created_at) VALUES ('default', ?1)", params![now]).map_err(db_err)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO projects (name, created_at) VALUES ('default', ?1)",
+            params![now],
+        )
+        .map_err(db_err)?;
         let moved = tx
-            .execute("UPDATE tasks SET project = 'default', updated_at = ?2 WHERE project = ?1", params![name, now])
+            .execute(
+                "UPDATE tasks SET project = 'default', updated_at = ?2 WHERE project = ?1",
+                params![name, now],
+            )
             .map_err(db_err)?;
-        tx.execute("DELETE FROM project_leads WHERE project = ?1", params![name]).map_err(db_err)?;
-        tx.execute("DELETE FROM project_modes WHERE project = ?1", params![name]).map_err(db_err)?;
-        tx.execute("DELETE FROM projects WHERE name = ?1", params![name]).map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM project_leads WHERE project = ?1",
+            params![name],
+        )
+        .map_err(db_err)?;
+        tx.execute(
+            "DELETE FROM project_modes WHERE project = ?1",
+            params![name],
+        )
+        .map_err(db_err)?;
+        tx.execute("DELETE FROM projects WHERE name = ?1", params![name])
+            .map_err(db_err)?;
         tx.commit().map_err(db_err)?;
         Ok(moved)
     }
@@ -760,7 +850,12 @@ impl Db {
 
     /// Record where a task came from: its parent task (sub-tasks only) and
     /// the session it was spawned from.
-    pub fn set_lineage(&self, task_id: &str, parent_id: Option<&str>, spawned_from: Option<&str>) -> rusqlite::Result<()> {
+    pub fn set_lineage(
+        &self,
+        task_id: &str,
+        parent_id: Option<&str>,
+        spawned_from: Option<&str>,
+    ) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE tasks SET parent_id = ?1, spawned_from = ?2 WHERE id = ?3",
             params![parent_id, spawned_from, task_id],
@@ -770,7 +865,8 @@ impl Db {
 
     /// Delete a task with its members and transitions.
     pub fn delete_task(&self, task_id: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
+        self.conn
+            .execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
         Ok(())
     }
 
@@ -778,13 +874,20 @@ impl Db {
     pub fn phase_target(&self, key: &str) -> Option<Target> {
         let spec: Option<String> = self
             .conn
-            .query_row("SELECT model FROM phases WHERE key = ?1", params![key], |r| r.get(0))
+            .query_row(
+                "SELECT model FROM phases WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
             .ok()?;
         Target::parse(&spec?)
     }
 
     pub fn set_phase_target(&self, key: &str, target: &Target) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE phases SET model = ?1 WHERE key = ?2", params![target_spec(target), key])?;
+        self.conn.execute(
+            "UPDATE phases SET model = ?1 WHERE key = ?2",
+            params![target_spec(target), key],
+        )?;
         Ok(())
     }
 
@@ -848,7 +951,10 @@ impl Db {
     pub fn save_phase_order(&self, keys: &[String]) -> rusqlite::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         for (i, k) in keys.iter().enumerate() {
-            tx.execute("UPDATE phases SET position = ?1 WHERE key = ?2", params![i as i64, k])?;
+            tx.execute(
+                "UPDATE phases SET position = ?1 WHERE key = ?2",
+                params![i as i64, k],
+            )?;
         }
         tx.commit()
     }
@@ -857,7 +963,9 @@ impl Db {
     pub fn delete_phase(&self, key: &str) -> Result<(), String> {
         let n = self.phase_task_counts().get(key).copied().unwrap_or(0);
         if n > 0 {
-            return Err(format!("phase {key} has {n} task(s); move them to another phase first"));
+            return Err(format!(
+                "phase {key} has {n} task(s); move them to another phase first"
+            ));
         }
         let total: i64 = self
             .conn
@@ -874,12 +982,17 @@ impl Db {
 
     /// Number of tasks in each phase, by key.
     pub fn phase_task_counts(&self) -> HashMap<String, usize> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT phase, COUNT(*) FROM tasks GROUP BY phase") else {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT phase, COUNT(*) FROM tasks GROUP BY phase")
+        else {
             return HashMap::new();
         };
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
+        stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// The doc_waits row of a task's document (docwatch.rs).
@@ -888,11 +1001,23 @@ impl Db {
             .query_row(
                 "SELECT line, role, state, at FROM doc_waits WHERE task_id = ?1 AND doc = ?2",
                 params![task_id, doc],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
             )
             .ok()
             .and_then(|(line, role, state, at)| {
-                Some(Wait { line, role: Role::parse(&role)?, state: WaitState::parse(&state)?, at: at as u64 })
+                Some(Wait {
+                    line,
+                    role: Role::parse(&role)?,
+                    state: WaitState::parse(&state)?,
+                    at: at as u64,
+                })
             })
     }
 
@@ -905,17 +1030,27 @@ impl Db {
     }
 
     pub fn clear_doc_wait(&self, task_id: &str, doc: &str) {
-        let _ = self.conn.execute("DELETE FROM doc_waits WHERE task_id = ?1 AND doc = ?2", params![task_id, doc]);
+        let _ = self.conn.execute(
+            "DELETE FROM doc_waits WHERE task_id = ?1 AND doc = ?2",
+            params![task_id, doc],
+        );
     }
 
     /// Stuck documents by task id: (doc key, role waited on).
     pub fn stuck_docs(&self) -> HashMap<String, Vec<(String, Role)>> {
         let mut out: HashMap<String, Vec<(String, Role)>> = HashMap::new();
-        let Ok(mut stmt) = self.conn.prepare("SELECT task_id, doc, role FROM doc_waits WHERE state = 'stuck' ORDER BY task_id, doc")
-        else {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT task_id, doc, role FROM doc_waits WHERE state = 'stuck' ORDER BY task_id, doc",
+        ) else {
             return out;
         };
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)));
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        });
         for (task, doc, role) in rows.into_iter().flatten().flatten() {
             if let Some(role) = Role::parse(&role) {
                 out.entry(task).or_default().push((doc, role));
@@ -939,20 +1074,37 @@ impl Db {
 
     /// Every task set to autopilot.
     pub fn autopilot_tasks(&self) -> std::collections::HashSet<String> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT task_id FROM task_modes WHERE mode = 'autopilot'") else {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT task_id FROM task_modes WHERE mode = 'autopilot'")
+        else {
             return Default::default();
         };
-        stmt.query_map([], |r| r.get::<_, String>(0)).map(|it| it.flatten().collect()).unwrap_or_default()
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .map(|it| it.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// A task's mode; Loop when it was never set.
     pub fn task_mode(&self, task_id: &str) -> ModeRow {
         self.conn
-            .query_row("SELECT mode, said, set_at FROM task_modes WHERE task_id = ?1", params![task_id], |r| {
-                let m: String = r.get(0)?;
-                Ok(ModeRow { mode: Mode::parse(&m).unwrap_or_default(), said: r.get(1)?, set_at: r.get::<_, i64>(2)? as u64 })
+            .query_row(
+                "SELECT mode, said, set_at FROM task_modes WHERE task_id = ?1",
+                params![task_id],
+                |r| {
+                    let m: String = r.get(0)?;
+                    Ok(ModeRow {
+                        mode: Mode::parse(&m).unwrap_or_default(),
+                        said: r.get(1)?,
+                        set_at: r.get::<_, i64>(2)? as u64,
+                    })
+                },
+            )
+            .unwrap_or(ModeRow {
+                mode: Mode::Loop,
+                said: String::new(),
+                set_at: 0,
             })
-            .unwrap_or(ModeRow { mode: Mode::Loop, said: String::new(), set_at: 0 })
     }
 
     pub fn set_task_mode(&self, task_id: &str, mode: Mode, said: &str) -> rusqlite::Result<()> {
@@ -966,7 +1118,11 @@ impl Db {
     /// The mode new tasks in `project` start in.
     pub fn project_mode(&self, project: &str) -> Mode {
         self.conn
-            .query_row("SELECT mode FROM project_modes WHERE project = ?1", params![project], |r| r.get::<_, String>(0))
+            .query_row(
+                "SELECT mode FROM project_modes WHERE project = ?1",
+                params![project],
+                |r| r.get::<_, String>(0),
+            )
             .ok()
             .and_then(|m| Mode::parse(&m))
             .unwrap_or_default()
@@ -1006,7 +1162,13 @@ impl Db {
 
     /// Record Rohan's approval at `point`. `used` marks it consumed at once
     /// (a move Rohan made himself).
-    pub fn record_approval(&self, task_id: &str, point: &str, said: &str, used: bool) -> rusqlite::Result<i64> {
+    pub fn record_approval(
+        &self,
+        task_id: &str,
+        point: &str,
+        said: &str,
+        used: bool,
+    ) -> rusqlite::Result<i64> {
         let now = session::unix_now() as i64;
         self.conn.execute(
             "INSERT INTO approvals (task_id, point, said, created_at, used_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -1016,8 +1178,12 @@ impl Db {
     }
 
     fn approvals_where(&self, sql_tail: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Approval> {
-        let sql = format!("SELECT id, task_id, point, said, created_at, used_at FROM approvals {sql_tail}");
-        let Ok(mut stmt) = self.conn.prepare(&sql) else { return Vec::new() };
+        let sql = format!(
+            "SELECT id, task_id, point, said, created_at, used_at FROM approvals {sql_tail}"
+        );
+        let Ok(mut stmt) = self.conn.prepare(&sql) else {
+            return Vec::new();
+        };
         stmt.query_map(p, |r| {
             Ok(Approval {
                 id: r.get(0)?,
@@ -1044,18 +1210,25 @@ impl Db {
     /// Mark an approval as used by a move.
     pub fn use_approval(&self, id: i64) -> rusqlite::Result<()> {
         let now = session::unix_now() as i64;
-        self.conn.execute("UPDATE approvals SET used_at = ?1 WHERE id = ?2", params![now, id])?;
+        self.conn.execute(
+            "UPDATE approvals SET used_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )?;
         Ok(())
     }
 
     /// The newest approval time per (task id, point), used or not.
     pub fn last_approvals(&self) -> std::collections::HashMap<(String, String), u64> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT task_id, point, MAX(created_at) FROM approvals GROUP BY task_id, point") else {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT task_id, point, MAX(created_at) FROM approvals GROUP BY task_id, point",
+        ) else {
             return Default::default();
         };
-        stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, i64>(2)? as u64)))
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
+        stmt.query_map([], |r| {
+            Ok(((r.get(0)?, r.get(1)?), r.get::<_, i64>(2)? as u64))
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
     }
 
     /// A task's approvals, oldest first.
@@ -1125,7 +1298,11 @@ impl Db {
         };
         stmt.query_map(params![task_id], |r| {
             let role: String = r.get(1)?;
-            Ok((r.get(0)?, Role::parse(&role).unwrap_or(Role::Implementer), r.get(2)?))
+            Ok((
+                r.get(0)?,
+                Role::parse(&role).unwrap_or(Role::Implementer),
+                r.get(2)?,
+            ))
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
@@ -1134,9 +1311,16 @@ impl Db {
     /// The task's Done cleanup row, if it has been cleaned up.
     pub fn cleanup_row(&self, task_id: &str) -> Option<CleanupRow> {
         self.conn
-            .query_row("SELECT checked_at, kept FROM cleanups WHERE task_id = ?1", params![task_id], |r| {
-                Ok(CleanupRow { checked_at: r.get::<_, i64>(0)? as u64, kept: r.get(1)? })
-            })
+            .query_row(
+                "SELECT checked_at, kept FROM cleanups WHERE task_id = ?1",
+                params![task_id],
+                |r| {
+                    Ok(CleanupRow {
+                        checked_at: r.get::<_, i64>(0)? as u64,
+                        kept: r.get(1)?,
+                    })
+                },
+            )
             .optional()
             .ok()
             .flatten()
@@ -1154,7 +1338,8 @@ impl Db {
 
     /// Forget a task's cleanup (it left Done), so reaching Done again cleans it again.
     pub fn clear_cleanup(&self, task_id: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM cleanups WHERE task_id = ?1", params![task_id])?;
+        self.conn
+            .execute("DELETE FROM cleanups WHERE task_id = ?1", params![task_id])?;
         Ok(())
     }
 
@@ -1173,17 +1358,25 @@ impl Db {
 
     /// Every project orchestrator, by project.
     pub fn leads(&self) -> Vec<LeadRow> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT project, session_id, repo FROM project_leads ORDER BY project")
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT project, session_id, repo FROM project_leads ORDER BY project")
         else {
             return Vec::new();
         };
-        stmt.query_map([], lead_from_row).map(|rows| rows.flatten().collect()).unwrap_or_default()
+        stmt.query_map([], lead_from_row)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// The project whose orchestrator is `session_id`.
     pub fn lead_of_session(&self, session_id: &str) -> Option<String> {
         self.conn
-            .query_row("SELECT project FROM project_leads WHERE session_id = ?1", params![session_id], |r| r.get(0))
+            .query_row(
+                "SELECT project FROM project_leads WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
             .optional()
             .ok()
             .flatten()
@@ -1201,7 +1394,10 @@ impl Db {
 
     /// Change the directory `project`'s orchestrator starts in.
     pub fn set_lead_repo(&self, project: &str, repo: &str) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE project_leads SET repo = ?2 WHERE project = ?1", params![project, repo])?;
+        self.conn.execute(
+            "UPDATE project_leads SET repo = ?2 WHERE project = ?1",
+            params![project, repo],
+        )?;
         Ok(())
     }
 
@@ -1216,10 +1412,15 @@ impl Db {
 
     /// Ids of the tasks spawned from `session_id`.
     pub fn tasks_spawned_from(&self, session_id: &str) -> Vec<String> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT id FROM tasks WHERE spawned_from = ?1 ORDER BY created_at") else {
+        let Ok(mut stmt) = self
+            .conn
+            .prepare("SELECT id FROM tasks WHERE spawned_from = ?1 ORDER BY created_at")
+        else {
             return Vec::new();
         };
-        stmt.query_map(params![session_id], |r| r.get::<_, String>(0)).map(|rows| rows.flatten().collect()).unwrap_or_default()
+        stmt.query_map(params![session_id], |r| r.get::<_, String>(0))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
     }
 
     /// When `task_id` last entered `phase`.
@@ -1270,12 +1471,33 @@ mod tests {
     fn doc_waits_round_trip() {
         let db = Db::open_in_memory().unwrap();
         assert!(db.doc_wait("t1", "review").is_none());
-        let w = Wait { line: "ready; reviewer; 1".into(), role: Role::Reviewer, state: WaitState::Told, at: 5 };
+        let w = Wait {
+            line: "ready; reviewer; 1".into(),
+            role: Role::Reviewer,
+            state: WaitState::Told,
+            at: 5,
+        };
         db.set_doc_wait("t1", "review", &w).unwrap();
         assert_eq!(db.doc_wait("t1", "review"), Some(w.clone()));
         assert!(db.stuck_docs().is_empty());
-        db.set_doc_wait("t1", "review", &Wait { state: WaitState::Stuck, ..w.clone() }).unwrap();
-        db.set_doc_wait("t1", "plan", &Wait { role: Role::Orchestrator, ..w.clone() }).unwrap();
+        db.set_doc_wait(
+            "t1",
+            "review",
+            &Wait {
+                state: WaitState::Stuck,
+                ..w.clone()
+            },
+        )
+        .unwrap();
+        db.set_doc_wait(
+            "t1",
+            "plan",
+            &Wait {
+                role: Role::Orchestrator,
+                ..w.clone()
+            },
+        )
+        .unwrap();
         let stuck = db.stuck_docs();
         assert_eq!(stuck.len(), 1);
         assert_eq!(stuck["t1"], vec![("review".to_string(), Role::Reviewer)]);
@@ -1289,10 +1511,19 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let now = 1000;
         assert!(db.take_watcher_lease(1, now).unwrap());
-        assert!(!db.take_watcher_lease(2, now + 10).unwrap(), "beat is fresh");
+        assert!(
+            !db.take_watcher_lease(2, now + 10).unwrap(),
+            "beat is fresh"
+        );
         assert!(db.take_watcher_lease(2, now + 31).unwrap(), "beat is stale");
-        assert!(!db.take_watcher_lease(1, now + 32).unwrap(), "pid 1 renews only while it holds it");
-        assert!(db.take_watcher_lease(2, now + 33).unwrap(), "the holder renews");
+        assert!(
+            !db.take_watcher_lease(1, now + 32).unwrap(),
+            "pid 1 renews only while it holds it"
+        );
+        assert!(
+            db.take_watcher_lease(2, now + 33).unwrap(),
+            "the holder renews"
+        );
     }
 
     #[test]
@@ -1303,14 +1534,23 @@ mod tests {
         db.ensure_project("gpu-manager").unwrap();
         assert_eq!(db.list_projects(), vec!["default", "gpu-manager"]);
 
-        let rec = db.create_task("s1", "default", IngestKind::Feature, "plan", Some("claude (opus)")).unwrap();
+        let rec = db
+            .create_task(
+                "s1",
+                "default",
+                IngestKind::Feature,
+                "plan",
+                Some("claude (opus)"),
+            )
+            .unwrap();
         assert_eq!(rec.project, "default");
         assert_eq!(rec.kind, IngestKind::Feature);
         assert_eq!(rec.phase, "plan");
         let id = rec.id.clone();
         assert_ne!(id, "s1");
 
-        db.move_phase(&id, "plan", "implementation", Some("pi (gemini-4-neon)")).unwrap();
+        db.move_phase(&id, "plan", "implementation", Some("pi (gemini-4-neon)"))
+            .unwrap();
         db.move_project(&id, "gpu-manager").unwrap();
 
         let tasks = db.load_tasks();
@@ -1343,9 +1583,16 @@ mod tests {
     #[test]
     fn lineage() {
         let mut db = Db::open_in_memory().unwrap();
-        let parent = db.create_task("parent", "orchestra", IngestKind::Qq, "investigate", None).unwrap().id;
-        let child = db.create_task("child", "orchestra", IngestKind::Feature, "plan", None).unwrap().id;
-        db.set_lineage(&child, Some(&parent), Some("parent")).unwrap();
+        let parent = db
+            .create_task("parent", "orchestra", IngestKind::Qq, "investigate", None)
+            .unwrap()
+            .id;
+        let child = db
+            .create_task("child", "orchestra", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        db.set_lineage(&child, Some(&parent), Some("parent"))
+            .unwrap();
         let tasks = db.load_tasks();
         assert_eq!(tasks[&child].parent_id.as_deref(), Some(parent.as_str()));
         assert_eq!(tasks[&child].spawned_from.as_deref(), Some("parent"));
@@ -1411,7 +1658,10 @@ mod tests {
         assert_eq!(tasks["s2"].phase, "investigate");
         assert_eq!(tasks["s2"].parent_id.as_deref(), Some("s1"));
         assert_eq!(tasks["s2"].spawned_from.as_deref(), Some("s1"));
-        assert_eq!(db.task_for_session("s1"), Some((tasks["s1"].clone(), Role::Orchestrator)));
+        assert_eq!(
+            db.task_for_session("s1"),
+            Some((tasks["s1"].clone(), Role::Orchestrator))
+        );
         assert_eq!(db.transitions_for("s1").len(), 2);
         assert!(db.transitions_for("gone").is_empty());
         assert_eq!(db.user_version().unwrap(), 4);
@@ -1429,7 +1679,10 @@ mod tests {
         let path = dir.path().join("orchestra.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
             conn.execute_batch(V2_TABLES).unwrap();
             conn.execute_batch(
                 "CREATE TABLE phase_defaults (phase TEXT PRIMARY KEY, target_spec TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -1453,7 +1706,10 @@ mod tests {
         assert_eq!(tasks["t2"].phase, "done");
         assert_eq!(tasks["t3"].phase, "plan");
         assert!(dir.path().join("orchestra.db.v2-backup").exists());
-        let kept: i64 = db.conn.query_row("SELECT COUNT(*) FROM phase_defaults", [], |r| r.get(0)).unwrap();
+        let kept: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM phase_defaults", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(kept, 1);
         drop(db);
 
@@ -1470,7 +1726,10 @@ mod tests {
         let path = dir.path().join("orchestra.db");
         {
             let conn = Connection::open(&path).unwrap();
-            conn.execute_batch("CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);",
+            )
+            .unwrap();
             conn.execute_batch(V2_TABLES).unwrap();
             conn.execute_batch(
                 "CREATE TABLE phases (
@@ -1507,7 +1766,11 @@ mod tests {
         db.set_lead("gpu", "s2", "/gpu").unwrap();
         assert_eq!(
             db.lead("orchestra"),
-            Some(LeadRow { project: "orchestra".into(), session_id: "s1".into(), repo: "/repo".into() })
+            Some(LeadRow {
+                project: "orchestra".into(),
+                session_id: "s1".into(),
+                repo: "/repo".into()
+            })
         );
         assert!(db.list_projects().contains(&"orchestra".to_string()));
         let projects: Vec<String> = db.leads().into_iter().map(|l| l.project).collect();
@@ -1528,7 +1791,10 @@ mod tests {
     #[test]
     fn spawned_from_and_entered_at() {
         let mut db = Db::open_in_memory().unwrap();
-        let a = db.create_task("a", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        let a = db
+            .create_task("a", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
         db.set_lineage(&a, None, Some("lead1")).unwrap();
         assert_eq!(db.tasks_spawned_from("lead1"), vec![a.clone()]);
         assert!(db.entered_at(&a, "done").is_none());
@@ -1545,18 +1811,30 @@ mod tests {
         p.hidden = true;
         db.update_phase(&p).unwrap();
         assert_eq!(db.phases().get("testing"), Some(&p));
-        let keys = ["done", "review", "testing", "implementation", "plan", "investigate"].map(String::from);
+        let keys = [
+            "done",
+            "review",
+            "testing",
+            "implementation",
+            "plan",
+            "investigate",
+        ]
+        .map(String::from);
         db.save_phase_order(&keys).unwrap();
         assert_eq!(db.phases().first().key, "done");
         let mut db = db;
-        db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
+        db.create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
         assert_eq!(db.phase_task_counts().get("plan"), Some(&1));
     }
 
     #[test]
     fn members_and_roles() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        let id = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
         db.add_member(&id, "w1", Role::Implementer).unwrap();
         let roles: Vec<Role> = db.members_of(&id).iter().map(|m| m.role).collect();
         assert_eq!(roles, vec![Role::Orchestrator, Role::Implementer]);
@@ -1572,7 +1850,10 @@ mod tests {
     #[test]
     fn approvals_are_used_once() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        let id = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
         let a = db.record_approval(&id, "plan", "go", false).unwrap();
         assert_eq!(db.unused_approval(&id, "plan").unwrap().id, a);
         db.use_approval(a).unwrap();
@@ -1585,11 +1866,23 @@ mod tests {
     #[test]
     fn feedback_survives_task_delete() {
         let mut db = Db::open_in_memory().unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
-        db.add_feedback(&id, "plan", "orchestrator", "template", "tables please", "templates use tables").unwrap();
+        let id = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        db.add_feedback(
+            &id,
+            "plan",
+            "orchestrator",
+            "template",
+            "tables please",
+            "templates use tables",
+        )
+        .unwrap();
         db.delete_task(&id).unwrap();
         assert_eq!(db.recent_feedback(None, 10).len(), 1);
-        db.add_feedback(&id, "testing", "tester", "test", "x", "y").unwrap();
+        db.add_feedback(&id, "testing", "tester", "test", "x", "y")
+            .unwrap();
         let testing = db.recent_feedback(Some("testing"), 10);
         assert_eq!(testing.len(), 1);
         assert_eq!(testing[0].role, "tester");
@@ -1601,13 +1894,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("orchestra.db");
         let mut db = Db::open(&path).unwrap();
-        let id = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        let id = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
         db.add_member(&id, "w1", Role::Implementer).unwrap();
         db.set_transcript("w1", "/x.jsonl").unwrap();
         db.delete_task(&id).unwrap();
         let want = vec![
             ("o1".to_string(), Role::Orchestrator, None),
-            ("w1".to_string(), Role::Implementer, Some("/x.jsonl".to_string())),
+            (
+                "w1".to_string(),
+                Role::Implementer,
+                Some("/x.jsonl".to_string()),
+            ),
         ];
         assert_eq!(db.session_log_for(&id), want);
         drop(db);
@@ -1617,13 +1917,23 @@ mod tests {
     #[test]
     fn find_task_by_prefix() {
         let mut db = Db::open_in_memory().unwrap();
-        let a = db.create_task("a", "default", IngestKind::Feature, "plan", None).unwrap().id;
-        let b = db.create_task("b", "default", IngestKind::Feature, "plan", None).unwrap().id;
+        let a = db
+            .create_task("a", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        let b = db
+            .create_task("b", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
         assert_eq!(db.find_task(&a).unwrap().id, a);
         // UUID v7 ids made in the same millisecond share their first 8
         // characters, so use the distinct tail of each id's prefix.
         let prefix = |id: &str, other: &str| {
-            let n = id.chars().zip(other.chars()).take_while(|(x, y)| x == y).count();
+            let n = id
+                .chars()
+                .zip(other.chars())
+                .take_while(|(x, y)| x == y)
+                .count();
             id[..(n + 1).max(8)].to_string()
         };
         assert_eq!(db.find_task(&prefix(&b, &a)).unwrap().id, b);
@@ -1634,7 +1944,10 @@ mod tests {
     fn phase_defaults_roundtrip() {
         let db = Db::open_in_memory().unwrap();
         assert!(db.phase_target("plan").is_none());
-        let t = Target { backend: Backend::Pi, model: Some("google-vertex/gemini-4-neon".into()) };
+        let t = Target {
+            backend: Backend::Pi,
+            model: Some("google-vertex/gemini-4-neon".into()),
+        };
         db.set_phase_target("plan", &t).unwrap();
         assert_eq!(db.phase_target("plan"), Some(t));
     }

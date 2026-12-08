@@ -21,14 +21,19 @@ pub struct DocSpec {
 impl DocSpec {
     /// The role that works from this document (`Role::doc`), if any.
     pub fn role(&self) -> Option<crate::task::Role> {
-        crate::task::Role::ALL.into_iter().find(|r| r.doc().key == self.key)
+        crate::task::Role::ALL
+            .into_iter()
+            .find(|r| r.doc().key == self.key)
     }
 
     /// Tab label in the TUI: the lowercase label of its role's phase
     /// (`Phases::of_role`), else the document key. Renaming a phase renames
     /// its tab.
     pub fn tab_label(&self, phases: &crate::phases::Phases) -> String {
-        self.role().and_then(|r| phases.of_role(r)).map(|p| p.label.to_lowercase()).unwrap_or_else(|| self.key.to_string())
+        self.role()
+            .and_then(|r| phases.of_role(r))
+            .map(|p| p.label.to_lowercase())
+            .unwrap_or_else(|| self.key.to_string())
     }
 }
 
@@ -111,7 +116,9 @@ pub fn parse_status(text: &str) -> Option<DocStatus> {
     let body = line.trim_start_matches('>').trim();
     let (mut state, mut waiting_for, mut round) = (None, "none".to_string(), 0);
     for part in body.split(';') {
-        let Some((k, v)) = part.trim().split_once(':') else { continue };
+        let Some((k, v)) = part.trim().split_once(':') else {
+            continue;
+        };
         let v = v.trim();
         match k.trim() {
             "status" => state = Some(v.to_string()),
@@ -120,7 +127,11 @@ pub fn parse_status(text: &str) -> Option<DocStatus> {
             _ => {}
         }
     }
-    Some(DocStatus { state: state.filter(|s| !s.is_empty())?, waiting_for, round })
+    Some(DocStatus {
+        state: state.filter(|s| !s.is_empty())?,
+        waiting_for,
+        round,
+    })
 }
 
 /// The status line of the document at `path`, if it exists and has one.
@@ -133,7 +144,11 @@ mod tests {
     use super::*;
 
     fn st(state: &str, waiting_for: &str, round: u32) -> Option<DocStatus> {
-        Some(DocStatus { state: state.into(), waiting_for: waiting_for.into(), round })
+        Some(DocStatus {
+            state: state.into(),
+            waiting_for: waiting_for.into(),
+            round,
+        })
     }
 
     #[test]
@@ -184,7 +199,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let d = spec("plan").unwrap();
         let p = ensure_in(dir.path(), d, "Add a flag").unwrap();
-        assert!(std::fs::read_to_string(&p).unwrap().contains("# Plan: Add a flag"));
+        assert!(std::fs::read_to_string(&p)
+            .unwrap()
+            .contains("# Plan: Add a flag"));
         std::fs::write(&p, "mine").unwrap();
         ensure_in(dir.path(), d, "Other").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "mine");

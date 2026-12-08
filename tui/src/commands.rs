@@ -56,10 +56,23 @@ its current state, and the next step. Reply with the line only.";
 /// Text to type into a session for a command. Claude Code has its own
 /// /simplify and /code-review, so those are passed through natively.
 pub fn session_prompt(backend: Backend, command: &str, args: &str) -> String {
-    let target = |s: &str| if s.trim().is_empty() { String::new() } else { format!(" ({})", s.trim()) };
+    let target = |s: &str| {
+        if s.trim().is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", s.trim())
+        }
+    };
     match (backend, command) {
         (Backend::Claude, "simplify") => format!("/simplify {args}").trim_end().to_string(),
-        (_, "simplify") => format!("{SIMPLIFY}{}", if args.trim().is_empty() { String::new() } else { format!(" Focus: {}", args.trim()) }),
+        (_, "simplify") => format!(
+            "{SIMPLIFY}{}",
+            if args.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" Focus: {}", args.trim())
+            }
+        ),
         (_, "autofix-pr") => AUTOFIX_PR.replace("{TARGET}", &target(args)),
         _ => args.to_string(),
     }
@@ -69,7 +82,10 @@ pub fn review_prompt(target: &str) -> String {
     let t = if target.trim().is_empty() {
         String::new()
     } else {
-        format!("If \"{}\" names a PR, branch or path, review that instead. ", target.trim())
+        format!(
+            "If \"{}\" names a PR, branch or path, review that instead. ",
+            target.trim()
+        )
     };
     CODE_REVIEW.replace("{TARGET}", &t)
 }
@@ -79,13 +95,25 @@ pub fn review_prompt(target: &str) -> String {
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn capture(name: &str) -> Option<String> {
-    let out = Command::new("tmux").args(["capture-pane", "-p", "-t", name]).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    let out = Command::new("tmux")
+        .args(["capture-pane", "-p", "-t", name])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 fn capture_e(name: &str) -> Option<String> {
-    let out = Command::new("tmux").args(["capture-pane", "-p", "-e", "-t", name]).stderr(Stdio::null()).output().ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).to_string())
+    let out = Command::new("tmux")
+        .args(["capture-pane", "-p", "-e", "-t", name])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 /// Wait until a session that is still starting can take input: its ready
@@ -130,7 +158,12 @@ fn input_box(screen: &str) -> Option<String> {
         let t = l.trim();
         t.chars().count() >= 20 && t.starts_with("──") && t.ends_with('─')
     };
-    let rules: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| is_rule(l)).map(|(i, _)| i).collect();
+    let rules: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| is_rule(l))
+        .map(|(i, _)| i)
+        .collect();
     let (&a, &b) = (rules.get(rules.len().checked_sub(2)?)?, rules.last()?);
     Some(lines[a + 1..b].join("\n"))
 }
@@ -138,13 +171,22 @@ fn input_box(screen: &str) -> Option<String> {
 /// Whether `text` is still sitting unsent in the input box on `screen`.
 /// Screens without a recognisable box count as sent.
 fn still_in_box(screen: &str, text: &str) -> bool {
-    let Some(input) = input_box(screen) else { return false };
+    let Some(input) = input_box(screen) else {
+        return false;
+    };
     if input.contains("[Pasted text") {
         return true;
     }
     let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let want = squash(text);
-    let tail: String = want.chars().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail: String = want
+        .chars()
+        .rev()
+        .take(20)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     !tail.is_empty() && squash(&input).contains(&tail)
 }
 
@@ -195,8 +237,16 @@ const CLAUDE_QUEUE_PLACEHOLDER: &str = "Press up to edit queued messages";
 /// without dim text (Claude Code's suggested next prompt, which is not
 /// something the user typed) and without the prompt marker.
 fn typed_in_box(screen_e: &str) -> String {
-    let text = input_box(&strip_dim(screen_e)).unwrap_or_default().replace('❯', "").trim().to_string();
-    if text == CLAUDE_QUEUE_PLACEHOLDER { String::new() } else { text }
+    let text = input_box(&strip_dim(screen_e))
+        .unwrap_or_default()
+        .replace('❯', "")
+        .trim()
+        .to_string();
+    if text == CLAUDE_QUEUE_PLACEHOLDER {
+        String::new()
+    } else {
+        text
+    }
 }
 
 /// The text in Codex's composer, on a screen captured with `-e`: the last
@@ -204,11 +254,18 @@ fn typed_in_box(screen_e: &str) -> String {
 /// continue it (two-space indent, no escape codes), joined with spaces.
 fn codex_box(screen_e: &str) -> String {
     let lines: Vec<&str> = screen_e.lines().collect();
-    let Some(i) = lines.iter().rposition(|l| strip_dim(l).trim_start().starts_with('›')) else {
+    let Some(i) = lines
+        .iter()
+        .rposition(|l| strip_dim(l).trim_start().starts_with('›'))
+    else {
         return String::new();
     };
     let first = strip_dim(lines[i]);
-    let mut text = first.trim_start().trim_start_matches('›').trim().to_string();
+    let mut text = first
+        .trim_start()
+        .trim_start_matches('›')
+        .trim()
+        .to_string();
     for raw in &lines[i + 1..] {
         if raw.trim().is_empty() || !raw.starts_with("  ") || raw.contains('\x1b') {
             break;
@@ -238,7 +295,11 @@ pub fn interrupt(name: &str) -> Result<(), String> {
         .status()
         .map_err(|e| e.to_string())?
         .success();
-    if ok { Ok(()) } else { Err(format!("no tmux session named {name}")) }
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("no tmux session named {name}"))
+    }
 }
 
 /// Interrupt a working agent so the messages queued for it go in now.
@@ -255,7 +316,11 @@ pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), Str
             .status()
             .map_err(|e| e.to_string())?
             .success();
-        if ok { Ok(()) } else { Err(format!("no tmux session named {name}")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("no tmux session named {name}"))
+        }
     };
     if backend == Backend::Claude {
         key("C-x")?;
@@ -265,7 +330,10 @@ pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), Str
     key("Escape")?;
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let out = Command::new("tmux").args(["capture-pane", "-p", "-e", "-t", name]).stderr(Stdio::null()).output();
+        let out = Command::new("tmux")
+            .args(["capture-pane", "-p", "-e", "-t", name])
+            .stderr(Stdio::null())
+            .output();
         let Ok(out) = out else { break };
         if !typed_in_box(&String::from_utf8_lossy(&out.stdout)).is_empty() {
             return key("Enter");
@@ -285,7 +353,9 @@ pub const SEND_CANCELLED_ERR: &str = "taken back before it was typed";
 
 /// Claim a pending reply for the sender or for Up; true if this call won.
 pub fn claim_send(state: &AtomicU8, to: u8) -> bool {
-    state.compare_exchange(SEND_PENDING, to, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    state
+        .compare_exchange(SEND_PENDING, to, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
 }
 
 /// Type `text` into a session's agent and submit it. Waits for an agent
@@ -317,7 +387,11 @@ pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Resu
     for attempt in 0..5 {
         // A short pause so the agent's input box has taken the paste before
         // Enter arrives.
-        std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
+        std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 {
+            300
+        } else {
+            700
+        }));
         Command::new("tmux")
             .args(["send-keys", "-t", name, "Enter"])
             .stdout(Stdio::null())
@@ -330,7 +404,9 @@ pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Resu
             _ => return Ok(()),
         }
     }
-    Err(format!("typed into {name}, but it did not take the message; open the session and press Enter"))
+    Err(format!(
+        "typed into {name}, but it did not take the message; open the session and press Enter"
+    ))
 }
 
 /// Whether an input box's `text` holds every one of `pending`, ignoring
@@ -368,7 +444,12 @@ pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> P
 
 /// `pull_queued` without the lock: each text goes into `out` as soon as it
 /// is out of the agent's queue, so an error later keeps it.
-fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out: &mut Pulled) -> Result<(), String> {
+fn pull_queued_into(
+    name: &str,
+    backend: Backend,
+    transcript: Option<&Path>,
+    out: &mut Pulled,
+) -> Result<(), String> {
     let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
     let key = |k: &str| -> Result<(), String> {
         let ok = Command::new("tmux")
@@ -378,10 +459,16 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
             .status()
             .map_err(|e| e.to_string())?
             .success();
-        if ok { Ok(()) } else { Err(format!("no tmux session named {name}")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("no tmux session named {name}"))
+        }
     };
     let read = || -> Result<String, String> {
-        capture_e(name).map(|s| box_text(&s, backend)).ok_or_else(|| format!("no tmux session named {name}"))
+        capture_e(name)
+            .map(|s| box_text(&s, backend))
+            .ok_or_else(|| format!("no tmux session named {name}"))
     };
     if !read()?.is_empty() {
         return Err("the agent's input box already has text in it".into());
@@ -409,7 +496,9 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
     };
     match backend {
         Backend::Claude => {
-            let Some(path) = transcript else { return Ok(()) };
+            let Some(path) = transcript else {
+                return Ok(());
+            };
             // The exact texts, from the transcript: the screen shows only
             // what fits, wrapped, with pastes collapsed.
             let pending = history::claude_pending(path);
@@ -440,7 +529,9 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
             }
             clear_box()?;
             if !taken {
-                return Err("the queued messages may have gone in already; check before sending".into());
+                return Err(
+                    "the queued messages may have gone in already; check before sending".into(),
+                );
             }
             Ok(())
         }
@@ -459,12 +550,17 @@ fn pull_queued_into(name: &str, backend: Backend, transcript: Option<&Path>, out
         Backend::Codex => {
             for _ in 0..10 {
                 let items = crate::app::screen_queue_items(&capture(name).unwrap_or_default());
-                let Some(&(steer, _)) = items.last() else { break };
+                let Some(&(steer, _)) = items.last() else {
+                    break;
+                };
                 // Shift+← brings back only Tab-queued follow-ups, newest
                 // first; a steer goes in at Codex's next step.
                 if steer {
                     if out.texts.is_empty() {
-                        return Err("Codex takes steers in at its next step; they cannot be taken back".into());
+                        return Err(
+                            "Codex takes steers in at its next step; they cannot be taken back"
+                                .into(),
+                        );
                     }
                     break;
                 }
@@ -518,7 +614,11 @@ pub fn loop_tmux_name(session: &str) -> String {
 /// and types the prompt only when the agent is idle.
 pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> {
     let runner = loop_tmux_name(session);
-    let _ = Command::new("tmux").args(["kill-session", "-t", &runner]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("tmux")
+        .args(["kill-session", "-t", &runner])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let bin = sq(&crate::session::orchestra_bin());
     let script = format!(
         "while tmux has-session -t {s} 2>/dev/null; do sleep {secs}; \
@@ -531,7 +631,11 @@ pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> 
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    if ok { Ok(()) } else { Err("could not start the loop runner".into()) }
+    if ok {
+        Ok(())
+    } else {
+        Err("could not start the loop runner".into())
+    }
 }
 
 pub fn stop_loop(session: &str) -> bool {
@@ -553,14 +657,21 @@ pub fn loop_running(session: &str) -> bool {
 /// The pi model side questions use: the configured pi default, else pi's
 /// own default, else the first model pi lists.
 pub fn side_model(configured: Option<String>) -> Option<String> {
-    configured
-        .or_else(pi_settings_default)
-        .or_else(|| crate::config::pi_models_table().into_iter().next().map(|(p, m, _)| format!("{p}/{m}")))
+    configured.or_else(pi_settings_default).or_else(|| {
+        crate::config::pi_models_table()
+            .into_iter()
+            .next()
+            .map(|(p, m, _)| format!("{p}/{m}"))
+    })
 }
 
 fn pi_settings_default() -> Option<String> {
     let v = crate::config::pi_settings()?;
-    Some(format!("{}/{}", v.get("defaultProvider")?.as_str()?, v.get("defaultModel")?.as_str()?))
+    Some(format!(
+        "{}/{}",
+        v.get("defaultProvider")?.as_str()?,
+        v.get("defaultModel")?.as_str()?
+    ))
 }
 
 /// Ask `question` about a session's conversation without touching it: a
@@ -572,23 +683,46 @@ pub fn side_question(sess: &Session, question: &str, model: &str) -> Result<Stri
         return Err("this session has no conversation yet".into());
     }
     let msgs = history::fit_budget(history::normalize(msgs), 300_000);
-    let dir = paths::state_dir().join("tmp").join(format!("side-{}", uuid::Uuid::new_v4()));
+    let dir = paths::state_dir()
+        .join("tmp")
+        .join(format!("side-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("side.jsonl");
     let result = (|| {
-        history::append_pi(&file, &msgs, &sess.worktree_path, None, Some(model)).map_err(|e| e.to_string())?;
+        history::append_pi(&file, &msgs, &sess.worktree_path, None, Some(model))
+            .map_err(|e| e.to_string())?;
         let out = Command::new("pi")
             .arg("--session-dir")
             .arg(&dir)
-            .args(["--continue", "--tools", "read,grep,find,ls", "--no-extensions", "--no-skills", "-p", "--model", model, question])
-            .current_dir(if Path::new(&sess.worktree_path).is_dir() { sess.worktree_path.as_str() } else { "/" })
+            .args([
+                "--continue",
+                "--tools",
+                "read,grep,find,ls",
+                "--no-extensions",
+                "--no-skills",
+                "-p",
+                "--model",
+                model,
+                question,
+            ])
+            .current_dir(if Path::new(&sess.worktree_path).is_dir() {
+                sess.worktree_path.as_str()
+            } else {
+                "/"
+            })
             .stdin(Stdio::null())
             .output()
             .map_err(|e| format!("pi: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
         if !out.status.success() || text.is_empty() {
             let err = String::from_utf8_lossy(&out.stderr);
-            return Err(format!("pi failed: {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no output")));
+            return Err(format!(
+                "pi failed: {}",
+                err.lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("no output")
+            ));
         }
         Ok(text)
     })();
@@ -609,8 +743,16 @@ fn version_of(cmd: &str, args: &[&str]) -> String {
         .output()
         .ok()
         .map(|o| {
-            let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-            t.lines().find(|l| !l.contains("WARNING") && !l.trim().is_empty()).unwrap_or("").trim().to_string()
+            let t = format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            );
+            t.lines()
+                .find(|l| !l.contains("WARNING") && !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string()
         })
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "not installed".into())
@@ -618,14 +760,28 @@ fn version_of(cmd: &str, args: &[&str]) -> String {
 
 /// Issue title and body for `/bug <description>`. Contains no paths under
 /// $HOME beyond the repo name and no environment values.
-pub fn bug_draft(description: &str, selected: Option<&Session>, last_status: &str) -> (String, String) {
-    let title: String = description.trim().lines().next().unwrap_or("").chars().take(80).collect();
+pub fn bug_draft(
+    description: &str,
+    selected: Option<&Session>,
+    last_status: &str,
+) -> (String, String) {
+    let title: String = description
+        .trim()
+        .lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(80)
+        .collect();
     let session = match selected {
         Some(s) => format!(
             "- Selected session: {} on {}{} ({} segment(s))\n",
             s.name,
             s.backend.as_str(),
-            s.model.as_ref().map(|m| format!(" · {m}")).unwrap_or_default(),
+            s.model
+                .as_ref()
+                .map(|m| format!(" · {m}"))
+                .unwrap_or_default(),
             s.segments.len().max(1)
         ),
         None => String::new(),
@@ -651,7 +807,15 @@ pub fn file_bug(title: &str, body: &str) -> Result<String, String> {
     let body_file = dir.join(format!("bug-{}.md", uuid::Uuid::new_v4()));
     std::fs::write(&body_file, body).map_err(|e| e.to_string())?;
     let out = Command::new("gh")
-        .args(["issue", "create", "-R", BUG_REPO, "--title", title, "--body-file"])
+        .args([
+            "issue",
+            "create",
+            "-R",
+            BUG_REPO,
+            "--title",
+            title,
+            "--body-file",
+        ])
         .arg(&body_file)
         .stdin(Stdio::null())
         .output();
@@ -673,7 +837,8 @@ mod tests {
     #[test]
     fn typed_text_ignores_dim_suggestions() {
         let rule = "──────────────────────────────";
-        let suggestion = format!("{rule}\n\x1b[39m❯ \x1b[2mdrop doc, keep approve\x1b[0m\n{rule}\n");
+        let suggestion =
+            format!("{rule}\n\x1b[39m❯ \x1b[2mdrop doc, keep approve\x1b[0m\n{rule}\n");
         assert_eq!(typed_in_box(&suggestion), "");
         let popped = format!("{rule}\n\x1b[39m❯ also check the tests\x1b[0m\n{rule}\n");
         assert_eq!(typed_in_box(&popped), "also check the tests");
@@ -683,8 +848,14 @@ mod tests {
     fn detects_text_left_in_the_input_box() {
         assert!(!still_in_box(SENT, "what are these templates?"));
         assert!(still_in_box(STUCK, "what are these templates?"));
-        assert!(still_in_box(WRAPPED, "drop doc, keep approve and feedback please"));
-        assert!(!still_in_box("no box at all\nwhat are these templates?", "what are these templates?"));
+        assert!(still_in_box(
+            WRAPPED,
+            "drop doc, keep approve and feedback please"
+        ));
+        assert!(!still_in_box(
+            "no box at all\nwhat are these templates?",
+            "what are these templates?"
+        ));
         assert!(still_in_box("──────────────────────────────\n❯ [Pasted text #1 +12 lines]\n──────────────────────────────\n", "x"));
     }
 
@@ -707,7 +878,10 @@ mod tests {
     #[test]
     fn codex_box_reads_wrapped_text() {
         let screen = "\x1b[1m›\x1b[0m tab three is a longer line that should wrap\n  on\n  \x1b[38;2;246;226;183mGPT-6-Astra high\x1b[39m · /tmp/cc\n  \x1b[1mtab\x1b[0m to queue message\n";
-        assert_eq!(codex_box(screen), "tab three is a longer line that should wrap on");
+        assert_eq!(
+            codex_box(screen),
+            "tab three is a longer line that should wrap on"
+        );
     }
 
     #[test]
@@ -739,9 +913,15 @@ mod tests {
 
     #[test]
     fn box_holds_all_ignores_wrapping() {
-        let pending = vec!["first queued: also mention the moon".to_string(), "second: see https://example.com/a/very/long/path".to_string()];
+        let pending = vec![
+            "first queued: also mention the moon".to_string(),
+            "second: see https://example.com/a/very/long/path".to_string(),
+        ];
         assert!(box_holds_all("first queued: also\n  mention the moon\n  second: see https://example.com/a/very/lo\n  ng/path", &pending));
-        assert!(!box_holds_all("first queued: also mention the moon", &pending));
+        assert!(!box_holds_all(
+            "first queued: also mention the moon",
+            &pending
+        ));
         assert!(!box_holds_all("an old prompt from history", &pending));
     }
 
@@ -779,7 +959,11 @@ mod tests {
 
     #[test]
     fn bug_draft_has_versions_and_no_home_paths() {
-        let (title, body) = bug_draft("Left arrow does not detach from codex\nmore detail", None, "Switch failed: x");
+        let (title, body) = bug_draft(
+            "Left arrow does not detach from codex\nmore detail",
+            None,
+            "Switch failed: x",
+        );
         assert_eq!(title, "Left arrow does not detach from codex");
         assert!(body.contains("## Environment") && body.contains("- tmux:"));
         assert!(body.contains("Last status line: Switch failed: x"));
@@ -794,28 +978,31 @@ mod tests {
     // or the number of messages expected back.
     fn live_pull(backend: Backend) {
         let name = std::env::var("QTEST_SESSION").expect("set QTEST_SESSION");
-        let transcript = std::env::var("QTEST_TRANSCRIPT").ok().map(std::path::PathBuf::from).or_else(|| {
-            if backend != Backend::Claude {
-                return None;
-            }
-            let projects = paths::home().join(".claude/projects");
-            let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-            for d in std::fs::read_dir(projects).ok()?.flatten() {
-                if !d.file_name().to_string_lossy().contains("qtest") {
-                    continue;
+        let transcript = std::env::var("QTEST_TRANSCRIPT")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                if backend != Backend::Claude {
+                    return None;
                 }
-                for f in std::fs::read_dir(d.path()).ok()?.flatten() {
-                    let p = f.path();
-                    if p.extension().is_some_and(|e| e == "jsonl") {
-                        let t = f.metadata().ok()?.modified().ok()?;
-                        if newest.as_ref().is_none_or(|(n, _)| t > *n) {
-                            newest = Some((t, p));
+                let projects = paths::home().join(".claude/projects");
+                let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+                for d in std::fs::read_dir(projects).ok()?.flatten() {
+                    if !d.file_name().to_string_lossy().contains("qtest") {
+                        continue;
+                    }
+                    for f in std::fs::read_dir(d.path()).ok()?.flatten() {
+                        let p = f.path();
+                        if p.extension().is_some_and(|e| e == "jsonl") {
+                            let t = f.metadata().ok()?.modified().ok()?;
+                            if newest.as_ref().is_none_or(|(n, _)| t > *n) {
+                                newest = Some((t, p));
+                            }
                         }
                     }
                 }
-            }
-            newest.map(|(_, p)| p)
-        });
+                newest.map(|(_, p)| p)
+            });
         eprintln!("transcript: {transcript:?}");
         let got = pull_queued(&name, backend, transcript.as_deref());
         eprintln!("pull_queued: {got:?}");

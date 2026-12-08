@@ -41,19 +41,41 @@ pub enum Role {
 /// The tools every coding agent has, in neutral form.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Tool {
-    Shell { command: String },
-    Read { path: String, offset: Option<u64>, limit: Option<u64> },
-    Write { path: String, content: String },
-    Edit { path: String, edits: Vec<(String, String)> },
+    Shell {
+        command: String,
+    },
+    Read {
+        path: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    },
+    Write {
+        path: String,
+        content: String,
+    },
+    Edit {
+        path: String,
+        edits: Vec<(String, String)>,
+    },
     /// No neutral equivalent; `name`/`args` are the source agent's own.
-    Other { name: String, args: Value },
+    Other {
+        name: String,
+        args: Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
     Text(String),
-    Call { id: String, tool: Tool },
-    Result { id: String, output: String, is_error: bool },
+    Call {
+        id: String,
+        tool: Tool,
+    },
+    Result {
+        id: String,
+        output: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -74,21 +96,39 @@ fn n(v: &Value, k: &str) -> Option<u64> {
 }
 
 pub fn from_claude_tool(name: &str, input: &Value) -> Tool {
-    let other = || Tool::Other { name: name.to_string(), args: input.clone() };
+    let other = || Tool::Other {
+        name: name.to_string(),
+        args: input.clone(),
+    };
     match name {
-        "Bash" => s(input, "command").map(|command| Tool::Shell { command }).unwrap_or_else(other),
+        "Bash" => s(input, "command")
+            .map(|command| Tool::Shell { command })
+            .unwrap_or_else(other),
         "Read" => match s(input, "file_path") {
-            Some(path) => Tool::Read { path, offset: n(input, "offset"), limit: n(input, "limit") },
+            Some(path) => Tool::Read {
+                path,
+                offset: n(input, "offset"),
+                limit: n(input, "limit"),
+            },
             None => other(),
         },
         "Write" => match (s(input, "file_path"), s(input, "content")) {
             (Some(path), Some(content)) => Tool::Write { path, content },
             _ => other(),
         },
-        "Edit" => match (s(input, "file_path"), s(input, "old_string"), s(input, "new_string")) {
+        "Edit" => match (
+            s(input, "file_path"),
+            s(input, "old_string"),
+            s(input, "new_string"),
+        ) {
             // replace_all has no equivalent elsewhere; keep it as-is.
-            (Some(path), Some(o), Some(nw)) if input.get("replace_all").and_then(Value::as_bool) != Some(true) => {
-                Tool::Edit { path, edits: vec![(o, nw)] }
+            (Some(path), Some(o), Some(nw))
+                if input.get("replace_all").and_then(Value::as_bool) != Some(true) =>
+            {
+                Tool::Edit {
+                    path,
+                    edits: vec![(o, nw)],
+                }
             }
             _ => other(),
         },
@@ -99,13 +139,24 @@ pub fn from_claude_tool(name: &str, input: &Value) -> Tool {
 pub fn to_claude_tool(t: &Tool) -> (String, Value) {
     match t {
         Tool::Shell { command } => ("Bash".into(), json!({"command": command})),
-        Tool::Read { path, offset, limit } => {
+        Tool::Read {
+            path,
+            offset,
+            limit,
+        } => {
             let mut v = json!({"file_path": path});
-            if let Some(o) = offset { v["offset"] = json!(o); }
-            if let Some(l) = limit { v["limit"] = json!(l); }
+            if let Some(o) = offset {
+                v["offset"] = json!(o);
+            }
+            if let Some(l) = limit {
+                v["limit"] = json!(l);
+            }
             ("Read".into(), v)
         }
-        Tool::Write { path, content } => ("Write".into(), json!({"file_path": path, "content": content})),
+        Tool::Write { path, content } => (
+            "Write".into(),
+            json!({"file_path": path, "content": content}),
+        ),
         // Multi-edit calls are split into one Edit per change by the writer.
         Tool::Edit { path, edits } => (
             "Edit".into(),
@@ -116,11 +167,20 @@ pub fn to_claude_tool(t: &Tool) -> (String, Value) {
 }
 
 pub fn from_pi_tool(name: &str, args: &Value) -> Tool {
-    let other = || Tool::Other { name: name.to_string(), args: args.clone() };
+    let other = || Tool::Other {
+        name: name.to_string(),
+        args: args.clone(),
+    };
     match name {
-        "bash" => s(args, "command").map(|command| Tool::Shell { command }).unwrap_or_else(other),
+        "bash" => s(args, "command")
+            .map(|command| Tool::Shell { command })
+            .unwrap_or_else(other),
         "read" => match s(args, "path") {
-            Some(path) => Tool::Read { path, offset: n(args, "offset"), limit: n(args, "limit") },
+            Some(path) => Tool::Read {
+                path,
+                offset: n(args, "offset"),
+                limit: n(args, "limit"),
+            },
             None => other(),
         },
         "write" => match (s(args, "path"), s(args, "content")) {
@@ -128,11 +188,12 @@ pub fn from_pi_tool(name: &str, args: &Value) -> Tool {
             _ => other(),
         },
         "edit" => {
-            let edits: Option<Vec<(String, String)>> = args.get("edits").and_then(Value::as_array).map(|a| {
-                a.iter()
-                    .filter_map(|e| Some((s(e, "oldText")?, s(e, "newText")?)))
-                    .collect()
-            });
+            let edits: Option<Vec<(String, String)>> =
+                args.get("edits").and_then(Value::as_array).map(|a| {
+                    a.iter()
+                        .filter_map(|e| Some((s(e, "oldText")?, s(e, "newText")?)))
+                        .collect()
+                });
             match (s(args, "path"), edits) {
                 (Some(path), Some(edits)) if !edits.is_empty() => Tool::Edit { path, edits },
                 _ => other(),
@@ -145,13 +206,23 @@ pub fn from_pi_tool(name: &str, args: &Value) -> Tool {
 pub fn to_pi_tool(t: &Tool) -> (String, Value) {
     match t {
         Tool::Shell { command } => ("bash".into(), json!({"command": command})),
-        Tool::Read { path, offset, limit } => {
+        Tool::Read {
+            path,
+            offset,
+            limit,
+        } => {
             let mut v = json!({"path": path});
-            if let Some(o) = offset { v["offset"] = json!(o); }
-            if let Some(l) = limit { v["limit"] = json!(l); }
+            if let Some(o) = offset {
+                v["offset"] = json!(o);
+            }
+            if let Some(l) = limit {
+                v["limit"] = json!(l);
+            }
             ("read".into(), v)
         }
-        Tool::Write { path, content } => ("write".into(), json!({"path": path, "content": content})),
+        Tool::Write { path, content } => {
+            ("write".into(), json!({"path": path, "content": content}))
+        }
         Tool::Edit { path, edits } => (
             "edit".into(),
             json!({"path": path, "edits": edits.iter().map(|(o, n)| json!({"oldText": o, "newText": n})).collect::<Vec<_>>()}),
@@ -168,7 +239,10 @@ pub fn from_codex_call(name: &str, raw: &str) -> Tool {
         if let Some(cmd) = single_exec_command(raw) {
             return Tool::Shell { command: cmd };
         }
-        return Tool::Other { name: "codex_exec".into(), args: json!({"code": raw}) };
+        return Tool::Other {
+            name: "codex_exec".into(),
+            args: json!({"code": raw}),
+        };
     }
     let args: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({"input": raw}));
     match name {
@@ -179,16 +253,24 @@ pub fn from_codex_call(name: &str, raw: &str) -> Tool {
                 Some(Value::Array(a)) => {
                     let parts: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
                     match parts.as_slice() {
-                        [sh, flag, script] if sh.ends_with("sh") && flag.starts_with('-') => Some(script.to_string()),
+                        [sh, flag, script] if sh.ends_with("sh") && flag.starts_with('-') => {
+                            Some(script.to_string())
+                        }
                         _ => Some(parts.join(" ")),
                     }
                 }
                 _ => None,
             };
             cmd.map(|command| Tool::Shell { command })
-                .unwrap_or(Tool::Other { name: name.to_string(), args })
+                .unwrap_or(Tool::Other {
+                    name: name.to_string(),
+                    args,
+                })
         }
-        _ => Tool::Other { name: name.to_string(), args },
+        _ => Tool::Other {
+            name: name.to_string(),
+            args,
+        },
     }
 }
 
@@ -241,8 +323,12 @@ fn call_as_text(t: &Tool, source_name: impl Fn(&Tool) -> String) -> String {
         other => (source_name(other), to_claude_tool(other).1),
     };
     let args = match &args {
-        Value::Object(m) if m.len() == 1 && m.contains_key("code") => m["code"].as_str().unwrap_or("").to_string(),
-        Value::Object(m) if m.len() == 1 && m.contains_key("command") => m["command"].as_str().unwrap_or("").to_string(),
+        Value::Object(m) if m.len() == 1 && m.contains_key("code") => {
+            m["code"].as_str().unwrap_or("").to_string()
+        }
+        Value::Object(m) if m.len() == 1 && m.contains_key("command") => {
+            m["command"].as_str().unwrap_or("").to_string()
+        }
         v => v.to_string(),
     };
     format!("[called {name}] {}", cap(&args, TOOL_INPUT_MAX))
@@ -265,8 +351,18 @@ fn cap(s: &str, max: usize) -> String {
     }
     // Keep head and tail: errors and summaries tend to be at the end.
     let head: String = s.chars().take(max * 2 / 3).collect();
-    let tail: String = s.chars().rev().take(max / 3).collect::<Vec<_>>().into_iter().rev().collect();
-    format!("{head}\n… [{} chars omitted] …\n{tail}", s.chars().count() - head.chars().count() - tail.chars().count())
+    let tail: String = s
+        .chars()
+        .rev()
+        .take(max / 3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!(
+        "{head}\n… [{} chars omitted] …\n{tail}",
+        s.chars().count() - head.chars().count() - tail.chars().count()
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -281,7 +377,10 @@ fn push(msgs: &mut Vec<Msg>, role: Role, block: Block) {
     }
     match msgs.last_mut() {
         Some(m) if m.role == role => m.blocks.push(block),
-        _ => msgs.push(Msg { role, blocks: vec![block] }),
+        _ => msgs.push(Msg {
+            role,
+            blocks: vec![block],
+        }),
     }
 }
 
@@ -299,9 +398,15 @@ pub fn normalize(msgs: Vec<Msg>) -> Vec<Msg> {
                 // Calls left unanswered by the previous assistant turn.
                 if !pending.is_empty() {
                     for id in pending.drain(..) {
-                        push(&mut out, Role::User, Block::Result {
-                            id, output: "[no result recorded]".into(), is_error: true,
-                        });
+                        push(
+                            &mut out,
+                            Role::User,
+                            Block::Result {
+                                id,
+                                output: "[no result recorded]".into(),
+                                is_error: true,
+                            },
+                        );
                     }
                 }
                 for b in m.blocks {
@@ -316,26 +421,53 @@ pub fn normalize(msgs: Vec<Msg>) -> Vec<Msg> {
                 }
             }
             Role::User => {
-                let (results, rest): (Vec<Block>, Vec<Block>) =
-                    m.blocks.into_iter().partition(|b| matches!(b, Block::Result { .. }));
+                let (results, rest): (Vec<Block>, Vec<Block>) = m
+                    .blocks
+                    .into_iter()
+                    .partition(|b| matches!(b, Block::Result { .. }));
                 let mut answered = Vec::new();
                 for r in results {
-                    let Block::Result { id, output, is_error } = r else { continue };
+                    let Block::Result {
+                        id,
+                        output,
+                        is_error,
+                    } = r
+                    else {
+                        continue;
+                    };
                     if pending.contains(&id) {
                         answered.push(id.clone());
-                        push(&mut out, Role::User, Block::Result { id, output, is_error });
+                        push(
+                            &mut out,
+                            Role::User,
+                            Block::Result {
+                                id,
+                                output,
+                                is_error,
+                            },
+                        );
                     } else if !known.contains(&id) {
                         // A result whose call was lost (compaction cut):
                         // keep what it said, as text.
-                        push(&mut out, Role::User, Block::Text(format!("[tool result] {}", cap(&output, TOOL_OUTPUT_MAX))));
+                        push(
+                            &mut out,
+                            Role::User,
+                            Block::Text(format!("[tool result] {}", cap(&output, TOOL_OUTPUT_MAX))),
+                        );
                     }
                 }
                 pending.retain(|p| !answered.contains(p));
                 if !rest.is_empty() {
                     for id in pending.drain(..) {
-                        push(&mut out, Role::User, Block::Result {
-                            id, output: "[no result recorded]".into(), is_error: true,
-                        });
+                        push(
+                            &mut out,
+                            Role::User,
+                            Block::Result {
+                                id,
+                                output: "[no result recorded]".into(),
+                                is_error: true,
+                            },
+                        );
                     }
                     for b in rest {
                         push(&mut out, Role::User, b);
@@ -345,7 +477,15 @@ pub fn normalize(msgs: Vec<Msg>) -> Vec<Msg> {
         }
     }
     for id in pending.drain(..) {
-        push(&mut out, Role::User, Block::Result { id, output: "[no result recorded]".into(), is_error: true });
+        push(
+            &mut out,
+            Role::User,
+            Block::Result {
+                id,
+                output: "[no result recorded]".into(),
+                is_error: true,
+            },
+        );
     }
     // Must start on a user turn with text.
     while out.first().is_some_and(|m| m.role != Role::User) {
@@ -360,7 +500,11 @@ fn msg_chars(m: &Msg) -> usize {
         .map(|b| match b {
             Block::Text(t) => t.len(),
             Block::Result { output, .. } => output.len().min(TOOL_OUTPUT_MAX),
-            Block::Call { tool, .. } => to_claude_tool(tool).1.to_string().len().min(TOOL_INPUT_MAX * 4),
+            Block::Call { tool, .. } => to_claude_tool(tool)
+                .1
+                .to_string()
+                .len()
+                .min(TOOL_INPUT_MAX * 4),
         })
         .sum()
 }
@@ -393,13 +537,19 @@ pub fn fit_budget(msgs: Vec<Msg>, max_chars: usize) -> Vec<Msg> {
     }
     if start >= msgs.len() {
         // Even the last exchange doesn't fit; keep the last prompt onward.
-        start = msgs.iter().rposition(is_prompt).unwrap_or(msgs.len() - 1).max(1);
+        start = msgs
+            .iter()
+            .rposition(is_prompt)
+            .unwrap_or(msgs.len() - 1)
+            .max(1);
     }
     let dropped = start - 1;
     let mut out = vec![msgs[0].clone()];
     out.push(Msg {
         role: Role::Assistant,
-        blocks: vec![Block::Text(format!("[… {dropped} earlier messages omitted to fit this model's context]"))],
+        blocks: vec![Block::Text(format!(
+            "[… {dropped} earlier messages omitted to fit this model's context]"
+        ))],
     });
     out.extend(msgs.into_iter().skip(start));
     out
@@ -422,7 +572,9 @@ fn read_lines(path: &Path) -> std::io::Result<Vec<Value>> {
 /// on the 100 MB transcripts long Claude Code sessions reach).
 pub fn line_count(path: &Path) -> usize {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return 0 };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return 0;
+    };
     let mut buf = vec![0u8; 1 << 20];
     let mut n = 0;
     while let Ok(k) = f.read(&mut buf) {
@@ -437,7 +589,9 @@ pub fn line_count(path: &Path) -> usize {
 /// The last lines of a file as JSON, reading only its final `bytes`.
 fn tail_values(path: &Path, bytes: u64) -> Vec<Value> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(bytes);
     if f.seek(SeekFrom::Start(start)).is_err() {
@@ -450,7 +604,10 @@ fn tail_values(path: &Path, bytes: u64) -> Vec<Value> {
     if start > 0 && !lines.is_empty() {
         lines.remove(0); // partial first line
     }
-    lines.iter().filter_map(|l| serde_json::from_str(l).ok()).collect()
+    lines
+        .iter()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect()
 }
 
 fn result_text(content: &Value) -> String {
@@ -460,7 +617,11 @@ fn result_text(content: &Value) -> String {
             .iter()
             .map(|p| match p.get("type").and_then(Value::as_str) {
                 Some("image") | Some("input_image") => "[image omitted]".to_string(),
-                _ => p.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+                _ => p
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -538,14 +699,24 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
                 for p in content.as_array().into_iter().flatten() {
                     match p.get("type").and_then(Value::as_str) {
                         Some("tool_result") => {
-                            let output = strip_tagged(&result_text(p.get("content").unwrap_or(&Value::Null)), "system-reminder");
-                            push(&mut msgs, Role::User, Block::Result {
-                                id: s(p, "tool_use_id").unwrap_or_default(),
-                                output,
-                                is_error: p.get("is_error").and_then(Value::as_bool) == Some(true),
-                            });
+                            let output = strip_tagged(
+                                &result_text(p.get("content").unwrap_or(&Value::Null)),
+                                "system-reminder",
+                            );
+                            push(
+                                &mut msgs,
+                                Role::User,
+                                Block::Result {
+                                    id: s(p, "tool_use_id").unwrap_or_default(),
+                                    output,
+                                    is_error: p.get("is_error").and_then(Value::as_bool)
+                                        == Some(true),
+                                },
+                            );
                         }
-                        Some("image") => push(&mut msgs, Role::User, Block::Text("[image omitted]".into())),
+                        Some("image") => {
+                            push(&mut msgs, Role::User, Block::Text("[image omitted]".into()))
+                        }
                         _ => {}
                     }
                 }
@@ -555,11 +726,23 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
                 flush(&mut msgs, &mut queued);
                 for p in content.as_array().into_iter().flatten() {
                     match p.get("type").and_then(Value::as_str) {
-                        Some("text") => push(&mut msgs, Role::Assistant, Block::Text(s(p, "text").unwrap_or_default())),
+                        Some("text") => push(
+                            &mut msgs,
+                            Role::Assistant,
+                            Block::Text(s(p, "text").unwrap_or_default()),
+                        ),
                         Some("tool_use") => {
                             let name = s(p, "name").unwrap_or_default();
-                            let tool = from_claude_tool(&name, p.get("input").unwrap_or(&Value::Null));
-                            push(&mut msgs, Role::Assistant, Block::Call { id: s(p, "id").unwrap_or_default(), tool });
+                            let tool =
+                                from_claude_tool(&name, p.get("input").unwrap_or(&Value::Null));
+                            push(
+                                &mut msgs,
+                                Role::Assistant,
+                                Block::Call {
+                                    id: s(p, "id").unwrap_or_default(),
+                                    tool,
+                                },
+                            );
                         }
                         _ => {}
                     }
@@ -577,13 +760,19 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
 /// it is sent and closes it with a `remove` (taken in, or taken back for
 /// editing), a `dequeue` (delivered as the next turn) or `popAll`.
 pub fn claude_pending(path: &Path) -> Vec<String> {
-    let Ok(lines) = read_lines(path) else { return Vec::new() };
+    let Ok(lines) = read_lines(path) else {
+        return Vec::new();
+    };
     let mut open: Vec<Option<String>> = Vec::new();
     for e in &lines {
         if e.get("type").and_then(Value::as_str) != Some("queue-operation") {
             continue;
         }
-        let content = e.get("content").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let content = e
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
         match e.get("operation").and_then(Value::as_str) {
             Some("enqueue") => open.push(enqueued_prompt(e).or(Some(String::new()))),
             Some("remove") => {
@@ -609,7 +798,10 @@ pub fn claude_pending(path: &Path) -> Vec<String> {
             _ => {}
         }
     }
-    open.into_iter().flatten().filter(|t| !t.is_empty()).collect()
+    open.into_iter()
+        .flatten()
+        .filter(|t| !t.is_empty())
+        .collect()
 }
 
 /// The `operation` of the newest queue-operation entry in a Claude Code
@@ -631,7 +823,11 @@ fn enqueued_prompt(e: &Value) -> Option<String> {
         return None;
     }
     let t = e.get("content").and_then(Value::as_str)?.trim();
-    if t.is_empty() || t.starts_with("<task-notification") || t.starts_with("<agent-message") || t.starts_with("<system") {
+    if t.is_empty()
+        || t.starts_with("<task-notification")
+        || t.starts_with("<agent-message")
+        || t.starts_with("<system")
+    {
         return None;
     }
     Some(t.to_string())
@@ -644,7 +840,10 @@ fn queued_prompt(e: &Value) -> Option<String> {
     if a.get("type").and_then(Value::as_str) != Some("queued_command") {
         return None;
     }
-    if a.get("commandMode").and_then(Value::as_str).is_some_and(|m| m != "prompt") {
+    if a.get("commandMode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m != "prompt")
+    {
         return None;
     }
     let t = a.get("prompt").and_then(Value::as_str)?.trim();
@@ -663,22 +862,46 @@ pub fn read_codex(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
                         push(msgs, Role::User, Block::Text(t));
                     }
                 }
-                Some("assistant") => push(msgs, Role::Assistant, Block::Text(codex_content_text(p))),
+                Some("assistant") => {
+                    push(msgs, Role::Assistant, Block::Text(codex_content_text(p)))
+                }
                 _ => {}
             },
             Some("function_call") => {
                 let raw = s(p, "arguments").unwrap_or_default();
                 let tool = from_codex_call(&s(p, "name").unwrap_or_default(), &raw);
-                push(msgs, Role::Assistant, Block::Call { id: s(p, "call_id").unwrap_or_default(), tool });
+                push(
+                    msgs,
+                    Role::Assistant,
+                    Block::Call {
+                        id: s(p, "call_id").unwrap_or_default(),
+                        tool,
+                    },
+                );
             }
             Some("custom_tool_call") => {
                 let raw = s(p, "input").unwrap_or_default();
                 let tool = from_codex_call(&s(p, "name").unwrap_or_default(), &raw);
-                push(msgs, Role::Assistant, Block::Call { id: s(p, "call_id").unwrap_or_default(), tool });
+                push(
+                    msgs,
+                    Role::Assistant,
+                    Block::Call {
+                        id: s(p, "call_id").unwrap_or_default(),
+                        tool,
+                    },
+                );
             }
             Some("function_call_output" | "custom_tool_call_output") => {
                 let out = result_text(p.get("output").unwrap_or(&Value::Null));
-                push(msgs, Role::User, Block::Result { id: s(p, "call_id").unwrap_or_default(), output: out, is_error: false });
+                push(
+                    msgs,
+                    Role::User,
+                    Block::Result {
+                        id: s(p, "call_id").unwrap_or_default(),
+                        output: out,
+                        is_error: false,
+                    },
+                );
             }
             _ => {}
         }
@@ -695,7 +918,12 @@ pub fn read_codex(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
                 push(&mut msgs, Role::User, Block::Text(
                     "[Earlier conversation was compacted by Codex; its summary is not readable outside Codex.]".into(),
                 ));
-                for p in e.pointer("/payload/replacement_history").and_then(Value::as_array).into_iter().flatten() {
+                for p in e
+                    .pointer("/payload/replacement_history")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     item(&mut msgs, p);
                 }
             }
@@ -719,12 +947,18 @@ fn pi_path(lines: &[Value]) -> Vec<&Value> {
         return Vec::new();
     };
     let mut path = vec![cur];
-    while let Some(p) = cur.get("parentId").and_then(Value::as_str).and_then(|p| by_id.get(p)) {
+    while let Some(p) = cur
+        .get("parentId")
+        .and_then(Value::as_str)
+        .and_then(|p| by_id.get(p))
+    {
         cur = p;
         path.push(cur);
     }
     path.reverse();
-    path.into_iter().filter(|e| e.get("type").and_then(Value::as_str) == Some("message")).collect()
+    path.into_iter()
+        .filter(|e| e.get("type").and_then(Value::as_str) == Some("message"))
+        .collect()
 }
 
 pub fn pi_entry_count(path: &Path) -> usize {
@@ -738,24 +972,51 @@ pub fn read_pi(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     for e in pi_path(&lines).into_iter().skip(from) {
         let m = &e["message"];
         match m.get("role").and_then(Value::as_str) {
-            Some("user") => push(&mut msgs, Role::User, Block::Text(result_text(m.get("content").unwrap_or(&Value::Null)))),
+            Some("user") => push(
+                &mut msgs,
+                Role::User,
+                Block::Text(result_text(m.get("content").unwrap_or(&Value::Null))),
+            ),
             Some("assistant") => {
-                for b in m.get("content").and_then(Value::as_array).into_iter().flatten() {
+                for b in m
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     match b.get("type").and_then(Value::as_str) {
-                        Some("text") => push(&mut msgs, Role::Assistant, Block::Text(s(b, "text").unwrap_or_default())),
+                        Some("text") => push(
+                            &mut msgs,
+                            Role::Assistant,
+                            Block::Text(s(b, "text").unwrap_or_default()),
+                        ),
                         Some("toolCall") => {
-                            let tool = from_pi_tool(&s(b, "name").unwrap_or_default(), b.get("arguments").unwrap_or(&Value::Null));
-                            push(&mut msgs, Role::Assistant, Block::Call { id: s(b, "id").unwrap_or_default(), tool });
+                            let tool = from_pi_tool(
+                                &s(b, "name").unwrap_or_default(),
+                                b.get("arguments").unwrap_or(&Value::Null),
+                            );
+                            push(
+                                &mut msgs,
+                                Role::Assistant,
+                                Block::Call {
+                                    id: s(b, "id").unwrap_or_default(),
+                                    tool,
+                                },
+                            );
                         }
                         _ => {}
                     }
                 }
             }
-            Some("toolResult") => push(&mut msgs, Role::User, Block::Result {
-                id: s(m, "toolCallId").unwrap_or_default(),
-                output: result_text(m.get("content").unwrap_or(&Value::Null)),
-                is_error: m.get("isError").and_then(Value::as_bool) == Some(true),
-            }),
+            Some("toolResult") => push(
+                &mut msgs,
+                Role::User,
+                Block::Result {
+                    id: s(m, "toolCallId").unwrap_or_default(),
+                    output: result_text(m.get("content").unwrap_or(&Value::Null)),
+                    is_error: m.get("isError").and_then(Value::as_bool) == Some(true),
+                },
+            ),
             _ => {}
         }
     }
@@ -778,31 +1039,51 @@ pub fn last_assistant_text(backend: Backend, path: &Path) -> Option<String> {
         lines.remove(0);
     }
     for l in lines.iter().rev() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(l) else {
+            continue;
+        };
         let found = match backend {
             Backend::Claude => (v.get("type").and_then(Value::as_str) == Some("assistant")
                 && v.get("isSidechain").and_then(Value::as_bool) != Some(true))
             .then(|| {
-                v.pointer("/message/content")?.as_array()?.iter().rev().find_map(|b| {
-                    (b.get("type").and_then(Value::as_str) == Some("text")).then(|| s(b, "text")).flatten()
-                })
+                v.pointer("/message/content")?
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find_map(|b| {
+                        (b.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| s(b, "text"))
+                            .flatten()
+                    })
             })
             .flatten(),
-            Backend::Codex => (v.pointer("/payload/type").and_then(Value::as_str) == Some("message")
+            Backend::Codex => (v.pointer("/payload/type").and_then(Value::as_str)
+                == Some("message")
                 && v.pointer("/payload/role").and_then(Value::as_str) == Some("assistant"))
             .then(|| codex_content_text(&v["payload"]))
             .filter(|t| !t.trim().is_empty()),
-            Backend::Pi => (v.pointer("/message/role").and_then(Value::as_str) == Some("assistant"))
-                .then(|| {
-                    v.pointer("/message/content")?.as_array()?.iter().rev().find_map(|b| {
-                        (b.get("type").and_then(Value::as_str) == Some("text")).then(|| s(b, "text")).flatten()
+            Backend::Pi => (v.pointer("/message/role").and_then(Value::as_str)
+                == Some("assistant"))
+            .then(|| {
+                v.pointer("/message/content")?
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find_map(|b| {
+                        (b.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| s(b, "text"))
+                            .flatten()
                     })
-                })
-                .flatten(),
+            })
+            .flatten(),
         };
         if let Some(t) = found.filter(|t| !t.trim().is_empty()) {
             // First non-empty line, stripped of markdown formatting noise.
-            let line = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("```")).unwrap_or("");
+            let line = t
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with("```"))
+                .unwrap_or("");
             return Some(strip_markdown_line(line));
         }
     }
@@ -861,7 +1142,12 @@ pub fn strip_markdown_line(line: &str) -> String {
     out.trim().to_string()
 }
 
-pub fn read(backend: Backend, path: &Path, from: usize, reader: Reader) -> std::io::Result<Vec<Msg>> {
+pub fn read(
+    backend: Backend,
+    path: &Path,
+    from: usize,
+    reader: Reader,
+) -> std::io::Result<Vec<Msg>> {
     match backend {
         Backend::Claude => read_claude_for(path, from, reader),
         Backend::Codex => read_codex(path, from),
@@ -875,13 +1161,23 @@ pub fn read(backend: Backend, path: &Path, from: usize, reader: Reader) -> std::
 
 fn now_ts() -> (String, i64) {
     let now = chrono::Utc::now();
-    (now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true), now.timestamp_millis())
+    (
+        now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        now.timestamp_millis(),
+    )
 }
 
 /// Tool call ids must be `[A-Za-z0-9_-]` for the Anthropic API.
 fn clean_id(id: &str, i: usize) -> String {
-    let c: String = id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').collect();
-    if c.is_empty() { format!("call_{i}") } else { c }
+    let c: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if c.is_empty() {
+        format!("call_{i}")
+    } else {
+        c
+    }
 }
 
 /// Append `msgs` to a pi session file (creating it with a header when
@@ -894,15 +1190,26 @@ pub fn append_pi(
     model: Option<&str>,
 ) -> std::io::Result<Option<String>> {
     let (ts, ms) = now_ts();
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)?;
     if parent.is_none() {
         let id = uuid::Uuid::new_v4().to_string();
-        writeln!(f, "{}", json!({"type": "session", "version": 3, "id": id, "timestamp": ts, "cwd": cwd}))?;
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "session", "version": 3, "id": id, "timestamp": ts, "cwd": cwd})
+        )?;
     }
     let mut parent = parent;
     let mut emit = |f: &mut std::fs::File, message: Value| -> std::io::Result<()> {
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-        writeln!(f, "{}", json!({"type": "message", "id": id, "parentId": parent, "timestamp": ts, "message": message}))?;
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "message", "id": id, "parentId": parent, "timestamp": ts, "message": message})
+        )?;
         parent = Some(id);
         Ok(())
     };
@@ -927,32 +1234,49 @@ pub fn append_pi(
                 let has_calls = content.iter().any(|c| c["type"] == "toolCall");
                 // provider "imported": pi then treats these as another
                 // model's turns and re-normalizes call ids per provider.
-                emit(&mut f, json!({"role": "assistant", "content": content, "api": "openai-completions",
+                emit(
+                    &mut f,
+                    json!({"role": "assistant", "content": content, "api": "openai-completions",
                     "provider": "imported", "model": "imported", "usage": usage,
-                    "stopReason": if has_calls { "toolUse" } else { "stop" }, "timestamp": ms}))?;
+                    "stopReason": if has_calls { "toolUse" } else { "stop" }, "timestamp": ms}),
+                )?;
             }
             Role::User => {
                 let mut text = Vec::new();
                 for b in &m.blocks {
                     match b {
-                        Block::Result { id, output, is_error } => emit(&mut f, json!({"role": "toolResult",
+                        Block::Result {
+                            id,
+                            output,
+                            is_error,
+                        } => emit(
+                            &mut f,
+                            json!({"role": "toolResult",
                             "toolCallId": clean_id(id, i), "toolName": names.get(id).cloned().unwrap_or_default(),
                             "content": [{"type": "text", "text": cap(output, TOOL_OUTPUT_MAX)}],
-                            "isError": is_error, "timestamp": ms}))?,
+                            "isError": is_error, "timestamp": ms}),
+                        )?,
                         Block::Text(t) => text.push(t.clone()),
                         Block::Call { .. } => {}
                     }
                 }
                 if !text.is_empty() {
-                    emit(&mut f, json!({"role": "user", "content": [{"type": "text", "text": text.join("\n\n")}], "timestamp": ms}))?;
+                    emit(
+                        &mut f,
+                        json!({"role": "user", "content": [{"type": "text", "text": text.join("\n\n")}], "timestamp": ms}),
+                    )?;
                 }
             }
         }
     }
     if let Some((provider, model_id)) = model.and_then(|m| m.split_once('/')) {
         let id = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
-        writeln!(f, "{}", json!({"type": "model_change", "id": id, "parentId": parent, "timestamp": ts,
-            "provider": provider, "modelId": model_id}))?;
+        writeln!(
+            f,
+            "{}",
+            json!({"type": "model_change", "id": id, "parentId": parent, "timestamp": ts,
+            "provider": provider, "modelId": model_id})
+        )?;
         parent = Some(id);
     }
     Ok(parent)
@@ -962,13 +1286,18 @@ pub fn append_pi(
 pub fn pi_leaf(file: &Path) -> Option<String> {
     let lines = read_lines(file).ok()?;
     lines.iter().rev().find_map(|e| {
-        (e.get("type").and_then(Value::as_str) != Some("session")).then(|| s(e, "id")).flatten()
+        (e.get("type").and_then(Value::as_str) != Some("session"))
+            .then(|| s(e, "id"))
+            .flatten()
     })
 }
 
 /// ~/.claude/projects/<cwd with every non-alphanumeric char as '-'>/
 pub fn claude_project_dir(cwd: &str) -> PathBuf {
-    let enc: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let enc: String = cwd
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
     crate::paths::claude_projects_dir().join(enc)
 }
 
@@ -984,13 +1313,19 @@ pub fn append_claude(
     parent: Option<String>,
     model: Option<&str>,
 ) -> std::io::Result<Option<String>> {
-    let model = model.map(str::to_string).or_else(|| claude_last_model(file));
+    let model = model
+        .map(str::to_string)
+        .or_else(|| claude_last_model(file));
     if let Some(d) = file.parent() {
         std::fs::create_dir_all(d)?;
     }
     let (ts, _) = now_ts();
-    let branch = crate::repo::git(Path::new(cwd), &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_else(|| "HEAD".into());
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    let branch = crate::repo::git(Path::new(cwd), &["rev-parse", "--abbrev-ref", "HEAD"])
+        .unwrap_or_else(|| "HEAD".into());
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)?;
     let mut parent = parent;
     for (i, m) in msgs.iter().enumerate() {
         let uuid = uuid::Uuid::new_v4().to_string();
@@ -1006,15 +1341,25 @@ pub fn append_claude(
                                 "input": {"file_path": path, "old_string": o, "new_string": nw}}));
                         }
                     }
-                    Tool::Other { .. } => content.push(json!({"type": "text", "text": call_as_text(tool, neutral_name)})),
+                    Tool::Other { .. } => content
+                        .push(json!({"type": "text", "text": call_as_text(tool, neutral_name)})),
                     _ => {
                         let (name, input) = to_claude_tool(tool);
                         content.push(json!({"type": "tool_use", "id": clean_id(id, i), "name": name, "input": input}));
                     }
                 },
-                (Role::User, Block::Result { id, output, is_error }) => {
-                    content.push(json!({"type": "tool_result", "tool_use_id": clean_id(id, i),
-                        "content": cap(output, TOOL_OUTPUT_MAX), "is_error": is_error}));
+                (
+                    Role::User,
+                    Block::Result {
+                        id,
+                        output,
+                        is_error,
+                    },
+                ) => {
+                    content.push(
+                        json!({"type": "tool_result", "tool_use_id": clean_id(id, i),
+                        "content": cap(output, TOOL_OUTPUT_MAX), "is_error": is_error}),
+                    );
                 }
                 _ => {}
             }
@@ -1054,7 +1399,10 @@ pub fn claude_ready(msgs: Vec<Msg>) -> Vec<Msg> {
             .blocks
             .into_iter()
             .map(|b| match b {
-                Block::Call { id, tool: t @ Tool::Other { .. } } => {
+                Block::Call {
+                    id,
+                    tool: t @ Tool::Other { .. },
+                } => {
                     other_ids.insert(id);
                     Block::Text(call_as_text(&t, neutral_name))
                 }
@@ -1064,7 +1412,10 @@ pub fn claude_ready(msgs: Vec<Msg>) -> Vec<Msg> {
                 other => other,
             })
             .collect();
-        out.push(Msg { role: m.role, blocks });
+        out.push(Msg {
+            role: m.role,
+            blocks,
+        });
     }
     out
 }
@@ -1074,7 +1425,11 @@ pub fn claude_last_model(file: &Path) -> Option<String> {
     let lines = tail_values(file, 4 << 20);
     lines.iter().rev().find_map(|e| {
         (e.get("type").and_then(Value::as_str) == Some("assistant"))
-            .then(|| e.pointer("/message/model").and_then(Value::as_str).map(str::to_string))
+            .then(|| {
+                e.pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
             .flatten()
             .filter(|m| m != "imported" && m != "<synthetic>")
     })
@@ -1096,7 +1451,10 @@ pub fn fork_claude(src: &Path, dst: &Path, new_id: &str) -> std::io::Result<()> 
     if let Some(d) = dst.parent() {
         std::fs::create_dir_all(d)?;
     }
-    let old_id = src.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let old_id = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let (old, new) = (old_id.as_bytes(), new_id.as_bytes());
     let mut input = BufReader::with_capacity(1 << 20, std::fs::File::open(src)?);
     let mut out = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(dst)?);
@@ -1141,14 +1499,23 @@ pub fn part_path(file: &Path) -> PathBuf {
 pub fn write_codex(msgs: &[Msg], cwd: &str) -> std::io::Result<(String, PathBuf)> {
     let now = chrono::Utc::now();
     let id = uuid::Uuid::now_v7().to_string();
-    let dir = crate::paths::codex_dir().join("sessions").join(now.format("%Y/%m/%d").to_string());
+    let dir = crate::paths::codex_dir()
+        .join("sessions")
+        .join(now.format("%Y/%m/%d").to_string());
     std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("rollout-{}-{id}.jsonl", now.format("%Y-%m-%dT%H-%M-%S")));
+    let file = dir.join(format!(
+        "rollout-{}-{id}.jsonl",
+        now.format("%Y-%m-%dT%H-%M-%S")
+    ));
     let ts = now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let mut f = std::fs::File::create(&file)?;
-    writeln!(f, "{}", json!({"timestamp": ts, "type": "session_meta", "payload": {
+    writeln!(
+        f,
+        "{}",
+        json!({"timestamp": ts, "type": "session_meta", "payload": {
         "id": id, "session_id": id, "timestamp": ts, "cwd": cwd, "originator": "orchestra",
-        "cli_version": "0.0.0", "source": "cli", "thread_source": "user", "model_provider": "openai"}}))?;
+        "cli_version": "0.0.0", "source": "cli", "thread_source": "user", "model_provider": "openai"}})
+    )?;
     for m in msgs {
         let (role, kind) = match m.role {
             Role::User => ("user", "input_text"),
@@ -1160,13 +1527,23 @@ pub fn write_codex(msgs: &[Msg], cwd: &str) -> std::io::Result<(String, PathBuf)
             .map(|b| match b {
                 Block::Text(t) => t.clone(),
                 Block::Call { tool, .. } => call_as_text(tool, neutral_name),
-                Block::Result { output, is_error, .. } => {
-                    format!("[result{}]\n{}", if *is_error { " (error)" } else { "" }, cap(output, TOOL_OUTPUT_MAX))
+                Block::Result {
+                    output, is_error, ..
+                } => {
+                    format!(
+                        "[result{}]\n{}",
+                        if *is_error { " (error)" } else { "" },
+                        cap(output, TOOL_OUTPUT_MAX)
+                    )
                 }
             })
             .collect();
-        writeln!(f, "{}", json!({"timestamp": ts, "type": "response_item", "payload": {
-            "type": "message", "role": role, "content": [{"type": kind, "text": text.join("\n\n")}]}}))?;
+        writeln!(
+            f,
+            "{}",
+            json!({"timestamp": ts, "type": "response_item", "payload": {
+            "type": "message", "role": role, "content": [{"type": kind, "text": text.join("\n\n")}]}})
+        )?;
     }
     Ok((id, file))
 }
@@ -1194,20 +1571,33 @@ mod tests {
     use super::*;
 
     fn text(role: Role, t: &str) -> Msg {
-        Msg { role, blocks: vec![Block::Text(t.into())] }
+        Msg {
+            role,
+            blocks: vec![Block::Text(t.into())],
+        }
     }
     fn write_jsonl(p: &Path, lines: &[Value]) {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, lines.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        std::fs::write(
+            p,
+            lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+        )
+        .unwrap();
     }
 
     #[test]
     fn tool_mapping_roundtrips() {
         let cases = [
             ("Bash", json!({"command": "ls -la", "description": "list"})),
-            ("Read", json!({"file_path": "/a.rs", "offset": 10, "limit": 5})),
+            (
+                "Read",
+                json!({"file_path": "/a.rs", "offset": 10, "limit": 5}),
+            ),
             ("Write", json!({"file_path": "/a.rs", "content": "x"})),
-            ("Edit", json!({"file_path": "/a.rs", "old_string": "a", "new_string": "b"})),
+            (
+                "Edit",
+                json!({"file_path": "/a.rs", "old_string": "a", "new_string": "b"}),
+            ),
         ];
         for (name, input) in cases {
             let t = from_claude_tool(name, &input);
@@ -1217,39 +1607,82 @@ mod tests {
             let (cn, _) = to_claude_tool(&t);
             assert_eq!(cn, name);
         }
-        let t = from_claude_tool("Edit", &json!({"file_path": "/a", "old_string": "a", "new_string": "b", "replace_all": true}));
-        assert!(matches!(t, Tool::Other { .. }), "replace_all has no equivalent");
-        assert!(matches!(from_claude_tool("WebFetch", &json!({"url": "x"})), Tool::Other { .. }));
+        let t = from_claude_tool(
+            "Edit",
+            &json!({"file_path": "/a", "old_string": "a", "new_string": "b", "replace_all": true}),
+        );
+        assert!(
+            matches!(t, Tool::Other { .. }),
+            "replace_all has no equivalent"
+        );
+        assert!(matches!(
+            from_claude_tool("WebFetch", &json!({"url": "x"})),
+            Tool::Other { .. }
+        ));
     }
 
     #[test]
     fn codex_exec_cells() {
         assert_eq!(
-            from_codex_call("exec", r#"text(await tools.exec_command({cmd:"pwd && rg --files -g \"AGENTS.md\"","max_output_tokens":2000}));"#),
-            Tool::Shell { command: "pwd && rg --files -g \"AGENTS.md\"".into() }
+            from_codex_call(
+                "exec",
+                r#"text(await tools.exec_command({cmd:"pwd && rg --files -g \"AGENTS.md\"","max_output_tokens":2000}));"#
+            ),
+            Tool::Shell {
+                command: "pwd && rg --files -g \"AGENTS.md\"".into()
+            }
         );
         assert!(matches!(
             from_codex_call("exec", "const a = await tools.exec_command({cmd:'ls'}); const b = await tools.exec_command({cmd:'pwd'});"),
             Tool::Other { .. }
         ));
         assert_eq!(
-            from_codex_call("shell", r#"{"command":["bash","-lc","cargo test"],"workdir":"/r"}"#),
-            Tool::Shell { command: "cargo test".into() }
+            from_codex_call(
+                "shell",
+                r#"{"command":["bash","-lc","cargo test"],"workdir":"/r"}"#
+            ),
+            Tool::Shell {
+                command: "cargo test".into()
+            }
         );
-        assert!(matches!(from_codex_call("wait", r#"{"cell_id":"1"}"#), Tool::Other { .. }));
+        assert!(matches!(
+            from_codex_call("wait", r#"{"cell_id":"1"}"#),
+            Tool::Other { .. }
+        ));
     }
 
     #[test]
     fn normalize_pairs_calls_and_results() {
-        let call = |id: &str| Block::Call { id: id.into(), tool: Tool::Shell { command: "ls".into() } };
-        let res = |id: &str| Block::Result { id: id.into(), output: "ok".into(), is_error: false };
+        let call = |id: &str| Block::Call {
+            id: id.into(),
+            tool: Tool::Shell {
+                command: "ls".into(),
+            },
+        };
+        let res = |id: &str| Block::Result {
+            id: id.into(),
+            output: "ok".into(),
+            is_error: false,
+        };
         let msgs = vec![
             text(Role::Assistant, "leading assistant turn is dropped"),
             text(Role::User, "go"),
-            Msg { role: Role::Assistant, blocks: vec![call("a"), call("b")] },
-            Msg { role: Role::User, blocks: vec![res("a"), res("zzz")] }, // b orphaned, zzz unknown
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("done".into())] },
-            Msg { role: Role::Assistant, blocks: vec![call("c")] }, // merged, never answered
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![call("a"), call("b")],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![res("a"), res("zzz")],
+            }, // b orphaned, zzz unknown
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("done".into())],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![call("c")],
+            }, // merged, never answered
         ];
         let out = normalize(msgs);
         assert_eq!(out[0].role, Role::User);
@@ -1259,25 +1692,64 @@ mod tests {
         let results: Vec<&str> = out
             .iter()
             .flat_map(|m| &m.blocks)
-            .filter_map(|b| if let Block::Result { id, .. } = b { Some(id.as_str()) } else { None })
+            .filter_map(|b| {
+                if let Block::Result { id, .. } = b {
+                    Some(id.as_str())
+                } else {
+                    None
+                }
+            })
             .collect();
-        assert_eq!(results, vec!["a", "b", "c"], "b and c get synthesized results; zzz becomes text");
-        assert!(out.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Text(t) if t.starts_with("[tool result]"))));
+        assert_eq!(
+            results,
+            vec!["a", "b", "c"],
+            "b and c get synthesized results; zzz becomes text"
+        );
+        assert!(out
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .any(|b| matches!(b, Block::Text(t) if t.starts_with("[tool result]"))));
     }
 
     #[test]
     fn budget_cuts_at_prompts_only() {
         let mut msgs = vec![text(Role::User, "first")];
         for i in 0..6 {
-            msgs.push(Msg { role: Role::Assistant, blocks: vec![Block::Call { id: format!("c{i}"), tool: Tool::Shell { command: "x".repeat(50) } }] });
-            msgs.push(Msg { role: Role::User, blocks: vec![Block::Result { id: format!("c{i}"), output: "y".repeat(100), is_error: false }, Block::Text(format!("prompt {i}"))] });
+            msgs.push(Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Call {
+                    id: format!("c{i}"),
+                    tool: Tool::Shell {
+                        command: "x".repeat(50),
+                    },
+                }],
+            });
+            msgs.push(Msg {
+                role: Role::User,
+                blocks: vec![
+                    Block::Result {
+                        id: format!("c{i}"),
+                        output: "y".repeat(100),
+                        is_error: false,
+                    },
+                    Block::Text(format!("prompt {i}")),
+                ],
+            });
         }
         let out = normalize(fit_budget(normalize(msgs), 500));
         assert!(matches!(&out[0].blocks[0], Block::Text(t) if t == "first"));
         assert!(matches!(&out[1].blocks[0], Block::Text(t) if t.contains("omitted")));
         // Every call still has its result.
-        let calls = out.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Call { .. })).count();
-        let results = out.iter().flat_map(|m| &m.blocks).filter(|b| matches!(b, Block::Result { .. })).count();
+        let calls = out
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter(|b| matches!(b, Block::Call { .. }))
+            .count();
+        let results = out
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter(|b| matches!(b, Block::Result { .. }))
+            .count();
         assert_eq!(calls, results);
     }
 
@@ -1285,14 +1757,17 @@ mod tests {
     fn claude_mid_turn_messages_show_after_their_result() {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"fix it"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
-            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"also check tests","commandMode":"prompt"}}),
-            json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>","commandMode":"task-notification"}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a b"}]}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}),
-        ]);
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","message":{"content":"fix it"}}),
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"ls"}}]}}),
+                json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"also check tests","commandMode":"prompt"}}),
+                json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"<task-notification>","commandMode":"task-notification"}}),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"a b"}]}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}),
+            ],
+        );
         let msgs = read_claude(&cc, 0).unwrap();
         assert_eq!(msgs.len(), 4);
         assert!(matches!(&msgs[2].blocks[0], Block::Result { .. }));
@@ -1304,19 +1779,37 @@ mod tests {
     fn compaction_cut_is_for_agents_only() {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"write plan.md"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"plan.md is written"}]}}),
-            json!({"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued..."}}),
-            json!({"type":"user","message":{"content":"next"}}),
-        ]);
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","message":{"content":"write plan.md"}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"plan.md is written"}]}}),
+                json!({"type":"user","isCompactSummary":true,"message":{"content":"This session is being continued..."}}),
+                json!({"type":"user","message":{"content":"next"}}),
+            ],
+        );
         let texts = |r: Reader| -> Vec<String> {
-            read_claude_for(&cc, 0, r).unwrap().iter().flat_map(|m| m.blocks.clone())
-                .filter_map(|b| match b { Block::Text(t) => Some(t), _ => None }).collect()
+            read_claude_for(&cc, 0, r)
+                .unwrap()
+                .iter()
+                .flat_map(|m| m.blocks.clone())
+                .filter_map(|b| match b {
+                    Block::Text(t) => Some(t),
+                    _ => None,
+                })
+                .collect()
         };
-        assert_eq!(texts(Reader::Agent), vec!["This session is being continued...", "next"]);
-        assert_eq!(texts(Reader::Human), vec!["write plan.md", "plan.md is written", COMPACTED, "next"]);
-        let lines = crate::kanban_view::format_conversation(&read_claude_for(&cc, 0, Reader::Human).unwrap());
+        assert_eq!(
+            texts(Reader::Agent),
+            vec!["This session is being continued...", "next"]
+        );
+        assert_eq!(
+            texts(Reader::Human),
+            vec!["write plan.md", "plan.md is written", COMPACTED, "next"]
+        );
+        let lines = crate::kanban_view::format_conversation(
+            &read_claude_for(&cc, 0, Reader::Human).unwrap(),
+        );
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[2].kind, crate::kanban_view::PreviewKind::Muted);
     }
@@ -1326,17 +1819,23 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
         let op = |o: &str| json!({"type":"queue-operation","operation":o,"content":"x"});
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"fix it"}}),
-            op("enqueue"),
-            op("enqueue"),
-            op("popAll"),
-            op("popAll"),
-            json!({"type":"assistant","message":{"content":"ok"}}),
-        ]);
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","message":{"content":"fix it"}}),
+                op("enqueue"),
+                op("enqueue"),
+                op("popAll"),
+                op("popAll"),
+                json!({"type":"assistant","message":{"content":"ok"}}),
+            ],
+        );
         assert_eq!(claude_last_queue_op(&cc).as_deref(), Some("popAll"));
         let none = tmp.path().join("none.jsonl");
-        write_jsonl(&none, &[json!({"type":"user","message":{"content":"fix it"}})]);
+        write_jsonl(
+            &none,
+            &[json!({"type":"user","message":{"content":"fix it"}})],
+        );
         assert_eq!(claude_last_queue_op(&none), None);
     }
 
@@ -1346,30 +1845,52 @@ mod tests {
         let cc = tmp.path().join("cc.jsonl");
         let op = |o: &str, c: Option<&str>, r: Option<&str>| {
             let mut v = json!({"type":"queue-operation","operation":o});
-            if let Some(c) = c { v["content"] = json!(c); }
-            if let Some(r) = r { v["reason"] = json!(r); }
+            if let Some(c) = c {
+                v["content"] = json!(c);
+            }
+            if let Some(r) = r {
+                v["reason"] = json!(r);
+            }
             v
         };
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"fix it"}}),
-            op("enqueue", Some("taken in"), None),
-            op("enqueue", Some("<task-notification>x</task-notification>"), None),
-            op("enqueue", Some("typo"), None),
-            op("remove", Some("typo"), None),
-            op("remove", Some("taken in"), Some("absorbed_mid_turn")),
-            op("enqueue", Some("still waiting"), None),
-            op("enqueue", Some("and this"), None),
-        ]);
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","message":{"content":"fix it"}}),
+                op("enqueue", Some("taken in"), None),
+                op(
+                    "enqueue",
+                    Some("<task-notification>x</task-notification>"),
+                    None,
+                ),
+                op("enqueue", Some("typo"), None),
+                op("remove", Some("typo"), None),
+                op("remove", Some("taken in"), Some("absorbed_mid_turn")),
+                op("enqueue", Some("still waiting"), None),
+                op("enqueue", Some("and this"), None),
+            ],
+        );
         // The task notification is never shown; it stays open but empty.
         assert_eq!(claude_pending(&cc), vec!["still waiting", "and this"]);
         // Taken in mid-turn: no longer pending, and it shows in the thread.
         let mut all = read_lines(&cc).unwrap();
-        all.push(op("remove", Some("still waiting"), Some("absorbed_mid_turn")));
+        all.push(op(
+            "remove",
+            Some("still waiting"),
+            Some("absorbed_mid_turn"),
+        ));
         all.push(json!({"type":"attachment","attachment":{"type":"queued_command","prompt":"still waiting","commandMode":"prompt"}}));
         write_jsonl(&cc, &all);
         assert_eq!(claude_pending(&cc), vec!["and this"]);
-        let texts: Vec<String> = read_claude(&cc, 0).unwrap().iter().flat_map(|m| &m.blocks)
-            .filter_map(|b| match b { Block::Text(t) => Some(t.clone()), _ => None }).collect();
+        let texts: Vec<String> = read_claude(&cc, 0)
+            .unwrap()
+            .iter()
+            .flat_map(|m| &m.blocks)
+            .filter_map(|b| match b {
+                Block::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(texts, vec!["fix it", "still waiting"]);
     }
 
@@ -1377,15 +1898,18 @@ mod tests {
     fn claude_to_pi_to_claude_keeps_tools() {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"fix it"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"s"},
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","message":{"content":"fix it"}}),
+                json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"","signature":"s"},
                 {"type":"tool_use","id":"toolu_1","name":"Bash","input":{"command":"cargo test"}}]}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"1 failed"}]}}),
-            json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"mcp__x__y","input":{"q":1}}]}}),
-            json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"mcp out"}]}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"fixed"}]}}),
-        ]);
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"1 failed"}]}}),
+                json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_2","name":"mcp__x__y","input":{"q":1}}]}}),
+                json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_2","content":"mcp out"}]}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"fixed"}]}}),
+            ],
+        );
         let msgs = normalize(read_claude(&cc, 0).unwrap());
         assert_eq!(msgs.len(), 6);
 
@@ -1393,10 +1917,18 @@ mod tests {
         let pi = tmp.path().join("pi.jsonl");
         append_pi(&pi, &msgs, "/w", None, Some("openrouter/qwen/qwen3")).unwrap();
         let lines: Vec<Value> = read_lines(&pi).unwrap();
-        let call = lines.iter().find(|l| l["message"]["content"][0]["type"] == "toolCall").unwrap();
+        let call = lines
+            .iter()
+            .find(|l| l["message"]["content"][0]["type"] == "toolCall")
+            .unwrap();
         assert_eq!(call["message"]["content"][0]["name"], "bash");
-        assert_eq!(call["message"]["content"][0]["arguments"]["command"], "cargo test");
-        assert!(lines.iter().any(|l| l["message"]["role"] == "toolResult" && l["message"]["toolName"] == "bash"));
+        assert_eq!(
+            call["message"]["content"][0]["arguments"]["command"],
+            "cargo test"
+        );
+        assert!(lines
+            .iter()
+            .any(|l| l["message"]["role"] == "toolResult" && l["message"]["toolName"] == "bash"));
         assert_eq!(lines.last().unwrap()["type"], "model_change");
 
         // pi → neutral again: same calls.
@@ -1409,10 +1941,18 @@ mod tests {
         let lines = read_lines(&out).unwrap();
         let kinds: Vec<String> = lines
             .iter()
-            .flat_map(|l| l["message"]["content"].as_array().cloned().unwrap_or_default())
+            .flat_map(|l| {
+                l["message"]["content"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
             .map(|c| c["type"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(kinds, vec!["text", "tool_use", "tool_result", "text", "text", "text"]);
+        assert_eq!(
+            kinds,
+            vec!["text", "tool_use", "tool_result", "text", "text", "text"]
+        );
         assert!(lines.iter().all(|l| l["sessionId"] == "SID"));
         assert_eq!(lines[1]["parentUuid"], lines[0]["uuid"]);
         // And it reads back to the same text-for-foreign-tools history.
@@ -1424,30 +1964,42 @@ mod tests {
     fn read_from_offset_skips_seed() {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
-        write_jsonl(&cc, &[
-            json!({"type":"user","message":{"content":"seeded"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"seeded reply"}]}}),
-            json!({"type":"user","message":{"content":"new"}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"new reply"}]}}),
-        ]);
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"user","message":{"content":"seeded"}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"seeded reply"}]}}),
+                json!({"type":"user","message":{"content":"new"}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"new reply"}]}}),
+            ],
+        );
         let delta = read_claude(&cc, 2).unwrap();
-        assert_eq!(delta, vec![text(Role::User, "new"), text(Role::Assistant, "new reply")]);
+        assert_eq!(
+            delta,
+            vec![text(Role::User, "new"), text(Role::Assistant, "new reply")]
+        );
     }
 
     #[test]
     fn pi_follows_active_branch_and_multi_edit_splits() {
         let tmp = tempfile::tempdir().unwrap();
         let pi = tmp.path().join("pi.jsonl");
-        write_jsonl(&pi, &[
-            json!({"type":"session","id":"S"}),
-            json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"q"}}),
-            json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"text","text":"abandoned"}]}}),
-            json!({"type":"message","id":"c","parentId":"a","message":{"role":"assistant","content":[
+        write_jsonl(
+            &pi,
+            &[
+                json!({"type":"session","id":"S"}),
+                json!({"type":"message","id":"a","parentId":null,"message":{"role":"user","content":"q"}}),
+                json!({"type":"message","id":"b","parentId":"a","message":{"role":"assistant","content":[{"type":"text","text":"abandoned"}]}}),
+                json!({"type":"message","id":"c","parentId":"a","message":{"role":"assistant","content":[
                 {"type":"toolCall","id":"t1","name":"edit","arguments":{"path":"/f","edits":[{"oldText":"1","newText":"2"},{"oldText":"3","newText":"4"}]}}]}}),
-            json!({"type":"message","id":"d","parentId":"c","message":{"role":"toolResult","toolCallId":"t1","toolName":"edit","content":[{"type":"text","text":"ok"}]}}),
-        ]);
+                json!({"type":"message","id":"d","parentId":"c","message":{"role":"toolResult","toolCallId":"t1","toolName":"edit","content":[{"type":"text","text":"ok"}]}}),
+            ],
+        );
         let msgs = normalize(read_pi(&pi, 0).unwrap());
-        assert!(!format!("{msgs:?}").contains("abandoned"), "off-branch entry skipped");
+        assert!(
+            !format!("{msgs:?}").contains("abandoned"),
+            "off-branch entry skipped"
+        );
         let out = tmp.path().join("cc.jsonl");
         append_claude(&out, &claude_ready(msgs), "/w", "SID", None, None).unwrap();
         let s = std::fs::read_to_string(out).unwrap();
@@ -1460,14 +2012,32 @@ mod tests {
         std::env::set_var("CODEX_HOME", tmp.path());
         let msgs = normalize(vec![
             text(Role::User, "go"),
-            Msg { role: Role::Assistant, blocks: vec![Block::Call { id: "1".into(), tool: Tool::Shell { command: "ls".into() } }] },
-            Msg { role: Role::User, blocks: vec![Block::Result { id: "1".into(), output: "a.rs".into(), is_error: false }] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Call {
+                    id: "1".into(),
+                    tool: Tool::Shell {
+                        command: "ls".into(),
+                    },
+                }],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::Result {
+                    id: "1".into(),
+                    output: "a.rs".into(),
+                    is_error: false,
+                }],
+            },
         ]);
         let (id, file) = write_codex(&msgs, "/w").unwrap();
         std::env::remove_var("CODEX_HOME");
         let lines = read_lines(&file).unwrap();
         assert_eq!(lines[0]["payload"]["id"], id);
-        assert!(lines[2]["payload"]["content"][0]["text"].as_str().unwrap().contains("[called shell] ls"));
+        assert!(lines[2]["payload"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[called shell] ls"));
         let back = read_codex(&file, 0).unwrap();
         assert_eq!(back.len(), 3);
     }
@@ -1476,18 +2046,40 @@ mod tests {
     fn last_assistant_text_per_agent() {
         let tmp = tempfile::tempdir().unwrap();
         let cc = tmp.path().join("cc.jsonl");
-        write_jsonl(&cc, &[
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"old"}]}}),
-            json!({"type":"assistant","message":{"content":[{"type":"text","text":"## Fixed the bug\nmore"}]}}),
-            json!({"type":"user","message":{"content":"thanks"}}),
-        ]);
-        assert_eq!(last_assistant_text(Backend::Claude, &cc).as_deref(), Some("Fixed the bug"));
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"old"}]}}),
+                json!({"type":"assistant","message":{"content":[{"type":"text","text":"## Fixed the bug\nmore"}]}}),
+                json!({"type":"user","message":{"content":"thanks"}}),
+            ],
+        );
+        assert_eq!(
+            last_assistant_text(Backend::Claude, &cc).as_deref(),
+            Some("Fixed the bug")
+        );
         let pi = tmp.path().join("pi.jsonl");
-        write_jsonl(&pi, &[json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"pi says"}]}})]);
-        assert_eq!(last_assistant_text(Backend::Pi, &pi).as_deref(), Some("pi says"));
+        write_jsonl(
+            &pi,
+            &[
+                json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"pi says"}]}}),
+            ],
+        );
+        assert_eq!(
+            last_assistant_text(Backend::Pi, &pi).as_deref(),
+            Some("pi says")
+        );
         let cx = tmp.path().join("cx.jsonl");
-        write_jsonl(&cx, &[json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"codex says"}]}})]);
-        assert_eq!(last_assistant_text(Backend::Codex, &cx).as_deref(), Some("codex says"));
+        write_jsonl(
+            &cx,
+            &[
+                json!({"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"codex says"}]}}),
+            ],
+        );
+        assert_eq!(
+            last_assistant_text(Backend::Codex, &cx).as_deref(),
+            Some("codex says")
+        );
     }
 
     #[test]
@@ -1502,7 +2094,9 @@ mod tests {
         assert_eq!(line_count(&dst), 2);
         assert_eq!(claude_leaf(&dst).as_deref(), Some("u2"));
         assert_eq!(claude_last_model(&dst).as_deref(), Some("claude-x"));
-        assert!(part_path(&dst).to_string_lossy().ends_with("new.jsonl.part"));
+        assert!(part_path(&dst)
+            .to_string_lossy()
+            .ends_with("new.jsonl.part"));
     }
 
     #[test]
@@ -1518,4 +2112,3 @@ mod tests {
         assert!(d.ends_with("-home-sky-sky-workdir-feature-plugin--claude-worktrees-x"));
     }
 }
-

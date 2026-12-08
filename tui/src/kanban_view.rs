@@ -96,16 +96,23 @@ pub fn queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
     if sess.backend != crate::session::Backend::Claude {
         return Vec::new();
     }
-    let Some(path) = crate::switch::native_transcript(sess) else { return Vec::new() };
+    let Some(path) = crate::switch::native_transcript(sess) else {
+        return Vec::new();
+    };
     to_queued(crate::history::claude_pending(&path))
 }
 
 /// pi and Codex keep queued messages in memory; read them off the pane.
 pub fn screen_queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
-    if !matches!(sess.backend, crate::session::Backend::Pi | crate::session::Backend::Codex) {
+    if !matches!(
+        sess.backend,
+        crate::session::Backend::Pi | crate::session::Backend::Codex
+    ) {
         return Vec::new();
     }
-    crate::app::pane_capture(&sess.name, 12).map(|t| to_queued(crate::app::screen_queue(&t))).unwrap_or_default()
+    crate::app::pane_capture(&sess.name, 12)
+        .map(|t| to_queued(crate::app::screen_queue(&t)))
+        .unwrap_or_default()
 }
 
 /// Add queued messages not shown yet: a text already queued, or among
@@ -117,11 +124,21 @@ pub fn add_queued(lines: &mut Vec<PreviewLine>, texts: Vec<String>) {
         .iter()
         .filter(|l| l.kind == PreviewKind::Queued)
         .map(|l| norm(&l.text))
-        .chain(lines.iter().rev().filter(|l| l.kind == PreviewKind::UserText).take(3).map(|l| norm(&l.text)))
+        .chain(
+            lines
+                .iter()
+                .rev()
+                .filter(|l| l.kind == PreviewKind::UserText)
+                .take(3)
+                .map(|l| norm(&l.text)),
+        )
         .collect();
     for t in texts {
         if seen.insert(norm(&t)) {
-            lines.push(PreviewLine { kind: PreviewKind::Queued, text: t });
+            lines.push(PreviewLine {
+                kind: PreviewKind::Queued,
+                text: t,
+            });
         }
     }
 }
@@ -130,22 +147,46 @@ pub fn add_queued(lines: &mut Vec<PreviewLine>, texts: Vec<String>) {
 /// the pane's prompt matches it, append the pane's reply. Returns true if
 /// it added lines.
 pub fn add_pane_reply(lines: &mut Vec<PreviewLine>, prompt: &str, reply: &str) -> bool {
-    let Some(last_user) = lines.iter().rposition(|l| l.kind == PreviewKind::UserText) else { return false };
-    if lines[last_user + 1..].iter().any(|l| l.kind == PreviewKind::AssistantText) {
+    let Some(last_user) = lines.iter().rposition(|l| l.kind == PreviewKind::UserText) else {
+        return false;
+    };
+    if lines[last_user + 1..]
+        .iter()
+        .any(|l| l.kind == PreviewKind::AssistantText)
+    {
         return false;
     }
-    let head = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect::<String>();
+    let head = |t: &str| {
+        t.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(40)
+            .collect::<String>()
+    };
     let (a, b) = (head(&lines[last_user].text), head(prompt));
     if a.is_empty() || b.is_empty() || !(a.starts_with(&b) || b.starts_with(&a)) {
         return false;
     }
-    lines.push(PreviewLine { kind: PreviewKind::Muted, text: "From the agent's terminal (missing from its transcript):".into() });
-    lines.push(PreviewLine { kind: PreviewKind::AssistantText, text: reply.to_string() });
+    lines.push(PreviewLine {
+        kind: PreviewKind::Muted,
+        text: "From the agent's terminal (missing from its transcript):".into(),
+    });
+    lines.push(PreviewLine {
+        kind: PreviewKind::AssistantText,
+        text: reply.to_string(),
+    });
     true
 }
 
 fn to_queued(texts: Vec<String>) -> Vec<PreviewLine> {
-    texts.into_iter().map(|text| PreviewLine { kind: PreviewKind::Queued, text }).collect()
+    texts
+        .into_iter()
+        .map(|text| PreviewLine {
+            kind: PreviewKind::Queued,
+            text,
+        })
+        .collect()
 }
 
 /// One document tab of a task's document viewer.
@@ -299,7 +340,10 @@ enum Pane {
 }
 
 pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayout {
-    let mut layout = KanbanLayout { total_area: area, ..Default::default() };
+    let mut layout = KanbanLayout {
+        total_area: area,
+        ..Default::default()
+    };
     if area.width < 20 || area.height < 8 {
         return layout;
     }
@@ -308,15 +352,34 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let mut y = area.y;
 
     // Row 0: title bar + Tab hint on right.
-    let tab_hint = if vm.focus { "Esc → board ".to_string() } else { format!("Tab → Sessions ({}) ", vm.qq_count) };
-    let view_name = if vm.focus { " · focus  " } else { " · kanban  " };
+    let tab_hint = if vm.focus {
+        "Esc → board ".to_string()
+    } else {
+        format!("Tab → Sessions ({}) ", vm.qq_count)
+    };
+    let view_name = if vm.focus {
+        " · focus  "
+    } else {
+        " · kanban  "
+    };
     let left_title = format!(" orchestra{view_name}{}", vm.repo_label);
     let pad_len = w.saturating_sub(left_title.chars().count() + tab_hint.chars().count());
     let header_line = Line::from(vec![
-        Span::styled(" orchestra", Style::default().fg(accent()).add_modifier(Modifier::BOLD)),
-        Span::styled(view_name, Style::default().fg(title_color()).add_modifier(Modifier::BOLD)),
         Span::styled(
-            fit(&vm.repo_label, w.saturating_sub(24 + tab_hint.chars().count())),
+            " orchestra",
+            Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            view_name,
+            Style::default()
+                .fg(title_color())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            fit(
+                &vm.repo_label,
+                w.saturating_sub(24 + tab_hint.chars().count()),
+            ),
             Style::default().fg(grey()),
         ),
         Span::raw(" ".repeat(pad_len)),
@@ -327,7 +390,8 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
 
     // Row 1: project filter tabs (clickable); the focus view has none.
     if !vm.focus {
-        let mut tab_spans: Vec<Span<'static>> = vec![Span::styled(" Projects: ", Style::default().fg(grey()))];
+        let mut tab_spans: Vec<Span<'static>> =
+            vec![Span::styled(" Projects: ", Style::default().fg(grey()))];
         let mut tx = area.x + 11;
         // Hidden-column chips, right-aligned; the project tabs stop before them.
         let arrow = if vm.show_hidden { "◂" } else { "▸" };
@@ -339,7 +403,11 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             .join(" ");
         let chips_w = chips.chars().count() as u16;
         let chips_x = area.right().saturating_sub(chips_w + 1);
-        let tabs_end = if chips.is_empty() { area.right() } else { chips_x };
+        let tabs_end = if chips.is_empty() {
+            area.right()
+        } else {
+            chips_x
+        };
         let tab_items: Vec<(Option<String>, String)> = std::iter::once((None, "All".to_string()))
             .chain(vm.projects.iter().map(|p| (Some(p.clone()), p.clone())))
             .collect();
@@ -351,13 +419,18 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
                 break;
             }
             let style = if active {
-                Style::default().fg(bright()).bg(selected_bg()).add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(bright())
+                    .bg(selected_bg())
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(grey())
             };
             tab_spans.push(Span::styled(text_str, style));
             tab_spans.push(Span::raw(" "));
-            layout.project_tabs.push((Rect::new(tx, y, tw, 1), proj_opt));
+            layout
+                .project_tabs
+                .push((Rect::new(tx, y, tw, 1), proj_opt));
             tx += tw + 1;
         }
         Paragraph::new(Line::from(tab_spans)).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -367,7 +440,8 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             } else {
                 Style::default().fg(grey())
             };
-            Paragraph::new(Line::from(Span::styled(chips, style))).render(Rect::new(chips_x, y, chips_w, 1), buf);
+            Paragraph::new(Line::from(Span::styled(chips, style)))
+                .render(Rect::new(chips_x, y, chips_w, 1), buf);
             layout.hidden_chip = Some(Rect::new(chips_x, y, chips_w, 1));
         }
         y += 1;
@@ -381,7 +455,9 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     let text_w = w.saturating_sub(2).max(1);
     let (prompt_lines, (cur_line, cur_col)) = wrap_prompt(&vm.input, text_w, vm.cursor);
     let shown = prompt_lines.len().min(MAX_PROMPT_LINES);
-    let first = (cur_line + 1).saturating_sub(shown).min(prompt_lines.len() - shown);
+    let first = (cur_line + 1)
+        .saturating_sub(shown)
+        .min(prompt_lines.len() - shown);
     // The focus view has no new-task prompt: rule + footer only.
     let bottom_h = if vm.focus { 2 } else { 3 + shown as u16 };
     let body_top = y;
@@ -397,9 +473,15 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         let left_w = area.width / 2;
         let left = Rect::new(area.x, body_top, left_w, body_h);
         let div_x = area.x + left_w;
-        let right = Rect::new(div_x + 1, body_top, area.width.saturating_sub(left_w + 1), body_h);
+        let right = Rect::new(
+            div_x + 1,
+            body_top,
+            area.width.saturating_sub(left_w + 1),
+            body_h,
+        );
         for dy in body_top..body_bottom {
-            Paragraph::new(Span::styled("│", Style::default().fg(dim()))).render(Rect::new(div_x, dy, 1, 1), buf);
+            Paragraph::new(Span::styled("│", Style::default().fg(dim())))
+                .render(Rect::new(div_x, dy, 1, 1), buf);
         }
         layout.rhs_area = left;
         rhs_cursor_pos = render_rhs(buf, left, vm, Pane::Chat, &mut layout);
@@ -423,7 +505,13 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         layout.divider_x = divider_x;
         layout.rhs_area = rhs_area;
 
-        render_board(buf, board_area, vm, &mut layout.cards, &mut layout.column_models);
+        render_board(
+            buf,
+            board_area,
+            vm,
+            &mut layout.cards,
+            &mut layout.column_models,
+        );
 
         if let Some(dx) = divider_x {
             let div_style = if vm.dragging_divider || vm.rhs_focused {
@@ -480,9 +568,15 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     }
 
     layout.cursor = if vm.rhs_focused {
-        rhs_cursor_pos.unwrap_or((area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16))
+        rhs_cursor_pos.unwrap_or((
+            area.x + 2 + cur_col as u16,
+            prompt_top + (cur_line - first) as u16,
+        ))
     } else {
-        (area.x + 2 + cur_col as u16, prompt_top + (cur_line - first) as u16)
+        (
+            area.x + 2 + cur_col as u16,
+            prompt_top + (cur_line - first) as u16,
+        )
     };
     layout
 }
@@ -562,7 +656,9 @@ fn render_column(
 
     let header_text = format!(" {} ({})", col.label, col.cards.len());
     let header_style = if active_col {
-        Style::default().fg(title_color()).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(title_color())
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(bright()).add_modifier(Modifier::BOLD)
     };
@@ -573,20 +669,32 @@ fn render_column(
     let model_rect = Rect::new(area.x, y, area.width, 1);
     if col.model_pick {
         // Keep the ▾ visible when the label is cut.
-        let model_text = format!("{} ▾", fit(&format!(" {}", col.default_model), w.saturating_sub(2)));
-        Paragraph::new(Line::from(Span::styled(model_text, Style::default().fg(grey()))))
-            .render(model_rect, buf);
+        let model_text = format!(
+            "{} ▾",
+            fit(&format!(" {}", col.default_model), w.saturating_sub(2))
+        );
+        Paragraph::new(Line::from(Span::styled(
+            model_text,
+            Style::default().fg(grey()),
+        )))
+        .render(model_rect, buf);
         model_hits.push((model_rect, col.key.clone()));
     } else {
         let model_text = format!(" {}", col.default_model);
-        Paragraph::new(Line::from(Span::styled(fit(&model_text, w), Style::default().fg(dim()))))
-            .render(model_rect, buf);
+        Paragraph::new(Line::from(Span::styled(
+            fit(&model_text, w),
+            Style::default().fg(dim()),
+        )))
+        .render(model_rect, buf);
     }
     y += 1;
 
     let rule_color = if active_col { accent() } else { dim() };
-    Paragraph::new(Line::from(Span::styled("─".repeat(w), Style::default().fg(rule_color))))
-        .render(Rect::new(area.x, y, area.width, 1), buf);
+    Paragraph::new(Line::from(Span::styled(
+        "─".repeat(w),
+        Style::default().fg(rule_color),
+    )))
+    .render(Rect::new(area.x, y, area.width, 1), buf);
     y += 1;
 
     if col.cards.is_empty() {
@@ -595,16 +703,22 @@ fn render_column(
                 if y >= area.bottom() {
                     break;
                 }
-                Paragraph::new(Line::from(Span::styled(fit(&format!(" {line}"), w), Style::default().fg(dim()))))
-                    .render(Rect::new(area.x, y, area.width, 1), buf);
+                Paragraph::new(Line::from(Span::styled(
+                    fit(&format!(" {line}"), w),
+                    Style::default().fg(dim()),
+                )))
+                .render(Rect::new(area.x, y, area.width, 1), buf);
                 y += 1;
             }
             return;
         }
         if y < area.bottom() {
             let empty_msg = if active_col { " (empty)" } else { " —" };
-            Paragraph::new(Line::from(Span::styled(fit(empty_msg, w), Style::default().fg(dim()))))
-                .render(Rect::new(area.x, y, area.width, 1), buf);
+            Paragraph::new(Line::from(Span::styled(
+                fit(empty_msg, w),
+                Style::default().fg(dim()),
+            )))
+            .render(Rect::new(area.x, y, area.width, 1), buf);
         }
         return;
     }
@@ -626,19 +740,30 @@ fn render_column(
             }
             // title lines + optional parent line + meta line (or note
             // lines) + 1 blank separator
-            let meta_h = card.note.as_ref().map(|n| note_lines(n, w).len().max(1)).unwrap_or(1) as u16;
+            let meta_h = card
+                .note
+                .as_ref()
+                .map(|n| note_lines(n, w).len().max(1))
+                .unwrap_or(1) as u16;
             let h = (tlines.len() as u16) + 1 + meta_h + u16::from(card.parent.is_some());
             (tlines, h)
         })
         .collect();
 
     let avail_h = area.bottom().saturating_sub(y);
-    let sel_idx = if active_col { vm.selected_index.min(col.cards.len().saturating_sub(1)) } else { 0 };
+    let sel_idx = if active_col {
+        vm.selected_index.min(col.cards.len().saturating_sub(1))
+    } else {
+        0
+    };
     // Scroll down just enough so the selected card fits completely in `avail_h`.
     let mut scroll = 0usize;
     if active_col {
         loop {
-            let used: u16 = wrapped_cards[scroll..=sel_idx].iter().map(|(_, h)| *h).sum();
+            let used: u16 = wrapped_cards[scroll..=sel_idx]
+                .iter()
+                .map(|(_, h)| *h)
+                .sum();
             if used <= avail_h || scroll >= sel_idx {
                 break;
             }
@@ -646,19 +771,33 @@ fn render_column(
         }
     }
 
-    for (idx, (card, (tlines, _))) in col.cards.iter().zip(wrapped_cards.iter()).enumerate().skip(scroll) {
+    for (idx, (card, (tlines, _))) in col
+        .cards
+        .iter()
+        .zip(wrapped_cards.iter())
+        .enumerate()
+        .skip(scroll)
+    {
         if y >= area.bottom() {
             break;
         }
         let card_top = y;
         let selected = active_col && idx == sel_idx;
-        let bg = if selected { selected_bg() } else { Color::Reset };
+        let bg = if selected {
+            selected_bg()
+        } else {
+            Color::Reset
+        };
         let (glyph, gcol) = card.status.glyph();
         let marker = if selected { "▸" } else { " " };
         let title_style = Style::default()
             .fg(if selected { bright() } else { text() })
             .bg(bg)
-            .add_modifier(if selected { Modifier::BOLD } else { Modifier::empty() });
+            .add_modifier(if selected {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            });
 
         for (li, tline) in tlines.iter().enumerate() {
             if y >= area.bottom() {
@@ -682,8 +821,11 @@ fn render_column(
         }
 
         if let (Some(parent), true) = (&card.parent, y < area.bottom()) {
-            let line = Line::from(Span::styled(fit(&format!("   ↳ {parent}"), w), Style::default().fg(dim()).bg(bg)))
-                .style(Style::default().bg(bg));
+            let line = Line::from(Span::styled(
+                fit(&format!("   ↳ {parent}"), w),
+                Style::default().fg(dim()).bg(bg),
+            ))
+            .style(Style::default().bg(bg));
             Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
             y += 1;
         }
@@ -695,7 +837,10 @@ fn render_column(
                 }
                 let line = Line::from(vec![
                     Span::styled("   ", Style::default().bg(bg)),
-                    Span::styled(fit(&nl, w.saturating_sub(3)), Style::default().fg(grey()).bg(bg)),
+                    Span::styled(
+                        fit(&nl, w.saturating_sub(3)),
+                        Style::default().fg(grey()).bg(bg),
+                    ),
                 ])
                 .style(Style::default().bg(bg));
                 Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -716,17 +861,26 @@ fn render_column(
             let lead = if card.autopilot { " ⏵⏵ " } else { "   " };
             let mut spans = vec![
                 Span::styled(lead, Style::default().fg(accent()).bg(bg)),
-                Span::styled(fit(&sub, w.saturating_sub(4)), Style::default().fg(grey()).bg(bg)),
+                Span::styled(
+                    fit(&sub, w.saturating_sub(4)),
+                    Style::default().fg(grey()).bg(bg),
+                ),
             ];
             for (role, st) in &card.workers {
                 let (g, c) = st.glyph();
                 spans.push(Span::styled(" · ", Style::default().fg(grey()).bg(bg)));
                 spans.push(Span::styled(format!("{g} "), Style::default().fg(c).bg(bg)));
-                spans.push(Span::styled(role.clone(), Style::default().fg(grey()).bg(bg)));
+                spans.push(Span::styled(
+                    role.clone(),
+                    Style::default().fg(grey()).bg(bg),
+                ));
             }
             if let Some(stuck) = &card.stuck {
                 spans.push(Span::styled(" · ", Style::default().fg(grey()).bg(bg)));
-                spans.push(Span::styled(format!("⚠ stuck: {stuck}"), Style::default().fg(Color::Red).bg(bg)));
+                spans.push(Span::styled(
+                    format!("⚠ stuck: {stuck}"),
+                    Style::default().fg(Color::Red).bg(bg),
+                ));
             }
             let line2 = Line::from(spans).style(Style::default().bg(bg));
             Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -735,7 +889,11 @@ fn render_column(
 
         let hit_h = y.saturating_sub(card_top);
         if hit_h > 0 {
-            card_hits.push((Rect::new(area.x, card_top, area.width, hit_h), col.key.clone(), idx));
+            card_hits.push((
+                Rect::new(area.x, card_top, area.width, hit_h),
+                col.key.clone(),
+                idx,
+            ));
         }
         // 1 blank row between cards.
         y = y.saturating_add(1);
@@ -747,7 +905,12 @@ fn render_column(
 /// tabs and contents; see `Pane`). Returns the reply box cursor position.
 /// The board's panel: the chat, with the document viewer beside it (panel
 /// at least 70 columns wide) or below it when it is open.
-fn render_panel(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, layout: &mut KanbanLayout) -> Option<(u16, u16)> {
+fn render_panel(
+    buf: &mut Buffer,
+    area: Rect,
+    vm: &KanbanViewModel,
+    layout: &mut KanbanLayout,
+) -> Option<(u16, u16)> {
     if !vm.preview.as_ref().is_some_and(|p| p.doc_open) {
         return render_rhs(buf, area, vm, Pane::Chat, layout);
     }
@@ -755,9 +918,15 @@ fn render_panel(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, layout: &mut
         let left_w = area.width / 2;
         let left = Rect::new(area.x, area.y, left_w, area.height);
         let div_x = area.x + left_w;
-        let right = Rect::new(div_x + 1, area.y, area.width.saturating_sub(left_w + 1), area.height);
+        let right = Rect::new(
+            div_x + 1,
+            area.y,
+            area.width.saturating_sub(left_w + 1),
+            area.height,
+        );
         for dy in area.y..area.bottom() {
-            Paragraph::new(Span::styled("│", Style::default().fg(dim()))).render(Rect::new(div_x, dy, 1, 1), buf);
+            Paragraph::new(Span::styled("│", Style::default().fg(dim())))
+                .render(Rect::new(div_x, dy, 1, 1), buf);
         }
         let cur = render_rhs(buf, left, vm, Pane::Chat, layout);
         render_rhs(buf, right, vm, Pane::Docs, layout);
@@ -766,16 +935,30 @@ fn render_panel(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, layout: &mut
         let top_h = area.height / 2;
         let top = Rect::new(area.x, area.y, area.width, top_h);
         let rule_y = area.y + top_h;
-        let bottom = Rect::new(area.x, rule_y + 1, area.width, area.height.saturating_sub(top_h + 1));
-        Paragraph::new(Line::from(Span::styled("─".repeat(area.width as usize), Style::default().fg(dim()))))
-            .render(Rect::new(area.x, rule_y, area.width, 1), buf);
+        let bottom = Rect::new(
+            area.x,
+            rule_y + 1,
+            area.width,
+            area.height.saturating_sub(top_h + 1),
+        );
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(area.width as usize),
+            Style::default().fg(dim()),
+        )))
+        .render(Rect::new(area.x, rule_y, area.width, 1), buf);
         let cur = render_rhs(buf, top, vm, Pane::Chat, layout);
         render_rhs(buf, bottom, vm, Pane::Docs, layout);
         cur
     }
 }
 
-fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, layout: &mut KanbanLayout) -> Option<(u16, u16)> {
+fn render_rhs(
+    buf: &mut Buffer,
+    area: Rect,
+    vm: &KanbanViewModel,
+    pane: Pane,
+    layout: &mut KanbanLayout,
+) -> Option<(u16, u16)> {
     let w = area.width as usize;
     if w < 8 || area.height < 5 {
         return None;
@@ -798,20 +981,33 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     let mut y = area.y;
     let (title, meta) = match (pane, &prev.doc) {
         (Pane::Docs, Some(d)) => (d.name.clone(), d.path.clone()),
-        (Pane::Docs, None) => ("Documents".to_string(), "this task has no documents".to_string()),
+        (Pane::Docs, None) => (
+            "Documents".to_string(),
+            "this task has no documents".to_string(),
+        ),
         (Pane::Chat, _) => {
-            let badge = if vm.preview_scroll > 0 { " · ↑ scrolled" } else { "" };
+            let badge = if vm.preview_scroll > 0 {
+                " · ↑ scrolled"
+            } else {
+                ""
+            };
             (prev.title.clone(), format!("{}{badge}", prev.meta))
         }
     };
     Paragraph::new(Line::from(Span::styled(
         fit(&format!(" {title}"), w.saturating_sub(3)),
-        Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
+        Style::default()
+            .fg(title_color())
+            .add_modifier(Modifier::BOLD),
     )))
     .render(Rect::new(area.x, y, area.width.saturating_sub(3), 1), buf);
     // The × button closes this pane.
     let close = Rect::new(area.right().saturating_sub(2), y, 1, 1);
-    Paragraph::new(Span::styled("×", Style::default().fg(grey()).add_modifier(Modifier::BOLD))).render(close, buf);
+    Paragraph::new(Span::styled(
+        "×",
+        Style::default().fg(grey()).add_modifier(Modifier::BOLD),
+    ))
+    .render(close, buf);
     let hit = Rect::new(close.x.saturating_sub(1), y, 3, 1);
     if pane == Pane::Docs {
         layout.doc_close = Some(hit);
@@ -827,28 +1023,55 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     };
     let chip_w = chip.map(|(c, _)| c.chars().count()).unwrap_or(0);
     let meta_w = if chip_w + 12 < w { w - chip_w - 1 } else { w };
-    Paragraph::new(Line::from(Span::styled(fit(&format!(" {meta}"), meta_w), Style::default().fg(grey()))))
-        .render(Rect::new(area.x, y, meta_w as u16, 1), buf);
+    Paragraph::new(Line::from(Span::styled(
+        fit(&format!(" {meta}"), meta_w),
+        Style::default().fg(grey()),
+    )))
+    .render(Rect::new(area.x, y, meta_w as u16, 1), buf);
     if let Some((c, color)) = chip.filter(|_| meta_w < w) {
-        let r = Rect::new(area.right().saturating_sub(chip_w as u16 + 1), y, chip_w as u16, 1);
-        Paragraph::new(Span::styled(c, Style::default().fg(color).add_modifier(Modifier::BOLD).bg(selected_bg()))).render(r, buf);
+        let r = Rect::new(
+            area.right().saturating_sub(chip_w as u16 + 1),
+            y,
+            chip_w as u16,
+            1,
+        );
+        Paragraph::new(Span::styled(
+            c,
+            Style::default()
+                .fg(color)
+                .add_modifier(Modifier::BOLD)
+                .bg(selected_bg()),
+        ))
+        .render(r, buf);
         layout.mode_chip = Some(r);
     }
     y += 1;
 
     if pane == Pane::Docs {
         if !prev.doc_tabs.is_empty() {
-            y = render_doc_tabs(buf, Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)), prev, None, &mut layout.rhs_tabs);
+            y = render_doc_tabs(
+                buf,
+                Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)),
+                prev,
+                None,
+                &mut layout.rhs_tabs,
+            );
         }
         let rule_color = if vm.doc_focused { accent() } else { dim() };
-        Paragraph::new(Line::from(Span::styled("─".repeat(w), Style::default().fg(rule_color))))
-            .render(Rect::new(area.x, y, area.width, 1), buf);
+        Paragraph::new(Line::from(Span::styled(
+            "─".repeat(w),
+            Style::default().fg(rule_color),
+        )))
+        .render(Rect::new(area.x, y, area.width, 1), buf);
         y += 1;
         let body_h = area.bottom().saturating_sub(y) as usize;
         let inner_w = w.saturating_sub(2).max(1);
         let lines = match &prev.doc {
             Some(DocView { text: Some(t), .. }) => render_document(t, inner_w),
-            Some(d) => vec![Line::from(Span::styled(format!(" {}", d.missing), Style::default().fg(grey())))],
+            Some(d) => vec![Line::from(Span::styled(
+                format!(" {}", d.missing),
+                Style::default().fg(grey()),
+            ))],
             None => Vec::new(),
         };
         let max_scroll = lines.len().saturating_sub(body_h);
@@ -863,10 +1086,21 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
 
     // The documents line first, then the agents line.
     if !prev.doc_open && !vm.focus && !prev.doc_tabs.is_empty() {
-        y = render_doc_tabs(buf, Rect::new(area.x, y, area.width, 1), prev, Some(" docs: "), &mut layout.rhs_tabs);
+        y = render_doc_tabs(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            prev,
+            Some(" docs: "),
+            &mut layout.rhs_tabs,
+        );
     }
     if prev.agents.len() > 1 {
-        y = render_agents(buf, Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)), prev, &mut layout.rhs_agents);
+        y = render_agents(
+            buf,
+            Rect::new(area.x, y, area.width, area.bottom().saturating_sub(y)),
+            prev,
+            &mut layout.rhs_agents,
+        );
     }
 
     Paragraph::new(rule(area.width)).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -875,9 +1109,12 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     // Reserve space at the bottom of the panel for the inline reply box:
     // 1 rule + N wrapped reply lines.
     let reply_text_w = w.saturating_sub(3).max(1);
-    let (reply_lines, (rcur_line, rcur_col)) = wrap_prompt(&vm.rhs_input, reply_text_w, vm.rhs_cursor);
+    let (reply_lines, (rcur_line, rcur_col)) =
+        wrap_prompt(&vm.rhs_input, reply_text_w, vm.rhs_cursor);
     let reply_shown = reply_lines.len().min(MAX_REPLY_LINES);
-    let reply_first = (rcur_line + 1).saturating_sub(reply_shown).min(reply_lines.len() - reply_shown);
+    let reply_first = (rcur_line + 1)
+        .saturating_sub(reply_shown)
+        .min(reply_lines.len() - reply_shown);
     let reply_h = 1 + reply_shown as u16;
     let body_bottom = area.bottom().saturating_sub(reply_h);
     let body_h = body_bottom.saturating_sub(y) as usize;
@@ -885,9 +1122,17 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     if body_h > 0 {
         layout.convo_area = Rect::new(area.x, y, area.width, body_h as u16);
         let inner_w = w.saturating_sub(2).max(1);
-        let activity = prev.lines.iter().find(|l| l.kind == PreviewKind::Activity).map(|l| l.text.clone());
-        let bg_cmds: Vec<String> =
-            prev.lines.iter().filter(|l| l.kind == PreviewKind::Background).map(|l| l.text.clone()).collect();
+        let activity = prev
+            .lines
+            .iter()
+            .find(|l| l.kind == PreviewKind::Activity)
+            .map(|l| l.text.clone());
+        let bg_cmds: Vec<String> = prev
+            .lines
+            .iter()
+            .filter(|l| l.kind == PreviewKind::Background)
+            .map(|l| l.text.clone())
+            .collect();
         let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) = prev
             .lines
             .iter()
@@ -898,45 +1143,81 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         if matches!(prev.status, Status::Working | Status::Starting) {
             const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let frame = SPINNER[(prev.tick as usize) % SPINNER.len()];
-            let color = if prev.status == Status::Working { yellow() } else { accent() };
+            let color = if prev.status == Status::Working {
+                yellow()
+            } else {
+                accent()
+            };
             // While working, the line names the agent's current step.
-            let label = match (prev.status, prev.status_label.as_deref(), activity.as_deref()) {
+            let label = match (
+                prev.status,
+                prev.status_label.as_deref(),
+                activity.as_deref(),
+            ) {
                 (Status::Working, None | Some("Working…"), Some(a)) => a,
                 (_, Some(l), _) => l,
                 (Status::Working, None, None) => "Working…",
                 _ => "Starting…",
             };
             rendered.push(Line::from(vec![
-                Span::styled(format!(" {frame} "), Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(color)),
+                Span::styled(
+                    format!(" {frame} "),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    fit(label, inner_w.saturating_sub(3)),
+                    Style::default().fg(color),
+                ),
             ]));
         } else if let (Some(bg), false) = (&prev.background, prev.status == Status::Waiting) {
             rendered.push(Line::from(vec![
                 Span::styled(" ◌ ", Style::default().fg(accent())),
-                Span::styled(fit(&format!("Running in the background: {bg}"), inner_w.saturating_sub(3)), Style::default().fg(grey())),
+                Span::styled(
+                    fit(
+                        &format!("Running in the background: {bg}"),
+                        inner_w.saturating_sub(3),
+                    ),
+                    Style::default().fg(grey()),
+                ),
             ]));
             // What each background command is, newest first. The pane's
             // count caps the list: an ended command may still look running
             // in the transcript.
-            let count: usize = bg.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse::<usize>().ok()).sum();
+            let count: usize = bg
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse::<usize>().ok())
+                .sum();
             for c in bg_cmds.iter().rev().take(count.min(3)) {
                 rendered.push(Line::from(vec![
                     Span::raw("   "),
-                    Span::styled(fit(&format!("$ {c}"), inner_w.saturating_sub(3)), Style::default().fg(grey())),
+                    Span::styled(
+                        fit(&format!("$ {c}"), inner_w.saturating_sub(3)),
+                        Style::default().fg(grey()),
+                    ),
                 ]));
             }
         } else if prev.status == Status::Waiting {
             let label = prev.status_label.as_deref().unwrap_or("Needs input");
             rendered.push(Line::from(vec![
-                Span::styled(" ◆ ", Style::default().fg(title_color()).add_modifier(Modifier::BOLD)),
-                Span::styled(fit(label, inner_w.saturating_sub(3)), Style::default().fg(title_color())),
+                Span::styled(
+                    " ◆ ",
+                    Style::default()
+                        .fg(title_color())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    fit(label, inner_w.saturating_sub(3)),
+                    Style::default().fg(title_color()),
+                ),
             ]));
             if let Some(menu) = &prev.menu {
                 rendered.push(Line::from(""));
                 for l in menu {
                     let plain = crate::app::strip_marks(l);
                     let style = if plain.trim_start().starts_with('❯') {
-                        Style::default().fg(title_color()).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(title_color())
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(text())
                     };
@@ -964,14 +1245,22 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
                         for &(c, h) in chunk {
                             let h = h && any_hl;
                             if h != run_hl && !run.is_empty() {
-                                let st = if run_hl { style.add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { style };
+                                let st = if run_hl {
+                                    style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                                } else {
+                                    style
+                                };
                                 spans.push(Span::styled(std::mem::take(&mut run), st));
                             }
                             run_hl = h;
                             run.push(c);
                         }
                         if !run.is_empty() {
-                            let st = if run_hl { style.add_modifier(Modifier::REVERSED | Modifier::BOLD) } else { style };
+                            let st = if run_hl {
+                                style.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                            } else {
+                                style
+                            };
                             spans.push(Span::styled(run, st));
                         }
                         rendered.push(Line::from(spans));
@@ -980,9 +1269,15 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
             }
         } else if prev.status == Status::Stopped {
             if let Some(label) = prev.status_label.as_deref() {
-                for (i, l) in wrap_text(label, inner_w.saturating_sub(3)).into_iter().enumerate() {
+                for (i, l) in wrap_text(label, inner_w.saturating_sub(3))
+                    .into_iter()
+                    .enumerate()
+                {
                     rendered.push(Line::from(vec![
-                        Span::styled(if i == 0 { " ∙ " } else { "   " }, Style::default().fg(grey())),
+                        Span::styled(
+                            if i == 0 { " ∙ " } else { "   " },
+                            Style::default().fg(grey()),
+                        ),
                         Span::styled(l, Style::default().fg(grey())),
                     ]));
                 }
@@ -991,7 +1286,10 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         if !queued.is_empty() {
             rendered.push(Line::raw(""));
             rendered.extend(render_conversation_lines(&queued, inner_w));
-            rendered.push(Line::from(Span::styled(" ⎿ Queued · ↑ to edit · esc to send now", Style::default().fg(dim()))));
+            rendered.push(Line::from(Span::styled(
+                " ⎿ Queued · ↑ to edit · esc to send now",
+                Style::default().fg(dim()),
+            )));
         }
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
@@ -1005,13 +1303,20 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
     // Inline reply box at bottom of RHS panel.
     let mut ry = body_bottom;
     let reply_rule_color = if vm.rhs_focused { accent() } else { dim() };
-    Paragraph::new(Line::from(Span::styled("─".repeat(w), Style::default().fg(reply_rule_color))))
-        .render(Rect::new(area.x, ry, area.width, 1), buf);
+    Paragraph::new(Line::from(Span::styled(
+        "─".repeat(w),
+        Style::default().fg(reply_rule_color),
+    )))
+    .render(Rect::new(area.x, ry, area.width, 1), buf);
     ry += 1;
     let reply_top = ry;
     let prompt_style = Style::default()
         .fg(if vm.rhs_focused { accent() } else { dim() })
-        .add_modifier(if vm.rhs_focused { Modifier::BOLD } else { Modifier::empty() });
+        .add_modifier(if vm.rhs_focused {
+            Modifier::BOLD
+        } else {
+            Modifier::empty()
+        });
     if vm.rhs_input.is_empty() {
         let ph = if vm.rhs_focused && prev.queued_editable {
             "Press up to edit queued messages".to_string()
@@ -1027,7 +1332,10 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         .render(Rect::new(area.x, ry, area.width, 1), buf);
     } else {
         let chars: Vec<char> = vm.rhs_input.chars().collect();
-        for (i, &(a, b)) in reply_lines[reply_first..reply_first + reply_shown].iter().enumerate() {
+        for (i, &(a, b)) in reply_lines[reply_first..reply_first + reply_shown]
+            .iter()
+            .enumerate()
+        {
             let prefix = if reply_first + i == 0 { " ❯ " } else { "   " };
             let part: String = chars[a..b].iter().collect();
             Paragraph::new(Line::from(vec![
@@ -1039,22 +1347,34 @@ fn render_rhs(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, pane: Pane, la
         }
     }
 
-    Some((area.x + 3 + rcur_col as u16, reply_top + (rcur_line - reply_first) as u16))
+    Some((
+        area.x + 3 + rcur_col as u16,
+        reply_top + (rcur_line - reply_first) as u16,
+    ))
 }
 
 /// The agents line: " agents: ● orchestrator · ∙ implementer · …", the
 /// chosen agent highlighted, wrapped onto more lines when it does not fit.
 /// Records each name's rect for clicks; returns the next free row.
-fn render_agents(buf: &mut Buffer, area: Rect, prev: &TaskPreview, hits: &mut Vec<(Rect, usize)>) -> u16 {
+fn render_agents(
+    buf: &mut Buffer,
+    area: Rect,
+    prev: &TaskPreview,
+    hits: &mut Vec<(Rect, usize)>,
+) -> u16 {
     const LEAD: &str = " agents: ";
     let lead_w = LEAD.chars().count() as u16;
-    let mut rows: Vec<Vec<Span<'static>>> = vec![vec![Span::styled(LEAD, Style::default().fg(grey()))]];
+    let mut rows: Vec<Vec<Span<'static>>> =
+        vec![vec![Span::styled(LEAD, Style::default().fg(grey()))]];
     let mut x = area.x + lead_w;
     let mut row = 0u16;
     for (i, a) in prev.agents.iter().enumerate() {
         let sel = i == prev.agent_sel;
         let base = if sel {
-            Style::default().fg(bright()).bg(selected_bg()).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(bright())
+                .bg(selected_bg())
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(grey())
         };
@@ -1071,11 +1391,15 @@ fn render_agents(buf: &mut Buffer, area: Rect, prev: &TaskPreview, hits: &mut Ve
         }
         rows[row as usize].push(Span::styled(format!("{g} "), base.fg(c)));
         rows[row as usize].push(Span::styled(a.label.clone(), base));
-        hits.push((Rect::new(x, area.y + row, tw.min(area.right().saturating_sub(x)), 1), i));
+        hits.push((
+            Rect::new(x, area.y + row, tw.min(area.right().saturating_sub(x)), 1),
+            i,
+        ));
         x += tw;
     }
     for (r, spans) in rows.into_iter().enumerate() {
-        Paragraph::new(Line::from(spans)).render(Rect::new(area.x, area.y + r as u16, area.width, 1), buf);
+        Paragraph::new(Line::from(spans))
+            .render(Rect::new(area.x, area.y + r as u16, area.width, 1), buf);
     }
     area.y + row + 1
 }
@@ -1084,14 +1408,24 @@ fn render_agents(buf: &mut Buffer, area: Rect, prev: &TaskPreview, hits: &mut Ve
 /// document exists, the shown one highlighted when the viewer is open.
 /// `lead` (" docs: ") marks the line in the chat pane. Records each tab's
 /// rect for clicks; returns the next free row.
-fn render_doc_tabs(buf: &mut Buffer, area: Rect, prev: &TaskPreview, lead: Option<&str>, hits: &mut Vec<(Rect, usize)>) -> u16 {
+fn render_doc_tabs(
+    buf: &mut Buffer,
+    area: Rect,
+    prev: &TaskPreview,
+    lead: Option<&str>,
+    hits: &mut Vec<(Rect, usize)>,
+) -> u16 {
     let lead = lead.unwrap_or(" ");
-    let mut spans: Vec<Span<'static>> = vec![Span::styled(lead.to_string(), Style::default().fg(grey()))];
+    let mut spans: Vec<Span<'static>> =
+        vec![Span::styled(lead.to_string(), Style::default().fg(grey()))];
     let mut x = area.x + lead.chars().count() as u16;
     for (i, tab) in prev.doc_tabs.iter().enumerate() {
         let sel = prev.doc_open && i == prev.doc_sel;
         let base = if sel {
-            Style::default().fg(bright()).bg(selected_bg()).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(bright())
+                .bg(selected_bg())
+                .add_modifier(Modifier::BOLD)
         } else if !tab.exists {
             Style::default().fg(dim())
         } else {
@@ -1149,7 +1483,10 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
                 out.push(Line::raw(""));
             }
             PreviewKind::Muted => {
-                out.push(Line::from(Span::styled(format!(" {}", fit(&pl.text, inner_w)), Style::default().fg(grey()))));
+                out.push(Line::from(Span::styled(
+                    format!(" {}", fit(&pl.text, inner_w)),
+                    Style::default().fg(grey()),
+                )));
                 out.push(Line::raw(""));
             }
             PreviewKind::AssistantText => {
@@ -1164,14 +1501,20 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
                     first = false;
                     out.push(Line::from(vec![
                         Span::styled(format!(" {lead}"), Style::default().fg(dim())),
-                        Span::styled(chunk, Style::default().fg(grey()).add_modifier(Modifier::ITALIC)),
+                        Span::styled(
+                            chunk,
+                            Style::default().fg(grey()).add_modifier(Modifier::ITALIC),
+                        ),
                     ]));
                 }
             }
         }
     }
     if out.is_empty() {
-        out.push(Line::from(Span::styled(" (no messages yet)", Style::default().fg(dim()))));
+        out.push(Line::from(Span::styled(
+            " (no messages yet)",
+            Style::default().fg(dim()),
+        )));
     }
     out
 }
@@ -1231,18 +1574,26 @@ fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>)
         let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
         if (1..=6).contains(&hashes) {
             if let Some(rest) = trimmed[hashes..].strip_prefix(' ') {
-                let plain: String = parse_inline_md(rest).into_iter().map(|s| s.content.into_owned()).collect();
+                let plain: String = parse_inline_md(rest)
+                    .into_iter()
+                    .map(|s| s.content.into_owned())
+                    .collect();
                 for chunk in wrap_text(&plain, inner_w) {
                     out.push(Line::from(Span::styled(
                         format!(" {chunk}"),
-                        Style::default().fg(title_color()).add_modifier(Modifier::BOLD),
+                        Style::default()
+                            .fg(title_color())
+                            .add_modifier(Modifier::BOLD),
                     )));
                 }
                 continue;
             }
         }
         // Blockquotes (> ...)
-        if let Some(quote) = trimmed.strip_prefix("> ").or_else(|| (trimmed == ">").then_some("")) {
+        if let Some(quote) = trimmed
+            .strip_prefix("> ")
+            .or_else(|| (trimmed == ">").then_some(""))
+        {
             let styled = parse_inline_md(quote);
             for line_spans in wrap_spans(&styled, inner_w.saturating_sub(3).max(1)) {
                 let mut spans = vec![Span::styled(" │ ", Style::default().fg(dim()))];
@@ -1254,7 +1605,10 @@ fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>)
         // Bullet list (- item / * item)
         let indent = raw.chars().take_while(|&c| c == ' ').count().min(6);
         let rest_after_indent = &raw[indent..];
-        if let Some(item) = rest_after_indent.strip_prefix("- ").or_else(|| rest_after_indent.strip_prefix("* ")) {
+        if let Some(item) = rest_after_indent
+            .strip_prefix("- ")
+            .or_else(|| rest_after_indent.strip_prefix("* "))
+        {
             let lead_spaces = " ".repeat(indent + 1);
             let cont_spaces = " ".repeat(indent + 3);
             let avail = inner_w.saturating_sub(indent + 3).max(1);
@@ -1287,7 +1641,10 @@ fn render_markdown_block(md: &str, inner_w: usize, out: &mut Vec<Line<'static>>)
 /// Cells of a Markdown table row; `\|` is a literal bar.
 fn table_cells(row: &str) -> Vec<String> {
     let inner = row.trim().trim_start_matches('|');
-    let inner = inner.strip_suffix('|').filter(|r| !r.ends_with('\\')).unwrap_or(inner);
+    let inner = inner
+        .strip_suffix('|')
+        .filter(|r| !r.ends_with('\\'))
+        .unwrap_or(inner);
     let mut cells = vec![String::new()];
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1307,7 +1664,9 @@ fn table_cells(row: &str) -> Vec<String> {
 /// `inner_w` (widest first), cells wrapped inside their column.
 fn render_table(rows: &[&str], inner_w: usize, out: &mut Vec<Line<'static>>) {
     let is_rule = |cells: &[String]| {
-        cells.iter().all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
+        cells
+            .iter()
+            .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':' | ' ')))
     };
     let parsed: Vec<Vec<String>> = rows.iter().map(|r| table_cells(r)).collect();
     let has_header = parsed.len() > 1 && is_rule(&parsed[1]);
@@ -1320,7 +1679,12 @@ fn render_table(rows: &[&str], inner_w: usize, out: &mut Vec<Line<'static>>) {
     if ncols == 0 {
         return;
     }
-    let span_w = |spans: &[Span<'static>]| spans.iter().map(|s| s.content.chars().count()).sum::<usize>();
+    let span_w = |spans: &[Span<'static>]| {
+        spans
+            .iter()
+            .map(|s| s.content.chars().count())
+            .sum::<usize>()
+    };
     let mut widths = vec![1usize; ncols];
     for r in &body {
         for (i, c) in r.iter().enumerate() {
@@ -1343,7 +1707,13 @@ fn render_table(rows: &[&str], inner_w: usize, out: &mut Vec<Line<'static>>) {
             .map(|i| {
                 let cell = r.get(i).cloned().unwrap_or_default();
                 let cell: Vec<Span<'static>> = if header {
-                    cell.into_iter().map(|s| s.patch_style(Style::default().fg(bright()).add_modifier(Modifier::BOLD))).collect()
+                    cell.into_iter()
+                        .map(|s| {
+                            s.patch_style(
+                                Style::default().fg(bright()).add_modifier(Modifier::BOLD),
+                            )
+                        })
+                        .collect()
                 } else {
                     cell
                 };
@@ -1368,7 +1738,10 @@ fn render_table(rows: &[&str], inner_w: usize, out: &mut Vec<Line<'static>>) {
         }
         if header {
             let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-            out.push(Line::from(Span::styled(format!(" {}", rule.join("─┼─")), Style::default().fg(dim()))));
+            out.push(Line::from(Span::styled(
+                format!(" {}", rule.join("─┼─")),
+                Style::default().fg(dim()),
+            )));
         } else if ri + 1 < body.len() && height > 1 {
             // Rows that wrap get a gap so they stay apart.
             out.push(Line::raw(""));
@@ -1420,7 +1793,11 @@ fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> 
                 }
                 push_styled(&mut cur_line, style, &chunk);
             } else {
-                let trimmed_lead = if cur_w == 0 { word.trim_start_matches(' ') } else { word };
+                let trimmed_lead = if cur_w == 0 {
+                    word.trim_start_matches(' ')
+                } else {
+                    word
+                };
                 let tw = trimmed_lead.chars().count();
                 push_styled(&mut cur_line, style, trimmed_lead);
                 cur_w += tw;
@@ -1485,7 +1862,10 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
                 let code: String = chars[i + ticks..end].iter().collect();
                 let code = code.trim();
                 if !code.is_empty() {
-                    spans.push(Span::styled(code.to_string(), style_for(bold, italic, true)));
+                    spans.push(Span::styled(
+                        code.to_string(),
+                        style_for(bold, italic, true),
+                    ));
                 }
                 i = end + ticks;
                 continue;
@@ -1498,7 +1878,9 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
                 bold = false;
                 i += 2;
                 continue;
-            } else if (i + 2..chars.len().saturating_sub(1)).any(|j| chars[j] == '*' && chars[j + 1] == '*') {
+            } else if (i + 2..chars.len().saturating_sub(1))
+                .any(|j| chars[j] == '*' && chars[j + 1] == '*')
+            {
                 flush(&mut buf, &mut spans, style_for(false, italic, false));
                 bold = true;
                 i += 2;
@@ -1586,7 +1968,12 @@ pub fn current_activity(msgs: &[crate::history::Msg]) -> Option<String> {
     use crate::history::{Block, Role};
     let start = msgs
         .iter()
-        .rposition(|m| m.role == Role::User && m.blocks.iter().any(|b| matches!(b, Block::Text(t) if !t.trim().is_empty())))
+        .rposition(|m| {
+            m.role == Role::User
+                && m.blocks
+                    .iter()
+                    .any(|b| matches!(b, Block::Text(t) if !t.trim().is_empty()))
+        })
         .map(|i| i + 1)
         .unwrap_or(0);
     let mut steps = 0usize;
@@ -1615,14 +2002,22 @@ pub fn current_activity(msgs: &[crate::history::Msg]) -> Option<String> {
     }
     let now = match open.last() {
         Some(t) => {
-            let more = if open.len() > 1 { format!(" (+{} more)", open.len() - 1) } else { String::new() };
+            let more = if open.len() > 1 {
+                format!(" (+{} more)", open.len() - 1)
+            } else {
+                String::new()
+            };
             format!("{}{more}", describe_tool(t))
         }
         None => "Thinking…".to_string(),
     };
     // Long commands are shortened so the step count stays on screen.
     const MAX: usize = 70;
-    let now = if now.chars().count() > MAX { format!("{}…", now.chars().take(MAX - 1).collect::<String>()) } else { now };
+    let now = if now.chars().count() > MAX {
+        format!("{}…", now.chars().take(MAX - 1).collect::<String>())
+    } else {
+        now
+    };
     let plural = if steps == 1 { "" } else { "s" };
     Some(format!("{now} · {steps} step{plural}"))
 }
@@ -1640,16 +2035,31 @@ pub fn background_commands(msgs: &[crate::history::Msg]) -> Vec<String> {
     for m in msgs {
         for b in &m.blocks {
             match b {
-                Block::Call { id, tool: Tool::Shell { command } } => calls.push((id, command)),
+                Block::Call {
+                    id,
+                    tool: Tool::Shell { command },
+                } => calls.push((id, command)),
                 Block::Result { id, output, .. } => {
-                    let Some(at) = output.find(MARK) else { continue };
-                    let bg: String = output[at + MARK.len()..].chars().take_while(|c| c.is_alphanumeric()).collect();
+                    let Some(at) = output.find(MARK) else {
+                        continue;
+                    };
+                    let bg: String = output[at + MARK.len()..]
+                        .chars()
+                        .take_while(|c| c.is_alphanumeric())
+                        .collect();
                     if let Some((_, cmd)) = calls.iter().find(|(c, _)| c == id) {
-                        let first = cmd.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+                        let first = cmd
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
                         running.push((bg, first));
                     }
                 }
-                Block::Text(t) if t.contains("task-notification") => running.retain(|(bg, _)| !t.contains(bg.as_str())),
+                Block::Text(t) if t.contains("task-notification") => {
+                    running.retain(|(bg, _)| !t.contains(bg.as_str()))
+                }
                 _ => {}
             }
         }
@@ -1659,26 +2069,57 @@ pub fn background_commands(msgs: &[crate::history::Msg]) -> Vec<String> {
 
 fn describe_tool(t: &crate::history::Tool) -> String {
     use crate::history::Tool;
-    let first_line = |s: &str| s.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let first_line = |s: &str| {
+        s.lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
     let arg = |args: &serde_json::Value, keys: &[&str]| {
-        keys.iter().find_map(|k| args.get(*k).and_then(|v| v.as_str()).map(first_line)).unwrap_or_default()
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(|v| v.as_str()).map(first_line))
+            .unwrap_or_default()
     };
     match t {
         Tool::Shell { command } => format!("Running: {}", first_line(command)),
-        Tool::Read { path, .. } => format!("Reading {}", crate::app::tilde(std::path::Path::new(path))),
-        Tool::Write { path, .. } => format!("Writing {}", crate::app::tilde(std::path::Path::new(path))),
-        Tool::Edit { path, .. } => format!("Editing {}", crate::app::tilde(std::path::Path::new(path))),
+        Tool::Read { path, .. } => {
+            format!("Reading {}", crate::app::tilde(std::path::Path::new(path)))
+        }
+        Tool::Write { path, .. } => {
+            format!("Writing {}", crate::app::tilde(std::path::Path::new(path)))
+        }
+        Tool::Edit { path, .. } => {
+            format!("Editing {}", crate::app::tilde(std::path::Path::new(path)))
+        }
         Tool::Other { name, args } => match name.as_str() {
             "WebSearch" => format!("Searching the web: {}", arg(args, &["query"])),
             "WebFetch" => format!("Fetching {}", arg(args, &["url"])),
-            "Agent" | "Task" => format!("Running a subagent: {}", arg(args, &["description", "prompt"])),
+            "Agent" | "Task" => format!(
+                "Running a subagent: {}",
+                arg(args, &["description", "prompt"])
+            ),
             "Grep" | "Glob" => format!("Searching files: {}", arg(args, &["pattern"])),
             "ToolSearch" => "Loading tools".to_string(),
             "TodoWrite" => "Updating its to-do list".to_string(),
             "AskUserQuestion" => "Asking you a question".to_string(),
             _ => {
-                let a = arg(args, &["description", "command", "query", "path", "file_path", "url"]);
-                if a.is_empty() { format!("Using {name}") } else { format!("Using {name}: {a}") }
+                let a = arg(
+                    args,
+                    &[
+                        "description",
+                        "command",
+                        "query",
+                        "path",
+                        "file_path",
+                        "url",
+                    ],
+                );
+                if a.is_empty() {
+                    format!("Using {name}")
+                } else {
+                    format!("Using {name}: {a}")
+                }
             }
         },
     }
@@ -1702,7 +2143,10 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                 for b in &m.blocks {
                     if let Block::Result { id, output, .. } = b {
                         if asks.remove(id) {
-                            turns.push(PreviewLine { kind: PreviewKind::UserText, text: format_answers(output) });
+                            turns.push(PreviewLine {
+                                kind: PreviewKind::UserText,
+                                text: format_answers(output),
+                            });
                         }
                     }
                 }
@@ -1711,7 +2155,10 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                 let mut parts: Vec<&str> = Vec::new();
                 let flush = |parts: &mut Vec<&str>, turns: &mut Vec<PreviewLine>| {
                     if !parts.is_empty() {
-                        turns.push(PreviewLine { kind: PreviewKind::UserText, text: parts.join("\n\n") });
+                        turns.push(PreviewLine {
+                            kind: PreviewKind::UserText,
+                            text: parts.join("\n\n"),
+                        });
                         parts.clear();
                     }
                 };
@@ -1722,7 +2169,9 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                         flush(&mut parts, &mut turns);
                         turns.push(PreviewLine {
                             kind: PreviewKind::Muted,
-                            text: "── conversation compacted; the agent continues from a summary ──".into(),
+                            text:
+                                "── conversation compacted; the agent continues from a summary ──"
+                                    .into(),
                         });
                     } else if !t.is_empty() {
                         parts.push(t);
@@ -1738,19 +2187,31 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
                 for b in &m.blocks {
                     match b {
                         Block::Text(t) if !t.trim().is_empty() => parts.push(t.trim()),
-                        Block::Call { id, tool: crate::history::Tool::Other { name, args } } if name == "AskUserQuestion" => {
+                        Block::Call {
+                            id,
+                            tool: crate::history::Tool::Other { name, args },
+                        } if name == "AskUserQuestion" => {
                             if !parts.is_empty() {
-                                turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: parts.join("\n\n") });
+                                turns.push(PreviewLine {
+                                    kind: PreviewKind::AssistantText,
+                                    text: parts.join("\n\n"),
+                                });
                                 parts.clear();
                             }
-                            turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: format_questions(args) });
+                            turns.push(PreviewLine {
+                                kind: PreviewKind::AssistantText,
+                                text: format_questions(args),
+                            });
                             asks.insert(id.clone());
                         }
                         _ => {}
                     }
                 }
                 if !parts.is_empty() {
-                    turns.push(PreviewLine { kind: PreviewKind::AssistantText, text: parts.join("\n\n") });
+                    turns.push(PreviewLine {
+                        kind: PreviewKind::AssistantText,
+                        text: parts.join("\n\n"),
+                    });
                 }
             }
         }
@@ -1771,14 +2232,37 @@ pub fn format_conversation(msgs: &[crate::history::Msg]) -> Vec<PreviewLine> {
 /// An AskUserQuestion call as thread text: each question and its options.
 fn format_questions(args: &serde_json::Value) -> String {
     let mut out = Vec::new();
-    for q in args.get("questions").and_then(|v| v.as_array()).into_iter().flatten() {
-        let mut block = vec![q.get("question").and_then(|v| v.as_str()).unwrap_or("Question").to_string()];
-        for (i, o) in q.get("options").and_then(|v| v.as_array()).into_iter().flatten().enumerate() {
-            block.push(format!("{}. {}", i + 1, o.get("label").and_then(|v| v.as_str()).unwrap_or("")));
+    for q in args
+        .get("questions")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let mut block = vec![q
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Question")
+            .to_string()];
+        for (i, o) in q
+            .get("options")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            block.push(format!(
+                "{}. {}",
+                i + 1,
+                o.get("label").and_then(|v| v.as_str()).unwrap_or("")
+            ));
         }
         out.push(block.join("\n"));
     }
-    if out.is_empty() { "Asked a question".into() } else { out.join("\n\n") }
+    if out.is_empty() {
+        "Asked a question".into()
+    } else {
+        out.join("\n\n")
+    }
 }
 
 /// The user's answers from an AskUserQuestion result
@@ -1796,7 +2280,11 @@ fn format_answers(output: &str) -> String {
     match pairs.len() {
         0 => output.trim().to_string(),
         1 => pairs.remove(0).1,
-        _ => pairs.into_iter().map(|(q, a)| format!("{q} → {a}")).collect::<Vec<_>>().join("\n"),
+        _ => pairs
+            .into_iter()
+            .map(|(q, a)| format!("{q} → {a}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
     }
 }
 
@@ -1805,13 +2293,23 @@ mod tests {
     use super::*;
 
     fn pl(kind: PreviewKind, text: &str) -> PreviewLine {
-        PreviewLine { kind, text: text.into() }
+        PreviewLine {
+            kind,
+            text: text.into(),
+        }
     }
 
     #[test]
     fn add_pane_reply_appends_when_transcript_lacks_reply() {
-        let mut lines = vec![pl(PreviewKind::UserText, "how do i  delete\na task"), pl(PreviewKind::Muted, "Bash: orchestra task --help")];
-        assert!(add_pane_reply(&mut lines, "how do i delete a task", "Select its card and press d."));
+        let mut lines = vec![
+            pl(PreviewKind::UserText, "how do i  delete\na task"),
+            pl(PreviewKind::Muted, "Bash: orchestra task --help"),
+        ];
+        assert!(add_pane_reply(
+            &mut lines,
+            "how do i delete a task",
+            "Select its card and press d."
+        ));
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[2].kind, PreviewKind::Muted);
         assert_eq!(lines[3].kind, PreviewKind::AssistantText);
@@ -1820,8 +2318,15 @@ mod tests {
 
     #[test]
     fn add_pane_reply_skips_when_transcript_has_reply() {
-        let mut lines = vec![pl(PreviewKind::UserText, "how do i delete a task"), pl(PreviewKind::AssistantText, "Press d.")];
-        assert!(!add_pane_reply(&mut lines, "how do i delete a task", "Press d."));
+        let mut lines = vec![
+            pl(PreviewKind::UserText, "how do i delete a task"),
+            pl(PreviewKind::AssistantText, "Press d."),
+        ];
+        assert!(!add_pane_reply(
+            &mut lines,
+            "how do i delete a task",
+            "Press d."
+        ));
         assert_eq!(lines.len(), 2);
     }
 
@@ -1837,7 +2342,11 @@ mod tests {
         let mut lines = vec![pl(PreviewKind::UserText, "how do i delete a task")];
         assert!(!add_pane_reply(&mut lines, "  ", "Sunny."));
         let mut lines = vec![pl(PreviewKind::UserText, "")];
-        assert!(!add_pane_reply(&mut lines, "how do i delete a task", "Sunny."));
+        assert!(!add_pane_reply(
+            &mut lines,
+            "how do i delete a task",
+            "Sunny."
+        ));
         assert_eq!(lines.len(), 1);
     }
 
@@ -1854,33 +2363,66 @@ mod tests {
             Msg { role: Role::User, blocks: vec![Block::Result { id: "t1".into(), output: "User has answered your questions: \"Which color?\"=\"Blue\". You can now continue.".into(), is_error: false }] },
             Msg { role: Role::Assistant, blocks: vec![Block::Text("Blue it is.".into())] },
         ];
-        let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
-        assert_eq!(texts, vec!["ask me", "Here is a question.", "Which color?\n1. Red\n2. Blue", "Blue", "Blue it is."]);
+        let texts: Vec<String> = format_conversation(&msgs)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "ask me",
+                "Here is a question.",
+                "Which color?\n1. Red\n2. Blue",
+                "Blue",
+                "Blue it is."
+            ]
+        );
     }
 
     #[test]
     fn two_answers_show_with_their_questions() {
-        let out = format_answers("User has answered your questions: \"A?\"=\"x\", \"B?\"=\"y\". You can now continue.");
+        let out = format_answers(
+            "User has answered your questions: \"A?\"=\"x\", \"B?\"=\"y\". You can now continue.",
+        );
         assert_eq!(out, "A? → x\nB? → y");
     }
 
     #[test]
     fn background_commands_are_named_until_they_report() {
         use crate::history::{Block, Msg, Role, Tool};
-        let call = |id: &str, c: &str| Block::Call { id: id.into(), tool: Tool::Shell { command: c.into() } };
+        let call = |id: &str, c: &str| Block::Call {
+            id: id.into(),
+            tool: Tool::Shell { command: c.into() },
+        };
         let bg = |id: &str, b: &str| Block::Result {
             id: id.into(),
-            output: format!("Command running in background with ID: {b}. Output is being written to: /tmp/x"),
+            output: format!(
+                "Command running in background with ID: {b}. Output is being written to: /tmp/x"
+            ),
             is_error: false,
         };
         let mut msgs = vec![
-            Msg { role: Role::Assistant, blocks: vec![call("1", "until done; do sleep 30; done\necho ok"), call("2", "cargo watch")] },
-            Msg { role: Role::User, blocks: vec![bg("1", "b8gzyx86b"), bg("2", "q1")] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![
+                    call("1", "until done; do sleep 30; done\necho ok"),
+                    call("2", "cargo watch"),
+                ],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![bg("1", "b8gzyx86b"), bg("2", "q1")],
+            },
         ];
-        assert_eq!(background_commands(&msgs), vec!["until done; do sleep 30; done", "cargo watch"]);
+        assert_eq!(
+            background_commands(&msgs),
+            vec!["until done; do sleep 30; done", "cargo watch"]
+        );
         msgs.push(Msg {
             role: Role::User,
-            blocks: vec![Block::Text("<task-notification><task-id>b8gzyx86b</task-id><status>completed</status>".into())],
+            blocks: vec![Block::Text(
+                "<task-notification><task-id>b8gzyx86b</task-id><status>completed</status>".into(),
+            )],
         });
         assert_eq!(background_commands(&msgs), vec!["cargo watch"]);
     }
@@ -1888,17 +2430,47 @@ mod tests {
     #[test]
     fn progress_notes_in_one_turn_are_all_kept() {
         use crate::history::{Block, Msg, Role, Tool};
-        let call = |id: &str| Block::Call { id: id.into(), tool: Tool::Shell { command: "ls".into() } };
-        let res = |id: &str| Block::Result { id: id.into(), output: "x".into(), is_error: false };
+        let call = |id: &str| Block::Call {
+            id: id.into(),
+            tool: Tool::Shell {
+                command: "ls".into(),
+            },
+        };
+        let res = |id: &str| Block::Result {
+            id: id.into(),
+            output: "x".into(),
+            is_error: false,
+        };
         let msgs = vec![
-            Msg { role: Role::User, blocks: vec![Block::Text("q".into())] },
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("Checking A.".into()), call("1")] },
-            Msg { role: Role::User, blocks: vec![res("1")] },
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("Checking B.".into()), call("2")] },
-            Msg { role: Role::User, blocks: vec![res("2")] },
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("Done.".into())] },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::Text("q".into())],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("Checking A.".into()), call("1")],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![res("1")],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("Checking B.".into()), call("2")],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![res("2")],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("Done.".into())],
+            },
         ];
-        let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
+        let texts: Vec<String> = format_conversation(&msgs)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(texts, vec!["q", "Checking A.", "Checking B.", "Done."]);
     }
 
@@ -1906,31 +2478,108 @@ mod tests {
     fn mid_turn_message_keeps_text_before_it() {
         use crate::history::{Block, Msg, Role};
         let msgs = vec![
-            Msg { role: Role::User, blocks: vec![Block::Text("q".into())] },
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("before".into())] },
-            Msg { role: Role::User, blocks: vec![Block::Text("interject".into())] },
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("after".into())] },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::Text("q".into())],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("before".into())],
+            },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::Text("interject".into())],
+            },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("after".into())],
+            },
         ];
-        let texts: Vec<String> = format_conversation(&msgs).into_iter().map(|l| l.text).collect();
+        let texts: Vec<String> = format_conversation(&msgs)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(texts, vec!["q", "before", "interject", "after"]);
     }
 
     #[test]
     fn activity_names_the_current_step() {
         use crate::history::{Block, Msg, Role, Tool};
-        let user = |t: &str| Msg { role: Role::User, blocks: vec![Block::Text(t.into())] };
-        let call = |id: &str, tool: Tool| Msg { role: Role::Assistant, blocks: vec![Block::Call { id: id.into(), tool }] };
-        let result = |id: &str| Msg { role: Role::User, blocks: vec![Block::Result { id: id.into(), output: "ok".into(), is_error: false }] };
-        let mut msgs = vec![user("old"), call("0", Tool::Shell { command: "x".into() }), result("0"), user("go")];
-        assert_eq!(current_activity(&msgs), None, "no steps in the new turn yet");
-        msgs.push(call("1", Tool::Read { path: "/tmp/a.rs".into(), offset: None, limit: None }));
-        assert_eq!(current_activity(&msgs).as_deref(), Some("Reading /tmp/a.rs · 1 step"));
+        let user = |t: &str| Msg {
+            role: Role::User,
+            blocks: vec![Block::Text(t.into())],
+        };
+        let call = |id: &str, tool: Tool| Msg {
+            role: Role::Assistant,
+            blocks: vec![Block::Call {
+                id: id.into(),
+                tool,
+            }],
+        };
+        let result = |id: &str| Msg {
+            role: Role::User,
+            blocks: vec![Block::Result {
+                id: id.into(),
+                output: "ok".into(),
+                is_error: false,
+            }],
+        };
+        let mut msgs = vec![
+            user("old"),
+            call(
+                "0",
+                Tool::Shell {
+                    command: "x".into(),
+                },
+            ),
+            result("0"),
+            user("go"),
+        ];
+        assert_eq!(
+            current_activity(&msgs),
+            None,
+            "no steps in the new turn yet"
+        );
+        msgs.push(call(
+            "1",
+            Tool::Read {
+                path: "/tmp/a.rs".into(),
+                offset: None,
+                limit: None,
+            },
+        ));
+        assert_eq!(
+            current_activity(&msgs).as_deref(),
+            Some("Reading /tmp/a.rs · 1 step")
+        );
         msgs.push(result("1"));
-        assert_eq!(current_activity(&msgs).as_deref(), Some("Thinking… · 1 step"));
-        msgs.push(call("2", Tool::Shell { command: "cargo test\n--release".into() }));
-        msgs.push(call("3", Tool::Other { name: "WebSearch".into(), args: serde_json::json!({"query": "tpu"}) }));
-        assert_eq!(current_activity(&msgs).as_deref(), Some("Searching the web: tpu (+1 more) · 3 steps"));
-        msgs.push(call("4", Tool::Shell { command: "x".repeat(200) }));
+        assert_eq!(
+            current_activity(&msgs).as_deref(),
+            Some("Thinking… · 1 step")
+        );
+        msgs.push(call(
+            "2",
+            Tool::Shell {
+                command: "cargo test\n--release".into(),
+            },
+        ));
+        msgs.push(call(
+            "3",
+            Tool::Other {
+                name: "WebSearch".into(),
+                args: serde_json::json!({"query": "tpu"}),
+            },
+        ));
+        assert_eq!(
+            current_activity(&msgs).as_deref(),
+            Some("Searching the web: tpu (+1 more) · 3 steps")
+        );
+        msgs.push(call(
+            "4",
+            Tool::Shell {
+                command: "x".repeat(200),
+            },
+        ));
         let a = current_activity(&msgs).unwrap();
         assert!(a.ends_with("… · 4 steps"), "{a}");
         assert!(a.chars().count() < 90, "{a}");
@@ -1942,19 +2591,32 @@ mod tests {
         let p = vm.preview.as_mut().unwrap();
         p.status = Status::Working;
         p.status_label = Some("Working…".into());
-        p.lines.insert(0, PreviewLine { kind: PreviewKind::Activity, text: "Running: cargo test · 4 steps".into() });
+        p.lines.insert(
+            0,
+            PreviewLine {
+                kind: PreviewKind::Activity,
+                text: "Running: cargo test · 4 steps".into(),
+            },
+        );
         let area = Rect::new(0, 0, 160, 40);
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &vm);
         let text = screen(&buf, area);
-        assert_eq!(text.matches("Running: cargo test · 4 steps").count(), 1, "{text}");
+        assert_eq!(
+            text.matches("Running: cargo test · 4 steps").count(),
+            1,
+            "{text}"
+        );
         assert!(!text.contains("Working…"), "{text}");
 
         vm.preview.as_mut().unwrap().status = Status::Ready;
         vm.preview.as_mut().unwrap().status_label = None;
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &vm);
-        assert!(!screen(&buf, area).contains("Running: cargo test"), "idle: no activity line");
+        assert!(
+            !screen(&buf, area).contains("Running: cargo test"),
+            "idle: no activity line"
+        );
     }
 
     fn sample_vm() -> KanbanViewModel {
@@ -2071,7 +2733,11 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, vm);
         let text = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         (text, layout)
@@ -2095,11 +2761,20 @@ mod tests {
         let (text, layout) = render_vm(&vm, 200);
         assert!(text.contains("pi · gemini-… ▾"), "{text}");
         assert!(!text.contains("project leads ▾"), "{text}");
-        let keys: Vec<&str> = layout.column_models.iter().map(|(_, k)| k.as_str()).collect();
+        let keys: Vec<&str> = layout
+            .column_models
+            .iter()
+            .map(|(_, k)| k.as_str())
+            .collect();
         assert!(keys.contains(&"plan"), "{keys:?}");
         assert!(!keys.contains(&crate::phases::ORCHESTRATE_KEY), "{keys:?}");
         assert!(!keys.contains(&"done"), "{keys:?}");
-        let plan = layout.column_models.iter().find(|(_, k)| k == "plan").unwrap().0;
+        let plan = layout
+            .column_models
+            .iter()
+            .find(|(_, k)| k == "plan")
+            .unwrap()
+            .0;
         assert_eq!(plan.height, 1);
     }
 
@@ -2138,7 +2813,10 @@ mod tests {
         // A narrow column wraps the note instead of cutting it.
         vm.columns[1].cards[0].note = Some("1 need you · 3 running".into());
         let (text, _) = render_vm(&vm, 6 * 20 + 5);
-        assert!(text.contains("1 need you") && text.contains("3 running"), "{text}");
+        assert!(
+            text.contains("1 need you") && text.contains("3 running"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2149,7 +2827,11 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &vm);
         let text: String = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("· ● implementer"), "{text}");
@@ -2166,17 +2848,30 @@ mod tests {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
         prev.status = Status::Working;
-        prev.lines.push(PreviewLine { kind: PreviewKind::Queued, text: "also check the tests".into() });
+        prev.lines.push(PreviewLine {
+            kind: PreviewKind::Queued,
+            text: "also check the tests".into(),
+        });
         let area = Rect::new(0, 0, 160, 40);
         let mut buf = Buffer::empty(area);
         let _ = render(&mut buf, area, &vm);
         let rows: Vec<String> = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect();
-        let find = |needle: &str| rows.iter().position(|r| r.contains(needle)).unwrap_or_else(|| panic!("missing {needle:?}"));
+        let find = |needle: &str| {
+            rows.iter()
+                .position(|r| r.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?}"))
+        };
         assert!(find("Working…") < find("also check the tests"));
         assert!(find("also check the tests") < find("Queued · ↑ to edit · esc to send now"));
-        assert!(!rows.iter().any(|r| r.contains("taken in at the agent's next step")));
+        assert!(!rows
+            .iter()
+            .any(|r| r.contains("taken in at the agent's next step")));
     }
 
     #[test]
@@ -2189,7 +2884,11 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let _ = render(&mut buf, area, &vm);
         let text: String = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("Press up to edit queued messages"), "{text}");
@@ -2211,9 +2910,19 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let _ = render(&mut buf, area, &vm);
         let screen: String = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
             .collect();
-        for want in ["Needs input: press a number", "How should a spawned task", "❯ 1. Prompt + parent link", "2. Link only"] {
+        for want in [
+            "Needs input: press a number",
+            "How should a spawned task",
+            "❯ 1. Prompt + parent link",
+            "2. Link only",
+        ] {
             assert!(screen.contains(want), "missing {want:?} in:\n{screen}");
         }
     }
@@ -2223,22 +2932,53 @@ mod tests {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
         prev.status = Status::Stopped;
-        let label = "Stopped Dec 2 at 10:40 by /suspend after 30 idle minutes · reply or Enter restarts it";
+        let label =
+            "Stopped Dec 2 at 10:40 by /suspend after 30 idle minutes · reply or Enter restarts it";
         prev.status_label = Some(label.into());
-        prev.lines.push(PreviewLine { kind: PreviewKind::Queued, text: "drop doc".into() });
+        prev.lines.push(PreviewLine {
+            kind: PreviewKind::Queued,
+            text: "drop doc".into(),
+        });
         let area = Rect::new(0, 0, 100, 40);
         let mut buf = Buffer::empty(area);
         let _ = render(&mut buf, area, &vm);
         let lines: Vec<String> = (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string())
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
             .collect();
         // Join only the RHS pane: the text after the last column separator.
-        let rhs: Vec<&str> = lines.iter().map(|l| l.rsplit('│').next().unwrap_or(l)).collect();
-        let joined = rhs.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(joined.contains(label), "missing full label in:\n{}", lines.join("\n"));
-        assert!(joined.contains("drop doc"), "missing drop doc in:\n{}", lines.join("\n"));
-        let first = lines.iter().position(|l| l.contains("Stopped Dec 2")).expect("label start");
-        let last = lines.iter().position(|l| l.contains("restarts it")).expect("label end");
+        let rhs: Vec<&str> = lines
+            .iter()
+            .map(|l| l.rsplit('│').next().unwrap_or(l))
+            .collect();
+        let joined = rhs
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.contains(label),
+            "missing full label in:\n{}",
+            lines.join("\n")
+        );
+        assert!(
+            joined.contains("drop doc"),
+            "missing drop doc in:\n{}",
+            lines.join("\n")
+        );
+        let first = lines
+            .iter()
+            .position(|l| l.contains("Stopped Dec 2"))
+            .expect("label start");
+        let last = lines
+            .iter()
+            .position(|l| l.contains("restarts it"))
+            .expect("label end");
         for l in &lines[first..=last] {
             assert!(!l.contains('…'), "label cut off: {l:?}");
         }
@@ -2265,10 +3005,19 @@ mod tests {
     #[test]
     fn bold_spanning_line_wrap_stays_bold_without_literal_asterisks() {
         let mut out = Vec::new();
-        render_markdown_block("Check **this very long bold phrase** carefully", 20, &mut out);
+        render_markdown_block(
+            "Check **this very long bold phrase** carefully",
+            20,
+            &mut out,
+        );
         let rendered: String = out
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!rendered.contains("**"), "literal ** leaked: {rendered}");
@@ -2278,10 +3027,19 @@ mod tests {
     #[test]
     fn headings_h4_and_nested_bold_code_strip_markers() {
         let mut out = Vec::new();
-        render_markdown_block("#### Fix `foo` bug\n- **`bar_baz`** and ``double``\n```rust\nlet x = 1;\n```", 40, &mut out);
+        render_markdown_block(
+            "#### Fix `foo` bug\n- **`bar_baz`** and ``double``\n```rust\nlet x = 1;\n```",
+            40,
+            &mut out,
+        );
         let rendered: String = out
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!rendered.contains("####"), "#### leaked: {rendered}");
@@ -2300,19 +3058,36 @@ mod tests {
     fn format_conversation_keeps_prompts_and_all_assistant_text() {
         use crate::history::{Block, Msg, Role, Tool};
         let msgs = vec![
-            Msg { role: Role::User, blocks: vec![Block::Text("Fix auth".into())] },
+            Msg {
+                role: Role::User,
+                blocks: vec![Block::Text("Fix auth".into())],
+            },
             Msg {
                 role: Role::Assistant,
                 blocks: vec![
                     Block::Text("Let me inspect auth.rs".into()),
-                    Block::Call { id: "1".into(), tool: Tool::Read { path: "auth.rs".into(), offset: None, limit: None } },
+                    Block::Call {
+                        id: "1".into(),
+                        tool: Tool::Read {
+                            path: "auth.rs".into(),
+                            offset: None,
+                            limit: None,
+                        },
+                    },
                 ],
             },
             Msg {
                 role: Role::User,
-                blocks: vec![Block::Result { id: "1".into(), output: "fn auth() {}".into(), is_error: false }],
+                blocks: vec![Block::Result {
+                    id: "1".into(),
+                    output: "fn auth() {}".into(),
+                    is_error: false,
+                }],
             },
-            Msg { role: Role::Assistant, blocks: vec![Block::Text("Fixed the race condition.".into())] },
+            Msg {
+                role: Role::Assistant,
+                blocks: vec![Block::Text("Fixed the race condition.".into())],
+            },
         ];
         let lines = format_conversation(&msgs);
         assert_eq!(lines.len(), 3);
@@ -2325,7 +3100,12 @@ mod tests {
 
     fn screen(buf: &Buffer, area: Rect) -> String {
         (0..area.height)
-            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
             .collect()
     }
 
@@ -2333,7 +3113,12 @@ mod tests {
     fn card_shows_stuck() {
         let mut vm = sample_vm();
         vm.rhs_hidden = true;
-        vm.columns.iter_mut().find(|c| c.key == "plan").unwrap().cards[0].stuck = Some("review.md → reviewer".into());
+        vm.columns
+            .iter_mut()
+            .find(|c| c.key == "plan")
+            .unwrap()
+            .cards[0]
+            .stuck = Some("review.md → reviewer".into());
         let area = Rect::new(0, 0, 900, 30);
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &vm);
@@ -2348,19 +3133,42 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
         let text = screen(&buf, area);
-        for want in ["agents: ", "orchestrator", "implementer", " docs: ", "review", "reply to orchestrator"] {
+        for want in [
+            "agents: ",
+            "orchestrator",
+            "implementer",
+            " docs: ",
+            "review",
+            "reply to orchestrator",
+        ] {
             assert!(text.contains(want), "missing {want:?} in:\n{text}");
         }
-        assert_eq!(layout.rhs_tabs.iter().map(|(_, i)| *i).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
-        assert_eq!(layout.rhs_agents.iter().map(|(_, i)| *i).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(
+            layout.rhs_tabs.iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            layout
+                .rhs_agents
+                .iter()
+                .map(|(_, i)| *i)
+                .collect::<Vec<_>>(),
+            vec![0, 1]
+        );
         let row = |needle: &str| text.lines().position(|l| l.contains(needle)).unwrap();
-        assert!(row(" docs: ") < row("agents: "), "the documents line comes first:\n{text}");
+        assert!(
+            row(" docs: ") < row("agents: "),
+            "the documents line comes first:\n{text}"
+        );
         assert!(text.contains("◉ in the loop"), "{text}");
         assert!(layout.mode_chip.is_some());
         assert!(text.contains("⏵⏵"), "the autopilot card is marked:\n{text}");
         let x = layout.chat_close.expect("chat × recorded");
         assert_eq!(buf[(x.x + 1, x.y)].symbol(), "×");
-        assert!(layout.doc_close.is_none(), "no document pane, no document ×");
+        assert!(
+            layout.doc_close.is_none(),
+            "no document pane, no document ×"
+        );
 
         let mut vm = vm;
         vm.rhs_hidden = true;
@@ -2406,10 +3214,18 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
         let text = screen(&buf, area);
-        let row = |needle: &str| text.lines().find(|l| l.contains(needle)).unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}")).to_string();
+        let row = |needle: &str| {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
+                .to_string()
+        };
         // Agents on the left half, document tabs on the right half.
         let tabs = row("orchestrator");
-        assert!(tabs.find("orchestrator").unwrap() < 80 && tabs.find("plan").unwrap() > 80, "{tabs}");
+        assert!(
+            tabs.find("orchestrator").unwrap() < 80 && tabs.find("plan").unwrap() > 80,
+            "{tabs}"
+        );
         assert!(row("Fix the race condition").find("Fix the race").unwrap() < 80);
         assert!(row("no shared state").find("no shared").unwrap() > 80);
         assert!(text.contains("orchestra · focus"), "{text}");
@@ -2438,7 +3254,11 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
         let text = screen(&buf, area);
-        let col = |needle: &str| text.lines().find_map(|l| l.find(needle)).unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"));
+        let col = |needle: &str| {
+            text.lines()
+                .find_map(|l| l.find(needle))
+                .unwrap_or_else(|| panic!("missing {needle:?} in:\n{text}"))
+        };
         assert!(col("no shared") > col("Fix the race"), "{text}");
         assert!(text.contains("implementation"), "{text}");
         assert!(!text.contains(" docs: "), "{text}");
@@ -2455,7 +3275,10 @@ mod tests {
         let layout = render(&mut buf, area, &vm);
         assert!(layout.rhs_area.width < 70);
         assert!(layout.convo_area.height > 0 && layout.doc_area.height > 0);
-        assert!(layout.doc_area.y > layout.convo_area.y + layout.convo_area.height, "{layout:?}");
+        assert!(
+            layout.doc_area.y > layout.convo_area.y + layout.convo_area.height,
+            "{layout:?}"
+        );
         assert_eq!(layout.doc_area.x, layout.convo_area.x);
         assert!(screen(&buf, area).contains("Plan: Fix"));
     }
@@ -2464,7 +3287,10 @@ mod tests {
     fn agents_line_lists_agents() {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
-        prev.agents.push(AgentChip { label: "implementer 2".into(), status: Status::Stopped });
+        prev.agents.push(AgentChip {
+            label: "implementer 2".into(),
+            status: Status::Stopped,
+        });
         prev.agent_sel = 2;
         let area = Rect::new(0, 0, 160, 40);
         let mut buf = Buffer::empty(area);
@@ -2485,7 +3311,10 @@ mod tests {
         let mut buf = Buffer::empty(area);
         let layout = render(&mut buf, area, &vm);
         let text = screen(&buf, area);
-        let row = text.lines().find(|l| l.contains("implementation")).unwrap_or_else(|| panic!("{text}"));
+        let row = text
+            .lines()
+            .find(|l| l.contains("implementation"))
+            .unwrap_or_else(|| panic!("{text}"));
         assert!(row.find("implementation").unwrap() > 80, "{row}");
         assert!(!text.contains(" docs: "), "{text}");
         assert!(layout.rhs_tabs.iter().all(|(r, _)| r.x > 80));
@@ -2503,7 +3332,10 @@ mod tests {
     fn wide_tables_wrap_inside_their_columns() {
         let md = "| Area | Case |\n|---|---|\n| board | a long case that cannot fit in the narrow pane at all |";
         let out = render_document(md, 30);
-        let rows: Vec<String> = out.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect()).collect();
+        let rows: Vec<String> = out
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
         assert!(rows.len() > 3, "{rows:?}");
         for r in &rows {
             assert!(r.chars().count() <= 30, "{r:?} is wider than the pane");
@@ -2515,17 +3347,38 @@ mod tests {
     #[test]
     fn a_queued_message_shows_once() {
         let mut lines = vec![
-            PreviewLine { kind: PreviewKind::UserText, text: "first".into() },
-            PreviewLine { kind: PreviewKind::Queued, text: "also check  the tests".into() },
+            PreviewLine {
+                kind: PreviewKind::UserText,
+                text: "first".into(),
+            },
+            PreviewLine {
+                kind: PreviewKind::Queued,
+                text: "also check  the tests".into(),
+            },
         ];
-        add_queued(&mut lines, vec!["also check the tests".into(), "first".into(), "new one".into(), "new one".into()]);
-        let q: Vec<&str> = lines.iter().filter(|l| l.kind == PreviewKind::Queued).map(|l| l.text.as_str()).collect();
+        add_queued(
+            &mut lines,
+            vec![
+                "also check the tests".into(),
+                "first".into(),
+                "new one".into(),
+                "new one".into(),
+            ],
+        );
+        let q: Vec<&str> = lines
+            .iter()
+            .filter(|l| l.kind == PreviewKind::Queued)
+            .map(|l| l.text.as_str())
+            .collect();
         assert_eq!(q, vec!["also check  the tests", "new one"]);
     }
 
     #[test]
     fn delivered_echo_hidden_once_in_thread() {
-        let mut lines = vec![PreviewLine { kind: PreviewKind::UserText, text: "new message".into() }];
+        let mut lines = vec![PreviewLine {
+            kind: PreviewKind::UserText,
+            text: "new message".into(),
+        }];
         add_queued(&mut lines, vec!["new  message".into()]);
         assert!(lines.iter().all(|l| l.kind != PreviewKind::Queued));
     }
@@ -2533,10 +3386,22 @@ mod tests {
     #[test]
     fn a_working_worker_makes_the_card_working() {
         let w = |st| vec![("implementer".to_string(), st)];
-        assert_eq!(task_status(Status::Ready, &w(Status::Working)), Status::Working);
-        assert_eq!(task_status(Status::Stopped, &w(Status::Working)), Status::Working);
-        assert_eq!(task_status(Status::Working, &w(Status::Waiting)), Status::Waiting);
-        assert_eq!(task_status(Status::Ready, &w(Status::Stopped)), Status::Ready);
+        assert_eq!(
+            task_status(Status::Ready, &w(Status::Working)),
+            Status::Working
+        );
+        assert_eq!(
+            task_status(Status::Stopped, &w(Status::Working)),
+            Status::Working
+        );
+        assert_eq!(
+            task_status(Status::Working, &w(Status::Waiting)),
+            Status::Waiting
+        );
+        assert_eq!(
+            task_status(Status::Ready, &w(Status::Stopped)),
+            Status::Ready
+        );
         assert_eq!(task_status(Status::Starting, &[]), Status::Starting);
     }
 }

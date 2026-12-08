@@ -92,7 +92,11 @@ pub fn pi_models_matching(pattern: &str) -> Result<Vec<String>, String> {
         .map_err(|e| format!("pi not runnable: {e}"))?;
     // Without a TTY on stdin pi runs in print mode, which redirects its
     // stdout to stderr — read both.
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(parse_list_models(&text))
 }
 
@@ -128,7 +132,11 @@ pub fn pi_model_enabled(patterns: &[String], provider: &str, id: &str) -> bool {
     patterns.iter().any(|p| {
         let p = p.trim().to_lowercase();
         let p = match p.rsplit_once(':') {
-            Some((head, lvl)) if ["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&lvl) => head.to_string(),
+            Some((head, lvl))
+                if ["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&lvl) =>
+            {
+                head.to_string()
+            }
             _ => p,
         };
         glob_match(p.as_bytes(), full.as_bytes()) || glob_match(p.as_bytes(), id.as_bytes())
@@ -143,7 +151,9 @@ fn glob_match(p: &[u8], s: &[u8]) -> bool {
             let seg = s.iter().position(|&c| c == b'/').unwrap_or(s.len());
             (0..=seg).any(|i| glob_match(rest, &s[i..]))
         }
-        [b'?', rest @ ..] => matches!(s.first(), Some(&c) if c != b'/') && glob_match(rest, &s[1..]),
+        [b'?', rest @ ..] => {
+            matches!(s.first(), Some(&c) if c != b'/') && glob_match(rest, &s[1..])
+        }
         [c, rest @ ..] => s.first() == Some(c) && glob_match(rest, &s[1..]),
     }
 }
@@ -167,13 +177,21 @@ fn pi_models_all() -> Vec<(String, String, String)> {
     else {
         return Vec::new();
     };
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     text.lines()
         .skip_while(|l| !l.trim_start().starts_with("provider"))
         .skip(1)
         .filter_map(|l| {
             let mut c = l.split_whitespace();
-            Some((c.next()?.to_string(), c.next()?.to_string(), c.next().unwrap_or("").to_string()))
+            Some((
+                c.next()?.to_string(),
+                c.next()?.to_string(),
+                c.next().unwrap_or("").to_string(),
+            ))
         })
         .collect()
 }
@@ -196,15 +214,37 @@ mod tests {
 
     #[test]
     fn enabled_model_patterns() {
-        let pats: Vec<String> = ["google-vertex/gemini-4-*", "skypilot-tokens/**", "Kimi-K9:high"].map(String::from).to_vec();
+        let pats: Vec<String> = [
+            "google-vertex/gemini-4-*",
+            "skypilot-tokens/**",
+            "Kimi-K9:high",
+        ]
+        .map(String::from)
+        .to_vec();
         assert!(pi_model_enabled(&pats, "google-vertex", "gemini-4-neon"));
-        assert!(!pi_model_enabled(&pats, "google-vertex", "gemini-3.5-flash"));
+        assert!(!pi_model_enabled(
+            &pats,
+            "google-vertex",
+            "gemini-3.5-flash"
+        ));
         assert!(!pi_model_enabled(&pats, "google", "gemini-4-neon"));
-        assert!(pi_model_enabled(&pats, "skypilot-tokens", "zai-org/GLM-5.3"));
+        assert!(pi_model_enabled(
+            &pats,
+            "skypilot-tokens",
+            "zai-org/GLM-5.3"
+        ));
         assert!(pi_model_enabled(&pats, "x", "kimi-k9"));
         let one: Vec<String> = vec!["skypilot-tokens/*".into()];
-        assert!(!pi_model_enabled(&one, "skypilot-tokens", "zai-org/GLM-5.3"));
-        assert!(pi_model_enabled(&["*/gemini-?-neon".into()], "google-vertex", "gemini-4-neon"));
+        assert!(!pi_model_enabled(
+            &one,
+            "skypilot-tokens",
+            "zai-org/GLM-5.3"
+        ));
+        assert!(pi_model_enabled(
+            &["*/gemini-?-neon".into()],
+            "google-vertex",
+            "gemini-4-neon"
+        ));
     }
 
     #[test]
@@ -228,6 +268,9 @@ mod tests {
         let t = "provider    model              context  max-out\n\
                  anthropic   claude-opus-5-5    1M       128K\n\
                  orchestra   glm-5              256K     8K\n";
-        assert_eq!(parse_list_models(t), vec!["anthropic/claude-opus-5-5", "orchestra/glm-5"]);
+        assert_eq!(
+            parse_list_models(t),
+            vec!["anthropic/claude-opus-5-5", "orchestra/glm-5"]
+        );
     }
 }

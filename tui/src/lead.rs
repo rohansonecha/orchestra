@@ -24,7 +24,13 @@ pub fn tmux_name(project: &str) -> String {
         .trim()
         .to_lowercase()
         .chars()
-        .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     format!("lead-{body}").chars().take(40).collect()
 }
@@ -36,10 +42,17 @@ pub fn known_repo(db: &Db, project: &str) -> Option<PathBuf> {
     if let Some(row) = db.lead(project).filter(|r| !r.repo.is_empty()) {
         return Some(PathBuf::from(row.repo));
     }
-    let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().filter(|t| t.project == project).collect();
+    let mut tasks: Vec<TaskRecord> = db
+        .load_tasks()
+        .into_values()
+        .filter(|t| t.project == project)
+        .collect();
     tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     tasks.iter().find_map(|t| {
-        db.orchestrator_of(&t.id).and_then(|id| spawn::find_session(&id)).and_then(|s| s.repo_root).map(PathBuf::from)
+        db.orchestrator_of(&t.id)
+            .and_then(|id| spawn::find_session(&id))
+            .and_then(|s| s.repo_root)
+            .map(PathBuf::from)
     })
 }
 
@@ -50,7 +63,8 @@ pub fn repo_for(db: &Db, project: &str, fallback: &Path) -> PathBuf {
 
 /// `project`'s orchestrator session, if it has one.
 pub fn session(db: &Db, project: &str) -> Option<Session> {
-    db.lead(project).and_then(|row| spawn::find_session(&row.session_id))
+    db.lead(project)
+        .and_then(|row| spawn::find_session(&row.session_id))
 }
 
 /// The side effects `ensure` has, so tests can run it without tmux or the
@@ -79,14 +93,20 @@ fn lock(name: &str) -> Result<std::fs::File, String> {
         .write(true)
         .open(&path)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    f.lock().map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    f.lock()
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
     Ok(f)
 }
 
 /// Send `first_message` to `project`'s orchestrator, resuming it when
 /// stopped and starting it when it has none. Returns its session and
 /// whether it is new.
-pub fn ensure(db: &mut Db, project: &str, fallback_repo: &Path, first_message: &str) -> Result<(Session, bool), String> {
+pub fn ensure(
+    db: &mut Db,
+    project: &str,
+    fallback_repo: &Path,
+    first_message: &str,
+) -> Result<(Session, bool), String> {
     let _lock = lock(&tmux_name(project))?;
     let ops = Ops {
         alive: &session::tmux_alive,
@@ -107,23 +127,30 @@ pub(crate) fn ensure_with(
     first_message: &str,
     ops: &Ops,
 ) -> Result<(Session, bool), String> {
-    if let Some(mut s) = db.lead(project).and_then(|row| (ops.saved)(&row.session_id)) {
+    if let Some(mut s) = db
+        .lead(project)
+        .and_then(|row| (ops.saved)(&row.session_id))
+    {
         if !(ops.alive)(&s.name) {
             (ops.resume)(&mut s)?;
         }
         (ops.send)(&s.name, first_message)?;
         return Ok((s, false));
     }
-    let project = db.ensure_project(project).map_err(|e| format!("project DB write failed: {e}"))?;
+    let project = db
+        .ensure_project(project)
+        .map_err(|e| format!("project DB write failed: {e}"))?;
     let name = tmux_name(&project);
     // A session already holds the name: adopt it when it is this project's
     // orchestrator that lost its row; refuse when it is anything else.
     if let Some(mut s) = (ops.saved)(&name) {
         let owner = db.lead_of_session(&s.id);
         let ours = owner.as_deref() == Some(project.as_str())
-            || (owner.is_none() && s.title.as_deref() == Some(format!("{project} orchestrator").as_str()));
+            || (owner.is_none()
+                && s.title.as_deref() == Some(format!("{project} orchestrator").as_str()));
         if ours {
-            db.set_lead(&project, &s.id, &s.worktree_path).map_err(|e| format!("lead DB write failed: {e}"))?;
+            db.set_lead(&project, &s.id, &s.worktree_path)
+                .map_err(|e| format!("lead DB write failed: {e}"))?;
             if !(ops.alive)(&s.name) {
                 (ops.resume)(&mut s)?;
             }
@@ -138,18 +165,29 @@ pub(crate) fn ensure_with(
     }
     let target = db.phase_target("plan").unwrap_or_else(|| {
         let config = Config::load();
-        Target { backend: config.default_backend, model: config.model_for(config.default_backend) }
+        Target {
+            backend: config.default_backend,
+            model: config.model_for(config.default_backend),
+        }
     });
     let repo = repo_for(db, &project, fallback_repo);
-    let root = repo::detect_for_launch(&repo).map(|r| r.root).unwrap_or(repo);
+    let root = repo::detect_for_launch(&repo)
+        .map(|r| r.root)
+        .unwrap_or(repo);
     let root = root.to_string_lossy().to_string();
     // No repo_root or branch: the lead works in the main checkout and
     // deleting it never removes a worktree.
-    let mut sess = Session::new(name, first_message.to_string(), root.clone(), target.backend);
+    let mut sess = Session::new(
+        name,
+        first_message.to_string(),
+        root.clone(),
+        target.backend,
+    );
     sess.model = target.model.clone();
     sess.title = Some(format!("{project} orchestrator"));
     // The row exists before the agent starts, so its system prompt is the lead's.
-    db.set_lead(&project, &sess.id, &root).map_err(|e| format!("lead DB write failed: {e}"))?;
+    db.set_lead(&project, &sess.id, &root)
+        .map_err(|e| format!("lead DB write failed: {e}"))?;
     if let Err(e) = (ops.spawn)(&sess) {
         let _ = db.delete_lead_if(&project, &sess.id);
         return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
@@ -168,7 +206,10 @@ fn short(id: &str) -> String {
 
 /// What a task orchestrator's `orchestra project notify` types into the lead.
 pub fn notice_text(title: &str, task_id: &str, phase_label: &str, text: &str) -> String {
-    format!("[orchestra] {title} ({}, {phase_label}): {text}", short(task_id))
+    format!(
+        "[orchestra] {title} ({}, {phase_label}): {text}",
+        short(task_id)
+    )
 }
 
 /// What `orchestra project tell` types into a task's orchestrator: relayed
@@ -198,7 +239,9 @@ pub fn current_doc_status(phases: &Phases, task: &TaskRecord) -> Option<DocStatu
 /// else plan.md) and the approval point that answers it.
 fn current_doc(phases: &Phases, task: &TaskRecord) -> (&'static str, &'static str) {
     let at = phases.index(&task.phase);
-    let review_from = phases.for_worker(Role::Reviewer).and_then(|p| phases.index(&p.key));
+    let review_from = phases
+        .for_worker(Role::Reviewer)
+        .and_then(|p| phases.index(&p.key));
     match (at, review_from) {
         (Some(a), Some(r)) if a >= r => ("review", ApprovalPoint::Merge.as_str()),
         _ => ("plan", ApprovalPoint::Plan.as_str()),
@@ -215,9 +258,16 @@ fn current_doc_status_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> Opti
 /// the document's last write answers its `waiting_for: rohan`, so the card
 /// stops asking for Rohan while the agent acts on it. A later rewrite of
 /// the document (a new round) asks again.
-pub(crate) fn needs_rohan_in(dir: &Path, phases: &Phases, task: &TaskRecord, approvals: &HashMap<(String, String), u64>) -> bool {
+pub(crate) fn needs_rohan_in(
+    dir: &Path,
+    phases: &Phases,
+    task: &TaskRecord,
+    approvals: &HashMap<(String, String), u64>,
+) -> bool {
     let (key, point) = current_doc(phases, task);
-    let Some(file) = docs::spec(key).map(|s| dir.join(s.file)) else { return false };
+    let Some(file) = docs::spec(key).map(|s| dir.join(s.file)) else {
+        return false;
+    };
     if !docs::read_status(&file).is_some_and(|s| s.waiting_for == "rohan") {
         return false;
     }
@@ -242,23 +292,46 @@ fn task_title(db: &Db, task: &TaskRecord) -> String {
 pub fn status_text(db: &Db, project: &str) -> String {
     let phases = db.phases();
     let lead = db.lead(project);
-    let lead_sess = lead.as_ref().and_then(|r| spawn::find_session(&r.session_id));
+    let lead_sess = lead
+        .as_ref()
+        .and_then(|r| spawn::find_session(&r.session_id));
     let mode = match db.project_mode(project) {
         Mode::Loop => "in the loop",
         Mode::Autopilot => "autopilot",
     };
-    let lead_name = lead_sess.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "none".into());
+    let lead_name = lead_sess
+        .as_ref()
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| "none".into());
     let mut out = format!("Project {project} · default mode: {mode} · lead: {lead_name}\n");
-    let mut tasks: Vec<TaskRecord> = db.load_tasks().into_values().filter(|t| t.project == project).collect();
-    tasks.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
-    let last = phases.all().last().map(|p| p.key.clone()).unwrap_or_default();
-    let by_lead: Vec<String> = lead.as_ref().map(|l| db.tasks_spawned_from(&l.session_id)).unwrap_or_default();
-    let (done, open): (Vec<&TaskRecord>, Vec<&TaskRecord>) = tasks.iter().partition(|t| t.phase == last);
+    let mut tasks: Vec<TaskRecord> = db
+        .load_tasks()
+        .into_values()
+        .filter(|t| t.project == project)
+        .collect();
+    tasks.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let last = phases
+        .all()
+        .last()
+        .map(|p| p.key.clone())
+        .unwrap_or_default();
+    let by_lead: Vec<String> = lead
+        .as_ref()
+        .map(|l| db.tasks_spawned_from(&l.session_id))
+        .unwrap_or_default();
+    let (done, open): (Vec<&TaskRecord>, Vec<&TaskRecord>) =
+        tasks.iter().partition(|t| t.phase == last);
     if open.is_empty() {
         out.push_str("No open tasks.\n");
     }
     for t in &open {
-        let orch = db.orchestrator_of(&t.id).and_then(|id| spawn::find_session(&id));
+        let orch = db
+            .orchestrator_of(&t.id)
+            .and_then(|id| spawn::find_session(&id));
         let state = match &orch {
             Some(s) if session::tmux_alive(&s.name) => {
                 if crate::app::pane_working(&s.name) {
@@ -269,9 +342,13 @@ pub fn status_text(db: &Db, project: &str) -> String {
             }
             _ => "stopped",
         };
-        let waiting = current_doc_status(&phases, t).map(|s| s.waiting_for).unwrap_or_else(|| "-".into());
+        let waiting = current_doc_status(&phases, t)
+            .map(|s| s.waiting_for)
+            .unwrap_or_else(|| "-".into());
         let star = if by_lead.contains(&t.id) { "*" } else { "" };
-        let title = orch.map(|s| s.display_title()).unwrap_or_else(|| short(&t.id));
+        let title = orch
+            .map(|s| s.display_title())
+            .unwrap_or_else(|| short(&t.id));
         out.push_str(&format!(
             "{}  {:<12} {:<11} {:<8} {:<14} {star}{title}\n",
             short(&t.id),
@@ -282,8 +359,10 @@ pub fn status_text(db: &Db, project: &str) -> String {
         ));
     }
     let week_ago = session::unix_now().saturating_sub(7 * 24 * 3600);
-    let recent: Vec<&&TaskRecord> =
-        done.iter().filter(|t| db.entered_at(&t.id, &last).is_some_and(|at| at >= week_ago)).collect();
+    let recent: Vec<&&TaskRecord> = done
+        .iter()
+        .filter(|t| db.entered_at(&t.id, &last).is_some_and(|at| at >= week_ago))
+        .collect();
     if !recent.is_empty() {
         out.push_str("Done in the last 7 days:\n");
         for t in recent {
@@ -328,14 +407,34 @@ the board's Orchestrate column).
 /// A parsed `orchestra project` command.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Cmd {
-    Status { project: Option<String> },
-    Start { project: Option<String>, text: Option<String> },
-    Notify { text: String },
-    Tell { task: String, text: String },
-    Repo { dir: PathBuf, project: Option<String> },
-    Forget { project: Option<String> },
-    Create { name: String, repo: Option<PathBuf> },
-    Delete { name: String },
+    Status {
+        project: Option<String>,
+    },
+    Start {
+        project: Option<String>,
+        text: Option<String>,
+    },
+    Notify {
+        text: String,
+    },
+    Tell {
+        task: String,
+        text: String,
+    },
+    Repo {
+        dir: PathBuf,
+        project: Option<String>,
+    },
+    Forget {
+        project: Option<String>,
+    },
+    Create {
+        name: String,
+        repo: Option<PathBuf>,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
@@ -362,7 +461,10 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
         Some("status") if words.len() == 1 => Ok(Cmd::Status { project }),
         Some("start") => {
             let t = rest(1);
-            Ok(Cmd::Start { project, text: (!t.is_empty()).then_some(t) })
+            Ok(Cmd::Start {
+                project,
+                text: (!t.is_empty()).then_some(t),
+            })
         }
         Some("notify") => {
             if project.is_some() {
@@ -375,17 +477,26 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
             Ok(Cmd::Notify { text })
         }
         Some("tell") => {
-            let task = words.get(1).cloned().ok_or("tell needs a task and a text")?;
+            let task = words
+                .get(1)
+                .cloned()
+                .ok_or("tell needs a task and a text")?;
             let text = rest(2);
             if text.is_empty() {
                 return Err("tell needs a task and a text".into());
             }
             Ok(Cmd::Tell { task, text })
         }
-        Some("repo") if words.len() == 2 => Ok(Cmd::Repo { dir: PathBuf::from(&words[1]), project }),
+        Some("repo") if words.len() == 2 => Ok(Cmd::Repo {
+            dir: PathBuf::from(&words[1]),
+            project,
+        }),
         Some("repo") => Err("repo needs one directory".into()),
         Some("forget") if words.len() == 1 => Ok(Cmd::Forget { project }),
-        Some("create") => Ok(Cmd::Create { name: check_project_name(&rest(1))?, repo }),
+        Some("create") => Ok(Cmd::Create {
+            name: check_project_name(&rest(1))?,
+            repo,
+        }),
         Some("delete") => {
             let name = rest(1);
             if name.is_empty() {
@@ -424,7 +535,8 @@ pub(crate) fn move_aside_in(dir: &Path, s: &mut Session) -> Result<PathBuf, Stri
     let new = dir.join(&s.name);
     std::fs::rename(&old, &new).map_err(|e| format!("cannot move {}: {e}", old.display()))?;
     let json = serde_json::to_string_pretty(&*s).map_err(|e| e.to_string())?;
-    std::fs::write(new.join("state.json"), json).map_err(|e| format!("cannot write {}: {e}", new.display()))?;
+    std::fs::write(new.join("state.json"), json)
+        .map_err(|e| format!("cannot write {}: {e}", new.display()))?;
     Ok(new)
 }
 
@@ -438,8 +550,13 @@ pub(crate) fn check_project_name(name: &str) -> Result<String, String> {
     if n.chars().count() > 40 {
         return Err("a project name has at most 40 characters".into());
     }
-    if !n.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ')) {
-        return Err(format!("project names use letters, digits, -, _ and spaces: {n}"));
+    if !n
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '))
+    {
+        return Err(format!(
+            "project names use letters, digits, -, _ and spaces: {n}"
+        ));
     }
     if n.eq_ignore_ascii_case("all") {
         return Err("All is the board's tab for every project; pick another name".into());
@@ -453,9 +570,11 @@ pub(crate) fn create_project(db: &Db, name: &str, repo: Option<&str>) -> Result<
     if db.list_projects().iter().any(|p| p == name) {
         return Err(format!("project {name} already exists"));
     }
-    db.ensure_project(name).map_err(|e| format!("project DB write failed: {e}"))?;
+    db.ensure_project(name)
+        .map_err(|e| format!("project DB write failed: {e}"))?;
     if let Some(d) = repo {
-        db.set_lead(name, "", d).map_err(|e| format!("lead DB write failed: {e}"))?;
+        db.set_lead(name, "", d)
+            .map_err(|e| format!("lead DB write failed: {e}"))?;
     }
     Ok(())
 }
@@ -474,7 +593,11 @@ fn may_manage_projects(db: &Db, current: Option<&Session>) -> Result<(), String>
 /// this session's task's project, else `default`.
 fn this_project(db: &Db, flag: Option<String>, current: Option<&Session>) -> String {
     flag.or_else(|| current.and_then(|s| db.lead_of_session(&s.id)))
-        .or_else(|| current.and_then(|s| db.task_for_session(&s.id)).map(|(t, _)| t.project))
+        .or_else(|| {
+            current
+                .and_then(|s| db.task_for_session(&s.id))
+                .map(|(t, _)| t.project)
+        })
         .unwrap_or_else(|| "default".into())
 }
 
@@ -502,11 +625,16 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Start { project, text } => {
             let p = this_project(&db, project, current.as_ref());
-            let text = text.unwrap_or_else(|| "Run orchestra project status and wait for Rohan.".into());
+            let text =
+                text.unwrap_or_else(|| "Run orchestra project status and wait for Rohan.".into());
             let cwd = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
             // Creating a lead needs the project's repo; this shell's directory
             // is often another project's.
-            let fallback = if session(&db, &p).is_some() { cwd } else { start_repo(&db, &p, &cwd)? };
+            let fallback = if session(&db, &p).is_some() {
+                cwd
+            } else {
+                start_repo(&db, &p, &cwd)?
+            };
             let (s, new) = ensure(&mut db, &p, &fallback, &text)?;
             if new {
                 println!("Started the {p} orchestrator ({})", s.name);
@@ -571,7 +699,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             may_manage_projects(&db, current.as_ref())?;
             let repo = match repo {
                 Some(dir) => {
-                    let d = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                    let d = std::fs::canonicalize(&dir)
+                        .map_err(|e| format!("{}: {e}", dir.display()))?;
                     if !d.is_dir() {
                         return Err(format!("{} is not a directory", d.display()));
                     }
@@ -587,7 +716,12 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Delete { name } => {
             may_manage_projects(&db, current.as_ref())?;
-            if current.as_ref().and_then(|s| db.lead_of_session(&s.id)).as_deref() == Some(name.as_str()) {
+            if current
+                .as_ref()
+                .and_then(|s| db.lead_of_session(&s.id))
+                .as_deref()
+                == Some(name.as_str())
+            {
                 return Err("ask another project's orchestrator, or run it from a shell".into());
             }
             let lead = session(&db, &name);
@@ -606,13 +740,16 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 return Ok(());
             };
             if current.as_ref().is_some_and(|c| c.id == s.id) {
-                return Err("an orchestrator cannot forget itself; Rohan runs this in his own shell".into());
+                return Err(
+                    "an orchestrator cannot forget itself; Rohan runs this in his own shell".into(),
+                );
             }
             kill_tmux(&s.name);
             let moved_to = move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
             // Keep the repo for the next one.
             let repo = db.lead(&p).map(|r| r.repo).unwrap_or_default();
-            db.set_lead(&p, "", &repo).map_err(|e| format!("lead DB write failed: {e}"))?;
+            db.set_lead(&p, "", &repo)
+                .map_err(|e| format!("lead DB write failed: {e}"))?;
             println!("Stopped and dropped the {p} orchestrator; its files are in {}. The next message starts a new one.", moved_to.display());
         }
     }
@@ -638,26 +775,46 @@ mod tests {
     #[test]
     fn texts() {
         assert_eq!(
-            notice_text("Dark theme", "0123456789abcdef", "Plan", "plan ready for approval: /x/plan.md"),
+            notice_text(
+                "Dark theme",
+                "0123456789abcdef",
+                "Plan",
+                "plan ready for approval: /x/plan.md"
+            ),
             "[orchestra] Dark theme (01234567, Plan): plan ready for approval: /x/plan.md"
         );
         assert_eq!(
             relay_text(Some("orchestra"), "approve the plan"),
             "[orchestra] Rohan, via the orchestra project orchestrator: \"approve the plan\""
         );
-        assert_eq!(relay_text(None, "approve the plan"), "[orchestra] Rohan: \"approve the plan\"");
-        assert_eq!(done_text("Dark theme"), "[orchestra] Dark theme reached Done.");
+        assert_eq!(
+            relay_text(None, "approve the plan"),
+            "[orchestra] Rohan: \"approve the plan\""
+        );
+        assert_eq!(
+            done_text("Dark theme"),
+            "[orchestra] Dark theme reached Done."
+        );
     }
 
     #[test]
     fn any_lead_may_tell_any_task() {
         let mut db = Db::open_in_memory().unwrap();
         db.set_lead("gpu", "s-gpu", "/r").unwrap();
-        db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
+        db.create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
         assert_eq!(tell_via(&db, None).unwrap(), None);
-        assert_eq!(tell_via(&db, Some("s-gpu")).unwrap().as_deref(), Some("gpu"));
-        assert!(tell_via(&db, Some("o1")).unwrap_err().contains("only Rohan or a project orchestrator"));
-        assert_eq!(relay_text(Some("gpu"), "hi"), "[orchestra] Rohan, via the gpu project orchestrator: \"hi\"");
+        assert_eq!(
+            tell_via(&db, Some("s-gpu")).unwrap().as_deref(),
+            Some("gpu")
+        );
+        assert!(tell_via(&db, Some("o1"))
+            .unwrap_err()
+            .contains("only Rohan or a project orchestrator"));
+        assert_eq!(
+            relay_text(Some("gpu"), "hi"),
+            "[orchestra] Rohan, via the gpu project orchestrator: \"hi\""
+        );
     }
 
     #[test]
@@ -665,16 +822,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phases = Phases::seed();
         let mut db = Db::open_in_memory().unwrap();
-        let mut t = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
-        std::fs::write(dir.path().join("plan.md"), "> status: ready; waiting_for: rohan; round: 1\n\n# P\n").unwrap();
+        let mut t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        std::fs::write(
+            dir.path().join("plan.md"),
+            "> status: ready; waiting_for: rohan; round: 1\n\n# P\n",
+        )
+        .unwrap();
         assert!(needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()));
         t.phase = "review".into();
-        assert!(!needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()), "review.md is missing");
-        std::fs::write(dir.path().join("review.md"), "> status: in_progress; waiting_for: reviewer; round: 1\n").unwrap();
+        assert!(
+            !needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()),
+            "review.md is missing"
+        );
+        std::fs::write(
+            dir.path().join("review.md"),
+            "> status: in_progress; waiting_for: reviewer; round: 1\n",
+        )
+        .unwrap();
         assert!(!needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()));
-        assert_eq!(current_doc_status_in(dir.path(), &phases, &t).unwrap().waiting_for, "reviewer");
+        assert_eq!(
+            current_doc_status_in(dir.path(), &phases, &t)
+                .unwrap()
+                .waiting_for,
+            "reviewer"
+        );
         t.phase = "done".into();
-        assert_eq!(current_doc_status_in(dir.path(), &phases, &t).unwrap().waiting_for, "reviewer");
+        assert_eq!(
+            current_doc_status_in(dir.path(), &phases, &t)
+                .unwrap()
+                .waiting_for,
+            "reviewer"
+        );
     }
 
     #[test]
@@ -682,16 +862,43 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let phases = Phases::seed();
         let mut db = Db::open_in_memory().unwrap();
-        let t = db.create_task("o1", "default", IngestKind::Feature, "investigate", None).unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "investigate", None)
+            .unwrap();
         let plan = dir.path().join("plan.md");
-        std::fs::write(&plan, "> status: ready; waiting_for: rohan; round: 1\n\n# P\n").unwrap();
-        let written = std::fs::metadata(&plan).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        assert!(needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()));
+        std::fs::write(
+            &plan,
+            "> status: ready; waiting_for: rohan; round: 1\n\n# P\n",
+        )
+        .unwrap();
+        let written = std::fs::metadata(&plan)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(needs_rohan_in(
+            dir.path(),
+            &phases,
+            &t,
+            &db.last_approvals()
+        ));
         // A merge approval does not answer plan.md.
-        db.record_approval(&t.id, "merge", "merge it", false).unwrap();
-        assert!(needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()));
-        db.record_approval(&t.id, "plan", "remove all of them", false).unwrap();
-        assert!(!needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()), "approved, still in Investigate");
+        db.record_approval(&t.id, "merge", "merge it", false)
+            .unwrap();
+        assert!(needs_rohan_in(
+            dir.path(),
+            &phases,
+            &t,
+            &db.last_approvals()
+        ));
+        db.record_approval(&t.id, "plan", "remove all of them", false)
+            .unwrap();
+        assert!(
+            !needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()),
+            "approved, still in Investigate"
+        );
         // plan.md rewritten after the approval (a new round): asks again.
         let mut later = HashMap::new();
         later.insert((t.id.clone(), "plan".to_string()), written - 1);
@@ -701,21 +908,34 @@ mod tests {
     #[test]
     fn status_text_lists_open_and_done() {
         let mut db = Db::open_in_memory().unwrap();
-        let a = db.create_task("o1", "orchestra", IngestKind::Feature, "plan", None).unwrap().id;
-        let b = db.create_task("o2", "orchestra", IngestKind::Feature, "review", None).unwrap().id;
-        db.create_task("o3", "other", IngestKind::Feature, "plan", None).unwrap();
+        let a = db
+            .create_task("o1", "orchestra", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        let b = db
+            .create_task("o2", "orchestra", IngestKind::Feature, "review", None)
+            .unwrap()
+            .id;
+        db.create_task("o3", "other", IngestKind::Feature, "plan", None)
+            .unwrap();
         db.set_lead("orchestra", "lead-sess", "/r").unwrap();
         db.set_lineage(&a, None, Some("lead-sess")).unwrap();
         db.move_phase(&b, "review", "done", None).unwrap();
         let out = status_text(&db, "orchestra");
-        assert!(out.starts_with("Project orchestra · default mode: in the loop · lead: none\n"), "{out}");
+        assert!(
+            out.starts_with("Project orchestra · default mode: in the loop · lead: none\n"),
+            "{out}"
+        );
         // UUID v7 ids made in the same millisecond share their first 8
         // characters, so check the sections by position.
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 4, "{out}");
         let open = lines[1];
         assert!(open.starts_with(&a[..8]), "{open}");
-        assert!(open.contains("Plan") && open.contains("in the loop") && open.contains("stopped"), "{open}");
+        assert!(
+            open.contains("Plan") && open.contains("in the loop") && open.contains("stopped"),
+            "{open}"
+        );
         assert!(open.ends_with(&format!("*{}", &a[..8])), "{open}");
         assert_eq!(lines[2], "Done in the last 7 days:");
         assert_eq!(lines[3], format!("{}  {}", &b[..8], &b[..8]));
@@ -734,24 +954,57 @@ mod tests {
         assert!(e(&["delete"]).contains("delete needs a project name"));
         assert_eq!(
             parse_cli(&args(&["create", "web", "site", "--repo", "/src/web"])).unwrap(),
-            Cmd::Create { name: "web site".into(), repo: Some(PathBuf::from("/src/web")) }
+            Cmd::Create {
+                name: "web site".into(),
+                repo: Some(PathBuf::from("/src/web"))
+            }
         );
-        assert_eq!(parse_cli(&args(&["delete", "web", "site"])).unwrap(), Cmd::Delete { name: "web site".into() });
-        assert_eq!(parse_cli(&args(&["forget", "--project", "gpu"])).unwrap(), Cmd::Forget { project: Some("gpu".into()) });
+        assert_eq!(
+            parse_cli(&args(&["delete", "web", "site"])).unwrap(),
+            Cmd::Delete {
+                name: "web site".into()
+            }
+        );
+        assert_eq!(
+            parse_cli(&args(&["forget", "--project", "gpu"])).unwrap(),
+            Cmd::Forget {
+                project: Some("gpu".into())
+            }
+        );
         assert!(e(&["bogus"]).contains("unknown command"));
         assert!(e(&["--help"]).starts_with("usage: orchestra project"));
         assert!(e(&["status", "--x"]).contains("unknown option"));
-        assert_eq!(parse_cli(&args(&["status"])).unwrap(), Cmd::Status { project: None });
+        assert_eq!(
+            parse_cli(&args(&["status"])).unwrap(),
+            Cmd::Status { project: None }
+        );
         assert_eq!(
             parse_cli(&args(&["start", "--project", "gpu", "look", "at", "this"])).unwrap(),
-            Cmd::Start { project: Some("gpu".into()), text: Some("look at this".into()) }
+            Cmd::Start {
+                project: Some("gpu".into()),
+                text: Some("look at this".into())
+            }
         );
-        assert_eq!(parse_cli(&args(&["start"])).unwrap(), Cmd::Start { project: None, text: None });
+        assert_eq!(
+            parse_cli(&args(&["start"])).unwrap(),
+            Cmd::Start {
+                project: None,
+                text: None
+            }
+        );
         assert_eq!(
             parse_cli(&args(&["tell", "abc12345", "go", "ahead"])).unwrap(),
-            Cmd::Tell { task: "abc12345".into(), text: "go ahead".into() }
+            Cmd::Tell {
+                task: "abc12345".into(),
+                text: "go ahead".into()
+            }
         );
-        assert_eq!(parse_cli(&args(&["notify", "blocked:", "x"])).unwrap(), Cmd::Notify { text: "blocked: x".into() });
+        assert_eq!(
+            parse_cli(&args(&["notify", "blocked:", "x"])).unwrap(),
+            Cmd::Notify {
+                text: "blocked: x".into()
+            }
+        );
     }
 
     /// Saved sessions by name, live tmux names, and what `ensure_with` did.
@@ -776,10 +1029,19 @@ mod tests {
 
         fn run(&self, db: &mut Db, project: &str) -> Result<(Session, bool), String> {
             let alive = |n: &str| self.alive.iter().any(|a| a == n);
-            let saved = |k: &str| self.saved.iter().find(|s| s.id == k || s.name == k).map(dup);
+            let saved = |k: &str| {
+                self.saved
+                    .iter()
+                    .find(|s| s.id == k || s.name == k)
+                    .map(dup)
+            };
             let spawn = |s: &Session| {
                 self.spawned.borrow_mut().push(s.name.clone());
-                if self.spawn_err { Err("boom".to_string()) } else { Ok(()) }
+                if self.spawn_err {
+                    Err("boom".to_string())
+                } else {
+                    Ok(())
+                }
             };
             let resume = |_: &mut Session| Ok(());
             let send = |n: &str, t: &str| {
@@ -787,7 +1049,14 @@ mod tests {
                 Ok(())
             };
             let save = |_: &Session| {};
-            let ops = Ops { alive: &alive, saved: &saved, spawn: &spawn, resume: &resume, send: &send, save: &save };
+            let ops = Ops {
+                alive: &alive,
+                saved: &saved,
+                spawn: &spawn,
+                resume: &resume,
+                send: &send,
+                save: &save,
+            };
             ensure_with(db, project, Path::new("/nonexistent-repo"), "hi", &ops)
         }
     }
@@ -798,7 +1067,12 @@ mod tests {
     }
 
     fn sess(name: &str, title: &str) -> Session {
-        let mut s = Session::new(name.into(), String::new(), "/r".into(), crate::session::Backend::Claude);
+        let mut s = Session::new(
+            name.into(),
+            String::new(),
+            "/r".into(),
+            crate::session::Backend::Claude,
+        );
         s.title = Some(title.into());
         s
     }
@@ -813,7 +1087,10 @@ mod tests {
         assert_eq!(s.id, orphan.id);
         assert_eq!(db.lead("gpu").unwrap().session_id, orphan.id);
         assert!(f.spawned.borrow().is_empty());
-        assert_eq!(f.sent.borrow().as_slice(), &[("lead-gpu".to_string(), "hi".to_string())]);
+        assert_eq!(
+            f.sent.borrow().as_slice(),
+            &[("lead-gpu".to_string(), "hi".to_string())]
+        );
     }
 
     #[test]
@@ -871,13 +1148,25 @@ mod tests {
         assert!(db.list_projects().contains(&"web".to_string()));
         assert_eq!(db.lead("web").unwrap().repo, "/src/web");
         assert_eq!(db.lead("web").unwrap().session_id, "");
-        assert_eq!(create_project(&db, "web", None).unwrap_err(), "project web already exists");
+        assert_eq!(
+            create_project(&db, "web", None).unwrap_err(),
+            "project web already exists"
+        );
         for bad in ["", "  ", "All", "all", "a/b", "x;rm", &"x".repeat(41)] {
             assert!(check_project_name(bad).is_err(), "{bad:?}");
         }
-        assert_eq!(check_project_name(" GPU manager_2 ").unwrap(), "GPU manager_2");
-        assert_eq!(db.delete_project("default").unwrap_err(), "the default project cannot be deleted");
-        let open = db.create_task("o1", "web", IngestKind::Feature, "plan", None).unwrap().id;
+        assert_eq!(
+            check_project_name(" GPU manager_2 ").unwrap(),
+            "GPU manager_2"
+        );
+        assert_eq!(
+            db.delete_project("default").unwrap_err(),
+            "the default project cannot be deleted"
+        );
+        let open = db
+            .create_task("o1", "web", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
         let err = db.delete_project("web").unwrap_err();
         assert!(err.contains("project web has 1 open task(s)"), "{err}");
         db.move_phase(&open, "plan", "done", None).unwrap();
@@ -885,7 +1174,10 @@ mod tests {
         assert!(!db.list_projects().contains(&"web".to_string()));
         assert!(db.lead("web").is_none());
         assert_eq!(db.load_tasks()[&open].project, "default");
-        assert!(db.delete_project("web").unwrap_err().contains("no project named web"));
+        assert!(db
+            .delete_project("web")
+            .unwrap_err()
+            .contains("no project named web"));
     }
 
     #[test]
@@ -894,10 +1186,16 @@ mod tests {
         create_project(&db, "web", None).unwrap();
         let cwd = Path::new("/somewhere");
         let err = start_repo(&db, "web", cwd).unwrap_err();
-        assert_eq!(err, "project web has no repo yet; run orchestra project repo <dir> --project web first");
+        assert_eq!(
+            err,
+            "project web has no repo yet; run orchestra project repo <dir> --project web first"
+        );
         assert_eq!(start_repo(&db, "default", cwd).unwrap(), cwd);
         db.set_lead("web", "", "/src/web").unwrap();
-        assert_eq!(start_repo(&db, "web", cwd).unwrap(), PathBuf::from("/src/web"));
+        assert_eq!(
+            start_repo(&db, "web", cwd).unwrap(),
+            PathBuf::from("/src/web")
+        );
     }
 
     #[test]
@@ -911,7 +1209,9 @@ mod tests {
         db.delete_project("web").unwrap();
         let moved = move_aside_in(dir.path(), &mut old).unwrap();
         assert!(!dir.path().join("lead-web").exists());
-        let on_disk: Session = serde_json::from_str(&std::fs::read_to_string(moved.join("state.json")).unwrap()).unwrap();
+        let on_disk: Session =
+            serde_json::from_str(&std::fs::read_to_string(moved.join("state.json")).unwrap())
+                .unwrap();
         assert_eq!(on_disk.name, old.name);
         assert!(old.name.starts_with("lead-web-"), "{}", old.name);
         create_project(&db, "web", Some("/src/web")).unwrap();

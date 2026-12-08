@@ -70,7 +70,15 @@ fn seed_row(
 impl Phases {
     /// The six phases a new database starts with.
     pub fn seed() -> Phases {
-        let mut done = seed_row("done", "Done", Some(ApprovalPoint::Merge), None, &[], "", &["finished", "merged"]);
+        let mut done = seed_row(
+            "done",
+            "Done",
+            Some(ApprovalPoint::Merge),
+            None,
+            &[],
+            "",
+            &["finished", "merged"],
+        );
         done.hidden = true;
         Phases(vec![
             seed_row("investigate", "Investigate", None, None, &[IngestKind::Bug, IngestKind::Qq], "", &["investigation", "triage"]),
@@ -116,7 +124,11 @@ impl Phases {
 
     /// Wrap `v`; an empty list gives the seed.
     pub fn new(v: Vec<Phase>) -> Phases {
-        if v.is_empty() { Self::seed() } else { Phases(v) }
+        if v.is_empty() {
+            Self::seed()
+        } else {
+            Phases(v)
+        }
     }
 
     pub fn all(&self) -> &[Phase] {
@@ -156,7 +168,11 @@ impl Phases {
             .iter()
             .find(|p| p.key == w)
             .or_else(|| self.0.iter().find(|p| p.label.to_lowercase() == w))
-            .or_else(|| self.0.iter().find(|p| p.aliases.iter().any(|a| a.to_lowercase() == w)))
+            .or_else(|| {
+                self.0
+                    .iter()
+                    .find(|p| p.aliases.iter().any(|a| a.to_lowercase() == w))
+            })
     }
 
     /// The phase whose key or alias is `word` (labels do not count), ignoring
@@ -167,10 +183,11 @@ impl Phases {
         if w.is_empty() {
             return None;
         }
-        self.0
-            .iter()
-            .find(|p| p.key == w)
-            .or_else(|| self.0.iter().find(|p| p.aliases.iter().any(|a| a.to_lowercase() == w)))
+        self.0.iter().find(|p| p.key == w).or_else(|| {
+            self.0
+                .iter()
+                .find(|p| p.aliases.iter().any(|a| a.to_lowercase() == w))
+        })
     }
 
     /// The column a task stored in phase `key` shows in: `key` itself when
@@ -193,7 +210,9 @@ impl Phases {
     }
 
     pub fn prev(&self, key: &str) -> Option<&Phase> {
-        self.index(key).and_then(|i| i.checked_sub(1)).map(|i| &self.0[i])
+        self.index(key)
+            .and_then(|i| i.checked_sub(1))
+            .map(|i| &self.0[i])
     }
 
     pub fn is_last(&self, key: &str) -> bool {
@@ -209,7 +228,9 @@ impl Phases {
     /// unknown phase need none.
     pub fn gates(&self, from: &str, to: &str) -> Vec<ApprovalPoint> {
         let f = self.index(from).map(|i| i as isize).unwrap_or(-1);
-        let Some(t) = self.index(to) else { return Vec::new() };
+        let Some(t) = self.index(to) else {
+            return Vec::new();
+        };
         let t = t as isize;
         let mut out = Vec::new();
         if t <= f {
@@ -233,18 +254,27 @@ impl Phases {
         self.0
             .iter()
             .find(|p| p.intake.contains(&kind))
-            .or_else(|| self.0.iter().find(|p| p.intake.contains(&IngestKind::Feature)))
+            .or_else(|| {
+                self.0
+                    .iter()
+                    .find(|p| p.intake.contains(&IngestKind::Feature))
+            })
             .unwrap_or_else(|| self.first())
     }
 
     /// The kind of a task started by naming only this phase.
     pub fn default_kind(&self, key: &str) -> IngestKind {
-        self.get(key).and_then(|p| p.intake.first().copied()).unwrap_or(IngestKind::Feature)
+        self.get(key)
+            .and_then(|p| p.intake.first().copied())
+            .unwrap_or(IngestKind::Feature)
     }
 
     /// The kind of a prompt typed into this phase's column without a classifier.
     pub fn typed_kind(&self, key: &str) -> IngestKind {
-        if self.get(key).is_some_and(|p| p.intake.contains(&IngestKind::Qq)) {
+        if self
+            .get(key)
+            .is_some_and(|p| p.intake.contains(&IngestKind::Qq))
+        {
             IngestKind::Qq
         } else {
             self.default_kind(key)
@@ -268,7 +298,11 @@ impl Phases {
 
     /// (key, hint) of every phase the classifier may pick, in order.
     pub fn classifier_choices(&self) -> Vec<(&str, &str)> {
-        self.0.iter().filter(|p| !p.hint.is_empty()).map(|p| (p.key.as_str(), p.hint.as_str())).collect()
+        self.0
+            .iter()
+            .filter(|p| !p.hint.is_empty())
+            .map(|p| (p.key.as_str(), p.hint.as_str()))
+            .collect()
     }
 
     /// The orchestrator's phase diagram and table.
@@ -284,7 +318,9 @@ impl Phases {
             }
             diagram.push_str(&p.label);
         }
-        let mut out = String::from("Phases, in order (`orchestra phase list`). Move with the key; labels can change.\n\n");
+        let mut out = String::from(
+            "Phases, in order (`orchestra phase list`). Move with the key; labels can change.\n\n",
+        );
         out.push_str(&format!("```text\n {diagram}\n```\n\n"));
         out.push_str("| Key | Label | To enter | Worker | Brief |\n|---|---|---|---|---|");
         for p in &self.0 {
@@ -295,7 +331,10 @@ impl Phases {
             };
             let worker = p.worker.map(Role::as_str).unwrap_or("—");
             let brief = p.worker.and_then(Role::brief_doc).unwrap_or("—");
-            out.push_str(&format!("\n| {} | {} | {enter} | {worker} | {brief} |", p.key, p.label));
+            out.push_str(&format!(
+                "\n| {} | {} | {enter} | {worker} | {brief} |",
+                p.key, p.label
+            ));
         }
         out
     }
@@ -309,7 +348,9 @@ fn check_key(key: &str) -> Result<(), String> {
     let ok = !key.is_empty()
         && key.chars().count() <= 24
         && key.starts_with(|c: char| c.is_ascii_lowercase())
-        && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        && key
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if ok {
         Ok(())
     } else {
@@ -332,7 +373,10 @@ fn check_name(phases: &Phases, own_key: Option<&str>, word: &str) -> Result<(), 
         if Some(p.key.as_str()) == own_key {
             continue;
         }
-        if p.key == w || p.label.to_lowercase() == w || p.aliases.iter().any(|a| a.to_lowercase() == w) {
+        if p.key == w
+            || p.label.to_lowercase() == w
+            || p.aliases.iter().any(|a| a.to_lowercase() == w)
+        {
             return Err(format!("\"{}\" already names phase {}", word.trim(), p.key));
         }
     }
@@ -391,7 +435,10 @@ fn split_args(args: &[String]) -> (Vec<String>, HashMap<String, String>) {
 
 /// Refuse any flag not in `allowed`.
 fn only_flags(flags: &HashMap<String, String>, allowed: &[&str]) -> Result<(), String> {
-    let mut bad: Vec<&String> = flags.keys().filter(|f| !allowed.contains(&f.as_str())).collect();
+    let mut bad: Vec<&String> = flags
+        .keys()
+        .filter(|f| !allowed.contains(&f.as_str()))
+        .collect();
     bad.sort();
     match bad.first() {
         Some(f) => Err(format!("unknown option: {f}\n\n{USAGE}")),
@@ -400,14 +447,18 @@ fn only_flags(flags: &HashMap<String, String>, allowed: &[&str]) -> Result<(), S
 }
 
 fn resolve<'a>(phases: &'a Phases, word: &str) -> Result<&'a Phase, String> {
-    phases.find(word).ok_or_else(|| format!("unknown phase: {word}"))
+    phases
+        .find(word)
+        .ok_or_else(|| format!("unknown phase: {word}"))
 }
 
 fn parse_approval(v: &str) -> Result<Option<ApprovalPoint>, String> {
     if v.trim().eq_ignore_ascii_case("none") {
         return Ok(None);
     }
-    ApprovalPoint::parse(v).map(Some).ok_or_else(|| format!("unknown approval: {v}; use none, plan or merge"))
+    ApprovalPoint::parse(v)
+        .map(Some)
+        .ok_or_else(|| format!("unknown approval: {v}; use none, plan or merge"))
 }
 
 /// Parse a worker role and check no other phase has it.
@@ -415,13 +466,18 @@ fn parse_worker(phases: &Phases, own_key: Option<&str>, v: &str) -> Result<Optio
     if v.trim().eq_ignore_ascii_case("none") {
         return Ok(None);
     }
-    let role = Role::parse(v).ok_or_else(|| format!("unknown worker: {v}; use none, implementer, tester or reviewer"))?;
+    let role = Role::parse(v)
+        .ok_or_else(|| format!("unknown worker: {v}; use none, implementer, tester or reviewer"))?;
     if role == Role::Orchestrator {
         return Err("the orchestrator is not a phase worker".into());
     }
     if let Some(p) = phases.for_worker(role) {
         if Some(p.key.as_str()) != own_key {
-            return Err(format!("{} already works in phase {}", role.as_str(), p.key));
+            return Err(format!(
+                "{} already works in phase {}",
+                role.as_str(),
+                p.key
+            ));
         }
     }
     Ok(Some(role))
@@ -433,7 +489,8 @@ fn parse_intake(v: &str) -> Result<Vec<IngestKind>, String> {
     }
     let mut out = Vec::new();
     for w in v.split(',').map(str::trim).filter(|w| !w.is_empty()) {
-        let k = IngestKind::parse(w).ok_or_else(|| format!("unknown kind: {w}; use feature, bug, review or qq"))?;
+        let k = IngestKind::parse(w)
+            .ok_or_else(|| format!("unknown kind: {w}; use feature, bug, review or qq"))?;
         if !out.contains(&k) {
             out.push(k);
         }
@@ -445,23 +502,42 @@ fn parse_model(v: &str) -> Result<Option<Target>, String> {
     if v.trim().eq_ignore_ascii_case("none") {
         return Ok(None);
     }
-    Target::parse(v)
-        .map(Some)
-        .ok_or_else(|| format!("unknown model {v}; use forms like claude:opus or pi:<provider>/<model>"))
+    Target::parse(v).map(Some).ok_or_else(|| {
+        format!("unknown model {v}; use forms like claude:opus or pi:<provider>/<model>")
+    })
 }
 
 fn dash(s: &str) -> &str {
-    if s.is_empty() { "-" } else { s }
+    if s.is_empty() {
+        "-"
+    } else {
+        s
+    }
 }
 
 fn list_text(db: &Db, phases: &Phases) -> String {
     let counts = db.phase_task_counts();
     let mut out = format!(
         "{:<3}{:<16}{:<18}{:<10}{:<13}{:<15}{:<12}{:<7}{:<8}{:<24}{}\n",
-        "#", "key", "label", "to enter", "worker", "intake", "classifier", "tasks", "hidden", "model", "aliases"
+        "#",
+        "key",
+        "label",
+        "to enter",
+        "worker",
+        "intake",
+        "classifier",
+        "tasks",
+        "hidden",
+        "model",
+        "aliases"
     );
     for (i, p) in phases.all().iter().enumerate() {
-        let intake = p.intake.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
+        let intake = p
+            .intake
+            .iter()
+            .map(|k| k.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let model = p.model.as_ref().map(target_spec).unwrap_or_default();
         let line = format!(
             "{:<3}{:<16}{:<18}{:<10}{:<13}{:<15}{:<12}{:<7}{:<8}{:<24}{}",
@@ -501,7 +577,10 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
             if label.is_empty() {
                 return Err("add needs a key and a label".into());
             }
-            only_flags(&flags, &["--after", "--approval", "--worker", "--intake", "--hint"])?;
+            only_flags(
+                &flags,
+                &["--after", "--approval", "--worker", "--intake", "--hint"],
+            )?;
             let key = key.trim().to_string();
             check_key(&key)?;
             check_name(&phases, None, &key)?;
@@ -517,16 +596,35 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
             let p = Phase {
                 key: key.clone(),
                 label: label.clone(),
-                approval: flags.get("--approval").map(|v| parse_approval(v)).transpose()?.flatten(),
-                worker: flags.get("--worker").map(|v| parse_worker(&phases, None, v)).transpose()?.flatten(),
-                intake: flags.get("--intake").map(|v| parse_intake(v)).transpose()?.unwrap_or_default(),
-                hint: flags.get("--hint").cloned().filter(|h| h != "none").unwrap_or_default(),
+                approval: flags
+                    .get("--approval")
+                    .map(|v| parse_approval(v))
+                    .transpose()?
+                    .flatten(),
+                worker: flags
+                    .get("--worker")
+                    .map(|v| parse_worker(&phases, None, v))
+                    .transpose()?
+                    .flatten(),
+                intake: flags
+                    .get("--intake")
+                    .map(|v| parse_intake(v))
+                    .transpose()?
+                    .unwrap_or_default(),
+                hint: flags
+                    .get("--hint")
+                    .cloned()
+                    .filter(|h| h != "none")
+                    .unwrap_or_default(),
                 aliases: Vec::new(),
                 model: None,
                 hidden: false,
             };
             db.insert_phase(&p, index).map_err(db_err)?;
-            Ok(format!("Added phase {key} ({label}) at position {}.\n", index + 1))
+            Ok(format!(
+                "Added phase {key} ({label}) at position {}.\n",
+                index + 1
+            ))
         }
         ["add"] => Err("add needs a key and a label".into()),
         ["rename", phase, label @ ..] if !label.is_empty() => {
@@ -545,7 +643,12 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
                 return Err("move takes one of --first, --after, --before".into());
             }
             let p = resolve(&phases, phase)?;
-            let mut keys: Vec<String> = phases.all().iter().map(|q| q.key.clone()).filter(|k| *k != p.key).collect();
+            let mut keys: Vec<String> = phases
+                .all()
+                .iter()
+                .map(|q| q.key.clone())
+                .filter(|k| *k != p.key)
+                .collect();
             let other = |flag: &str| -> Result<usize, String> {
                 let o = resolve(&phases, &flags[flag])?;
                 if o.key == p.key {
@@ -566,7 +669,9 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
             db.save_phase_order(&keys).map_err(db_err)?;
             Ok(format!("Moved {}. Order: {}\n", p.key, keys.join(", ")))
         }
-        ["move", ..] => Err("move needs a phase and --after <phase>, --before <phase> or --first".into()),
+        ["move", ..] => {
+            Err("move needs a phase and --after <phase>, --before <phase> or --first".into())
+        }
         ["set", phase, attr, value @ ..] if !value.is_empty() => {
             only_flags(&flags, &[])?;
             let mut p = resolve(&phases, phase)?.clone();
@@ -608,7 +713,10 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
                 }
             }
             db.update_phase(&p).map_err(db_err)?;
-            Ok(format!("Set {} of {own} to {v}.\n", attr.to_ascii_lowercase()))
+            Ok(format!(
+                "Set {} of {own} to {v}.\n",
+                attr.to_ascii_lowercase()
+            ))
         }
         ["set", ..] => Err("set needs a phase, an attribute and a value".into()),
         ["delete", phase] => {
@@ -649,20 +757,68 @@ mod tests {
     #[test]
     fn seed_shape() {
         let s = Phases::seed();
-        assert_eq!(keys(&s), vec!["investigate", "plan", "implementation", "testing", "review", "done"]);
+        assert_eq!(
+            keys(&s),
+            vec![
+                "investigate",
+                "plan",
+                "implementation",
+                "testing",
+                "review",
+                "done"
+            ]
+        );
         let labels: Vec<&str> = s.all().iter().map(|p| p.label.as_str()).collect();
-        assert_eq!(labels, vec!["Investigate", "Plan", "Implementation", "Testing", "Review", "Done"]);
+        assert_eq!(
+            labels,
+            vec![
+                "Investigate",
+                "Plan",
+                "Implementation",
+                "Testing",
+                "Review",
+                "Done"
+            ]
+        );
         let approvals: Vec<Option<ApprovalPoint>> = s.all().iter().map(|p| p.approval).collect();
-        assert_eq!(approvals, vec![None, None, Some(ApprovalPoint::Plan), None, None, Some(ApprovalPoint::Merge)]);
+        assert_eq!(
+            approvals,
+            vec![
+                None,
+                None,
+                Some(ApprovalPoint::Plan),
+                None,
+                None,
+                Some(ApprovalPoint::Merge)
+            ]
+        );
         let workers: Vec<Option<Role>> = s.all().iter().map(|p| p.worker).collect();
-        assert_eq!(workers, vec![None, None, Some(Role::Implementer), Some(Role::Tester), Some(Role::Reviewer), None]);
-        assert_eq!(s.get("investigate").unwrap().intake, vec![IngestKind::Bug, IngestKind::Qq]);
+        assert_eq!(
+            workers,
+            vec![
+                None,
+                None,
+                Some(Role::Implementer),
+                Some(Role::Tester),
+                Some(Role::Reviewer),
+                None
+            ]
+        );
+        assert_eq!(
+            s.get("investigate").unwrap().intake,
+            vec![IngestKind::Bug, IngestKind::Qq]
+        );
         assert_eq!(s.get("plan").unwrap().intake, vec![IngestKind::Feature]);
         assert_eq!(s.get("review").unwrap().intake, vec![IngestKind::Review]);
         assert!(s.get("implementation").unwrap().intake.is_empty());
         assert_eq!(s.get("done").unwrap().aliases, vec!["finished", "merged"]);
         assert!(s.all().iter().all(|p| p.model.is_none()));
-        let hidden: Vec<&str> = s.all().iter().filter(|p| p.hidden).map(|p| p.key.as_str()).collect();
+        let hidden: Vec<&str> = s
+            .all()
+            .iter()
+            .filter(|p| p.hidden)
+            .map(|p| p.key.as_str())
+            .collect();
         assert_eq!(hidden, vec!["done"]);
         assert_eq!(s.first().key, "investigate");
         assert_eq!(Phases::new(Vec::new()), s);
@@ -735,7 +891,19 @@ mod tests {
     #[test]
     fn gates_follow_an_added_phase() {
         let db = Db::open_in_memory().unwrap();
-        exec(&db, &args(&["add", "qa", "QA", "--after", "testing", "--approval", "plan"])).unwrap();
+        exec(
+            &db,
+            &args(&[
+                "add",
+                "qa",
+                "QA",
+                "--after",
+                "testing",
+                "--approval",
+                "plan",
+            ]),
+        )
+        .unwrap();
         let s = db.phases();
         assert_eq!(s.gates("testing", "qa"), vec![ApprovalPoint::Plan]);
         assert_eq!(s.gates("plan", "review"), vec![ApprovalPoint::Plan]);
@@ -763,7 +931,10 @@ mod tests {
     #[test]
     fn workers() {
         let s = Phases::seed();
-        assert_eq!(s.for_worker(Role::Implementer).unwrap().key, "implementation");
+        assert_eq!(
+            s.for_worker(Role::Implementer).unwrap().key,
+            "implementation"
+        );
         assert_eq!(s.for_worker(Role::Tester).unwrap().key, "testing");
         assert_eq!(s.for_worker(Role::Reviewer).unwrap().key, "review");
         assert!(s.for_worker(Role::Orchestrator).is_none());
@@ -791,7 +962,8 @@ mod tests {
 
     #[test]
     fn flow_text_seed() {
-        let want = "Phases, in order (`orchestra phase list`). Move with the key; labels can change.
+        let want =
+            "Phases, in order (`orchestra phase list`). Move with the key; labels can change.
 
 ```text
  Investigate ──▶ Plan ──(a)──▶ Implementation ──▶ Testing ──▶ Review ──(b)──▶ Done
@@ -815,7 +987,12 @@ mod tests {
         assert_eq!(out, exec(&db, &args(&["list"])).unwrap());
         assert_eq!(out.lines().count(), 7);
         let impl_line = out.lines().find(|l| l.contains("implementation")).unwrap();
-        assert!(impl_line.contains("Implementation") && impl_line.contains(" plan ") && impl_line.contains("implementer"), "{impl_line}");
+        assert!(
+            impl_line.contains("Implementation")
+                && impl_line.contains(" plan ")
+                && impl_line.contains("implementer"),
+            "{impl_line}"
+        );
         assert!(out.lines().next().unwrap().starts_with("#"));
         assert!(out.lines().next().unwrap().contains("hidden"));
         let col = out.lines().next().unwrap().find("hidden").unwrap();
@@ -829,11 +1006,16 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         assert_eq!(db.phases().visible(false).len(), 5);
         assert_eq!(db.phases().visible(true).len(), 6);
-        assert_eq!(exec(&db, &args(&["set", "done", "hidden", "no"])).unwrap(), "Set hidden of done to no.\n");
+        assert_eq!(
+            exec(&db, &args(&["set", "done", "hidden", "no"])).unwrap(),
+            "Set hidden of done to no.\n"
+        );
         assert_eq!(db.phases().visible(false).len(), 6);
         exec(&db, &args(&["set", "done", "hidden", "yes"])).unwrap();
         assert_eq!(db.phases().visible(false).len(), 5);
-        assert!(exec(&db, &args(&["set", "done", "hidden", "maybe"])).unwrap_err().contains("hidden takes yes or no"));
+        assert!(exec(&db, &args(&["set", "done", "hidden", "maybe"]))
+            .unwrap_err()
+            .contains("hidden takes yes or no"));
     }
 
     #[test]
@@ -847,7 +1029,10 @@ mod tests {
             &["set", "plan", "label", "Orchestrate"],
         ] {
             let e = exec(&db, &args(a)).unwrap_err();
-            assert!(e.contains("names the board's Orchestrate column"), "{a:?}: {e}");
+            assert!(
+                e.contains("names the board's Orchestrate column"),
+                "{a:?}: {e}"
+            );
         }
     }
 
@@ -855,14 +1040,36 @@ mod tests {
     fn exec_add_rename_move_set_delete() {
         let db = Db::open_in_memory().unwrap();
         let ok = |a: &[&str]| exec(&db, &args(a)).unwrap();
-        assert_eq!(ok(&["add", "qa", "QA", "--after", "testing"]), "Added phase qa (QA) at position 5.\n");
-        assert_eq!(keys(&db.phases()), vec!["investigate", "plan", "implementation", "testing", "qa", "review", "done"]);
-        assert_eq!(ok(&["add", "ship", "Ship", "It", "--intake", "bug,qq", "--hint", "Ready", "to", "ship"]), "Added phase ship (Ship It) at position 8.\n");
+        assert_eq!(
+            ok(&["add", "qa", "QA", "--after", "testing"]),
+            "Added phase qa (QA) at position 5.\n"
+        );
+        assert_eq!(
+            keys(&db.phases()),
+            vec![
+                "investigate",
+                "plan",
+                "implementation",
+                "testing",
+                "qa",
+                "review",
+                "done"
+            ]
+        );
+        assert_eq!(
+            ok(&[
+                "add", "ship", "Ship", "It", "--intake", "bug,qq", "--hint", "Ready", "to", "ship"
+            ]),
+            "Added phase ship (Ship It) at position 8.\n"
+        );
         let ship = db.phases().get("ship").unwrap().clone();
         assert_eq!(ship.intake, vec![IngestKind::Bug, IngestKind::Qq]);
         assert_eq!(ship.hint, "Ready to ship");
 
-        assert_eq!(ok(&["rename", "implementation", "Build"]), "Renamed implementation from Implementation to Build.\n");
+        assert_eq!(
+            ok(&["rename", "implementation", "Build"]),
+            "Renamed implementation from Implementation to Build.\n"
+        );
         assert_eq!(db.phases().find("build").unwrap().key, "implementation");
 
         assert_eq!(
@@ -878,19 +1085,43 @@ mod tests {
             "Moved ship. Order: investigate, plan, implementation, qa, testing, review, done, ship\n"
         );
 
-        assert_eq!(ok(&["set", "qa", "approval", "merge"]), "Set approval of qa to merge.\n");
+        assert_eq!(
+            ok(&["set", "qa", "approval", "merge"]),
+            "Set approval of qa to merge.\n"
+        );
         let p = db.phases();
         assert_eq!(p.get("qa").unwrap().approval, Some(ApprovalPoint::Merge));
-        assert_eq!(ok(&["set", "qa", "intake", "review"]), "Set intake of qa to review.\n");
-        assert_eq!(ok(&["set", "qa", "hint", "Quality", "checks"]), "Set hint of qa to Quality checks.\n");
-        assert_eq!(ok(&["set", "qa", "aliases", "Quality,check"]), "Set aliases of qa to Quality,check.\n");
-        assert_eq!(ok(&["set", "qa", "model", "claude:opus"]), "Set model of qa to claude:opus.\n");
-        assert_eq!(ok(&["set", "qa", "label", "Quality", "Assurance"]), "Set label of qa to Quality Assurance.\n");
+        assert_eq!(
+            ok(&["set", "qa", "intake", "review"]),
+            "Set intake of qa to review.\n"
+        );
+        assert_eq!(
+            ok(&["set", "qa", "hint", "Quality", "checks"]),
+            "Set hint of qa to Quality checks.\n"
+        );
+        assert_eq!(
+            ok(&["set", "qa", "aliases", "Quality,check"]),
+            "Set aliases of qa to Quality,check.\n"
+        );
+        assert_eq!(
+            ok(&["set", "qa", "model", "claude:opus"]),
+            "Set model of qa to claude:opus.\n"
+        );
+        assert_eq!(
+            ok(&["set", "qa", "label", "Quality", "Assurance"]),
+            "Set label of qa to Quality Assurance.\n"
+        );
         let qa = db.phases().get("qa").unwrap().clone();
         assert_eq!(qa.intake, vec![IngestKind::Review]);
         assert_eq!(qa.hint, "Quality checks");
         assert_eq!(qa.aliases, vec!["quality", "check"]);
-        assert_eq!(qa.model, Some(Target { backend: Backend::Claude, model: Some("opus".into()) }));
+        assert_eq!(
+            qa.model,
+            Some(Target {
+                backend: Backend::Claude,
+                model: Some("opus".into())
+            })
+        );
         assert_eq!(qa.label, "Quality Assurance");
         ok(&["set", "qa", "hint", "none"]);
         ok(&["set", "qa", "model", "none"]);
@@ -898,7 +1129,13 @@ mod tests {
         ok(&["set", "qa", "intake", "none"]);
         ok(&["set", "qa", "approval", "none"]);
         let qa = db.phases().get("qa").unwrap().clone();
-        assert!(qa.hint.is_empty() && qa.model.is_none() && qa.aliases.is_empty() && qa.intake.is_empty() && qa.approval.is_none());
+        assert!(
+            qa.hint.is_empty()
+                && qa.model.is_none()
+                && qa.aliases.is_empty()
+                && qa.intake.is_empty()
+                && qa.approval.is_none()
+        );
 
         assert_eq!(ok(&["delete", "Quality Assurance"]), "Deleted phase qa.\n");
         assert!(db.phases().get("qa").is_none());
@@ -908,9 +1145,14 @@ mod tests {
     fn exec_set_worker() {
         let db = Db::open_in_memory().unwrap();
         exec(&db, &args(&["add", "qa", "QA"])).unwrap();
-        assert!(exec(&db, &args(&["set", "qa", "worker", "tester"])).unwrap_err().contains("tester already works in phase testing"));
+        assert!(exec(&db, &args(&["set", "qa", "worker", "tester"]))
+            .unwrap_err()
+            .contains("tester already works in phase testing"));
         exec(&db, &args(&["set", "testing", "worker", "none"])).unwrap();
-        assert_eq!(exec(&db, &args(&["set", "qa", "worker", "tester"])).unwrap(), "Set worker of qa to tester.\n");
+        assert_eq!(
+            exec(&db, &args(&["set", "qa", "worker", "tester"])).unwrap(),
+            "Set worker of qa to tester.\n"
+        );
         assert_eq!(db.phases().for_worker(Role::Tester).unwrap().key, "qa");
         // Setting a phase's own worker again is fine.
         exec(&db, &args(&["set", "qa", "worker", "tester"])).unwrap();
@@ -928,20 +1170,29 @@ mod tests {
         assert!(err(&["add", "qa", "Testing"]).contains("\"Testing\" already names phase testing"));
         assert!(err(&["add", "qa", &"x".repeat(33)]).contains("longer than 32"));
         assert!(err(&["add", "qa", "QA", "--after", "bogus"]).contains("unknown phase: bogus"));
-        assert!(err(&["add", "qa", "QA", "--worker", "tester"]).contains("tester already works in phase testing"));
-        assert!(err(&["add", "qa", "QA", "--worker", "orchestrator"]).contains("the orchestrator is not a phase worker"));
+        assert!(err(&["add", "qa", "QA", "--worker", "tester"])
+            .contains("tester already works in phase testing"));
+        assert!(err(&["add", "qa", "QA", "--worker", "orchestrator"])
+            .contains("the orchestrator is not a phase worker"));
         assert!(err(&["add", "qa", "QA", "--approval", "maybe"]).contains("unknown approval"));
-        assert!(err(&["add", "qa", "QA", "--intake", "feature,lint"]).contains("unknown kind: lint"));
+        assert!(
+            err(&["add", "qa", "QA", "--intake", "feature,lint"]).contains("unknown kind: lint")
+        );
         assert!(err(&["add", "qa"]).contains("needs a key and a label"));
         assert!(err(&["rename", "bogus", "X"]).contains("unknown phase: bogus"));
         assert!(err(&["rename", "plan", "Review"]).contains("already names phase review"));
-        assert!(err(&["set", "plan", "aliases", "impl"]).contains("already names phase implementation"));
+        assert!(
+            err(&["set", "plan", "aliases", "impl"]).contains("already names phase implementation")
+        );
         assert!(err(&["set", "plan", "model", "gpt:x"]).contains("unknown model gpt:x"));
         assert!(err(&["set", "plan", "colour", "red"]).contains("unknown attribute"));
-        assert!(err(&["set", "plan", "worker", "orchestrator"]).contains("the orchestrator is not a phase worker"));
-        assert!(err(&["move", "plan", "--after", "planning"]).contains("a phase cannot move relative to itself"));
+        assert!(err(&["set", "plan", "worker", "orchestrator"])
+            .contains("the orchestrator is not a phase worker"));
+        assert!(err(&["move", "plan", "--after", "planning"])
+            .contains("a phase cannot move relative to itself"));
         assert!(err(&["move", "plan"]).contains("needs --after"));
-        assert!(err(&["move", "plan", "--first", "--after", "review"]).contains("move takes one of --first, --after, --before"));
+        assert!(err(&["move", "plan", "--first", "--after", "review"])
+            .contains("move takes one of --first, --after, --before"));
         assert!(err(&["move", "plan", "--afer", "review"]).contains("unknown option: --afer"));
         assert!(err(&["set", "plan", "hint", "Ready", "--now"]).contains("unknown option: --now"));
         assert!(err(&["rename", "plan", "X", "--y"]).contains("unknown option: --y"));
@@ -954,13 +1205,20 @@ mod tests {
         exec(&db, &args(&["rename", "plan", "Planning"])).unwrap();
 
         let mut db2 = Db::open_in_memory().unwrap();
-        db2.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
+        db2.create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
         let e = exec(&db2, &args(&["delete", "plan"])).unwrap_err();
-        assert!(e.contains("phase plan has 1 task(s); move them to another phase first"), "{e}");
+        assert!(
+            e.contains("phase plan has 1 task(s); move them to another phase first"),
+            "{e}"
+        );
         for k in ["investigate", "implementation", "testing", "review", "done"] {
             exec(&db2, &args(&["delete", k])).unwrap();
         }
-        db2.delete_task(&db2.load_tasks().into_keys().next().unwrap()).unwrap();
-        assert!(exec(&db2, &args(&["delete", "plan"])).unwrap_err().contains("cannot delete the last phase"));
+        db2.delete_task(&db2.load_tasks().into_keys().next().unwrap())
+            .unwrap();
+        assert!(exec(&db2, &args(&["delete", "plan"]))
+            .unwrap_err()
+            .contains("cannot delete the last phase"));
     }
 }

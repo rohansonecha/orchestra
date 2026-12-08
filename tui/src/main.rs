@@ -17,7 +17,9 @@ use std::time::Instant;
 
 use crossterm::event::{self, Event, KeyCode};
 use crossterm::execute;
-use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
@@ -41,8 +43,8 @@ mod lead;
 mod line_edit;
 mod paths;
 mod phases;
-mod render;
 mod rename;
+mod render;
 mod repo;
 mod serve;
 mod session;
@@ -54,10 +56,9 @@ mod watch;
 mod worktree;
 
 use app::{pane_working, App, InputMode};
-use session::Session;
 use keys::{handle_key, handle_mouse};
 use render::ui;
-
+use session::Session;
 
 /// `orchestra rename <old> <new>` — rename a session from the CLI.
 /// Uses the same logic as the TUI's rename, so it's scriptable and
@@ -105,7 +106,11 @@ fn claude_open_cli() -> anyhow::Result<()> {
             );
             std::process::exit(1);
         }
-        None => Command::new("claude").arg("--resume").arg(id).args(extra).exec(),
+        None => Command::new("claude")
+            .arg("--resume")
+            .arg(id)
+            .args(extra)
+            .exec(),
     };
     // exec only returns on failure.
     Err(err.into())
@@ -122,16 +127,25 @@ fn codex_open_cli() -> anyhow::Result<()> {
         std::process::exit(2);
     };
     let state = paths::sessions_dir().join(name).join("state.json");
-    let mut sess: Option<Session> = std::fs::read_to_string(&state).ok().and_then(|c| serde_json::from_str(&c).ok());
-    let id = sess.as_ref().and_then(|s| s.external_id.clone()).or_else(|| {
-        let s = sess.as_mut()?;
-        let (id, _) = switch::discover_codex_thread(&s.worktree_path, s.created_at)?;
-        s.external_id = Some(id.clone());
-        session::save_session(s);
-        Some(id)
-    });
+    let mut sess: Option<Session> = std::fs::read_to_string(&state)
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok());
+    let id = sess
+        .as_ref()
+        .and_then(|s| s.external_id.clone())
+        .or_else(|| {
+            let s = sess.as_mut()?;
+            let (id, _) = switch::discover_codex_thread(&s.worktree_path, s.created_at)?;
+            s.external_id = Some(id.clone());
+            session::save_session(s);
+            Some(id)
+        });
     let err = match id {
-        Some(id) => Command::new("codex").arg("resume").arg(&id).args(extra).exec(),
+        Some(id) => Command::new("codex")
+            .arg("resume")
+            .arg(&id)
+            .args(extra)
+            .exec(),
         None => {
             eprintln!("[orchestra] Codex has not recorded this session yet; starting it again.");
             Command::new("codex").args(extra).exec()
@@ -148,16 +162,23 @@ fn relink_pi_themes(themes_dir: &std::path::Path, checkout: &std::path::Path) {
         let l = themes_dir.join(format!("{t}.json"));
         let is_link = std::fs::symlink_metadata(&l).is_ok_and(|m| m.file_type().is_symlink());
         let old = is_link
-            && std::fs::read_link(&l).is_ok_and(|target| target.to_string_lossy().contains("skypilot/pi-theme"));
+            && std::fs::read_link(&l)
+                .is_ok_and(|target| target.to_string_lossy().contains("skypilot/pi-theme"));
         if old && std::fs::remove_file(&l).is_ok() {
-            let _ = std::os::unix::fs::symlink(checkout.join("pi/themes").join(format!("{t}.json")), &l);
+            let _ = std::os::unix::fs::symlink(
+                checkout.join("pi/themes").join(format!("{t}.json")),
+                &l,
+            );
         }
     }
 }
 
 fn main() -> anyhow::Result<()> {
     repo::load_env_file();
-    relink_pi_themes(&paths::home().join(".pi/agent/themes"), &paths::orchestra_checkout());
+    relink_pi_themes(
+        &paths::home().join(".pi/agent/themes"),
+        &paths::orchestra_checkout(),
+    );
     // Subcommands
     if let Some(cmd) = std::env::args().nth(1) {
         match cmd.as_str() {
@@ -193,12 +214,26 @@ fn main() -> anyhow::Result<()> {
             // Used by the copy-mode Left binding.
             "is-orchestra" => {
                 let name = std::env::args().nth(2).unwrap_or_default();
-                std::process::exit(if paths::sessions_dir().join(&name).join("state.json").exists() { 0 } else { 1 });
+                std::process::exit(
+                    if paths::sessions_dir()
+                        .join(&name)
+                        .join("state.json")
+                        .exists()
+                    {
+                        0
+                    } else {
+                        1
+                    },
+                );
             }
             // Used by /loop's runner.
             "tmux-idle" => {
                 let name = std::env::args().nth(2).unwrap_or_default();
-                std::process::exit(if session::tmux_alive(&name) && !pane_working(&name) { 0 } else { 1 });
+                std::process::exit(if session::tmux_alive(&name) && !pane_working(&name) {
+                    0
+                } else {
+                    1
+                });
             }
             "spawn" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
@@ -240,7 +275,9 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("usage: orchestra interrupt <session>\n\nStop the agent's current turn and send the messages queued for it now.");
                     std::process::exit(2);
                 }
-                let backend = spawn::find_session(&a[0]).map(|s| s.backend).unwrap_or(session::Backend::Claude);
+                let backend = spawn::find_session(&a[0])
+                    .map(|s| s.backend)
+                    .unwrap_or(session::Backend::Claude);
                 if let Err(e) = commands::interrupt_and_send_queued(&a[0], backend) {
                     eprintln!("{e}");
                     std::process::exit(1);
@@ -289,7 +326,8 @@ fn main() -> anyhow::Result<()> {
                 // Called by the tmux Left binding; exit 0 means detach.
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 let num = |i: usize| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
-                let detach = a.len() == 4 && session::tmux_left_should_detach(&a[0], &a[1], num(2), num(3));
+                let detach =
+                    a.len() == 4 && session::tmux_left_should_detach(&a[0], &a[1], num(2), num(3));
                 std::process::exit(if detach { 0 } else { 1 });
             }
             _ => {}
@@ -307,7 +345,12 @@ fn main() -> anyhow::Result<()> {
     enable_raw_mode()?;
     let mut stdout = io::stdout();
     // Bracketed paste + mouse capture (Kanban divider drag-to-resize, clicks, scroll).
-    execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste, event::EnableMouseCapture)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        event::EnableBracketedPaste,
+        event::EnableMouseCapture
+    )?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -346,7 +389,11 @@ fn main() -> anyhow::Result<()> {
         // next redraw, so fast typing and pastes land at once.
         // Poll faster while an async preview or classification is in flight so
         // the RHS pane updates promptly without blocking arrow keys.
-        let poll_ms = if !app.preview_loading.is_empty() { 40 } else { 200 };
+        let poll_ms = if !app.preview_loading.is_empty() {
+            40
+        } else {
+            200
+        };
         if event::poll(std::time::Duration::from_millis(poll_ms))? {
             loop {
                 let ev = event::read()?;
@@ -369,7 +416,8 @@ fn main() -> anyhow::Result<()> {
                         && event::poll(std::time::Duration::ZERO)?;
                     if more {
                         app.paste("\n");
-                    } else if key.kind != event::KeyEventKind::Release && handle_key(&mut app, key) {
+                    } else if key.kind != event::KeyEventKind::Release && handle_key(&mut app, key)
+                    {
                         break 'main;
                     }
                     if app.needs_clear {
@@ -389,8 +437,6 @@ fn main() -> anyhow::Result<()> {
     session::save_sessions(&app.sessions);
     Ok(())
 }
-
-
 
 /// What the screen shows, for the health status file.
 fn describe_view(app: &App) -> String {
@@ -475,8 +521,14 @@ mod tests {
 
         relink_pi_themes(&themes, &co);
 
-        assert_eq!(std::fs::read_link(&dark).unwrap(), co.join("pi/themes/orchestra-dark.json"));
-        assert!(!std::fs::symlink_metadata(&light).unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&dark).unwrap(),
+            co.join("pi/themes/orchestra-dark.json")
+        );
+        assert!(!std::fs::symlink_metadata(&light)
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(std::fs::read_to_string(&light).unwrap(), "{}");
     }
 }

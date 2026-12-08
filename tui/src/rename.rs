@@ -39,7 +39,10 @@ pub fn paths_for_session(name: &str) -> Paths {
         .and_then(|s| serde_json::from_str::<crate::session::Session>(&s).ok());
     if let Some((repo, wt, _)) = sess.as_ref().and_then(|s| s.owned_worktree()) {
         p.repo = repo.to_string_lossy().to_string();
-        p.worktrees = wt.parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default();
+        p.worktrees = wt
+            .parent()
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default();
     }
     p
 }
@@ -92,7 +95,10 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
     }
     if new == old {
         // Nothing physical to rename; caller updates the label only.
-        return Outcome { new_name: old.to_string(), logs };
+        return Outcome {
+            new_name: old.to_string(),
+            logs,
+        };
     }
     if tmux_alive(&new) {
         return Outcome {
@@ -166,7 +172,10 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
                     if moved_wt {
                         obj.insert("worktree_path".to_string(), serde_json::json!(new_wt));
                         if obj.get("branch").is_some_and(|b| !b.is_null()) {
-                            obj.insert("branch".to_string(), serde_json::json!(format!("worktree-{new}")));
+                            obj.insert(
+                                "branch".to_string(),
+                                serde_json::json!(format!("worktree-{new}")),
+                            );
                         }
                     }
                 }
@@ -181,10 +190,16 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
     }
     let old_ready = Path::new(&p.sessions).join(format!("{old}.ready"));
     if old_ready.exists() {
-        let _ = std::fs::rename(&old_ready, Path::new(&p.sessions).join(format!("{new}.ready")));
+        let _ = std::fs::rename(
+            &old_ready,
+            Path::new(&p.sessions).join(format!("{new}.ready")),
+        );
     }
 
-    Outcome { new_name: new, logs }
+    Outcome {
+        new_name: new,
+        logs,
+    }
 }
 
 #[cfg(test)]
@@ -262,6 +277,9 @@ mod tests {
         // No tmux session and no worktree — the rename still reports success.
         let out = rename_session("ghost", "Renamed", &p);
         assert_eq!(out.new_name, "renamed");
-        assert!(out.logs.iter().any(|l| l.contains("not found") || l.contains("not running")));
+        assert!(out
+            .logs
+            .iter()
+            .any(|l| l.contains("not found") || l.contains("not running")));
     }
 }

@@ -21,22 +21,44 @@ pub fn set_light(light: bool) {
 }
 
 fn pick(dark: Color, light: Color) -> Color {
-    if LIGHT.load(std::sync::atomic::Ordering::Relaxed) { light } else { dark }
+    if LIGHT.load(std::sync::atomic::Ordering::Relaxed) {
+        light
+    } else {
+        dark
+    }
 }
 
 // Claude Code's palettes: muted text, color only for status. Primary text
 // is the terminal's own foreground so it reads on any background.
-pub(crate) fn grey() -> Color { pick(Color::Indexed(246), Color::Rgb(102, 102, 102)) }
-pub(crate) fn dim() -> Color { pick(Color::Indexed(240), Color::Rgb(153, 153, 153)) }
-pub(crate) fn text() -> Color { Color::Reset }
-pub(crate) fn bright() -> Color { Color::Reset }
-pub(crate) fn accent() -> Color { pick(Color::Indexed(110), Color::Rgb(215, 119, 87)) }
-pub(crate) fn green() -> Color { pick(Color::Indexed(114), Color::Rgb(44, 122, 57)) }
-pub(crate) fn yellow() -> Color { pick(Color::Indexed(220), Color::Rgb(150, 108, 30)) }
+pub(crate) fn grey() -> Color {
+    pick(Color::Indexed(246), Color::Rgb(102, 102, 102))
+}
+pub(crate) fn dim() -> Color {
+    pick(Color::Indexed(240), Color::Rgb(153, 153, 153))
+}
+pub(crate) fn text() -> Color {
+    Color::Reset
+}
+pub(crate) fn bright() -> Color {
+    Color::Reset
+}
+pub(crate) fn accent() -> Color {
+    pick(Color::Indexed(110), Color::Rgb(215, 119, 87))
+}
+pub(crate) fn green() -> Color {
+    pick(Color::Indexed(114), Color::Rgb(44, 122, 57))
+}
+pub(crate) fn yellow() -> Color {
+    pick(Color::Indexed(220), Color::Rgb(150, 108, 30))
+}
 /// Dialog titles (Claude Code's pickers use light blue on dark, its
 /// permission blue on light).
-pub(crate) fn title_color() -> Color { pick(Color::Indexed(153), Color::Rgb(87, 105, 247)) }
-pub(crate) fn selected_bg() -> Color { pick(Color::Indexed(236), Color::Rgb(240, 240, 240)) }
+pub(crate) fn title_color() -> Color {
+    pick(Color::Indexed(153), Color::Rgb(87, 105, 247))
+}
+pub(crate) fn selected_bg() -> Color {
+    pick(Color::Indexed(236), Color::Rgb(240, 240, 240))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -100,7 +122,13 @@ pub struct Group {
 impl Group {
     #[cfg(test)]
     pub fn plain(title: impl Into<String>, rows: Vec<Row>) -> Self {
-        Self { title: title.into(), rows, collapsible: false, collapsed: false, hidden: 0 }
+        Self {
+            title: title.into(),
+            rows,
+            collapsible: false,
+            collapsed: false,
+            hidden: 0,
+        }
     }
 }
 
@@ -109,7 +137,11 @@ pub enum Overlay {
     /// Two-column shortcut list.
     Help(Vec<(String, String)>),
     /// A titled block of text (a /btw answer, a /bug draft).
-    Text { title: String, subtitle: String, body: String },
+    Text {
+        title: String,
+        subtitle: String,
+        body: String,
+    },
     /// Pick one option (name, description); `current` gets a ✔.
     Picker {
         title: String,
@@ -236,7 +268,17 @@ pub fn row_line_with(r: &Row, w: usize, selected: bool, meta_w: usize) -> Line<'
     let right_w = width(&right);
     let summary_w = w.saturating_sub(3 + name_w + 2 + width(word) + 3 + right_w + 2);
     let summary = fit(&r.summary, summary_w);
-    let gap = w.saturating_sub(3 + name_w + 2 + width(word) + if summary.is_empty() { 0 } else { 3 + width(&summary) } + right_w);
+    let gap = w.saturating_sub(
+        3 + name_w
+            + 2
+            + width(word)
+            + if summary.is_empty() {
+                0
+            } else {
+                3 + width(&summary)
+            }
+            + right_w,
+    );
     let name_style = if selected {
         Style::default().fg(bright()).add_modifier(Modifier::BOLD)
     } else {
@@ -249,7 +291,14 @@ pub fn row_line_with(r: &Row, w: usize, selected: bool, meta_w: usize) -> Line<'
         Span::styled(word.to_string(), Style::default().fg(wcolor)),
     ];
     if !summary.is_empty() {
-        spans.push(Span::styled(if word.is_empty() { "".into() } else { " · ".to_string() }, Style::default().fg(grey())));
+        spans.push(Span::styled(
+            if word.is_empty() {
+                "".into()
+            } else {
+                " · ".to_string()
+            },
+            Style::default().fg(grey()),
+        ));
         spans.push(Span::styled(summary, Style::default().fg(grey())));
     }
     spans.push(Span::raw(" ".repeat(gap)));
@@ -282,7 +331,10 @@ pub fn wrap(text: &str, w: usize) -> Vec<String> {
 }
 
 pub(crate) fn rule(w: u16) -> Line<'static> {
-    Line::from(Span::styled("─".repeat(w as usize), Style::default().fg(dim())))
+    Line::from(Span::styled(
+        "─".repeat(w as usize),
+        Style::default().fg(dim()),
+    ))
 }
 
 /// Draw the whole view. Returns the cursor position for the prompt.
@@ -296,14 +348,35 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
     };
 
     // Header: title, subtitle, blank, hint, blank.
-    line_at(buf, y, Line::from(vec![
-        Span::styled(" orchestra", Style::default().fg(accent()).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  {}", vm.title), Style::default().fg(grey())),
-    ]));
+    line_at(
+        buf,
+        y,
+        Line::from(vec![
+            Span::styled(
+                " orchestra",
+                Style::default().fg(accent()).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("  {}", vm.title), Style::default().fg(grey())),
+        ]),
+    );
     y += 1;
-    line_at(buf, y, Line::from(Span::styled(format!(" {}", vm.subtitle), Style::default().fg(grey()))));
+    line_at(
+        buf,
+        y,
+        Line::from(Span::styled(
+            format!(" {}", vm.subtitle),
+            Style::default().fg(grey()),
+        )),
+    );
     y += 2;
-    line_at(buf, y, Line::from(Span::styled(format!(" {}", fit(&vm.hint, w.saturating_sub(1))), Style::default().fg(grey()))));
+    line_at(
+        buf,
+        y,
+        Line::from(Span::styled(
+            format!(" {}", fit(&vm.hint, w.saturating_sub(1))),
+            Style::default().fg(grey()),
+        )),
+    );
     y += 2;
 
     // Bottom block: rule, prompt (wrapped, growing upward), rule, footer.
@@ -311,7 +384,9 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
     let (prompt_lines, (cur_line, cur_col)) = wrap_prompt(&vm.input, text_w, vm.cursor);
     let shown = prompt_lines.len().min(MAX_PROMPT_LINES);
     // Keep the cursor's line in view when the prompt is taller than shown.
-    let first = (cur_line + 1).saturating_sub(shown).min(prompt_lines.len() - shown);
+    let first = (cur_line + 1)
+        .saturating_sub(shown)
+        .min(prompt_lines.len() - shown);
     let bottom_h = 3 + shown as u16;
     let list_top = y;
     let list_bottom = area.bottom().saturating_sub(bottom_h);
@@ -320,16 +395,34 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
     let sugg_h = vm.suggestions.len().min(list_h.saturating_sub(2));
     let list_h = list_h - sugg_h;
     for (i, (cmd, desc)) in vm.suggestions.iter().take(sugg_h).enumerate() {
-        line_at(buf, list_top + (list_h + i) as u16, Line::from(vec![
-            Span::styled(format!("  {}", pad(cmd, 18)), Style::default().fg(if i == 0 { bright() } else { text() })),
-            Span::styled(fit(desc, w.saturating_sub(20)), Style::default().fg(grey())),
-        ]));
+        line_at(
+            buf,
+            list_top + (list_h + i) as u16,
+            Line::from(vec![
+                Span::styled(
+                    format!("  {}", pad(cmd, 18)),
+                    Style::default().fg(if i == 0 { bright() } else { text() }),
+                ),
+                Span::styled(fit(desc, w.saturating_sub(20)), Style::default().fg(grey())),
+            ]),
+        );
     }
     match &vm.overlay {
-        Some(o) => render_overlay(buf, Rect::new(area.x, list_top, area.width, list_h as u16), o),
+        Some(o) => render_overlay(
+            buf,
+            Rect::new(area.x, list_top, area.width, list_h as u16),
+            o,
+        ),
         None => {
             // Flatten groups into lines, remembering where the selection is.
-            let meta_w = vm.groups.iter().flat_map(|g| &g.rows).map(|r| width(&r.meta)).max().unwrap_or(0).min(w / 4);
+            let meta_w = vm
+                .groups
+                .iter()
+                .flat_map(|g| &g.rows)
+                .map(|r| width(&r.meta))
+                .max()
+                .unwrap_or(0)
+                .min(w / 4);
             let mut lines: Vec<Line<'static>> = Vec::new();
             let mut sel_line = None;
             let mut idx = 0usize;
@@ -348,9 +441,16 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
                         sel_line = Some(lines.len());
                     }
                     let arrow = if g.collapsed { "▸" } else { "▾" };
-                    let count = if g.collapsed { format!("  {} hidden", g.hidden) } else { String::new() };
+                    let count = if g.collapsed {
+                        format!("  {} hidden", g.hidden)
+                    } else {
+                        String::new()
+                    };
                     let style = if selected {
-                        Style::default().fg(bright()).bg(selected_bg()).add_modifier(Modifier::BOLD)
+                        Style::default()
+                            .fg(bright())
+                            .bg(selected_bg())
+                            .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(grey())
                     };
@@ -364,7 +464,10 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
                     lines.push(line);
                     idx += 1;
                 } else {
-                    lines.push(Line::from(Span::styled(format!(" {}", g.title), Style::default().fg(grey()))));
+                    lines.push(Line::from(Span::styled(
+                        format!(" {}", g.title),
+                        Style::default().fg(grey()),
+                    )));
                 }
                 for r in &g.rows {
                     let selected = vm.selected == Some(idx);
@@ -376,7 +479,10 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
                 }
             }
             if lines.is_empty() {
-                lines.push(Line::from(Span::styled(format!(" {}", vm.empty_text), Style::default().fg(dim()))));
+                lines.push(Line::from(Span::styled(
+                    format!(" {}", vm.empty_text),
+                    Style::default().fg(dim()),
+                )));
             }
             // Scroll so the selection stays visible.
             let offset = match sel_line {
@@ -393,29 +499,48 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
     let py = list_bottom;
     line_at(buf, py, rule(area.width));
     if vm.input.is_empty() {
-        line_at(buf, py + 1, Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(text())),
-            Span::styled(vm.placeholder.clone(), Style::default().fg(dim())),
-        ]));
+        line_at(
+            buf,
+            py + 1,
+            Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(text())),
+                Span::styled(vm.placeholder.clone(), Style::default().fg(dim())),
+            ]),
+        );
     } else {
         let chars: Vec<char> = vm.input.chars().collect();
         for (row, &(st, end)) in prompt_lines.iter().skip(first).take(shown).enumerate() {
             let lead = if first + row == 0 { "❯ " } else { "  " };
             let text_part: String = chars[st..end].iter().collect();
-            line_at(buf, py + 1 + row as u16, Line::from(vec![
-                Span::styled(lead, Style::default().fg(text())),
-                Span::styled(text_part, Style::default().fg(bright())),
-            ]));
+            line_at(
+                buf,
+                py + 1 + row as u16,
+                Line::from(vec![
+                    Span::styled(lead, Style::default().fg(text())),
+                    Span::styled(text_part, Style::default().fg(bright())),
+                ]),
+            );
         }
     }
     let after = py + 1 + shown as u16;
     line_at(buf, after, rule(area.width));
-    let footer_color = if vm.footer_is_status { yellow() } else { grey() };
-    line_at(buf, after + 1, Line::from(Span::styled(
-        format!("  {}", fit(&vm.footer, w.saturating_sub(2))),
-        Style::default().fg(footer_color),
-    )));
-    (area.x + 2 + cur_col as u16, py + 1 + (cur_line - first) as u16)
+    let footer_color = if vm.footer_is_status {
+        yellow()
+    } else {
+        grey()
+    };
+    line_at(
+        buf,
+        after + 1,
+        Line::from(Span::styled(
+            format!("  {}", fit(&vm.footer, w.saturating_sub(2))),
+            Style::default().fg(footer_color),
+        )),
+    );
+    (
+        area.x + 2 + cur_col as u16,
+        py + 1 + (cur_line - first) as u16,
+    )
 }
 
 pub(crate) fn render_overlay(buf: &mut Buffer, area: Rect, o: &Overlay) {
@@ -423,53 +548,129 @@ pub(crate) fn render_overlay(buf: &mut Buffer, area: Rect, o: &Overlay) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     match o {
         Overlay::Help(pairs) => {
-            lines.push(Line::from(Span::styled(" Shortcuts", Style::default().fg(grey()))));
+            lines.push(Line::from(Span::styled(
+                " Shortcuts",
+                Style::default().fg(grey()),
+            )));
             let col = w / 2;
             // Key column: the longest key + 2, at least 14, at most half a
             // column; a longer key is cut so two spaces always follow it.
-            let kw = (pairs.iter().map(|(k, _)| width(k)).max().unwrap_or(0) + 2).max(14).min((col / 2).max(3));
+            let kw = (pairs.iter().map(|(k, _)| width(k)).max().unwrap_or(0) + 2)
+                .max(14)
+                .min((col / 2).max(3));
             for chunk in pairs.chunks(2) {
-                let cell = |(k, v): &(String, String)| format!("   {}{}", pad(k, kw - 2), " ".repeat(2)) + v;
+                let cell = |(k, v): &(String, String)| {
+                    format!("   {}{}", pad(k, kw - 2), " ".repeat(2)) + v
+                };
                 let left = pad(&cell(&chunk[0]), col);
                 let right = chunk.get(1).map(cell).unwrap_or_default();
-                lines.push(Line::from(Span::styled(format!("{left}{right}"), Style::default().fg(text()))));
+                lines.push(Line::from(Span::styled(
+                    format!("{left}{right}"),
+                    Style::default().fg(text()),
+                )));
             }
         }
-        Overlay::Text { title, subtitle, body } => {
-            lines.push(Line::from(Span::styled(format!("  {title}"), Style::default().fg(title_color()).add_modifier(Modifier::BOLD))));
-            lines.push(Line::from(Span::styled(format!("  {}", fit(subtitle, w.saturating_sub(2))), Style::default().fg(grey()))));
+        Overlay::Text {
+            title,
+            subtitle,
+            body,
+        } => {
+            lines.push(Line::from(Span::styled(
+                format!("  {title}"),
+                Style::default()
+                    .fg(title_color())
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  {}", fit(subtitle, w.saturating_sub(2))),
+                Style::default().fg(grey()),
+            )));
             lines.push(Line::raw(""));
             for l in wrap(body, w.saturating_sub(4)) {
-                lines.push(Line::from(Span::styled(format!("  {l}"), Style::default().fg(text()))));
+                lines.push(Line::from(Span::styled(
+                    format!("  {l}"),
+                    Style::default().fg(text()),
+                )));
             }
         }
-        Overlay::Picker { title, subtitle, options, current, selected, filter } => {
+        Overlay::Picker {
+            title,
+            subtitle,
+            options,
+            current,
+            selected,
+            filter,
+        } => {
             lines.push(Line::from(vec![
-                Span::styled(format!("  {title}"), Style::default().fg(title_color()).add_modifier(Modifier::BOLD)),
-                Span::styled(if filter.is_empty() { String::new() } else { format!("   filter: {filter}") }, Style::default().fg(accent())),
+                Span::styled(
+                    format!("  {title}"),
+                    Style::default()
+                        .fg(title_color())
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    if filter.is_empty() {
+                        String::new()
+                    } else {
+                        format!("   filter: {filter}")
+                    },
+                    Style::default().fg(accent()),
+                ),
             ]));
-            lines.push(Line::from(Span::styled(format!("  {}", fit(subtitle, w.saturating_sub(2))), Style::default().fg(grey()))));
+            lines.push(Line::from(Span::styled(
+                format!("  {}", fit(subtitle, w.saturating_sub(2))),
+                Style::default().fg(grey()),
+            )));
             let visible = (area.height as usize).saturating_sub(3).max(1);
             let offset = selected.saturating_sub(visible.saturating_sub(1));
-            let name_w = options.iter().map(|(n, _)| width(n) + 2).max().unwrap_or(10).min(w / 2);
+            let name_w = options
+                .iter()
+                .map(|(n, _)| width(n) + 2)
+                .max()
+                .unwrap_or(10)
+                .min(w / 2);
             let num_w = options.len().to_string().len() + 1;
             for (i, (name, desc)) in options.iter().enumerate().skip(offset).take(visible) {
                 let sel = i == *selected;
-                let arrow = if sel { "❯" } else if i == offset && offset > 0 { "↑" } else if i + 1 == offset + visible && i + 1 < options.len() { "↓" } else { " " };
+                let arrow = if sel {
+                    "❯"
+                } else if i == offset && offset > 0 {
+                    "↑"
+                } else if i + 1 == offset + visible && i + 1 < options.len() {
+                    "↓"
+                } else {
+                    " "
+                };
                 let check = if Some(i) == *current { " ✔" } else { "" };
                 let num = format!("{:<num_w$}", format!("{}.", i + 1));
-                let name_style = if sel { Style::default().fg(bright()).add_modifier(Modifier::BOLD) } else { Style::default().fg(text()) };
+                let name_style = if sel {
+                    Style::default().fg(bright()).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(text())
+                };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("  {arrow} {num} "), Style::default().fg(if sel { bright() } else { grey() })),
+                    Span::styled(
+                        format!("  {arrow} {num} "),
+                        Style::default().fg(if sel { bright() } else { grey() }),
+                    ),
                     Span::styled(pad(&format!("{name}{check}"), name_w), name_style),
-                    Span::styled(fit(desc, w.saturating_sub(name_w + num_w + 6)), Style::default().fg(grey())),
+                    Span::styled(
+                        fit(desc, w.saturating_sub(name_w + num_w + 6)),
+                        Style::default().fg(grey()),
+                    ),
                 ]));
             }
             if options.len() > offset + visible {
-                lines.push(Line::from(Span::styled(format!("     … +{} more", options.len() - offset - visible), Style::default().fg(dim()))));
+                lines.push(Line::from(Span::styled(
+                    format!("     … +{} more", options.len() - offset - visible),
+                    Style::default().fg(dim()),
+                )));
             }
             if options.is_empty() {
-                lines.push(Line::from(Span::styled("    no match", Style::default().fg(dim()))));
+                lines.push(Line::from(Span::styled(
+                    "    no match",
+                    Style::default().fg(dim()),
+                )));
             }
         }
     }
@@ -483,23 +684,40 @@ mod tests {
     use super::*;
 
     fn row(name: &str, status: Status) -> Row {
-        Row { status, name: name.into(), label: None, summary: "did a thing".into(), meta: "pi · glm".into(), age: "3m".into() }
+        Row {
+            status,
+            name: name.into(),
+            label: None,
+            summary: "did a thing".into(),
+            meta: "pi · glm".into(),
+            age: "3m".into(),
+        }
     }
 
     fn text_of(buf: &Buffer, y: u16) -> String {
-        (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
     }
 
     #[test]
     fn help_keys_do_not_run_into_text() {
         let pairs = vec![
-            ("/task [!] [phase] <prompt>".to_string(), "start a task directly".to_string()),
+            (
+                "/task [!] [phase] <prompt>".to_string(),
+                "start a task directly".to_string(),
+            ),
             ("?".to_string(), "help".to_string()),
         ];
         let area = Rect::new(0, 0, 160, 10);
         let mut buf = Buffer::empty(area);
         render_overlay(&mut buf, area, &Overlay::Help(pairs));
-        let line = (0..area.height).map(|y| text_of(&buf, y)).find(|l| l.contains("/task")).unwrap();
+        let line = (0..area.height)
+            .map(|y| text_of(&buf, y))
+            .find(|l| l.contains("/task"))
+            .unwrap();
         assert!(line.contains("<prompt>  start"), "{line}");
         assert!(line.contains("?") && line.contains("help"), "{line}");
     }
@@ -537,7 +755,11 @@ mod tests {
     fn long_summary_is_truncated_not_wrapped() {
         let mut r = row("n", Status::Ready);
         r.summary = "x".repeat(500);
-        let s: String = row_line(&r, 80, false).spans.iter().map(|s| s.content.to_string()).collect();
+        let s: String = row_line(&r, 80, false)
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
         assert_eq!(width(&s), 80);
         assert!(s.contains('…'));
     }
@@ -545,8 +767,14 @@ mod tests {
     #[test]
     fn renders_groups_prompt_and_footer() {
         let v = vm(vec![
-            Group::plain("Sessions", vec![row("a", Status::Working), row("b", Status::Ready)]),
-            Group::plain("Claude Code · not in orchestra", vec![row("c", Status::Elsewhere)]),
+            Group::plain(
+                "Sessions",
+                vec![row("a", Status::Working), row("b", Status::Ready)],
+            ),
+            Group::plain(
+                "Claude Code · not in orchestra",
+                vec![row("c", Status::Elsewhere)],
+            ),
         ]);
         let area = Rect::new(0, 0, 100, 20);
         let mut buf = Buffer::empty(area);
@@ -566,7 +794,9 @@ mod tests {
 
     #[test]
     fn scrolls_to_keep_selection_visible() {
-        let rows: Vec<Row> = (0..30).map(|i| row(&format!("s{i}"), Status::Ready)).collect();
+        let rows: Vec<Row> = (0..30)
+            .map(|i| row(&format!("s{i}"), Status::Ready))
+            .collect();
         let mut v = vm(vec![Group::plain("Sessions", rows)]);
         v.selected = Some(29);
         let area = Rect::new(0, 0, 80, 16);
@@ -580,14 +810,23 @@ mod tests {
     fn collapsed_group_header_is_selectable_and_counts() {
         let mut v = vm(vec![
             Group::plain("Sessions", vec![row("a", Status::Ready)]),
-            Group { title: "Claude Code".into(), rows: vec![], collapsible: true, collapsed: true, hidden: 7 },
+            Group {
+                title: "Claude Code".into(),
+                rows: vec![],
+                collapsible: true,
+                collapsed: true,
+                hidden: 7,
+            },
         ]);
         v.selected = Some(1);
         let area = Rect::new(0, 0, 80, 14);
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &v);
         let screen: Vec<String> = (0..14).map(|y| text_of(&buf, y)).collect();
-        assert!(screen.iter().any(|l| l.contains("▸ Claude Code  7 hidden")), "{screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("▸ Claude Code  7 hidden")),
+            "{screen:#?}"
+        );
     }
 
     #[test]
@@ -596,7 +835,10 @@ mod tests {
         v.overlay = Some(Overlay::Picker {
             title: "Switch to".into(),
             subtitle: "Moves this conversation.".into(),
-            options: vec![("Claude Code".into(), "default model".into()), ("pi · GLM".into(), "1M context".into())],
+            options: vec![
+                ("Claude Code".into(), "default model".into()),
+                ("pi · GLM".into(), "1M context".into()),
+            ],
             current: Some(0),
             selected: 1,
             filter: String::new(),
@@ -605,8 +847,14 @@ mod tests {
         let mut buf = Buffer::empty(area);
         render(&mut buf, area, &v);
         let screen: Vec<String> = (0..14).map(|y| text_of(&buf, y)).collect();
-        assert!(screen.iter().any(|l| l.contains("1. Claude Code ✔")), "{screen:#?}");
-        assert!(screen.iter().any(|l| l.contains("❯ 2. pi · GLM")), "{screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("1. Claude Code ✔")),
+            "{screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("❯ 2. pi · GLM")),
+            "{screen:#?}"
+        );
     }
 
     #[test]
@@ -623,5 +871,4 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(wrap_prompt("", 10, 0).1, (0, 0));
     }
-
 }

@@ -16,8 +16,8 @@ use crate::commands;
 use crate::db::Db;
 use crate::kanban_view::{self, PreviewKind};
 use crate::lead;
-use crate::render::ago;
 use crate::phases::Phases;
+use crate::render::ago;
 use crate::session::{self, Session, SessionState};
 use crate::spawn;
 use crate::switch;
@@ -61,7 +61,9 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
 }
 
 fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .ok();
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {
@@ -95,7 +97,12 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     write_resp(&mut stream, status, ct, &payload)
 }
 
-fn write_resp(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> std::io::Result<()> {
+fn write_resp(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -113,17 +120,33 @@ fn write_resp(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u
 }
 
 fn json_ok(v: Value) -> (u16, &'static str, Vec<u8>) {
-    (200, "application/json; charset=utf-8", serde_json::to_vec(&v).unwrap_or_default())
+    (
+        200,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&v).unwrap_or_default(),
+    )
 }
 
 fn json_err(status: u16, msg: &str) -> (u16, &'static str, Vec<u8>) {
-    (status, "application/json; charset=utf-8", serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default())
+    (
+        status,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default(),
+    )
 }
 
 fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => (200, "text/html; charset=utf-8", PWA_HTML.as_bytes().to_vec()),
-        ("GET", "/manifest.json") => (200, "application/manifest+json", MANIFEST_JSON.as_bytes().to_vec()),
+        ("GET", "/") | ("GET", "/index.html") => (
+            200,
+            "text/html; charset=utf-8",
+            PWA_HTML.as_bytes().to_vec(),
+        ),
+        ("GET", "/manifest.json") => (
+            200,
+            "application/manifest+json",
+            MANIFEST_JSON.as_bytes().to_vec(),
+        ),
         ("GET", "/icon.svg") => (200, "image/svg+xml", ICON_SVG.as_bytes().to_vec()),
         ("GET", "/api/board") => api_board(),
         ("POST", "/api/ingest") => api_ingest(body),
@@ -181,7 +204,11 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
 
 /// The board's columns for the PWA: `{id, label, hidden}` per phase, in order.
 fn phases_json(phases: &Phases) -> Vec<Value> {
-    phases.all().iter().map(|p| json!({"id": p.key, "label": p.label, "hidden": p.hidden})).collect()
+    phases
+        .all()
+        .iter()
+        .map(|p| json!({"id": p.key, "label": p.label, "hidden": p.hidden}))
+        .collect()
 }
 
 fn api_board() -> (u16, &'static str, Vec<u8>) {
@@ -200,8 +227,12 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     // One card per task: its orchestrator session.
     let mut tasks = Vec::new();
     for s in &sessions {
-        let Some(m) = members.get(&s.id).filter(|m| m.role == Role::Orchestrator) else { continue };
-        let Some(t) = tasks_map.get(&m.task_id) else { continue };
+        let Some(m) = members.get(&s.id).filter(|m| m.role == Role::Orchestrator) else {
+            continue;
+        };
+        let Some(t) = tasks_map.get(&m.task_id) else {
+            continue;
+        };
         let status = live_status(s, &live);
         tasks.push(json!({
             "id": s.id,
@@ -220,7 +251,10 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     let approvals = db.last_approvals();
     let needs_rohan: Vec<&String> = tasks_map
         .values()
-        .filter(|t| !phases.is_last(&t.phase) && lead::needs_rohan_in(&crate::paths::task_dir(&t.id), &phases, t, &approvals))
+        .filter(|t| {
+            !phases.is_last(&t.phase)
+                && lead::needs_rohan_in(&crate::paths::task_dir(&t.id), &phases, t, &approvals)
+        })
         .map(|t| &t.id)
         .collect();
     // Tasks with a session at work, for the lead cards' notes.
@@ -235,7 +269,9 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
         .into_iter()
         .filter_map(|l| {
             let s = sessions.iter().find(|s| s.id == l.session_id)?;
-            let open = tasks_map.values().filter(|t| t.project == l.project && !phases.is_last(&t.phase));
+            let open = tasks_map
+                .values()
+                .filter(|t| t.project == l.project && !phases.is_last(&t.phase));
             let (mut need, mut running) = (0, 0);
             for t in open {
                 need += usize::from(needs_rohan.contains(&&t.id));
@@ -261,14 +297,20 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
 
 /// The project a phone message goes to, and the note to show: the
 /// classifier's pick, else the body's project, else `default`.
-fn pick_lead_project(classified: Result<String, String>, body_project: Option<&str>) -> (String, String) {
+fn pick_lead_project(
+    classified: Result<String, String>,
+    body_project: Option<&str>,
+) -> (String, String) {
     match classified {
         Ok(p) => {
             let note = format!("Snap → {p}");
             (p, note)
         }
         Err(_) => {
-            let p = body_project.filter(|p| !p.trim().is_empty()).unwrap_or("default").to_string();
+            let p = body_project
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or("default")
+                .to_string();
             (p, "classifier unavailable".into())
         }
     }
@@ -303,7 +345,10 @@ fn api_lead(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
                 "message": format!("{note} · {what} the {project} orchestrator"),
             }))
         }
-        Err(e) => json_err(500, &format!("Could not reach the {project} orchestrator: {e}")),
+        Err(e) => json_err(
+            500,
+            &format!("Could not reach the {project} orchestrator: {e}"),
+        ),
     }
 }
 
@@ -336,7 +381,12 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     preview.extend(kanban_view::screen_queued_lines(s));
     let messages: Vec<Value> = preview
         .into_iter()
-        .filter(|p| !matches!(p.kind, PreviewKind::Muted | PreviewKind::Activity | PreviewKind::Background))
+        .filter(|p| {
+            !matches!(
+                p.kind,
+                PreviewKind::Muted | PreviewKind::Activity | PreviewKind::Background
+            )
+        })
         .map(|p| {
             json!({
                 "role": match p.kind {
@@ -394,7 +444,11 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     };
     let mut db = Db::open_default();
     let phases = db.phases();
-    let Some(to_phase) = v.get("phase").and_then(Value::as_str).and_then(|w| phases.find(w)) else {
+    let Some(to_phase) = v
+        .get("phase")
+        .and_then(Value::as_str)
+        .and_then(|w| phases.find(w))
+    else {
         return json_err(400, "invalid phase");
     };
     let Some((t, _)) = db.task_for_session(id) else {
@@ -420,7 +474,10 @@ fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let proj = v.get("project").and_then(Value::as_str).unwrap_or("default");
+    let proj = v
+        .get("project")
+        .and_then(Value::as_str)
+        .unwrap_or("default");
     let db = Db::open_default();
     let Some((task, _)) = db.task_for_session(id) else {
         return json_err(404, "task not found");
@@ -454,7 +511,10 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     if prompt.is_empty() {
         return json_err(400, "empty prompt");
     }
-    let active_proj = v.get("project").and_then(Value::as_str).filter(|p| !p.is_empty());
+    let active_proj = v
+        .get("project")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty());
     let mut db = Db::open_default();
     let projects = db.list_projects();
     let phases = db.phases();
@@ -466,7 +526,11 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
                 c.kind,
                 c.phase,
                 c.project,
-                format!("Snap → {} ({:.0}%)", c.kind.label(), c.kind_confidence * 100.0),
+                format!(
+                    "Snap → {} ({:.0}%)",
+                    c.kind.label(),
+                    c.kind_confidence * 100.0
+                ),
             ),
             Err(_) => (
                 IngestKind::Feature,
@@ -524,8 +588,15 @@ mod tests {
     fn board_json_lists_phases() {
         let v = phases_json(&Phases::seed());
         assert_eq!(v.len(), 6);
-        assert_eq!(v[2], json!({"id": "implementation", "label": "Implementation", "hidden": false}));
-        let hidden: Vec<&str> = v.iter().filter(|p| p["hidden"] == json!(true)).map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(
+            v[2],
+            json!({"id": "implementation", "label": "Implementation", "hidden": false})
+        );
+        let hidden: Vec<&str> = v
+            .iter()
+            .filter(|p| p["hidden"] == json!(true))
+            .map(|p| p["id"].as_str().unwrap())
+            .collect();
         assert_eq!(hidden, vec!["done"]);
         let (_, _, body) = route("GET", "/", b"");
         assert!(String::from_utf8_lossy(&body).contains("let PHASES = [];"));
@@ -536,12 +607,17 @@ mod tests {
         // The page is served behind path prefixes (code-server's /proxy/<port>/).
         let (_, _, body) = route("GET", "/", b"");
         let page = String::from_utf8_lossy(&body);
-        assert!(!page.contains("fetch('/") && !page.contains("fetch(`/") && !page.contains("fetch(\"/"));
+        assert!(
+            !page.contains("fetch('/") && !page.contains("fetch(`/") && !page.contains("fetch(\"/")
+        );
     }
 
     #[test]
     fn lead_route_falls_back_without_key() {
-        assert_eq!(pick_lead_project(Ok("gpu".into()), Some("orchestra")), ("gpu".into(), "Snap → gpu".into()));
+        assert_eq!(
+            pick_lead_project(Ok("gpu".into()), Some("orchestra")),
+            ("gpu".into(), "Snap → gpu".into())
+        );
         assert_eq!(
             pick_lead_project(Err("SUBQ_API_KEY not set".into()), Some("orchestra")),
             ("orchestra".into(), "classifier unavailable".into())

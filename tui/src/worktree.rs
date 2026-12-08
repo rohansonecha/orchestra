@@ -50,7 +50,12 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
 
 /// `git fetch --quiet <remote> <branch>`, killed after `timeout` if given.
 /// Never prompts for credentials.
-pub fn fetch(dir: &Path, remote: &str, branch: &str, timeout: Option<std::time::Duration>) -> Result<(), String> {
+pub fn fetch(
+    dir: &Path,
+    remote: &str,
+    branch: &str,
+    timeout: Option<std::time::Duration>,
+) -> Result<(), String> {
     let Some(limit) = timeout else {
         return run(dir, &["fetch", "--quiet", remote, branch]).map(|_| ());
     };
@@ -82,8 +87,14 @@ pub fn fetch(dir: &Path, remote: &str, branch: &str, timeout: Option<std::time::
 /// Fetch the branch behind a remote-tracking `base_ref` (`origin/main` →
 /// `git fetch origin main`), so a merge made on GitHub is seen. A local
 /// base ref is left alone. Failures are ignored by callers.
-pub fn fetch_base(repo_root: &Path, base_ref: &str, timeout: std::time::Duration) -> Result<(), String> {
-    let Some((remote, branch)) = base_ref.split_once('/') else { return Ok(()) };
+pub fn fetch_base(
+    repo_root: &Path,
+    base_ref: &str,
+    timeout: std::time::Duration,
+) -> Result<(), String> {
+    let Some((remote, branch)) = base_ref.split_once('/') else {
+        return Ok(());
+    };
     let remotes = run(repo_root, &["remote"])?;
     if !remotes.lines().any(|r| r.trim() == remote) {
         return Ok(());
@@ -99,7 +110,11 @@ pub fn create_worktree(repo: &Repo, name: &str) -> Result<Worktree, String> {
 
 /// Same, from an explicit commit/ref (no fetch). Used when forking a
 /// session so the copy starts from the code the conversation was about.
-pub fn create_worktree_from(repo: &Repo, name: &str, base: Option<&str>) -> Result<Worktree, String> {
+pub fn create_worktree_from(
+    repo: &Repo,
+    name: &str,
+    base: Option<&str>,
+) -> Result<Worktree, String> {
     let mut warnings = Vec::new();
     let branch = branch_name(name);
     let dot = repo.root.join(".orchestra");
@@ -108,7 +123,9 @@ pub fn create_worktree_from(repo: &Repo, name: &str, base: Option<&str>) -> Resu
     // A committed symlink at .orchestra or .orchestra/worktrees could point
     // worktree creation outside the repo. Refuse, like Claude Code does.
     for p in [&dot, &parent] {
-        if p.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+        if p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
             return Err(format!("{} is a symlink; remove it and retry", p.display()));
         }
     }
@@ -127,22 +144,41 @@ pub fn create_worktree_from(repo: &Repo, name: &str, base: Option<&str>) -> Resu
     let path_s = path.to_string_lossy().to_string();
     run(
         &repo.root,
-        &["worktree", "add", "--quiet", "--no-track", "-b", &branch, &path_s, base_ref],
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-track",
+            "-b",
+            &branch,
+            &path_s,
+            base_ref,
+        ],
     )?;
 
     warnings.extend(copy_worktree_includes(&repo.root, &path));
-    Ok(Worktree { path, branch, warnings })
+    Ok(Worktree {
+        path,
+        branch,
+        warnings,
+    })
 }
 
 /// Add `/.orchestra/` to the repo's info/exclude once.
 fn ensure_excluded(root: &Path) {
-    let Some(common) = git(root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else {
+    let Some(common) = git(
+        root,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ) else {
         return;
     };
     let info = PathBuf::from(common).join("info");
     let exclude = info.join("exclude");
     let current = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if current.lines().any(|l| l.trim() == "/.orchestra/" || l.trim() == ".orchestra/") {
+    if current
+        .lines()
+        .any(|l| l.trim() == "/.orchestra/" || l.trim() == ".orchestra/")
+    {
         return;
     }
     let _ = std::fs::create_dir_all(&info);
@@ -166,7 +202,14 @@ fn copy_worktree_includes(root: &Path, worktree: &Path) -> Vec<String> {
     let include_s = include.to_string_lossy().to_string();
     let listed = match run(
         root,
-        &["ls-files", "--others", "--ignored", "--exclude-from", &include_s, "-z"],
+        &[
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-from",
+            &include_s,
+            "-z",
+        ],
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -180,7 +223,11 @@ fn copy_worktree_includes(root: &Path, worktree: &Path) -> Vec<String> {
             continue;
         }
         let src = root.join(rel);
-        if src.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+        if src
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
             warnings.push(format!("skipped symlink in .worktreeinclude: {rel}"));
             continue;
         }
@@ -216,17 +263,29 @@ pub fn carry_changes(src: &Path, dst: &Path) -> Result<usize, String> {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| e.to_string())?;
-        apply.stdin.take().ok_or("no stdin")?.write_all(&diff.stdout).map_err(|e| e.to_string())?;
+        apply
+            .stdin
+            .take()
+            .ok_or("no stdin")?
+            .write_all(&diff.stdout)
+            .map_err(|e| e.to_string())?;
         let out = apply.wait_with_output().map_err(|e| e.to_string())?;
         if !out.status.success() {
-            return Err(format!("git apply: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(format!(
+                "git apply: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
         }
         n += 1;
     }
     let untracked = run(src, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     for rel in untracked.split('\0').filter(|s| !s.is_empty()) {
         let from = src.join(rel);
-        if from.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+        if from
+            .symlink_metadata()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
             continue;
         }
         let to = dst.join(rel);
@@ -252,7 +311,10 @@ pub fn pending_changes(worktree: &Path, base_ref: &str) -> Option<String> {
             parts.push(format!("{n} uncommitted file(s)"));
         }
     }
-    if let Some(s) = git(worktree, &["rev-list", "--count", &format!("{base_ref}..HEAD")]) {
+    if let Some(s) = git(
+        worktree,
+        &["rev-list", "--count", &format!("{base_ref}..HEAD")],
+    ) {
         if let Ok(n) = s.parse::<u32>() {
             if n > 0 {
                 parts.push(format!("{n} commit(s) not on {base_ref}"));
@@ -288,19 +350,39 @@ pub fn is_clean(worktree: &Path) -> bool {
 /// its whole diff, squashed into one commit, is already on it (squash merge).
 /// Any git failure counts as not merged.
 pub fn is_merged(repo_root: &Path, branch: &str, base_ref: &str) -> bool {
-    if run(repo_root, &["merge-base", "--is-ancestor", branch, base_ref]).is_ok() {
+    if run(
+        repo_root,
+        &["merge-base", "--is-ancestor", branch, base_ref],
+    )
+    .is_ok()
+    {
         return true;
     }
-    let Ok(base) = run(repo_root, &["merge-base", base_ref, branch]) else { return false };
+    let Ok(base) = run(repo_root, &["merge-base", base_ref, branch]) else {
+        return false;
+    };
     let tree = format!("{branch}^{{tree}}");
     // Identity only for this throwaway commit object; nothing points at it.
     let Ok(squash) = run(
         repo_root,
-        &["-c", "user.name=orchestra", "-c", "user.email=orchestra@localhost", "commit-tree", &tree, "-p", base.trim(), "-m", "squash"],
+        &[
+            "-c",
+            "user.name=orchestra",
+            "-c",
+            "user.email=orchestra@localhost",
+            "commit-tree",
+            &tree,
+            "-p",
+            base.trim(),
+            "-m",
+            "squash",
+        ],
     ) else {
         return false;
     };
-    let Ok(cherry) = run(repo_root, &["cherry", base_ref, squash.trim()]) else { return false };
+    let Ok(cherry) = run(repo_root, &["cherry", base_ref, squash.trim()]) else {
+        return false;
+    };
     let lines: Vec<&str> = cherry.lines().filter(|l| !l.trim().is_empty()).collect();
     lines.len() == 1 && lines[0].starts_with('-')
 }
@@ -332,7 +414,10 @@ mod tests {
             git(&clone, &["rev-parse", "origin/trunk"])
         );
         // Main checkout untouched and .orchestra/ hidden from status.
-        assert_eq!(git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(), "feature");
+        assert_eq!(
+            git(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "feature"
+        );
         let status = git(&clone, &["status", "--porcelain"]).unwrap();
         assert_eq!(status, "?? dirty");
         // Exclude line is written once.
@@ -355,9 +440,15 @@ mod tests {
 
         let repo = detect(&clone).unwrap();
         let wt = create_worktree(&repo, "inc").unwrap();
-        assert_eq!(std::fs::read_to_string(wt.path.join(".env")).unwrap(), "A=1");
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join(".env")).unwrap(),
+            "A=1"
+        );
         assert!(wt.path.join("secrets/key").exists());
-        assert!(!wt.path.join("build/out").exists(), "not listed in .worktreeinclude");
+        assert!(
+            !wt.path.join("build/out").exists(),
+            "not listed in .worktreeinclude"
+        );
     }
 
     #[test]
@@ -381,8 +472,14 @@ mod tests {
         let head = git(&a.path, &["rev-parse", "HEAD"]).unwrap();
         let b = create_worktree_from(&repo, "b", Some(&head)).unwrap();
         carry_changes(&a.path, &b.path).unwrap();
-        assert_eq!(std::fs::read_to_string(b.path.join("README")).unwrap(), "changed");
-        assert_eq!(std::fs::read_to_string(b.path.join("new.txt")).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(b.path.join("README")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(b.path.join("new.txt")).unwrap(),
+            "new"
+        );
     }
 
     #[test]
@@ -399,7 +496,11 @@ mod tests {
         );
         remove_worktree(&repo.root, &wt.path, &wt.branch).unwrap();
         assert!(!wt.path.exists());
-        assert!(git(&clone, &["rev-parse", "--verify", "--quiet", "refs/heads/worktree-w"]).is_none());
+        assert!(git(
+            &clone,
+            &["rev-parse", "--verify", "--quiet", "refs/heads/worktree-w"]
+        )
+        .is_none());
     }
 
     fn commit(dir: &Path, file: &str) {
