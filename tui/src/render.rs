@@ -574,6 +574,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let preview = app.rhs_session().map(|idx| {
         let card = app.rhs_card().unwrap_or(idx);
         let mut lines = app.preview_lines_for(idx);
+        if app.status_of(&app.sessions[idx]) == Status::Ready {
+            if let Some(pr) = app.pane_reply.as_ref().filter(|p| p.session == app.sessions[idx].name && p.seen >= 2) {
+                kanban_view::add_pane_reply(&mut lines, &pr.prompt, &pr.reply);
+            }
+        }
         // pi / Codex keep queued messages on screen only; read with activity.
         // Replies still being delivered (the agent may be starting) come
         // last. One message can be in two of these lists, or already in the

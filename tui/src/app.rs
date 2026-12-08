@@ -141,6 +141,19 @@ pub(crate) struct Activity {
     pub(crate) background: Option<String>,
 }
 
+/// The last finished turn read from the panel session's tmux pane, for a
+/// reply Claude Code left out of the transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PaneReply {
+    pub(crate) session: String,
+    pub(crate) prompt: String,
+    pub(crate) reply: String,
+    /// Polls in a row that found this same reply. The chat shows it only
+    /// from the second, so a transcript written just after the turn ends
+    /// has time to load first.
+    pub(crate) seen: u8,
+}
+
 /// One choice in the agent/model picker.
 #[derive(Debug, Clone)]
 pub(crate) struct PickOption {
@@ -273,6 +286,9 @@ pub(crate) struct App {
     /// Selected row of the main list (see `rows`).
     pub(crate) sel: usize,
     pub(crate) activity: HashMap<String, Activity>,
+    /// The panel session's last reply read from its pane, shown when the
+    /// transcript lacks it.
+    pub(crate) pane_reply: Option<PaneReply>,
     /// Transcript path → (mtime, latest reply line), for list summaries.
     pub(crate) summaries: HashMap<PathBuf, (SystemTime, Option<String>)>,
     pub(crate) activity_scanned: Option<Instant>,
@@ -459,6 +475,7 @@ impl App {
             import: ImportState { items: Vec::new(), all_repos: false, scanned: None, pending: None },
             sel: 0,
             activity: HashMap::new(),
+            pane_reply: None,
             summaries: HashMap::new(),
             activity_scanned: None,
             overlay: None,
@@ -2194,6 +2211,7 @@ impl App {
             }
         }
         let live = session::tmux_sessions();
+        let rhs_name = self.rhs_session().map(|i| self.sessions[i].name.clone());
         let names: Vec<(String, String, Backend, Option<PathBuf>)> = self
             .sessions
             .iter()
@@ -2213,6 +2231,20 @@ impl App {
             }
             let screen = if live.contains_key(&name) { pane_capture(&name, 12) } else { None };
             let state = screen.as_deref().map(classify_pane).unwrap_or(PaneState::Idle);
+            if rhs_name.as_deref() == Some(name.as_str()) {
+                self.pane_reply = if backend == Backend::Claude && state == PaneState::Idle && live.contains_key(&name) {
+                    pane_capture_joined(&name, 400)
+                        .as_deref()
+                        .and_then(pane_last_reply)
+                        .map(|(prompt, reply)| {
+                            let same = self.pane_reply.as_ref().filter(|p| p.session == name && p.prompt == prompt && p.reply == reply);
+                            let seen = same.map_or(1, |p| p.seen.saturating_add(1));
+                            PaneReply { session: name.clone(), prompt, reply, seen }
+                        })
+                } else {
+                    None
+                };
+            }
             let queued = match (&screen, backend) {
                 (Some(t), Backend::Pi | Backend::Codex) => screen_queue(t),
                 _ => Vec::new(),
@@ -2240,6 +2272,9 @@ impl App {
                 self.last_used.insert(name.clone(), Instant::now());
             }
             self.activity.insert(name, Activity { working, waiting, menu, queued, looping, attached, summary, last_active, background });
+        }
+        if rhs_name.is_none() || self.pane_reply.as_ref().is_some_and(|p| Some(&p.session) != rhs_name.as_ref()) {
+            self.pane_reply = None;
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
@@ -3637,6 +3672,16 @@ pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The visible pane plus `back` lines of scrollback, wrapped lines joined.
+pub(crate) fn pane_capture_joined(name: &str, back: u32) -> Option<String> {
+    let out = Command::new("tmux")
+        .args(["capture-pane", "-p", "-J", "-t", name, "-S", &format!("-{back}")])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Marks around text the agent draws with a background color (such as
 /// the current question's tab in a multi-question form), kept in menu
 /// lines so the preview can highlight it.
@@ -3950,6 +3995,109 @@ fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     (kept, live)
 }
 
+/// The last finished turn on a Claude Code screen: Rohan's prompt and
+/// the agent's final text reply. None if the screen has no reply after
+/// the last prompt.
+pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
+    let lines = split_agent_list(text).0;
+    // The input box: the last `❯` line with a rule right above it.
+    let input = (0..lines.len()).rev().find(|&i| {
+        lines[i].starts_with('❯') && lines[..i].iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim_start().starts_with('─'))
+    })?;
+    let rule = (0..input).rev().find(|&i| lines[i].trim_start().starts_with('─'))?;
+    let range = &lines[..rule];
+    let p = range.iter().rposition(|l| l.starts_with("❯ "))?;
+    let mut prompt = vec![range[p]["❯ ".len()..].trim()];
+    for l in &range[p + 1..] {
+        if l.trim().is_empty() || !l.starts_with("  ") {
+            break;
+        }
+        prompt.push(l.trim());
+    }
+    let prompt = prompt.join(" ").trim().to_string();
+    let after = &range[p + 1..];
+    // A tool call is `● Name(…)`, or any `●` line followed by a `⎿` result
+    // line (`● Update Todos`, `● server - tool (MCP)(…)`, `● Read 3 files`).
+    let tool_call = |i: usize| {
+        let rest = &after[i]["● ".len()..];
+        let n = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+        (n > 0 && rest[n..].starts_with('('))
+            || after[i + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim_start().starts_with('⎿'))
+    };
+    // The reply is the last `●` block of the turn; a turn that ends on a
+    // tool call has no reply.
+    let r = after.iter().rposition(|l| l.starts_with("● "))?;
+    if tool_call(r) {
+        return None;
+    }
+    let mut raw = vec![after[r]["● ".len()..].trim_end()];
+    for l in &after[r + 1..] {
+        let t = l.trim_start();
+        if t.starts_with('✻') || t.starts_with('●') || t.starts_with('─') {
+            break;
+        }
+        raw.push(l.strip_prefix("  ").unwrap_or(l).trim_end());
+    }
+    while raw.last().is_some_and(|l| l.is_empty()) {
+        raw.pop();
+    }
+    Some((prompt, unwrap_pane_text(&raw)))
+}
+
+/// Joins the screen lines Claude Code wrapped at the pane width back into
+/// paragraphs. Blank lines, list items, headings, table rows, box drawing
+/// and code fences keep their own lines. A line joins the one above only at
+/// the paragraph's own indent (after the marker for a list item). Code
+/// blocks, which the pane draws indented and without fences, are never
+/// joined.
+fn unwrap_pane_text(lines: &[&str]) -> String {
+    let starts_block = |l: &str| {
+        let t = l.trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with('#')
+            || t.starts_with('|')
+            || t.starts_with("```")
+            || (digits > 0 && t[digits..].starts_with(". "))
+            || t.chars().next().is_some_and(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+    };
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    // Where a wrapped continuation of `l` would start.
+    let text_indent = |l: &str| {
+        let t = l.trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        let marker = if t.starts_with("- ") || t.starts_with("* ") {
+            2
+        } else if digits > 0 && t[digits..].starts_with(". ") {
+            digits + 2
+        } else {
+            0
+        };
+        // An indented line that is not a list item is code: nothing joins it.
+        (marker > 0 || indent(l) == 0).then_some(indent(l) + marker)
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut fence = false;
+    // The indent a line needs to join the paragraph above; None if it can't.
+    let mut join_at: Option<usize> = None;
+    for &l in lines {
+        if l.trim_start().starts_with("```") {
+            fence = !fence;
+            out.push(l.to_string());
+            join_at = None;
+        } else if fence || l.is_empty() || starts_block(l) || join_at != Some(indent(l)) {
+            out.push(l.to_string());
+            let t = l.trim_start();
+            join_at = (!fence && !l.is_empty() && !t.starts_with('|') && !t.starts_with('#')).then(|| text_indent(l)).flatten();
+        } else if let Some(last) = out.last_mut() {
+            last.push(' ');
+            last.push_str(l.trim_start());
+        }
+    }
+    out.join("\n")
+}
+
 pub(crate) fn classify_pane(text: &str) -> PaneState {
     // The spinner sits just above the input box; looking only near the
     // bottom keeps output that quotes it higher up from counting. A long
@@ -4094,6 +4242,63 @@ pub(crate) fn resolve_pi_model(pattern: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PANE_TURN: &str = "❯ how do i delete a task\n\n● Bash(orchestra task --help)\n  ⎿  Usage: orchestra task <cmd>\n     … +12 lines\n\n● Bash(orchestra task delete --help)\n  ⎿  Usage: orchestra task delete <id>\n\n● To delete a task, select its card and press d.\n  The task's worktree is removed too.\n  - bullet\n\n✻ Cogitated for 12s · done 12:13 AM\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
+
+    #[test]
+    fn pane_last_reply_finds_reply_after_tool_calls() {
+        let (prompt, reply) = pane_last_reply(PANE_TURN).unwrap();
+        assert_eq!(prompt, "how do i delete a task");
+        assert_eq!(reply, "To delete a task, select its card and press d. The task's worktree is removed too.\n- bullet");
+    }
+
+    #[test]
+    fn pane_last_reply_none_while_only_tool_calls() {
+        let text = "● Old answer\n\n❯ how do i delete a task\n\n● Bash(orchestra task --help)\n  ⎿  Usage\n\n● Read(src/app.rs)\n  ⎿  Read 10 lines\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on\n";
+        assert_eq!(pane_last_reply(text), None);
+    }
+
+    #[test]
+    fn pane_last_reply_uses_last_prompt() {
+        let text = format!("❯ first question\n\n● First answer.\n\n✻ Baked for 3s\n\n{PANE_TURN}");
+        let (prompt, reply) = pane_last_reply(&text).unwrap();
+        assert_eq!(prompt, "how do i delete a task");
+        assert!(reply.starts_with("To delete a task"));
+        let two = "❯ first question\n\n● First answer.\n\n❯ second question\n  continues here\n\n● Second answer.\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(two), Some(("second question continues here".into(), "Second answer.".into())));
+    }
+
+    #[test]
+    fn pane_last_reply_ignores_agent_rows() {
+        let text = format!("{PANE_TURN}  ● main\n  ◯ general-purpose  Checking things… 1m 2s · ↓ 3.1k tokens\n");
+        let (prompt, reply) = pane_last_reply(&text).unwrap();
+        assert_eq!(prompt, "how do i delete a task");
+        assert_eq!(reply.lines().count(), 2);
+    }
+
+    #[test]
+    fn pane_last_reply_none_when_turn_ends_on_tool_call_without_paren() {
+        let todos = "❯ do it\n\n● I'll start.\n\n● Update Todos\n  ⎿  ☐ First step\n     ☐ Second step\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(todos), None);
+        let mcp = "❯ do it\n\n● Checking.\n\n● slack - search (MCP)(query: \"x\")\n  ⎿  No results\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(mcp), None);
+        let grouped = "❯ do it\n\n● Read 3 files (ctrl+o to expand)\n  ⎿  src/app.rs\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(grouped), None);
+    }
+
+    #[test]
+    fn pane_last_reply_joins_wrapped_lines_and_trims_padding() {
+        let text = "❯ q\n\n● The first line of a long paragraph that      \n  wraps at the pane width.      \n\n  Steps:   \n  - one   \n  - two\n  1. three\n\n────────\n❯ \n────────\n";
+        let (_, reply) = pane_last_reply(text).unwrap();
+        assert_eq!(reply, "The first line of a long paragraph that wraps at the pane width.\n\nSteps:\n- one\n- two\n1. three");
+    }
+
+    #[test]
+    fn pane_last_reply_keeps_code_block_lines() {
+        let text = "❯ q\n\n● Run these:\n\n    cd x\n    cargo test\n\n  - a list item that wraps\n    onto a second line\n\n────────\n❯ \n────────\n";
+        let (_, reply) = pane_last_reply(text).unwrap();
+        assert_eq!(reply, "Run these:\n\n  cd x\n  cargo test\n\n- a list item that wraps onto a second line");
+    }
 
     fn session(name: &str, state: SessionState) -> Session {
         let mut s = Session::new(

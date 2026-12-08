@@ -126,6 +126,24 @@ pub fn add_queued(lines: &mut Vec<PreviewLine>, texts: Vec<String>) {
     }
 }
 
+/// When the transcript has no assistant text after the last prompt and
+/// the pane's prompt matches it, append the pane's reply. Returns true if
+/// it added lines.
+pub fn add_pane_reply(lines: &mut Vec<PreviewLine>, prompt: &str, reply: &str) -> bool {
+    let Some(last_user) = lines.iter().rposition(|l| l.kind == PreviewKind::UserText) else { return false };
+    if lines[last_user + 1..].iter().any(|l| l.kind == PreviewKind::AssistantText) {
+        return false;
+    }
+    let head = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect::<String>();
+    let (a, b) = (head(&lines[last_user].text), head(prompt));
+    if a.is_empty() || b.is_empty() || !(a.starts_with(&b) || b.starts_with(&a)) {
+        return false;
+    }
+    lines.push(PreviewLine { kind: PreviewKind::Muted, text: "From the agent's terminal (missing from its transcript):".into() });
+    lines.push(PreviewLine { kind: PreviewKind::AssistantText, text: reply.to_string() });
+    true
+}
+
 fn to_queued(texts: Vec<String>) -> Vec<PreviewLine> {
     texts.into_iter().map(|text| PreviewLine { kind: PreviewKind::Queued, text }).collect()
 }
@@ -1785,6 +1803,43 @@ fn format_answers(output: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pl(kind: PreviewKind, text: &str) -> PreviewLine {
+        PreviewLine { kind, text: text.into() }
+    }
+
+    #[test]
+    fn add_pane_reply_appends_when_transcript_lacks_reply() {
+        let mut lines = vec![pl(PreviewKind::UserText, "how do i  delete\na task"), pl(PreviewKind::Muted, "Bash: orchestra task --help")];
+        assert!(add_pane_reply(&mut lines, "how do i delete a task", "Select its card and press d."));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[2].kind, PreviewKind::Muted);
+        assert_eq!(lines[3].kind, PreviewKind::AssistantText);
+        assert_eq!(lines[3].text, "Select its card and press d.");
+    }
+
+    #[test]
+    fn add_pane_reply_skips_when_transcript_has_reply() {
+        let mut lines = vec![pl(PreviewKind::UserText, "how do i delete a task"), pl(PreviewKind::AssistantText, "Press d.")];
+        assert!(!add_pane_reply(&mut lines, "how do i delete a task", "Press d."));
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn add_pane_reply_skips_on_prompt_mismatch() {
+        let mut lines = vec![pl(PreviewKind::UserText, "how do i delete a task")];
+        assert!(!add_pane_reply(&mut lines, "what is the weather", "Sunny."));
+        assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn add_pane_reply_skips_on_empty_prompt() {
+        let mut lines = vec![pl(PreviewKind::UserText, "how do i delete a task")];
+        assert!(!add_pane_reply(&mut lines, "  ", "Sunny."));
+        let mut lines = vec![pl(PreviewKind::UserText, "")];
+        assert!(!add_pane_reply(&mut lines, "how do i delete a task", "Sunny."));
+        assert_eq!(lines.len(), 1);
+    }
 
     #[test]
     fn questions_and_answers_show_in_the_thread() {
