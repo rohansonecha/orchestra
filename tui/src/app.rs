@@ -2178,14 +2178,22 @@ impl App {
         (queued.into_iter().chain(sending).collect(), delivered)
     }
 
-    /// How many user lines of session `sid`'s cached thread have `text`
-    /// (whitespace ignored); 0 with no cache entry.
+    /// How many user lines of session `sid`'s cached thread hold `text`
+    /// (whitespace ignored); 0 with no cache entry. A line that only
+    /// contains it counts: text already in the agent's input box when a
+    /// reply is typed joins it ("what are some of the latest idle is
+    /// fine"), and that line is the reply, delivered.
     fn user_copies(&self, sid: &str, text: &str) -> usize {
         let t = flat(text);
+        if t.is_empty() {
+            return 0;
+        }
         self.preview_cache.get(sid).map_or(0, |(_, lines)| {
             lines
                 .iter()
-                .filter(|l| l.kind == kanban_view::PreviewKind::UserText && flat(&l.text) == t)
+                .filter(|l| {
+                    l.kind == kanban_view::PreviewKind::UserText && flat(&l.text).contains(&t)
+                })
                 .count()
         })
     }
@@ -6186,6 +6194,39 @@ mod tests {
         );
         app.delivered
             .insert(name, vec![("first".into(), Instant::now(), 0)]);
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
+    }
+
+    #[test]
+    fn delivered_reply_hidden_once_joined_with_box_text_in_thread() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let name = app.sessions[idx].name.clone();
+        let user = |t: &str| PreviewLine {
+            kind: PreviewKind::UserText,
+            text: t.into(),
+        };
+        app.preview_cache
+            .insert(sid.clone(), (None, vec![user("earlier question")]));
+        app.delivered
+            .insert(name, vec![("idle is fine".into(), Instant::now(), 0)]);
+        // Delivered but not in the thread yet: drawn as queued.
+        assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["idle is fine"]);
+        // Text left in the agent's input box joined the reply: the thread
+        // shows it once, as sent, and it is no longer drawn as queued.
+        app.preview_cache.insert(
+            sid,
+            (
+                None,
+                vec![
+                    user("earlier question"),
+                    user("what are some of the latest\nidle is fine"),
+                ],
+            ),
+        );
         assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
     }
 
