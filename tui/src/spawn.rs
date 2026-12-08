@@ -80,8 +80,36 @@ pub fn find_session(key: &str) -> Option<Session> {
         .find(|s| s.id == key)
 }
 
-/// The orchestra session this process runs inside, from its tmux session name.
+/// The orchestra session whose Claude Code conversation is `claude_id`:
+/// its own id (sessions orchestra started) or its external id (resumed or
+/// imported ones).
+fn find_by_claude_id(claude_id: &str) -> Option<Session> {
+    let claude_id = claude_id.trim();
+    if claude_id.is_empty() {
+        return None;
+    }
+    std::fs::read_dir(paths::sessions_dir())
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            std::fs::read_to_string(e.path().join("state.json"))
+                .ok()
+                .and_then(|c| serde_json::from_str::<Session>(&c).ok())
+        })
+        .find(|s| s.id == claude_id || s.external_id.as_deref() == Some(claude_id))
+}
+
+/// The orchestra session this process runs inside: from the Claude Code
+/// session id Claude sets for its tools, else from the tmux session name.
+/// The first also works in a Claude Code background session the pane
+/// only attaches to, whose tools run outside the pane's tmux session.
 pub fn current_session() -> Option<Session> {
+    if let Some(s) = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .ok()
+        .and_then(|id| find_by_claude_id(&id))
+    {
+        return Some(s);
+    }
     std::env::var_os("TMUX")?;
     let out = std::process::Command::new("tmux")
         .args(["display-message", "-p", "#S"])

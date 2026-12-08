@@ -18,9 +18,12 @@ use crate::commands;
 use crate::db::Db;
 use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
+use crate::history;
+use crate::lead;
 use crate::paths;
 use crate::session::{self, Session};
 use crate::spawn;
+use crate::switch;
 use crate::task::{self, Role};
 
 /// The watcher's tmux session name.
@@ -279,12 +282,96 @@ pub fn tick(db: &Db, now: u64) {
             }
         }
     }
+    owed_replies(db, &phases, now);
     for (s, pending) in sends {
         set_delivering(&s.name, true);
         std::thread::spawn(move || {
             let name = s.name.clone();
             deliver(s, pending);
             set_delivering(&name, false);
+        });
+    }
+}
+
+/// Seconds after a relayed tell before a quiet orchestrator counts as not
+/// answering: it may still be reading the message.
+const OWED_GRACE_SECS: u64 = 60;
+/// A reply owed this long is dropped: the lead has long moved on.
+const OWED_MAX_SECS: u64 = 24 * 3600;
+
+#[derive(Debug, PartialEq, Eq)]
+enum Owed {
+    Wait,
+    Drop,
+    Forward,
+}
+
+/// What to do about a reply owed since `told_at` by an orchestrator in
+/// state `agent`: wait while it works, forward its last message once it
+/// is idle, asking or stopped.
+fn owed(told_at: u64, now: u64, agent: Agent) -> Owed {
+    let age = now.saturating_sub(told_at);
+    if age > OWED_MAX_SECS {
+        return Owed::Drop;
+    }
+    if age < OWED_GRACE_SECS {
+        return Owed::Wait;
+    }
+    match agent {
+        Agent::Working => Owed::Wait,
+        Agent::Missing => Owed::Drop,
+        Agent::Idle | Agent::Asking | Agent::Stopped => Owed::Forward,
+    }
+}
+
+/// A task orchestrator told something by a project orchestrator that went
+/// quiet without `orchestra project notify`: tell the task's project
+/// orchestrator, quoting the task orchestrator's last message, once.
+fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
+    for t in db.load_tasks().values() {
+        let Some(told_at) = lead::reply_owed_since(&t.id) else {
+            continue;
+        };
+        let orch = db
+            .orchestrator_of(&t.id)
+            .and_then(|id| spawn::find_session(&id));
+        let state = agent(orch.as_ref());
+        let short = &t.id[..t.id.len().min(8)];
+        match owed(told_at, now, state) {
+            Owed::Wait => continue,
+            Owed::Drop => {
+                lead::clear_reply_owed(&t.id);
+                log(&format!("{short} owed reply dropped"));
+                continue;
+            }
+            Owed::Forward => {}
+        }
+        // Cleared before sending, so a slow send is never repeated.
+        lead::clear_reply_owed(&t.id);
+        let Some(lead_s) = lead::session(db, &t.project).filter(|s| session::tmux_alive(&s.name))
+        else {
+            log(&format!(
+                "{short} owed reply: {} orchestrator not running",
+                t.project
+            ));
+            continue;
+        };
+        let last = orch
+            .as_ref()
+            .and_then(|s| Some((s.backend, switch::native_transcript(s)?)))
+            .and_then(|(b, p)| history::last_assistant_text(b, &p));
+        let text = lead::unanswered_text(
+            &lead::task_title(db, t),
+            &t.id,
+            phases.label(&t.phase),
+            state == Agent::Asking,
+            last.as_deref(),
+        );
+        log(&format!("{short} owed reply forwarded to {}", lead_s.name));
+        std::thread::spawn(move || {
+            if let Err(e) = commands::send_to_session(&lead_s.name, &text) {
+                log(&format!("owed reply to {}: {e}", lead_s.name));
+            }
         });
     }
 }
@@ -395,6 +482,18 @@ fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owed_reply_waits_for_a_quiet_orchestrator() {
+        let t = 1_000_000;
+        assert_eq!(owed(t, t + 10, Agent::Idle), Owed::Wait);
+        assert_eq!(owed(t, t + 61, Agent::Working), Owed::Wait);
+        assert_eq!(owed(t, t + 61, Agent::Idle), Owed::Forward);
+        assert_eq!(owed(t, t + 61, Agent::Asking), Owed::Forward);
+        assert_eq!(owed(t, t + 61, Agent::Stopped), Owed::Forward);
+        assert_eq!(owed(t, t + 61, Agent::Missing), Owed::Drop);
+        assert_eq!(owed(t, t + OWED_MAX_SECS + 1, Agent::Working), Owed::Drop);
+    }
 
     #[test]
     fn no_session_is_missing() {

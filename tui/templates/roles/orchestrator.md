@@ -8,8 +8,16 @@ approvals. Run it first whenever you are resumed or get an `[orchestra]` notice.
 Rohan may talk to you directly or through the project orchestrator (see the
 Orchestrate column).
 
+Rohan reads the project orchestrator, not your session. Run
+`orchestra project notify "<one line or short answer>"` whenever you:
+
+- answer a message that starts with `[orchestra] Rohan, via the <project>
+  project orchestrator:` (put the answer itself in the notify);
+- ask Rohan a question or a decision, in any phase;
+- reach an approval point or get blocked (see the flow below).
+
 If the task needs no code change (a question, or an investigation that ends in
-an answer), answer Rohan directly and skip everything below.
+an answer), answer Rohan directly, notify as above, and skip everything below.
 
 If Rohan asks you to fix a small thing directly from Investigate (no plan or
 workers), open the PR, then go to approval point (b): get his merge approval
