@@ -148,6 +148,10 @@ pub(crate) struct PaneReply {
     pub(crate) session: String,
     pub(crate) prompt: String,
     pub(crate) reply: String,
+    /// Polls in a row that found this same reply. The chat shows it only
+    /// from the second, so a transcript written just after the turn ends
+    /// has time to load first.
+    pub(crate) seen: u8,
 }
 
 /// One choice in the agent/model picker.
@@ -2232,7 +2236,11 @@ impl App {
                     pane_capture_joined(&name, 400)
                         .as_deref()
                         .and_then(pane_last_reply)
-                        .map(|(prompt, reply)| PaneReply { session: name.clone(), prompt, reply })
+                        .map(|(prompt, reply)| {
+                            let same = self.pane_reply.as_ref().filter(|p| p.session == name && p.prompt == prompt && p.reply == reply);
+                            let seen = same.map_or(1, |p| p.seen.saturating_add(1));
+                            PaneReply { session: name.clone(), prompt, reply, seen }
+                        })
                 } else {
                     None
                 };
@@ -4007,25 +4015,67 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
         prompt.push(l.trim());
     }
     let prompt = prompt.join(" ").trim().to_string();
-    let tool_call = |l: &str| {
-        let rest = &l["● ".len()..];
-        let n = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
-        n > 0 && rest[n..].starts_with('(')
-    };
     let after = &range[p + 1..];
-    let r = after.iter().rposition(|l| l.starts_with("● ") && !tool_call(l))?;
-    let mut reply = vec![after[r]["● ".len()..].to_string()];
+    // A tool call is `● Name(…)`, or any `●` line followed by a `⎿` result
+    // line (`● Update Todos`, `● server - tool (MCP)(…)`, `● Read 3 files`).
+    let tool_call = |i: usize| {
+        let rest = &after[i]["● ".len()..];
+        let n = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+        (n > 0 && rest[n..].starts_with('('))
+            || after[i + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim_start().starts_with('⎿'))
+    };
+    // The reply is the last `●` block of the turn; a turn that ends on a
+    // tool call has no reply.
+    let r = after.iter().rposition(|l| l.starts_with("● "))?;
+    if tool_call(r) {
+        return None;
+    }
+    let mut raw = vec![after[r]["● ".len()..].trim_end()];
     for l in &after[r + 1..] {
         let t = l.trim_start();
         if t.starts_with('✻') || t.starts_with('●') || t.starts_with('─') {
             break;
         }
-        reply.push(l.strip_prefix("  ").unwrap_or(l).to_string());
+        raw.push(l.strip_prefix("  ").unwrap_or(l).trim_end());
     }
-    while reply.last().is_some_and(|l| l.trim().is_empty()) {
-        reply.pop();
+    while raw.last().is_some_and(|l| l.is_empty()) {
+        raw.pop();
     }
-    Some((prompt, reply.join("\n")))
+    Some((prompt, unwrap_pane_text(&raw)))
+}
+
+/// Joins the screen lines Claude Code wrapped at the pane width back into
+/// paragraphs. Blank lines, list items, headings, table rows, box drawing
+/// and code fences keep their own lines.
+fn unwrap_pane_text(lines: &[&str]) -> String {
+    let starts_block = |l: &str| {
+        let t = l.trim_start();
+        let digits = t.chars().take_while(char::is_ascii_digit).count();
+        t.starts_with("- ")
+            || t.starts_with("* ")
+            || t.starts_with('#')
+            || t.starts_with('|')
+            || t.starts_with("```")
+            || (digits > 0 && t[digits..].starts_with(". "))
+            || t.chars().next().is_some_and(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut fence = false;
+    let mut joinable = false;
+    for &l in lines {
+        if l.trim_start().starts_with("```") {
+            fence = !fence;
+            out.push(l.to_string());
+            joinable = false;
+        } else if fence || l.is_empty() || starts_block(l) || !joinable {
+            out.push(l.to_string());
+            joinable = !fence && !l.is_empty() && !l.trim_start().starts_with('|') && !l.trim_start().starts_with('#');
+        } else if let Some(last) = out.last_mut() {
+            last.push(' ');
+            last.push_str(l.trim_start());
+        }
+    }
+    out.join("\n")
 }
 
 pub(crate) fn classify_pane(text: &str) -> PaneState {
@@ -4171,6 +4221,7 @@ pub(crate) fn resolve_pi_model(pattern: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     const PANE_TURN: &str = "❯ how do i delete a task\n\n● Bash(orchestra task --help)\n  ⎿  Usage: orchestra task <cmd>\n     … +12 lines\n\n● Bash(orchestra task delete --help)\n  ⎿  Usage: orchestra task delete <id>\n\n● To delete a task, select its card and press d.\n  The task's worktree is removed too.\n  - bullet\n\n✻ Cogitated for 12s · done 12:13 AM\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
 
@@ -4178,7 +4229,7 @@ mod tests {
     fn pane_last_reply_finds_reply_after_tool_calls() {
         let (prompt, reply) = pane_last_reply(PANE_TURN).unwrap();
         assert_eq!(prompt, "how do i delete a task");
-        assert_eq!(reply, "To delete a task, select its card and press d.\nThe task's worktree is removed too.\n- bullet");
+        assert_eq!(reply, "To delete a task, select its card and press d. The task's worktree is removed too.\n- bullet");
     }
 
     #[test]
@@ -4202,9 +4253,25 @@ mod tests {
         let text = format!("{PANE_TURN}  ● main\n  ◯ general-purpose  Checking things… 1m 2s · ↓ 3.1k tokens\n");
         let (prompt, reply) = pane_last_reply(&text).unwrap();
         assert_eq!(prompt, "how do i delete a task");
-        assert_eq!(reply.lines().count(), 3);
+        assert_eq!(reply.lines().count(), 2);
     }
-    use super::*;
+
+    #[test]
+    fn pane_last_reply_none_when_turn_ends_on_tool_call_without_paren() {
+        let todos = "❯ do it\n\n● I'll start.\n\n● Update Todos\n  ⎿  ☐ First step\n     ☐ Second step\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(todos), None);
+        let mcp = "❯ do it\n\n● Checking.\n\n● slack - search (MCP)(query: \"x\")\n  ⎿  No results\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(mcp), None);
+        let grouped = "❯ do it\n\n● Read 3 files (ctrl+o to expand)\n  ⎿  src/app.rs\n\n────────\n❯ \n────────\n";
+        assert_eq!(pane_last_reply(grouped), None);
+    }
+
+    #[test]
+    fn pane_last_reply_joins_wrapped_lines_and_trims_padding() {
+        let text = "❯ q\n\n● The first line of a long paragraph that      \n  wraps at the pane width.      \n\n  Steps:   \n  - one   \n  - two\n  1. three\n\n────────\n❯ \n────────\n";
+        let (_, reply) = pane_last_reply(text).unwrap();
+        assert_eq!(reply, "The first line of a long paragraph that wraps at the pane width.\n\nSteps:\n- one\n- two\n1. three");
+    }
 
     fn session(name: &str, state: SessionState) -> Session {
         let mut s = Session::new(

@@ -136,7 +136,7 @@ pub fn add_pane_reply(lines: &mut Vec<PreviewLine>, prompt: &str, reply: &str) -
     }
     let head = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(40).collect::<String>();
     let (a, b) = (head(&lines[last_user].text), head(prompt));
-    if !(a.starts_with(&b) || b.starts_with(&a)) {
+    if a.is_empty() || b.is_empty() || !(a.starts_with(&b) || b.starts_with(&a)) {
         return false;
     }
     lines.push(PreviewLine { kind: PreviewKind::Muted, text: "From the agent's terminal (missing from its transcript):".into() });
@@ -1802,6 +1802,7 @@ fn format_answers(output: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     fn pl(kind: PreviewKind, text: &str) -> PreviewLine {
         PreviewLine { kind, text: text.into() }
@@ -1830,7 +1831,15 @@ mod tests {
         assert!(!add_pane_reply(&mut lines, "what is the weather", "Sunny."));
         assert_eq!(lines.len(), 1);
     }
-    use super::*;
+
+    #[test]
+    fn add_pane_reply_skips_on_empty_prompt() {
+        let mut lines = vec![pl(PreviewKind::UserText, "how do i delete a task")];
+        assert!(!add_pane_reply(&mut lines, "  ", "Sunny."));
+        let mut lines = vec![pl(PreviewKind::UserText, "")];
+        assert!(!add_pane_reply(&mut lines, "how do i delete a task", "Sunny."));
+        assert_eq!(lines.len(), 1);
+    }
 
     #[test]
     fn questions_and_answers_show_in_the_thread() {
