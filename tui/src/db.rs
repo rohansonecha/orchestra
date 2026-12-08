@@ -1107,6 +1107,12 @@ impl Db {
             })
     }
 
+    /// Make every write to task_modes fail, to test the error path.
+    #[cfg(test)]
+    pub fn break_task_modes_for_test(&self) {
+        self.conn.execute_batch("DROP TABLE task_modes").unwrap();
+    }
+
     pub fn set_task_mode(&self, task_id: &str, mode: Mode, said: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO task_modes (task_id, mode, said, set_at) VALUES (?1, ?2, ?3, ?4)",
