@@ -45,7 +45,10 @@ pub fn git(dir: &Path, args: &[&str]) -> Option<String> {
 
 /// Detect the repo containing `dir`. Returns None outside a git repo.
 pub fn detect(dir: &Path) -> Option<Repo> {
-    let common = git(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
     let common = PathBuf::from(common);
     // A normal checkout's common dir is <root>/.git. Anything else (bare
     // repo, GIT_DIR tricks) falls back to the plain toplevel.
@@ -61,7 +64,10 @@ pub fn detect(dir: &Path) -> Option<Repo> {
 /// Resolve `origin/<default-branch>` without touching the network when
 /// possible: origin/HEAD first, then common names, then `HEAD`.
 fn default_base_ref(root: &Path) -> String {
-    if let Some(r) = git(root, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]) {
+    if let Some(r) = git(
+        root,
+        &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ) {
         if !r.is_empty() {
             return r;
         }
@@ -75,7 +81,17 @@ fn default_base_ref(root: &Path) -> String {
             }
         }
         for b in ["main", "master"] {
-            if git(root, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/origin/{b}")]).is_some() {
+            if git(
+                root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/remotes/origin/{b}"),
+                ],
+            )
+            .is_some()
+            {
                 return format!("origin/{b}");
             }
         }
@@ -99,7 +115,10 @@ pub fn detect_for_launch(launch_dir: &Path) -> Option<Repo> {
 
 /// `KEY=value` lookup in a shell env file (optional `export`, quotes).
 fn env_file_value(content: &str, key: &str) -> Option<String> {
-    env_file_entries(content).into_iter().rev().find_map(|(k, v)| (k == key).then_some(v))
+    env_file_entries(content)
+        .into_iter()
+        .rev()
+        .find_map(|(k, v)| (k == key).then_some(v))
 }
 
 /// Every non-empty `KEY=value` in a shell env file, in file order
@@ -134,7 +153,9 @@ fn env_file_entries(content: &str) -> Vec<(String, String)> {
 /// picker) the same provider settings, so pi lists the same models here as
 /// inside a session.
 pub fn load_env_file() {
-    let Ok(content) = std::fs::read_to_string(crate::paths::env_file()) else { return };
+    let Ok(content) = std::fs::read_to_string(crate::paths::env_file()) else {
+        return;
+    };
     for (k, v) in env_file_entries(&content) {
         if std::env::var_os(&k).is_none() {
             std::env::set_var(k, v);
@@ -178,9 +199,26 @@ pub(crate) mod tests {
         std::fs::write(seed.join("README"), "hi").unwrap();
         sh(&seed, &["add", "."]);
         sh(&seed, &["commit", "-q", "-m", "init"]);
-        sh(tmp, &["clone", "-q", "--bare", seed.to_str().unwrap(), origin.to_str().unwrap()]);
+        sh(
+            tmp,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                seed.to_str().unwrap(),
+                origin.to_str().unwrap(),
+            ],
+        );
         let clone = tmp.join("clone");
-        sh(tmp, &["clone", "-q", origin.to_str().unwrap(), clone.to_str().unwrap()]);
+        sh(
+            tmp,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                clone.to_str().unwrap(),
+            ],
+        );
         clone
     }
 
@@ -197,16 +235,32 @@ pub(crate) mod tests {
     fn env_file_entries_parse() {
         let env = "# c\nexport A=\"1\"\nB='two'\n\nC=\nbad line\nD-E=x\nA=3\n";
         let e = env_file_entries(env);
-        assert_eq!(e, vec![("A".into(), "1".into()), ("B".into(), "two".into()), ("A".into(), "3".into())]);
+        assert_eq!(
+            e,
+            vec![
+                ("A".into(), "1".into()),
+                ("B".into(), "two".into()),
+                ("A".into(), "3".into())
+            ]
+        );
         assert_eq!(env_file_value(env, "A").as_deref(), Some("3"));
     }
 
     #[test]
     fn env_file_lookup() {
         let env = "A=1\nexport ORCHESTRA_WORK_REPO=\"/w/p\"\n# ORCHESTRA_WORK_REPO=/no\n";
-        assert_eq!(env_file_value(env, "ORCHESTRA_WORK_REPO").as_deref(), Some("/w/p"));
-        assert_eq!(env_file_value("ORCHESTRA_WORK_REPO=", "ORCHESTRA_WORK_REPO"), None);
-        assert_eq!(env_file_value("ORCHESTRA_WORK_REPOX=1", "ORCHESTRA_WORK_REPO"), None);
+        assert_eq!(
+            env_file_value(env, "ORCHESTRA_WORK_REPO").as_deref(),
+            Some("/w/p")
+        );
+        assert_eq!(
+            env_file_value("ORCHESTRA_WORK_REPO=", "ORCHESTRA_WORK_REPO"),
+            None
+        );
+        assert_eq!(
+            env_file_value("ORCHESTRA_WORK_REPOX=1", "ORCHESTRA_WORK_REPO"),
+            None
+        );
         let home = crate::paths::home().display().to_string();
         assert_eq!(
             env_file_value("ORCHESTRA_WORK_REPO=$HOME/r", "ORCHESTRA_WORK_REPO"),
@@ -227,7 +281,10 @@ pub(crate) mod tests {
         let sub = clone.join("a/b");
         std::fs::create_dir_all(&sub).unwrap();
         let repo = detect(&sub).unwrap();
-        assert_eq!(repo.root.canonicalize().unwrap(), clone.canonicalize().unwrap());
+        assert_eq!(
+            repo.root.canonicalize().unwrap(),
+            clone.canonicalize().unwrap()
+        );
         assert_eq!(repo.base_ref, "origin/trunk");
         assert_eq!(repo.remote_branch(), Some("trunk"));
     }
@@ -237,9 +294,15 @@ pub(crate) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let clone = clone_fixture(tmp.path());
         let wt = tmp.path().join("wt");
-        sh(&clone, &["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()]);
+        sh(
+            &clone,
+            &["worktree", "add", "-q", "-b", "x", wt.to_str().unwrap()],
+        );
         let repo = detect(&wt).unwrap();
-        assert_eq!(repo.root.canonicalize().unwrap(), clone.canonicalize().unwrap());
+        assert_eq!(
+            repo.root.canonicalize().unwrap(),
+            clone.canonicalize().unwrap()
+        );
     }
 
     #[test]

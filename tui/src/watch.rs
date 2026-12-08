@@ -25,7 +25,10 @@ use crate::task::{self, Role};
 
 /// The watcher's tmux session name.
 pub fn tmux_name() -> String {
-    std::env::var("ORCHESTRA_WATCH_NAME").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "orchestra-watch".into())
+    std::env::var("ORCHESTRA_WATCH_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "orchestra-watch".into())
 }
 
 /// Start the watcher in tmux unless it is running.
@@ -45,7 +48,9 @@ pub fn ensure() {
     if session::tmux_alive(&name) {
         let _ = tmux(&["kill-session", "-t", &name]);
     }
-    let Ok(exe) = std::env::current_exe() else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
     let _ = std::process::Command::new("tmux")
         .args(["new-session", "-d", "-s", &name, "-e"])
         .arg(format!("HOME={}", paths::home().display()))
@@ -72,7 +77,11 @@ pub fn watcher_running(name: &str) -> bool {
 }
 
 fn tmux(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    std::process::Command::new("tmux").args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status()
+    std::process::Command::new("tmux")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -103,7 +112,9 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             // A DB busy past its timeout: try again next tick.
-            Err(e) => log(&format!("could not take the lease ({e}); skipping this tick")),
+            Err(e) => log(&format!(
+                "could not take the lease ({e}); skipping this tick"
+            )),
         }
         if mtime(&exe) != built {
             log("binary changed; re-exec");
@@ -131,7 +142,9 @@ fn agent(s: Option<&Session>) -> Agent {
 }
 
 fn unix_secs(t: SystemTime) -> u64 {
-    t.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    t.duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Sessions with a `deliver` running. A later tick leaves their documents
@@ -139,7 +152,11 @@ fn unix_secs(t: SystemTime) -> u64 {
 static DELIVERING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 fn delivering(name: &str) -> bool {
-    DELIVERING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(name))
+    DELIVERING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(name))
 }
 
 fn set_delivering(name: &str, on: bool) {
@@ -168,12 +185,18 @@ pub fn tick(db: &Db, now: u64) {
         if phases.is_last(&t.phase) {
             continue;
         }
-        let orch = db.orchestrator_of(&t.id).and_then(|id| spawn::find_session(&id));
+        let orch = db
+            .orchestrator_of(&t.id)
+            .and_then(|id| spawn::find_session(&id));
         let dir = paths::task_dir(&t.id);
         for spec in &docs::DOCS {
             let path = dir.join(spec.file);
-            let Some(st) = docs::read_status(&path) else { continue };
-            let Some(changed) = mtime(&path) else { continue };
+            let Some(st) = docs::read_status(&path) else {
+                continue;
+            };
+            let Some(changed) = mtime(&path) else {
+                continue;
+            };
             let row = db.doc_wait(&t.id, spec.key);
             let role = docwatch::waiting_role(&st);
             if role.is_none() && row.is_none() {
@@ -183,13 +206,22 @@ pub fn tick(db: &Db, now: u64) {
                 Some(r) if r != Role::Orchestrator => task::pick_worker(db, &t.id, r),
                 _ => None,
             };
-            let orch_agent = if role.is_some() { agent(orch.as_ref()) } else { Agent::Missing };
+            let orch_agent = if role.is_some() {
+                agent(orch.as_ref())
+            } else {
+                Agent::Missing
+            };
             let waiting = match role {
                 Some(Role::Orchestrator) => orch_agent,
                 Some(_) => agent(worker.as_ref()),
                 None => Agent::Missing,
             };
-            let doc = Doc { file: spec.file, path: &path, status: &st, changed_at: unix_secs(changed) };
+            let doc = Doc {
+                file: spec.file,
+                path: &path,
+                status: &st,
+                changed_at: unix_secs(changed),
+            };
             let short = &t.id[..t.id.len().min(8)];
             match docwatch::decide(&doc, row.as_ref(), waiting, orch_agent, now) {
                 Decision::Nothing => {}
@@ -197,25 +229,48 @@ pub fn tick(db: &Db, now: u64) {
                 Decision::Store(w) => {
                     // Stuck, Ignored and Acked are stored once per line.
                     match w.state {
-                        WaitState::Stuck => log(&format!("{short} {} stuck on the {}", spec.file, w.role.as_str())),
+                        WaitState::Stuck => log(&format!(
+                            "{short} {} stuck on the {}",
+                            spec.file,
+                            w.role.as_str()
+                        )),
                         WaitState::Ignored => log(&format!("{short} {} ignored (old)", spec.file)),
-                        WaitState::Acked => log(&format!("{short} {} acked by the {}", spec.file, w.role.as_str())),
+                        WaitState::Acked => log(&format!(
+                            "{short} {} acked by the {}",
+                            spec.file,
+                            w.role.as_str()
+                        )),
                         _ => {}
                     }
                     let _ = db.set_doc_wait(&t.id, spec.key, &w);
                 }
                 Decision::Send { to, send, row: w } => {
                     let Some(role) = role else { continue };
-                    let target = if to == Role::Orchestrator { orch.as_ref() } else { worker.as_ref() };
-                    let Some(s) = target.map(Session::clone_for_read) else { continue };
+                    let target = if to == Role::Orchestrator {
+                        orch.as_ref()
+                    } else {
+                        worker.as_ref()
+                    };
+                    let Some(s) = target.map(Session::clone_for_read) else {
+                        continue;
+                    };
                     if delivering(&s.name) {
                         continue; // picked up after the running deliver ends
                     }
                     let text = docwatch::text(&send, to, role, &doc);
                     // Recorded before sending, so a slow send is never repeated.
                     let _ = db.set_doc_wait(&t.id, spec.key, &w);
-                    log(&format!("{short} {} {send:?} to {} ({})", spec.file, s.name, to.as_str()));
-                    let p = Pending { task_id: t.id.clone(), doc: spec.key, text };
+                    log(&format!(
+                        "{short} {} {send:?} to {} ({})",
+                        spec.file,
+                        s.name,
+                        to.as_str()
+                    ));
+                    let p = Pending {
+                        task_id: t.id.clone(),
+                        doc: spec.key,
+                        text,
+                    };
                     match sends.iter_mut().find(|(o, _)| o.name == s.name) {
                         Some((_, v)) => v.push(p),
                         None => sends.push((s, vec![p])),
@@ -255,8 +310,13 @@ fn deliver(mut s: Session, pending: Vec<Pending>) {
         let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
         if exited || !session::tmux_alive(&s.name) {
             // Stopped again, so the next try resumes it afresh.
-            let _ = std::process::Command::new("tmux").args(["kill-session", "-t", &s.name]).status();
-            return failed(&pending, &format!("resume failed: agent exited ({})", s.name));
+            let _ = std::process::Command::new("tmux")
+                .args(["kill-session", "-t", &s.name])
+                .status();
+            return failed(
+                &pending,
+                &format!("resume failed: agent exited ({})", s.name),
+            );
         }
     }
     for p in pending {
@@ -264,8 +324,13 @@ fn deliver(mut s: Session, pending: Vec<Pending>) {
             Ok(()) => {}
             // The text is in the input box: count it as delivered, so it
             // is not typed again.
-            Err(e) if e.starts_with("typed into") => log(&format!("sent to {} but not taken: {e}", s.name)),
-            Err(e) => failed(std::slice::from_ref(&p), &format!("could not send to {}: {e}", s.name)),
+            Err(e) if e.starts_with("typed into") => {
+                log(&format!("sent to {} but not taken: {e}", s.name))
+            }
+            Err(e) => failed(
+                std::slice::from_ref(&p),
+                &format!("could not send to {}: {e}", s.name),
+            ),
         }
     }
 }
@@ -277,12 +342,30 @@ fn failed(pending: &[Pending], why: &str) {
     let db = Db::open_default();
     let now = session::unix_now();
     for p in pending {
-        let Some(w) = db.doc_wait(&p.task_id, p.doc) else { continue };
-        let state = if w.state == WaitState::Retry { WaitState::Stuck } else { WaitState::Retry };
+        let Some(w) = db.doc_wait(&p.task_id, p.doc) else {
+            continue;
+        };
+        let state = if w.state == WaitState::Retry {
+            WaitState::Stuck
+        } else {
+            WaitState::Retry
+        };
         if state == WaitState::Stuck {
-            log(&format!("{} {} stuck: could not deliver", &p.task_id[..p.task_id.len().min(8)], p.doc));
+            log(&format!(
+                "{} {} stuck: could not deliver",
+                &p.task_id[..p.task_id.len().min(8)],
+                p.doc
+            ));
         }
-        let _ = db.set_doc_wait(&p.task_id, p.doc, &docwatch::Wait { state, at: now, ..w });
+        let _ = db.set_doc_wait(
+            &p.task_id,
+            p.doc,
+            &docwatch::Wait {
+                state,
+                at: now,
+                ..w
+            },
+        );
     }
 }
 
@@ -296,8 +379,16 @@ fn log(line: &str) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+    {
+        let _ = writeln!(
+            f,
+            "{} {line}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
     }
 }
 

@@ -45,12 +45,17 @@ pub fn file() -> std::path::PathBuf {
 }
 
 pub fn load_from(path: &Path) -> ViewState {
-    std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 /// Write atomically, so a crash mid-write never leaves a broken file.
 pub fn save_to(path: &Path, v: &ViewState) {
-    let Ok(s) = serde_json::to_string_pretty(v) else { return };
+    let Ok(s) = serde_json::to_string_pretty(v) else {
+        return;
+    };
     let tmp = path.with_extension("json.tmp");
     if std::fs::write(&tmp, s).is_ok() {
         let _ = std::fs::rename(&tmp, path);

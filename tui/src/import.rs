@@ -44,7 +44,10 @@ const TAIL_BYTES: u64 = 256 * 1024;
 pub fn scan(under: Option<&Path>) -> Vec<ExternalSession> {
     let mut out = scan_claude(&paths::claude_projects_dir());
     out.extend(scan_codex(&paths::codex_dir()));
-    out.extend(scan_pi(&paths::pi_sessions_dir(), &paths::home().join(".pi").join("agent").join("sessions")));
+    out.extend(scan_pi(
+        &paths::pi_sessions_dir(),
+        &paths::home().join(".pi").join("agent").join("sessions"),
+    ));
     if let Some(root) = under {
         out.retain(|s| Path::new(&s.cwd).starts_with(root));
     }
@@ -76,22 +79,34 @@ fn stamp(p: &Path) -> Option<Stamp> {
 type ReadCache = HashMap<PathBuf, (Stamp, Option<ExternalSession>)>;
 static READ_CACHE: std::sync::Mutex<Option<ReadCache>> = std::sync::Mutex::new(None);
 
-fn cached(path: &Path, read: impl FnOnce(&Path) -> Option<ExternalSession>) -> Option<ExternalSession> {
-    let Some(st) = stamp(path) else { return read(path) };
-    if let Some((s, v)) = READ_CACHE.lock().ok().and_then(|c| c.as_ref()?.get(path).cloned()) {
+fn cached(
+    path: &Path,
+    read: impl FnOnce(&Path) -> Option<ExternalSession>,
+) -> Option<ExternalSession> {
+    let Some(st) = stamp(path) else {
+        return read(path);
+    };
+    if let Some((s, v)) = READ_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.as_ref()?.get(path).cloned())
+    {
         if s == st {
             return v;
         }
     }
     let v = read(path);
     if let Ok(mut c) = READ_CACHE.lock() {
-        c.get_or_insert_with(HashMap::new).insert(path.to_path_buf(), (st, v.clone()));
+        c.get_or_insert_with(HashMap::new)
+            .insert(path.to_path_buf(), (st, v.clone()));
     }
     v
 }
 
 fn head_lines(p: &Path, n: usize) -> Vec<Value> {
-    let Ok(f) = File::open(p) else { return Vec::new() };
+    let Ok(f) = File::open(p) else {
+        return Vec::new();
+    };
     BufReader::new(f)
         .lines()
         .take(n)
@@ -101,7 +116,9 @@ fn head_lines(p: &Path, n: usize) -> Vec<Value> {
 }
 
 fn tail_lines(p: &Path) -> Vec<Value> {
-    let Ok(mut f) = File::open(p) else { return Vec::new() };
+    let Ok(mut f) = File::open(p) else {
+        return Vec::new();
+    };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let start = len.saturating_sub(TAIL_BYTES);
     if f.seek(SeekFrom::Start(start)).is_err() {
@@ -122,7 +139,11 @@ fn tail_lines(p: &Path) -> Vec<Value> {
 
 /// First line of text, trimmed and capped, for list display.
 pub fn one_line(s: &str, max: usize) -> String {
-    let line = s.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = s
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let mut out: String = line.chars().take(max).collect();
     if line.chars().count() > max {
         out.push('…');
@@ -184,9 +205,13 @@ pub fn strip_tagged(s: &str, tag: &str) -> String {
 
 pub fn scan_claude(projects: &Path) -> Vec<ExternalSession> {
     let mut out = Vec::new();
-    let Ok(dirs) = std::fs::read_dir(projects) else { return out };
+    let Ok(dirs) = std::fs::read_dir(projects) else {
+        return out;
+    };
     for dir in dirs.flatten().filter(|d| d.path().is_dir()) {
-        let Ok(files) = std::fs::read_dir(dir.path()) else { continue };
+        let Ok(files) = std::fs::read_dir(dir.path()) else {
+            continue;
+        };
         for f in files.flatten() {
             let path = f.path();
             if path.extension().is_none_or(|e| e != "jsonl") {
@@ -214,7 +239,11 @@ fn read_claude(path: &Path) -> Option<ExternalSession> {
             cwd = e.get("cwd").and_then(Value::as_str).map(str::to_string);
         }
         if branch.is_none() {
-            branch = e.get("gitBranch").and_then(Value::as_str).filter(|b| !b.is_empty() && *b != "HEAD").map(str::to_string);
+            branch = e
+                .get("gitBranch")
+                .and_then(Value::as_str)
+                .filter(|b| !b.is_empty() && *b != "HEAD")
+                .map(str::to_string);
         }
         if first_prompt.is_none()
             && e.get("type").and_then(Value::as_str) == Some("user")
@@ -231,11 +260,22 @@ fn read_claude(path: &Path) -> Option<ExternalSession> {
     // Sessions that entered a worktree are moved into its project folder
     // and record `relocated` entries. Resume from the directory the file
     // is filed under now — the one whose encoded name is the folder name.
-    let folder = path.parent().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().to_string());
-    let encode = |c: &str| c.chars().map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' }).collect::<String>();
+    let folder = path
+        .parent()
+        .and_then(|d| d.file_name())
+        .map(|n| n.to_string_lossy().to_string());
+    let encode = |c: &str| {
+        c.chars()
+            .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+            .collect::<String>()
+    };
     if let (Some(folder), Some(first)) = (&folder, &cwd) {
         if &encode(first) != folder {
-            if let Some(moved) = relocated_cwds(path).into_iter().rev().find(|c| &encode(c) == folder) {
+            if let Some(moved) = relocated_cwds(path)
+                .into_iter()
+                .rev()
+                .find(|c| &encode(c) == folder)
+            {
                 cwd = Some(moved);
             }
         }
@@ -243,9 +283,19 @@ fn read_claude(path: &Path) -> Option<ExternalSession> {
     let (mut custom, mut ai, mut last_prompt) = (None, None, None);
     for e in tail_lines(path) {
         match e.get("type").and_then(Value::as_str) {
-            Some("custom-title") => custom = e.get("customTitle").and_then(Value::as_str).map(str::to_string),
+            Some("custom-title") => {
+                custom = e
+                    .get("customTitle")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }
             Some("ai-title") => ai = e.get("aiTitle").and_then(Value::as_str).map(str::to_string),
-            Some("last-prompt") => last_prompt = e.get("lastPrompt").and_then(Value::as_str).map(str::to_string),
+            Some("last-prompt") => {
+                last_prompt = e
+                    .get("lastPrompt")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }
             _ => {}
         }
     }
@@ -270,7 +320,9 @@ fn relocated_cwds(path: &Path) -> Vec<String> {
     // Transcripts only grow, and some are hundreds of MB: remember how far
     // each was read and what it held, and read only what was added since.
     static SEEN: std::sync::Mutex<Option<RelocatedCache>> = std::sync::Mutex::new(None);
-    let Ok(mut f) = File::open(path) else { return Vec::new() };
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     let cache = seen.get_or_insert_with(HashMap::new);
@@ -283,10 +335,14 @@ fn relocated_cwds(path: &Path) -> Vec<String> {
         let mut reader = BufReader::new(f);
         let mut line = Vec::new();
         // Stop before a partial last line; it is read next time, complete.
-        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) && line.ends_with(b"\n") {
+        while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) && line.ends_with(b"\n")
+        {
             offset += line.len() as u64;
             if line.windows(14).any(|w| w == b"\"relocatedCwd\"") {
-                if let Some(c) = serde_json::from_slice::<Value>(&line).ok().and_then(|v| v.get("relocatedCwd")?.as_str().map(str::to_string)) {
+                if let Some(c) = serde_json::from_slice::<Value>(&line)
+                    .ok()
+                    .and_then(|v| v.get("relocatedCwd")?.as_str().map(str::to_string))
+                {
                     found.push(c);
                 }
             }
@@ -303,7 +359,11 @@ fn relocated_cwds(path: &Path) -> Vec<String> {
 /// (`~/.pi/agent/sessions/<dir>/<file>.jsonl`, id = the file name).
 pub fn scan_pi(orchestra_dir: &Path, pi_dir: &Path) -> Vec<ExternalSession> {
     let mut out = Vec::new();
-    for d in std::fs::read_dir(orchestra_dir).into_iter().flatten().flatten() {
+    for d in std::fs::read_dir(orchestra_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         let dir = d.path();
         let newest = std::fs::read_dir(&dir)
             .into_iter()
@@ -314,7 +374,10 @@ pub fn scan_pi(orchestra_dir: &Path, pi_dir: &Path) -> Vec<ExternalSession> {
             .max_by_key(|p| mtime(p));
         if let Some(p) = newest {
             if let Some(mut s) = cached(&p, read_pi) {
-                s.id = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                s.id = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 out.push(s);
             }
         }
@@ -348,11 +411,18 @@ fn read_pi(path: &Path) -> Option<ExternalSession> {
         }
         let text = match m.get("content")? {
             Value::String(t) => t.clone(),
-            Value::Array(parts) => parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect::<Vec<_>>().join(" "),
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join(" "),
             _ => return None,
         };
         let t = text.trim();
-        (!t.is_empty() && !t.starts_with("[orchestra]") && !t.starts_with("This session is being continued")).then(|| t.to_string())
+        (!t.is_empty()
+            && !t.starts_with("[orchestra]")
+            && !t.starts_with("This session is being continued"))
+        .then(|| t.to_string())
     })?;
     Some(ExternalSession {
         backend: Backend::Pi,
@@ -395,7 +465,9 @@ pub fn scan_codex(codex_home: &Path) -> Vec<ExternalSession> {
 }
 
 fn collect_jsonl(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() && depth > 0 {
@@ -415,12 +487,21 @@ fn read_codex(path: &Path) -> Option<ExternalSession> {
         return None;
     }
     let p = meta.get("payload")?;
-    if p.get("parent_thread_id").is_some_and(|v| !v.is_null()) || p.get("source").is_some_and(Value::is_object) {
+    if p.get("parent_thread_id").is_some_and(|v| !v.is_null())
+        || p.get("source").is_some_and(Value::is_object)
+    {
         return None;
     }
-    let id = p.get("id").or_else(|| p.get("session_id"))?.as_str()?.to_string();
+    let id = p
+        .get("id")
+        .or_else(|| p.get("session_id"))?
+        .as_str()?
+        .to_string();
     let cwd = p.get("cwd")?.as_str()?.to_string();
-    let branch = p.pointer("/git/branch").and_then(Value::as_str).map(str::to_string);
+    let branch = p
+        .pointer("/git/branch")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let first_prompt = head.iter().skip(1).find_map(codex_user_text);
     let title = first_prompt.unwrap_or_default();
     Some(ExternalSession {
@@ -456,7 +537,9 @@ pub fn codex_user_text(entry: &Value) -> Option<String> {
 /// user-role messages made entirely of `<tag>…</tag>` blocks. A real prompt
 /// doesn't both open with a bare tag line and close with a closing tag.
 fn is_injected_block(t: &str) -> bool {
-    let Some(rest) = t.strip_prefix('<') else { return false };
+    let Some(rest) = t.strip_prefix('<') else {
+        return false;
+    };
     let name_len = rest
         .find(|c: char| !(c.is_ascii_lowercase() || c == '_' || c == ' '))
         .unwrap_or(rest.len());
@@ -511,7 +594,10 @@ mod tests {
             ],
         );
         // No real user message → skipped.
-        write(&proj.join("bbb.jsonl"), &[serde_json::json!({"type":"mode","mode":"normal"})]);
+        write(
+            &proj.join("bbb.jsonl"),
+            &[serde_json::json!({"type":"mode","mode":"normal"})],
+        );
         // Subagent transcript in a subdir → not scanned.
         write(
             &proj.join("aaa/subagents/agent-x.jsonl"),
@@ -547,7 +633,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         write(
             &tmp.path().join("-r/ccc.jsonl"),
-            &[serde_json::json!({"type":"user","cwd":"/r","message":{"content":"  \n add tests please "}})],
+            &[
+                serde_json::json!({"type":"user","cwd":"/r","message":{"content":"  \n add tests please "}}),
+            ],
         );
         assert_eq!(scan_claude(tmp.path())[0].title, "add tests please");
     }
@@ -570,8 +658,10 @@ mod tests {
         );
         write(
             &day.join("rollout-b.jsonl"),
-            &[serde_json::json!({"type":"session_meta","payload":{"id":"B","cwd":"/r",
-                "source":{"subagent":{"other":"guardian"}},"parent_thread_id":"A"}})],
+            &[
+                serde_json::json!({"type":"session_meta","payload":{"id":"B","cwd":"/r",
+                "source":{"subagent":{"other":"guardian"}},"parent_thread_id":"A"}}),
+            ],
         );
         write(
             &tmp.path().join("session_index.jsonl"),
@@ -592,7 +682,9 @@ mod tests {
     #[test]
     fn injected_blocks() {
         assert!(is_injected_block("<recommended_plugins>\nx\n</recommended_plugins>\n<environment_context>\n</environment_context>"));
-        assert!(is_injected_block("<permissions instructions>\n</permissions instructions>"));
+        assert!(is_injected_block(
+            "<permissions instructions>\n</permissions instructions>"
+        ));
         assert!(is_injected_block("<environment_context/>"));
         assert!(!is_injected_block("fix <b>this</b>"));
         assert!(!is_injected_block("<div> is rendered wrong\nsee it"));
@@ -605,14 +697,39 @@ mod tests {
         let pi = tmp.path().join("pi");
         let header = serde_json::json!({"type":"session","version":3,"id":"x","cwd":"/r"});
         let user = |t: &str| serde_json::json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":t}]}});
-        write(&orch.join("dir-id-1/a.jsonl"), &[header.clone(), user("This session is being continued from a previous conversation"), user("check the ROI monitor")]);
-        write(&pi.join("--r--/2026_s1.jsonl"), &[header.clone(), user("[orchestra] moved"), user("fix the build")]);
+        write(
+            &orch.join("dir-id-1/a.jsonl"),
+            &[
+                header.clone(),
+                user("This session is being continued from a previous conversation"),
+                user("check the ROI monitor"),
+            ],
+        );
+        write(
+            &pi.join("--r--/2026_s1.jsonl"),
+            &[
+                header.clone(),
+                user("[orchestra] moved"),
+                user("fix the build"),
+            ],
+        );
         write(&pi.join("--r--/empty.jsonl"), &[header]);
         let mut got = scan_pi(&orch, &pi);
         got.sort_by(|a, b| a.id.cmp(&b.id));
-        let ids: Vec<(&str, &str)> = got.iter().map(|s| (s.id.as_str(), s.title.as_str())).collect();
-        assert_eq!(ids, vec![("2026_s1", "fix the build"), ("dir-id-1", "check the ROI monitor")]);
-        assert!(got.iter().all(|s| s.backend == Backend::Pi && s.cwd == "/r"));
+        let ids: Vec<(&str, &str)> = got
+            .iter()
+            .map(|s| (s.id.as_str(), s.title.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                ("2026_s1", "fix the build"),
+                ("dir-id-1", "check the ROI monitor")
+            ]
+        );
+        assert!(got
+            .iter()
+            .all(|s| s.backend == Backend::Pi && s.cwd == "/r"));
     }
 
     #[test]
@@ -626,7 +743,8 @@ mod tests {
     fn tail_handles_large_files() {
         let tmp = tempfile::tempdir().unwrap();
         let p = tmp.path().join("-r/big.jsonl");
-        let mut lines = vec![serde_json::json!({"type":"user","cwd":"/r","message":{"content":"start"}})];
+        let mut lines =
+            vec![serde_json::json!({"type":"user","cwd":"/r","message":{"content":"start"}})];
         let pad = "x".repeat(1000);
         for _ in 0..400 {
             lines.push(serde_json::json!({"type":"assistant","pad":pad}));
@@ -636,4 +754,3 @@ mod tests {
         assert_eq!(scan_claude(tmp.path())[0].title, "Late title");
     }
 }
-

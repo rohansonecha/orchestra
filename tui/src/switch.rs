@@ -34,7 +34,10 @@ impl Target {
             Some((b, m)) => (b, Some(m.trim().to_string()).filter(|m| !m.is_empty())),
             None => (spec, None),
         };
-        Some(Self { backend: Backend::parse(b)?, model: m })
+        Some(Self {
+            backend: Backend::parse(b)?,
+            model: m,
+        })
     }
 
     pub fn label(&self) -> String {
@@ -72,7 +75,8 @@ pub fn native_transcript(sess: &Session) -> Option<PathBuf> {
         Backend::Pi => newest(jsonl_in(&sess.pi_session_dir())),
         Backend::Claude => {
             let id = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
-            let direct = history::claude_project_dir(&sess.worktree_path).join(format!("{id}.jsonl"));
+            let direct =
+                history::claude_project_dir(&sess.worktree_path).join(format!("{id}.jsonl"));
             if direct.exists() {
                 return Some(direct);
             }
@@ -86,7 +90,9 @@ pub fn native_transcript(sess: &Session) -> Option<PathBuf> {
             let mut files = Vec::new();
             codex_rollouts(&paths::codex_dir().join("sessions"), 4, &mut files);
             match &sess.external_id {
-                Some(id) => files.into_iter().find(|p| p.to_string_lossy().contains(id.as_str())),
+                Some(id) => files
+                    .into_iter()
+                    .find(|p| p.to_string_lossy().contains(id.as_str())),
                 None => discover_codex_thread(&sess.worktree_path, sess.created_at).map(|(_, p)| p),
             }
         }
@@ -113,14 +119,21 @@ pub fn discover_codex_thread(cwd: &str, created_at: u64) -> Option<(String, Path
     discover_codex_thread_in(&paths::codex_dir(), cwd, created_at)
 }
 
-fn discover_codex_thread_in(codex_home: &Path, cwd: &str, created_at: u64) -> Option<(String, PathBuf)> {
+fn discover_codex_thread_in(
+    codex_home: &Path,
+    cwd: &str,
+    created_at: u64,
+) -> Option<(String, PathBuf)> {
     let mut files = Vec::new();
     codex_rollouts(&codex_home.join("sessions"), 4, &mut files);
     files
         .into_iter()
         .filter_map(|p| {
             use std::io::BufRead;
-            let line = std::io::BufReader::new(std::fs::File::open(&p).ok()?).lines().next()?.ok()?;
+            let line = std::io::BufReader::new(std::fs::File::open(&p).ok()?)
+                .lines()
+                .next()?
+                .ok()?;
             let v: serde_json::Value = serde_json::from_str(&line).ok()?;
             let m = v.get("payload")?;
             if m.get("cwd")?.as_str()? != cwd
@@ -129,7 +142,9 @@ fn discover_codex_thread_in(codex_home: &Path, cwd: &str, created_at: u64) -> Op
             {
                 return None;
             }
-            let ts = chrono::DateTime::parse_from_rfc3339(m.get("timestamp")?.as_str()?).ok()?.timestamp();
+            let ts = chrono::DateTime::parse_from_rfc3339(m.get("timestamp")?.as_str()?)
+                .ok()?
+                .timestamp();
             // A little slack: the session's clock starts just before codex.
             let id = m.get("id")?.as_str()?.to_string();
             (ts + 5 >= created_at as i64).then_some((ts, id, p))
@@ -172,11 +187,17 @@ fn pi_context_window(model: &str) -> Option<usize> {
         .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let (provider, id) = model.split_once('/')?;
     text.lines().find_map(|l| {
         let cols: Vec<&str> = l.split_whitespace().collect();
-        (cols.len() > 2 && cols[0] == provider && cols[1] == id).then(|| parse_tokens(cols[2])).flatten()
+        (cols.len() > 2 && cols[0] == provider && cols[1] == id)
+            .then(|| parse_tokens(cols[2]))
+            .flatten()
     })
 }
 
@@ -218,8 +239,15 @@ pub fn conversation_for_human(sess: &Session) -> std::io::Result<Vec<Msg>> {
 fn conversation_for(sess: &Session, reader: Reader) -> std::io::Result<Vec<Msg>> {
     let mut segs = sess.segments.clone();
     match (native_transcript(sess), segs.last_mut()) {
-        (Some(p), Some(last)) if last.backend == sess.backend => last.path = p.to_string_lossy().to_string(),
-        (Some(p), None) => segs.push(Segment { backend: sess.backend, model: None, path: p.to_string_lossy().to_string(), seed: 0 }),
+        (Some(p), Some(last)) if last.backend == sess.backend => {
+            last.path = p.to_string_lossy().to_string()
+        }
+        (Some(p), None) => segs.push(Segment {
+            backend: sess.backend,
+            model: None,
+            path: p.to_string_lossy().to_string(),
+            seed: 0,
+        }),
         _ => {}
     }
     gather(&segs, reader)
@@ -242,7 +270,11 @@ pub fn branch_conversation(src: &Session, dst: &mut Session) -> Result<usize, St
 }
 
 /// Fork a single transcript file at `native` into `dst` on the same agent.
-pub fn branch_from_path(backend: Backend, native: &Path, dst: &mut Session) -> Result<usize, String> {
+pub fn branch_from_path(
+    backend: Backend,
+    native: &Path,
+    dst: &mut Session,
+) -> Result<usize, String> {
     dst.origin = Origin::Resumed;
     match backend {
         Backend::Pi => {
@@ -261,10 +293,17 @@ pub fn branch_from_path(backend: Backend, native: &Path, dst: &mut Session) -> R
             Ok(history::line_count(&file))
         }
         Backend::Codex => {
-            let seg = Segment { backend: Backend::Codex, model: None, path: native.to_string_lossy().to_string(), seed: 0 };
-            let msgs = history::normalize(gather(&[seg], Reader::Agent).map_err(|e| e.to_string())?);
+            let seg = Segment {
+                backend: Backend::Codex,
+                model: None,
+                path: native.to_string_lossy().to_string(),
+                seed: 0,
+            };
+            let msgs =
+                history::normalize(gather(&[seg], Reader::Agent).map_err(|e| e.to_string())?);
             let n = msgs.len();
-            let (id, _) = history::write_codex(&msgs, &dst.worktree_path).map_err(|e| e.to_string())?;
+            let (id, _) =
+                history::write_codex(&msgs, &dst.worktree_path).map_err(|e| e.to_string())?;
             dst.external_id = Some(id);
             Ok(n)
         }
@@ -274,7 +313,11 @@ pub fn branch_from_path(backend: Backend, native: &Path, dst: &mut Session) -> R
 /// Switch `sess` (state only — the caller restarts its tmux session).
 /// Returns a one-line summary for the status bar.
 pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
-    let from = Target { backend: sess.backend, model: sess.model.clone() }.label();
+    let from = Target {
+        backend: sess.backend,
+        model: sess.model.clone(),
+    }
+    .label();
 
     // Same agent: just a model change on the agent's own transcript.
     if target.backend == sess.backend {
@@ -290,7 +333,10 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             }
         }
         sess.model = target.model.clone();
-        return Ok(format!("{from} → {}: same conversation, new model", target.label()));
+        return Ok(format!(
+            "{from} → {}: same conversation, new model",
+            target.label()
+        ));
     }
 
     let current = native_transcript(sess);
@@ -345,12 +391,18 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
                 }
                 None => None,
             };
-            history::append_pi(&part, &msgs, &cwd, parent, target.model.as_deref()).map_err(|e| e.to_string())?;
+            history::append_pi(&part, &msgs, &cwd, parent, target.model.as_deref())
+                .map_err(|e| e.to_string())?;
             std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
             let seed = history::pi_entry_count(&file);
             sess.origin = Origin::Resumed;
             sess.external_id = None;
-            Segment { backend: Backend::Pi, model: target.model.clone(), path: file.to_string_lossy().to_string(), seed }
+            Segment {
+                backend: Backend::Pi,
+                model: target.model.clone(),
+                path: file.to_string_lossy().to_string(),
+                seed,
+            }
         }
         Backend::Claude => {
             let id = uuid::Uuid::new_v4().to_string();
@@ -358,18 +410,31 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             let part = history::part_path(&file);
             let parent = match &base {
                 Some(b) => {
-                    history::fork_claude(Path::new(&b.path), &part, &id).map_err(|e| e.to_string())?;
+                    history::fork_claude(Path::new(&b.path), &part, &id)
+                        .map_err(|e| e.to_string())?;
                     history::claude_leaf(&part)
                 }
                 None => None,
             };
-            history::append_claude(&part, &history::claude_ready(msgs), &cwd, &id, parent, target.model.as_deref())
-                .map_err(|e| e.to_string())?;
+            history::append_claude(
+                &part,
+                &history::claude_ready(msgs),
+                &cwd,
+                &id,
+                parent,
+                target.model.as_deref(),
+            )
+            .map_err(|e| e.to_string())?;
             std::fs::rename(&part, &file).map_err(|e| e.to_string())?;
             let seed = history::line_count(&file);
             sess.origin = Origin::Resumed;
             sess.external_id = Some(id);
-            Segment { backend: Backend::Claude, model: target.model.clone(), path: file.to_string_lossy().to_string(), seed }
+            Segment {
+                backend: Backend::Claude,
+                model: target.model.clone(),
+                path: file.to_string_lossy().to_string(),
+                seed,
+            }
         }
         Backend::Codex => {
             // Codex rollouts are rewritten in full each time (their
@@ -386,14 +451,26 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             let seed = history::line_count(&file);
             sess.origin = Origin::Resumed;
             sess.external_id = Some(id);
-            Segment { backend: Backend::Codex, model: target.model.clone(), path: file.to_string_lossy().to_string(), seed }
+            Segment {
+                backend: Backend::Codex,
+                model: target.model.clone(),
+                path: file.to_string_lossy().to_string(),
+                seed,
+            }
         }
     };
-    let how = if base.is_some() { "its own earlier transcript + new turns" } else { "converted history" };
+    let how = if base.is_some() {
+        "its own earlier transcript + new turns"
+    } else {
+        "converted history"
+    };
     sess.segments.push(new_seg);
     sess.backend = target.backend;
     sess.model = target.model.clone();
-    Ok(format!("{from} → {}: {n_msgs} messages ({how})", target.label()))
+    Ok(format!(
+        "{from} → {}: {n_msgs} messages ({how})",
+        target.label()
+    ))
 }
 
 #[cfg(test)]
@@ -402,12 +479,24 @@ mod tests {
 
     #[test]
     fn parses_targets() {
-        assert_eq!(Target::parse("claude"), Some(Target { backend: Backend::Claude, model: None }));
+        assert_eq!(
+            Target::parse("claude"),
+            Some(Target {
+                backend: Backend::Claude,
+                model: None
+            })
+        );
         assert_eq!(
             Target::parse("pi:openrouter/qwen/qwen3"),
-            Some(Target { backend: Backend::Pi, model: Some("openrouter/qwen/qwen3".into()) })
+            Some(Target {
+                backend: Backend::Pi,
+                model: Some("openrouter/qwen/qwen3".into())
+            })
         );
-        assert_eq!(Target::parse("codex: gpt-6 ").unwrap().model.as_deref(), Some("gpt-6"));
+        assert_eq!(
+            Target::parse("codex: gpt-6 ").unwrap().model.as_deref(),
+            Some("gpt-6")
+        );
         assert_eq!(Target::parse("vim"), None);
     }
 
@@ -421,9 +510,18 @@ mod tests {
             if sub {
                 p["parent_thread_id"] = serde_json::json!("x");
             }
-            std::fs::write(day.join(format!("rollout-{id}.jsonl")), format!("{}\n", serde_json::json!({"type":"session_meta","payload":p}))).unwrap();
+            std::fs::write(
+                day.join(format!("rollout-{id}.jsonl")),
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type":"session_meta","payload":p})
+                ),
+            )
+            .unwrap();
         };
-        let created = chrono::DateTime::parse_from_rfc3339("2026-09-29T17:00:00Z").unwrap().timestamp() as u64;
+        let created = chrono::DateTime::parse_from_rfc3339("2026-09-29T17:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
         meta("older", "/home/u", "2026-09-29T16:00:00Z", false); // before the session
         meta("mine", "/home/u", "2026-09-29T17:00:02Z", false);
         meta("later", "/home/u", "2026-09-29T17:30:00Z", false); // another session in ~

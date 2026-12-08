@@ -30,8 +30,16 @@ fn log(line: &str) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
-        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+    {
+        let _ = writeln!(
+            f,
+            "{} {line}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
     }
 }
 
@@ -47,8 +55,17 @@ fn short(task_id: &str) -> &str {
 /// `waiting_for: implementer`; blocked and draft lines wait on no worker). The
 /// orchestrator is never finished; an unknown phase or a role without a
 /// phase is not finished.
-pub fn worker_finished(phases: &Phases, role: Role, task_phase: &str, doc_state: Option<&str>, waited_for: bool) -> bool {
-    let (Some(task_at), Some(role_at)) = (phases.index(task_phase), phases.of_role(role).and_then(|p| phases.index(&p.key))) else {
+pub fn worker_finished(
+    phases: &Phases,
+    role: Role,
+    task_phase: &str,
+    doc_state: Option<&str>,
+    waited_for: bool,
+) -> bool {
+    let (Some(task_at), Some(role_at)) = (
+        phases.index(task_phase),
+        phases.of_role(role).and_then(|p| phases.index(&p.key)),
+    ) else {
         return false;
     };
     role != Role::Orchestrator && !waited_for && task_at > role_at && doc_state == Some("done")
@@ -76,7 +93,13 @@ pub fn role_waited_on(dir: &std::path::Path, role: Role) -> bool {
 /// `worker_finished` for a task member, reading its documents.
 pub fn member_finished(phases: &Phases, task: &TaskRecord, role: Role) -> bool {
     let st = docs::read_status(&docs::path(&task.id, role.doc()));
-    worker_finished(phases, role, &task.phase, st.as_ref().map(|s| s.state.as_str()), waited_for(&task.id, role))
+    worker_finished(
+        phases,
+        role,
+        &task.phase,
+        st.as_ref().map(|s| s.state.as_str()),
+        waited_for(&task.id, role),
+    )
 }
 
 /// What is known about a session when deciding whether orchestra may stop it.
@@ -111,7 +134,9 @@ pub fn stop_member(sess: &mut Session, why: &str) {
 /// had its notice and gone idle. Returns the names stopped.
 pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let mut stopped = Vec::new();
-    let Some(task) = db.task(task_id) else { return stopped };
+    let Some(task) = db.task(task_id) else {
+        return stopped;
+    };
     let s = short(task_id);
     let phases = db.phases();
     let done = phases.is_last(to);
@@ -119,7 +144,9 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
         if m.role == Role::Orchestrator || (!done && !member_finished(&phases, &task, m.role)) {
             continue;
         }
-        let Some(mut sess) = spawn::find_session(&m.session_id) else { continue };
+        let Some(mut sess) = spawn::find_session(&m.session_id) else {
+            continue;
+        };
         if !session::tmux_alive(&sess.name) || pane_state(&sess.name) != PaneState::Idle {
             continue;
         }
@@ -194,8 +221,15 @@ pub fn plan_tidy(tasks: &[TidyTask], now: u64) -> TidyPlan {
     let mut plan = TidyPlan::default();
     for t in tasks.iter().filter(|t| !t.done) {
         for m in &t.members {
-            let recent = m.last_write.is_some_and(|w| now.saturating_sub(w) < RECENT_WRITE_SECS);
-            if m.role != Role::Orchestrator && m.live && m.finished && session_may_stop(m.stop) && !recent {
+            let recent = m
+                .last_write
+                .is_some_and(|w| now.saturating_sub(w) < RECENT_WRITE_SECS);
+            if m.role != Role::Orchestrator
+                && m.live
+                && m.finished
+                && session_may_stop(m.stop)
+                && !recent
+            {
                 plan.stop.push(m.session_id.clone());
             }
         }
@@ -205,7 +239,8 @@ pub fn plan_tidy(tasks: &[TidyTask], now: u64) -> TidyPlan {
         .find(|t| {
             t.done
                 && t.orchestrator.is_none_or(session_may_stop)
-                && t.done_at.is_some_and(|d| now.saturating_sub(d) >= DONE_GRACE_SECS)
+                && t.done_at
+                    .is_some_and(|d| now.saturating_sub(d) >= DONE_GRACE_SECS)
                 && needs_cleaning(t.cleanup.as_ref(), now)
         })
         .map(|t| t.id.clone());
@@ -238,16 +273,23 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
     for m in db.members_of(task_id) {
-        let Some(mut sess) = find(&m.session_id) else { continue };
+        let Some(mut sess) = find(&m.session_id) else {
+            continue;
+        };
         if session::tmux_alive(&sess.name) {
             stop_member(&mut sess, &format!("task {s} is done"));
             r.stopped.push(sess.name.clone());
         }
-        let Some((repo_root, wt, branch)) = sess.owned_worktree() else { continue };
+        let Some((repo_root, wt, branch)) = sess.owned_worktree() else {
+            continue;
+        };
         if !wt.exists() {
             continue;
         }
-        let base = sess.base_ref.clone().unwrap_or_else(|| "origin/main".into());
+        let base = sess
+            .base_ref
+            .clone()
+            .unwrap_or_else(|| "origin/main".into());
         if !fetched.contains(&(repo_root.clone(), base.clone())) {
             let _ = worktree::fetch_base(&repo_root, &base, std::time::Duration::from_secs(20));
             fetched.push((repo_root.clone(), base.clone()));
@@ -282,7 +324,12 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         }
     }
     let _ = db.record_cleanup(task_id, &kept);
-    log(&format!("task {s} cleaned: {} stopped, {} removed, {} kept", r.stopped.len(), r.removed.len(), r.kept.len()));
+    log(&format!(
+        "task {s} cleaned: {} stopped, {} removed, {} kept",
+        r.stopped.len(),
+        r.removed.len(),
+        r.kept.len()
+    ));
     r
 }
 
@@ -295,8 +342,20 @@ mod tests {
     fn worker_finished_rule() {
         let cases = [
             (Role::Implementer, "testing", Some("done"), false, true),
-            (Role::Implementer, "implementation", Some("done"), false, false),
-            (Role::Implementer, "review", Some("in_progress"), false, false),
+            (
+                Role::Implementer,
+                "implementation",
+                Some("done"),
+                false,
+                false,
+            ),
+            (
+                Role::Implementer,
+                "review",
+                Some("in_progress"),
+                false,
+                false,
+            ),
             (Role::Orchestrator, "done", Some("done"), false, false),
             (Role::Tester, "review", None, false, false),
             (Role::Implementer, "bogus", Some("done"), false, false),
@@ -305,7 +364,11 @@ mod tests {
         ];
         let seed = Phases::seed();
         for (role, phase, state, waited, want) in cases {
-            assert_eq!(worker_finished(&seed, role, phase, state, waited), want, "{role:?} {phase} {state:?} {waited}");
+            assert_eq!(
+                worker_finished(&seed, role, phase, state, waited),
+                want,
+                "{role:?} {phase} {state:?} {waited}"
+            );
         }
     }
 
@@ -313,48 +376,107 @@ mod tests {
     fn waited_for_reads_every_document() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::write(dir.join("impl-plan.md"), "> status: done; waiting_for: orchestrator; round: 1\n").unwrap();
-        std::fs::write(dir.join("review.md"), "> status: ready; waiting_for: implementer; round: 1\n").unwrap();
+        std::fs::write(
+            dir.join("impl-plan.md"),
+            "> status: done; waiting_for: orchestrator; round: 1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("review.md"),
+            "> status: ready; waiting_for: implementer; round: 1\n",
+        )
+        .unwrap();
         assert!(waited_for_in(dir, Role::Implementer));
         assert!(!waited_for_in(dir, Role::Tester));
     }
 
     fn idle() -> StopFacts {
-        StopFacts { pane: PaneState::Idle, attached: false, looping: false, waited_on: false }
+        StopFacts {
+            pane: PaneState::Idle,
+            attached: false,
+            looping: false,
+            waited_on: false,
+        }
     }
 
     #[test]
     fn may_stop_only_idle_unattached_local() {
         assert!(session_may_stop(idle()));
-        assert!(!session_may_stop(StopFacts { pane: PaneState::Waiting, ..idle() }));
-        assert!(!session_may_stop(StopFacts { pane: PaneState::Working, ..idle() }));
-        assert!(!session_may_stop(StopFacts { attached: true, ..idle() }));
-        assert!(!session_may_stop(StopFacts { looping: true, ..idle() }));
-        assert!(!session_may_stop(StopFacts { waited_on: true, ..idle() }));
+        assert!(!session_may_stop(StopFacts {
+            pane: PaneState::Waiting,
+            ..idle()
+        }));
+        assert!(!session_may_stop(StopFacts {
+            pane: PaneState::Working,
+            ..idle()
+        }));
+        assert!(!session_may_stop(StopFacts {
+            attached: true,
+            ..idle()
+        }));
+        assert!(!session_may_stop(StopFacts {
+            looping: true,
+            ..idle()
+        }));
+        assert!(!session_may_stop(StopFacts {
+            waited_on: true,
+            ..idle()
+        }));
     }
 
     #[test]
     fn role_waited_on_reads_blocked_and_skips_draft() {
         let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("plan.md"), "> status: draft; waiting_for: orchestrator; round: 0\n").unwrap();
-        assert!(!role_waited_on(d.path(), Role::Orchestrator), "a draft waits on nobody");
-        std::fs::write(d.path().join("test-plan.md"), "> status: blocked; waiting_for: tester; round: 1\n").unwrap();
-        assert!(role_waited_on(d.path(), Role::Orchestrator), "blocked waits on the orchestrator");
+        std::fs::write(
+            d.path().join("plan.md"),
+            "> status: draft; waiting_for: orchestrator; round: 0\n",
+        )
+        .unwrap();
+        assert!(
+            !role_waited_on(d.path(), Role::Orchestrator),
+            "a draft waits on nobody"
+        );
+        std::fs::write(
+            d.path().join("test-plan.md"),
+            "> status: blocked; waiting_for: tester; round: 1\n",
+        )
+        .unwrap();
+        assert!(
+            role_waited_on(d.path(), Role::Orchestrator),
+            "blocked waits on the orchestrator"
+        );
         assert!(!role_waited_on(d.path(), Role::Tester));
     }
 
     const NOW: u64 = 1_000_000;
 
     fn worker(id: &str) -> TidyMember {
-        TidyMember { session_id: id.into(), role: Role::Implementer, live: true, stop: idle(), finished: true, last_write: Some(NOW - 600) }
+        TidyMember {
+            session_id: id.into(),
+            role: Role::Implementer,
+            live: true,
+            stop: idle(),
+            finished: true,
+            last_write: Some(NOW - 600),
+        }
     }
 
     fn task(id: &str, done: bool) -> TidyTask {
-        TidyTask { id: id.into(), done, done_at: None, cleanup: None, orchestrator: None, members: Vec::new() }
+        TidyTask {
+            id: id.into(),
+            done,
+            done_at: None,
+            cleanup: None,
+            orchestrator: None,
+            members: Vec::new(),
+        }
     }
 
     fn done_task(id: &str, since: u64) -> TidyTask {
-        TidyTask { done_at: Some(NOW - since), ..task(id, true) }
+        TidyTask {
+            done_at: Some(NOW - since),
+            ..task(id, true)
+        }
     }
 
     #[test]
@@ -362,12 +484,36 @@ mod tests {
         let mut t = task("t", false);
         t.members = vec![
             worker("stop"),
-            TidyMember { stop: StopFacts { pane: PaneState::Waiting, ..idle() }, ..worker("waiting") },
-            TidyMember { stop: StopFacts { attached: true, ..idle() }, ..worker("attached") },
-            TidyMember { finished: false, ..worker("waited-for") },
-            TidyMember { last_write: Some(NOW - 30), ..worker("recent") },
-            TidyMember { live: false, ..worker("stopped") },
-            TidyMember { role: Role::Orchestrator, ..worker("orch") },
+            TidyMember {
+                stop: StopFacts {
+                    pane: PaneState::Waiting,
+                    ..idle()
+                },
+                ..worker("waiting")
+            },
+            TidyMember {
+                stop: StopFacts {
+                    attached: true,
+                    ..idle()
+                },
+                ..worker("attached")
+            },
+            TidyMember {
+                finished: false,
+                ..worker("waited-for")
+            },
+            TidyMember {
+                last_write: Some(NOW - 30),
+                ..worker("recent")
+            },
+            TidyMember {
+                live: false,
+                ..worker("stopped")
+            },
+            TidyMember {
+                role: Role::Orchestrator,
+                ..worker("orch")
+            },
         ];
         assert_eq!(plan_tidy(&[t], NOW).stop, vec!["stop".to_string()]);
     }
@@ -377,18 +523,36 @@ mod tests {
         // R1: just moved to Done → wait for the notice.
         assert_eq!(plan_tidy(&[done_task("t", 30)], NOW).clean, None);
         // Busy orchestrator → wait.
-        let with = |f: StopFacts| TidyTask { orchestrator: Some(f), ..done_task("t", 600) };
+        let with = |f: StopFacts| TidyTask {
+            orchestrator: Some(f),
+            ..done_task("t", 600)
+        };
         for busy in [
-            StopFacts { pane: PaneState::Working, ..idle() },
-            StopFacts { pane: PaneState::Waiting, ..idle() },
+            StopFacts {
+                pane: PaneState::Working,
+                ..idle()
+            },
+            StopFacts {
+                pane: PaneState::Waiting,
+                ..idle()
+            },
             // R7: Rohan has it open, or it has a /loop.
-            StopFacts { attached: true, ..idle() },
-            StopFacts { looping: true, ..idle() },
+            StopFacts {
+                attached: true,
+                ..idle()
+            },
+            StopFacts {
+                looping: true,
+                ..idle()
+            },
         ] {
             assert_eq!(plan_tidy(&[with(busy)], NOW).clean, None, "{busy:?}");
         }
         assert_eq!(plan_tidy(&[with(idle())], NOW).clean.as_deref(), Some("t"));
-        assert_eq!(plan_tidy(&[done_task("t", 600)], NOW).clean.as_deref(), Some("t"));
+        assert_eq!(
+            plan_tidy(&[done_task("t", 600)], NOW).clean.as_deref(),
+            Some("t")
+        );
         // At most one per tick.
         let plan = plan_tidy(&[done_task("a", 600), done_task("b", 600)], NOW);
         assert_eq!(plan.clean.as_deref(), Some("a"));
@@ -398,13 +562,29 @@ mod tests {
 
     #[test]
     fn tidy_retries_kept_worktrees_hourly() {
-        let row = |age: u64, kept: &str| Some(CleanupRow { checked_at: NOW - age, kept: kept.into() });
-        let with = |c| TidyTask { cleanup: c, ..done_task("t", 7200) };
+        let row = |age: u64, kept: &str| {
+            Some(CleanupRow {
+                checked_at: NOW - age,
+                kept: kept.into(),
+            })
+        };
+        let with = |c| TidyTask {
+            cleanup: c,
+            ..done_task("t", 7200)
+        };
         // Cleaned with nothing kept: never again.
         assert_eq!(plan_tidy(&[with(row(7200, ""))], NOW).clean, None);
         // Kept something: retried only after an hour.
-        assert_eq!(plan_tidy(&[with(row(600, "wt (b): not merged"))], NOW).clean, None);
-        assert_eq!(plan_tidy(&[with(row(3700, "wt (b): not merged"))], NOW).clean.as_deref(), Some("t"));
+        assert_eq!(
+            plan_tidy(&[with(row(600, "wt (b): not merged"))], NOW).clean,
+            None
+        );
+        assert_eq!(
+            plan_tidy(&[with(row(3700, "wt (b): not merged"))], NOW)
+                .clean
+                .as_deref(),
+            Some("t")
+        );
         // R4: reopening clears the row, so it is cleaned again.
         assert_eq!(plan_tidy(&[with(None)], NOW).clean.as_deref(), Some("t"));
     }
@@ -412,8 +592,17 @@ mod tests {
     #[test]
     fn cleanup_done_records_once() {
         let mut db = Db::open_in_memory().unwrap();
-        let t = db.create_task("cleanup-test-orch-x1", "default", IngestKind::Feature, "done", None).unwrap();
-        db.add_member(&t.id, "cleanup-test-impl-x1", Role::Implementer).unwrap();
+        let t = db
+            .create_task(
+                "cleanup-test-orch-x1",
+                "default",
+                IngestKind::Feature,
+                "done",
+                None,
+            )
+            .unwrap();
+        db.add_member(&t.id, "cleanup-test-impl-x1", Role::Implementer)
+            .unwrap();
         assert_eq!(db.cleanup_row(&t.id), None);
         assert_eq!(cleanup_with(&db, &t.id, |_| None), Report::default());
         assert_eq!(db.cleanup_row(&t.id).unwrap().kept, "");
@@ -426,7 +615,18 @@ mod tests {
         let clone = clone_fixture(tmp.path());
         let wt = |name: &str| {
             let p = tmp.path().join(name);
-            sh(&clone, &["worktree", "add", "-q", "-b", &format!("b-{name}"), p.to_str().unwrap(), "trunk"]);
+            sh(
+                &clone,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("b-{name}"),
+                    p.to_str().unwrap(),
+                    "trunk",
+                ],
+            );
             p
         };
         let (dirty, unmerged, merged) = (wt("dirty"), wt("unmerged"), wt("merged"));
@@ -436,14 +636,38 @@ mod tests {
         sh(&unmerged, &["commit", "-q", "-m", "f"]);
 
         let mut db = Db::open_in_memory().unwrap();
-        let t = db.create_task("cleanup-fixture-orch-x1", "default", IngestKind::Feature, "done", None).unwrap();
-        let wts = [("dirty", &dirty), ("unmerged", &unmerged), ("merged", &merged)];
+        let t = db
+            .create_task(
+                "cleanup-fixture-orch-x1",
+                "default",
+                IngestKind::Feature,
+                "done",
+                None,
+            )
+            .unwrap();
+        let wts = [
+            ("dirty", &dirty),
+            ("unmerged", &unmerged),
+            ("merged", &merged),
+        ];
         for (name, _) in wts {
-            db.add_member(&t.id, &format!("cleanup-fixture-{name}-x1"), Role::Implementer).unwrap();
+            db.add_member(
+                &t.id,
+                &format!("cleanup-fixture-{name}-x1"),
+                Role::Implementer,
+            )
+            .unwrap();
         }
         let r = cleanup_with(&db, &t.id, |id| {
-            let (name, path) = wts.iter().find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
-            let mut s = Session::new(id.into(), String::new(), path.to_string_lossy().into(), crate::session::Backend::Pi);
+            let (name, path) = wts
+                .iter()
+                .find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
+            let mut s = Session::new(
+                id.into(),
+                String::new(),
+                path.to_string_lossy().into(),
+                crate::session::Backend::Pi,
+            );
             s.id = id.into();
             s.repo_root = Some(clone.to_string_lossy().into());
             s.branch = Some(format!("b-{name}"));
@@ -453,8 +677,20 @@ mod tests {
         assert!(r.stopped.is_empty());
         assert_eq!(r.removed, vec![format!("{} (b-merged)", merged.display())]);
         assert_eq!(r.kept.len(), 2, "{:?}", r.kept);
-        assert!(r.kept.iter().any(|k| k.contains("(b-dirty): uncommitted changes")), "{:?}", r.kept);
-        assert!(r.kept.iter().any(|k| k.contains("(b-unmerged): not merged into origin/trunk")), "{:?}", r.kept);
+        assert!(
+            r.kept
+                .iter()
+                .any(|k| k.contains("(b-dirty): uncommitted changes")),
+            "{:?}",
+            r.kept
+        );
+        assert!(
+            r.kept
+                .iter()
+                .any(|k| k.contains("(b-unmerged): not merged into origin/trunk")),
+            "{:?}",
+            r.kept
+        );
         assert!(dirty.exists() && unmerged.exists() && !merged.exists());
         assert_eq!(db.cleanup_row(&t.id).unwrap().kept, r.kept.join("\n"));
     }

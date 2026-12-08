@@ -5,9 +5,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::AtomicU8;
 use std::sync::Arc;
-use std::process::Command;
 use std::time::{Instant, SystemTime};
 
 use ratatui::widgets::ListState;
@@ -18,25 +18,26 @@ use crate::command;
 use crate::commands;
 use crate::config::{self, Config};
 use crate::db::{Db, Member, TaskRecord};
-use crate::task::{self, Caller, Role};
 use crate::history;
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
 use crate::keys::attach_to_session;
 use crate::paths;
+use crate::phases::{self, Phases, ORCHESTRATE_KEY};
 use crate::rename;
 use crate::repo::{self, Repo};
-use crate::phases::{self, Phases, ORCHESTRATE_KEY};
 use crate::session::{self, Backend, Origin, Session, SessionState};
 use crate::spawn;
 use crate::switch;
+use crate::task::{self, Caller, Role};
 use crate::worktree;
 
 /// How long a delivered reply stays drawn while the transcript catches up.
 const DELIVERED_ECHO: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Shown when the document viewer is asked for on a task with none yet.
-const NO_DOCS_YET: &str = "This task has no documents yet: plan.md and test-plan.md are written in Plan";
+const NO_DOCS_YET: &str =
+    "This task has no documents yet: plan.md and test-plan.md are written in Plan";
 
 /// What a task's panel shows: the chat of one of its agents, and, when
 /// open, the document viewer on one of its documents.
@@ -195,7 +196,9 @@ impl Picker {
         let f = self.filter.to_lowercase();
         self.options
             .iter()
-            .filter(|o| f.is_empty() || format!("{} {}", o.name, o.desc).to_lowercase().contains(&f))
+            .filter(|o| {
+                f.is_empty() || format!("{} {}", o.name, o.desc).to_lowercase().contains(&f)
+            })
             .collect()
     }
 }
@@ -205,9 +208,16 @@ pub(crate) enum Overlay {
     Help,
     Picker(Picker),
     /// A /btw answer or /recap.
-    Text { title: String, subtitle: String, body: String },
+    Text {
+        title: String,
+        subtitle: String,
+        body: String,
+    },
     /// /bug draft waiting for Enter to file it.
-    Bug { title: String, body: String },
+    Bug {
+        title: String,
+        body: String,
+    },
 }
 
 /// A finished switch or fork, from its worker thread. Converting a long
@@ -268,7 +278,12 @@ pub(crate) enum InputMode {
 
 /// A finished async preview load: session id, transcript path, transcript
 /// mtime, rendered lines.
-pub(crate) type PreviewLoad = (String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>);
+pub(crate) type PreviewLoad = (
+    String,
+    Option<PathBuf>,
+    Option<SystemTime>,
+    Vec<PreviewLine>,
+);
 
 pub(crate) struct App {
     pub(crate) sessions: Vec<Session>,
@@ -440,7 +455,11 @@ impl App {
         };
         app.rescan_import();
         // Start on the first session rather than a group heading.
-        app.sel = app.rows().iter().position(|r| !matches!(r, RowRef::Group(_))).unwrap_or(0);
+        app.sel = app
+            .rows()
+            .iter()
+            .position(|r| !matches!(r, RowRef::Group(_)))
+            .unwrap_or(0);
         agent_view::set_light(app.config.light());
         if !app.sessions.is_empty() {
             app.list_state.select(Some(0));
@@ -468,7 +487,11 @@ impl App {
         let (pulled_tx, pulled_rx) = std::sync::mpsc::channel();
         let (lead_route_tx, lead_route_rx) = std::sync::mpsc::channel();
         let (lead_tx, lead_rx) = std::sync::mpsc::channel();
-        let leads = db.leads().into_iter().map(|l| (l.session_id, l.project)).collect();
+        let leads = db
+            .leads()
+            .into_iter()
+            .map(|l| (l.session_id, l.project))
+            .collect();
         let tasks = db.load_tasks();
         let members = db.load_members();
         let projects = db.list_projects();
@@ -488,7 +511,12 @@ impl App {
             repo,
             launch_dir,
             config,
-            import: ImportState { items: Vec::new(), all_repos: false, scanned: None, pending: None },
+            import: ImportState {
+                items: Vec::new(),
+                all_repos: false,
+                scanned: None,
+                pending: None,
+            },
             sel: 0,
             activity: HashMap::new(),
             pane_reply: None,
@@ -567,7 +595,11 @@ impl App {
     fn row_key(&self, r: &RowRef) -> Option<String> {
         match *r {
             RowRef::Session(i) => self.sessions.get(i).map(|s| format!("session:{}", s.id)),
-            RowRef::External(i) => self.import.items.get(i).map(|e| format!("{}:{}", e.backend.as_str(), e.id)),
+            RowRef::External(i) => self
+                .import
+                .items
+                .get(i)
+                .map(|e| format!("{}:{}", e.backend.as_str(), e.id)),
             RowRef::Group(_) => None,
         }
     }
@@ -575,7 +607,10 @@ impl App {
     /// Select the list row with `key`; false if it is not listed (yet).
     fn select_row(&mut self, key: &str) -> bool {
         let rows = self.rows();
-        match rows.iter().position(|r| self.row_key(r).as_deref() == Some(key)) {
+        match rows
+            .iter()
+            .position(|r| self.row_key(r).as_deref() == Some(key))
+        {
             Some(i) => {
                 self.sel = i;
                 true
@@ -596,10 +631,18 @@ impl App {
             task: self.kanban_selected().map(|i| self.sessions[i].id.clone()),
             row: self.rows().get(self.sel).and_then(|r| self.row_key(r)),
             focus: self.focus_task.clone(),
-            tab: self.rhs_view().agent.filter(|_| self.rhs_task_id().is_some()).map(|id| format!("session:{id}")),
+            tab: self
+                .rhs_view()
+                .agent
+                .filter(|_| self.rhs_task_id().is_some())
+                .map(|id| format!("session:{id}")),
             doc: {
                 let v = self.rhs_view();
-                (v.doc_open && self.rhs_task_id().is_some()).then(|| crate::docs::DOCS[v.doc.min(crate::docs::DOCS.len() - 1)].key.to_string())
+                (v.doc_open && self.rhs_task_id().is_some()).then(|| {
+                    crate::docs::DOCS[v.doc.min(crate::docs::DOCS.len() - 1)]
+                        .key
+                        .to_string()
+                })
             },
             show_hidden: self.show_hidden,
         }
@@ -620,7 +663,11 @@ impl App {
         }
         self.fix_board_column();
         // The task may have moved column since: follow it.
-        if let Some(i) = v.task.as_ref().and_then(|id| self.sessions.iter().position(|s| &s.id == id)) {
+        if let Some(i) = v
+            .task
+            .as_ref()
+            .and_then(|id| self.sessions.iter().position(|s| &s.id == id))
+        {
             self.select_on_board(i);
         }
         if let Some(key) = &v.row {
@@ -628,7 +675,11 @@ impl App {
                 self.pending_row = Some(key.clone());
             }
         }
-        if let Some(t) = v.focus.as_ref().filter(|t| self.orchestrator_index(t).is_some()) {
+        if let Some(t) = v
+            .focus
+            .as_ref()
+            .filter(|t| self.orchestrator_index(t).is_some())
+        {
             self.focus_task = Some(t.clone());
             self.input_mode = InputMode::RhsReply;
         }
@@ -640,7 +691,12 @@ impl App {
                 }
             }
             Some(("session", id)) => {
-                if let Some(i) = self.sessions.iter().position(|s| s.id == id).filter(|i| self.rhs_agents().contains(i)) {
+                if let Some(i) = self
+                    .sessions
+                    .iter()
+                    .position(|s| s.id == id)
+                    .filter(|i| self.rhs_agents().contains(i))
+                {
                     self.select_agent(i);
                 }
             }
@@ -665,7 +721,11 @@ impl App {
     /// process (e.g. from `orchestra serve` / mobile PWA). Called every ~1s.
     pub(crate) fn sync_external_state(&mut self, live: &HashMap<String, bool>) {
         self.reload_tasks();
-        if self.focus_task.as_ref().is_some_and(|t| !self.tasks.contains_key(t)) {
+        if self
+            .focus_task
+            .as_ref()
+            .is_some_and(|t| !self.tasks.contains_key(t))
+        {
             self.focus_task = None;
             self.input_mode = InputMode::Dispatch;
         }
@@ -678,7 +738,11 @@ impl App {
     /// TUI (orchestra project delete) falls back to All.
     pub(crate) fn reload_projects(&mut self) {
         self.projects = self.db.list_projects();
-        if self.kanban_project.as_ref().is_some_and(|p| !self.projects.contains(p)) {
+        if self
+            .kanban_project
+            .as_ref()
+            .is_some_and(|p| !self.projects.contains(p))
+        {
             self.kanban_project = None;
         }
     }
@@ -717,12 +781,16 @@ impl App {
     /// True when the session is a task's orchestrator, i.e. a card on the
     /// board. Worker sessions stay in the Sessions list.
     pub(crate) fn is_task(&self, s: &Session) -> bool {
-        self.members.get(&s.id).is_some_and(|m| m.role == Role::Orchestrator)
+        self.members
+            .get(&s.id)
+            .is_some_and(|m| m.role == Role::Orchestrator)
     }
 
     /// The task this session belongs to, in any role.
     pub(crate) fn task_of(&self, s: &Session) -> Option<&TaskRecord> {
-        self.members.get(&s.id).and_then(|m| self.tasks.get(&m.task_id))
+        self.members
+            .get(&s.id)
+            .and_then(|m| self.tasks.get(&m.task_id))
     }
 
     /// This session's role in its task, if it belongs to one.
@@ -733,7 +801,9 @@ impl App {
     /// Index into `self.sessions` of the task's orchestrator.
     pub(crate) fn orchestrator_index(&self, task_id: &str) -> Option<usize> {
         self.sessions.iter().position(|s| {
-            self.members.get(&s.id).is_some_and(|m| m.task_id == task_id && m.role == Role::Orchestrator)
+            self.members
+                .get(&s.id)
+                .is_some_and(|m| m.task_id == task_id && m.role == Role::Orchestrator)
         })
     }
 
@@ -745,7 +815,12 @@ impl App {
     /// The board's columns, in order: Orchestrate, then the phases shown.
     pub(crate) fn board_columns(&self) -> Vec<String> {
         let mut cols = vec![ORCHESTRATE_KEY.to_string()];
-        cols.extend(self.phases.visible(self.show_hidden).into_iter().map(|p| p.key.clone()));
+        cols.extend(
+            self.phases
+                .visible(self.show_hidden)
+                .into_iter()
+                .map(|p| p.key.clone()),
+        );
         cols
     }
 
@@ -754,7 +829,10 @@ impl App {
     fn fix_board_column(&mut self) {
         let cols = self.board_columns();
         if !cols.contains(&self.kanban_phase) {
-            self.kanban_phase = cols.last().cloned().unwrap_or_else(|| ORCHESTRATE_KEY.into());
+            self.kanban_phase = cols
+                .last()
+                .cloned()
+                .unwrap_or_else(|| ORCHESTRATE_KEY.into());
         }
     }
 
@@ -773,7 +851,13 @@ impl App {
         self.status_message = if self.show_hidden {
             "Showing hidden columns".into()
         } else {
-            let labels: Vec<&str> = self.phases.all().iter().filter(|p| p.hidden).map(|p| p.label.as_str()).collect();
+            let labels: Vec<&str> = self
+                .phases
+                .all()
+                .iter()
+                .filter(|p| p.hidden)
+                .map(|p| p.label.as_str())
+                .collect();
             format!("Hiding {}", labels.join(", "))
         };
     }
@@ -781,7 +865,9 @@ impl App {
     /// The project the board prompt goes to when the classifier cannot
     /// pick one: the open project tab, else `default`.
     pub(crate) fn fallback_project(&self) -> String {
-        self.kanban_project.clone().unwrap_or_else(|| "default".into())
+        self.kanban_project
+            .clone()
+            .unwrap_or_else(|| "default".into())
     }
 
     /// The orchestrator a plain prompt goes to without a classifier.
@@ -800,10 +886,13 @@ impl App {
 
     /// Default agent/model for a Kanban phase (cached from the phases table, else global default).
     pub(crate) fn phase_target(&self, key: &str) -> switch::Target {
-        self.phases.get(key).and_then(|p| p.model.clone()).unwrap_or_else(|| switch::Target {
-            backend: self.config.default_backend,
-            model: self.config.model_for(self.config.default_backend),
-        })
+        self.phases
+            .get(key)
+            .and_then(|p| p.model.clone())
+            .unwrap_or_else(|| switch::Target {
+                backend: self.config.default_backend,
+                model: self.config.model_for(self.config.default_backend),
+            })
     }
 
     /// The Orchestrate column's cards: every project under the project
@@ -816,7 +905,14 @@ impl App {
         };
         projects
             .into_iter()
-            .map(|p| (p.clone(), self.sessions.iter().position(|s| self.leads.get(&s.id) == Some(p))))
+            .map(|p| {
+                (
+                    p.clone(),
+                    self.sessions
+                        .iter()
+                        .position(|s| self.leads.get(&s.id) == Some(p)),
+                )
+            })
             .collect()
     }
 
@@ -849,7 +945,11 @@ impl App {
             };
             return projects
                 .into_iter()
-                .filter_map(|p| self.sessions.iter().position(|s| self.leads.get(&s.id) == Some(p)))
+                .filter_map(|p| {
+                    self.sessions
+                        .iter()
+                        .position(|s| self.leads.get(&s.id) == Some(p))
+                })
                 .collect();
         }
         if !self.show_hidden && self.phases.get(phase).is_some_and(|p| p.hidden) {
@@ -880,7 +980,9 @@ impl App {
     pub(crate) fn kanban_selected(&self) -> Option<usize> {
         if self.kanban_phase == ORCHESTRATE_KEY {
             let slots = self.orchestrate_slots();
-            return slots.get(self.col_sel().min(slots.len().checked_sub(1)?))?.1;
+            return slots
+                .get(self.col_sel().min(slots.len().checked_sub(1)?))?
+                .1;
         }
         let col = self.kanban_column_indices(&self.kanban_phase);
         if col.is_empty() {
@@ -903,9 +1005,13 @@ impl App {
             return None;
         }
         let pos = if phase == ORCHESTRATE_KEY {
-            self.orchestrate_slots().iter().position(|(_, i)| *i == Some(idx))?
+            self.orchestrate_slots()
+                .iter()
+                .position(|(_, i)| *i == Some(idx))?
         } else {
-            self.kanban_column_indices(&phase).iter().position(|&i| i == idx)?
+            self.kanban_column_indices(&phase)
+                .iter()
+                .position(|&i| i == idx)?
         };
         Some((phase, pos))
     }
@@ -935,13 +1041,22 @@ impl App {
         self.tasks = self.db.load_tasks();
         self.members = self.db.load_members();
         self.autopilot = self.db.autopilot_tasks();
-        self.leads = self.db.leads().into_iter().map(|l| (l.session_id, l.project)).collect();
+        self.leads = self
+            .db
+            .leads()
+            .into_iter()
+            .map(|l| (l.session_id, l.project))
+            .collect();
         let Some(id) = selected else { return };
-        let Some(i) = self.sessions.iter().position(|s| s.id == id) else { return };
+        let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
         match self.board_position(i) {
-            Some((phase, _)) if phase != self.kanban_phase
+            Some((phase, _))
+                if phase != self.kanban_phase
                     && self.input_mode == InputMode::Dispatch
-                    && !self.input.is_empty() => {
+                    && !self.input.is_empty() =>
+            {
                 self.follow_pending = Some(id);
             }
             Some(_) => self.select_on_board(i),
@@ -957,7 +1072,9 @@ impl App {
             Status::Starting
         } else if act.is_some_and(|a| a.working) {
             Status::Working
-        } else if act.is_some_and(|a| a.waiting) && !matches!(s.state, SessionState::Completed | SessionState::Failed) {
+        } else if act.is_some_and(|a| a.waiting)
+            && !matches!(s.state, SessionState::Completed | SessionState::Failed)
+        {
             Status::Waiting
         } else {
             match s.state {
@@ -970,13 +1087,18 @@ impl App {
 
     /// The card the panel is about: the focused task, else the selected card.
     pub(crate) fn rhs_card(&self) -> Option<usize> {
-        self.focus_task.as_deref().and_then(|t| self.orchestrator_index(t)).or_else(|| self.kanban_selected())
+        self.focus_task
+            .as_deref()
+            .and_then(|t| self.orchestrator_index(t))
+            .or_else(|| self.kanban_selected())
     }
 
     /// Task id of the card the panel is about.
     pub(crate) fn rhs_task_id(&self) -> Option<String> {
         let i = self.rhs_card()?;
-        self.members.get(&self.sessions[i].id).map(|m| m.task_id.clone())
+        self.members
+            .get(&self.sessions[i].id)
+            .map(|m| m.task_id.clone())
     }
 
     /// A task's sessions: the orchestrator, then workers in phase order
@@ -988,8 +1110,17 @@ impl App {
             .enumerate()
             .filter_map(|(i, s)| {
                 let m = self.members.get(&s.id)?;
-                let pos = self.phases.of_role(m.role).and_then(|p| self.phases.index(&p.key)).unwrap_or(usize::MAX);
-                (m.task_id == task_id).then_some((u8::from(m.role != Role::Orchestrator), pos, m.created_at, i))
+                let pos = self
+                    .phases
+                    .of_role(m.role)
+                    .and_then(|p| self.phases.index(&p.key))
+                    .unwrap_or(usize::MAX);
+                (m.task_id == task_id).then_some((
+                    u8::from(m.role != Role::Orchestrator),
+                    pos,
+                    m.created_at,
+                    i,
+                ))
             })
             .collect();
         v.sort();
@@ -997,13 +1128,17 @@ impl App {
     }
 
     pub(crate) fn rhs_view(&self) -> RhsView {
-        self.rhs_task_id().and_then(|t| self.rhs_views.get(&t).cloned()).unwrap_or_default()
+        self.rhs_task_id()
+            .and_then(|t| self.rhs_views.get(&t).cloned())
+            .unwrap_or_default()
     }
 
     /// The agents of the panel's task, in `task_sessions` order; just the
     /// card when it has no task.
     pub(crate) fn rhs_agents(&self) -> Vec<usize> {
-        let Some(card) = self.rhs_card() else { return Vec::new() };
+        let Some(card) = self.rhs_card() else {
+            return Vec::new();
+        };
         match self.rhs_task_id() {
             Some(t) => self.task_sessions(&t),
             None => vec![card],
@@ -1026,7 +1161,9 @@ impl App {
     pub(crate) fn select_agent(&mut self, idx: usize) {
         let Some(t) = self.rhs_task_id() else { return };
         let Some(card) = self.rhs_card() else { return };
-        let id = (idx != card).then(|| self.sessions.get(idx).map(|s| s.id.clone())).flatten();
+        let id = (idx != card)
+            .then(|| self.sessions.get(idx).map(|s| s.id.clone()))
+            .flatten();
         let v = self.rhs_views.entry(t).or_default();
         if v.agent != id {
             self.preview_scroll = 0;
@@ -1040,7 +1177,10 @@ impl App {
         if agents.is_empty() {
             return;
         }
-        let cur = self.rhs_session().and_then(|i| agents.iter().position(|&a| a == i)).unwrap_or(0) as isize;
+        let cur = self
+            .rhs_session()
+            .and_then(|i| agents.iter().position(|&a| a == i))
+            .unwrap_or(0) as isize;
         let next = (cur + delta).rem_euclid(agents.len() as isize) as usize;
         self.select_agent(agents[next]);
     }
@@ -1069,7 +1209,9 @@ impl App {
 
     /// Whether any of a task's documents has been written.
     pub(crate) fn task_has_docs(&self, task_id: &str) -> bool {
-        crate::docs::DOCS.iter().any(|spec| self.doc_path(task_id, spec).exists())
+        crate::docs::DOCS
+            .iter()
+            .any(|spec| self.doc_path(task_id, spec).exists())
     }
 
     /// Step the document viewer to the next (+1) or previous (-1)
@@ -1118,7 +1260,8 @@ impl App {
             }
         }
         let text = std::fs::read_to_string(path).ok();
-        self.doc_cache.insert(path.to_path_buf(), (mtime, text.clone()));
+        self.doc_cache
+            .insert(path.to_path_buf(), (mtime, text.clone()));
         text
     }
 
@@ -1128,7 +1271,9 @@ impl App {
             self.status_message = "Select a task to focus on".into();
             return;
         };
-        let Some(t) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else { return };
+        let Some(t) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else {
+            return;
+        };
         self.focus_task = Some(t);
         self.rhs_hidden = false;
         self.input_mode = InputMode::RhsReply;
@@ -1139,7 +1284,11 @@ impl App {
     /// mode chip), and tell its orchestrator.
     pub(crate) fn toggle_mode(&mut self) {
         let Some(t) = self.rhs_task_id() else { return };
-        let to = if self.autopilot.contains(&t) { crate::db::Mode::Loop } else { crate::db::Mode::Autopilot };
+        let to = if self.autopilot.contains(&t) {
+            crate::db::Mode::Loop
+        } else {
+            crate::db::Mode::Autopilot
+        };
         match crate::task::set_mode(&self.db, &t, to, None, &crate::task::Caller::Human("TUI")) {
             Ok((msg, notice)) => {
                 self.status_message = msg;
@@ -1170,7 +1319,9 @@ impl App {
     /// Back to the board, with the focused task's card selected (it may
     /// have moved column meanwhile).
     pub(crate) fn close_focus(&mut self) {
-        let Some(t) = self.focus_task.take() else { return };
+        let Some(t) = self.focus_task.take() else {
+            return;
+        };
         if let Some(i) = self.orchestrator_index(&t) {
             self.select_on_board(i);
         }
@@ -1180,12 +1331,19 @@ impl App {
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         self.follow_pending = None;
         let cols = self.board_columns();
-        let cur_i = cols.iter().position(|c| *c == self.kanban_phase).unwrap_or(0);
+        let cur_i = cols
+            .iter()
+            .position(|c| *c == self.kanban_phase)
+            .unwrap_or(0);
         let next = (cur_i as isize + delta).clamp(0, cols.len() as isize - 1) as usize;
         if next != cur_i {
             self.kanban_phase = cols[next].clone();
             let len = self.column_len(&self.kanban_phase);
-            let sel = if len > 0 { self.col_sel().min(len - 1) } else { 0 };
+            let sel = if len > 0 {
+                self.col_sel().min(len - 1)
+            } else {
+                0
+            };
             let key = self.kanban_phase.clone();
             self.set_col_sel(&key, sel);
             self.preview_scroll = 0;
@@ -1219,21 +1377,28 @@ impl App {
             self.status_message = "The project orchestrator stays in Orchestrate".into();
             return;
         }
-        let Some(cur) = self.task_of(&self.sessions[idx]).cloned() else { return };
+        let Some(cur) = self.task_of(&self.sessions[idx]).cloned() else {
+            return;
+        };
         // A task in an unknown phase sits in the feature column; move from there.
         let col = self.phases.column_of(&cur.phase);
-        let target_phase = if delta < 0 { self.phases.prev(col) } else { self.phases.next(col) };
+        let target_phase = if delta < 0 {
+            self.phases.prev(col)
+        } else {
+            self.phases.next(col)
+        };
         let Some(to_phase) = target_phase.cloned() else {
             self.status_message = format!("Already in {}", self.phases.label(col));
             return;
         };
-        let moved = match task::move_task(&mut self.db, &cur.id, &to_phase.key, &Caller::Human("TUI")) {
-            Ok(m) => m,
-            Err(e) => {
-                self.status_message = e;
-                return;
-            }
-        };
+        let moved =
+            match task::move_task(&mut self.db, &cur.id, &to_phase.key, &Caller::Human("TUI")) {
+                Ok(m) => m,
+                Err(e) => {
+                    self.status_message = e;
+                    return;
+                }
+            };
         self.reload_tasks();
         self.sync_external_state(&session::tmux_sessions());
         for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
@@ -1244,7 +1409,11 @@ impl App {
         // A move made here always follows, even with text in the prompt bar.
         self.select_on_board(idx);
         self.preview_scroll = 0;
-        self.status_message = format!("Moved '{}' to {}", self.sessions[idx].display_title(), moved.to_label);
+        self.status_message = format!(
+            "Moved '{}' to {}",
+            self.sessions[idx].display_title(),
+            moved.to_label
+        );
         if !self.show_hidden && self.phases.get(&moved.to).is_some_and(|p| p.hidden) {
             self.status_message.push_str(" (hidden; ctrl+o shows it)");
         }
@@ -1265,18 +1434,31 @@ impl App {
             return;
         };
         let name = self.sessions[idx].name.clone();
-        let current_proj = self.task_of(&self.sessions[idx]).map(|t| t.project.as_str()).unwrap_or("default");
-        let dummy = switch::Target { backend: Backend::Pi, model: None };
+        let current_proj = self
+            .task_of(&self.sessions[idx])
+            .map(|t| t.project.as_str())
+            .unwrap_or("default");
+        let dummy = switch::Target {
+            backend: Backend::Pi,
+            model: None,
+        };
         let options: Vec<PickOption> = self
             .projects
             .iter()
             .map(|p| PickOption {
                 name: p.clone(),
-                desc: if p == current_proj { "current project".into() } else { "move task here".into() },
+                desc: if p == current_proj {
+                    "current project".into()
+                } else {
+                    "move task here".into()
+                },
                 target: dummy.clone(),
             })
             .collect();
-        let selected = options.iter().position(|o| o.name == current_proj).unwrap_or(0);
+        let selected = options
+            .iter()
+            .position(|o| o.name == current_proj)
+            .unwrap_or(0);
         self.overlay = Some(Overlay::Picker(Picker {
             purpose: PickPurpose::MoveProject(name),
             options,
@@ -1336,7 +1518,12 @@ impl App {
                     &fallback_phase,
                     &phases,
                 );
-                let _ = tx.send(ClassifyDone { prompt: prompt_owned, result, fallback_phase, project });
+                let _ = tx.send(ClassifyDone {
+                    prompt: prompt_owned,
+                    result,
+                    fallback_phase,
+                    project,
+                });
             });
         } else {
             let proj = active_proj.unwrap_or_else(|| "default".to_string());
@@ -1357,7 +1544,11 @@ impl App {
         let rest = rest.trim();
         match self.phases.find_word(first).map(|p| p.key.clone()) {
             Some(phase) if !rest.is_empty() => {
-                let prompt = if bang { format!("!{rest}") } else { rest.to_string() };
+                let prompt = if bang {
+                    format!("!{rest}")
+                } else {
+                    rest.to_string()
+                };
                 let project = self.fallback_project();
                 let kind = self.phases.typed_kind(&phase);
                 self.route_ingested(&prompt, kind, &phase, &project, None);
@@ -1371,7 +1562,11 @@ impl App {
     /// the open tab's project.
     pub(crate) fn route_to_lead(&mut self, text: &str) {
         if !classify::has_subq_key() {
-            self.send_to_lead(self.lead_target_without_classifier(), text.to_string(), "classifier unavailable");
+            self.send_to_lead(
+                self.lead_target_without_classifier(),
+                text.to_string(),
+                "classifier unavailable",
+            );
             return;
         }
         let projects = self.projects.clone();
@@ -1393,7 +1588,9 @@ impl App {
                     let note = format!("Snap → {p}");
                     self.send_to_lead(p, r.text, &note);
                 }
-                Err(_) => self.send_to_lead(self.fallback_project(), r.text, "classifier unavailable"),
+                Err(_) => {
+                    self.send_to_lead(self.fallback_project(), r.text, "classifier unavailable")
+                }
             }
         }
     }
@@ -1401,7 +1598,11 @@ impl App {
     /// Send `text` to `project`'s orchestrator on a worker thread, starting
     /// it when it has none.
     pub(crate) fn send_to_lead(&mut self, project: String, text: String, note: &str) {
-        let fallback = self.repo.as_ref().map(|r| r.root.clone()).unwrap_or_else(|| self.launch_dir.clone());
+        let fallback = self
+            .repo
+            .as_ref()
+            .map(|r| r.root.clone())
+            .unwrap_or_else(|| self.launch_dir.clone());
         let tx = self.lead_tx.clone();
         let note = note.to_string();
         self.clear_input();
@@ -1409,7 +1610,11 @@ impl App {
         std::thread::spawn(move || {
             let mut db = Db::open_default();
             let result = crate::lead::ensure(&mut db, &project, &fallback, &text);
-            let _ = tx.send(LeadDone { project, note, result });
+            let _ = tx.send(LeadDone {
+                project,
+                note,
+                result,
+            });
         });
     }
 
@@ -1434,7 +1639,9 @@ impl App {
                         self.select_on_board(i);
                     }
                 }
-                Err(e) => self.status_message = format!("Could not reach the {p} orchestrator: {e}"),
+                Err(e) => {
+                    self.status_message = format!("Could not reach the {p} orchestrator: {e}")
+                }
             }
         }
     }
@@ -1443,11 +1650,26 @@ impl App {
         while let Ok(done) = self.classify_rx.try_recv() {
             match done.result {
                 Ok(c) => {
-                    self.route_ingested(&done.prompt, c.kind, &c.phase, &c.project, Some(c.kind_confidence));
+                    self.route_ingested(
+                        &done.prompt,
+                        c.kind,
+                        &c.phase,
+                        &c.project,
+                        Some(c.kind_confidence),
+                    );
                 }
                 Err(e) => {
-                    let proj = done.project.clone().unwrap_or_else(|| "default".to_string());
-                    self.route_ingested(&done.prompt, IngestKind::Feature, &done.fallback_phase, &proj, None);
+                    let proj = done
+                        .project
+                        .clone()
+                        .unwrap_or_else(|| "default".to_string());
+                    self.route_ingested(
+                        &done.prompt,
+                        IngestKind::Feature,
+                        &done.fallback_phase,
+                        &proj,
+                        None,
+                    );
                     self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
                 }
             }
@@ -1466,7 +1688,12 @@ impl App {
         let (prompt, autopilot) = autopilot_prefix(prompt);
         let target = self.phase_target(phase);
         let name = session::generate_name(prompt);
-        let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
+        let mut sess = Session::new(
+            name.clone(),
+            prompt.to_string(),
+            String::new(),
+            target.backend,
+        );
         sess.model = target.model.clone();
         let mut warnings = Vec::new();
         // QQs skip worktree creation so they start fast without branching git.
@@ -1496,7 +1723,10 @@ impl App {
         let label = target.label();
         // The task exists before the agent starts, so the session's role is
         // known when its system prompt is written.
-        let rec = match self.db.create_task(&sess_id, project, kind, phase, Some(&label)) {
+        let rec = match self
+            .db
+            .create_task(&sess_id, project, kind, phase, Some(&label))
+        {
             Ok(rec) => rec,
             Err(e) => {
                 self.status_message = format!("Task DB write failed: {e}");
@@ -1504,7 +1734,11 @@ impl App {
             }
         };
         if autopilot {
-            let _ = self.db.set_task_mode(&rec.id, crate::db::Mode::Autopilot, "started with ! in the board prompt");
+            let _ = self.db.set_task_mode(
+                &rec.id,
+                crate::db::Mode::Autopilot,
+                "started with ! in the board prompt",
+            );
         }
         if let Err(e) = session::spawn(&sess) {
             let _ = self.db.delete_task(&rec.id);
@@ -1535,8 +1769,15 @@ impl App {
             Some(c) => format!("Snap → {} ({:.0}%) · ", kind.label(), c * 100.0),
             None => format!("{} · ", kind.label()),
         };
-        let warn = if warnings.is_empty() { String::new() } else { format!(" — {}", warnings.join("; ")) };
-        self.status_message = format!("{snap_tag}{project} · {} [{label}]{warn}", self.phases.label(phase));
+        let warn = if warnings.is_empty() {
+            String::new()
+        } else {
+            format!(" — {}", warnings.join("; "))
+        };
+        self.status_message = format!(
+            "{snap_tag}{project} · {} [{label}]{warn}",
+            self.phases.label(phase)
+        );
     }
 
     pub(crate) fn finish_titles(&mut self) {
@@ -1580,7 +1821,10 @@ impl App {
         if let Some((cached_mtime, lines)) = self.preview_cache.get(&id) {
             let cached_mtime = *cached_mtime;
             let out = lines.clone();
-            if !self.preview_stale.contains(&id) && cached_mtime == mtime && (mtime.is_some() || !out.is_empty()) {
+            if !self.preview_stale.contains(&id)
+                && cached_mtime == mtime
+                && (mtime.is_some() || !out.is_empty())
+            {
                 return out;
             }
             if !self.preview_loading.contains(&id) {
@@ -1593,9 +1837,15 @@ impl App {
         }
         let mut v = Vec::new();
         if !prompt.trim().is_empty() {
-            v.push(PreviewLine { kind: kanban_view::PreviewKind::UserText, text: prompt.trim().to_string() });
+            v.push(PreviewLine {
+                kind: kanban_view::PreviewKind::UserText,
+                text: prompt.trim().to_string(),
+            });
         }
-        v.push(PreviewLine { kind: kanban_view::PreviewKind::Muted, text: "Loading conversation…".into() });
+        v.push(PreviewLine {
+            kind: kanban_view::PreviewKind::Muted,
+            text: "Loading conversation…".into(),
+        });
         v
     }
 
@@ -1607,16 +1857,24 @@ impl App {
         let tx = self.preview_tx.clone();
         std::thread::spawn(move || {
             let path = switch::native_transcript(&copy);
-            let mtime = path.as_ref().and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+            let mtime = path
+                .as_ref()
+                .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
             let mut lines = match switch::conversation_for_human(&copy) {
                 Ok(msgs) if !msgs.is_empty() => {
                     let mut v = kanban_view::format_conversation(&msgs);
                     // The working line's text: what the agent is doing now.
                     if let Some(a) = kanban_view::current_activity(&msgs) {
-                        v.push(PreviewLine { kind: kanban_view::PreviewKind::Activity, text: a });
+                        v.push(PreviewLine {
+                            kind: kanban_view::PreviewKind::Activity,
+                            text: a,
+                        });
                     }
                     for c in kanban_view::background_commands(&msgs) {
-                        v.push(PreviewLine { kind: kanban_view::PreviewKind::Background, text: c });
+                        v.push(PreviewLine {
+                            kind: kanban_view::PreviewKind::Background,
+                            text: c,
+                        });
                     }
                     v
                 }
@@ -1639,13 +1897,18 @@ impl App {
     /// The menu the selected Kanban task is waiting on, if any.
     pub(crate) fn selected_menu(&self) -> Option<&Vec<String>> {
         let idx = self.rhs_session()?;
-        self.activity.get(&self.sessions[idx].name).filter(|a| a.waiting).and_then(|a| a.menu.as_ref())
+        self.activity
+            .get(&self.sessions[idx].name)
+            .filter(|a| a.waiting)
+            .and_then(|a| a.menu.as_ref())
     }
 
     /// Pick option `n` in the selected task's menu by sending its number
     /// key, without opening the session.
     pub(crate) fn answer_menu(&mut self, n: char) {
-        let Some(menu) = self.selected_menu() else { return };
+        let Some(menu) = self.selected_menu() else {
+            return;
+        };
         if !menu_has_option(menu, n) {
             self.status_message = format!("No option {n}");
             return;
@@ -1662,7 +1925,9 @@ impl App {
         if self.selected_menu().is_none() {
             return false;
         }
-        let Some(idx) = self.rhs_session() else { return false };
+        let Some(idx) = self.rhs_session() else {
+            return false;
+        };
         let name = self.sessions[idx].name.clone();
         let ok = Command::new("tmux")
             .args(["send-keys", "-t", &name, key])
@@ -1700,7 +1965,10 @@ impl App {
             self.status_message.clear();
             // Start a stopped agent while the reply is being typed, so it is
             // ready by the time Enter is pressed.
-            if matches!(self.sessions[idx].state, SessionState::Completed | SessionState::Failed) {
+            if matches!(
+                self.sessions[idx].state,
+                SessionState::Completed | SessionState::Failed
+            ) {
                 self.status_message = self.resume_session(idx);
             }
         } else {
@@ -1717,7 +1985,11 @@ impl App {
             self.select_agent(orch);
         }
         let replyable = self.rhs_session().is_some() || self.selected_unstarted_lead().is_some();
-        self.input_mode = if replyable { InputMode::RhsReply } else { InputMode::Dispatch };
+        self.input_mode = if replyable {
+            InputMode::RhsReply
+        } else {
+            InputMode::Dispatch
+        };
     }
 
     pub(crate) fn cancel_rhs_reply(&mut self) {
@@ -1733,7 +2005,13 @@ impl App {
     /// task's draft. Called before every key and every frame.
     pub(crate) fn sync_rhs_draft(&mut self) {
         let current = self.rhs_session().map(|i| self.sessions[i].id.clone());
-        swap_draft(&mut self.rhs_drafts, &mut self.rhs_owner, &mut self.rhs_input, &mut self.rhs_cursor, current);
+        swap_draft(
+            &mut self.rhs_drafts,
+            &mut self.rhs_owner,
+            &mut self.rhs_input,
+            &mut self.rhs_cursor,
+            current,
+        );
     }
 
     /// Send the RHS reply buffer into the currently selected Kanban task's tmux session.
@@ -1753,7 +2031,10 @@ impl App {
             self.status_message = "No task selected".into();
             return;
         };
-        if matches!(self.sessions[idx].state, SessionState::Completed | SessionState::Failed) {
+        if matches!(
+            self.sessions[idx].state,
+            SessionState::Completed | SessionState::Failed
+        ) {
             let _ = self.resume_session(idx);
         }
         let name = self.sessions[idx].name.clone();
@@ -1766,11 +2047,20 @@ impl App {
         self.activity_scanned = None;
         self.status_message = format!("Sending reply to '{title}'…");
         let state = Arc::new(AtomicU8::new(commands::SEND_PENDING));
-        self.sending.entry(name.clone()).or_default().push((text.clone(), state.clone()));
+        self.sending
+            .entry(name.clone())
+            .or_default()
+            .push((text.clone(), state.clone()));
         let tx = self.sent_tx.clone();
         std::thread::spawn(move || {
             let result = commands::send_to_session_claimed(&name, &text, &state);
-            let _ = tx.send(SentReply { session: name, sid, title, text, result });
+            let _ = tx.send(SentReply {
+                session: name,
+                sid,
+                title,
+                text,
+                result,
+            });
         });
     }
 
@@ -1778,29 +2068,47 @@ impl App {
     /// for it (Claude Code's queue, pi/Codex on-screen queue, or replies
     /// still being delivered).
     pub(crate) fn selected_has_queue(&self) -> bool {
-        let Some(idx) = self.rhs_session() else { return false };
+        let Some(idx) = self.rhs_session() else {
+            return false;
+        };
         let s = &self.sessions[idx];
-        let Some(act) = self.activity.get(&s.name) else { return false };
+        let Some(act) = self.activity.get(&s.name) else {
+            return false;
+        };
         if !act.working {
             return false;
         }
         !act.queued.is_empty()
             || self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
-            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
+            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
+                lines
+                    .iter()
+                    .any(|l| l.kind == kanban_view::PreviewKind::Queued)
+            })
     }
 
     /// Whether the agent the chat shows has messages queued for it that Up
     /// can take back: undelivered replies, pi/Codex's on-screen queue, or
     /// Claude Code's transcript queue (as cached for the chat).
     pub(crate) fn rhs_has_queued(&self) -> bool {
-        let Some(idx) = self.rhs_session() else { return false };
+        let Some(idx) = self.rhs_session() else {
+            return false;
+        };
         let s = &self.sessions[idx];
         // Only replies not yet being typed: Up cannot take the others back.
         self.sending.get(&s.name).is_some_and(|l| {
-            l.iter().any(|(_, st)| st.load(std::sync::atomic::Ordering::SeqCst) == commands::SEND_PENDING)
-        })
-            || self.activity.get(&s.name).is_some_and(|a| !a.queued.is_empty())
-            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
+            l.iter().any(|(_, st)| {
+                st.load(std::sync::atomic::Ordering::SeqCst) == commands::SEND_PENDING
+            })
+        }) || self
+            .activity
+            .get(&s.name)
+            .is_some_and(|a| !a.queued.is_empty())
+            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
+                lines
+                    .iter()
+                    .any(|l| l.kind == kanban_view::PreviewKind::Queued)
+            })
     }
 
     /// The chat's lines for session `idx`: the cached thread, then the
@@ -1812,15 +2120,25 @@ impl App {
     pub(crate) fn rhs_chat_lines(&mut self, idx: usize) -> Vec<PreviewLine> {
         let mut lines = self.preview_lines_for(idx);
         if self.status_of(&self.sessions[idx]) == agent_view::Status::Ready {
-            if let Some(pr) = self.pane_reply.as_ref().filter(|p| p.session == self.sessions[idx].name && p.seen >= 2) {
+            if let Some(pr) = self
+                .pane_reply
+                .as_ref()
+                .filter(|p| p.session == self.sessions[idx].name && p.seen >= 2)
+            {
                 kanban_view::add_pane_reply(&mut lines, &pr.prompt, &pr.reply);
             }
         }
         let (pending, delivered) = self.rhs_pending_texts(idx);
         kanban_view::add_queued(&mut lines, pending);
         for t in delivered {
-            if !lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued && flat(&l.text) == flat(&t)) {
-                lines.push(PreviewLine { kind: kanban_view::PreviewKind::Queued, text: t });
+            if !lines
+                .iter()
+                .any(|l| l.kind == kanban_view::PreviewKind::Queued && flat(&l.text) == flat(&t))
+            {
+                lines.push(PreviewLine {
+                    kind: kanban_view::PreviewKind::Queued,
+                    text: t,
+                });
             }
         }
         lines
@@ -1835,14 +2153,24 @@ impl App {
     pub(crate) fn rhs_pending_texts(&self, idx: usize) -> (Vec<String>, Vec<String>) {
         let name = &self.sessions[idx].name;
         let sid = &self.sessions[idx].id;
-        let queued = self.activity.get(name).map(|a| a.queued.clone()).unwrap_or_default();
-        let sending = self.sending.get(name).map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let queued = self
+            .activity
+            .get(name)
+            .map(|a| a.queued.clone())
+            .unwrap_or_default();
+        let sending = self
+            .sending
+            .get(name)
+            .map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
         let delivered = self
             .delivered
             .get(name)
             .map(|l| {
                 l.iter()
-                    .filter(|(t, at, before)| at.elapsed() < DELIVERED_ECHO && self.user_copies(sid, t) <= *before)
+                    .filter(|(t, at, before)| {
+                        at.elapsed() < DELIVERED_ECHO && self.user_copies(sid, t) <= *before
+                    })
                     .map(|(t, _, _)| t.clone())
                     .collect::<Vec<_>>()
             })
@@ -1854,16 +2182,21 @@ impl App {
     /// (whitespace ignored); 0 with no cache entry.
     fn user_copies(&self, sid: &str, text: &str) -> usize {
         let t = flat(text);
-        self.preview_cache
-            .get(sid)
-            .map_or(0, |(_, lines)| lines.iter().filter(|l| l.kind == kanban_view::PreviewKind::UserText && flat(&l.text) == t).count())
+        self.preview_cache.get(sid).map_or(0, |(_, lines)| {
+            lines
+                .iter()
+                .filter(|l| l.kind == kanban_view::PreviewKind::UserText && flat(&l.text) == t)
+                .count()
+        })
     }
 
     /// Up in an empty reply box with messages queued: take them back to edit,
     /// as Up does in Claude Code. Undelivered replies come back at once; the
     /// agent's own queue comes back from a thread (see `poll_pulled`).
     pub(crate) fn pull_back_queued(&mut self) {
-        let Some(idx) = self.rhs_session() else { return };
+        let Some(idx) = self.rhs_session() else {
+            return;
+        };
         if self.pulling.is_some() {
             self.status_message = "Still taking back the queued messages…".into();
             return;
@@ -1887,19 +2220,34 @@ impl App {
         }
         if !taken.is_empty() {
             let t = flat(&taken.join(" "));
-            self.rhs_input = if self.rhs_input.trim().is_empty() { t } else { format!("{} {t}", self.rhs_input.trim_end()) };
+            self.rhs_input = if self.rhs_input.trim().is_empty() {
+                t
+            } else {
+                format!("{} {t}", self.rhs_input.trim_end())
+            };
             self.rhs_cursor = self.rhs_input.chars().count();
         }
-        let agent_has = self.activity.get(&name).is_some_and(|a| !a.queued.is_empty())
-            || self.preview_cache.get(&sid).is_some_and(|(_, l)| l.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued));
+        let agent_has =
+            self.activity
+                .get(&name)
+                .is_some_and(|a| !a.queued.is_empty())
+                || self.preview_cache.get(&sid).is_some_and(|(_, l)| {
+                    l.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued)
+                });
         if agent_has {
             self.pulling = Some(sid.clone());
-            let transcript = (backend == Backend::Claude).then(|| switch::native_transcript(&self.sessions[idx])).flatten();
+            let transcript = (backend == Backend::Claude)
+                .then(|| switch::native_transcript(&self.sessions[idx]))
+                .flatten();
             let tx = self.pulled_tx.clone();
             let (session, psid) = (name.clone(), sid.clone());
             std::thread::spawn(move || {
                 let result = commands::pull_queued(&session, backend, transcript.as_deref());
-                let _ = tx.send(PulledQueue { session, sid: psid, result });
+                let _ = tx.send(PulledQueue {
+                    session,
+                    sid: psid,
+                    result,
+                });
             });
         }
         self.status_message = if agent_has {
@@ -1909,7 +2257,10 @@ impl App {
         } else if taken.len() == 1 {
             "Took back the undelivered reply — edit it and press Enter to send".into()
         } else {
-            format!("Took back {} undelivered replies — edit and press Enter to send", taken.len())
+            format!(
+                "Took back {} undelivered replies — edit and press Enter to send",
+                taken.len()
+            )
         };
         self.mark_preview_stale(&sid);
         // Up took the queue back: stop drawing it as queued while the reload runs.
@@ -1933,9 +2284,17 @@ impl App {
             if let Some(a) = self.activity.get_mut(&p.session) {
                 a.queued.clear();
             }
-            let commands::Pulled { texts, count, error } = p.result;
+            let commands::Pulled {
+                texts,
+                count,
+                error,
+            } = p.result;
             let n = count.max(texts.len());
-            let took = if n == 1 { "Took back the queued message".to_string() } else { format!("Took back {n} queued messages") };
+            let took = if n == 1 {
+                "Took back the queued message".to_string()
+            } else {
+                format!("Took back {n} queued messages")
+            };
             let t = flat(&texts.join(" "));
             if t.is_empty() {
                 self.status_message = match error {
@@ -1944,7 +2303,13 @@ impl App {
                 };
                 continue;
             }
-            let join = |old: &str| if old.trim().is_empty() { t.clone() } else { format!("{t} {}", old.trim_start()) };
+            let join = |old: &str| {
+                if old.trim().is_empty() {
+                    t.clone()
+                } else {
+                    format!("{t} {}", old.trim_start())
+                }
+            };
             if self.rhs_owner.as_deref() == Some(p.sid.as_str()) {
                 self.rhs_input = join(&self.rhs_input);
                 self.rhs_cursor = self.rhs_input.chars().count();
@@ -1976,26 +2341,39 @@ impl App {
     pub(crate) fn rhs_escape(&mut self) {
         if let Some(idx) = self.rhs_session() {
             let sid = self.sessions[idx].id.clone();
-            let just_interrupted = self
-                .interrupted
-                .as_ref()
-                .is_some_and(|(id, t)| id == &sid && t.elapsed() < std::time::Duration::from_secs(5));
+            let just_interrupted = self.interrupted.as_ref().is_some_and(|(id, t)| {
+                id == &sid && t.elapsed() < std::time::Duration::from_secs(5)
+            });
             let queued = self.selected_has_queue();
             let working = self.status_of(&self.sessions[idx]) == crate::agent_view::Status::Working;
             if !just_interrupted && (queued || working) {
                 self.interrupted = Some((sid.clone(), Instant::now()));
                 let name = self.sessions[idx].name.clone();
                 let backend = self.sessions[idx].backend;
-                let next = if self.focus_task.is_none() && self.rhs_view().doc_open { "closes the documents" } else { "leaves the reply box" };
-                self.status_message = if queued {
-                    format!("Interrupted '{}' — sending the queued messages · Esc again {next}", self.sessions[idx].display_title())
+                let next = if self.focus_task.is_none() && self.rhs_view().doc_open {
+                    "closes the documents"
                 } else {
-                    format!("Interrupted '{}' · Esc again {next}", self.sessions[idx].display_title())
+                    "leaves the reply box"
+                };
+                self.status_message = if queued {
+                    format!(
+                        "Interrupted '{}' — sending the queued messages · Esc again {next}",
+                        self.sessions[idx].display_title()
+                    )
+                } else {
+                    format!(
+                        "Interrupted '{}' · Esc again {next}",
+                        self.sessions[idx].display_title()
+                    )
                 };
                 self.mark_preview_stale(&sid);
                 self.activity_scanned = None;
                 std::thread::spawn(move || {
-                    let _ = if queued { commands::interrupt_and_send_queued(&name, backend) } else { commands::interrupt(&name) };
+                    let _ = if queued {
+                        commands::interrupt_and_send_queued(&name, backend)
+                    } else {
+                        commands::interrupt(&name)
+                    };
                 });
                 return;
             }
@@ -2017,7 +2395,8 @@ impl App {
         });
         while let Ok(done) = self.sent_rx.try_recv() {
             // Taken back by Up: already out of `sending` and in the reply box.
-            if done.result.as_ref().err().map(String::as_str) == Some(commands::SEND_CANCELLED_ERR) {
+            if done.result.as_ref().err().map(String::as_str) == Some(commands::SEND_CANCELLED_ERR)
+            {
                 self.mark_preview_stale(&done.sid);
                 self.activity_scanned = None;
                 continue;
@@ -2035,11 +2414,17 @@ impl App {
             match done.result {
                 Ok(()) => {
                     let before = self.user_copies(&done.sid, &done.text);
-                    self.delivered.entry(done.session.clone()).or_default().push((done.text.clone(), Instant::now(), before));
+                    self.delivered
+                        .entry(done.session.clone())
+                        .or_default()
+                        .push((done.text.clone(), Instant::now(), before));
                     self.status_message = format!("Sent reply to '{}'", done.title);
                 }
                 Err(e) => {
-                    self.status_message = format!("Reply to '{}' not delivered: {e} — it is back in the reply box", done.title);
+                    self.status_message = format!(
+                        "Reply to '{}' not delivered: {e} — it is back in the reply box",
+                        done.title
+                    );
                     if self.rhs_owner.as_deref() == Some(done.sid.as_str()) {
                         if self.rhs_input.is_empty() {
                             self.rhs_input = done.text;
@@ -2084,12 +2469,20 @@ impl App {
         let mut pinned: Vec<RowRef> = (0..self.sessions.len())
             .filter(|&i| {
                 let s = &self.sessions[i];
-                !self.is_task(s) && !self.is_lead(s) && self.session_pinned(s) && !self.done_worker(i)
+                !self.is_task(s)
+                    && !self.is_lead(s)
+                    && self.session_pinned(s)
+                    && !self.done_worker(i)
             })
             .map(RowRef::Session)
             .collect();
         pinned.extend(
-            self.import.items.iter().enumerate().filter(|(_, e)| outside(e) && self.external_pinned(e)).map(|(i, _)| RowRef::External(i)),
+            self.import
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| outside(e) && self.external_pinned(e))
+                .map(|(i, _)| RowRef::External(i)),
         );
         group(GroupKey::Pinned, pinned);
         group(
@@ -2097,7 +2490,10 @@ impl App {
             (0..self.sessions.len())
                 .filter(|&i| {
                     let s = &self.sessions[i];
-                    !self.is_task(s) && !self.is_lead(s) && !self.session_pinned(s) && !self.done_worker(i)
+                    !self.is_task(s)
+                        && !self.is_lead(s)
+                        && !self.session_pinned(s)
+                        && !self.done_worker(i)
                 })
                 .map(RowRef::Session)
                 .collect(),
@@ -2119,7 +2515,8 @@ impl App {
     /// A session of a task in the last phase (Done): hidden from the
     /// Sessions list (its state stays on disk for the Done card).
     fn done_worker(&self, i: usize) -> bool {
-        self.task_of(&self.sessions[i]).is_some_and(|t| self.phases.is_last(&t.phase))
+        self.task_of(&self.sessions[i])
+            .is_some_and(|t| self.phases.is_last(&t.phase))
     }
 
     fn pin_keys(s: &Session) -> Vec<String> {
@@ -2131,16 +2528,22 @@ impl App {
     }
 
     pub(crate) fn session_pinned(&self, s: &Session) -> bool {
-        Self::pin_keys(s).iter().any(|k| self.config.pinned.contains(k))
+        Self::pin_keys(s)
+            .iter()
+            .any(|k| self.config.pinned.contains(k))
     }
 
     pub(crate) fn external_pinned(&self, e: &ExternalSession) -> bool {
-        self.config.pinned.contains(&format!("{}:{}", e.backend.as_str(), e.id))
+        self.config
+            .pinned
+            .contains(&format!("{}:{}", e.backend.as_str(), e.id))
     }
 
     /// Ctrl+P: pin the selected session to the top group, or unpin it.
     pub(crate) fn toggle_pin(&mut self) {
-        let Some(row) = self.selected_row() else { return };
+        let Some(row) = self.selected_row() else {
+            return;
+        };
         let (keys, pinned, title) = match row {
             RowRef::Session(i) => {
                 let s = &self.sessions[i];
@@ -2148,7 +2551,11 @@ impl App {
             }
             RowRef::External(i) => {
                 let e = &self.import.items[i];
-                (vec![format!("{}:{}", e.backend.as_str(), e.id)], self.external_pinned(e), e.title.clone())
+                (
+                    vec![format!("{}:{}", e.backend.as_str(), e.id)],
+                    self.external_pinned(e),
+                    e.title.clone(),
+                )
             }
             RowRef::Group(_) => {
                 self.status_message = "Select a session to pin".into();
@@ -2164,7 +2571,11 @@ impl App {
         if let Some(p) = self.rows().iter().position(|r| *r == row) {
             self.sel = p;
         }
-        self.status_message = if pinned { format!("Unpinned {title}") } else { format!("Pinned {title} — ctrl+p again unpins") };
+        self.status_message = if pinned {
+            format!("Unpinned {title}")
+        } else {
+            format!("Pinned {title} — ctrl+p again unpins")
+        };
     }
 
     pub(crate) fn is_collapsed(&self, g: GroupKey) -> bool {
@@ -2186,7 +2597,8 @@ impl App {
 
     pub(crate) fn selected_row(&self) -> Option<RowRef> {
         let rows = self.rows();
-        rows.get(self.sel.min(rows.len().saturating_sub(1))).copied()
+        rows.get(self.sel.min(rows.len().saturating_sub(1)))
+            .copied()
     }
 
     /// Selected orchestra session (from the list in Agent view, or the
@@ -2210,7 +2622,11 @@ impl App {
     pub(crate) fn move_up(&mut self) {
         let n = self.rows().len();
         if n > 0 {
-            self.sel = if self.sel == 0 { n - 1 } else { self.sel.min(n - 1) - 1 };
+            self.sel = if self.sel == 0 {
+                n - 1
+            } else {
+                self.sel.min(n - 1) - 1
+            };
         }
     }
 
@@ -2222,7 +2638,11 @@ impl App {
     }
 
     /// Transcript's latest reply line, cached by mtime.
-    pub(crate) fn summary_for(&mut self, backend: Backend, path: &std::path::Path) -> Option<String> {
+    pub(crate) fn summary_for(
+        &mut self,
+        backend: Backend,
+        path: &std::path::Path,
+    ) -> Option<String> {
         let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
         if let Some((t, s)) = self.summaries.get(path) {
             if *t == mtime {
@@ -2230,7 +2650,8 @@ impl App {
             }
         }
         let s = history::last_assistant_text(backend, path);
-        self.summaries.insert(path.to_path_buf(), (mtime, s.clone()));
+        self.summaries
+            .insert(path.to_path_buf(), (mtime, s.clone()));
         s
     }
 
@@ -2289,7 +2710,10 @@ impl App {
             }
         }
         self.finish_cleanup();
-        if self.activity_scanned.is_some_and(|t| t.elapsed().as_millis() < 1500) {
+        if self
+            .activity_scanned
+            .is_some_and(|t| t.elapsed().as_millis() < 1500)
+        {
             return;
         }
         self.activity_scanned = Some(Instant::now());
@@ -2298,12 +2722,23 @@ impl App {
             .tasks
             .values()
             .filter(|t| !self.phases.is_last(&t.phase))
-            .filter(|t| crate::lead::needs_rohan_in(&self.tasks_dir.join(&t.id), &self.phases, t, &approvals))
+            .filter(|t| {
+                crate::lead::needs_rohan_in(
+                    &self.tasks_dir.join(&t.id),
+                    &self.phases,
+                    t,
+                    &approvals,
+                )
+            })
             .map(|t| t.id.clone())
             .collect();
         // Codex sessions orchestra started: record their thread id once
         // Codex has picked it, so the list and restarts match by id.
-        for s in self.sessions.iter_mut().filter(|s| s.backend == Backend::Codex && s.external_id.is_none()) {
+        for s in self
+            .sessions
+            .iter_mut()
+            .filter(|s| s.backend == Backend::Codex && s.external_id.is_none())
+        {
             if let Some((id, _)) = switch::discover_codex_thread(&s.worktree_path, s.created_at) {
                 s.external_id = Some(id);
                 session::save_session(s);
@@ -2317,7 +2752,10 @@ impl App {
             .map(|s| {
                 let is_live = live.contains_key(&s.name);
                 let path = if !is_live {
-                    self.transcript_paths.get(&s.id).cloned().or_else(|| switch::native_transcript(s))
+                    self.transcript_paths
+                        .get(&s.id)
+                        .cloned()
+                        .or_else(|| switch::native_transcript(s))
                 } else {
                     switch::native_transcript(s)
                 };
@@ -2328,17 +2766,34 @@ impl App {
             if let Some(p) = &path {
                 self.transcript_paths.insert(sid, p.clone());
             }
-            let screen = if live.contains_key(&name) { pane_capture(&name, 12) } else { None };
-            let state = screen.as_deref().map(classify_pane).unwrap_or(PaneState::Idle);
+            let screen = if live.contains_key(&name) {
+                pane_capture(&name, 12)
+            } else {
+                None
+            };
+            let state = screen
+                .as_deref()
+                .map(classify_pane)
+                .unwrap_or(PaneState::Idle);
             if rhs_name.as_deref() == Some(name.as_str()) {
-                self.pane_reply = if backend == Backend::Claude && state == PaneState::Idle && live.contains_key(&name) {
+                self.pane_reply = if backend == Backend::Claude
+                    && state == PaneState::Idle
+                    && live.contains_key(&name)
+                {
                     pane_capture_joined(&name, 400)
                         .as_deref()
                         .and_then(pane_last_reply)
                         .map(|(prompt, reply)| {
-                            let same = self.pane_reply.as_ref().filter(|p| p.session == name && p.prompt == prompt && p.reply == reply);
+                            let same = self.pane_reply.as_ref().filter(|p| {
+                                p.session == name && p.prompt == prompt && p.reply == reply
+                            });
                             let seen = same.map_or(1, |p| p.seen.saturating_add(1));
-                            PaneReply { session: name.clone(), prompt, reply, seen }
+                            PaneReply {
+                                session: name.clone(),
+                                prompt,
+                                reply,
+                                seen,
+                            }
                         })
                 } else {
                     None
@@ -2351,7 +2806,11 @@ impl App {
             let working = state == PaneState::Working;
             let waiting = state == PaneState::Waiting;
             let background = screen.as_deref().and_then(background_work);
-            let menu = if waiting { read_menu(&name).and_then(|(_, m)| m) } else { None };
+            let menu = if waiting {
+                read_menu(&name).and_then(|(_, m)| m)
+            } else {
+                None
+            };
             let (summary, last_active) = match &path {
                 Some(p) => (
                     self.summary_for(backend, p),
@@ -2367,17 +2826,46 @@ impl App {
             let attached = live.get(&name).copied().unwrap_or(false);
             // Background shells and monitors keep a session from being
             // suspended as idle; suspending would kill them.
-            if working || background.is_some() || looping || attached || self.switching.contains_key(&name) || !self.last_used.contains_key(&name) {
+            if working
+                || background.is_some()
+                || looping
+                || attached
+                || self.switching.contains_key(&name)
+                || !self.last_used.contains_key(&name)
+            {
                 self.last_used.insert(name.clone(), Instant::now());
             }
-            self.activity.insert(name, Activity { working, waiting, menu, queued, looping, attached, summary, last_active, background });
+            self.activity.insert(
+                name,
+                Activity {
+                    working,
+                    waiting,
+                    menu,
+                    queued,
+                    looping,
+                    attached,
+                    summary,
+                    last_active,
+                    background,
+                },
+            );
         }
-        if rhs_name.is_none() || self.pane_reply.as_ref().is_some_and(|p| Some(&p.session) != rhs_name.as_ref()) {
+        if rhs_name.is_none()
+            || self
+                .pane_reply
+                .as_ref()
+                .is_some_and(|p| Some(&p.session) != rhs_name.as_ref())
+        {
             self.pane_reply = None;
         }
         // One periodic scan at a time: on a slow disk a scan can outlast
         // the interval, and overlapping scans multiply the reads.
-        if self.import.pending.is_none() && self.import.scanned.is_none_or(|t| t.elapsed().as_secs() >= 15) {
+        if self.import.pending.is_none()
+            && self
+                .import
+                .scanned
+                .is_none_or(|t| t.elapsed().as_secs() >= 15)
+        {
             self.rescan_import();
         }
         self.suspend_idle();
@@ -2491,7 +2979,8 @@ impl App {
         let selected = self.selected();
         let need = |app: &mut App| -> Option<usize> {
             if selected.is_none() {
-                app.status_message = format!("/{name}: select one of your orchestra sessions first");
+                app.status_message =
+                    format!("/{name}: select one of your orchestra sessions first");
             }
             selected
         };
@@ -2500,22 +2989,43 @@ impl App {
                 // A separate, read-only reviewer on the selected session's
                 // worktree (or the launch dir), on the default agent.
                 let (cwd, label) = match selected {
-                    Some(i) => (self.sessions[i].worktree_path.clone(), self.sessions[i].name.clone()),
+                    Some(i) => (
+                        self.sessions[i].worktree_path.clone(),
+                        self.sessions[i].name.clone(),
+                    ),
                     None => (
-                        self.repo.as_ref().map(|r| r.root.clone()).unwrap_or_else(|| self.launch_dir.clone()).to_string_lossy().to_string(),
+                        self.repo
+                            .as_ref()
+                            .map(|r| r.root.clone())
+                            .unwrap_or_else(|| self.launch_dir.clone())
+                            .to_string_lossy()
+                            .to_string(),
                         "repo".to_string(),
                     ),
                 };
                 let backend = self.config.default_backend;
-                let rname = format!("review-{}-{}", label.chars().take(24).collect::<String>(), session::unix_now() % 1000);
-                let mut sess = Session::new(rname.clone(), commands::review_prompt(args), cwd, backend);
+                let rname = format!(
+                    "review-{}-{}",
+                    label.chars().take(24).collect::<String>(),
+                    session::unix_now() % 1000
+                );
+                let mut sess =
+                    Session::new(rname.clone(), commands::review_prompt(args), cwd, backend);
                 sess.title = Some(match selected {
                     Some(i) => format!("Review: {}", self.sessions[i].display_title()),
                     None => "Review of this repo".to_string(),
                 });
                 sess.model = self.config.model_for(backend);
-                let who = switch::Target { backend, model: sess.model.clone() }.label();
-                self.start_session(sess, format!("Reviewing {label} with {who} as {rname}"), Vec::new());
+                let who = switch::Target {
+                    backend,
+                    model: sess.model.clone(),
+                }
+                .label();
+                self.start_session(
+                    sess,
+                    format!("Reviewing {label} with {who} as {rname}"),
+                    Vec::new(),
+                );
             }
             "simplify" | "autofix-pr" => {
                 let Some(i) = need(self) else { return };
@@ -2538,10 +3048,17 @@ impl App {
                     return;
                 }
                 match commands::parse_loop(args) {
-                    None => self.status_message = "usage: /loop [30s|5m|1h] <prompt>   ·   /loop stop".into(),
+                    None => {
+                        self.status_message =
+                            "usage: /loop [30s|5m|1h] <prompt>   ·   /loop stop".into()
+                    }
                     Some((secs, prompt)) => {
                         self.status_message = match commands::start_loop(&sname, secs, &prompt) {
-                            Ok(()) => format!("{sname} gets \"{}\" every {} when idle — /loop stop to end", import::one_line(&prompt, 40), fmt_secs(secs)),
+                            Ok(()) => format!(
+                                "{sname} gets \"{}\" every {} when idle — /loop stop to end",
+                                import::one_line(&prompt, 40),
+                                fmt_secs(secs)
+                            ),
                             Err(e) => e,
                         };
                     }
@@ -2562,13 +3079,18 @@ impl App {
             "btw" | "recap" => {
                 let Some(i) = need(self) else { return };
                 let recap = name == "recap";
-                let question = if recap { commands::RECAP_QUESTION.to_string() } else { args.trim().to_string() };
+                let question = if recap {
+                    commands::RECAP_QUESTION.to_string()
+                } else {
+                    args.trim().to_string()
+                };
                 if question.is_empty() {
                     self.status_message = "usage: /btw <question>".into();
                     return;
                 }
                 let Some(model) = commands::side_model(self.config.model_for(Backend::Pi)) else {
-                    self.status_message = "/btw needs a pi model (add one to ~/.pi/agent/models.json)".into();
+                    self.status_message =
+                        "/btw needs a pi model (add one to ~/.pi/agent/models.json)".into();
                     return;
                 };
                 let sess = self.sessions[i].clone_for_read();
@@ -2577,18 +3099,28 @@ impl App {
                 let m = model.clone();
                 std::thread::spawn(move || {
                     let result = commands::side_question(&sess, &q, &m);
-                    let _ = tx.send(SideAnswer { session: sess.name.clone(), question: q, recap, result });
+                    let _ = tx.send(SideAnswer {
+                        session: sess.name.clone(),
+                        question: q,
+                        recap,
+                        result,
+                    });
                 });
                 self.side_rx = Some(rx);
                 self.activity_scanned = None;
-                self.status_message = format!("Asking {} about {} (its conversation is not changed)…", model.rsplit('/').next().unwrap_or(&model), self.sessions[i].name);
+                self.status_message = format!(
+                    "Asking {} about {} (its conversation is not changed)…",
+                    model.rsplit('/').next().unwrap_or(&model),
+                    self.sessions[i].name
+                );
             }
             "spawn" | "subtask" => {
                 let Some(i) = need(self) else { return };
                 let sub = name == "subtask";
                 let (phase, text) = split_phase(args, &self.phases);
                 if text.is_empty() {
-                    self.status_message = format!("usage: /{name} [phase] <what the new task should do>");
+                    self.status_message =
+                        format!("usage: /{name} [phase] <what the new task should do>");
                     return;
                 }
                 let phases = self.phases.clone();
@@ -2607,14 +3139,22 @@ impl App {
                 let model = commands::side_model(self.config.model_for(Backend::Pi));
                 let tx = self.spawn_tx.clone();
                 let what = if sub { "sub-task" } else { "follow-up" };
-                self.status_message = format!("Starting a {what} of {} (summarizing its context first)…", origin.display_title());
+                self.status_message = format!(
+                    "Starting a {what} of {} (summarizing its context first)…",
+                    origin.display_title()
+                );
                 std::thread::spawn(move || {
                     let res = (|| {
                         // The user typed a short prompt; pull the context it
                         // needs out of the origin conversation.
-                        let context = model
-                            .as_deref()
-                            .and_then(|m| commands::side_question(&origin, &commands::spawn_context_question(&text), m).ok());
+                        let context = model.as_deref().and_then(|m| {
+                            commands::side_question(
+                                &origin,
+                                &commands::spawn_context_question(&text),
+                                m,
+                            )
+                            .ok()
+                        });
                         let mut prompt = text.clone();
                         if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
                             prompt.push_str("\n\nContext from the originating session:\n");
@@ -2637,7 +3177,11 @@ impl App {
                                 said: None,
                             },
                         )?;
-                        Ok(format!("Started {what} {} in {project} · {}", sess.name, phases.label(&phase)))
+                        Ok(format!(
+                            "Started {what} {} in {project} · {}",
+                            sess.name,
+                            phases.label(&phase)
+                        ))
                     })();
                     let _ = tx.send(res);
                 });
@@ -2647,7 +3191,10 @@ impl App {
                     self.status_message = format!("usage: /{name} <prompt>");
                     return;
                 }
-                let proj = self.kanban_project.clone().unwrap_or_else(|| "default".to_string());
+                let proj = self
+                    .kanban_project
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
                 match name {
                     "feature" => {
                         let phase = self.kanban_phase.clone();
@@ -2709,13 +3256,26 @@ impl App {
     pub(crate) fn branch_session(&mut self, i: usize, name: &str) -> String {
         let src = self.sessions[i].clone_for_read();
         let new_name = if name.is_empty() {
-            format!("{}-b{}", src.name.chars().take(28).collect::<String>(), session::unix_now() % 1000)
+            format!(
+                "{}-b{}",
+                src.name.chars().take(28).collect::<String>(),
+                session::unix_now() % 1000
+            )
         } else {
             rename::sanitize_name(name)
         };
-        let mut dst = Session::new(new_name.clone(), src.prompt.clone(), String::new(), src.backend);
+        let mut dst = Session::new(
+            new_name.clone(),
+            src.prompt.clone(),
+            String::new(),
+            src.backend,
+        );
         dst.model = src.model.clone();
-        dst.title = Some(if name.is_empty() { format!("{} (branch)", src.display_title()) } else { name.to_string() });
+        dst.title = Some(if name.is_empty() {
+            format!("{} (branch)", src.display_title())
+        } else {
+            name.to_string()
+        });
         let carried = match Self::branch_worktree(&src, &mut dst) {
             Ok(c) => c,
             Err(e) => return format!("Branch failed: {e}"),
@@ -2745,7 +3305,8 @@ impl App {
             return Ok(String::new());
         };
         let head = repo::git(src_dir, &["rev-parse", "HEAD"]);
-        let wt = worktree::create_worktree_from(&r, &dst.name, head.as_deref()).map_err(|e| e.to_string())?;
+        let wt = worktree::create_worktree_from(&r, &dst.name, head.as_deref())
+            .map_err(|e| e.to_string())?;
         let carried = match worktree::carry_changes(src_dir, &wt.path) {
             Ok(n) if n > 0 => " with its uncommitted work".into(),
             Ok(_) => String::new(),
@@ -2762,7 +3323,10 @@ impl App {
     pub(crate) fn open_fork_picker(&mut self) {
         if self.mode == ViewMode::Agent {
             if let Some(ext) = self.selected_external() {
-                self.open_picker(PickPurpose::ForkExternal { id: ext.id, title: ext.title });
+                self.open_picker(PickPurpose::ForkExternal {
+                    id: ext.id,
+                    title: ext.title,
+                });
                 return;
             }
         }
@@ -2779,7 +3343,8 @@ impl App {
     pub(crate) fn fork_session(&mut self, i: usize, target: &switch::Target) {
         let src = self.sessions[i].clone_for_read();
         let kanban_meta = if self.is_task(&src) {
-            self.task_of(&src).map(|t| (t.project.clone(), t.kind, t.phase.clone()))
+            self.task_of(&src)
+                .map(|t| (t.project.clone(), t.kind, t.phase.clone()))
         } else {
             None
         };
@@ -2816,7 +3381,12 @@ impl App {
         self.status_message = format!("Forking {} into {label}…", src.display_title());
         std::thread::spawn(move || {
             let result = switch::switch(&mut dst, &target);
-            let _ = tx.send(SwitchDone { session: dst, result, fork: Some((msg, Vec::new())), kanban_meta });
+            let _ = tx.send(SwitchDone {
+                session: dst,
+                result,
+                fork: Some((msg, Vec::new())),
+                kanban_meta,
+            });
         });
     }
 
@@ -2833,20 +3403,40 @@ impl App {
     /// Everything a session can run on: Claude Code and Codex (their own
     /// default model, plus Claude's model aliases) and every model pi knows.
     pub(crate) fn pick_options(&mut self) -> Vec<PickOption> {
-        let t = |backend, model: Option<&str>| switch::Target { backend, model: model.map(str::to_string) };
-        let mut v = vec![
-            PickOption { name: "Claude Code".into(), desc: "its default model".into(), target: t(Backend::Claude, None) },
-        ];
-        for (alias, desc) in [("opus", "Anthropic's most capable everyday model"), ("sonnet", "faster, cheaper"), ("haiku", "fastest")] {
-            v.push(PickOption { name: format!("Claude Code · {alias}"), desc: desc.into(), target: t(Backend::Claude, Some(alias)) });
+        let t = |backend, model: Option<&str>| switch::Target {
+            backend,
+            model: model.map(str::to_string),
+        };
+        let mut v = vec![PickOption {
+            name: "Claude Code".into(),
+            desc: "its default model".into(),
+            target: t(Backend::Claude, None),
+        }];
+        for (alias, desc) in [
+            ("opus", "Anthropic's most capable everyday model"),
+            ("sonnet", "faster, cheaper"),
+            ("haiku", "fastest"),
+        ] {
+            v.push(PickOption {
+                name: format!("Claude Code · {alias}"),
+                desc: desc.into(),
+                target: t(Backend::Claude, Some(alias)),
+            });
         }
-        v.push(PickOption { name: "Codex".into(), desc: "its default model".into(), target: t(Backend::Codex, None) });
+        v.push(PickOption {
+            name: "Codex".into(),
+            desc: "its default model".into(),
+            target: t(Backend::Codex, None),
+        });
         if self.pi_models.is_none() {
             // Still loading: wait for the background load rather than
             // starting a second one.
             self.pi_models = self.pi_models_rx.take().and_then(|rx| rx.recv().ok());
         }
-        let models = self.pi_models.get_or_insert_with(config::pi_models_table).clone();
+        let models = self
+            .pi_models
+            .get_or_insert_with(config::pi_models_table)
+            .clone();
         for (provider, model, ctx) in models {
             v.push(PickOption {
                 name: format!("pi · {model}"),
@@ -2855,7 +3445,11 @@ impl App {
             });
         }
         if !v.iter().any(|o| o.target.backend == Backend::Pi) {
-            v.push(PickOption { name: "pi".into(), desc: "its default model (add providers in ~/.pi/agent/models.json)".into(), target: t(Backend::Pi, None) });
+            v.push(PickOption {
+                name: "pi".into(),
+                desc: "its default model (add providers in ~/.pi/agent/models.json)".into(),
+                target: t(Backend::Pi, None),
+            });
         }
         v
     }
@@ -2863,10 +3457,19 @@ impl App {
     pub(crate) fn open_picker(&mut self, purpose: PickPurpose) {
         let options = self.pick_options();
         let current = self.picker_current(&purpose, &options);
-        self.overlay = Some(Overlay::Picker(Picker { purpose, options, selected: current.unwrap_or(0), filter: String::new() }));
+        self.overlay = Some(Overlay::Picker(Picker {
+            purpose,
+            options,
+            selected: current.unwrap_or(0),
+            filter: String::new(),
+        }));
     }
 
-    pub(crate) fn picker_current(&self, purpose: &PickPurpose, options: &[PickOption]) -> Option<usize> {
+    pub(crate) fn picker_current(
+        &self,
+        purpose: &PickPurpose,
+        options: &[PickOption],
+    ) -> Option<usize> {
         if let PickPurpose::MoveProject(name) = purpose {
             let cur_proj = self
                 .sessions
@@ -2890,9 +3493,14 @@ impl App {
                 (t.backend, t.model)
             }
             PickPurpose::MoveProject(_) => unreachable!(),
-            PickPurpose::Default => (self.config.default_backend, self.config.model_for(self.config.default_backend)),
+            PickPurpose::Default => (
+                self.config.default_backend,
+                self.config.model_for(self.config.default_backend),
+            ),
         };
-        options.iter().position(|o| o.target.backend == b && o.target.model == m)
+        options
+            .iter()
+            .position(|o| o.target.backend == b && o.target.model == m)
     }
 
     pub(crate) fn apply_pick(&mut self, picker: Picker) {
@@ -2902,26 +3510,39 @@ impl App {
         };
         match picker.purpose {
             PickPurpose::Switch(name) => {
-                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
+                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else {
+                    return;
+                };
                 self.status_message = self.switch_session(idx, &opt.target);
             }
             PickPurpose::ForkSession(name) => {
-                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
+                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else {
+                    return;
+                };
                 self.fork_session(idx, &opt.target);
             }
             PickPurpose::ForkExternal { id, .. } => {
-                let Some(ext) = self.import.items.iter().find(|e| e.id == id).cloned() else { return };
+                let Some(ext) = self.import.items.iter().find(|e| e.id == id).cloned() else {
+                    return;
+                };
                 self.import_fork(ext, &opt.target);
             }
             PickPurpose::PhaseDefault(phase) => {
                 let _ = self.db.set_phase_target(&phase, &opt.target);
                 self.reload_phases();
-                self.status_message =
-                    format!("Default model for {} set to {}", self.phases.label(&phase), opt.target.label());
+                self.status_message = format!(
+                    "Default model for {} set to {}",
+                    self.phases.label(&phase),
+                    opt.target.label()
+                );
             }
             PickPurpose::MoveProject(name) => {
-                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { return };
-                let Some(task_id) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else { return };
+                let Some(idx) = self.sessions.iter().position(|s| s.name == name) else {
+                    return;
+                };
+                let Some(task_id) = self.task_of(&self.sessions[idx]).map(|t| t.id.clone()) else {
+                    return;
+                };
                 match self.db.move_project(&task_id, &opt.name) {
                     Ok(proj) => {
                         if let Some(t) = self.tasks.get_mut(&task_id) {
@@ -2929,14 +3550,18 @@ impl App {
                             t.updated_at = session::unix_now();
                         }
                         self.projects = self.db.list_projects();
-                        self.status_message = format!("Moved '{}' to project '{proj}'", self.sessions[idx].display_title());
+                        self.status_message = format!(
+                            "Moved '{}' to project '{proj}'",
+                            self.sessions[idx].display_title()
+                        );
                     }
                     Err(e) => self.status_message = format!("Move project failed: {e}"),
                 }
             }
             PickPurpose::Default => {
                 self.config.default_backend = opt.target.backend;
-                self.config.set_model(opt.target.backend, opt.target.model.clone());
+                self.config
+                    .set_model(opt.target.backend, opt.target.model.clone());
                 self.config.save();
                 self.status_message = format!("New sessions will use {}", opt.target.label());
             }
@@ -2955,7 +3580,10 @@ impl App {
             }
             return Ok(t);
         }
-        Ok(switch::Target { backend: Backend::Pi, model: Some(resolve_pi_model(spec)?) })
+        Ok(switch::Target {
+            backend: Backend::Pi,
+            model: Some(resolve_pi_model(spec)?),
+        })
     }
 
     /// Move session `idx` to `target`, keeping its conversation, and
@@ -2965,21 +3593,35 @@ impl App {
     /// long. Their agent process ends; the conversation is kept and Enter
     /// resumes it.
     pub(crate) fn suspend_idle(&mut self) {
-        let Some(after) = self.config.suspend_after() else { return };
+        let Some(after) = self.config.suspend_after() else {
+            return;
+        };
         let now = session::unix_now();
         let idle: Vec<usize> = (0..self.sessions.len())
             .filter(|&i| {
                 let s = &self.sessions[i];
-                let recent_write = self.activity.get(&s.name).and_then(|a| a.last_active).is_some_and(|t| now.saturating_sub(t) < after.as_secs());
-                matches!(s.state, SessionState::Working | SessionState::Idle | SessionState::NeedsInput)
-                    && crate::cleanup::session_may_stop(self.stop_facts(s))
+                let recent_write = self
+                    .activity
+                    .get(&s.name)
+                    .and_then(|a| a.last_active)
+                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
+                matches!(
+                    s.state,
+                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
+                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
                     && !recent_write
-                    && self.last_used.get(&s.name).is_some_and(|t| t.elapsed() >= after)
+                    && self
+                        .last_used
+                        .get(&s.name)
+                        .is_some_and(|t| t.elapsed() >= after)
             })
             .collect();
         for i in idle {
             let msg = self.suspend_session(i, session::StopReason::Idle);
-            self.status_message = format!("{msg} after {} — Enter resumes it", session::idle_minutes_text(after.as_secs() / 60));
+            self.status_message = format!(
+                "{msg} after {} — Enter resumes it",
+                session::idle_minutes_text(after.as_secs() / 60)
+            );
         }
     }
 
@@ -2993,7 +3635,9 @@ impl App {
             _ => PaneState::Idle,
         };
         let waited_on = self.members.get(&s.id).is_some_and(|m| {
-            self.tasks.get(&m.task_id).is_some_and(|t| !self.phases.is_last(&t.phase))
+            self.tasks
+                .get(&m.task_id)
+                .is_some_and(|t| !self.phases.is_last(&t.phase))
                 && crate::cleanup::role_waited_on(&self.tasks_dir.join(&m.task_id), m.role)
         });
         crate::cleanup::StopFacts {
@@ -3021,8 +3665,14 @@ impl App {
             let done = self.phases.is_last(&task.phase);
             let mut members = Vec::new();
             if !done {
-                for (sid, m) in self.members.iter().filter(|(_, m)| m.task_id == task.id && m.role != Role::Orchestrator) {
-                    let Some(s) = self.sessions.iter().find(|s| &s.id == sid) else { continue };
+                for (sid, m) in self
+                    .members
+                    .iter()
+                    .filter(|(_, m)| m.task_id == task.id && m.role != Role::Orchestrator)
+                {
+                    let Some(s) = self.sessions.iter().find(|s| &s.id == sid) else {
+                        continue;
+                    };
                     let is_live = live.contains_key(&s.name);
                     members.push(TidyMember {
                         session_id: sid.clone(),
@@ -3030,7 +3680,8 @@ impl App {
                         live: is_live,
                         stop: self.stop_facts(s),
                         // Read the documents only for running agents.
-                        finished: is_live && crate::cleanup::member_finished(&self.phases, task, m.role),
+                        finished: is_live
+                            && crate::cleanup::member_finished(&self.phases, task, m.role),
                         last_write: self.activity.get(&s.name).and_then(|a| a.last_active),
                     });
                 }
@@ -3040,12 +3691,26 @@ impl App {
                 .map(|i| &self.sessions[i])
                 .filter(|o| self.status_of(o) != Status::Stopped)
                 // Done tasks are cleaned up whatever their documents say.
-                .map(|o| crate::cleanup::StopFacts { waited_on: false, ..self.stop_facts(o) });
+                .map(|o| crate::cleanup::StopFacts {
+                    waited_on: false,
+                    ..self.stop_facts(o)
+                });
             input.push(TidyTask {
                 id: task.id.clone(),
                 done,
-                done_at: if done { self.db.transitions_for(&task.id).last().map(|t| t.created_at) } else { None },
-                cleanup: if done { self.db.cleanup_row(&task.id) } else { None },
+                done_at: if done {
+                    self.db
+                        .transitions_for(&task.id)
+                        .last()
+                        .map(|t| t.created_at)
+                } else {
+                    None
+                },
+                cleanup: if done {
+                    self.db.cleanup_row(&task.id)
+                } else {
+                    None
+                },
                 orchestrator,
                 members,
             });
@@ -3053,11 +3718,21 @@ impl App {
         let plan = crate::cleanup::plan_tidy(&input, now);
         let mut stopped = Vec::new();
         for id in &plan.stop {
-            let Some(i) = self.sessions.iter().position(|s| &s.id == id) else { continue };
-            let Some(m) = self.members.get(id) else { continue };
-            let Some(task) = self.tasks.get(&m.task_id) else { continue };
+            let Some(i) = self.sessions.iter().position(|s| &s.id == id) else {
+                continue;
+            };
+            let Some(m) = self.members.get(id) else {
+                continue;
+            };
+            let Some(task) = self.tasks.get(&m.task_id) else {
+                continue;
+            };
             let short = task.id.get(..8).unwrap_or(&task.id);
-            let why = format!("task {short} is in {}; {} done", task.phase, m.role.doc().file);
+            let why = format!(
+                "task {short} is in {}; {} done",
+                task.phase,
+                m.role.doc().file
+            );
             crate::cleanup::stop_member(&mut self.sessions[i], &why);
             self.last_used.remove(&self.sessions[i].name);
             stopped.push(self.sessions[i].display_title());
@@ -3066,7 +3741,10 @@ impl App {
             self.status_message = format!("Stopped finished agents: {}", stopped.join(", "));
         }
         if let (Some(task_id), None) = (plan.clean, &self.cleaning) {
-            let title = self.orchestrator_index(&task_id).map(|i| self.sessions[i].display_title()).unwrap_or_else(|| task_id.clone());
+            let title = self
+                .orchestrator_index(&task_id)
+                .map(|i| self.sessions[i].display_title())
+                .unwrap_or_else(|| task_id.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             self.cleaning = Some(rx);
             std::thread::spawn(move || {
@@ -3102,7 +3780,11 @@ impl App {
     /// Session.stopped and ~/.orchestra/logs/suspend.log.
     pub(crate) fn suspend_session(&mut self, idx: usize, reason: session::StopReason) -> String {
         let name = self.sessions[idx].name.clone();
-        let idle_minutes = self.last_used.get(&name).map(|t| t.elapsed().as_secs() / 60).unwrap_or(0);
+        let idle_minutes = self
+            .last_used
+            .get(&name)
+            .map(|t| t.elapsed().as_secs() / 60)
+            .unwrap_or(0);
         self.last_used.remove(&name);
         let s = &mut self.sessions[idx];
         session::stop(s, reason, idle_minutes);
@@ -3131,7 +3813,10 @@ impl App {
     pub(crate) fn switch_session(&mut self, idx: usize, target: &switch::Target) -> String {
         let name = self.sessions[idx].name.clone();
         if let Some(t) = self.switching.get(&name) {
-            return format!("{} is already switching to {t}", self.sessions[idx].display_title());
+            return format!(
+                "{} is already switching to {t}",
+                self.sessions[idx].display_title()
+            );
         }
         let mut copy = self.sessions[idx].clone_for_read();
         let target = target.clone();
@@ -3139,9 +3824,18 @@ impl App {
         self.switching.insert(name, target.label());
         std::thread::spawn(move || {
             let result = switch::switch(&mut copy, &target);
-            let _ = tx.send(SwitchDone { session: copy, result, fork: None, kanban_meta: None });
+            let _ = tx.send(SwitchDone {
+                session: copy,
+                result,
+                fork: None,
+                kanban_meta: None,
+            });
         });
-        format!("Switching {} to {} — it keeps running until the switch is ready", self.sessions[idx].display_title(), self.switching[&self.sessions[idx].name])
+        format!(
+            "Switching {} to {} — it keeps running until the switch is ready",
+            self.sessions[idx].display_title(),
+            self.switching[&self.sessions[idx].name]
+        )
     }
 
     /// Apply finished switches and forks (called every frame).
@@ -3157,7 +3851,11 @@ impl App {
                             model: done.session.model.clone(),
                         }
                         .label();
-                        if self.db.create_task(&done.session.id, &project, kind, &phase, Some(&label)).is_ok() {
+                        if self
+                            .db
+                            .create_task(&done.session.id, &project, kind, &phase, Some(&label))
+                            .is_ok()
+                        {
                             self.reload_tasks();
                         }
                     }
@@ -3170,11 +3868,18 @@ impl App {
                     }
                 }
                 (Ok(summary), None) => {
-                    let Some(idx) = self.sessions.iter().position(|s| s.name == name) else { continue };
+                    let Some(idx) = self.sessions.iter().position(|s| s.name == name) else {
+                        continue;
+                    };
                     self.sessions[idx] = done.session;
                     let sess = &mut self.sessions[idx];
-                    let _ = Command::new("tmux").args(["kill-session", "-t", &name]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-                    let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
+                    let _ = Command::new("tmux")
+                        .args(["kill-session", "-t", &name])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    let _ =
+                        std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
                     sess.state = SessionState::Initializing;
                     self.status_message = match session::spawn(sess) {
                         Ok(()) => summary,
@@ -3183,7 +3888,9 @@ impl App {
                     session::save_session(sess);
                     self.activity_scanned = None;
                 }
-                (Err(e), None) => self.status_message = format!("Switch failed, nothing changed: {e}"),
+                (Err(e), None) => {
+                    self.status_message = format!("Switch failed, nothing changed: {e}")
+                }
             }
         }
     }
@@ -3202,7 +3909,12 @@ impl App {
         self.sync_rhs_draft();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         let insert = |app: &mut App, t: &str| {
-            let at = app.input.char_indices().nth(app.cursor_pos).map(|(i, _)| i).unwrap_or(app.input.len());
+            let at = app
+                .input
+                .char_indices()
+                .nth(app.cursor_pos)
+                .map(|(i, _)| i)
+                .unwrap_or(app.input.len());
             app.input.insert_str(at, t);
             app.cursor_pos += t.chars().count();
         };
@@ -3211,7 +3923,12 @@ impl App {
         }
         if self.input_mode == InputMode::RhsReply {
             let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let at = self.rhs_input.char_indices().nth(self.rhs_cursor).map(|(i, _)| i).unwrap_or(self.rhs_input.len());
+            let at = self
+                .rhs_input
+                .char_indices()
+                .nth(self.rhs_cursor)
+                .map(|(i, _)| i)
+                .unwrap_or(self.rhs_input.len());
             self.rhs_input.insert_str(at, &flat);
             self.rhs_cursor += flat.chars().count();
             return;
@@ -3252,7 +3969,10 @@ impl App {
     pub(crate) fn set_model(&mut self, model: Option<String>) -> String {
         let b = self.config.default_backend;
         let Some(model) = model else {
-            return format!("Default: {} — /model <name> to change, /model - to reset", self.backend_label(b));
+            return format!(
+                "Default: {} — /model <name> to change, /model - to reset",
+                self.backend_label(b)
+            );
         };
         if model == "-" {
             self.config.set_model(b, None);
@@ -3268,9 +3988,15 @@ impl App {
                 Ok(found) if found.len() == 1 => {
                     self.config.set_model(b, Some(found[0].clone()));
                 }
-                Ok(found) if found.contains(&model) => self.config.set_model(b, Some(model.clone())),
+                Ok(found) if found.contains(&model) => {
+                    self.config.set_model(b, Some(model.clone()))
+                }
                 Ok(found) => {
-                    return format!("'{model}' matches {} models: {}", found.len(), found.join(", "));
+                    return format!(
+                        "'{model}' matches {} models: {}",
+                        found.len(),
+                        found.join(", ")
+                    );
                 }
                 // pi missing or broken: store as typed; pi reports errors.
                 Err(_) => self.config.set_model(b, Some(model.clone())),
@@ -3305,9 +4031,17 @@ impl App {
             },
             None => sess.worktree_path = self.launch_dir.to_string_lossy().to_string(),
         }
-        let where_ = if sess.branch.is_some() { "worktree" } else { "no repo, no worktree" };
+        let where_ = if sess.branch.is_some() {
+            "worktree"
+        } else {
+            "no repo, no worktree"
+        };
         let label = sess.tag();
-        self.start_session(sess, format!("Dispatched {name} [{label}, {where_}]"), warnings);
+        self.start_session(
+            sess,
+            format!("Dispatched {name} [{label}, {where_}]"),
+            warnings,
+        );
     }
 
     /// Spawn + persist + select a session. Shared by dispatch and import.
@@ -3334,10 +4068,15 @@ impl App {
     /// `i` / `/import`: jump to the first Claude Code / Codex session.
     pub(crate) fn open_import(&mut self) {
         self.rescan_import();
-        match self.rows().iter().position(|r| matches!(r, RowRef::External(_))) {
+        match self
+            .rows()
+            .iter()
+            .position(|r| matches!(r, RowRef::External(_)))
+        {
             Some(p) => self.sel = p,
             None => {
-                self.status_message = "No Claude Code or Codex sessions here — press a to show all directories".into()
+                self.status_message =
+                    "No Claude Code or Codex sessions here — press a to show all directories".into()
             }
         }
     }
@@ -3346,7 +4085,12 @@ impl App {
         if self.import.all_repos {
             None
         } else {
-            Some(self.repo.as_ref().map(|r| r.root.clone()).unwrap_or_else(|| self.launch_dir.clone()))
+            Some(
+                self.repo
+                    .as_ref()
+                    .map(|r| r.root.clone())
+                    .unwrap_or_else(|| self.launch_dir.clone()),
+            )
         }
     }
 
@@ -3364,7 +4108,9 @@ impl App {
     }
 
     pub(crate) fn finish_import_scan(&mut self) {
-        let Some(rx) = &self.import.pending else { return };
+        let Some(rx) = &self.import.pending else {
+            return;
+        };
         match rx.try_recv() {
             Ok((under, items)) => {
                 self.import.pending = None;
@@ -3405,13 +4151,22 @@ impl App {
     pub(crate) fn imported_name(ext: &ExternalSession) -> String {
         let base = rename::sanitize_name(&ext.title);
         let base: String = base.split('-').take(3).collect::<Vec<_>>().join("-");
-        let short: String = ext.id.chars().filter(|c| c.is_ascii_hexdigit()).take(4).collect();
+        let short: String = ext
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .take(4)
+            .collect();
         let prefix = match ext.backend {
             Backend::Claude => "cc",
             Backend::Codex => "cx",
             Backend::Pi => "pi",
         };
-        if base.is_empty() { format!("{prefix}-{short}") } else { format!("{prefix}-{base}-{short}") }
+        if base.is_empty() {
+            format!("{prefix}-{short}")
+        } else {
+            format!("{prefix}-{base}-{short}")
+        }
     }
 
     /// Enter in Import View: resume with the session's own CLI, in its
@@ -3431,14 +4186,26 @@ impl App {
             return;
         }
         if !std::path::Path::new(&ext.cwd).is_dir() {
-            self.status_message = format!("{} no longer exists; press p to fork into pi instead", ext.cwd);
+            self.status_message = format!(
+                "{} no longer exists; press p to fork into pi instead",
+                ext.cwd
+            );
             return;
         }
         let name = Self::imported_name(&ext);
-        let mut sess = Session::new(name.clone(), ext.title.clone(), ext.cwd.clone(), ext.backend);
+        let mut sess = Session::new(
+            name.clone(),
+            ext.title.clone(),
+            ext.cwd.clone(),
+            ext.backend,
+        );
         sess.origin = Origin::Resumed;
         sess.external_id = Some(ext.id.clone());
-        self.start_session(sess, format!("Resumed {} session as {name}", ext.backend.as_str()), Vec::new());
+        self.start_session(
+            sess,
+            format!("Resumed {} session as {name}", ext.backend.as_str()),
+            Vec::new(),
+        );
         self.mode = ViewMode::Agent;
     }
 
@@ -3446,7 +4213,11 @@ impl App {
     /// (whose state was lost — reuse its directory, the id is the key) or
     /// one started with plain `pi` (copied into a new session directory).
     pub(crate) fn adopt_pi(&mut self, ext: ExternalSession) {
-        let cwd = if std::path::Path::new(&ext.cwd).is_dir() { ext.cwd.clone() } else { self.launch_dir.to_string_lossy().to_string() };
+        let cwd = if std::path::Path::new(&ext.cwd).is_dir() {
+            ext.cwd.clone()
+        } else {
+            self.launch_dir.to_string_lossy().to_string()
+        };
         let name = Self::imported_name(&ext);
         let mut sess = Session::new(name.clone(), ext.title.clone(), cwd, Backend::Pi);
         sess.origin = Origin::Resumed;
@@ -3456,14 +4227,22 @@ impl App {
             sess.id = ext.id.clone();
         } else {
             let dir = sess.pi_session_dir();
-            let copied = std::fs::create_dir_all(&dir)
-                .and_then(|_| std::fs::copy(&ext.path, dir.join(ext.path.file_name().unwrap_or_default())));
+            let copied = std::fs::create_dir_all(&dir).and_then(|_| {
+                std::fs::copy(
+                    &ext.path,
+                    dir.join(ext.path.file_name().unwrap_or_default()),
+                )
+            });
             if let Err(e) = copied {
                 self.status_message = format!("Could not copy the pi session: {e}");
                 return;
             }
         }
-        self.start_session(sess, format!("Adopted pi session \"{}\" as {name}", ext.title), Vec::new());
+        self.start_session(
+            sess,
+            format!("Adopted pi session \"{}\" as {name}", ext.title),
+            Vec::new(),
+        );
     }
 
     /// Ctrl+F on an external session: fork the transcript into `target` in a
@@ -3530,7 +4309,12 @@ impl App {
                 });
                 switch::switch(&mut sess, &target)
             };
-            let _ = tx.send(SwitchDone { session: sess, result, fork: Some((msg, warnings)), kanban_meta: None });
+            let _ = tx.send(SwitchDone {
+                session: sess,
+                result,
+                fork: Some((msg, warnings)),
+                kanban_meta: None,
+            });
         });
     }
 
@@ -3541,7 +4325,11 @@ impl App {
         let title = title.trim();
         let s = &mut self.sessions[idx];
         let old = s.display_title();
-        s.title = if title.is_empty() { None } else { Some(title.to_string()) };
+        s.title = if title.is_empty() {
+            None
+        } else {
+            Some(title.to_string())
+        };
         session::save_session(s);
         let s = &self.sessions[idx];
         if title.is_empty() {
@@ -3593,12 +4381,20 @@ impl App {
 
         // Deleting a task's orchestrator deletes the task, so its workers go
         // first. The task's documents in ~/.orchestra/tasks/<id>/ are kept.
-        let member = self.sessions.iter().find(|s| s.name == name).and_then(|s| self.members.get(&s.id).cloned());
+        let member = self
+            .sessions
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| self.members.get(&s.id).cloned());
         if let Some(m) = member.as_ref().filter(|m| m.role == Role::Orchestrator) {
             let workers: Vec<String> = self
                 .sessions
                 .iter()
-                .filter(|s| self.members.get(&s.id).is_some_and(|w| w.task_id == m.task_id && w.role != Role::Orchestrator))
+                .filter(|s| {
+                    self.members
+                        .get(&s.id)
+                        .is_some_and(|w| w.task_id == m.task_id && w.role != Role::Orchestrator)
+                })
                 .map(|s| s.name.clone())
                 .collect();
             for w in workers {
@@ -3614,24 +4410,37 @@ impl App {
             .status();
         match kill {
             Ok(s) if s.success() => logs.push(format!("tmux '{name}' killed")),
-            Ok(_) => logs.push(format!("tmux kill-session failed for '{name}' (may already be gone)")),
+            Ok(_) => logs.push(format!(
+                "tmux kill-session failed for '{name}' (may already be gone)"
+            )),
             Err(e) => logs.push(format!("tmux unavailable: {e}")),
         }
 
         // 2. Remove the git worktree + branch — only if orchestra created
         // them. Imported sessions run in their original directory, and
         // their Claude/Codex transcripts are never deleted.
-        let owned = self.sessions.iter().find(|s| s.name == name).and_then(|s| s.owned_worktree());
+        let owned = self
+            .sessions
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.owned_worktree());
         match owned {
-            Some((repo_root, wt, branch)) => match worktree::remove_worktree(&repo_root, &wt, &branch) {
-                Ok(()) => logs.push("worktree removed".to_string()),
-                Err(e) => logs.push(format!("worktree remove failed: {e}")),
-            },
+            Some((repo_root, wt, branch)) => {
+                match worktree::remove_worktree(&repo_root, &wt, &branch) {
+                    Ok(()) => logs.push("worktree removed".to_string()),
+                    Err(e) => logs.push(format!("worktree remove failed: {e}")),
+                }
+            }
             None => logs.push("directory left in place".to_string()),
         }
 
         // Keep the transcript findable after the session's state is gone.
-        if let Some(s) = self.sessions.iter().find(|s| s.name == name).filter(|_| member.is_some()) {
+        if let Some(s) = self
+            .sessions
+            .iter()
+            .find(|s| s.name == name)
+            .filter(|_| member.is_some())
+        {
             if let Some(p) = switch::native_transcript(s) {
                 if let Err(e) = self.db.set_transcript(&s.id, &p.to_string_lossy()) {
                     logs.push(format!("transcript not logged: {e}"));
@@ -3639,7 +4448,7 @@ impl App {
             }
         }
 
-                // 3. Remove the state directory + .ready marker.
+        // 3. Remove the state directory + .ready marker.
         let state_dir = paths::sessions_dir().join(name);
         let ready_marker = paths::sessions_dir().join(format!("{name}.ready"));
         let mut rm_ok = std::fs::remove_dir_all(&state_dir).is_ok();
@@ -3721,8 +4530,10 @@ impl App {
                     None => "tmux + state; directory kept".to_string(),
                 };
                 self.pending_delete = Some(idx);
-                self.status_message =
-                    format!("Press Ctrl+X again to DELETE '{}' ({what}). Any other key cancels.", s.display_title());
+                self.status_message = format!(
+                    "Press Ctrl+X again to DELETE '{}' ({what}). Any other key cancels.",
+                    s.display_title()
+                );
             }
         }
     }
@@ -3759,7 +4570,9 @@ pub(crate) enum PaneState {
 }
 
 pub(crate) fn pane_state(name: &str) -> PaneState {
-    pane_capture(name, 12).map(|t| classify_pane(&t)).unwrap_or(PaneState::Idle)
+    pane_capture(name, 12)
+        .map(|t| classify_pane(&t))
+        .unwrap_or(PaneState::Idle)
 }
 
 /// The visible pane plus `back` lines of scrollback.
@@ -3775,7 +4588,15 @@ pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
 /// The visible pane plus `back` lines of scrollback, wrapped lines joined.
 pub(crate) fn pane_capture_joined(name: &str, back: u32) -> Option<String> {
     let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-J", "-t", name, "-S", &format!("-{back}")])
+        .args([
+            "capture-pane",
+            "-p",
+            "-J",
+            "-t",
+            name,
+            "-S",
+            &format!("-{back}"),
+        ])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -3838,7 +4659,9 @@ pub(crate) fn mark_highlights(ansi: &str) -> String {
                             i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
                         }
                         c if !bg
-                            && c.parse::<u8>().is_ok_and(|n| (40..=47).contains(&n) || (100..=107).contains(&n)) =>
+                            && c.parse::<u8>().is_ok_and(|n| {
+                                (40..=47).contains(&n) || (100..=107).contains(&n)
+                            }) =>
                         {
                             out.push(HL_ON);
                             bg = true;
@@ -3876,7 +4699,11 @@ pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> 
         .ok()?;
     let marked = mark_highlights(&String::from_utf8_lossy(&out.stdout));
     let state = classify_pane(&strip_marks(&marked));
-    let menu = if state == PaneState::Waiting { extract_menu(&marked) } else { None };
+    let menu = if state == PaneState::Waiting {
+        extract_menu(&marked)
+    } else {
+        None
+    };
     Some((state, menu))
 }
 
@@ -3887,13 +4714,21 @@ pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> 
 pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
     let plain: Vec<String> = lines.iter().map(|l| strip_marks(l)).collect();
-    let is_cursor = |l: &str| l.trim_start().strip_prefix('❯').is_some_and(|r| !r.trim().is_empty());
+    let is_cursor = |l: &str| {
+        l.trim_start()
+            .strip_prefix('❯')
+            .is_some_and(|r| !r.trim().is_empty())
+    };
     let cur = plain.iter().rposition(|l| is_cursor(l))?;
     let is_rule = |l: &str| {
         let t = l.trim();
         t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
     };
-    let start = plain[..cur].iter().rposition(|l| is_rule(l)).map(|i| i + 1).unwrap_or(cur.saturating_sub(15));
+    let start = plain[..cur]
+        .iter()
+        .rposition(|l| is_rule(l))
+        .map(|i| i + 1)
+        .unwrap_or(cur.saturating_sub(15));
     let end = plain.iter().rposition(|l| !l.trim().is_empty())?;
     let menu: Vec<String> = lines[start..=end.max(cur)]
         .iter()
@@ -3908,7 +4743,10 @@ pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
 /// lists `↳ …` under "Queued follow-up inputs" or "Messages to be
 /// submitted …". Wrapped lines are joined back together.
 pub(crate) fn screen_queue(text: &str) -> Vec<String> {
-    screen_queue_items(text).into_iter().map(|(_, t)| t).collect()
+    screen_queue_items(text)
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect()
 }
 
 /// `screen_queue` with each item marked true when it is a steer (pi's
@@ -3922,7 +4760,8 @@ pub(crate) fn screen_queue_items(text: &str) -> Vec<(bool, String)> {
     let mut in_codex = false;
     for line in text.lines() {
         let t = line.trim();
-        let is_codex_head = t.contains("Queued follow-up inputs") || t.contains("Messages to be submitted");
+        let is_codex_head =
+            t.contains("Queued follow-up inputs") || t.contains("Messages to be submitted");
         if is_codex_head {
             in_codex = true;
             codex_steer = t.contains("Messages to be submitted");
@@ -3988,15 +4827,24 @@ pub(crate) fn menu_has_option(menu: &[String], n: char) -> bool {
 /// Only the last 3 non-empty lines (the status bar) are read.
 pub(crate) fn background_work(text: &str) -> Option<String> {
     const KINDS: [&str; 4] = ["shell", "monitor", "background task", "task"];
-    let tail: Vec<&str> = text.lines().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
+    let tail: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .collect();
     for line in tail {
         let mut found: Vec<String> = Vec::new();
         for part in line.split(['·', ',']) {
             let p = part.trim();
-            let Some((n, rest)) = p.split_once(' ') else { continue };
+            let Some((n, rest)) = p.split_once(' ') else {
+                continue;
+            };
             let Ok(n) = n.parse::<u32>() else { continue };
             let rest = rest.trim_end_matches(" still running").trim();
-            let kind = KINDS.iter().find(|k| rest == **k || rest.strip_suffix('s') == Some(**k));
+            let kind = KINDS
+                .iter()
+                .find(|k| rest == **k || rest.strip_suffix('s') == Some(**k));
             if let (Some(_), true) = (kind, n > 0) {
                 found.push(format!("{n} {rest}"));
             }
@@ -4015,12 +4863,17 @@ pub(crate) fn background_work(text: &str) -> Option<String> {
 fn claude_spinner_line(line: &str) -> bool {
     let t = line.trim_start();
     let mut chars = t.chars();
-    let Some(glyph) = chars.next() else { return false };
-    if glyph.is_alphanumeric() || !matches!(glyph, '·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗') {
+    let Some(glyph) = chars.next() else {
+        return false;
+    };
+    if glyph.is_alphanumeric() || !matches!(glyph, '·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗')
+    {
         return false;
     }
     let rest = chars.as_str().trim_start();
-    let Some((verb, after)) = rest.split_once('…') else { return false };
+    let Some((verb, after)) = rest.split_once('…') else {
+        return false;
+    };
     !verb.is_empty()
         && verb.chars().all(|c| c.is_alphabetic() || c == ' ' || c == '-')
         // "(2m 43s · …)" or "(12s)": the parenthesis opens with the elapsed time.
@@ -4033,17 +4886,22 @@ fn claude_spinner_line(line: &str) -> bool {
 /// column 0; the same words indented are quoted text, not the line.
 fn claude_agents_wait_line(line: &str) -> bool {
     let mut chars = line.chars();
-    let Some(glyph) = chars.next() else { return false };
+    let Some(glyph) = chars.next() else {
+        return false;
+    };
     if !matches!(glyph, '·' | '✢' | '✳' | '✶' | '✻' | '✽' | '*' | '∗') {
         return false;
     }
-    let Some(rest) = chars.as_str().trim_start().strip_prefix("Waiting for ") else { return false };
+    let Some(rest) = chars.as_str().trim_start().strip_prefix("Waiting for ") else {
+        return false;
+    };
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() {
         return false;
     }
     let rest = &rest[digits.len()..];
-    rest.starts_with(" background agent to finish") || rest.starts_with(" background agents to finish")
+    rest.starts_with(" background agent to finish")
+        || rest.starts_with(" background agents to finish")
 }
 
 /// Whether a Claude Code session has a Monitor running: its turn ended,
@@ -4061,14 +4919,19 @@ fn claude_monitor_running(lines: &[&str]) -> bool {
     let done_line = line_above_input(lines).is_some_and(|l| {
         l.rsplit_once('·').is_some_and(|(_, last)| {
             let last = last.trim();
-            last.strip_suffix(" still running").is_some_and(|n| n.split(", ").any(monitors))
+            last.strip_suffix(" still running")
+                .is_some_and(|n| n.split(", ").any(monitors))
         })
     });
     let status_bar = lines
         .iter()
         .rposition(|l| l.starts_with('❯'))
         .and_then(|input| {
-            let rule = input + 1 + lines[input + 1..].iter().position(|l| l.trim_start().starts_with('─'))?;
+            let rule = input
+                + 1
+                + lines[input + 1..]
+                    .iter()
+                    .position(|l| l.trim_start().starts_with('─'))?;
             lines[rule + 1..].iter().find(|l| !l.trim().is_empty())
         })
         .is_some_and(|bar| bar.split(['·', ',']).any(|seg| monitors(seg.trim())));
@@ -4102,12 +4965,18 @@ fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     let Some(input) = lines.iter().rposition(|l| l.starts_with('❯')) else {
         return (lines, false);
     };
-    let Some(rule) = lines[input + 1..].iter().position(|l| l.trim_start().starts_with('─')).map(|p| input + 1 + p) else {
+    let Some(rule) = lines[input + 1..]
+        .iter()
+        .position(|l| l.trim_start().starts_with('─'))
+        .map(|p| input + 1 + p)
+    else {
         return (lines, false);
     };
-    let row = |l: &str| l.starts_with("  ") && {
-        let t = l.trim_start();
-        t.starts_with("● ") || t.starts_with("◯ ")
+    let row = |l: &str| {
+        l.starts_with("  ") && {
+            let t = l.trim_start();
+            t.starts_with("● ") || t.starts_with("◯ ")
+        }
     };
     let mut kept = Vec::with_capacity(lines.len());
     let mut live = false;
@@ -4131,9 +5000,16 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
     let lines = split_agent_list(text).0;
     // The input box: the last `❯` line with a rule right above it.
     let input = (0..lines.len()).rev().find(|&i| {
-        lines[i].starts_with('❯') && lines[..i].iter().rev().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim_start().starts_with('─'))
+        lines[i].starts_with('❯')
+            && lines[..i]
+                .iter()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| l.trim_start().starts_with('─'))
     })?;
-    let rule = (0..input).rev().find(|&i| lines[i].trim_start().starts_with('─'))?;
+    let rule = (0..input)
+        .rev()
+        .find(|&i| lines[i].trim_start().starts_with('─'))?;
     let range = &lines[..rule];
     let p = range.iter().rposition(|l| l.starts_with("❯ "))?;
     let mut prompt = vec![range[p]["❯ ".len()..].trim()];
@@ -4149,9 +5025,15 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
     // line (`● Update Todos`, `● server - tool (MCP)(…)`, `● Read 3 files`).
     let tool_call = |i: usize| {
         let rest = &after[i]["● ".len()..];
-        let n = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').count();
+        let n = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .count();
         (n > 0 && rest[n..].starts_with('('))
-            || after[i + 1..].iter().find(|l| !l.trim().is_empty()).is_some_and(|l| l.trim_start().starts_with('⎿'))
+            || after[i + 1..]
+                .iter()
+                .find(|l| !l.trim().is_empty())
+                .is_some_and(|l| l.trim_start().starts_with('⎿'))
     };
     // The reply is the last `●` block of the turn; a turn that ends on a
     // tool call has no reply.
@@ -4189,7 +5071,9 @@ fn unwrap_pane_text(lines: &[&str]) -> String {
             || t.starts_with('|')
             || t.starts_with("```")
             || (digits > 0 && t[digits..].starts_with(". "))
-            || t.chars().next().is_some_and(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+            || t.chars()
+                .next()
+                .is_some_and(|c| ('\u{2500}'..='\u{257f}').contains(&c))
     };
     let indent = |l: &str| l.len() - l.trim_start().len();
     // Where a wrapped continuation of `l` would start.
@@ -4218,7 +5102,9 @@ fn unwrap_pane_text(lines: &[&str]) -> String {
         } else if fence || l.is_empty() || starts_block(l) || join_at != Some(indent(l)) {
             out.push(l.to_string());
             let t = l.trim_start();
-            join_at = (!fence && !l.is_empty() && !t.starts_with('|') && !t.starts_with('#')).then(|| text_indent(l)).flatten();
+            join_at = (!fence && !l.is_empty() && !t.starts_with('|') && !t.starts_with('#'))
+                .then(|| text_indent(l))
+                .flatten();
         } else if let Some(last) = out.last_mut() {
             last.push(' ');
             last.push_str(l.trim_start());
@@ -4235,7 +5121,12 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     // The agent list under the status bar is dropped first, so a long
     // list does not push the spinner out of the 12-line window.
     let (lines, live_agent) = split_agent_list(text);
-    let near_bottom = lines.iter().rev().filter(|l| !l.trim().is_empty()).take(12).any(|l| claude_spinner_line(l));
+    let near_bottom = lines
+        .iter()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(12)
+        .any(|l| claude_spinner_line(l));
     // Waiting on background subagents is still a running turn.
     // Claude leaves old waiting lines in the transcript, and prints agent
     // reports below a live one. So the waiting line counts only right above
@@ -4256,8 +5147,18 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     // that merely mentions these words higher up does not count. The agent
     // rows are dropped first, so they cannot push the hint out of the tail,
     // and a menu wins over the agent-derived Working below.
-    let tail: Vec<&str> = lines.iter().copied().rev().filter(|l| !l.trim().is_empty()).take(3).collect();
-    if tail.iter().any(|l| l.contains("Esc to cancel") || l.contains("Enter to select") || l.contains("Do you want to proceed?")) {
+    let tail: Vec<&str> = lines
+        .iter()
+        .copied()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .collect();
+    if tail.iter().any(|l| {
+        l.contains("Esc to cancel")
+            || l.contains("Enter to select")
+            || l.contains("Do you want to proceed?")
+    }) {
         return PaneState::Waiting;
     }
     // Menus drawn without a key hint, such as the "Review your answers"
@@ -4268,8 +5169,17 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         let d: String = t.chars().take_while(char::is_ascii_digit).collect();
         !d.is_empty() && t[d.len()..].starts_with(". ")
     };
-    let tail5: Vec<&str> = lines.iter().copied().rev().filter(|l| !l.trim().is_empty()).take(5).collect();
-    if tail5.iter().any(|l| l.trim_start().starts_with('❯') && numbered(l)) {
+    let tail5: Vec<&str> = lines
+        .iter()
+        .copied()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(5)
+        .collect();
+    if tail5
+        .iter()
+        .any(|l| l.trim_start().starts_with('❯') && numbered(l))
+    {
         return PaneState::Waiting;
     }
     if agents_wait || live_agent || claude_monitor_running(&lines) {
@@ -4328,31 +5238,79 @@ pub(crate) fn tilde(p: &std::path::Path) -> String {
 
 /// Slash commands for the completion list above the prompt.
 pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
-    ("/switch", "move the selected session to another agent or model"),
+    (
+        "/switch",
+        "move the selected session to another agent or model",
+    ),
     ("/model", "pick the agent and model for new sessions"),
     ("/claude", "<prompt> — start a Claude Code session"),
     ("/codex", "<prompt> — start a Codex session"),
     ("/pi", "<prompt> — start a pi session"),
-    ("/backend", "<pi|claude|codex> — default agent for new sessions"),
+    (
+        "/backend",
+        "<pi|claude|codex> — default agent for new sessions",
+    ),
     ("/import", "jump to your Claude Code and Codex sessions"),
-    ("/code-review", "[target] — a read-only reviewer on the selected session's work"),
-    ("/simplify", "clean up the selected session's changes (it applies them)"),
-    ("/autofix-pr", "[pr] — fix the selected session's failing checks and review comments"),
-    ("/loop", "[5m] <prompt> — resend a prompt when idle; /loop stop"),
-    ("/branch", "[name] — fork the selected session: conversation and work"),
-    ("/btw", "<question> — ask about the selected session without interrupting it"),
+    (
+        "/code-review",
+        "[target] — a read-only reviewer on the selected session's work",
+    ),
+    (
+        "/simplify",
+        "clean up the selected session's changes (it applies them)",
+    ),
+    (
+        "/autofix-pr",
+        "[pr] — fix the selected session's failing checks and review comments",
+    ),
+    (
+        "/loop",
+        "[5m] <prompt> — resend a prompt when idle; /loop stop",
+    ),
+    (
+        "/branch",
+        "[name] — fork the selected session: conversation and work",
+    ),
+    (
+        "/btw",
+        "<question> — ask about the selected session without interrupting it",
+    ),
     ("/recap", "one-line recap of the selected session"),
-    ("/background", "<prompt> — start a session without opening it"),
+    (
+        "/background",
+        "<prompt> — start a session without opening it",
+    ),
     ("/feature", "<prompt> — start a Feature in Kanban"),
-    ("/review", "<prompt> — start a Review directly in Kanban's Review column"),
+    (
+        "/review",
+        "<prompt> — start a Review directly in Kanban's Review column",
+    ),
     ("/bug", "<prompt> — start a Bug investigation"),
-    ("/spawn", "[phase] <prompt> — start a follow-up task from the selected session"),
-    ("/subtask", "[phase] <prompt> — start a sub-task of the selected Kanban task"),
+    (
+        "/spawn",
+        "[phase] <prompt> — start a follow-up task from the selected session",
+    ),
+    (
+        "/subtask",
+        "[phase] <prompt> — start a sub-task of the selected Kanban task",
+    ),
     ("/qq", "<prompt> — ask a Quick Question (no worktree)"),
-    ("/phase", "list | add | rename | move | set | delete — edit the board's phases"),
-    ("/issue", "<what went wrong> — draft a GitHub issue for orchestra"),
-    ("/theme", "<light|dark> — colors for orchestra and new pi sessions"),
-    ("/suspend", "stop the selected session's agent to free memory; Enter resumes it"),
+    (
+        "/phase",
+        "list | add | rename | move | set | delete — edit the board's phases",
+    ),
+    (
+        "/issue",
+        "<what went wrong> — draft a GitHub issue for orchestra",
+    ),
+    (
+        "/theme",
+        "<light|dark> — colors for orchestra and new pi sessions",
+    ),
+    (
+        "/suspend",
+        "stop the selected session's agent to free memory; Enter resumes it",
+    ),
     ("/rename", "<name> — rename the selected session"),
 ];
 
@@ -4361,12 +5319,17 @@ pub(crate) fn resolve_pi_model(pattern: &str) -> Result<String, String> {
     match config::pi_models_matching(pattern) {
         Ok(found) if found.len() == 1 => Ok(found[0].clone()),
         Ok(found) if found.iter().any(|f| f == pattern) => Ok(pattern.to_string()),
-        Ok(found) if found.is_empty() => Err(format!("pi knows no model matching '{pattern}' (see pi --list-models)")),
-        Ok(found) => Err(format!("'{pattern}' matches {} pi models: {}", found.len(), found.join(", "))),
+        Ok(found) if found.is_empty() => Err(format!(
+            "pi knows no model matching '{pattern}' (see pi --list-models)"
+        )),
+        Ok(found) => Err(format!(
+            "'{pattern}' matches {} pi models: {}",
+            found.len(),
+            found.join(", ")
+        )),
         Err(e) => Err(e),
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -4394,12 +5357,20 @@ mod tests {
         assert_eq!(prompt, "how do i delete a task");
         assert!(reply.starts_with("To delete a task"));
         let two = "❯ first question\n\n● First answer.\n\n❯ second question\n  continues here\n\n● Second answer.\n\n────────\n❯ \n────────\n";
-        assert_eq!(pane_last_reply(two), Some(("second question continues here".into(), "Second answer.".into())));
+        assert_eq!(
+            pane_last_reply(two),
+            Some((
+                "second question continues here".into(),
+                "Second answer.".into()
+            ))
+        );
     }
 
     #[test]
     fn pane_last_reply_ignores_agent_rows() {
-        let text = format!("{PANE_TURN}  ● main\n  ◯ general-purpose  Checking things… 1m 2s · ↓ 3.1k tokens\n");
+        let text = format!(
+            "{PANE_TURN}  ● main\n  ◯ general-purpose  Checking things… 1m 2s · ↓ 3.1k tokens\n"
+        );
         let (prompt, reply) = pane_last_reply(&text).unwrap();
         assert_eq!(prompt, "how do i delete a task");
         assert_eq!(reply.lines().count(), 2);
@@ -4426,7 +5397,10 @@ mod tests {
     fn pane_last_reply_keeps_code_block_lines() {
         let text = "❯ q\n\n● Run these:\n\n    cd x\n    cargo test\n\n  - a list item that wraps\n    onto a second line\n\n────────\n❯ \n────────\n";
         let (_, reply) = pane_last_reply(text).unwrap();
-        assert_eq!(reply, "Run these:\n\n  cd x\n  cargo test\n\n- a list item that wraps onto a second line");
+        assert_eq!(
+            reply,
+            "Run these:\n\n  cd x\n  cargo test\n\n- a list item that wraps onto a second line"
+        );
     }
 
     fn session(name: &str, state: SessionState) -> Session {
@@ -4446,12 +5420,22 @@ mod tests {
     /// orchestrator of a task in Plan. Returns the app and the task ids.
     fn board_app() -> (App, Vec<String>) {
         let mut db = Db::open_in_memory().unwrap();
-        let sessions: Vec<Session> = ["a", "b", "c"].iter().map(|n| session(n, SessionState::Idle)).collect();
+        let sessions: Vec<Session> = ["a", "b", "c"]
+            .iter()
+            .map(|n| session(n, SessionState::Idle))
+            .collect();
         let ids = sessions
             .iter()
-            .map(|s| db.create_task(&s.id, "default", IngestKind::Feature, "plan", None).unwrap().id)
+            .map(|s| {
+                db.create_task(&s.id, "default", IngestKind::Feature, "plan", None)
+                    .unwrap()
+                    .id
+            })
             .collect();
-        (App::from_parts(db, sessions, None, "/tmp".into(), Config::default()), ids)
+        (
+            App::from_parts(db, sessions, None, "/tmp".into(), Config::default()),
+            ids,
+        )
     }
 
     fn selected_name(app: &App) -> &str {
@@ -4470,11 +5454,19 @@ mod tests {
         app.reload_tasks();
         assert_eq!(app.kanban_column_indices("plan").len(), 3);
         let b = app.sessions.iter().position(|s| s.name == "b").unwrap();
-        assert_eq!(app.board_position(b).map(|(p, _)| p).as_deref(), Some("plan"));
+        assert_eq!(
+            app.board_position(b).map(|(p, _)| p).as_deref(),
+            Some("plan")
+        );
         app.select_on_board(b);
         assert_eq!(selected_name(&app), "b");
         app.kanban_move_task_phase(1);
-        assert_eq!(app.db.task(&ids[1]).unwrap().phase, "implementation", "{}", app.status_message);
+        assert_eq!(
+            app.db.task(&ids[1]).unwrap().phase,
+            "implementation",
+            "{}",
+            app.status_message
+        );
         assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
     }
@@ -4486,17 +5478,25 @@ mod tests {
         match &app.overlay {
             Some(Overlay::Text { title, body, .. }) => {
                 assert_eq!(title, "Phases");
-                assert!(body.contains("implementer") && body.lines().count() == 7, "{body}");
+                assert!(
+                    body.contains("implementer") && body.lines().count() == 7,
+                    "{body}"
+                );
             }
             _ => panic!("no overlay"),
         }
         app.overlay = None;
         app.run_command("phase", "rename implementation Build");
         assert!(app.overlay.is_none());
-        assert_eq!(app.status_message, "Renamed implementation from Implementation to Build.");
+        assert_eq!(
+            app.status_message,
+            "Renamed implementation from Implementation to Build."
+        );
         assert_eq!(app.phases.label("implementation"), "Build");
         app.run_command("phase", "bogus");
-        assert!(matches!(&app.overlay, Some(Overlay::Text { body, .. }) if body.starts_with("unknown command: bogus")));
+        assert!(
+            matches!(&app.overlay, Some(Overlay::Text { body, .. }) if body.starts_with("unknown command: bogus"))
+        );
     }
 
     #[test]
@@ -4504,7 +5504,9 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 1);
         assert_eq!(selected_name(&app), "b");
-        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
+        app.db
+            .move_phase(&ids[1], "plan", "implementation", None)
+            .unwrap();
         app.reload_tasks();
         assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
@@ -4515,7 +5517,9 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 2);
         assert_eq!(selected_name(&app), "c");
-        app.db.move_phase(&ids[0], "plan", "implementation", None).unwrap();
+        app.db
+            .move_phase(&ids[0], "plan", "implementation", None)
+            .unwrap();
         app.reload_tasks();
         assert_eq!(app.kanban_phase, "plan");
         assert_eq!(app.kanban_col_sel["plan"], 1);
@@ -4563,7 +5567,9 @@ mod tests {
         let t = session("t", SessionState::Idle);
         let i = session("i", SessionState::Idle);
         app.db.add_member(&ids[0], &t.id, Role::Tester).unwrap();
-        app.db.add_member(&ids[0], &i.id, Role::Implementer).unwrap();
+        app.db
+            .add_member(&ids[0], &i.id, Role::Implementer)
+            .unwrap();
         app.sessions.push(t);
         app.sessions.push(i);
         app.reload_tasks();
@@ -4581,9 +5587,21 @@ mod tests {
         assert_ne!(app.rhs_session(), Some(0));
         app.input_mode = InputMode::Dispatch;
         app.kanban_layout.cards = vec![(ratatui::layout::Rect::new(0, 5, 20, 3), "plan".into(), 0)];
-        crate::keys::handle_mouse(&mut app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 2, row: 6, modifiers: KeyModifiers::NONE });
+        crate::keys::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 6,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
         assert_eq!(app.input_mode, InputMode::RhsReply);
-        assert_eq!(app.rhs_session(), Some(0), "the chat shows the orchestrator");
+        assert_eq!(
+            app.rhs_session(),
+            Some(0),
+            "the chat shows the orchestrator"
+        );
     }
 
     #[test]
@@ -4594,9 +5612,19 @@ mod tests {
         assert!(!app.rhs_view().doc_open);
         app.open_doc();
         assert!(!app.rhs_view().doc_open);
-        app.restore_view(&crate::view_state::ViewState { doc: Some("review".into()), ..Default::default() });
-        assert!(!app.rhs_view().doc_open, "a saved open viewer stays closed too");
-        assert!(app.status_message.contains("no documents yet"), "{}", app.status_message);
+        app.restore_view(&crate::view_state::ViewState {
+            doc: Some("review".into()),
+            ..Default::default()
+        });
+        assert!(
+            !app.rhs_view().doc_open,
+            "a saved open viewer stays closed too"
+        );
+        assert!(
+            app.status_message.contains("no documents yet"),
+            "{}",
+            app.status_message
+        );
     }
 
     fn names(app: &App, idx: &[usize]) -> Vec<String> {
@@ -4613,7 +5641,11 @@ mod tests {
     #[test]
     fn done_task_workers_hidden_from_rows() {
         let (mut app, ids) = task_with_workers();
-        let listed = |app: &App, n: &str| app.rows().iter().any(|r| matches!(r, RowRef::Session(i) if app.sessions[*i].name == n));
+        let listed = |app: &App, n: &str| {
+            app.rows()
+                .iter()
+                .any(|r| matches!(r, RowRef::Session(i) if app.sessions[*i].name == n))
+        };
         assert!(listed(&app, "i") && listed(&app, "t"));
         app.db.move_phase(&ids[0], "plan", "done", None).unwrap();
         app.reload_tasks();
@@ -4627,7 +5659,14 @@ mod tests {
         app.reload_tasks();
         assert_eq!(
             app.board_columns(),
-            vec!["orchestrate", "investigate", "plan", "implementation", "testing", "review"]
+            vec![
+                "orchestrate",
+                "investigate",
+                "plan",
+                "implementation",
+                "testing",
+                "review"
+            ]
         );
         assert!(app.kanban_column_indices("done").is_empty());
         assert_eq!(app.board_position(0), None);
@@ -4639,7 +5678,10 @@ mod tests {
         app.kanban_phase = "done".into();
         app.toggle_hidden();
         assert_eq!(app.status_message, "Hiding Done");
-        assert_eq!(app.kanban_phase, "review", "a hidden focused column falls back to the last board column");
+        assert_eq!(
+            app.kanban_phase, "review",
+            "a hidden focused column falls back to the last board column"
+        );
     }
 
     #[test]
@@ -4651,7 +5693,12 @@ mod tests {
         app.select_on_board(b);
         app.kanban_move_task_phase(1);
         assert_eq!(app.db.task(&ids[1]).unwrap().phase, "done");
-        assert!(app.status_message.contains("to Done (hidden; ctrl+o shows it)"), "{}", app.status_message);
+        assert!(
+            app.status_message
+                .contains("to Done (hidden; ctrl+o shows it)"),
+            "{}",
+            app.status_message
+        );
     }
 
     /// Add a project orchestrator session for `project` to `app`.
@@ -4671,7 +5718,13 @@ mod tests {
         app.kanban_project = None;
         // default has tasks but no orchestrator yet: it still gets a card.
         let slots = app.orchestrate_slots();
-        assert_eq!(slots, vec![("default".to_string(), None), ("orchestra".to_string(), Some(o))]);
+        assert_eq!(
+            slots,
+            vec![
+                ("default".to_string(), None),
+                ("orchestra".to_string(), Some(o))
+            ]
+        );
         assert_eq!(app.column_len(ORCHESTRATE_KEY), 2);
         app.kanban_phase = ORCHESTRATE_KEY.into();
         app.set_col_sel(ORCHESTRATE_KEY, 0);
@@ -4683,7 +5736,10 @@ mod tests {
         app.kanban_move_row(1);
         assert_eq!(app.kanban_selected(), Some(o));
         assert_eq!(app.selected_unstarted_lead(), None);
-        assert_eq!(app.board_position(o), Some((ORCHESTRATE_KEY.to_string(), 1)));
+        assert_eq!(
+            app.board_position(o),
+            Some((ORCHESTRATE_KEY.to_string(), 1))
+        );
     }
 
     #[test]
@@ -4701,7 +5757,10 @@ mod tests {
         assert_eq!(app.kanban_phase, ORCHESTRATE_KEY);
         assert_eq!(app.kanban_selected(), Some(o));
         app.kanban_move_task_phase(1);
-        assert_eq!(app.status_message, "The project orchestrator stays in Orchestrate");
+        assert_eq!(
+            app.status_message,
+            "The project orchestrator stays in Orchestrate"
+        );
         app.kanban_project = Some("default".into());
         assert!(app.kanban_column_indices(ORCHESTRATE_KEY).is_empty());
     }
@@ -4743,7 +5802,12 @@ mod tests {
         let (mut app, _) = task_with_workers();
         app.show_hidden = true;
         app.cycle_agent(1);
-        assert_eq!(app.rhs_session().map(|i| app.sessions[i].name.clone()).as_deref(), Some("i"));
+        assert_eq!(
+            app.rhs_session()
+                .map(|i| app.sessions[i].name.clone())
+                .as_deref(),
+            Some("i")
+        );
         app.select_doc(2);
         let v = app.view_state();
         assert_eq!(v.doc.as_deref(), Some("test-plan"));
@@ -4761,7 +5825,10 @@ mod tests {
     #[test]
     fn old_doc_tab_restores() {
         let (mut app, _) = task_with_workers();
-        app.restore_view(&crate::view_state::ViewState { tab: Some("doc:review".into()), ..Default::default() });
+        app.restore_view(&crate::view_state::ViewState {
+            tab: Some("doc:review".into()),
+            ..Default::default()
+        });
         let v = app.rhs_view();
         assert!(v.doc_open);
         assert_eq!(v.doc, 3);
@@ -4778,12 +5845,24 @@ mod tests {
         app.cycle_doc(-1);
         assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0));
         app.cycle_doc(-1);
-        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab from plan wraps to review");
+        assert_eq!(
+            (app.rhs_view().doc_open, app.rhs_view().doc),
+            (true, 3),
+            "Shift+Tab from plan wraps to review"
+        );
         app.cycle_doc(1);
-        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 0), "Tab past review wraps to plan");
+        assert_eq!(
+            (app.rhs_view().doc_open, app.rhs_view().doc),
+            (true, 0),
+            "Tab past review wraps to plan"
+        );
         app.close_doc();
         app.cycle_doc(-1);
-        assert_eq!((app.rhs_view().doc_open, app.rhs_view().doc), (true, 3), "Shift+Tab when closed opens review");
+        assert_eq!(
+            (app.rhs_view().doc_open, app.rhs_view().doc),
+            (true, 3),
+            "Shift+Tab when closed opens review"
+        );
     }
 
     #[test]
@@ -4801,9 +5880,15 @@ mod tests {
         let (mut app, _) = task_with_workers();
         app.open_doc();
         app.input_mode = InputMode::DocFocus;
-        crate::keys::handle_doc_focus_key(&mut app, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        crate::keys::handle_doc_focus_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+        );
         assert_eq!(app.rhs_view().doc, 1);
-        crate::keys::handle_doc_focus_key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        crate::keys::handle_doc_focus_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        );
         assert_eq!(app.input_mode, InputMode::RhsReply);
         assert!(!app.rhs_view().doc_open, "Esc closes the board's viewer");
     }
@@ -4814,10 +5899,17 @@ mod tests {
         app.select_doc(0);
         app.input_mode = InputMode::RhsReply;
         app.rhs_escape();
-        assert!(!app.rhs_view().doc_open, "idle agent: the first Esc closes the viewer");
+        assert!(
+            !app.rhs_view().doc_open,
+            "idle agent: the first Esc closes the viewer"
+        );
         assert_eq!(app.input_mode, InputMode::RhsReply);
         app.rhs_escape();
-        assert_ne!(app.input_mode, InputMode::RhsReply, "the next Esc goes to the board's prompt");
+        assert_ne!(
+            app.input_mode,
+            InputMode::RhsReply,
+            "the next Esc goes to the board's prompt"
+        );
         assert!(app.interrupted.is_none());
     }
 
@@ -4832,8 +5924,19 @@ mod tests {
         app.input_mode = InputMode::RhsReply;
         let idx = app.rhs_session().unwrap();
         let name = app.sessions[idx].name.clone();
-        let (s1, s2, s3) = (queued_state(commands::SEND_PENDING), queued_state(commands::SEND_TYPING), queued_state(commands::SEND_PENDING));
-        app.sending.insert(name.clone(), vec![("first".into(), s1.clone()), ("typing".into(), s2.clone()), ("second".into(), s3.clone())]);
+        let (s1, s2, s3) = (
+            queued_state(commands::SEND_PENDING),
+            queued_state(commands::SEND_TYPING),
+            queued_state(commands::SEND_PENDING),
+        );
+        app.sending.insert(
+            name.clone(),
+            vec![
+                ("first".into(), s1.clone()),
+                ("typing".into(), s2.clone()),
+                ("second".into(), s3.clone()),
+            ],
+        );
         app.pull_back_queued();
         assert_eq!(app.rhs_input, "first second");
         assert_eq!(app.rhs_cursor, "first second".chars().count());
@@ -4842,11 +5945,18 @@ mod tests {
         assert_eq!(s1.load(Ordering::SeqCst), commands::SEND_CANCELLED);
         assert_eq!(s3.load(Ordering::SeqCst), commands::SEND_CANCELLED);
         assert_eq!(s2.load(Ordering::SeqCst), commands::SEND_TYPING);
-        assert!(app.pulling.is_none(), "no agent queue: nothing to pull from the agent");
+        assert!(
+            app.pulling.is_none(),
+            "no agent queue: nothing to pull from the agent"
+        );
     }
 
     fn pulled(texts: &[&str], error: Option<&str>) -> commands::Pulled {
-        commands::Pulled { texts: texts.iter().map(|t| t.to_string()).collect(), count: texts.len(), error: error.map(str::to_string) }
+        commands::Pulled {
+            texts: texts.iter().map(|t| t.to_string()).collect(),
+            count: texts.len(),
+            error: error.map(str::to_string),
+        }
     }
 
     #[test]
@@ -4857,16 +5967,51 @@ mod tests {
         app.rhs_owner = Some(sid.clone());
         let mut run = |p: commands::Pulled| {
             app.rhs_input.clear();
-            app.pulled_tx.send(PulledQueue { session: name.clone(), sid: sid.clone(), result: p }).unwrap();
+            app.pulled_tx
+                .send(PulledQueue {
+                    session: name.clone(),
+                    sid: sid.clone(),
+                    result: p,
+                })
+                .unwrap();
             app.poll_pulled();
             (app.status_message.clone(), app.rhs_input.clone())
         };
-        assert_eq!(run(pulled(&["a"], None)).0, "Took back the queued message — edit it and press Enter to send");
-        assert_eq!(run(pulled(&["a", "b"], None)).0, "Took back 2 queued messages — edit and press Enter to send");
-        assert_eq!(run(commands::Pulled { texts: vec!["a\nb".into()], count: 2, error: None }).0, "Took back 2 queued messages — edit and press Enter to send");
-        assert_eq!(run(pulled(&["a"], Some("boom"))), ("Took back the queued message; then: boom".into(), "a".into()));
-        assert_eq!(run(pulled(&["a", "b"], Some("boom"))).0, "Took back 2 queued messages; then: boom");
-        assert_eq!(run(pulled(&[], Some("boom"))), ("Could not take back the queued messages: boom".into(), String::new()));
+        assert_eq!(
+            run(pulled(&["a"], None)).0,
+            "Took back the queued message — edit it and press Enter to send"
+        );
+        assert_eq!(
+            run(pulled(&["a", "b"], None)).0,
+            "Took back 2 queued messages — edit and press Enter to send"
+        );
+        assert_eq!(
+            run(commands::Pulled {
+                texts: vec!["a\nb".into()],
+                count: 2,
+                error: None
+            })
+            .0,
+            "Took back 2 queued messages — edit and press Enter to send"
+        );
+        assert_eq!(
+            run(pulled(&["a"], Some("boom"))),
+            (
+                "Took back the queued message; then: boom".into(),
+                "a".into()
+            )
+        );
+        assert_eq!(
+            run(pulled(&["a", "b"], Some("boom"))).0,
+            "Took back 2 queued messages; then: boom"
+        );
+        assert_eq!(
+            run(pulled(&[], Some("boom"))),
+            (
+                "Could not take back the queued messages: boom".into(),
+                String::new()
+            )
+        );
         assert_eq!(run(pulled(&[], None)).0, "Nothing was queued any more");
     }
 
@@ -4878,7 +6023,13 @@ mod tests {
         app.rhs_owner = Some(sid.clone());
         app.rhs_input = "typed".into();
         app.pulling = Some(sid.clone());
-        app.pulled_tx.send(PulledQueue { session: name, sid, result: pulled(&["a\nb", "c"], None) }).unwrap();
+        app.pulled_tx
+            .send(PulledQueue {
+                session: name,
+                sid,
+                result: pulled(&["a\nb", "c"], None),
+            })
+            .unwrap();
         app.poll_pulled();
         assert_eq!(app.rhs_input, "a b c typed");
         assert_eq!(app.rhs_cursor, "a b c typed".chars().count());
@@ -4892,8 +6043,17 @@ mod tests {
         app.rhs_owner = Some(app.sessions[idx].id.clone());
         app.rhs_input = "typed".into();
         let other = app.sessions.iter().position(|s| s.name == "t").unwrap();
-        let (sid, name) = (app.sessions[other].id.clone(), app.sessions[other].name.clone());
-        app.pulled_tx.send(PulledQueue { session: name, sid: sid.clone(), result: pulled(&["a\nb", "c"], None) }).unwrap();
+        let (sid, name) = (
+            app.sessions[other].id.clone(),
+            app.sessions[other].name.clone(),
+        );
+        app.pulled_tx
+            .send(PulledQueue {
+                session: name,
+                sid: sid.clone(),
+                result: pulled(&["a\nb", "c"], None),
+            })
+            .unwrap();
         app.poll_pulled();
         assert_eq!(app.rhs_drafts[&sid].0, "a b c");
         assert_eq!(app.rhs_input, "typed");
@@ -4911,13 +6071,23 @@ mod tests {
             (
                 None,
                 vec![
-                    PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() },
-                    PreviewLine { kind: PreviewKind::AssistantText, text: "earlier answer".into() },
+                    PreviewLine {
+                        kind: PreviewKind::UserText,
+                        text: "earlier question".into(),
+                    },
+                    PreviewLine {
+                        kind: PreviewKind::AssistantText,
+                        text: "earlier answer".into(),
+                    },
                 ],
             ),
         );
         app.mark_preview_stale(&sid);
-        let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
+        let texts: Vec<String> = app
+            .preview_lines_for(idx)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(texts, vec!["earlier question", "earlier answer"]);
         assert!(app.preview_loading.contains(&sid));
         assert!(!app.preview_stale.contains(&sid));
@@ -4936,21 +6106,37 @@ mod tests {
             (
                 None,
                 vec![
-                    PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() },
-                    PreviewLine { kind: PreviewKind::AssistantText, text: "earlier answer".into() },
+                    PreviewLine {
+                        kind: PreviewKind::UserText,
+                        text: "earlier question".into(),
+                    },
+                    PreviewLine {
+                        kind: PreviewKind::AssistantText,
+                        text: "earlier answer".into(),
+                    },
                 ],
             ),
         );
         app.preview_loading.insert(sid.clone());
-        app.sending
-            .entry(name.clone())
-            .or_default()
-            .push(("new message".to_string(), Arc::new(AtomicU8::new(commands::SEND_TYPING))));
+        app.sending.entry(name.clone()).or_default().push((
+            "new message".to_string(),
+            Arc::new(AtomicU8::new(commands::SEND_TYPING)),
+        ));
         app.sent_tx
-            .send(SentReply { session: name.clone(), sid: sid.clone(), title: "a".into(), text: "new message".into(), result: Ok(()) })
+            .send(SentReply {
+                session: name.clone(),
+                sid: sid.clone(),
+                title: "a".into(),
+                text: "new message".into(),
+                result: Ok(()),
+            })
             .unwrap();
         app.poll_sent();
-        let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
+        let texts: Vec<String> = app
+            .preview_lines_for(idx)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(texts, vec!["earlier question", "earlier answer"]);
         assert!(app.preview_stale.contains(&sid));
         assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["new message"]);
@@ -4962,7 +6148,15 @@ mod tests {
         // The load in flight at send time lands; the chat is still stale, so
         // the next draw starts another load.
         app.preview_tx
-            .send((sid.clone(), None, None, vec![PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() }]))
+            .send((
+                sid.clone(),
+                None,
+                None,
+                vec![PreviewLine {
+                    kind: PreviewKind::UserText,
+                    text: "earlier question".into(),
+                }],
+            ))
             .unwrap();
         app.finish_previews();
         assert!(!app.preview_loading.contains(&sid));
@@ -4979,9 +6173,19 @@ mod tests {
         let idx = app.rhs_session().unwrap();
         let sid = app.sessions[idx].id.clone();
         let name = app.sessions[idx].name.clone();
-        let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
-        app.preview_cache.insert(sid, (None, vec![user("first"), user("second"), user("third"), user("fourth")]));
-        app.delivered.insert(name, vec![("first".into(), Instant::now(), 0)]);
+        let user = |t: &str| PreviewLine {
+            kind: PreviewKind::UserText,
+            text: t.into(),
+        };
+        app.preview_cache.insert(
+            sid,
+            (
+                None,
+                vec![user("first"), user("second"), user("third"), user("fourth")],
+            ),
+        );
+        app.delivered
+            .insert(name, vec![("first".into(), Instant::now(), 0)]);
         assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
     }
 
@@ -4993,23 +6197,41 @@ mod tests {
         let idx = app.rhs_session().unwrap();
         let sid = app.sessions[idx].id.clone();
         let name = app.sessions[idx].name.clone();
-        let user = |t: &str| PreviewLine { kind: PreviewKind::UserText, text: t.into() };
-        let answer = PreviewLine { kind: PreviewKind::AssistantText, text: "done".into() };
+        let user = |t: &str| PreviewLine {
+            kind: PreviewKind::UserText,
+            text: t.into(),
+        };
+        let answer = PreviewLine {
+            kind: PreviewKind::AssistantText,
+            text: "done".into(),
+        };
         // Approving twice in a row: "yes" is the last user line.
-        app.preview_cache.insert(sid.clone(), (None, vec![user("yes"), answer.clone()]));
+        app.preview_cache
+            .insert(sid.clone(), (None, vec![user("yes"), answer.clone()]));
         app.preview_loading.insert(sid.clone());
         app.sent_tx
-            .send(SentReply { session: name.clone(), sid: sid.clone(), title: "a".into(), text: "yes".into(), result: Ok(()) })
+            .send(SentReply {
+                session: name.clone(),
+                sid: sid.clone(),
+                title: "a".into(),
+                text: "yes".into(),
+                result: Ok(()),
+            })
             .unwrap();
         app.poll_sent();
         assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["yes"]);
-        app.preview_cache.insert(sid, (None, vec![user("yes"), answer, user("yes")]));
+        app.preview_cache
+            .insert(sid, (None, vec![user("yes"), answer, user("yes")]));
         assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
     }
 
     /// Texts of the lines drawn as queued.
     fn queued_texts(lines: &[PreviewLine]) -> Vec<String> {
-        lines.iter().filter(|l| l.kind == kanban_view::PreviewKind::Queued).map(|l| l.text.clone()).collect()
+        lines
+            .iter()
+            .filter(|l| l.kind == kanban_view::PreviewKind::Queued)
+            .map(|l| l.text.clone())
+            .collect()
     }
 
     #[test]
@@ -5023,16 +6245,32 @@ mod tests {
             (
                 None,
                 vec![
-                    PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() },
-                    PreviewLine { kind: PreviewKind::Queued, text: "queued one".into() },
+                    PreviewLine {
+                        kind: PreviewKind::UserText,
+                        text: "earlier question".into(),
+                    },
+                    PreviewLine {
+                        kind: PreviewKind::Queued,
+                        text: "queued one".into(),
+                    },
                 ],
             ),
         );
         assert!(app.rhs_has_queued());
-        app.pulled_tx.send(PulledQueue { session: name, sid: sid.clone(), result: pulled(&["queued one"], None) }).unwrap();
+        app.pulled_tx
+            .send(PulledQueue {
+                session: name,
+                sid: sid.clone(),
+                result: pulled(&["queued one"], None),
+            })
+            .unwrap();
         app.poll_pulled();
         assert!(!app.rhs_has_queued());
-        let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
+        let texts: Vec<String> = app
+            .preview_lines_for(idx)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(texts, vec!["earlier question"]);
     }
 
@@ -5041,7 +6279,10 @@ mod tests {
         let (mut app, _) = task_with_workers();
         let name = app.sessions[app.rhs_session().unwrap()].name.clone();
         assert!(!app.activity.contains_key(&name));
-        app.sending.insert(name.clone(), vec![("x".into(), queued_state(commands::SEND_PENDING))]);
+        app.sending.insert(
+            name.clone(),
+            vec![("x".into(), queued_state(commands::SEND_PENDING))],
+        );
         assert!(app.rhs_has_queued());
         app.sending.clear();
         assert!(!app.rhs_has_queued());
@@ -5051,10 +6292,19 @@ mod tests {
     fn a_reply_being_typed_is_not_editable() {
         let (mut app, _) = task_with_workers();
         let name = app.sessions[app.rhs_session().unwrap()].name.clone();
-        app.sending.insert(name.clone(), vec![("x".into(), queued_state(commands::SEND_TYPING))]);
-        assert!(!app.rhs_has_queued(), "Up cannot take back a reply being typed");
+        app.sending.insert(
+            name.clone(),
+            vec![("x".into(), queued_state(commands::SEND_TYPING))],
+        );
+        assert!(
+            !app.rhs_has_queued(),
+            "Up cannot take back a reply being typed"
+        );
         app.pull_back_queued();
-        assert_eq!(app.status_message, "The reply is being typed into the agent");
+        assert_eq!(
+            app.status_message,
+            "The reply is being typed into the agent"
+        );
         assert!(app.rhs_input.is_empty());
         assert_eq!(app.sending[&name].len(), 1);
     }
@@ -5066,14 +6316,21 @@ mod tests {
         app.input_mode = InputMode::RhsReply;
         let before = app.rhs_session();
         let name = app.sessions[before.unwrap()].name.clone();
-        app.sending.insert(name, vec![("edit me".into(), queued_state(commands::SEND_PENDING))]);
+        app.sending.insert(
+            name,
+            vec![("edit me".into(), queued_state(commands::SEND_PENDING))],
+        );
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.rhs_input, "edit me");
         assert_eq!(app.rhs_session(), before, "the agent is unchanged");
         app.rhs_input.clear();
         app.rhs_cursor = 0;
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-        assert_ne!(app.rhs_session(), before, "nothing queued: Up chooses the agent");
+        assert_ne!(
+            app.rhs_session(),
+            before,
+            "nothing queued: Up chooses the agent"
+        );
     }
 
     #[test]
@@ -5081,13 +6338,22 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = board_app();
         assert!(app.input.is_empty());
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('H'), KeyModifiers::SHIFT),
+        );
         assert_eq!(app.input, "H");
         assert!(!app.show_hidden);
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        );
         assert!(app.show_hidden);
         assert_eq!(app.input, "H", "ctrl+o works with text in the prompt");
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL),
+        );
         assert!(!app.show_hidden);
     }
 
@@ -5096,7 +6362,10 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = task_with_workers();
         app.input_mode = InputMode::RhsReply;
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+        );
         assert!(app.rhs_view().doc_open);
         assert_eq!(app.input_mode, InputMode::RhsReply);
     }
@@ -5105,12 +6374,23 @@ mod tests {
     fn close_buttons_close_the_viewer_and_the_panel() {
         use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
         let click = |app: &mut App, r: ratatui::layout::Rect| {
-            crate::keys::handle_mouse(app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE });
+            crate::keys::handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: r.x + 1,
+                    row: r.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
         };
         let (mut app, _) = task_with_workers();
         app.open_doc();
         app.input_mode = InputMode::RhsReply;
-        let (doc_x, chat_x) = (ratatui::layout::Rect::new(70, 2, 3, 1), ratatui::layout::Rect::new(40, 2, 3, 1));
+        let (doc_x, chat_x) = (
+            ratatui::layout::Rect::new(70, 2, 3, 1),
+            ratatui::layout::Rect::new(40, 2, 3, 1),
+        );
         app.kanban_layout.doc_close = Some(doc_x);
         app.kanban_layout.chat_close = Some(chat_x);
         click(&mut app, doc_x);
@@ -5123,7 +6403,10 @@ mod tests {
         assert!(!app.rhs_hidden, "clicking a card brings the panel back");
         app.open_focus();
         click(&mut app, chat_x);
-        assert!(app.focus_task.is_none(), "× in the focus view goes back to the board");
+        assert!(
+            app.focus_task.is_none(),
+            "× in the focus view goes back to the board"
+        );
         assert!(!app.rhs_hidden);
     }
 
@@ -5142,11 +6425,19 @@ mod tests {
         let t = app.rhs_task_id().unwrap();
         let chip = ratatui::layout::Rect::new(60, 1, 15, 1);
         app.kanban_layout.mode_chip = Some(chip);
-        let click = MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: 62, row: 1, modifiers: KeyModifiers::NONE };
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 62,
+            row: 1,
+            modifiers: KeyModifiers::NONE,
+        };
         crate::keys::handle_mouse(&mut app, click);
         assert!(app.autopilot.contains(&t));
         let m = app.db.task_mode(&t);
-        assert_eq!((m.mode, m.said.as_str()), (crate::db::Mode::Autopilot, "set by Rohan in the TUI"));
+        assert_eq!(
+            (m.mode, m.said.as_str()),
+            (crate::db::Mode::Autopilot, "set by Rohan in the TUI")
+        );
         crate::keys::handle_mouse(&mut app, click);
         assert!(!app.autopilot.contains(&t));
     }
@@ -5164,7 +6455,10 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = task_with_workers();
         assert!(app.input.is_empty());
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT),
+        );
         assert_eq!(app.input, "D");
         assert!(!app.rhs_view().doc_open);
     }
@@ -5174,7 +6468,10 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = task_with_workers();
         let shown = app.rhs_session();
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+        );
         assert_eq!(app.input, "A");
         assert_eq!(app.rhs_session(), shown, "the shown agent stays");
     }
@@ -5183,7 +6480,10 @@ mod tests {
     fn m_types_into_the_bar() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = board_app();
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT),
+        );
         assert_eq!(app.input, "M");
         assert!(app.overlay.is_none());
     }
@@ -5192,7 +6492,10 @@ mod tests {
     fn capital_p_goes_to_the_prompt() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = board_app();
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SHIFT),
+        );
         assert_eq!(app.input, "P");
         assert!(app.overlay.is_none());
     }
@@ -5203,9 +6506,19 @@ mod tests {
         let (mut app, _) = board_app();
         let r = ratatui::layout::Rect::new(30, 3, 20, 1);
         app.kanban_layout.column_models = vec![(r, "plan".into())];
-        crate::keys::handle_mouse(&mut app, MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x + 2, row: r.y, modifiers: KeyModifiers::NONE });
+        crate::keys::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: r.x + 2,
+                row: r.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
         match &app.overlay {
-            Some(Overlay::Picker(p)) => assert_eq!(p.purpose, PickPurpose::PhaseDefault("plan".into())),
+            Some(Overlay::Picker(p)) => {
+                assert_eq!(p.purpose, PickPurpose::PhaseDefault("plan".into()))
+            }
             _ => panic!("no picker"),
         }
     }
@@ -5214,7 +6527,10 @@ mod tests {
     fn capital_f_goes_to_the_prompt() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = board_app();
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('F'), KeyModifiers::SHIFT),
+        );
         assert_eq!(app.input, "F");
         assert!(app.focus_task.is_none());
     }
@@ -5224,7 +6540,10 @@ mod tests {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let (mut app, _) = board_app();
         select_in_plan(&mut app, 0);
-        crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        crate::keys::handle_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
+        );
         assert!(app.focus_task.is_some());
         assert!(app.overlay.is_none());
     }
@@ -5248,7 +6567,10 @@ mod tests {
         disk.id = id.clone();
         app.merge_disk_sessions(vec![disk]);
         assert_eq!(app.sessions.len(), 3);
-        assert_eq!(app.sessions.iter().find(|s| s.id == id).unwrap().name, "a-0123abcd");
+        assert_eq!(
+            app.sessions.iter().find(|s| s.id == id).unwrap().name,
+            "a-0123abcd"
+        );
     }
 
     #[test]
@@ -5256,7 +6578,9 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 1);
         app.input = "half a prompt".into();
-        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
+        app.db
+            .move_phase(&ids[1], "plan", "implementation", None)
+            .unwrap();
         app.reload_tasks();
         assert_eq!(app.kanban_phase, "plan");
         assert_eq!(app.follow_pending, Some(app.sessions[1].id.clone()));
@@ -5272,7 +6596,9 @@ mod tests {
         let (mut app, ids) = board_app();
         select_in_plan(&mut app, 1);
         app.input = "half a prompt".into();
-        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
+        app.db
+            .move_phase(&ids[1], "plan", "implementation", None)
+            .unwrap();
         app.reload_tasks();
         app.kanban_move_row(1);
         assert!(app.follow_pending.is_none());
@@ -5287,7 +6613,9 @@ mod tests {
         select_in_plan(&mut app, 1);
         app.input = "half a prompt".into();
         app.input_mode = InputMode::RhsReply;
-        app.db.move_phase(&ids[1], "plan", "implementation", None).unwrap();
+        app.db
+            .move_phase(&ids[1], "plan", "implementation", None)
+            .unwrap();
         app.reload_tasks();
         assert_eq!(app.kanban_phase, "implementation");
         assert_eq!(selected_name(&app), "b");
@@ -5296,13 +6624,19 @@ mod tests {
 
     #[test]
     fn paste_tokens_expand_to_the_pasted_text() {
-        let pastes = vec!["line one\nline two\nline three".to_string(), "x".repeat(900)];
+        let pastes = vec![
+            "line one\nline two\nline three".to_string(),
+            "x".repeat(900),
+        ];
         let t1 = paste_token(1, &pastes[0]);
         let t2 = paste_token(2, &pastes[1]);
         assert_eq!(t1, "[Pasted text #1 +3 lines]");
         assert_eq!(t2, "[Pasted text #2, 900 chars]");
         let input = format!("review this {t1} and {t2}");
-        assert_eq!(expand_pastes(&input, &pastes), format!("review this {} and {}", pastes[0], pastes[1]));
+        assert_eq!(
+            expand_pastes(&input, &pastes),
+            format!("review this {} and {}", pastes[0], pastes[1])
+        );
     }
 
     #[test]
@@ -5329,8 +6663,14 @@ mod tests {
         // Verify the paths delete_session constructs match the session
         // save conventions (SESSIONS_DIR/<name> + .ready marker).
         let name = "fix-bug-1234";
-        let state_dir = paths::sessions_dir().join(name).to_string_lossy().to_string();
-        let ready_marker = paths::sessions_dir().join(format!("{name}.ready")).to_string_lossy().to_string();
+        let state_dir = paths::sessions_dir()
+            .join(name)
+            .to_string_lossy()
+            .to_string();
+        let ready_marker = paths::sessions_dir()
+            .join(format!("{name}.ready"))
+            .to_string_lossy()
+            .to_string();
         assert!(state_dir.ends_with("/.orchestra/sessions/fix-bug-1234"));
         assert!(ready_marker.ends_with("/.orchestra/sessions/fix-bug-1234.ready"));
     }
@@ -5407,7 +6747,10 @@ mod pane_state_tests {
         // Claude Code's tab row, as `tmux capture-pane -e` prints it.
         let ansi = "\x1b[38;2;153;153;153m← \x1b[38;2;0;0;0m\x1b[48;2;177;185;249m ☐ Color \x1b[39m\x1b[49m ☐ Fruit  ✔ Submit  →\n";
         let marked = mark_highlights(ansi);
-        assert_eq!(marked, format!("← {HL_ON} ☐ Color {HL_OFF} ☐ Fruit  ✔ Submit  →\n"));
+        assert_eq!(
+            marked,
+            format!("← {HL_ON} ☐ Color {HL_OFF} ☐ Fruit  ✔ Submit  →\n")
+        );
         assert_eq!(strip_marks(&marked), "←  ☐ Color  ☐ Fruit  ✔ Submit  →\n");
         // A menu read from marked text keeps the marks and still finds options.
         let pane = format!("──────────────\n{marked}Which color?\n❯ 1. Red\n  2. Blue\nEnter to select · Esc to cancel\n");
@@ -5421,32 +6764,64 @@ mod pane_state_tests {
         let pane = "←  ☒ Color  ☒ Fruit  ✔ Submit  →\nReview your answers\n ● Which color?\n   → blue\n❯ 1. Submit answers\n  2. Cancel\n\n";
         assert_eq!(classify_pane(pane), PaneState::Waiting);
         // An idle prompt box is not a menu.
-        assert_eq!(classify_pane("● done\n───\n❯ \n───\n  ⏵⏵ auto mode on\n"), PaneState::Idle);
+        assert_eq!(
+            classify_pane("● done\n───\n❯ \n───\n  ⏵⏵ auto mode on\n"),
+            PaneState::Idle
+        );
     }
 
     #[test]
     fn pi_and_codex_queues_are_read_from_the_screen() {
         let pi = "────\n Steering: steer via enter\n Follow-up: follow up that is long and\n wraps onto a second line\n ↳ Alt+Up to edit all queued messages\n── ⠧ Working ────\n────\n";
-        assert_eq!(super::screen_queue(pi), vec!["steer via enter", "follow up that is long and wraps onto a second line"]);
+        assert_eq!(
+            super::screen_queue(pi),
+            vec![
+                "steer via enter",
+                "follow up that is long and wraps onto a second line"
+            ]
+        );
         let codex = "› Write a story\n› steer via enter\n• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ queued via tab\n  ↳ another one\n    shift+← edit last queued message\n› Ask Codex to do anything\n";
-        assert_eq!(super::screen_queue(codex), vec!["queued via tab", "another one"]);
+        assert_eq!(
+            super::screen_queue(codex),
+            vec!["queued via tab", "another one"]
+        );
         assert!(super::screen_queue("• Working\n› Ask Codex to do anything\n").is_empty());
     }
 
     #[test]
     fn queue_items_mark_steers() {
         let pi = "────\n Steering: steer via enter\n Follow-up: a follow up\n ↳ Alt+Up to edit all queued messages\n── ⠧ Working ────\n";
-        assert_eq!(super::screen_queue_items(pi), vec![(true, "steer via enter".into()), (false, "a follow up".into())]);
+        assert_eq!(
+            super::screen_queue_items(pi),
+            vec![
+                (true, "steer via enter".into()),
+                (false, "a follow up".into())
+            ]
+        );
         let codex = "• Working (7s • esc to interrupt)\n• Messages to be submitted after next tool call\n  ↳ a steer\n• Queued follow-up inputs\n  ↳ queued via tab\n    shift+← edit last queued message\n› Ask Codex to do anything\n";
-        assert_eq!(super::screen_queue_items(codex), vec![(true, "a steer".into()), (false, "queued via tab".into())]);
+        assert_eq!(
+            super::screen_queue_items(codex),
+            vec![(true, "a steer".into()), (false, "queued via tab".into())]
+        );
     }
 
     #[test]
     fn background_work_is_read_from_the_status_bar() {
         let pane = "✻ Crunched for 24s · done 6:29 PM · 2 shells, 1 monitor still running\n───\n❯ \n───\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells, 1 monitor · ⧉ GLM-5.3 on\n";
-        assert_eq!(super::background_work(pane).as_deref(), Some("2 shells, 1 monitor"));
-        assert_eq!(super::background_work("❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n"), None);
-        assert_eq!(super::background_work("I ran 3 shells earlier\nmore\nmore\nmore\n❯ \n  ⏵⏵ auto mode on\n"), None);
+        assert_eq!(
+            super::background_work(pane).as_deref(),
+            Some("2 shells, 1 monitor")
+        );
+        assert_eq!(
+            super::background_work("❯ \n  ⏵⏵ auto mode on (shift+tab to cycle)\n"),
+            None
+        );
+        assert_eq!(
+            super::background_work(
+                "I ran 3 shells earlier\nmore\nmore\nmore\n❯ \n  ⏵⏵ auto mode on\n"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -5462,10 +6837,25 @@ mod pane_state_tests {
         assert_eq!(classify_pane(done), PaneState::Working);
         let shells = "✻ Crunched for 2m 14s · done 6:28 PM · 2 shells still running\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells · ⧉ GLM-5.3 o\n";
         assert_ne!(classify_pane(shells), PaneState::Working);
-        assert_ne!(classify_pane("· Use the … (in a list)\n❯ \n"), PaneState::Working);
+        assert_ne!(
+            classify_pane("· Use the … (in a list)\n❯ \n"),
+            PaneState::Working
+        );
         // The verb changes from turn to turn; any word counts.
-        for line in ["✢ Thinking…", "· Crafting… (12s · esc …)", "✳ Clauding… (1m 3s)", "✽ Moseying… (4s · ↑ 1.2k tokens)", "* Spelunking…"] {
-            assert_eq!(classify_pane(&format!("{line}\n\n❯ \n  ⏵⏵ auto mode on · ← 2 agents · PR #1 · esc …\n")), PaneState::Working, "{line}");
+        for line in [
+            "✢ Thinking…",
+            "· Crafting… (12s · esc …)",
+            "✳ Clauding… (1m 3s)",
+            "✽ Moseying… (4s · ↑ 1.2k tokens)",
+            "* Spelunking…",
+        ] {
+            assert_eq!(
+                classify_pane(&format!(
+                    "{line}\n\n❯ \n  ⏵⏵ auto mode on · ← 2 agents · PR #1 · esc …\n"
+                )),
+                PaneState::Working,
+                "{line}"
+            );
         }
         assert_eq!(classify_pane(pane), PaneState::Working);
     }
@@ -5575,7 +6965,10 @@ pub(crate) fn split_phase(args: &str, phases: &Phases) -> (String, String) {
     let (first, rest) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
     match phases.find_word(first) {
         Some(p) => (p.key.clone(), rest.trim().to_string()),
-        None => (phases.for_kind(IngestKind::Feature).key.clone(), args.to_string()),
+        None => (
+            phases.for_kind(IngestKind::Feature).key.clone(),
+            args.to_string(),
+        ),
     }
 }
 
@@ -5586,9 +6979,18 @@ mod spawn_cmd_tests {
     #[test]
     fn split_phase_word() {
         let seed = Phases::seed();
-        assert_eq!(split_phase("impl add the flag", &seed), ("implementation".into(), "add the flag".into()));
-        assert_eq!(split_phase("look into #11", &seed), ("plan".into(), "look into #11".into()));
-        assert_eq!(split_phase("review", &seed), ("review".into(), String::new()));
+        assert_eq!(
+            split_phase("impl add the flag", &seed),
+            ("implementation".into(), "add the flag".into())
+        );
+        assert_eq!(
+            split_phase("look into #11", &seed),
+            ("plan".into(), "look into #11".into())
+        );
+        assert_eq!(
+            split_phase("review", &seed),
+            ("review".into(), String::new())
+        );
     }
 
     #[test]
@@ -5598,11 +7000,20 @@ mod spawn_cmd_tests {
         p.label = "Build".into();
         db.update_phase(&p).unwrap();
         let phases = db.phases();
-        assert_eq!(split_phase("Build the parser", &phases), ("plan".into(), "Build the parser".into()));
-        assert_eq!(split_phase("impl x", &phases), ("implementation".into(), "x".into()));
+        assert_eq!(
+            split_phase("Build the parser", &phases),
+            ("plan".into(), "Build the parser".into())
+        );
+        assert_eq!(
+            split_phase("impl x", &phases),
+            ("implementation".into(), "x".into())
+        );
         exec_phase(&db, &["set", "implementation", "aliases", "impl,build"]);
         let phases = db.phases();
-        assert_eq!(split_phase("build the parser", &phases), ("implementation".into(), "the parser".into()));
+        assert_eq!(
+            split_phase("build the parser", &phases),
+            ("implementation".into(), "the parser".into())
+        );
     }
 
     fn exec_phase(db: &Db, a: &[&str]) {
@@ -5644,7 +7055,8 @@ mod rhs_draft_tests {
 
     #[test]
     fn drafts_stay_with_their_task() {
-        let (mut drafts, mut owner, mut input, mut cursor) = (HashMap::new(), None, String::new(), 0);
+        let (mut drafts, mut owner, mut input, mut cursor) =
+            (HashMap::new(), None, String::new(), 0);
         let mut go = |to: Option<&str>, input: &mut String, cursor: &mut usize| {
             swap_draft(&mut drafts, &mut owner, input, cursor, to.map(String::from))
         };

@@ -20,7 +20,14 @@ pub const ACTIVITY: usize = 2;
 pub const DRAW: usize = 3;
 pub const KEY: usize = 4;
 pub const ATTACHED: usize = 5;
-const PHASES: [&str; 6] = ["waiting for input", "refreshing sessions", "refreshing activity", "drawing", "handling a key", "in a session"];
+const PHASES: [&str; 6] = [
+    "waiting for input",
+    "refreshing sessions",
+    "refreshing activity",
+    "drawing",
+    "handling a key",
+    "in a session",
+];
 
 static PHASE: AtomicUsize = AtomicUsize::new(IDLE);
 static PHASE_SINCE: AtomicU64 = AtomicU64::new(0);
@@ -31,7 +38,10 @@ static LAST_KEY: Mutex<String> = Mutex::new(String::new());
 static VIEW: Mutex<String> = Mutex::new(String::new());
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub fn phase(p: usize) {
@@ -56,7 +66,9 @@ pub fn key(desc: String) {
 }
 
 fn status_path() -> std::path::PathBuf {
-    paths::state_dir().join("logs").join(format!("{}.status", std::process::id()))
+    paths::state_dir()
+        .join("logs")
+        .join(format!("{}.status", std::process::id()))
 }
 
 pub fn start() {
@@ -69,7 +81,13 @@ pub fn start() {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
             let now = now_ms();
-            let ago = |t: u64| if t == 0 { "never".to_string() } else { format!("{} ms ago", now.saturating_sub(t)) };
+            let ago = |t: u64| {
+                if t == 0 {
+                    "never".to_string()
+                } else {
+                    format!("{} ms ago", now.saturating_sub(t))
+                }
+            };
             let phase = PHASE.load(Ordering::Relaxed);
             let loop_at = LOOP_AT.load(Ordering::Relaxed);
             let text = format!(

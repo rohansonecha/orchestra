@@ -28,7 +28,11 @@ impl Count {
         self.mapped += mapped as u64;
     }
     fn pct(&self) -> String {
-        if self.calls == 0 { "-".into() } else { format!("{:.1}%", 100.0 * self.mapped as f64 / self.calls as f64) }
+        if self.calls == 0 {
+            "-".into()
+        } else {
+            format!("{:.1}%", 100.0 * self.mapped as f64 / self.calls as f64)
+        }
     }
 }
 
@@ -47,7 +51,9 @@ fn calls_in(backend: Backend, path: &Path) -> Vec<Call> {
 /// the history copied in from earlier segments; for pi the seed counts
 /// messages, which is at most one line each, plus the header).
 fn calls_from(backend: Backend, path: &Path, skip: usize) -> Vec<Call> {
-    let Ok(f) = std::fs::File::open(path) else { return Vec::new() };
+    let Ok(f) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
     let needle = match backend {
         Backend::Claude => "\"tool_use\"",
         Backend::Codex => "_call\"",
@@ -58,15 +64,26 @@ fn calls_from(backend: Backend, path: &Path, skip: usize) -> Vec<Call> {
         if !line.contains(needle) {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
         match backend {
             Backend::Claude => {
                 if v.get("isSidechain").and_then(Value::as_bool) == Some(true) {
                     continue;
                 }
-                for b in v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                for b in v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if b.get("type").and_then(Value::as_str) == Some("tool_use") {
-                        let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = b
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         let tool = from_claude_tool(&name, b.get("input").unwrap_or(&Value::Null));
                         out.push(Call { tool, name });
                     }
@@ -79,14 +96,27 @@ fn calls_from(backend: Backend, path: &Path, skip: usize) -> Vec<Call> {
                     Some("custom_tool_call") => p.get("input"),
                     _ => continue,
                 };
-                let name = p.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = p
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let tool = from_codex_call(&name, raw.and_then(Value::as_str).unwrap_or(""));
                 out.push(Call { tool, name });
             }
             Backend::Pi => {
-                for b in v.pointer("/message/content").and_then(Value::as_array).into_iter().flatten() {
+                for b in v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
                     if b.get("type").and_then(Value::as_str) == Some("toolCall") {
-                        let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                        let name = b
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
                         let tool = from_pi_tool(&name, b.get("arguments").unwrap_or(&Value::Null));
                         out.push(Call { tool, name });
                     }
@@ -117,7 +147,8 @@ fn week_of(p: &Path) -> String {
     let t = std::fs::metadata(p).and_then(|m| m.modified()).ok();
     let dt: chrono::DateTime<chrono::Utc> = t.map(Into::into).unwrap_or_else(chrono::Utc::now);
     use chrono::Datelike;
-    let monday = dt.date_naive() - chrono::Duration::days(dt.weekday().num_days_from_monday() as i64);
+    let monday =
+        dt.date_naive() - chrono::Duration::days(dt.weekday().num_days_from_monday() as i64);
     monday.format("%Y-%m-%d").to_string()
 }
 
@@ -132,7 +163,11 @@ fn label(b: Backend) -> &'static str {
 pub fn run() {
     // Every transcript, by agent.
     let mut sources: Vec<(Backend, PathBuf)> = Vec::new();
-    for d in std::fs::read_dir(paths::claude_projects_dir()).into_iter().flatten().flatten() {
+    for d in std::fs::read_dir(paths::claude_projects_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
         for f in std::fs::read_dir(d.path()).into_iter().flatten().flatten() {
             if f.path().extension().is_some_and(|x| x == "jsonl") {
                 sources.push((Backend::Claude, f.path()));
@@ -143,7 +178,11 @@ pub fn run() {
     jsonl_files(&paths::codex_dir().join("sessions"), 4, &mut v);
     sources.extend(v.drain(..).map(|p| (Backend::Codex, p)));
     jsonl_files(&paths::pi_sessions_dir(), 1, &mut v);
-    jsonl_files(&paths::home().join(".pi").join("agent").join("sessions"), 1, &mut v);
+    jsonl_files(
+        &paths::home().join(".pi").join("agent").join("sessions"),
+        1,
+        &mut v,
+    );
     sources.extend(v.drain(..).map(|p| (Backend::Pi, p)));
     eprintln!("reading {} transcripts…", sources.len());
 
@@ -155,28 +194,53 @@ pub fn run() {
         let week = week_of(p);
         for c in &calls {
             let m = mapped(&c.tool);
-            by_week.entry(week.clone()).or_default().entry(label(*b)).or_default().add(m);
+            by_week
+                .entry(week.clone())
+                .or_default()
+                .entry(label(*b))
+                .or_default()
+                .add(m);
             by_agent.entry(label(*b)).or_default().add(m);
             if !m {
-                *unmapped.entry(format!("{} {}", label(*b), c.name)).or_default() += 1;
+                *unmapped
+                    .entry(format!("{} {}", label(*b), c.name))
+                    .or_default() += 1;
             }
         }
     }
 
     println!("\nTool calls a switch would keep as real tool calls (vs. text), by week");
-    println!("{:<12} {:>8} {:>8} {:>8}   by agent", "week of", "calls", "kept", "share");
+    println!(
+        "{:<12} {:>8} {:>8} {:>8}   by agent",
+        "week of", "calls", "kept", "share"
+    );
     for (week, agents) in &by_week {
         let mut t = Count::default();
         for c in agents.values() {
             t.calls += c.calls;
             t.mapped += c.mapped;
         }
-        let parts: Vec<String> = agents.iter().map(|(a, c)| format!("{a} {} of {}", c.pct(), c.calls)).collect();
-        println!("{:<12} {:>8} {:>8} {:>8}   {}", week, t.calls, t.mapped, t.pct(), parts.join(" · "));
+        let parts: Vec<String> = agents
+            .iter()
+            .map(|(a, c)| format!("{a} {} of {}", c.pct(), c.calls))
+            .collect();
+        println!(
+            "{:<12} {:>8} {:>8} {:>8}   {}",
+            week,
+            t.calls,
+            t.mapped,
+            t.pct(),
+            parts.join(" · ")
+        );
     }
     println!("\nBy source agent (all time)");
     for (a, c) in &by_agent {
-        println!("  {:<12} {:>8} calls  {:>7} kept as tool calls", a, c.calls, c.pct());
+        println!(
+            "  {:<12} {:>8} calls  {:>7} kept as tool calls",
+            a,
+            c.calls,
+            c.pct()
+        );
     }
 
     // Actual orchestra switches: the calls each switch carried over, and
@@ -184,9 +248,17 @@ pub fn run() {
     println!("\nOrchestra switches (calls carried into each new agent)");
     let mut any = false;
     let mut total = Count::default();
-    for e in std::fs::read_dir(paths::sessions_dir()).into_iter().flatten().flatten() {
-        let Ok(text) = std::fs::read_to_string(e.path().join("state.json")) else { continue };
-        let Ok(sess) = serde_json::from_str::<Session>(&text) else { continue };
+    for e in std::fs::read_dir(paths::sessions_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Ok(text) = std::fs::read_to_string(e.path().join("state.json")) else {
+            continue;
+        };
+        let Ok(sess) = serde_json::from_str::<Session>(&text) else {
+            continue;
+        };
         if sess.segments.len() < 2 {
             continue;
         }
@@ -200,17 +272,36 @@ pub fn run() {
                 }
                 total.calls += c.calls;
                 total.mapped += c.mapped;
-                println!("  {:<40} → {:<12} {:>6} calls carried, {:>7} as tool calls",
-                    sess.display_title().chars().take(40).collect::<String>(), label(seg.backend), c.calls, c.pct());
+                println!(
+                    "  {:<40} → {:<12} {:>6} calls carried, {:>7} as tool calls",
+                    sess.display_title().chars().take(40).collect::<String>(),
+                    label(seg.backend),
+                    c.calls,
+                    c.pct()
+                );
             }
             // This segment's own calls, made in its agent after the copied-in
             // history, become part of what the next switch carries.
-            let skip = if seg.backend == Backend::Pi && seg.seed > 0 { seg.seed + 1 } else { seg.seed };
-            carried.extend(calls_from(seg.backend, Path::new(&seg.path), skip).iter().map(|c| mapped(&c.tool)));
+            let skip = if seg.backend == Backend::Pi && seg.seed > 0 {
+                seg.seed + 1
+            } else {
+                seg.seed
+            };
+            carried.extend(
+                calls_from(seg.backend, Path::new(&seg.path), skip)
+                    .iter()
+                    .map(|c| mapped(&c.tool)),
+            );
         }
     }
     if any {
-        println!("  {:<40}   {:<12} {:>6} calls carried, {:>7} as tool calls", "all switches", "", total.calls, total.pct());
+        println!(
+            "  {:<40}   {:<12} {:>6} calls carried, {:>7} as tool calls",
+            "all switches",
+            "",
+            total.calls,
+            total.pct()
+        );
     } else {
         println!("  (no orchestra session has switched agents yet)");
     }

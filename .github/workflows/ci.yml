@@ -26,6 +26,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tui
+      - name: fmt
+        run: cargo fmt --check
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test

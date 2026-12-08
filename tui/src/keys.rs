@@ -6,7 +6,9 @@ use std::process::Command;
 
 use crossterm::event::{self, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::execute;
-use crossterm::terminal::{Clear, ClearType, EnterAlternateScreen, disable_raw_mode, enable_raw_mode};
+use crossterm::terminal::{
+    disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
+};
 
 use crate::app::*;
 use crate::commands;
@@ -51,10 +53,14 @@ fn handle_inline_key(
         KeyCode::Esc => cancel(app),
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => cancel(app),
         _ => {
-            if line_edit::apply(&mut app.input, &mut app.cursor_pos, key) == line_edit::Edit::NotHandled {
+            if line_edit::apply(&mut app.input, &mut app.cursor_pos, key)
+                == line_edit::Edit::NotHandled
+            {
                 match key.code {
                     KeyCode::Left => app.cursor_pos = app.cursor_pos.saturating_sub(1),
-                    KeyCode::Right => app.cursor_pos = (app.cursor_pos + 1).min(app.input.chars().count()),
+                    KeyCode::Right => {
+                        app.cursor_pos = (app.cursor_pos + 1).min(app.input.chars().count())
+                    }
                     _ => {}
                 }
             }
@@ -147,12 +153,20 @@ fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
         KeyCode::PageDown => scroll_panel(app, 8),
         // A digit in an empty reply box picks that option in the menu the
         // task is waiting on.
-        KeyCode::Char(c @ '1'..='9') if app.rhs_input.is_empty() && app.selected_menu().is_some() => app.answer_menu(c),
+        KeyCode::Char(c @ '1'..='9')
+            if app.rhs_input.is_empty() && app.selected_menu().is_some() =>
+        {
+            app.answer_menu(c)
+        }
         _ => {
-            if line_edit::apply(&mut app.rhs_input, &mut app.rhs_cursor, key) == line_edit::Edit::NotHandled {
+            if line_edit::apply(&mut app.rhs_input, &mut app.rhs_cursor, key)
+                == line_edit::Edit::NotHandled
+            {
                 match key.code {
                     KeyCode::Left => app.rhs_cursor = app.rhs_cursor.saturating_sub(1),
-                    KeyCode::Right => app.rhs_cursor = (app.rhs_cursor + 1).min(app.rhs_input.chars().count()),
+                    KeyCode::Right => {
+                        app.rhs_cursor = (app.rhs_cursor + 1).min(app.rhs_input.chars().count())
+                    }
                     _ => {}
                 }
             }
@@ -195,8 +209,15 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     let lay = app.kanban_layout.clone();
 
     // Wheel over the document scrolls it; over the conversation, that.
-    if matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
-        let down = if mouse.kind == MouseEventKind::ScrollDown { 3 } else { -3 };
+    if matches!(
+        mouse.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) {
+        let down = if mouse.kind == MouseEventKind::ScrollDown {
+            3
+        } else {
+            -3
+        };
         if lay.doc_area.width > 0 && inside(lay.doc_area, col, row) {
             scroll_doc(app, down);
             return;
@@ -260,12 +281,17 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     return;
                 }
             }
-            if lay.hidden_chip.is_some_and(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom()) {
+            if lay
+                .hidden_chip
+                .is_some_and(|r| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            {
                 app.toggle_hidden();
                 return;
             }
-            if let Some((_, phase)) =
-                lay.column_models.iter().find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
+            if let Some((_, phase)) = lay
+                .column_models
+                .iter()
+                .find(|(r, _)| col >= r.x && col < r.right() && row >= r.y && row < r.bottom())
             {
                 app.open_phase_model_picker(phase);
                 return;
@@ -337,7 +363,9 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
 /// Keys while the picker or shortcut list is open. Returns true if the
 /// key was consumed.
 pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
-    let Some(overlay) = app.overlay.take() else { return false };
+    let Some(overlay) = app.overlay.take() else {
+        return false;
+    };
     let mut p = match overlay {
         Overlay::Picker(p) => p,
         Overlay::Bug { title, body } => {
@@ -376,7 +404,11 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
             return true;
         }
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => return true,
-        KeyCode::Char(c) if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+        KeyCode::Char(c)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
             p.filter.push(c);
             p.selected = 0;
         }
@@ -387,7 +419,10 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
 }
 
 fn open_session_idx(app: &mut App, idx: usize) {
-    if matches!(app.sessions[idx].state, SessionState::Completed | SessionState::Failed) {
+    if matches!(
+        app.sessions[idx].state,
+        SessionState::Completed | SessionState::Failed
+    ) {
         app.status_message = app.resume_session(idx);
     } else if app.sessions[idx].state == SessionState::Initializing {
         app.status_message = format!("{} is still starting…", app.sessions[idx].name);
@@ -631,7 +666,10 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
     }
     // Tab completes a slash command while typing one.
     if key.code == KeyCode::Tab && app.input.starts_with('/') && !app.input.contains(' ') {
-        if let Some((cmd, _)) = SLASH_COMMANDS.iter().find(|(c, _)| c.starts_with(app.input.as_str())) {
+        if let Some((cmd, _)) = SLASH_COMMANDS
+            .iter()
+            .find(|(c, _)| c.starts_with(app.input.as_str()))
+        {
             app.input = format!("{cmd} ");
             app.cursor_pos = app.input.chars().count();
         }
@@ -648,11 +686,26 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
         if before.ends_with(']') {
             if let Some(start) = before.rfind("[Pasted text #") {
                 let token = &before[start..];
-                if app.pastes.iter().enumerate().any(|(i, t)| paste_token(i + 1, t) == token) {
+                if app
+                    .pastes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| paste_token(i + 1, t) == token)
+                {
                     let n = token.chars().count();
                     let from = app.cursor_pos - n;
-                    let a = app.input.char_indices().nth(from).map(|(i, _)| i).unwrap_or(app.input.len());
-                    let b = app.input.char_indices().nth(app.cursor_pos).map(|(i, _)| i).unwrap_or(app.input.len());
+                    let a = app
+                        .input
+                        .char_indices()
+                        .nth(from)
+                        .map(|(i, _)| i)
+                        .unwrap_or(app.input.len());
+                    let b = app
+                        .input
+                        .char_indices()
+                        .nth(app.cursor_pos)
+                        .map(|(i, _)| i)
+                        .unwrap_or(app.input.len());
                     app.input.replace_range(a..b, "");
                     app.cursor_pos = from;
                     return false;

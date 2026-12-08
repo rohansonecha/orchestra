@@ -170,18 +170,28 @@ impl Session {
 
     /// A copy for read-only work on another thread (/btw, /branch).
     pub fn clone_for_read(&self) -> Session {
-        serde_json::from_value(serde_json::to_value(self).expect("session serializes")).expect("session deserializes")
+        serde_json::from_value(serde_json::to_value(self).expect("session serializes"))
+            .expect("session deserializes")
     }
 
     /// What the list shows: the title if one was set, else the first line
     /// of the prompt (for adopted sessions, the title Claude Code / Codex
     /// gave them), tidied up.
     pub fn display_title(&self) -> String {
-        if let Some(t) = self.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(t) = self
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
             return t.to_string();
         }
         let from_prompt = humanize(&self.prompt);
-        if from_prompt.is_empty() { self.name.clone() } else { from_prompt }
+        if from_prompt.is_empty() {
+            self.name.clone()
+        } else {
+            from_prompt
+        }
     }
 
     /// Short tag for the session list.
@@ -264,7 +274,13 @@ pub fn still_starting(created: Option<u64>, now: u64) -> bool {
 /// When tmux session `name` (exact name) was created, in unix seconds.
 pub fn tmux_session_created(name: &str) -> Option<u64> {
     let out = Command::new("tmux")
-        .args(["display-message", "-p", "-t", &format!("={name}:"), "#{session_created}"])
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={name}:"),
+            "#{session_created}",
+        ])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -274,7 +290,11 @@ pub fn tmux_session_created(name: &str) -> Option<u64> {
 /// A prompt's first line as a readable name: whitespace collapsed, first
 /// letter capitalized, trailing punctuation dropped, at most 60 chars.
 pub fn humanize(prompt: &str) -> String {
-    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let line = prompt
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let line: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
     let line = line.trim_end_matches(['.', ':', ';', ',', '!', '?']);
     let mut out: String = line.chars().take(60).collect();
@@ -340,7 +360,11 @@ pub(crate) enum PromptRole {
 
 /// The orchestra note, the role note (task or project orchestrator), then
 /// each skill.
-pub(crate) fn system_prompt_text(role: PromptRole, skills: &[String], phases: &crate::phases::Phases) -> String {
+pub(crate) fn system_prompt_text(
+    role: PromptRole,
+    skills: &[String],
+    phases: &crate::phases::Phases,
+) -> String {
     let mut parts: Vec<String> = vec![ORCHESTRA_NOTE.to_string()];
     match role {
         PromptRole::Plain => {}
@@ -372,7 +396,10 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
     let db = crate::db::Db::open_default();
     let role = if let Some(p) = db.lead_of_session(id) {
         PromptRole::Lead(p)
-    } else if db.task_for_session(id).is_some_and(|(_, r)| r == crate::task::Role::Orchestrator) {
+    } else if db
+        .task_for_session(id)
+        .is_some_and(|(_, r)| r == crate::task::Role::Orchestrator)
+    {
         PromptRole::TaskOrchestrator
     } else {
         PromptRole::Plain
@@ -416,41 +443,71 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
                          ${ORCHESTRA_MODEL:+--model \"$ORCHESTRA_MODEL\"}"
                     .to_string(),
             };
-            let cont = if sess.origin == Origin::New { "" } else { " --continue" };
+            let cont = if sess.origin == Origin::New {
+                ""
+            } else {
+                " --continue"
+            };
             Launch {
                 first: format!("pi --session-dir {dir}{cont}{model}{sp}{prompt_arg}"),
                 restart: format!("pi --session-dir {dir} --continue{sp}"),
             }
         }
         Backend::Claude => {
-            let model = sess.model.as_ref().map(|m| format!(" --model {}", sq(m))).unwrap_or_default();
+            let model = sess
+                .model
+                .as_ref()
+                .map(|m| format!(" --model {}", sq(m)))
+                .unwrap_or_default();
             let sp = system_prompt
-                .map(|p| format!(" --append-system-prompt \"$(cat {})\"", sq(&p.to_string_lossy())))
+                .map(|p| {
+                    format!(
+                        " --append-system-prompt \"$(cat {})\"",
+                        sq(&p.to_string_lossy())
+                    )
+                })
                 .unwrap_or_default();
             // Reopening goes through `orchestra claude-open`, which attaches
             // instead when the session is running as a Claude Code
             // background session (`claude --resume` refuses those).
             let open = |id: &str| format!("{} claude-open {}{model}", sq(&orchestra_bin()), sq(id));
             match &sess.external_id {
-                Some(ext) => Launch { first: open(ext), restart: open(ext) },
+                Some(ext) => Launch {
+                    first: open(ext),
+                    restart: open(ext),
+                },
                 None => Launch {
-                    first: format!("claude --session-id {}{model}{sp}{prompt_arg}", sq(&sess.id)),
+                    first: format!(
+                        "claude --session-id {}{model}{sp}{prompt_arg}",
+                        sq(&sess.id)
+                    ),
                     restart: open(&sess.id),
                 },
             }
         }
         Backend::Codex => {
-            let model = sess.model.as_ref().map(|m| format!(" -m {}", sq(m))).unwrap_or_default();
+            let model = sess
+                .model
+                .as_ref()
+                .map(|m| format!(" -m {}", sq(m)))
+                .unwrap_or_default();
             match &sess.external_id {
                 Some(ext) => {
                     let resume = format!("codex resume {}{model}", sq(ext));
-                    Launch { first: resume.clone(), restart: resume }
+                    Launch {
+                        first: resume.clone(),
+                        restart: resume,
+                    }
                 }
                 // Codex picks its own session id; `orchestra codex-open`
                 // finds and records it, then resumes that thread by id.
                 None => Launch {
                     first: format!("codex{model}{prompt_arg}"),
-                    restart: format!("{} codex-open {}{model}", sq(&orchestra_bin()), sq(&sess.name)),
+                    restart: format!(
+                        "{} codex-open {}{model}",
+                        sq(&orchestra_bin()),
+                        sq(&sess.name)
+                    ),
                 },
             }
         }
@@ -466,7 +523,9 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
 pub fn bind_typing_in_copy_mode() {
     const MARK: &str = "@orchestra_typing_keys";
     const VERSION: &str = "1";
-    let current = Command::new("tmux").args(["show-options", "-gqv", MARK]).output();
+    let current = Command::new("tmux")
+        .args(["show-options", "-gqv", MARK])
+        .output();
     if current.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == VERSION) {
         return;
     }
@@ -483,7 +542,11 @@ pub fn bind_typing_in_copy_mode() {
             }
             call.extend(cmd.iter().map(String::as_str));
         }
-        let ok = Command::new("tmux").args(&call).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let ok = Command::new("tmux")
+            .args(&call)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         if !ok.is_ok_and(|s| s.success()) {
             return;
         }
@@ -505,13 +568,41 @@ fn typing_bind_args(version: &str) -> Vec<String> {
     for table in ["copy-mode", "copy-mode-vi"] {
         for c in (0x21u8..=0x7e).map(char::from) {
             let lit = if c == ';' { s("\\;") } else { c.to_string() };
-            push(vec![s("bind-key"), s("-T"), s(table), lit.clone(), s("send-keys"), s("-X"), s("cancel"), s("\\;"), s("send-keys"), s("-l"), lit]);
+            push(vec![
+                s("bind-key"),
+                s("-T"),
+                s(table),
+                lit.clone(),
+                s("send-keys"),
+                s("-X"),
+                s("cancel"),
+                s("\\;"),
+                s("send-keys"),
+                s("-l"),
+                lit,
+            ]);
         }
         for k in ["Space", "Enter", "BSpace"] {
-            push(vec![s("bind-key"), s("-T"), s(table), s(k), s("send-keys"), s("-X"), s("cancel"), s("\\;"), s("send-keys"), s(k)]);
+            push(vec![
+                s("bind-key"),
+                s("-T"),
+                s(table),
+                s(k),
+                s("send-keys"),
+                s("-X"),
+                s("cancel"),
+                s("\\;"),
+                s("send-keys"),
+                s(k),
+            ]);
         }
     }
-    push(vec![s("set-option"), s("-g"), s("@orchestra_typing_keys"), s(version)]);
+    push(vec![
+        s("set-option"),
+        s("-g"),
+        s("@orchestra_typing_keys"),
+        s(version),
+    ]);
     args
 }
 
@@ -523,7 +614,9 @@ pub fn orchestra_bin() -> String {
     let exe = std::env::current_exe().ok();
     // A test binary must never replace the real ~/.orchestra/bin/orchestra.
     if cfg!(test) {
-        return exe.map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "orchestra".into());
+        return exe
+            .map(|e| e.to_string_lossy().to_string())
+            .unwrap_or_else(|| "orchestra".into());
     }
     let dst = paths::state_dir().join("bin").join("orchestra");
     if let Some(exe) = &exe {
@@ -572,10 +665,20 @@ fn find_running(json: &str, session_id: &str) -> Option<RunningClaude> {
         if a.get("sessionId")?.as_str()? != session_id {
             return None;
         }
-        let field = |k: &str| a.get(k).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()));
+        let field = |k: &str| {
+            a.get(k).map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
+        };
         match a.get("kind").and_then(|k| k.as_str()) {
-            Some("background") => Some(RunningClaude::Background { short_id: field("id")? }),
-            _ => Some(RunningClaude::Interactive { pid: field("pid").unwrap_or_else(|| "?".to_string()) }),
+            Some("background") => Some(RunningClaude::Background {
+                short_id: field("id")?,
+            }),
+            _ => Some(RunningClaude::Interactive {
+                pid: field("pid").unwrap_or_else(|| "?".to_string()),
+            }),
         }
     })
 }
@@ -665,7 +768,10 @@ fn is_border_or_blank(ansi_line: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
-    let rules = trimmed.chars().filter(|&c| matches!(c, '─' | '━' | '═')).count();
+    let rules = trimmed
+        .chars()
+        .filter(|&c| matches!(c, '─' | '━' | '═'))
+        .count();
     rules >= 4
 }
 
@@ -696,7 +802,11 @@ pub fn software_cursor_at_start(pane_ansi: &str) -> Option<bool> {
 /// binding. Only orchestra's own sessions detach; the binding is global, so
 /// any other tmux session gets its Left key unchanged.
 pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) -> bool {
-    if !paths::sessions_dir().join(session).join("state.json").exists() {
+    if !paths::sessions_dir()
+        .join(session)
+        .join("state.json")
+        .exists()
+    {
         return false;
     }
     // pi 1.x hides the hardware cursor (tmux reports cursor_x = 0) and draws
@@ -740,7 +850,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     // must not remove the first one's ready marker, or that session shows
     // "Starting…" until the grace in `refresh_state` runs out.
     if tmux_sessions().contains_key(&sess.name) {
-        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is already running", sess.name)));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{} is already running", sess.name),
+        ));
     }
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
@@ -793,7 +906,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let left_check = left_key_check();
     let tmux_conf = paths::home().join(".tmux.conf");
     if !tmux_conf.exists() {
-        std::fs::write(&tmux_conf, format!("\
+        std::fs::write(
+            &tmux_conf,
+            format!(
+                "\
 set -g default-terminal \"screen-256color\"
 set -ga terminal-overrides \",*256col*:Tc\"
 set -g extended-keys on
@@ -804,7 +920,9 @@ set -g remain-on-exit on
 # at the start of the agent's input; otherwise it goes to the agent.
 bind-key -n Left if-shell \"{left_check}\" detach-client 'send-keys Left'
 bind-key -n C-c detach-client
-"))?;
+"
+            ),
+        )?;
     }
 
     // Long scrollback, so the whole conversation stays scrollable. It
@@ -844,7 +962,15 @@ pub fn apply_tmux_setup(left_check: &str) {
     // Set keybindings after session creation as a fallback, in case
     // the tmux server was already running without ~/.tmux.conf.
     let _ = Command::new("tmux")
-        .args(["bind-key", "-n", "Left", "if-shell", left_check, "detach-client", "send-keys Left"])
+        .args([
+            "bind-key",
+            "-n",
+            "Left",
+            "if-shell",
+            left_check,
+            "detach-client",
+            "send-keys Left",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -859,7 +985,9 @@ pub fn apply_tmux_setup(left_check: &str) {
     // highlight (a kept one lingers while scrolling) and stay at the
     // scrolled position. No "Copied" message: tmux cannot know whether the
     // terminal accepted it.
-    let _ = Command::new("tmux").args(["set-option", "-s", "set-clipboard", "on"]).status();
+    let _ = Command::new("tmux")
+        .args(["set-option", "-s", "set-clipboard", "on"])
+        .status();
     // Modified keys (Shift+Enter, Shift+Tab, ...) reach the agents in the
     // CSI u encoding pi and Claude Code expect; tmux's default (xterm)
     // makes pi warn at startup. The format option is tmux 3.5+.
@@ -869,7 +997,11 @@ pub fn apply_tmux_setup(left_check: &str) {
     let has_hyperlinks = Command::new("tmux")
         .args(["show-options", "-sv", "terminal-features"])
         .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.trim() == "*:hyperlinks"));
+        .is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.trim() == "*:hyperlinks")
+        });
     if !has_hyperlinks {
         let _ = Command::new("tmux")
             .args(["set-option", "-as", "terminal-features", ",*:hyperlinks"])
@@ -877,7 +1009,11 @@ pub fn apply_tmux_setup(left_check: &str) {
             .stderr(Stdio::null())
             .status();
     }
-    let _ = Command::new("tmux").args(["set-option", "-s", "extended-keys", "on"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("tmux")
+        .args(["set-option", "-s", "extended-keys", "on"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     if tmux_server_version().is_some_and(|v| v >= (3, 5)) {
         let _ = Command::new("tmux")
             .args(["set-option", "-s", "extended-keys-format", "csi-u"])
@@ -892,15 +1028,42 @@ pub fn apply_tmux_setup(left_check: &str) {
     let tiny = "#{&&:#{==:#{selection_start_y},#{selection_end_y}},#{&&:#{<=:#{e|-|:#{selection_end_x},#{selection_start_x}},1},#{>=:#{e|-|:#{selection_end_x},#{selection_start_x}},-1}}}";
     for table in ["copy-mode", "copy-mode-vi"] {
         let _ = Command::new("tmux")
-            .args(["bind-key", "-T", table, "MouseDragEnd1Pane", "if-shell", "-F", tiny,
-                   "send-keys -X cancel", "send-keys -X copy-pipe-no-clear"])
+            .args([
+                "bind-key",
+                "-T",
+                table,
+                "MouseDragEnd1Pane",
+                "if-shell",
+                "-F",
+                tiny,
+                "send-keys -X cancel",
+                "send-keys -X copy-pipe-no-clear",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        for (key, dir) in [("WheelUpPane", "scroll-up"), ("WheelDownPane", "scroll-down")] {
+        for (key, dir) in [
+            ("WheelUpPane", "scroll-up"),
+            ("WheelDownPane", "scroll-down"),
+        ] {
             let _ = Command::new("tmux")
-                .args(["bind-key", "-T", table, key, "select-pane", "\\;", "send-keys", "-X", "clear-selection",
-                       "\\;", "send-keys", "-X", "-N", "5", dir])
+                .args([
+                    "bind-key",
+                    "-T",
+                    table,
+                    key,
+                    "select-pane",
+                    "\\;",
+                    "send-keys",
+                    "-X",
+                    "clear-selection",
+                    "\\;",
+                    "send-keys",
+                    "-X",
+                    "-N",
+                    "5",
+                    dir,
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -918,13 +1081,24 @@ pub fn apply_tmux_setup(left_check: &str) {
         ("bg=#264f78,fg=default", "bg=default,fg=#999999")
     };
     for (opt, val) in [("mode-style", mode), ("message-style", msg)] {
-        let _ = Command::new("tmux").args(["set-option", "-g", opt, val]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("tmux")
+            .args(["set-option", "-g", opt, val])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     // tmux 3.6+ can hide copy mode's position counter and style the
     // selection on its own.
     if tmux_server_version().is_some_and(|v| v >= (3, 6)) {
-        for (opt, val) in [("copy-mode-position-format", ""), ("copy-mode-selection-style", mode)] {
-            let _ = Command::new("tmux").args(["set-option", "-g", opt, val]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        for (opt, val) in [
+            ("copy-mode-position-format", ""),
+            ("copy-mode-selection-style", mode),
+        ] {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-g", opt, val])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
         }
         // Copy mode (scrolling) draws its own cursor, which stays on the
         // same screen row while the text scrolls under it. tmux can't hide
@@ -936,7 +1110,11 @@ pub fn apply_tmux_setup(left_check: &str) {
         let hook = format!(
             "if-shell -F \"#{{&&:#{{@orchestra}},#{{pane_in_mode}}}}\" \"set -w cursor-colour {bg} ; set -w cursor-style bar\" \"set -wu cursor-colour ; set -wu cursor-style\""
         );
-        let _ = Command::new("tmux").args(["set-hook", "-g", "pane-mode-changed", &hook]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("tmux")
+            .args(["set-hook", "-g", "pane-mode-changed", &hook])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     // Mouse clicks in orchestra sessions (tagged @orchestra): a click puts
     // you back at the agent's prompt — it leaves copy mode and is not
@@ -963,8 +1141,16 @@ pub fn apply_tmux_setup(left_check: &str) {
     let is_orch = format!("{} is-orchestra '#{{session_name}}'", sq(&orchestra_bin()));
     for table in ["copy-mode", "copy-mode-vi"] {
         let _ = Command::new("tmux")
-            .args(["bind-key", "-T", table, "Left", "if-shell", &is_orch,
-                   "send-keys -X cancel ; detach-client", "send-keys -X cursor-left"])
+            .args([
+                "bind-key",
+                "-T",
+                table,
+                "Left",
+                "if-shell",
+                &is_orch,
+                "send-keys -X cancel ; detach-client",
+                "send-keys -X cursor-left",
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -973,7 +1159,10 @@ pub fn apply_tmux_setup(left_check: &str) {
 
 /// The running tmux server's version as (major, minor), e.g. "3.7c" → (3, 7).
 fn tmux_server_version() -> Option<(u32, u32)> {
-    let out = Command::new("tmux").args(["display-message", "-p", "#{version}"]).output().ok()?;
+    let out = Command::new("tmux")
+        .args(["display-message", "-p", "#{version}"])
+        .output()
+        .ok()?;
     parse_tmux_version(String::from_utf8_lossy(&out.stdout).trim())
 }
 
@@ -988,10 +1177,18 @@ fn parse_tmux_version(v: &str) -> Option<(u32, u32)> {
 /// server now (typing keys are re-bound even if already marked), and tag
 /// and style every running orchestra session.
 pub fn tmux_setup_now() {
-    let _ = Command::new("tmux").args(["set-option", "-gu", "@orchestra_typing_keys"]).status();
+    let _ = Command::new("tmux")
+        .args(["set-option", "-gu", "@orchestra_typing_keys"])
+        .status();
     apply_tmux_setup(&left_key_check());
-    let out = Command::new("tmux").args(["list-sessions", "-F", "#{session_name}"]).output();
-    for name in out.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default().lines() {
+    let out = Command::new("tmux")
+        .args(["list-sessions", "-F", "#{session_name}"])
+        .output();
+    for name in out
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default()
+        .lines()
+    {
         if paths::sessions_dir().join(name).join("state.json").exists() {
             session_look(name);
         }
@@ -1024,7 +1221,11 @@ pub fn load_sessions_with(live: &HashMap<String, bool>) -> Vec<Session> {
             let path = entry.path().join("state.json");
             if let Ok(content) = std::fs::read_to_string(&path) {
                 if let Ok(mut sess) = serde_json::from_str::<Session>(&content) {
-                    sess.state = if live.contains_key(&sess.name) { sess.state } else { SessionState::Completed };
+                    sess.state = if live.contains_key(&sess.name) {
+                        sess.state
+                    } else {
+                        SessionState::Completed
+                    };
                     if sess.id.is_empty() {
                         sess.id = uuid::Uuid::new_v4().to_string();
                     }
@@ -1048,7 +1249,11 @@ pub fn save_sessions(_sessions: &[Session]) {}
 /// `tmux list-sessions` call (empty when no tmux server is running).
 pub fn tmux_sessions() -> HashMap<String, bool> {
     let Ok(out) = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}\t#{session_attached}"])
+        .args([
+            "list-sessions",
+            "-F",
+            "#{session_name}\t#{session_attached}",
+        ])
         .stderr(Stdio::null())
         .output()
     else {
@@ -1074,7 +1279,6 @@ pub fn tmux_alive(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-
 /// Save a single session's state to disk. Called immediately after
 /// dispatch so that the session survives TUI crashes/upgrades — the
 /// TUI process is the control plane and can be killed at any time,
@@ -1089,7 +1293,10 @@ pub fn save_session(sess: &Session) {
 
 fn local(at: u64) -> chrono::DateTime<chrono::Local> {
     use chrono::TimeZone;
-    chrono::Local.timestamp_opt(at as i64, 0).single().unwrap_or_else(chrono::Local::now)
+    chrono::Local
+        .timestamp_opt(at as i64, 0)
+        .single()
+        .unwrap_or_else(chrono::Local::now)
 }
 
 /// One suspend.log line: local time, session, reason, idle minutes.
@@ -1099,21 +1306,33 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
         StopReason::Command => "/suspend",
         StopReason::Finished => "finished",
     };
-    format!("{}  session={name}  reason={reason}  idle_minutes={}", local(stop.at).format("%Y-%m-%d %H:%M:%S"), stop.idle_minutes)
+    format!(
+        "{}  session={name}  reason={reason}  idle_minutes={}",
+        local(stop.at).format("%Y-%m-%d %H:%M:%S"),
+        stop.idle_minutes
+    )
 }
 
 /// Append a stop to `<logs_dir>/suspend.log`; errors are ignored.
 pub fn append_stop_log(logs_dir: &std::path::Path, name: &str, stop: &Stop) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(logs_dir);
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(logs_dir.join("suspend.log")) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(logs_dir.join("suspend.log"))
+    {
         let _ = writeln!(f, "{}", stop_log_line(name, stop));
     }
 }
 
 /// "1 idle minute" or "<n> idle minutes".
 pub fn idle_minutes_text(n: u64) -> String {
-    if n == 1 { "1 idle minute".into() } else { format!("{n} idle minutes") }
+    if n == 1 {
+        "1 idle minute".into()
+    } else {
+        format!("{n} idle minutes")
+    }
 }
 
 /// Kanban RHS label for a stopped session, in local time.
@@ -1130,7 +1349,11 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     if stop.reason == StopReason::Finished {
         return format!("Stopped {when} · work done · reply or Enter restarts it");
     }
-    let by = if stop.reason == StopReason::Command { " by /suspend" } else { "" };
+    let by = if stop.reason == StopReason::Command {
+        " by /suspend"
+    } else {
+        ""
+    };
     let idle = match stop.idle_minutes {
         0 => String::new(),
         n => format!(" after {}", idle_minutes_text(n)),
@@ -1141,10 +1364,18 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
-    let _ = Command::new("tmux").args(["kill-session", "-t", &sess.name]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = Command::new("tmux")
+        .args(["kill-session", "-t", &sess.name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Completed;
-    let stop = Stop { at: unix_now(), reason, idle_minutes };
+    let stop = Stop {
+        at: unix_now(),
+        reason,
+        idle_minutes,
+    };
     append_stop_log(&paths::state_dir().join("logs"), &sess.name, &stop);
     sess.stopped = Some(stop);
     save_session(sess);
@@ -1155,7 +1386,11 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
 /// same name, and save it.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
     if !Path::new(&sess.worktree_path).is_dir() {
-        return Err(format!("{} can't resume: its directory {} is gone", sess.display_title(), sess.worktree_path));
+        return Err(format!(
+            "{} can't resume: its directory {} is gone",
+            sess.display_title(),
+            sess.worktree_path
+        ));
     }
     match (sess.backend, crate::switch::native_transcript(sess)) {
         (_, None) => {} // nothing recorded yet: start fresh with its prompt
@@ -1170,7 +1405,9 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
             sess.origin = Origin::Resumed;
             if sess.external_id.is_none() {
                 // (codex-open finds it on start if this can't yet)
-                sess.external_id = crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at).map(|(id, _)| id);
+                sess.external_id =
+                    crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at)
+                        .map(|(id, _)| id);
             }
         }
     }
@@ -1214,11 +1451,18 @@ mod tests {
 
     fn ts(d: u32, h: u32, m: u32, sec: u32) -> u64 {
         use chrono::TimeZone;
-        chrono::Local.with_ymd_and_hms(2026, 12, d, h, m, sec).unwrap().timestamp() as u64
+        chrono::Local
+            .with_ymd_and_hms(2026, 12, d, h, m, sec)
+            .unwrap()
+            .timestamp() as u64
     }
 
     fn stop(reason: StopReason, idle_minutes: u64) -> Stop {
-        Stop { at: ts(3, 10, 40, 12), reason, idle_minutes }
+        Stop {
+            at: ts(3, 10, 40, 12),
+            reason,
+            idle_minutes,
+        }
     }
 
     #[test]
@@ -1226,7 +1470,10 @@ mod tests {
         let now = 10_000;
         assert!(still_starting(Some(now - 5), now), "just created");
         assert!(still_starting(Some(now - START_GRACE_SECS), now));
-        assert!(!still_starting(Some(now - START_GRACE_SECS - 1), now), "idle at its prompt for an hour");
+        assert!(
+            !still_starting(Some(now - START_GRACE_SECS - 1), now),
+            "idle at its prompt for an hour"
+        );
         assert!(still_starting(None, now), "creation time unknown");
     }
 
@@ -1255,7 +1502,10 @@ mod tests {
             stopped_label(Some(&stop(StopReason::Command, 5)), now),
             "Stopped at 10:40 by /suspend after 5 idle minutes · reply or Enter restarts it"
         );
-        assert_eq!(stopped_label(Some(&stop(StopReason::Command, 0)), now), "Stopped at 10:40 by /suspend · reply or Enter restarts it");
+        assert_eq!(
+            stopped_label(Some(&stop(StopReason::Command, 0)), now),
+            "Stopped at 10:40 by /suspend · reply or Enter restarts it"
+        );
     }
 
     #[test]
@@ -1273,22 +1523,34 @@ mod tests {
 
     #[test]
     fn stopped_label_one_minute() {
-        assert!(stopped_label(Some(&stop(StopReason::Idle, 1)), ts(3, 11, 0, 0)).contains("after 1 idle minute ·"));
+        assert!(
+            stopped_label(Some(&stop(StopReason::Idle, 1)), ts(3, 11, 0, 0))
+                .contains("after 1 idle minute ·")
+        );
     }
 
     #[test]
     fn stopped_label_earlier_day() {
-        assert!(stopped_label(Some(&stop(StopReason::Idle, 30)), ts(4, 9, 0, 0)).starts_with("Stopped Dec 3 at 10:40 after"));
+        assert!(
+            stopped_label(Some(&stop(StopReason::Idle, 30)), ts(4, 9, 0, 0))
+                .starts_with("Stopped Dec 3 at 10:40 after")
+        );
     }
 
     #[test]
     fn stopped_label_without_record() {
-        assert_eq!(stopped_label(None, ts(3, 11, 0, 0)), "Stopped · reply or Enter restarts it with its conversation");
+        assert_eq!(
+            stopped_label(None, ts(3, 11, 0, 0)),
+            "Stopped · reply or Enter restarts it with its conversation"
+        );
     }
 
     #[test]
     fn stop_log_line_fields() {
-        assert_eq!(stop_log_line("s1", &stop(StopReason::Idle, 30)), "2026-12-03 10:40:12  session=s1  reason=idle  idle_minutes=30");
+        assert_eq!(
+            stop_log_line("s1", &stop(StopReason::Idle, 30)),
+            "2026-12-03 10:40:12  session=s1  reason=idle  idle_minutes=30"
+        );
     }
 
     #[test]
@@ -1308,10 +1570,14 @@ mod tests {
     fn system_prompt_role_notes() {
         let seed = crate::phases::Phases::seed();
         let with = system_prompt_text(PromptRole::TaskOrchestrator, &["S".into()], &seed);
-        let note = with.find("# You are the orchestrator of this Kanban task").unwrap();
+        let note = with
+            .find("# You are the orchestrator of this Kanban task")
+            .unwrap();
         assert!(note < with.rfind('S').unwrap());
         assert!(with.starts_with("# Orchestra Session"));
-        assert!(with.contains("| implementation | Implementation | approval (a) plan | implementer | impl-plan |"));
+        assert!(with.contains(
+            "| implementation | Implementation | approval (a) plan | implementer | impl-plan |"
+        ));
         assert!(!with.contains("{{PHASES}}"));
         assert!(with.contains("orchestra project notify"));
         let plain = system_prompt_text(PromptRole::Plain, &[], &seed);
@@ -1352,7 +1618,10 @@ mod tests {
 
     #[test]
     fn pi_uses_session_dir_not_name() {
-        let l = launch_commands(&sess(Backend::Pi, "fix it's bug"), Some(Path::new("/sp.md")));
+        let l = launch_commands(
+            &sess(Backend::Pi, "fix it's bug"),
+            Some(Path::new("/sp.md")),
+        );
         assert!(l.first.starts_with("pi --session-dir '"), "{}", l.first);
         assert!(l.first.contains("/pi-sessions/ID'"));
         assert!(l.first.ends_with(" 'fix it'\\''s bug'"), "{}", l.first);
@@ -1367,10 +1636,20 @@ mod tests {
     fn pi_explicit_model_and_fork() {
         let mut s = sess(Backend::Pi, "hello");
         s.model = Some("openrouter/qwen/qwen3".into());
-        s.origin = Origin::Forked { from: "claude:abc".into() };
+        s.origin = Origin::Forked {
+            from: "claude:abc".into(),
+        };
         let l = launch_commands(&s, None);
-        assert!(l.first.contains("--continue --model 'openrouter/qwen/qwen3'"), "{}", l.first);
-        assert!(!l.first.contains("hello"), "forked sessions don't re-send the prompt");
+        assert!(
+            l.first
+                .contains("--continue --model 'openrouter/qwen/qwen3'"),
+            "{}",
+            l.first
+        );
+        assert!(
+            !l.first.contains("hello"),
+            "forked sessions don't re-send the prompt"
+        );
         assert!(!l.restart.contains("--model"));
     }
 
@@ -1388,7 +1667,11 @@ mod tests {
         r.external_id = Some("abc".into());
         r.model = Some("opus".into());
         let l = launch_commands(&r, None);
-        assert!(l.first.ends_with(" claude-open 'abc' --model 'opus'"), "{}", l.first);
+        assert!(
+            l.first.ends_with(" claude-open 'abc' --model 'opus'"),
+            "{}",
+            l.first
+        );
         assert_eq!(l.first, l.restart);
     }
 
@@ -1408,7 +1691,8 @@ mod tests {
     #[test]
     fn software_cursor_detection_for_pi() {
         // pi 1.x empty prompt under top border.
-        let empty = "\x1b[38;2;0;102;102m━━ ⠏ Working ━━━━━━━━\n\x1b[7m\x1b[39m \x1b[0m\n━━━━━━━━━━━━";
+        let empty =
+            "\x1b[38;2;0;102;102m━━ ⠏ Working ━━━━━━━━\n\x1b[7m\x1b[39m \x1b[0m\n━━━━━━━━━━━━";
         assert_eq!(software_cursor_at_start(empty), Some(true));
 
         // pi 1.x mid-sentence: text before reverse-video cursor.
@@ -1432,8 +1716,12 @@ mod tests {
         let a = typing_bind_args("1");
         let binds = a.iter().filter(|x| *x == "bind-key").count();
         assert_eq!(binds, 2 * (94 + 3));
-        assert!(a.windows(4).any(|w| w == ["-T", "copy-mode", "f", "send-keys"]));
-        assert!(a.windows(4).any(|w| w == ["-T", "copy-mode-vi", "\\;", "send-keys"]));
+        assert!(a
+            .windows(4)
+            .any(|w| w == ["-T", "copy-mode", "f", "send-keys"]));
+        assert!(a
+            .windows(4)
+            .any(|w| w == ["-T", "copy-mode-vi", "\\;", "send-keys"]));
         assert_eq!(a.last().map(String::as_str), Some("1"));
     }
 
@@ -1454,11 +1742,15 @@ mod tests {
         ]"#;
         assert_eq!(
             find_running(json, "a4a20d11-e247"),
-            Some(RunningClaude::Background { short_id: "a4a20d11".into() })
+            Some(RunningClaude::Background {
+                short_id: "a4a20d11".into()
+            })
         );
         assert_eq!(
             find_running(json, "77aa0000-1111"),
-            Some(RunningClaude::Interactive { pid: "859259".into() })
+            Some(RunningClaude::Interactive {
+                pid: "859259".into()
+            })
         );
         assert_eq!(find_running(json, "nope"), None);
         assert_eq!(find_running("not json", "x"), None);
@@ -1470,7 +1762,11 @@ mod tests {
         s.model = Some("gpt-6".into());
         let l = launch_commands(&s, None);
         assert_eq!(l.first, "codex -m 'gpt-6' 'do y'");
-        assert!(l.restart.ends_with(" codex-open 'n' -m 'gpt-6'"), "{}", l.restart);
+        assert!(
+            l.restart.ends_with(" codex-open 'n' -m 'gpt-6'"),
+            "{}",
+            l.restart
+        );
 
         let mut r = sess(Backend::Codex, "");
         r.origin = Origin::Resumed;
@@ -1487,7 +1783,10 @@ mod tests {
         assert_eq!(s.owned_worktree().unwrap().2, "worktree-n");
 
         let mut legacy = sess(Backend::Pi, "p");
-        legacy.worktree_path = paths::legacy_worktrees_dir().join("n").to_string_lossy().into();
+        legacy.worktree_path = paths::legacy_worktrees_dir()
+            .join("n")
+            .to_string_lossy()
+            .into();
         assert!(legacy.owned_worktree().is_some());
         legacy.origin = Origin::Resumed;
         assert!(legacy.owned_worktree().is_none());

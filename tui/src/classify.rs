@@ -76,7 +76,10 @@ fn project_question(projects: &[String], repo_hints: &[(String, String)]) -> Val
         if p == "default" {
             crit.insert(p.clone(), json!("General, about orchestra's projects themselves (creating or deleting a project), or does not clearly match another named project"));
         } else if let Some((_, dir)) = repo_hints.iter().find(|(hp, _)| hp == p) {
-            crit.insert(p.clone(), json!(format!("Relates to project '{p}' (repo {dir})")));
+            crit.insert(
+                p.clone(),
+                json!(format!("Relates to project '{p}' (repo {dir})")),
+            );
         } else {
             crit.insert(p.clone(), json!(format!("Relates to project '{p}'")));
         }
@@ -89,7 +92,10 @@ fn project_question(projects: &[String], repo_hints: &[(String, String)]) -> Val
 }
 
 fn model() -> String {
-    std::env::var("SUBQ_MODEL").ok().filter(|m| !m.trim().is_empty()).unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    std::env::var("SUBQ_MODEL")
+        .ok()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
 }
 
 /// Build the SubQ System One request payload. The `project` question is
@@ -143,7 +149,11 @@ pub fn build_request(
 }
 
 /// The payload that asks only which project `prompt` belongs to.
-pub fn build_project_request(prompt: &str, projects: &[String], repo_hints: &[(String, String)]) -> Value {
+pub fn build_project_request(
+    prompt: &str,
+    projects: &[String],
+    repo_hints: &[(String, String)],
+) -> Value {
     let mut questions = Map::new();
     questions.insert("project".into(), project_question(projects, repo_hints));
     json!({
@@ -157,24 +167,44 @@ pub fn build_project_request(prompt: &str, projects: &[String], repo_hints: &[(S
 pub fn parse_project_response(body: &str, projects: &[String]) -> Result<String, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("bad JSON from SubQ: {e}"))?;
     if let Some(detail) = v.get("detail") {
-        let msg = detail.get("message").and_then(Value::as_str).unwrap_or("API error");
+        let msg = detail
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("API error");
         return Err(format!("SubQ error: {msg}"));
     }
-    let a = v.get("answers").and_then(|a| a.get("project")).ok_or("missing project answer")?;
+    let a = v
+        .get("answers")
+        .and_then(|a| a.get("project"))
+        .ok_or("missing project answer")?;
     let conf = a.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
-    let choice = a.get("choice").and_then(Value::as_str).ok_or("missing project.choice")?;
+    let choice = a
+        .get("choice")
+        .and_then(Value::as_str)
+        .ok_or("missing project.choice")?;
     if conf < 0.55 {
         return Err(format!("unsure of the project ({choice}, {conf:.2})"));
     }
-    projects.iter().find(|p| p.as_str() == choice).cloned().ok_or_else(|| format!("unknown project '{choice}'"))
+    projects
+        .iter()
+        .find(|p| p.as_str() == choice)
+        .cloned()
+        .ok_or_else(|| format!("unknown project '{choice}'"))
 }
 
 /// Which of `projects` `prompt` belongs to, for the board prompt and the
 /// phone composer. One project needs no call. Errors when the key is
 /// missing, the call fails or the answer is unsure.
-pub fn classify_project(prompt: &str, projects: &[String], repo_hints: &[(String, String)]) -> Result<String, String> {
+pub fn classify_project(
+    prompt: &str,
+    projects: &[String],
+    repo_hints: &[(String, String)],
+) -> Result<String, String> {
     if projects.len() <= 1 {
-        return Ok(projects.first().cloned().unwrap_or_else(|| "default".into()));
+        return Ok(projects
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "default".into()));
     }
     let body = post(&build_project_request(prompt, projects, repo_hints))?;
     parse_project_response(&body, projects)
@@ -198,21 +228,33 @@ pub fn parse_response(
 ) -> Result<Classification, String> {
     let v: Value = serde_json::from_str(body).map_err(|e| format!("bad JSON from SubQ: {e}"))?;
     if let Some(detail) = v.get("detail") {
-        let msg = detail.get("message").and_then(Value::as_str).unwrap_or("API error");
+        let msg = detail
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("API error");
         return Err(format!("SubQ error: {msg}"));
     }
     let answers = v.get("answers").ok_or("missing answers in SubQ response")?;
 
     let kind_ans = answers.get("kind").ok_or("missing kind answer")?;
-    let kind_str = kind_ans.get("choice").and_then(Value::as_str).ok_or("missing kind.choice")?;
+    let kind_str = kind_ans
+        .get("choice")
+        .and_then(Value::as_str)
+        .ok_or("missing kind.choice")?;
     let kind = IngestKind::parse(kind_str).ok_or_else(|| format!("unknown kind '{kind_str}'"))?;
-    let kind_confidence = kind_ans.get("confidence").and_then(Value::as_f64).unwrap_or(0.0);
+    let kind_confidence = kind_ans
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
 
     let phase = if kind != IngestKind::Feature {
         phases.for_kind(kind).key.clone()
     } else {
         let phase_ans = answers.get("phase");
-        let conf = phase_ans.and_then(|a| a.get("confidence")).and_then(Value::as_f64).unwrap_or(0.0);
+        let conf = phase_ans
+            .and_then(|a| a.get("confidence"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         let picked = if conf >= 0.6 {
             phase_ans
                 .and_then(|a| a.get("choice"))
@@ -222,7 +264,9 @@ pub fn parse_response(
         } else {
             None
         };
-        picked.map(|p| p.key.clone()).unwrap_or_else(|| fallback_phase.to_string())
+        picked
+            .map(|p| p.key.clone())
+            .unwrap_or_else(|| fallback_phase.to_string())
     };
 
     let project = if let Some(p) = active_project {
@@ -241,7 +285,12 @@ pub fn parse_response(
             .unwrap_or_else(|| "default".to_string())
     };
 
-    Ok(Classification { kind, kind_confidence, phase, project })
+    Ok(Classification {
+        kind,
+        kind_confidence,
+        phase,
+        project,
+    })
 }
 
 /// Classify `prompt` synchronously using SubQ Snap 1.2 (call from a worker thread).
@@ -290,7 +339,9 @@ fn post(payload: &Value) -> Result<String, String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(&body_bytes);
     }
-    let out = child.wait_with_output().map_err(|e| format!("curl failed: {e}"))?;
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl failed: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("SubQ request failed: {}", err.trim()));
@@ -308,7 +359,16 @@ pub fn short_title(prompt: &str) -> Option<String> {
         "Reply with ONLY a very short 2-4 word title (no quotes, no markdown, no trailing punctuation) summarizing this engineering task:\n\n{snippet}"
     );
     let out = Command::new("claude")
-        .args(["-p", "--model", "haiku", "--no-session-persistence", "--tools", "", "--", &ask])
+        .args([
+            "-p",
+            "--model",
+            "haiku",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--",
+            &ask,
+        ])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -390,26 +450,63 @@ mod tests {
     #[test]
     fn bug_and_qq_route_by_intake() {
         let s = Phases::seed();
-        assert_eq!(parse_response(&answer("bug", "plan", 0.9), None, "plan", &s).unwrap().phase, "investigate");
-        assert_eq!(parse_response(&answer("qq", "plan", 0.9), None, "plan", &s).unwrap().phase, "investigate");
-        assert_eq!(parse_response(&answer("feature", "testing", 0.9), None, "plan", &s).unwrap().phase, "testing");
-        assert_eq!(parse_response(&answer("feature", "testing", 0.5), None, "plan", &s).unwrap().phase, "plan");
+        assert_eq!(
+            parse_response(&answer("bug", "plan", 0.9), None, "plan", &s)
+                .unwrap()
+                .phase,
+            "investigate"
+        );
+        assert_eq!(
+            parse_response(&answer("qq", "plan", 0.9), None, "plan", &s)
+                .unwrap()
+                .phase,
+            "investigate"
+        );
+        assert_eq!(
+            parse_response(&answer("feature", "testing", 0.9), None, "plan", &s)
+                .unwrap()
+                .phase,
+            "testing"
+        );
+        assert_eq!(
+            parse_response(&answer("feature", "testing", 0.5), None, "plan", &s)
+                .unwrap()
+                .phase,
+            "plan"
+        );
     }
 
     #[test]
     fn phase_answer_without_hint_falls_back() {
         let s = Phases::seed();
-        assert_eq!(parse_response(&answer("feature", "done", 0.9), None, "plan", &s).unwrap().phase, "plan");
-        assert_eq!(parse_response(&answer("feature", "investigate", 0.9), None, "testing", &s).unwrap().phase, "testing");
+        assert_eq!(
+            parse_response(&answer("feature", "done", 0.9), None, "plan", &s)
+                .unwrap()
+                .phase,
+            "plan"
+        );
+        assert_eq!(
+            parse_response(&answer("feature", "investigate", 0.9), None, "testing", &s)
+                .unwrap()
+                .phase,
+            "testing"
+        );
     }
 
     #[test]
     fn build_request_lists_hinted_phases() {
         let v = build_request("x", &[], &Phases::seed(), true, &[]);
-        let mut keys: Vec<&String> = v["questions"]["phase"]["criteria"].as_object().unwrap().keys().collect();
+        let mut keys: Vec<&String> = v["questions"]["phase"]["criteria"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect();
         keys.sort();
         assert_eq!(keys, vec!["implementation", "plan", "review", "testing"]);
-        assert!(v["questions"]["phase"]["criteria"]["plan"].as_str().unwrap().starts_with("Needs design"));
+        assert!(v["questions"]["phase"]["criteria"]["plan"]
+            .as_str()
+            .unwrap()
+            .starts_with("Needs design"));
     }
 
     fn projects() -> Vec<String> {
@@ -419,9 +516,21 @@ mod tests {
     #[test]
     fn project_question_always_asked_for_leads() {
         let s = Phases::seed();
-        assert!(build_request("x", &projects(), &s, true, &[]).get("questions").unwrap().get("project").is_some());
-        assert!(build_request("x", &projects(), &s, false, &[]).get("questions").unwrap().get("project").is_none());
-        assert!(build_request("x", &projects()[..1], &s, true, &[]).get("questions").unwrap().get("project").is_none());
+        assert!(build_request("x", &projects(), &s, true, &[])
+            .get("questions")
+            .unwrap()
+            .get("project")
+            .is_some());
+        assert!(build_request("x", &projects(), &s, false, &[])
+            .get("questions")
+            .unwrap()
+            .get("project")
+            .is_none());
+        assert!(build_request("x", &projects()[..1], &s, true, &[])
+            .get("questions")
+            .unwrap()
+            .get("project")
+            .is_none());
         let only = build_project_request("x", &projects(), &[]);
         let q = only["questions"].as_object().unwrap();
         assert_eq!(q.keys().collect::<Vec<_>>(), vec!["project"]);
@@ -432,7 +541,10 @@ mod tests {
         let hints = vec![("orchestra".to_string(), "~/orchestra".to_string())];
         let v = build_project_request("x", &projects(), &hints);
         let c = &v["questions"]["project"]["criteria"];
-        assert_eq!(c["orchestra"], "Relates to project 'orchestra' (repo ~/orchestra)");
+        assert_eq!(
+            c["orchestra"],
+            "Relates to project 'orchestra' (repo ~/orchestra)"
+        );
         assert_eq!(c["gpu"], "Relates to project 'gpu'");
         assert!(c["default"].as_str().unwrap().starts_with("General"));
     }
@@ -440,23 +552,43 @@ mod tests {
     #[test]
     fn default_criterion_covers_project_admin() {
         let v = build_project_request("create a project for the website", &projects(), &[]);
-        let c = v["questions"]["project"]["criteria"]["default"].as_str().unwrap();
+        let c = v["questions"]["project"]["criteria"]["default"]
+            .as_str()
+            .unwrap();
         assert!(c.contains("creating or deleting a project"), "{c}");
     }
 
     #[test]
     fn parses_project_answer() {
-        let body = |c: &str, conf: f64| format!(r#"{{"answers": {{"project": {{"choice": "{c}", "confidence": {conf}}}}}}}"#);
-        assert_eq!(parse_project_response(&body("gpu", 0.9), &projects()).unwrap(), "gpu");
-        assert!(parse_project_response(&body("gpu", 0.3), &projects()).unwrap_err().contains("unsure"));
-        assert!(parse_project_response(&body("nope", 0.9), &projects()).unwrap_err().contains("unknown project"));
-        assert_eq!(classify_project("x", &["solo".to_string()], &[]).unwrap(), "solo");
+        let body = |c: &str, conf: f64| {
+            format!(r#"{{"answers": {{"project": {{"choice": "{c}", "confidence": {conf}}}}}}}"#)
+        };
+        assert_eq!(
+            parse_project_response(&body("gpu", 0.9), &projects()).unwrap(),
+            "gpu"
+        );
+        assert!(parse_project_response(&body("gpu", 0.3), &projects())
+            .unwrap_err()
+            .contains("unsure"));
+        assert!(parse_project_response(&body("nope", 0.9), &projects())
+            .unwrap_err()
+            .contains("unknown project"));
+        assert_eq!(
+            classify_project("x", &["solo".to_string()], &[]).unwrap(),
+            "solo"
+        );
     }
 
     #[test]
     fn cleans_haiku_short_title() {
-        assert_eq!(clean_title("\"Review SGLang PD PR.\"\n"), Some("Review SGLang PD PR".into()));
-        assert_eq!(clean_title("**Fix Auth Race**"), Some("Fix Auth Race".into()));
+        assert_eq!(
+            clean_title("\"Review SGLang PD PR.\"\n"),
+            Some("Review SGLang PD PR".into())
+        );
+        assert_eq!(
+            clean_title("**Fix Auth Race**"),
+            Some("Fix Auth Race".into())
+        );
         assert_eq!(clean_title("   \n  "), None);
     }
 }

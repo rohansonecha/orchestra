@@ -56,10 +56,14 @@ pub enum DispatchCommand {
 pub fn parse(input: &str) -> DispatchCommand {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return DispatchCommand::PlainPrompt { text: String::new() };
+        return DispatchCommand::PlainPrompt {
+            text: String::new(),
+        };
     }
     if !trimmed.starts_with('/') {
-        return DispatchCommand::PlainPrompt { text: trimmed.to_string() };
+        return DispatchCommand::PlainPrompt {
+            text: trimmed.to_string(),
+        };
     }
     // Split into command word + rest.
     let (cmd, rest) = match trimmed[1..].split_once(char::is_whitespace) {
@@ -69,9 +73,13 @@ pub fn parse(input: &str) -> DispatchCommand {
     match cmd {
         "rename" => {
             if rest.is_empty() {
-                DispatchCommand::Unknown { raw: trimmed.to_string() }
+                DispatchCommand::Unknown {
+                    raw: trimmed.to_string(),
+                }
             } else {
-                DispatchCommand::Rename { new_name: rest.to_string() }
+                DispatchCommand::Rename {
+                    new_name: rest.to_string(),
+                }
             }
         }
         "pi" | "claude" | "codex" if !rest.is_empty() => DispatchCommand::DispatchWith {
@@ -80,7 +88,9 @@ pub fn parse(input: &str) -> DispatchCommand {
         },
         "backend" => match Backend::parse(rest) {
             Some(backend) => DispatchCommand::SetBackend { backend },
-            None => DispatchCommand::Unknown { raw: trimmed.to_string() },
+            None => DispatchCommand::Unknown {
+                raw: trimmed.to_string(),
+            },
         },
         "model" => DispatchCommand::Model {
             model: (!rest.is_empty()).then(|| rest.to_string()),
@@ -88,17 +98,29 @@ pub fn parse(input: &str) -> DispatchCommand {
         "import" if rest == "all" => DispatchCommand::ImportAll,
         "import" => DispatchCommand::Import,
         "theme" => match rest {
-            "light" | "dark" => DispatchCommand::Theme { theme: rest.to_string() },
-            _ => DispatchCommand::Unknown { raw: trimmed.to_string() },
+            "light" | "dark" => DispatchCommand::Theme {
+                theme: rest.to_string(),
+            },
+            _ => DispatchCommand::Unknown {
+                raw: trimmed.to_string(),
+            },
         },
-        "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw" | "recap" | "issue"
-        | "feature" | "review" | "bug" | "qq" | "suspend" | "spawn" | "subtask" => {
-            DispatchCommand::Session { name: cmd.to_string(), args: rest.to_string() }
-        }
-        "task" if !rest.is_empty() => DispatchCommand::Task { text: rest.to_string() },
+        "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw"
+        | "recap" | "issue" | "feature" | "review" | "bug" | "qq" | "suspend" | "spawn"
+        | "subtask" => DispatchCommand::Session {
+            name: cmd.to_string(),
+            args: rest.to_string(),
+        },
+        "task" if !rest.is_empty() => DispatchCommand::Task {
+            text: rest.to_string(),
+        },
         // No target: open the picker.
-        "switch" => DispatchCommand::Switch { target: rest.to_string() },
-        _ => DispatchCommand::Unknown { raw: trimmed.to_string() },
+        "switch" => DispatchCommand::Switch {
+            target: rest.to_string(),
+        },
+        _ => DispatchCommand::Unknown {
+            raw: trimmed.to_string(),
+        },
     }
 }
 
@@ -110,39 +132,79 @@ mod tests {
     fn plain_prompt() {
         assert_eq!(
             parse("fix the login bug"),
-            DispatchCommand::PlainPrompt { text: "fix the login bug".to_string() }
+            DispatchCommand::PlainPrompt {
+                text: "fix the login bug".to_string()
+            }
         );
     }
 
     #[test]
     fn parses_task_command() {
-        assert_eq!(parse("/task plan add a flag"), DispatchCommand::Task { text: "plan add a flag".into() });
-        assert_eq!(parse("/task !fix it"), DispatchCommand::Task { text: "!fix it".into() });
-        assert_eq!(parse("/task"), DispatchCommand::Unknown { raw: "/task".into() });
-        assert_eq!(parse("/task   "), DispatchCommand::Unknown { raw: "/task".into() });
+        assert_eq!(
+            parse("/task plan add a flag"),
+            DispatchCommand::Task {
+                text: "plan add a flag".into()
+            }
+        );
+        assert_eq!(
+            parse("/task !fix it"),
+            DispatchCommand::Task {
+                text: "!fix it".into()
+            }
+        );
+        assert_eq!(
+            parse("/task"),
+            DispatchCommand::Unknown {
+                raw: "/task".into()
+            }
+        );
+        assert_eq!(
+            parse("/task   "),
+            DispatchCommand::Unknown {
+                raw: "/task".into()
+            }
+        );
     }
 
     #[test]
     fn empty_is_plain() {
-        assert_eq!(parse(""), DispatchCommand::PlainPrompt { text: String::new() });
-        assert_eq!(parse("   "), DispatchCommand::PlainPrompt { text: String::new() });
+        assert_eq!(
+            parse(""),
+            DispatchCommand::PlainPrompt {
+                text: String::new()
+            }
+        );
+        assert_eq!(
+            parse("   "),
+            DispatchCommand::PlainPrompt {
+                text: String::new()
+            }
+        );
     }
 
     #[test]
     fn teleport_is_unknown() {
-        assert!(matches!(parse("/teleport k8s"), DispatchCommand::Unknown { .. }));
+        assert!(matches!(
+            parse("/teleport k8s"),
+            DispatchCommand::Unknown { .. }
+        ));
     }
 
     #[test]
     fn agent_command_is_now_unknown() {
-        assert!(matches!(parse("/agent research-box"), DispatchCommand::Unknown { .. }));
+        assert!(matches!(
+            parse("/agent research-box"),
+            DispatchCommand::Unknown { .. }
+        ));
     }
 
     #[test]
     fn rename_command() {
         assert_eq!(
             parse("/rename My Researcher"),
-            DispatchCommand::Rename { new_name: "My Researcher".to_string() }
+            DispatchCommand::Rename {
+                new_name: "My Researcher".to_string()
+            }
         );
     }
 
@@ -158,15 +220,29 @@ mod tests {
     fn backend_commands() {
         assert_eq!(
             parse("/claude fix the bug"),
-            DispatchCommand::DispatchWith { backend: Backend::Claude, text: "fix the bug".into() }
+            DispatchCommand::DispatchWith {
+                backend: Backend::Claude,
+                text: "fix the bug".into()
+            }
         );
         assert_eq!(
             parse("/codex  review"),
-            DispatchCommand::DispatchWith { backend: Backend::Codex, text: "review".into() }
+            DispatchCommand::DispatchWith {
+                backend: Backend::Codex,
+                text: "review".into()
+            }
         );
         assert!(matches!(parse("/claude"), DispatchCommand::Unknown { .. }));
-        assert_eq!(parse("/backend cc"), DispatchCommand::SetBackend { backend: Backend::Claude });
-        assert!(matches!(parse("/backend vim"), DispatchCommand::Unknown { .. }));
+        assert_eq!(
+            parse("/backend cc"),
+            DispatchCommand::SetBackend {
+                backend: Backend::Claude
+            }
+        );
+        assert!(matches!(
+            parse("/backend vim"),
+            DispatchCommand::Unknown { .. }
+        ));
     }
 
     #[test]
@@ -174,15 +250,36 @@ mod tests {
         assert_eq!(parse("/model"), DispatchCommand::Model { model: None });
         assert_eq!(
             parse("/model openrouter/qwen/qwen3-coder"),
-            DispatchCommand::Model { model: Some("openrouter/qwen/qwen3-coder".into()) }
+            DispatchCommand::Model {
+                model: Some("openrouter/qwen/qwen3-coder".into())
+            }
         );
         assert_eq!(parse("/import"), DispatchCommand::Import);
-        assert_eq!(parse("/switch claude:opus"), DispatchCommand::Switch { target: "claude:opus".into() });
-        assert_eq!(parse("/switch"), DispatchCommand::Switch { target: String::new() });
+        assert_eq!(
+            parse("/switch claude:opus"),
+            DispatchCommand::Switch {
+                target: "claude:opus".into()
+            }
+        );
+        assert_eq!(
+            parse("/switch"),
+            DispatchCommand::Switch {
+                target: String::new()
+            }
+        );
         assert_eq!(
             parse("/loop 5m check CI"),
-            DispatchCommand::Session { name: "loop".into(), args: "5m check CI".into() }
+            DispatchCommand::Session {
+                name: "loop".into(),
+                args: "5m check CI".into()
+            }
         );
-        assert_eq!(parse("/recap"), DispatchCommand::Session { name: "recap".into(), args: String::new() });
+        assert_eq!(
+            parse("/recap"),
+            DispatchCommand::Session {
+                name: "recap".into(),
+                args: String::new()
+            }
+        );
     }
 }

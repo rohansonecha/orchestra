@@ -8,10 +8,10 @@ use ratatui::layout::Rect;
 
 use crate::agent_view;
 use crate::app::*;
+use crate::classify::IngestKind;
 use crate::commands;
 use crate::import::ExternalSession;
 use crate::kanban_view;
-use crate::classify::IngestKind;
 use crate::phases::{Phase, ORCHESTRATE_KEY};
 use crate::session::{self, Backend, Session, SessionState};
 use crate::switch;
@@ -75,23 +75,37 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                 ]
             } else {
                 &[
-                    ("enter", "open / adopt"), ("ctrl+s", "switch agent or model"),
-                    ("ctrl+f", "fork to another agent/model"), ("ctrl+x ×2", "delete session"),
-                    ("/import all", "all directories"), ("ctrl+r", "rename session"),
+                    ("enter", "open / adopt"),
+                    ("ctrl+s", "switch agent or model"),
+                    ("ctrl+f", "fork to another agent/model"),
+                    ("ctrl+x ×2", "delete session"),
+                    ("/import all", "all directories"),
+                    ("ctrl+r", "rename session"),
                     ("ctrl+p", "pin / unpin"),
                     ("← → on a group", "collapse / expand"),
                     ("/model", "default for new sessions"),
                     ("← (in session)", "back to this list"),
-                    ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
+                    (
+                        "/feature /review /bug /qq",
+                        "force work type (otherwise auto-classified)",
+                    ),
                     ("tab", "complete / Kanban view"),
-                    ("esc", "clear the prompt"), ("ctrl+c", "quit"),
+                    ("esc", "clear the prompt"),
+                    ("ctrl+c", "quit"),
                 ]
             };
             Some(agent_view::Overlay::Help(
-                items.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+                items
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
             ))
         }
-        Some(Overlay::Text { title, subtitle, body }) => Some(agent_view::Overlay::Text {
+        Some(Overlay::Text {
+            title,
+            subtitle,
+            body,
+        }) => Some(agent_view::Overlay::Text {
             title: title.clone(),
             subtitle: subtitle.clone(),
             body: body.clone(),
@@ -103,7 +117,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
         }),
         Some(Overlay::Picker(p)) => {
             let vis = p.visible();
-            let current = app.picker_current(&p.purpose, &vis.iter().map(|o| (*o).clone()).collect::<Vec<_>>());
+            let current = app.picker_current(
+                &p.purpose,
+                &vis.iter().map(|o| (*o).clone()).collect::<Vec<_>>(),
+            );
             let (title, subtitle) = match &p.purpose {
                 PickPurpose::Switch(name) => (
                     format!("Switch {name}"),
@@ -133,7 +150,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
             Some(agent_view::Overlay::Picker {
                 title,
                 subtitle,
-                options: vis.iter().map(|o| (o.name.clone(), o.desc.clone())).collect(),
+                options: vis
+                    .iter()
+                    .map(|o| (o.name.clone(), o.desc.clone()))
+                    .collect(),
                 current,
                 selected: p.selected,
                 filter: p.filter.clone(),
@@ -148,69 +168,99 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     let working = |s: &Session| app.activity.get(&s.name).is_some_and(|a| a.working);
     let waiting = |s: &Session| app.activity.get(&s.name).is_some_and(|a| a.waiting);
     let session_row = |s: &Session| -> Row {
-            let act = app.activity.get(&s.name);
-            let switching = app.switching.get(&s.name);
-            let status = if s.state == SessionState::Completed || s.state == SessionState::Failed {
-                Status::Stopped
-            } else if switching.is_some() || s.state == SessionState::Initializing {
-                Status::Starting
-            } else if working(s) {
-                Status::Working
-            } else if waiting(s) {
-                Status::Waiting
-            } else {
-                Status::Ready
-            };
-            let agent = switch::Target { backend: s.backend, model: s.model.as_ref().map(|m| m.rsplit('/').next().unwrap_or(m).to_string()) };
-            let badge = app
-                .task_of(s)
-                .map(|t| match app.role_of(s).filter(|r| *r != Role::Orchestrator) {
+        let act = app.activity.get(&s.name);
+        let switching = app.switching.get(&s.name);
+        let status = if s.state == SessionState::Completed || s.state == SessionState::Failed {
+            Status::Stopped
+        } else if switching.is_some() || s.state == SessionState::Initializing {
+            Status::Starting
+        } else if working(s) {
+            Status::Working
+        } else if waiting(s) {
+            Status::Waiting
+        } else {
+            Status::Ready
+        };
+        let agent = switch::Target {
+            backend: s.backend,
+            model: s
+                .model
+                .as_ref()
+                .map(|m| m.rsplit('/').next().unwrap_or(m).to_string()),
+        };
+        let badge = app
+            .task_of(s)
+            .map(
+                |t| match app.role_of(s).filter(|r| *r != Role::Orchestrator) {
                     Some(r) => format!("[{} · {} · {}] ", t.kind.label(), t.project, r.as_str()),
                     None => format!("[{} · {}] ", t.kind.label(), t.project),
-                })
-                .unwrap_or_default();
-            Row {
-                status,
-                name: format!("{badge}{}", s.display_title()),
-                label: switching.map(|_| "Switching".to_string()),
-                summary: match switching {
-                    Some(t) => format!("switching to {t}…"),
-                    None if status == Status::Stopped => "enter resumes the conversation".to_string(),
-                    None => act.and_then(|a| a.summary.clone()).unwrap_or_else(|| s.prompt.clone()),
                 },
-                meta: {
-                    let mut m = agent.label();
-                    if act.is_some_and(|a| a.looping) {
-                        m = format!("↻ {m}");
-                    }
-                    m
-                },
-                age: ago(act.and_then(|a| a.last_active).unwrap_or(s.created_at)),
-            }
+            )
+            .unwrap_or_default();
+        Row {
+            status,
+            name: format!("{badge}{}", s.display_title()),
+            label: switching.map(|_| "Switching".to_string()),
+            summary: match switching {
+                Some(t) => format!("switching to {t}…"),
+                None if status == Status::Stopped => "enter resumes the conversation".to_string(),
+                None => act
+                    .and_then(|a| a.summary.clone())
+                    .unwrap_or_else(|| s.prompt.clone()),
+            },
+            meta: {
+                let mut m = agent.label();
+                if act.is_some_and(|a| a.looping) {
+                    m = format!("↻ {m}");
+                }
+                m
+            },
+            age: ago(act.and_then(|a| a.last_active).unwrap_or(s.created_at)),
+        }
     };
     let root = app.repo.as_ref().map(|r| r.root.clone());
     let ext_row = |e: &ExternalSession, pinned: bool| -> Row {
-                // Worktree sessions: just the worktree's name.
-                let short = |c: &str| -> Option<String> {
-                    let (_, rest) = c.split_once("/.claude/worktrees/").or_else(|| c.split_once("/.orchestra/worktrees/"))?;
-                    Some(format!("⎇ {}", rest.split('/').next().unwrap_or(rest)))
-                };
-                let dir = if let Some(wt) = short(&e.cwd) { wt } else { match &root {
-                    Some(r) if !app.import.all_repos => std::path::Path::new(&e.cwd)
-                        .strip_prefix(r)
-                        .map(|p| if p.as_os_str().is_empty() { ".".to_string() } else { p.display().to_string() })
-                        .unwrap_or_else(|_| tilde(std::path::Path::new(&e.cwd))),
-                    _ => tilde(std::path::Path::new(&e.cwd)),
-                } };
-                Row {
-                    status: Status::Elsewhere,
-                    name: e.title.clone(),
-                    label: None,
-                    summary: app.summaries.get(&e.path).and_then(|(_, s)| s.clone()).unwrap_or_default(),
-                    // In the pinned group, say which agent it belongs to.
-                    meta: if pinned { format!("{} · {dir}", backend_name(e.backend)) } else { dir },
-                    age: ago(e.modified),
-                }
+        // Worktree sessions: just the worktree's name.
+        let short = |c: &str| -> Option<String> {
+            let (_, rest) = c
+                .split_once("/.claude/worktrees/")
+                .or_else(|| c.split_once("/.orchestra/worktrees/"))?;
+            Some(format!("⎇ {}", rest.split('/').next().unwrap_or(rest)))
+        };
+        let dir = if let Some(wt) = short(&e.cwd) {
+            wt
+        } else {
+            match &root {
+                Some(r) if !app.import.all_repos => std::path::Path::new(&e.cwd)
+                    .strip_prefix(r)
+                    .map(|p| {
+                        if p.as_os_str().is_empty() {
+                            ".".to_string()
+                        } else {
+                            p.display().to_string()
+                        }
+                    })
+                    .unwrap_or_else(|_| tilde(std::path::Path::new(&e.cwd))),
+                _ => tilde(std::path::Path::new(&e.cwd)),
+            }
+        };
+        Row {
+            status: Status::Elsewhere,
+            name: e.title.clone(),
+            label: None,
+            summary: app
+                .summaries
+                .get(&e.path)
+                .and_then(|(_, s)| s.clone())
+                .unwrap_or_default(),
+            // In the pinned group, say which agent it belongs to.
+            meta: if pinned {
+                format!("{} · {dir}", backend_name(e.backend))
+            } else {
+                dir
+            },
+            age: ago(e.modified),
+        }
     };
     // Place each row in its group, in the order rows() gives (selection
     // indexes follow it).
@@ -220,14 +270,21 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         match r {
             RowRef::Session(i) => {
                 let s = &app.sessions[i];
-                if app.session_pinned(s) { pinned_rows.push(session_row(s)) } else { session_rows.push(session_row(s)) }
+                if app.session_pinned(s) {
+                    pinned_rows.push(session_row(s))
+                } else {
+                    session_rows.push(session_row(s))
+                }
             }
             RowRef::External(i) => {
                 let e = &app.import.items[i];
                 if app.external_pinned(e) {
                     pinned_rows.push(ext_row(e, true));
                 } else {
-                    ext_rows.entry(e.backend).or_default().push(ext_row(e, false));
+                    ext_rows
+                        .entry(e.backend)
+                        .or_default()
+                        .push(ext_row(e, false));
                 }
             }
             RowRef::Group(_) => {}
@@ -238,7 +295,9 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
             .import
             .items
             .iter()
-            .filter(|e| e.backend == backend && app.managing(e).is_none() && !app.external_pinned(e))
+            .filter(|e| {
+                e.backend == backend && app.managing(e).is_none() && !app.external_pinned(e)
+            })
             .count();
         let collapsed = app.is_collapsed(GroupKey::Outside(backend));
         Group {
@@ -247,7 +306,11 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
             } else {
                 format!("{name} · not in orchestra — enter adopts, ctrl+f forks")
             },
-            rows: if collapsed { Vec::new() } else { ext_rows.remove(&backend).unwrap_or_default() },
+            rows: if collapsed {
+                Vec::new()
+            } else {
+                ext_rows.remove(&backend).unwrap_or_default()
+            },
             collapsible: total > 0,
             collapsed,
             hidden: if collapsed { total } else { 0 },
@@ -256,8 +319,14 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     // Counted here because rows() leaves out a folded group's rows.
     let qq_sessions: Vec<&Session> = app.sessions.iter().filter(|s| !app.is_task(s)).collect();
     let n_pinned = qq_sessions.iter().filter(|s| app.session_pinned(s)).count()
-        + app.import.items.iter().filter(|e| app.managing(e).is_none() && app.external_pinned(e)).count();
-    let n_unpinned = qq_sessions.len() - qq_sessions.iter().filter(|s| app.session_pinned(s)).count();
+        + app
+            .import
+            .items
+            .iter()
+            .filter(|e| app.managing(e).is_none() && app.external_pinned(e))
+            .count();
+    let n_unpinned =
+        qq_sessions.len() - qq_sessions.iter().filter(|s| app.session_pinned(s)).count();
     let own_group = |key: GroupKey, title: &str, rows: Vec<Row>, total: usize| {
         let collapsed = app.is_collapsed(key);
         Group {
@@ -276,15 +345,36 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         external_group(Backend::Pi, "pi"),
     ];
     let n_working = qq_sessions.iter().filter(|s| working(s)).count();
-    let n_stopped = qq_sessions.iter().filter(|s| matches!(s.state, SessionState::Completed | SessionState::Failed)).count();
-    let n_waiting = qq_sessions.iter().filter(|s| waiting(s) && !matches!(s.state, SessionState::Completed | SessionState::Failed)).count();
+    let n_stopped = qq_sessions
+        .iter()
+        .filter(|s| matches!(s.state, SessionState::Completed | SessionState::Failed))
+        .count();
+    let n_waiting = qq_sessions
+        .iter()
+        .filter(|s| {
+            waiting(s) && !matches!(s.state, SessionState::Completed | SessionState::Failed)
+        })
+        .count();
     let n_ready = qq_sessions.len() - n_working - n_waiting - n_stopped;
-    let stopped = if n_stopped > 0 { format!(" · {n_stopped} stopped") } else { String::new() };
+    let stopped = if n_stopped > 0 {
+        format!(" · {n_stopped} stopped")
+    } else {
+        String::new()
+    };
     let task_count = app.sessions.iter().filter(|s| app.is_task(s)).count();
-    let default = switch::Target { backend: app.config.default_backend, model: app.config.model_for(app.config.default_backend) };
+    let default = switch::Target {
+        backend: app.config.default_backend,
+        model: app.config.model_for(app.config.default_backend),
+    };
     let (title, place) = match &app.repo {
-        Some(r) => (tilde(&r.root), format!("new sessions get a worktree off {}", r.base_ref)),
-        None => (tilde(&app.launch_dir), "not a git repo — new sessions run here without a worktree".into()),
+        Some(r) => (
+            tilde(&r.root),
+            format!("new sessions get a worktree off {}", r.base_ref),
+        ),
+        None => (
+            tilde(&app.launch_dir),
+            "not a git repo — new sessions run here without a worktree".into(),
+        ),
     };
     let overlay = build_overlay(app);
     let renaming = app.rename_session.is_some() && app.input_mode == InputMode::Rename;
@@ -313,10 +403,20 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     };
     agent_view::ViewModel {
         title,
-        subtitle: format!("{n_working} working{} · {n_ready} ready{stopped} · {place}", if n_waiting > 0 { format!(" · {n_waiting} need input") } else { String::new() }),
-        hint: format!("enter opens · ctrl+s switches · tab → kanban ({task_count} items) · ? for shortcuts"),
+        subtitle: format!(
+            "{n_working} working{} · {n_ready} ready{stopped} · {place}",
+            if n_waiting > 0 {
+                format!(" · {n_waiting} need input")
+            } else {
+                String::new()
+            }
+        ),
+        hint: format!(
+            "enter opens · ctrl+s switches · tab → kanban ({task_count} items) · ? for shortcuts"
+        ),
         groups,
-        selected: (!app.rows().is_empty()).then_some(app.sel.min(app.rows().len().saturating_sub(1))),
+        selected: (!app.rows().is_empty())
+            .then_some(app.sel.min(app.rows().len().saturating_sub(1))),
         input: app.input.replace('\n', "↵"),
         cursor: app.cursor_pos,
         placeholder: if renaming {
@@ -338,7 +438,10 @@ pub(crate) fn ui_agent(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         .rows()
         .into_iter()
         .filter_map(|r| match r {
-            RowRef::External(i) => Some((app.import.items[i].backend, app.import.items[i].path.clone())),
+            RowRef::External(i) => Some((
+                app.import.items[i].backend,
+                app.import.items[i].path.clone(),
+            )),
             _ => None,
         })
         .take(area.height as usize)
@@ -387,7 +490,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
     let short_target = |t: &switch::Target| -> String {
         match &t.model {
-            Some(m) => format!("{} · {}", t.backend.as_str(), m.rsplit('/').next().unwrap_or(m)),
+            Some(m) => format!(
+                "{} · {}",
+                t.backend.as_str(),
+                m.rsplit('/').next().unwrap_or(m)
+            ),
             None => t.backend.as_str().to_string(),
         }
     };
@@ -399,7 +506,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             .map(|i| {
                 let s = &app.sessions[i];
                 let t = app.task_of(s);
-                let ts = app.activity.get(&s.name).and_then(|a| a.last_active).unwrap_or(s.last_activity);
+                let ts = app
+                    .activity
+                    .get(&s.name)
+                    .and_then(|a| a.last_active)
+                    .unwrap_or(s.last_activity);
                 let mut card = kanban_view::TaskCard {
                     title: s.display_title(),
                     status: status_for(s),
@@ -408,8 +519,16 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     workers: t
                         .map(|r| {
                             let members = app.task_sessions(&r.id);
-                            let mut roles: Vec<Role> = Role::ALL.into_iter().filter(|&role| role != Role::Orchestrator).collect();
-                            roles.sort_by_key(|&role| app.phases.of_role(role).and_then(|p| app.phases.index(&p.key)).unwrap_or(usize::MAX));
+                            let mut roles: Vec<Role> = Role::ALL
+                                .into_iter()
+                                .filter(|&role| role != Role::Orchestrator)
+                                .collect();
+                            roles.sort_by_key(|&role| {
+                                app.phases
+                                    .of_role(role)
+                                    .and_then(|p| app.phases.index(&p.key))
+                                    .unwrap_or(usize::MAX)
+                            });
                             roles
                                 .into_iter()
                                 .filter_map(|role| {
@@ -419,30 +538,45 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                                         .map(|&j| (String::new(), status_for(&app.sessions[j])))
                                         .collect();
                                     let (first, rest) = sts.split_first()?;
-                                    let label = if sts.len() > 1 { format!("{} ×{}", role.as_str(), sts.len()) } else { role.as_str().to_string() };
+                                    let label = if sts.len() > 1 {
+                                        format!("{} ×{}", role.as_str(), sts.len())
+                                    } else {
+                                        role.as_str().to_string()
+                                    };
                                     Some((label, kanban_view::task_status(first.1, rest)))
                                 })
                                 .collect()
                         })
                         .unwrap_or_default(),
-                    project: t.map(|r| r.project.clone()).unwrap_or_else(|| "default".into()),
+                    project: t
+                        .map(|r| r.project.clone())
+                        .unwrap_or_else(|| "default".into()),
                     age: ago(ts),
                     parent: t
                         .and_then(|r| r.parent_id.as_deref())
                         .and_then(|pid| app.orchestrator_index(pid))
                         .map(|p| app.sessions[p].display_title()),
                     subtasks: t
-                        .map(|r| app.tasks.values().filter(|c| c.parent_id.as_deref() == Some(r.id.as_str())).count())
+                        .map(|r| {
+                            app.tasks
+                                .values()
+                                .filter(|c| c.parent_id.as_deref() == Some(r.id.as_str()))
+                                .count()
+                        })
                         .unwrap_or(0),
                     autopilot: t.is_some_and(|r| app.autopilot.contains(&r.id)),
-                    stuck: t.and_then(|r| app.stuck.get(&r.id)).and_then(|v| crate::docwatch::stuck_text(v)),
+                    stuck: t
+                        .and_then(|r| app.stuck.get(&r.id))
+                        .and_then(|v| crate::docwatch::stuck_text(v)),
                     note: None,
                 };
                 // The card's glyph is the whole task's: busy while any
                 // worker is, asking while any session asks.
                 card.status = kanban_view::task_status(card.status, &card.workers);
                 // A document waiting for Rohan asks for him even while idle.
-                if t.is_some_and(|r| app.needs_rohan.contains(&r.id)) && card.status != Status::Working {
+                if t.is_some_and(|r| app.needs_rohan.contains(&r.id))
+                    && card.status != Status::Working
+                {
                     card.status = Status::Waiting;
                 }
                 card
@@ -468,15 +602,23 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             .orchestrate_slots()
             .into_iter()
             .map(|(project, slot)| {
-                let open: Vec<&crate::db::TaskRecord> =
-                    app.tasks.values().filter(|t| t.project == project && !app.phases.is_last(&t.phase)).collect();
+                let open: Vec<&crate::db::TaskRecord> = app
+                    .tasks
+                    .values()
+                    .filter(|t| t.project == project && !app.phases.is_last(&t.phase))
+                    .collect();
                 let running = open
                     .iter()
                     .filter(|t| {
-                        app.task_sessions(&t.id).iter().any(|&j| status_for(&app.sessions[j]) == Status::Working)
+                        app.task_sessions(&t.id)
+                            .iter()
+                            .any(|&j| status_for(&app.sessions[j]) == Status::Working)
                     })
                     .count();
-                let need = open.iter().filter(|t| app.needs_rohan.contains(&t.id)).count();
+                let need = open
+                    .iter()
+                    .filter(|t| app.needs_rohan.contains(&t.id))
+                    .count();
                 let Some(i) = slot else {
                     let note = lead_card_note(need, running, false);
                     return kanban_view::TaskCard {
@@ -494,7 +636,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     };
                 };
                 let s = &app.sessions[i];
-                let ts = app.activity.get(&s.name).and_then(|a| a.last_active).unwrap_or(s.last_activity);
+                let ts = app
+                    .activity
+                    .get(&s.name)
+                    .and_then(|a| a.last_active)
+                    .unwrap_or(s.last_activity);
                 kanban_view::TaskCard {
                     title: project.clone(),
                     status: status_for(s),
@@ -562,7 +708,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             name: spec.file.to_string(),
             path: tilde(&path),
             text,
-            missing: format!("{} is written in the {} phase; there is none yet.", spec.file, app.phases.label(spec.written_in)),
+            missing: format!(
+                "{} is written in the {} phase; there is none yet.",
+                spec.file,
+                app.phases.label(spec.written_in)
+            ),
         }
     });
     let owner = task_id.clone().map(|t| (t, view.doc));
@@ -697,7 +847,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         Some(r) => tilde(&r.root),
         None => tilde(&app.launch_dir),
     };
-    let qq_count = app.sessions.iter().filter(|s| !app.is_task(s) && !app.is_lead(s)).count();
+    let qq_count = app
+        .sessions
+        .iter()
+        .filter(|s| !app.is_task(s) && !app.is_lead(s))
+        .count();
     let placeholder = match app.input_mode {
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
@@ -705,7 +859,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             "Tell an orchestrator… (the classifier picks the project)  · /task starts a task".into()
         }
     };
-    let arrows = if app.rhs_has_queued() { "↑ edits the queued messages · ↓ agent" } else { "↑↓ agent" };
+    let arrows = if app.rhs_has_queued() {
+        "↑ edits the queued messages · ↓ agent"
+    } else {
+        "↑↓ agent"
+    };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
     } else if app.input_mode == InputMode::Rename {
@@ -721,7 +879,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else if app.focus_task.is_some() && app.selected_menu().is_none() {
         let esc = if app.selected_has_queue() {
             "esc interrupts and sends the queued messages"
-        } else if app.rhs_session().is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working) {
+        } else if app
+            .rhs_session()
+            .is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working)
+        {
             "esc interrupts the agent"
         } else {
             "esc back to board"
@@ -733,7 +894,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
         } else if app.selected_has_queue() {
             "replying — enter to send · ↑ edits the queued messages · tab document · esc interrupts the agent and sends the queued messages".into()
-        } else if app.rhs_session().is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working) {
+        } else if app
+            .rhs_session()
+            .is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working)
+        {
             if app.doc_shown() {
                 format!("replying — enter to send · {arrows} · tab / shift+tab document · esc interrupts the agent · shift+→ then esc closes the documents")
             } else {

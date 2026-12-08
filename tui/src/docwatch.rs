@@ -105,7 +105,11 @@ pub enum Decision {
     /// Write the row, send nothing.
     Store(Wait),
     /// Write the row, then send.
-    Send { to: Role, send: Send, row: Wait },
+    Send {
+        to: Role,
+        send: Send,
+        row: Wait,
+    },
 }
 
 /// The status line as stored: "{state}; {waiting_for}; {round}".
@@ -125,18 +129,39 @@ pub fn waiting_role(st: &DocStatus) -> Option<Role> {
 
 /// What to do about `doc` given its doc_waits `row` and what the waiting
 /// role's session (`waiting`) and the orchestrator are doing.
-pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent, now: u64) -> Decision {
+pub fn decide(
+    doc: &Doc,
+    row: Option<&Wait>,
+    waiting: Agent,
+    orchestrator: Agent,
+    now: u64,
+) -> Decision {
     let Some(role) = waiting_role(doc.status) else {
-        return if row.is_some() { Decision::Clear } else { Decision::Nothing };
+        return if row.is_some() {
+            Decision::Clear
+        } else {
+            Decision::Nothing
+        };
     };
     let line = status_line(doc.status);
-    let wait = |state: WaitState| Wait { line: line.clone(), role, state, at: now };
+    let wait = |state: WaitState| Wait {
+        line: line.clone(),
+        role,
+        state,
+        at: now,
+    };
     let worker_missing = role != Role::Orchestrator && waiting == Agent::Missing;
 
     let Some(row) = row.filter(|r| r.line == line) else {
         // A new line. Not told yet: drop the row of the old line, so the
         // old text is told again if the line comes back to it.
-        let not_yet = || if row.is_some() { Decision::Clear } else { Decision::Nothing };
+        let not_yet = || {
+            if row.is_some() {
+                Decision::Clear
+            } else {
+                Decision::Nothing
+            }
+        };
         if row.is_none() && now.saturating_sub(doc.changed_at) >= FRESH_SECS {
             return Decision::Store(wait(WaitState::Ignored));
         }
@@ -144,7 +169,11 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
             if waiting == Agent::Asking {
                 return not_yet();
             }
-            return Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: wait(WaitState::Told) };
+            return Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: wait(WaitState::Told),
+            };
         }
         // The orchestrator writes the line before `worker start` returns.
         if now.saturating_sub(doc.changed_at) < WORKER_GRACE_SECS {
@@ -154,18 +183,33 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
             if orchestrator == Agent::Asking {
                 return not_yet();
             }
-            return Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, row: wait(WaitState::Told) };
+            return Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::NoWorker,
+                row: wait(WaitState::Told),
+            };
         }
         if matches!(waiting, Agent::Working | Agent::Asking) {
             return not_yet();
         }
-        return Decision::Send { to: role, send: Send::Notice, row: wait(WaitState::Told) };
+        return Decision::Send {
+            to: role,
+            send: Send::Notice,
+            row: wait(WaitState::Told),
+        };
     };
 
-    if !matches!(row.state, WaitState::Told | WaitState::Reminded | WaitState::Retry) {
+    if !matches!(
+        row.state,
+        WaitState::Told | WaitState::Reminded | WaitState::Retry
+    ) {
         return Decision::Nothing;
     }
-    let target = if worker_missing { orchestrator } else { waiting };
+    let target = if worker_missing {
+        orchestrator
+    } else {
+        waiting
+    };
     let since = now.saturating_sub(row.at);
     // A turn after the notice means it was received.
     if target == Agent::Working {
@@ -175,16 +219,32 @@ pub fn decide(doc: &Doc, row: Option<&Wait>, waiting: Agent, orchestrator: Agent
         // The first send again; the row stays Retry, so a second failure
         // ends in Stuck (watch::deliver).
         if matches!(target, Agent::Idle | Agent::Stopped | Agent::Missing) && since >= RETRY_SECS {
-            let (to, send) = if worker_missing { (Role::Orchestrator, Send::NoWorker) } else { (role, Send::Notice) };
-            return Decision::Send { to, send, row: wait(WaitState::Retry) };
+            let (to, send) = if worker_missing {
+                (Role::Orchestrator, Send::NoWorker)
+            } else {
+                (role, Send::Notice)
+            };
+            return Decision::Send {
+                to,
+                send,
+                row: wait(WaitState::Retry),
+            };
         }
         return Decision::Nothing;
     }
     if matches!(target, Agent::Idle | Agent::Stopped | Agent::Missing) && since >= REMIND_SECS {
         return match row.state {
             WaitState::Told => {
-                let (to, send) = if worker_missing { (Role::Orchestrator, Send::NoWorker) } else { (role, Send::Reminder) };
-                Decision::Send { to, send, row: wait(WaitState::Reminded) }
+                let (to, send) = if worker_missing {
+                    (Role::Orchestrator, Send::NoWorker)
+                } else {
+                    (role, Send::Reminder)
+                };
+                Decision::Send {
+                    to,
+                    send,
+                    row: wait(WaitState::Reminded),
+                }
             }
             _ => Decision::Store(wait(WaitState::Stuck)),
         };
@@ -229,7 +289,13 @@ pub fn text(send: &Send, to: Role, role: Role, doc: &Doc) -> String {
 pub fn stuck_text(stuck: &[(String, Role)]) -> Option<String> {
     let parts: Vec<String> = stuck
         .iter()
-        .map(|(key, role)| format!("{} → {}", crate::docs::spec(key).map_or(key.as_str(), |d| d.file), role.as_str()))
+        .map(|(key, role)| {
+            format!(
+                "{} → {}",
+                crate::docs::spec(key).map_or(key.as_str(), |d| d.file),
+                role.as_str()
+            )
+        })
         .collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
@@ -239,25 +305,45 @@ mod tests {
     use super::*;
 
     fn st(state: &str, w: &str, round: u32) -> DocStatus {
-        DocStatus { state: state.into(), waiting_for: w.into(), round }
+        DocStatus {
+            state: state.into(),
+            waiting_for: w.into(),
+            round,
+        }
     }
 
     const NOW: u64 = 1_000_000;
 
     fn doc<'a>(file: &'a str, status: &'a DocStatus, changed_at: u64) -> Doc<'a> {
-        Doc { file, path: Path::new("/t/review.md"), status, changed_at }
+        Doc {
+            file,
+            path: Path::new("/t/review.md"),
+            status,
+            changed_at,
+        }
     }
 
     fn row(status: &DocStatus, role: Role, state: WaitState, at: u64) -> Wait {
-        Wait { line: status_line(status), role, state, at }
+        Wait {
+            line: status_line(status),
+            role,
+            state,
+            at,
+        }
     }
 
     #[test]
     fn draft_waits_on_nobody() {
         assert_eq!(waiting_role(&st("draft", "orchestrator", 0)), None);
-        assert_eq!(waiting_role(&st("blocked", "tester", 1)), Some(Role::Orchestrator));
+        assert_eq!(
+            waiting_role(&st("blocked", "tester", 1)),
+            Some(Role::Orchestrator)
+        );
         assert_eq!(waiting_role(&st("ready", "rohan", 0)), None);
-        assert_eq!(waiting_role(&st("ready", "reviewer", 1)), Some(Role::Reviewer));
+        assert_eq!(
+            waiting_role(&st("ready", "reviewer", 1)),
+            Some(Role::Reviewer)
+        );
     }
 
     #[test]
@@ -267,53 +353,114 @@ mod tests {
         let told = row(&s, Role::Orchestrator, WaitState::Told, NOW);
         assert_eq!(
             decide(&d, None, Agent::Idle, Agent::Idle, NOW),
-            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: told.clone() }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: told.clone()
+            }
         );
-        assert_eq!(decide(&d, None, Agent::Asking, Agent::Asking, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, None, Agent::Asking, Agent::Asking, NOW),
+            Decision::Nothing
+        );
         assert_eq!(
             decide(&d, None, Agent::Stopped, Agent::Stopped, NOW),
-            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: told }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: told
+            }
         );
         let t = text(&Send::Notice, Role::Orchestrator, Role::Orchestrator, &d);
-        assert!(t.contains("impl-plan.md is done and waiting for you (round 1)"), "{t}");
+        assert!(
+            t.contains("impl-plan.md is done and waiting for you (round 1)"),
+            "{t}"
+        );
         let b = st("blocked", "tester", 1);
-        let t = text(&Send::Notice, Role::Orchestrator, Role::Orchestrator, &doc("test-plan.md", &b, NOW));
+        let t = text(
+            &Send::Notice,
+            Role::Orchestrator,
+            Role::Orchestrator,
+            &doc("test-plan.md", &b, NOW),
+        );
         assert!(t.contains("says blocked"), "{t}");
     }
 
     #[test]
     fn worker_told_after_grace_when_idle_or_stopped() {
         let s = st("ready", "reviewer", 1);
-        assert_eq!(decide(&doc("review.md", &s, NOW - 10), None, Agent::Idle, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(
+                &doc("review.md", &s, NOW - 10),
+                None,
+                Agent::Idle,
+                Agent::Idle,
+                NOW
+            ),
+            Decision::Nothing
+        );
         let d = doc("review.md", &s, NOW - 61);
         let told = row(&s, Role::Reviewer, WaitState::Told, NOW);
         assert_eq!(
             decide(&d, None, Agent::Idle, Agent::Idle, NOW),
-            Decision::Send { to: Role::Reviewer, send: Send::Notice, row: told.clone() }
+            Decision::Send {
+                to: Role::Reviewer,
+                send: Send::Notice,
+                row: told.clone()
+            }
         );
-        assert_eq!(decide(&d, None, Agent::Working, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, None, Agent::Working, Agent::Idle, NOW),
+            Decision::Nothing
+        );
         assert_eq!(
             decide(&d, None, Agent::Stopped, Agent::Idle, NOW),
-            Decision::Send { to: Role::Reviewer, send: Send::Notice, row: told }
+            Decision::Send {
+                to: Role::Reviewer,
+                send: Send::Notice,
+                row: told
+            }
         );
         let t = text(&Send::Notice, Role::Reviewer, Role::Reviewer, &d);
-        assert!(t.contains("/t/review.md") && t.contains("as the reviewer"), "{t}");
+        assert!(
+            t.contains("/t/review.md") && t.contains("as the reviewer"),
+            "{t}"
+        );
     }
 
     #[test]
     fn missing_worker_tells_orchestrator() {
         let s = st("ready", "reviewer", 1);
         // The orchestrator may still be starting the worker.
-        assert_eq!(decide(&doc("review.md", &s, NOW - 10), None, Agent::Missing, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(
+                &doc("review.md", &s, NOW - 10),
+                None,
+                Agent::Missing,
+                Agent::Idle,
+                NOW
+            ),
+            Decision::Nothing
+        );
         let d = doc("review.md", &s, NOW - 61);
         let got = decide(&d, None, Agent::Missing, Agent::Idle, NOW);
         assert_eq!(
             got,
-            Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, row: row(&s, Role::Reviewer, WaitState::Told, NOW) }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::NoWorker,
+                row: row(&s, Role::Reviewer, WaitState::Told, NOW)
+            }
         );
-        assert_eq!(decide(&d, None, Agent::Missing, Agent::Asking, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, None, Agent::Missing, Agent::Asking, NOW),
+            Decision::Nothing
+        );
         let t = text(&Send::NoWorker, Role::Orchestrator, Role::Reviewer, &d);
-        assert!(t.contains("orchestra task worker start --role reviewer"), "{t}");
+        assert!(
+            t.contains("orchestra task worker start --role reviewer"),
+            "{t}"
+        );
     }
 
     #[test]
@@ -323,7 +470,11 @@ mod tests {
         let told = row(&s, Role::Reviewer, WaitState::Told, NOW - 601);
         assert_eq!(
             decide(&d, Some(&told), Agent::Idle, Agent::Idle, NOW),
-            Decision::Send { to: Role::Reviewer, send: Send::Reminder, row: row(&s, Role::Reviewer, WaitState::Reminded, NOW) }
+            Decision::Send {
+                to: Role::Reviewer,
+                send: Send::Reminder,
+                row: row(&s, Role::Reviewer, WaitState::Reminded, NOW)
+            }
         );
         let reminded = row(&s, Role::Reviewer, WaitState::Reminded, NOW - 601);
         assert_eq!(
@@ -331,13 +482,20 @@ mod tests {
             Decision::Store(row(&s, Role::Reviewer, WaitState::Stuck, NOW))
         );
         let stuck = row(&s, Role::Reviewer, WaitState::Stuck, NOW - 601);
-        assert_eq!(decide(&d, Some(&stuck), Agent::Idle, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, Some(&stuck), Agent::Idle, Agent::Idle, NOW),
+            Decision::Nothing
+        );
         let t = text(&Send::Reminder, Role::Reviewer, Role::Reviewer, &d);
         assert!(t.starts_with("[orchestra] Reminder: New work"), "{t}");
         // A missing worker: the orchestrator is reminded with NoWorker.
         assert!(matches!(
             decide(&d, Some(&told), Agent::Missing, Agent::Idle, NOW),
-            Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, .. }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::NoWorker,
+                ..
+            }
         ));
     }
 
@@ -347,11 +505,20 @@ mod tests {
         let d = doc("review.md", &s, NOW - 700);
         let told = row(&s, Role::Reviewer, WaitState::Told, NOW - 30);
         let acked = row(&s, Role::Reviewer, WaitState::Acked, NOW);
-        assert_eq!(decide(&d, Some(&told), Agent::Working, Agent::Idle, NOW), Decision::Store(acked.clone()));
+        assert_eq!(
+            decide(&d, Some(&told), Agent::Working, Agent::Idle, NOW),
+            Decision::Store(acked.clone())
+        );
         // Idle long after: no reminder, no stuck.
-        assert_eq!(decide(&d, Some(&acked), Agent::Idle, Agent::Idle, NOW + 601), Decision::Nothing);
+        assert_eq!(
+            decide(&d, Some(&acked), Agent::Idle, Agent::Idle, NOW + 601),
+            Decision::Nothing
+        );
         let reminded = row(&s, Role::Reviewer, WaitState::Reminded, NOW - 601);
-        assert_eq!(decide(&d, Some(&reminded), Agent::Working, Agent::Idle, NOW), Decision::Store(acked));
+        assert_eq!(
+            decide(&d, Some(&reminded), Agent::Working, Agent::Idle, NOW),
+            Decision::Store(acked)
+        );
     }
 
     #[test]
@@ -359,10 +526,17 @@ mod tests {
         let s = st("ready", "reviewer", 1);
         let d = doc("review.md", &s, NOW - 700);
         let retry = |at| row(&s, Role::Reviewer, WaitState::Retry, at);
-        assert_eq!(decide(&d, Some(&retry(NOW - 30)), Agent::Stopped, Agent::Idle, NOW), Decision::Nothing);
+        assert_eq!(
+            decide(&d, Some(&retry(NOW - 30)), Agent::Stopped, Agent::Idle, NOW),
+            Decision::Nothing
+        );
         assert_eq!(
             decide(&d, Some(&retry(NOW - 61)), Agent::Stopped, Agent::Idle, NOW),
-            Decision::Send { to: Role::Reviewer, send: Send::Notice, row: retry(NOW) }
+            Decision::Send {
+                to: Role::Reviewer,
+                send: Send::Notice,
+                row: retry(NOW)
+            }
         );
         assert_eq!(
             decide(&d, Some(&retry(NOW - 61)), Agent::Working, Agent::Idle, NOW),
@@ -371,7 +545,11 @@ mod tests {
         // A missing worker: the orchestrator gets NoWorker again.
         assert!(matches!(
             decide(&d, Some(&retry(NOW - 61)), Agent::Missing, Agent::Idle, NOW),
-            Decision::Send { to: Role::Orchestrator, send: Send::NoWorker, .. }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::NoWorker,
+                ..
+            }
         ));
     }
 
@@ -381,11 +559,18 @@ mod tests {
         let b = st("ready", "reviewer", 3);
         let told_a = row(&a, Role::Orchestrator, WaitState::Told, NOW - 100);
         let d = doc("review.md", &b, NOW - 70);
-        assert_eq!(decide(&d, Some(&told_a), Agent::Working, Agent::Idle, NOW), Decision::Clear);
+        assert_eq!(
+            decide(&d, Some(&told_a), Agent::Working, Agent::Idle, NOW),
+            Decision::Clear
+        );
         let d = doc("review.md", &a, NOW);
         assert_eq!(
             decide(&d, None, Agent::Idle, Agent::Idle, NOW),
-            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&a, Role::Orchestrator, WaitState::Told, NOW) }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: row(&a, Role::Orchestrator, WaitState::Told, NOW)
+            }
         );
     }
 
@@ -401,25 +586,55 @@ mod tests {
             Decision::Nothing => {}
         };
         // (1) Handed back: the orchestrator is told.
-        let d1 = decide(&doc("review.md", &back, NOW), stored.as_ref(), Agent::Idle, Agent::Idle, NOW);
+        let d1 = decide(
+            &doc("review.md", &back, NOW),
+            stored.as_ref(),
+            Agent::Idle,
+            Agent::Idle,
+            NOW,
+        );
         assert_eq!(
             d1,
-            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&back, Role::Orchestrator, WaitState::Told, NOW) }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: row(&back, Role::Orchestrator, WaitState::Told, NOW)
+            }
         );
         apply(&d1, &mut stored);
         // (2) Sent to the reviewer, who works: the old row goes.
         let t2 = NOW + 100;
-        let d2 = decide(&doc("review.md", &out, t2 - 70), stored.as_ref(), Agent::Working, Agent::Idle, t2);
-        assert_ne!(d2, Decision::Nothing, "keeping the step-1 row would hide step 3");
+        let d2 = decide(
+            &doc("review.md", &out, t2 - 70),
+            stored.as_ref(),
+            Agent::Working,
+            Agent::Idle,
+            t2,
+        );
+        assert_ne!(
+            d2,
+            Decision::Nothing,
+            "keeping the step-1 row would hide step 3"
+        );
         assert_eq!(d2, Decision::Clear);
         apply(&d2, &mut stored);
         assert!(stored.is_none());
         // (3) The exact same line as step 1 comes back: told again.
         let t3 = NOW + 1000;
-        let d3 = decide(&doc("review.md", &back, t3), stored.as_ref(), Agent::Idle, Agent::Idle, t3);
+        let d3 = decide(
+            &doc("review.md", &back, t3),
+            stored.as_ref(),
+            Agent::Idle,
+            Agent::Idle,
+            t3,
+        );
         assert_eq!(
             d3,
-            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&back, Role::Orchestrator, WaitState::Told, t3) }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: row(&back, Role::Orchestrator, WaitState::Told, t3)
+            }
         );
     }
 
@@ -428,8 +643,14 @@ mod tests {
         let s = st("done", "orchestrator", 1);
         let d = doc("impl-plan.md", &s, NOW - FRESH_SECS - 1);
         let ignored = row(&s, Role::Orchestrator, WaitState::Ignored, NOW);
-        assert_eq!(decide(&d, None, Agent::Idle, Agent::Idle, NOW), Decision::Store(ignored.clone()));
-        assert_eq!(decide(&d, Some(&ignored), Agent::Idle, Agent::Idle, NOW + 5000), Decision::Nothing);
+        assert_eq!(
+            decide(&d, None, Agent::Idle, Agent::Idle, NOW),
+            Decision::Store(ignored.clone())
+        );
+        assert_eq!(
+            decide(&d, Some(&ignored), Agent::Idle, Agent::Idle, NOW + 5000),
+            Decision::Nothing
+        );
     }
 
     #[test]
@@ -440,7 +661,11 @@ mod tests {
         let d = doc("impl-plan.md", &new, NOW - FRESH_SECS - 1);
         assert_eq!(
             decide(&d, Some(&stuck), Agent::Idle, Agent::Idle, NOW),
-            Decision::Send { to: Role::Orchestrator, send: Send::Notice, row: row(&new, Role::Orchestrator, WaitState::Told, NOW) }
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::Notice,
+                row: row(&new, Role::Orchestrator, WaitState::Told, NOW)
+            }
         );
     }
 
@@ -448,8 +673,19 @@ mod tests {
     fn no_wait_clears_row() {
         let s = st("ready", "rohan", 0);
         let d = doc("plan.md", &s, NOW);
-        let r = Wait { line: "x".into(), role: Role::Orchestrator, state: WaitState::Told, at: NOW };
-        assert_eq!(decide(&d, Some(&r), Agent::Idle, Agent::Idle, NOW), Decision::Clear);
-        assert_eq!(decide(&d, None, Agent::Idle, Agent::Idle, NOW), Decision::Nothing);
+        let r = Wait {
+            line: "x".into(),
+            role: Role::Orchestrator,
+            state: WaitState::Told,
+            at: NOW,
+        };
+        assert_eq!(
+            decide(&d, Some(&r), Agent::Idle, Agent::Idle, NOW),
+            Decision::Clear
+        );
+        assert_eq!(
+            decide(&d, None, Agent::Idle, Agent::Idle, NOW),
+            Decision::Nothing
+        );
     }
 }

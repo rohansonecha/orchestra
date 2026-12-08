@@ -20,7 +20,10 @@ pub enum Edit {
 }
 
 fn byte_at(s: &str, char_idx: usize) -> usize {
-    s.char_indices().nth(char_idx).map(|(i, _)| i).unwrap_or(s.len())
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
 }
 
 fn prev_word(chars: &[char], mut pos: usize) -> usize {
@@ -140,12 +143,24 @@ mod tests {
     #[test]
     fn word_and_line_deletes() {
         // Option+Delete in VS Code arrives as Ctrl+W.
-        assert_eq!(run("fix the bug", 11, k(KeyCode::Char('w'), C)), ("fix the ".into(), 8, Edit::Changed));
+        assert_eq!(
+            run("fix the bug", 11, k(KeyCode::Char('w'), C)),
+            ("fix the ".into(), 8, Edit::Changed)
+        );
         // Option+Delete in macOS terminals: Alt+Backspace.
-        assert_eq!(run("fix the bug  ", 13, k(KeyCode::Backspace, A)).0, "fix the ");
-        assert_eq!(run("fix the bug", 11, k(KeyCode::Backspace, C)).0, "fix the ");
+        assert_eq!(
+            run("fix the bug  ", 13, k(KeyCode::Backspace, A)).0,
+            "fix the "
+        );
+        assert_eq!(
+            run("fix the bug", 11, k(KeyCode::Backspace, C)).0,
+            "fix the "
+        );
         // Cmd+Delete in VS Code arrives as Ctrl+U.
-        assert_eq!(run("fix the bug", 7, k(KeyCode::Char('u'), C)), (" bug".into(), 0, Edit::Changed));
+        assert_eq!(
+            run("fix the bug", 7, k(KeyCode::Char('u'), C)),
+            (" bug".into(), 0, Edit::Changed)
+        );
         assert_eq!(run("fix the bug", 3, k(KeyCode::Char('k'), C)).0, "fix");
         assert_eq!(run("fix the bug", 4, k(KeyCode::Delete, C)).0, "fix  bug");
     }
@@ -162,17 +177,30 @@ mod tests {
     #[test]
     fn ctrl_letters_are_never_typed() {
         for c in ['q', 'z', 'y', 'o', 'l', 'g'] {
-            assert_eq!(run("ab", 2, k(KeyCode::Char(c), C)), ("ab".into(), 2, Edit::Ignored), "ctrl+{c}");
+            assert_eq!(
+                run("ab", 2, k(KeyCode::Char(c), C)),
+                ("ab".into(), 2, Edit::Ignored),
+                "ctrl+{c}"
+            );
         }
         assert_eq!(run("ab", 2, k(KeyCode::Char('z'), A)).0, "ab");
         // Plain letters and unicode still type.
-        assert_eq!(run("ab", 1, k(KeyCode::Char('é'), N)), ("aéb".into(), 2, Edit::Changed));
-        assert_eq!(run("ab", 1, k(KeyCode::Char('X'), KeyModifiers::SHIFT)).0, "aXb");
+        assert_eq!(
+            run("ab", 1, k(KeyCode::Char('é'), N)),
+            ("aéb".into(), 2, Edit::Changed)
+        );
+        assert_eq!(
+            run("ab", 1, k(KeyCode::Char('X'), KeyModifiers::SHIFT)).0,
+            "aXb"
+        );
     }
 
     #[test]
     fn plain_edits_and_passthrough() {
-        assert_eq!(run("abc", 3, k(KeyCode::Backspace, N)), ("ab".into(), 2, Edit::Changed));
+        assert_eq!(
+            run("abc", 3, k(KeyCode::Backspace, N)),
+            ("ab".into(), 2, Edit::Changed)
+        );
         assert_eq!(run("abc", 0, k(KeyCode::Delete, N)).0, "bc");
         assert_eq!(run("abc", 3, k(KeyCode::Enter, N)).2, Edit::NotHandled);
         assert_eq!(run("abc", 3, k(KeyCode::Up, N)).2, Edit::NotHandled);

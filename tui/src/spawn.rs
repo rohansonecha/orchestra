@@ -9,8 +9,8 @@ use crate::classify::{self, IngestKind};
 use crate::config::Config;
 use crate::db::Db;
 use crate::paths;
-use crate::repo;
 use crate::phases::Phases;
+use crate::repo;
 use crate::session::{self, Session};
 use crate::switch;
 use crate::worktree;
@@ -41,8 +41,15 @@ pub struct Request {
 /// Footer appended to a spawned task's prompt so the new agent knows where
 /// it came from and where to read more.
 pub fn origin_footer(origin: &Session, sub: bool) -> String {
-    let rel = if sub { "a sub-task of" } else { "a follow-up from" };
-    let mut s = format!("\n\n---\nThis task is {rel} the orchestra session \"{}\".", origin.display_title());
+    let rel = if sub {
+        "a sub-task of"
+    } else {
+        "a follow-up from"
+    };
+    let mut s = format!(
+        "\n\n---\nThis task is {rel} the orchestra session \"{}\".",
+        origin.display_title()
+    );
     if let Some(t) = switch::native_transcript(origin) {
         s.push_str(&format!(
             " Its conversation transcript is at {}; read it only if you need more context than the above.",
@@ -58,7 +65,11 @@ pub fn find_session(key: &str) -> Option<Session> {
     if key.is_empty() {
         return None;
     }
-    let read = |p: &Path| std::fs::read_to_string(p).ok().and_then(|c| serde_json::from_str::<Session>(&c).ok());
+    let read = |p: &Path| {
+        std::fs::read_to_string(p)
+            .ok()
+            .and_then(|c| serde_json::from_str::<Session>(&c).ok())
+    };
     if let Some(s) = read(&paths::sessions_dir().join(key).join("state.json")) {
         return Some(s);
     }
@@ -72,13 +83,21 @@ pub fn find_session(key: &str) -> Option<Session> {
 /// The orchestra session this process runs inside, from its tmux session name.
 pub fn current_session() -> Option<Session> {
     std::env::var_os("TMUX")?;
-    let out = std::process::Command::new("tmux").args(["display-message", "-p", "#S"]).output().ok()?;
+    let out = std::process::Command::new("tmux")
+        .args(["display-message", "-p", "#S"])
+        .output()
+        .ok()?;
     find_session(String::from_utf8_lossy(&out.stdout).trim())
 }
 
 /// Where a task spawned from `origin` should branch its worktree from.
 pub fn origin_repo_dir(origin: &Session) -> PathBuf {
-    PathBuf::from(origin.repo_root.clone().unwrap_or_else(|| origin.worktree_path.clone()))
+    PathBuf::from(
+        origin
+            .repo_root
+            .clone()
+            .unwrap_or_else(|| origin.worktree_path.clone()),
+    )
 }
 
 /// Create the session (worktree, tmux, agent) and its Kanban task.
@@ -88,12 +107,19 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         return Err("empty prompt".into());
     }
     let config = Config::load();
-    let target = db.phase_target(&req.phase).unwrap_or_else(|| switch::Target {
-        backend: config.default_backend,
-        model: config.model_for(config.default_backend),
-    });
+    let target = db
+        .phase_target(&req.phase)
+        .unwrap_or_else(|| switch::Target {
+            backend: config.default_backend,
+            model: config.model_for(config.default_backend),
+        });
     let name = session::generate_name(prompt);
-    let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), target.backend);
+    let mut sess = Session::new(
+        name.clone(),
+        prompt.to_string(),
+        String::new(),
+        target.backend,
+    );
     sess.model = target.model.clone();
     sess.title = req.title.clone().filter(|t| !t.trim().is_empty());
 
@@ -103,9 +129,13 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(paths::home);
     // Quick questions skip the worktree so they start fast.
-    match (repo::detect_for_launch(&launch_dir), req.kind != IngestKind::Qq) {
+    match (
+        repo::detect_for_launch(&launch_dir),
+        req.kind != IngestKind::Qq,
+    ) {
         (Some(r), true) => {
-            let wt = worktree::create_worktree(&r, &name).map_err(|e| format!("worktree failed: {e}"))?;
+            let wt = worktree::create_worktree(&r, &name)
+                .map_err(|e| format!("worktree failed: {e}"))?;
             sess.worktree_path = wt.path.to_string_lossy().to_string();
             sess.repo_root = Some(r.root.to_string_lossy().to_string());
             sess.base_ref = Some(r.base_ref);
@@ -126,14 +156,23 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
             crate::db::Mode::Autopilot => "started with orchestra spawn --autopilot",
             crate::db::Mode::Loop => "started with orchestra spawn --loop",
         };
-        let said = req.said.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(flag);
+        let said = req
+            .said
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(flag);
         if let Err(e) = db.set_task_mode(&rec.id, mode, said) {
             let _ = db.delete_task(&rec.id);
             return Err(format!("task DB write failed: {e}"));
         }
     }
     if req.parent_id.is_some() || req.spawned_from.is_some() {
-        if let Err(e) = db.set_lineage(&rec.id, req.parent_id.as_deref(), req.spawned_from.as_deref()) {
+        if let Err(e) = db.set_lineage(
+            &rec.id,
+            req.parent_id.as_deref(),
+            req.spawned_from.as_deref(),
+        ) {
             let _ = db.delete_task(&rec.id);
             return Err(format!("task DB write failed: {e}"));
         }
@@ -229,14 +268,23 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
     let mut words = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        let mut val = |flag: &str| it.next().cloned().ok_or_else(|| format!("{flag} needs a value"));
+        let mut val = |flag: &str| {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
         match arg.as_str() {
             "--sub" => a.sub = true,
             "--autopilot" => a.autopilot = true,
             "--loop" => a.r#loop = true,
             "--phase" => {
                 let v = val("--phase")?;
-                a.phase = Some(phases.find(&v).map(|p| p.key.clone()).ok_or_else(|| format!("unknown phase: {v}"))?);
+                a.phase = Some(
+                    phases
+                        .find(&v)
+                        .map(|p| p.key.clone())
+                        .ok_or_else(|| format!("unknown phase: {v}"))?,
+                );
             }
             "--kind" => {
                 let v = val("--kind")?;
@@ -274,16 +322,24 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         None => current_session(),
     };
     if a.sub && origin.is_none() {
-        return Err("--sub needs an origin session: run inside an orchestra session or pass --from".into());
+        return Err(
+            "--sub needs an origin session: run inside an orchestra session or pass --from".into(),
+        );
     }
-    let origin_task = origin.as_ref().and_then(|o| db.task_for_session(&o.id)).map(|(t, _)| t);
+    let origin_task = origin
+        .as_ref()
+        .and_then(|o| db.task_for_session(&o.id))
+        .map(|(t, _)| t);
     let project = a
         .project
         .clone()
         .or_else(|| origin_task.as_ref().map(|t| t.project.clone()))
         .or_else(|| origin.as_ref().and_then(|o| db.lead_of_session(&o.id)))
         .unwrap_or_else(|| "default".into());
-    let phase = a.phase.clone().unwrap_or_else(|| phases.for_kind(IngestKind::Feature).key.clone());
+    let phase = a
+        .phase
+        .clone()
+        .unwrap_or_else(|| phases.for_kind(IngestKind::Feature).key.clone());
     let kind = a.kind.unwrap_or_else(|| phases.default_kind(&phase));
     let mut prompt = a.prompt.clone();
     if let Some(o) = &origin {
@@ -293,7 +349,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     // Kanban task still gets recorded as where the task came from.
     let parent_id = if a.sub {
         if origin_task.is_none() {
-            return Err("the origin session is not a Kanban task, so it cannot have sub-tasks; drop --sub".into());
+            return Err(
+                "the origin session is not a Kanban task, so it cannot have sub-tasks; drop --sub"
+                    .into(),
+            );
         }
         origin_task.as_ref().map(|t| t.id.clone())
     } else {
@@ -310,9 +369,23 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let sess = create(
         &mut db,
-        &Request { prompt, project: project.clone(), kind, phase: phase.clone(), parent_id, spawned_from, repo_dir, title, mode: a.mode(), said: a.said.clone() },
+        &Request {
+            prompt,
+            project: project.clone(),
+            kind,
+            phase: phase.clone(),
+            parent_id,
+            spawned_from,
+            repo_dir,
+            title,
+            mode: a.mode(),
+            said: a.said.clone(),
+        },
     )?;
-    let mode = db.task_for_session(&sess.id).map(|(t, _)| db.task_mode(&t.id).mode).unwrap_or_default();
+    let mode = db
+        .task_for_session(&sess.id)
+        .map(|(t, _)| db.task_mode(&t.id).mode)
+        .unwrap_or_default();
     println!(
         "Started {what} \"{}\" ({}) in {project} · {} · {} · {}{}",
         sess.display_title(),
@@ -320,7 +393,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         phases.label(&phase),
         mode.label(),
         sess.backend.as_str(),
-        sess.branch.as_deref().map(|b| format!(" · branch {b}")).unwrap_or_default(),
+        sess.branch
+            .as_deref()
+            .map(|b| format!(" · branch {b}"))
+            .unwrap_or_default(),
     );
     Ok(())
 }
@@ -335,7 +411,13 @@ mod tests {
 
     #[test]
     fn parses_flags_and_prompt() {
-        let a = parse_cli(&s(&["--sub", "--phase", "impl", "--repo", "/r", "plan", "issue", "#11"]), &Phases::seed()).unwrap();
+        let a = parse_cli(
+            &s(&[
+                "--sub", "--phase", "impl", "--repo", "/r", "plan", "issue", "#11",
+            ]),
+            &Phases::seed(),
+        )
+        .unwrap();
         assert!(a.sub);
         assert_eq!(a.phase.as_deref(), Some("implementation"));
         assert_eq!(a.repo, Some(PathBuf::from("/r")));
@@ -347,14 +429,21 @@ mod tests {
         let seed = Phases::seed();
         assert!(parse_cli(&s(&["--sub"]), &seed).is_err());
         assert!(parse_cli(&s(&["--nope", "x"]), &seed).is_err());
-        assert_eq!(parse_cli(&s(&["--phase", "later", "x"]), &seed).unwrap_err(), "unknown phase: later");
+        assert_eq!(
+            parse_cli(&s(&["--phase", "later", "x"]), &seed).unwrap_err(),
+            "unknown phase: later"
+        );
         assert!(parse_cli(&s(&["x", "--phase"]), &seed).is_err());
         assert_eq!(parse_cli(&s(&["x"]), &seed).unwrap().phase, None);
     }
 
     #[test]
     fn parses_said() {
-        let a = parse_cli(&s(&["--autopilot", "--said", "run it yourself", "fix", "it"]), &Phases::seed()).unwrap();
+        let a = parse_cli(
+            &s(&["--autopilot", "--said", "run it yourself", "fix", "it"]),
+            &Phases::seed(),
+        )
+        .unwrap();
         assert!(a.autopilot);
         assert_eq!(a.said.as_deref(), Some("run it yourself"));
         assert_eq!(a.prompt, "fix it");
@@ -362,9 +451,19 @@ mod tests {
 
     #[test]
     fn said_needs_autopilot() {
-        assert_eq!(parse_cli(&s(&["--said", "go", "x"]), &Phases::seed()).unwrap_err(), "--said goes with --autopilot or --loop");
-        let a = parse_cli(&s(&["--loop", "--said", "wait for me", "x"]), &Phases::seed()).unwrap();
-        assert_eq!((a.mode(), a.said.as_deref()), (Some(crate::db::Mode::Loop), Some("wait for me")));
+        assert_eq!(
+            parse_cli(&s(&["--said", "go", "x"]), &Phases::seed()).unwrap_err(),
+            "--said goes with --autopilot or --loop"
+        );
+        let a = parse_cli(
+            &s(&["--loop", "--said", "wait for me", "x"]),
+            &Phases::seed(),
+        )
+        .unwrap();
+        assert_eq!(
+            (a.mode(), a.said.as_deref()),
+            (Some(crate::db::Mode::Loop), Some("wait for me"))
+        );
         assert_eq!(parse_cli(&s(&["x"]), &Phases::seed()).unwrap().mode(), None);
         assert_eq!(
             parse_cli(&s(&["--loop", "--autopilot", "x"]), &Phases::seed()).unwrap_err(),
@@ -384,9 +483,15 @@ mod tests {
 
     #[test]
     fn footer_names_origin() {
-        let mut o = Session::new("orig-1".into(), "p".into(), "/tmp".into(), session::Backend::Pi);
+        let mut o = Session::new(
+            "orig-1".into(),
+            "p".into(),
+            "/tmp".into(),
+            session::Backend::Pi,
+        );
         o.title = Some("Open tickets".into());
-        assert!(origin_footer(&o, true).contains("a sub-task of the orchestra session \"Open tickets\""));
+        assert!(origin_footer(&o, true)
+            .contains("a sub-task of the orchestra session \"Open tickets\""));
         assert!(origin_footer(&o, false).contains("a follow-up from"));
     }
 }
