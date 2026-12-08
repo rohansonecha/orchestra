@@ -580,17 +580,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             }
         }
         // pi / Codex keep queued messages on screen only; read with activity.
-        // Replies still being delivered (the agent may be starting) come
-        // last. One message can be in two of these lists, or already in the
-        // thread, for a moment: show it once.
-        let extra: Vec<String> = app
-            .activity
-            .get(&app.sessions[idx].name)
-            .map(|a| a.queued.clone())
-            .unwrap_or_default()
-            .into_iter()
-            .chain(app.sending.get(&app.sessions[idx].name).map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()).unwrap_or_default())
-            .collect();
+        // Replies still being delivered, then replies just delivered, come
+        // last (see App::rhs_pending_texts). One message can be in two of
+        // these lists, or already in the thread, for a moment: show it once.
+        let extra = app.rhs_pending_texts(idx);
         kanban_view::add_queued(&mut lines, extra);
         let s = &app.sessions[idx];
         let t = app.task_of(s);

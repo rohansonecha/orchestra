@@ -33,6 +33,9 @@ use crate::switch;
 use crate::worktree;
 
 /// Shown when the document viewer is asked for on a task with none yet.
+/// How long a delivered reply stays drawn while the transcript catches up.
+const DELIVERED_ECHO: std::time::Duration = std::time::Duration::from_secs(10);
+
 const NO_DOCS_YET: &str = "This task has no documents yet: plan.md and test-plan.md are written in Plan";
 
 /// What a task's panel shows: the chat of one of its agents, and, when
@@ -355,6 +358,13 @@ pub(crate) struct App {
     pub(crate) transcript_paths: HashMap<String, PathBuf>,
     /// In-flight async preview loads so arrow-key switching is instant (0ms).
     pub(crate) preview_loading: HashSet<String>,
+    /// Sessions whose cached preview is out of date (a reply was sent, queued
+    /// messages were taken back...). The cached lines are still drawn until
+    /// the reload lands, so the chat never blanks.
+    pub(crate) preview_stale: HashSet<String>,
+    /// Replies delivered to a session (by tmux name) and when, drawn after
+    /// the chat until the transcript shows them (see `rhs_pending_texts`).
+    pub(crate) delivered: HashMap<String, Vec<(String, Instant)>>,
     pub(crate) preview_tx: std::sync::mpsc::Sender<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
     pub(crate) preview_rx: std::sync::mpsc::Receiver<(String, Option<PathBuf>, Option<SystemTime>, Vec<PreviewLine>)>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
@@ -512,6 +522,8 @@ impl App {
             preview_cache: HashMap::new(),
             transcript_paths: HashMap::new(),
             preview_loading: HashSet::new(),
+            preview_stale: HashSet::new(),
+            delivered: HashMap::new(),
             preview_tx,
             preview_rx,
             preview_scroll: 0,
@@ -1543,6 +1555,12 @@ impl App {
         }
     }
 
+    /// Ask for a fresh read of a session's conversation while keeping the
+    /// cached lines on screen until it lands.
+    pub(crate) fn mark_preview_stale(&mut self, sid: &str) {
+        self.preview_stale.insert(sid.to_string());
+    }
+
     /// Non-blocking cached conversation preview for the Kanban RHS viewer.
     /// Never parses transcripts on the UI thread: returns cached lines
     /// immediately and refreshes stale/missing transcripts in a worker thread.
@@ -1556,7 +1574,7 @@ impl App {
         if let Some((cached_mtime, lines)) = self.preview_cache.get(&id) {
             let cached_mtime = *cached_mtime;
             let out = lines.clone();
-            if cached_mtime == mtime && (mtime.is_some() || !out.is_empty()) {
+            if !self.preview_stale.contains(&id) && cached_mtime == mtime && (mtime.is_some() || !out.is_empty()) {
                 return out;
             }
             if !self.preview_loading.contains(&id) {
@@ -1579,6 +1597,7 @@ impl App {
         let copy = self.sessions[idx].clone_for_read();
         let id = copy.id.clone();
         self.preview_loading.insert(id.clone());
+        self.preview_stale.remove(&id);
         let tx = self.preview_tx.clone();
         std::thread::spawn(move || {
             let path = switch::native_transcript(&copy);
@@ -1737,7 +1756,7 @@ impl App {
         self.rhs_input.clear();
         self.rhs_cursor = 0;
         self.preview_scroll = 0;
-        self.preview_cache.remove(&sid);
+        self.mark_preview_stale(&sid);
         self.activity_scanned = None;
         self.status_message = format!("Sending reply to '{title}'…");
         let state = Arc::new(AtomicU8::new(commands::SEND_PENDING));
@@ -1776,6 +1795,22 @@ impl App {
         })
             || self.activity.get(&s.name).is_some_and(|a| !a.queued.is_empty())
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| lines.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued))
+    }
+
+    /// Messages drawn after the chat's thread for session `idx`: pi/Codex's
+    /// on-screen queue, replies still being delivered, then replies delivered
+    /// in the last `DELIVERED_ECHO` (until the transcript shows them;
+    /// `add_queued` drops any already in the thread).
+    pub(crate) fn rhs_pending_texts(&self, idx: usize) -> Vec<String> {
+        let name = &self.sessions[idx].name;
+        let queued = self.activity.get(name).map(|a| a.queued.clone()).unwrap_or_default();
+        let sending = self.sending.get(name).map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        let delivered = self
+            .delivered
+            .get(name)
+            .map(|l| l.iter().filter(|(_, at)| at.elapsed() < DELIVERED_ECHO).map(|(t, _)| t.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        queued.into_iter().chain(sending).chain(delivered).collect()
     }
 
     /// Up in an empty reply box with messages queued: take them back to edit,
@@ -1830,7 +1865,7 @@ impl App {
         } else {
             format!("Took back {} undelivered replies — edit and press Enter to send", taken.len())
         };
-        self.preview_cache.remove(&sid);
+        self.mark_preview_stale(&sid);
         self.activity_scanned = None;
     }
 
@@ -1839,7 +1874,7 @@ impl App {
     pub(crate) fn poll_pulled(&mut self) {
         while let Ok(p) = self.pulled_rx.try_recv() {
             self.pulling = None;
-            self.preview_cache.remove(&p.sid);
+            self.mark_preview_stale(&p.sid);
             self.activity_scanned = None;
             if let Some(a) = self.activity.get_mut(&p.session) {
                 a.queued.clear();
@@ -1902,7 +1937,7 @@ impl App {
                 } else {
                     format!("Interrupted '{}' · Esc again {next}", self.sessions[idx].display_title())
                 };
-                self.preview_cache.remove(&sid);
+                self.mark_preview_stale(&sid);
                 self.activity_scanned = None;
                 std::thread::spawn(move || {
                     let _ = if queued { commands::interrupt_and_send_queued(&name, backend) } else { commands::interrupt(&name) };
@@ -1921,10 +1956,14 @@ impl App {
     /// Settle finished RHS replies: drop them from `sending`, and on failure
     /// put the text back in that task's reply box so nothing is lost.
     pub(crate) fn poll_sent(&mut self) {
+        self.delivered.retain(|_, l| {
+            l.retain(|(_, at)| at.elapsed() < DELIVERED_ECHO);
+            !l.is_empty()
+        });
         while let Ok(done) = self.sent_rx.try_recv() {
             // Taken back by Up: already out of `sending` and in the reply box.
             if done.result.as_ref().err().map(String::as_str) == Some(commands::SEND_CANCELLED_ERR) {
-                self.preview_cache.remove(&done.sid);
+                self.mark_preview_stale(&done.sid);
                 self.activity_scanned = None;
                 continue;
             }
@@ -1936,10 +1975,13 @@ impl App {
                     self.sending.remove(&done.session);
                 }
             }
-            self.preview_cache.remove(&done.sid);
+            self.mark_preview_stale(&done.sid);
             self.activity_scanned = None;
             match done.result {
-                Ok(()) => self.status_message = format!("Sent reply to '{}'", done.title),
+                Ok(()) => {
+                    self.delivered.entry(done.session.clone()).or_default().push((done.text.clone(), Instant::now()));
+                    self.status_message = format!("Sent reply to '{}'", done.title);
+                }
                 Err(e) => {
                     self.status_message = format!("Reply to '{}' not delivered: {e} — it is back in the reply box", done.title);
                     if self.rhs_owner.as_deref() == Some(done.sid.as_str()) {
@@ -3562,6 +3604,7 @@ impl App {
                 None => {}
             }
             self.preview_cache.remove(&s.id);
+            self.preview_stale.remove(&s.id);
         }
         if member.is_some() {
             self.reload_tasks();
@@ -4768,6 +4811,68 @@ mod tests {
         app.poll_pulled();
         assert_eq!(app.rhs_drafts[&sid].0, "a b c");
         assert_eq!(app.rhs_input, "typed");
+    }
+
+    #[test]
+    fn stale_preview_keeps_lines_and_reloads() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        app.preview_cache.insert(
+            sid.clone(),
+            (
+                None,
+                vec![
+                    PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() },
+                    PreviewLine { kind: PreviewKind::AssistantText, text: "earlier answer".into() },
+                ],
+            ),
+        );
+        app.mark_preview_stale(&sid);
+        let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["earlier question", "earlier answer"]);
+        assert!(app.preview_loading.contains(&sid));
+        assert!(!app.preview_stale.contains(&sid));
+    }
+
+    #[test]
+    fn reply_delivery_keeps_chat_and_shows_reply() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let name = app.sessions[idx].name.clone();
+        app.preview_cache.insert(
+            sid.clone(),
+            (
+                None,
+                vec![
+                    PreviewLine { kind: PreviewKind::UserText, text: "earlier question".into() },
+                    PreviewLine { kind: PreviewKind::AssistantText, text: "earlier answer".into() },
+                ],
+            ),
+        );
+        app.preview_loading.insert(sid.clone());
+        app.sending
+            .entry(name.clone())
+            .or_default()
+            .push(("new message".to_string(), Arc::new(AtomicU8::new(commands::SEND_TYPING))));
+        app.sent_tx
+            .send(SentReply { session: name.clone(), sid: sid.clone(), title: "a".into(), text: "new message".into(), result: Ok(()) })
+            .unwrap();
+        app.poll_sent();
+        let texts: Vec<String> = app.preview_lines_for(idx).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["earlier question", "earlier answer"]);
+        assert!(app.preview_stale.contains(&sid));
+        assert_eq!(app.rhs_pending_texts(idx), vec!["new message".to_string()]);
+        assert!(!app.rhs_has_queued());
+        let list = app.delivered.get_mut(&name).unwrap();
+        assert_eq!(list.len(), 1);
+        list[0].1 = Instant::now() - DELIVERED_ECHO - std::time::Duration::from_secs(1);
+        assert!(app.rhs_pending_texts(idx).is_empty());
     }
 
     #[test]
