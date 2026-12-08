@@ -433,7 +433,8 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
 }
 
 pub(crate) fn ui_agent(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
-    // Fill summaries for visible external rows (cached by mtime).
+    // The visible adopted sessions: the activity scan reads their
+    // summaries (no I/O while drawing).
     let ext: Vec<(Backend, PathBuf)> = app
         .rows()
         .into_iter()
@@ -446,10 +447,10 @@ pub(crate) fn ui_agent(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         })
         .take(area.height as usize)
         .collect();
-    for (b, p) in ext {
-        app.summary_for(b, &p);
-    }
+    app.externals_shown = ext;
+    let t0 = std::time::Instant::now();
     let vm = view_model(app);
+    crate::health::profile("view model", t0);
     let (cx, cy) = agent_view::render(f.buffer_mut(), area, &vm);
     f.set_cursor_position((cx, cy));
 }
@@ -666,6 +667,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         }
     };
 
+    let t0 = std::time::Instant::now();
     let columns: Vec<_> = app
         .board_columns()
         .iter()
@@ -691,6 +693,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
+    crate::health::profile("columns", t0);
+    let t0 = std::time::Instant::now();
     let tick = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_millis() / 200) as u64)
@@ -703,7 +707,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     let doc = task_id.as_ref().map(|t| {
         let spec = &crate::docs::DOCS[view.doc.min(crate::docs::DOCS.len() - 1)];
         let path = app.doc_path(t, spec);
-        let text = app.doc_text(&path);
+        let text = app.doc_shown_text(&path);
         kanban_view::DocView {
             name: spec.file.to_string(),
             path: tilde(&path),
@@ -721,6 +725,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         app.doc_scroll_owner = owner;
     }
 
+    crate::health::profile("doc", t0);
+    let t0 = std::time::Instant::now();
     let preview = app.rhs_session().map(|idx| {
         let card = app.rhs_card().unwrap_or(idx);
         // The thread (with a reply read from the pane when the transcript
@@ -785,7 +791,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         .map(|&j| (String::new(), app.status_of(&app.sessions[j])))
                         .collect();
                     let status = sts.split_first().map(|(first, rest)| kanban_view::task_status(first.1, rest));
-                    kanban_view::RhsTab { label: spec.tab_label(&app.phases), status, exists: app.doc_path(t, spec).exists() }
+                    kanban_view::RhsTab { label: spec.tab_label(&app.phases), status, exists: app.doc_exists(&app.doc_path(t, spec)) }
                 })
                 .collect(),
         };
@@ -843,6 +849,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         })
     });
 
+    crate::health::profile("preview", t0);
+    let t0 = std::time::Instant::now();
     let repo_label = match &app.repo {
         Some(r) => tilde(&r.root),
         None => tilde(&app.launch_dir),
@@ -942,7 +950,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         footer,
     };
 
+    crate::health::profile("footer", t0);
+    let t0 = std::time::Instant::now();
     let layout = kanban_view::render(f.buffer_mut(), area, &vm);
+    crate::health::profile("render", t0);
     f.set_cursor_position(layout.cursor);
     app.doc_scroll = app.doc_scroll.min(layout.doc_max_scroll);
     app.kanban_layout = layout;

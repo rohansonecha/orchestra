@@ -1133,13 +1133,13 @@ fn render_rhs(
             .filter(|l| l.kind == PreviewKind::Background)
             .map(|l| l.text.clone())
             .collect();
-        let (queued, convo): (Vec<PreviewLine>, Vec<PreviewLine>) = prev
+        let (queued, convo): (Vec<&PreviewLine>, Vec<&PreviewLine>) = prev
             .lines
             .iter()
             .filter(|l| !matches!(l.kind, PreviewKind::Activity | PreviewKind::Background))
-            .cloned()
             .partition(|l| l.kind == PreviewKind::Queued);
-        let mut rendered = render_conversation_lines(&convo, inner_w);
+        // The lines after the conversation: status, menu, queued messages.
+        let mut rendered: Vec<Line<'static>> = Vec::new();
         if matches!(prev.status, Status::Working | Status::Starting) {
             const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let frame = SPINNER[(prev.tick as usize) % SPINNER.len()];
@@ -1291,6 +1291,13 @@ fn render_rhs(
                 Style::default().fg(dim()),
             )));
         }
+        // Lay out only the turns that can be on screen: the newest ones,
+        // back to the scroll position (a long transcript is thousands of
+        // lines; laying it all out every frame made drawing slow).
+        let need = (body_h + vm.preview_scroll).saturating_sub(rendered.len());
+        let mut all = render_conversation_tail(&convo, inner_w, need);
+        all.append(&mut rendered);
+        let rendered = all;
         let total = rendered.len();
         let max_scroll = total.saturating_sub(body_h);
         let scroll_up = vm.preview_scroll.min(max_scroll);
@@ -1462,9 +1469,52 @@ pub fn render_document(md: &str, inner_w: usize) -> Vec<Line<'static>> {
 
 /// Render conversation items in session / claude-look style (tinted user prompts,
 /// green bullet tool calls, Markdown-styled assistant text).
-fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<'static>> {
+fn render_conversation_lines(items: &[&PreviewLine], inner_w: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     for pl in items {
+        render_conversation_item(pl, inner_w, &mut out);
+    }
+    if out.is_empty() {
+        out.push(no_messages());
+    }
+    out
+}
+
+/// The last conversation items, laid out, back to at least `min_lines`
+/// lines (all of them when they make fewer).
+fn render_conversation_tail(
+    items: &[&PreviewLine],
+    inner_w: usize,
+    min_lines: usize,
+) -> Vec<Line<'static>> {
+    let mut chunks: Vec<Vec<Line<'static>>> = Vec::new();
+    let mut n = 0;
+    for pl in items.iter().rev() {
+        if n >= min_lines && n > 0 {
+            break;
+        }
+        let mut v = Vec::new();
+        render_conversation_item(pl, inner_w, &mut v);
+        n += v.len();
+        chunks.push(v);
+    }
+    let out: Vec<Line<'static>> = chunks.into_iter().rev().flatten().collect();
+    if out.is_empty() {
+        return vec![no_messages()];
+    }
+    out
+}
+
+fn no_messages() -> Line<'static> {
+    Line::from(Span::styled(
+        " (no messages yet)",
+        Style::default().fg(dim()),
+    ))
+}
+
+/// One conversation item, laid out into `out`.
+fn render_conversation_item(pl: &PreviewLine, inner_w: usize, out: &mut Vec<Line<'static>>) {
+    {
         match pl.kind {
             PreviewKind::UserText => {
                 let bg = selected_bg();
@@ -1490,7 +1540,7 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
                 out.push(Line::raw(""));
             }
             PreviewKind::AssistantText => {
-                render_markdown_block(&pl.text, inner_w, &mut out);
+                render_markdown_block(&pl.text, inner_w, out);
                 out.push(Line::raw(""));
             }
             PreviewKind::Activity | PreviewKind::Background => {}
@@ -1510,13 +1560,6 @@ fn render_conversation_lines(items: &[PreviewLine], inner_w: usize) -> Vec<Line<
             }
         }
     }
-    if out.is_empty() {
-        out.push(Line::from(Span::styled(
-            " (no messages yet)",
-            Style::default().fg(dim()),
-        )));
-    }
-    out
 }
 
 /// Render an assistant Markdown block into styled, wrapped `Line`s.
@@ -2619,7 +2662,7 @@ mod tests {
         );
     }
 
-    fn sample_vm() -> KanbanViewModel {
+    pub(crate) fn sample_vm() -> KanbanViewModel {
         let mk = |p: &crate::phases::Phase, cards: Vec<TaskCard>| Column {
             key: p.key.clone(),
             label: p.label.clone(),
@@ -3403,5 +3446,95 @@ mod tests {
             Status::Ready
         );
         assert_eq!(task_status(Status::Starting, &[]), Status::Starting);
+    }
+}
+
+#[cfg(test)]
+mod render_budget {
+    use super::*;
+
+    /// A long conversation: `turns` prompts, each answered with Markdown
+    /// (paragraphs, a list, a table, a code block).
+    pub(crate) fn long_conversation(turns: usize) -> Vec<PreviewLine> {
+        let mut v = Vec::new();
+        for i in 0..turns {
+            v.push(PreviewLine {
+                kind: PreviewKind::UserText,
+                text: format!("question {i}: why is the board slow when the chat panel is open on a long transcript?"),
+            });
+            v.push(PreviewLine {
+                kind: PreviewKind::AssistantText,
+                text: format!(
+                    "Answer {i}. The **draw** reads nothing from disk; it lays out `lines` that are already cached.\n\n\
+                     - first point, long enough to wrap across the panel more than once when the panel is narrow\n\
+                     - second point\n\n\
+                     | Step | Before | After |\n|---|---|---|\n| scan | 900 ms | 0 ms |\n| draw | 2 ms | 1 ms |\n\n\
+                     ```text\nmain loop ──▶ poller ──▶ main loop\n```\n\nDone."
+                ),
+            });
+        }
+        v
+    }
+
+    fn vm_with(lines: Vec<PreviewLine>) -> KanbanViewModel {
+        let mut vm = super::tests::sample_vm();
+        if let Some(p) = vm.preview.as_mut() {
+            p.lines = lines;
+        }
+        vm.rhs_pct = 60;
+        vm
+    }
+
+    /// Median time to draw the board with the chat panel open, in ms.
+    pub(crate) fn median_draw_ms(vm: &KanbanViewModel, frames: usize) -> f64 {
+        let area = Rect::new(0, 0, 200, 55);
+        let mut ms: Vec<f64> = (0..frames)
+            .map(|_| {
+                let mut buf = Buffer::empty(area);
+                let t = std::time::Instant::now();
+                render(&mut buf, area, vm);
+                t.elapsed().as_secs_f64() * 1000.0
+            })
+            .collect();
+        ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ms[ms.len() / 2]
+    }
+
+    #[test]
+    fn chat_panel_draws_a_long_conversation_within_budget() {
+        let vm = vm_with(long_conversation(2000));
+        let ms = median_draw_ms(&vm, 5);
+        eprintln!("chat panel, 2000 turns: {ms:.1} ms per frame");
+        // Debug builds are ~10x slower than release; the release target is 16 ms.
+        let budget = if cfg!(debug_assertions) { 160.0 } else { 16.0 };
+        assert!(ms < budget, "{ms:.1} ms per frame (budget {budget} ms)");
+    }
+
+    #[test]
+    fn the_tail_is_the_end_of_the_full_layout() {
+        let items = long_conversation(30);
+        let refs: Vec<&PreviewLine> = items.iter().collect();
+        let full = render_conversation_lines(&refs, 60);
+        for need in [0, 1, 7, 40, 200, full.len(), full.len() + 50] {
+            let tail = render_conversation_tail(&refs, 60, need);
+            assert!(tail.len() >= need.min(full.len()), "need {need}");
+            assert_eq!(tail[..], full[full.len() - tail.len()..], "need {need}");
+        }
+        assert_eq!(render_conversation_tail(&[], 60, 10), vec![no_messages()]);
+    }
+
+    /// A real transcript: ORCHESTRA_BENCH_TRANSCRIPT=<claude .jsonl>
+    /// cargo test --release bench_real_transcript -- --nocapture --ignored
+    #[test]
+    #[ignore]
+    fn bench_real_transcript() {
+        let Some(path) = std::env::var_os("ORCHESTRA_BENCH_TRANSCRIPT") else {
+            return;
+        };
+        let msgs = crate::history::read_claude(std::path::Path::new(&path), 0).unwrap();
+        let lines = format_conversation(&msgs);
+        eprintln!("{} messages, {} chat items", msgs.len(), lines.len());
+        let ms = median_draw_ms(&vm_with(lines), 9);
+        eprintln!("chat panel on a real transcript: {ms:.1} ms per frame");
     }
 }

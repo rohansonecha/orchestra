@@ -62,6 +62,22 @@ pub fn save_to(path: &Path, v: &ViewState) {
     }
 }
 
+/// Start a thread that writes each view it is sent to `path`, skipping
+/// to the newest when several are queued, so moving around the board
+/// never waits on the disk (home is NFS).
+pub fn spawn_saver(path: std::path::PathBuf) -> std::sync::mpsc::Sender<ViewState> {
+    let (tx, rx) = std::sync::mpsc::channel::<ViewState>();
+    std::thread::spawn(move || {
+        while let Ok(mut v) = rx.recv() {
+            while let Ok(newer) = rx.try_recv() {
+                v = newer;
+            }
+            save_to(&path, &v);
+        }
+    });
+    tx
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
