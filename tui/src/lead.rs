@@ -171,7 +171,8 @@ pub fn notice_text(title: &str, task_id: &str, phase_label: &str, text: &str) ->
 }
 
 /// What `orchestra project tell` types into a task's orchestrator: relayed
-/// by `project`'s orchestrator, or (None) typed by Rohan in his shell.
+/// by the orchestrator of `project` (any project, not only the task's), or
+/// (None) typed by Rohan in his shell.
 pub fn relay_text(project: Option<&str>, text: &str) -> String {
     match project {
         Some(p) => format!("[orchestra] Rohan, via the {p} project orchestrator: \"{text}\""),
@@ -291,7 +292,7 @@ the board's Orchestrate column).
                                       starting it if needed
   notify <text…>                      (task orchestrators) tell the project's
                                       orchestrator about this task
-  tell <task> <text…>                 (Rohan or the project orchestrator) pass
+  tell <task> <text…>                 (Rohan or a project orchestrator) pass
                                       Rohan's words to the task's orchestrator
   repo <dir> [--project <p>]          the directory the project's orchestrator
                                       starts in (takes effect when the
@@ -460,6 +461,19 @@ fn this_project(db: &Db, flag: Option<String>, current: Option<&Session>) -> Str
         .unwrap_or_else(|| "default".into())
 }
 
+/// Who relays `orchestra project tell`: None for Rohan's shell (no
+/// session), Some(<its project>) for a project orchestrator of any
+/// project. Other sessions may not tell a task.
+pub(crate) fn tell_via(db: &Db, session_id: Option<&str>) -> Result<Option<String>, String> {
+    match session_id {
+        None => Ok(None),
+        Some(id) => db
+            .lead_of_session(id)
+            .map(Some)
+            .ok_or_else(|| "only Rohan or a project orchestrator can tell a task".to_string()),
+    }
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = parse_cli(args)?;
     let mut db = Db::open_default();
@@ -501,11 +515,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Tell { task: key, text } => {
             let t = task::resolve(&db, Some(&key))?;
-            if let Some(s) = &current {
-                if db.lead_of_session(&s.id).as_deref() != Some(t.project.as_str()) {
-                    return Err(format!("only Rohan or the {} project orchestrator can tell a task", t.project));
-                }
-            }
+            let via = tell_via(&db, current.as_ref().map(|s| s.id.as_str()))?;
             let mut orch = db
                 .orchestrator_of(&t.id)
                 .and_then(|id| spawn::find_session(&id))
@@ -513,9 +523,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if !session::tmux_alive(&orch.name) {
                 session::resume(&mut orch)?;
             }
-            // No current session: Rohan ran it in his own shell.
-            let via = current.as_ref().map(|_| t.project.as_str());
-            commands::send_to_session(&orch.name, &relay_text(via, &text))?;
+            commands::send_to_session(&orch.name, &relay_text(via.as_deref(), &text))?;
             println!("Told the orchestrator of \"{}\".", orch.display_title());
         }
         Cmd::Repo { dir, project } => {
@@ -622,6 +630,17 @@ mod tests {
         );
         assert_eq!(relay_text(None, "approve the plan"), "[orchestra] Rohan: \"approve the plan\"");
         assert_eq!(done_text("Dark theme"), "[orchestra] Dark theme reached Done.");
+    }
+
+    #[test]
+    fn any_lead_may_tell_any_task() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.set_lead("gpu", "s-gpu", "/r").unwrap();
+        db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
+        assert_eq!(tell_via(&db, None).unwrap(), None);
+        assert_eq!(tell_via(&db, Some("s-gpu")).unwrap().as_deref(), Some("gpu"));
+        assert!(tell_via(&db, Some("o1")).unwrap_err().contains("only Rohan or a project orchestrator"));
+        assert_eq!(relay_text(Some("gpu"), "hi"), "[orchestra] Rohan, via the gpu project orchestrator: \"hi\"");
     }
 
     #[test]
