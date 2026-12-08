@@ -2,6 +2,7 @@
 // project that starts tasks, sets their mode and reports to Rohan. Creating,
 // finding and messaging them, and the `orchestra project` CLI.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::commands;
@@ -13,7 +14,7 @@ use crate::repo;
 use crate::session::{self, Session};
 use crate::spawn;
 use crate::switch::Target;
-use crate::task::{self, Role};
+use crate::task::{self, ApprovalPoint, Role};
 
 /// tmux name of `project`'s orchestrator: `lead-` and the project,
 /// lowercased, with anything but `[a-z0-9-]` replaced by `-`; at most 40
@@ -193,24 +194,40 @@ pub fn current_doc_status(phases: &Phases, task: &TaskRecord) -> Option<DocStatu
     current_doc_status_in(&dir, phases, task)
 }
 
-/// True when the task's current document waits for Rohan.
-pub fn needs_rohan(phases: &Phases, task: &TaskRecord) -> bool {
-    current_doc_status(phases, task).is_some_and(|s| s.waiting_for == "rohan")
+/// The document a task is on now (review.md from the reviewer's phase on,
+/// else plan.md) and the approval point that answers it.
+fn current_doc(phases: &Phases, task: &TaskRecord) -> (&'static str, &'static str) {
+    let at = phases.index(&task.phase);
+    let review_from = phases.for_worker(Role::Reviewer).and_then(|p| phases.index(&p.key));
+    match (at, review_from) {
+        (Some(a), Some(r)) if a >= r => ("review", ApprovalPoint::Merge.as_str()),
+        _ => ("plan", ApprovalPoint::Plan.as_str()),
+    }
 }
 
 fn current_doc_status_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> Option<DocStatus> {
-    let at = phases.index(&task.phase);
-    let review_from = phases.for_worker(Role::Reviewer).and_then(|p| phases.index(&p.key));
-    let key = match (at, review_from) {
-        (Some(a), Some(r)) if a >= r => "review",
-        _ => "plan",
-    };
-    docs::read_status(&dir.join(docs::spec(key)?.file))
+    docs::read_status(&dir.join(docs::spec(current_doc(phases, task).0)?.file))
 }
 
-/// `needs_rohan` for documents in `dir` (the task's document directory).
-pub(crate) fn needs_rohan_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> bool {
-    current_doc_status_in(dir, phases, task).is_some_and(|s| s.waiting_for == "rohan")
+/// True when the task's current document (in `dir`, the task's document
+/// directory) waits for Rohan and he has not approved it since.
+/// `approvals` is `Db::last_approvals`: an approval recorded at or after
+/// the document's last write answers its `waiting_for: rohan`, so the card
+/// stops asking for Rohan while the agent acts on it. A later rewrite of
+/// the document (a new round) asks again.
+pub(crate) fn needs_rohan_in(dir: &Path, phases: &Phases, task: &TaskRecord, approvals: &HashMap<(String, String), u64>) -> bool {
+    let (key, point) = current_doc(phases, task);
+    let Some(file) = docs::spec(key).map(|s| dir.join(s.file)) else { return false };
+    if !docs::read_status(&file).is_some_and(|s| s.waiting_for == "rohan") {
+        return false;
+    }
+    let written = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let approved = approvals.get(&(task.id.clone(), point.to_string()));
+    !matches!((approved, written), (Some(a), Some(w)) if *a >= w)
 }
 
 fn task_title(db: &Db, task: &TaskRecord) -> String {
@@ -650,14 +667,35 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let mut t = db.create_task("o1", "default", IngestKind::Feature, "plan", None).unwrap();
         std::fs::write(dir.path().join("plan.md"), "> status: ready; waiting_for: rohan; round: 1\n\n# P\n").unwrap();
-        assert!(needs_rohan_in(dir.path(), &phases, &t));
+        assert!(needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()));
         t.phase = "review".into();
-        assert!(!needs_rohan_in(dir.path(), &phases, &t), "review.md is missing");
+        assert!(!needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()), "review.md is missing");
         std::fs::write(dir.path().join("review.md"), "> status: in_progress; waiting_for: reviewer; round: 1\n").unwrap();
-        assert!(!needs_rohan_in(dir.path(), &phases, &t));
+        assert!(!needs_rohan_in(dir.path(), &phases, &t, &HashMap::new()));
         assert_eq!(current_doc_status_in(dir.path(), &phases, &t).unwrap().waiting_for, "reviewer");
         t.phase = "done".into();
         assert_eq!(current_doc_status_in(dir.path(), &phases, &t).unwrap().waiting_for, "reviewer");
+    }
+
+    #[test]
+    fn approval_answers_waiting_for_rohan_until_the_doc_is_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let phases = Phases::seed();
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db.create_task("o1", "default", IngestKind::Feature, "investigate", None).unwrap();
+        let plan = dir.path().join("plan.md");
+        std::fs::write(&plan, "> status: ready; waiting_for: rohan; round: 1\n\n# P\n").unwrap();
+        let written = std::fs::metadata(&plan).unwrap().modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()));
+        // A merge approval does not answer plan.md.
+        db.record_approval(&t.id, "merge", "merge it", false).unwrap();
+        assert!(needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()));
+        db.record_approval(&t.id, "plan", "remove all of them", false).unwrap();
+        assert!(!needs_rohan_in(dir.path(), &phases, &t, &db.last_approvals()), "approved, still in Investigate");
+        // plan.md rewritten after the approval (a new round): asks again.
+        let mut later = HashMap::new();
+        later.insert((t.id.clone(), "plan".to_string()), written - 1);
+        assert!(needs_rohan_in(dir.path(), &phases, &t, &later));
     }
 
     #[test]

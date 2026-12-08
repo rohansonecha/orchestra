@@ -99,13 +99,8 @@ pub fn wait_until_ready(name: &str) {
     }
     // No marker on a tmux session older than a minute: not one orchestra is
     // starting (an outside session, or one whose marker was removed).
-    let created = Command::new("tmux")
-        .args(["display-message", "-p", "-t", name, "#{session_created}"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
-    if created.is_some_and(|c| crate::session::unix_now().saturating_sub(c) > 60) {
+    let created = crate::session::tmux_session_created(name);
+    if created.is_some() && !crate::session::still_starting(created, crate::session::unix_now()) {
         return;
     }
     let pause = std::time::Duration::from_millis(500);
