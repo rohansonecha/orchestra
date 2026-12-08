@@ -397,6 +397,32 @@ pub struct Db {
     conn: Connection,
 }
 
+/// Everything the board shows, as `Db::read_board` read it.
+#[derive(Debug)]
+pub struct BoardRead {
+    pub tasks: HashMap<String, TaskRecord>,
+    pub members: HashMap<String, Member>,
+    pub autopilot: std::collections::HashSet<String>,
+    pub leads: Vec<LeadRow>,
+    pub projects: Vec<String>,
+    pub phases: Phases,
+}
+
+/// Collect a query's rows. A row that does not decode (a value this
+/// version does not know) is skipped, as before; an error from SQLite
+/// itself (busy, I/O) fails the whole read instead of cutting it short.
+fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> rusqlite::Result<Vec<T>> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Ok(v) => out.push(v),
+            Err(e @ rusqlite::Error::SqliteFailure(..)) => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
+}
+
 impl Db {
     /// Open `~/.orchestra/orchestra.db`, creating parent dirs and tables as needed.
     /// Falls back to an in-memory DB if disk open fails so the TUI never panics.
@@ -530,43 +556,35 @@ impl Db {
 
     /// All projects, with `"default"` always first and the rest alphabetical.
     pub fn list_projects(&self) -> Vec<String> {
-        let mut stmt = match self
-            .conn
-            .prepare("SELECT name FROM projects ORDER BY CASE WHEN name = 'default' THEN 0 ELSE 1 END, name ASC")
-        {
-            Ok(s) => s,
-            Err(_) => return vec!["default".into()],
-        };
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .collect::<Vec<_>>();
-        if rows.is_empty() {
+        self.try_list_projects()
+            .unwrap_or_else(|_| vec!["default".into()])
+    }
+
+    /// `list_projects`, failing when SQLite does (see `read_board`).
+    pub fn try_list_projects(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name FROM projects ORDER BY CASE WHEN name = 'default' THEN 0 ELSE 1 END, name ASC",
+        )?;
+        let rows = collect_rows(stmt.query_map([], |r| r.get::<_, String>(0))?)?;
+        Ok(if rows.is_empty() {
             vec!["default".into()]
         } else {
             rows
-        }
+        })
     }
 
     /// All tasks, keyed by task id.
     pub fn load_tasks(&self) -> HashMap<String, TaskRecord> {
-        let mut out = HashMap::new();
-        let Ok(mut stmt) = self
+        self.try_load_tasks().unwrap_or_default()
+    }
+
+    /// `load_tasks`, failing when SQLite does (see `read_board`).
+    pub fn try_load_tasks(&self) -> rusqlite::Result<HashMap<String, TaskRecord>> {
+        let mut stmt = self
             .conn
-            .prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks"))
-        else {
-            return out;
-        };
-        let Ok(rows) = stmt.query_map([], task_from_row) else {
-            return out;
-        };
-        for rec in rows.flatten() {
-            out.insert(rec.id.clone(), rec);
-        }
-        out
+            .prepare(&format!("SELECT {TASK_COLUMNS} FROM tasks"))?;
+        let rows = collect_rows(stmt.query_map([], task_from_row)?)?;
+        Ok(rows.into_iter().map(|r| (r.id.clone(), r)).collect())
     }
 
     /// The task with exactly this id.
@@ -605,20 +623,19 @@ impl Db {
 
     /// Every session's task and role, keyed by session id.
     pub fn load_members(&self) -> HashMap<String, Member> {
-        let mut out = HashMap::new();
-        let Ok(mut stmt) = self
+        self.try_load_members().unwrap_or_default()
+    }
+
+    /// `load_members`, failing when SQLite does (see `read_board`).
+    pub fn try_load_members(&self) -> rusqlite::Result<HashMap<String, Member>> {
+        let mut stmt = self
             .conn
-            .prepare("SELECT session_id, task_id, role, created_at FROM task_sessions")
-        else {
-            return out;
-        };
-        let Ok(rows) = stmt.query_map([], member_from_row) else {
-            return out;
-        };
-        for m in rows.flatten() {
-            out.insert(m.session_id.clone(), m);
-        }
-        out
+            .prepare("SELECT session_id, task_id, role, created_at FROM task_sessions")?;
+        let rows = collect_rows(stmt.query_map([], member_from_row)?)?;
+        Ok(rows
+            .into_iter()
+            .map(|m| (m.session_id.clone(), m))
+            .collect())
     }
 
     /// The sessions of one task, oldest first.
@@ -893,14 +910,17 @@ impl Db {
 
     /// The Kanban phases in order; the seed when the table is empty.
     pub fn phases(&self) -> Phases {
-        let rows = self
-            .conn
-            .prepare(
-                "SELECT key, label, approval, worker, intake, hint, aliases, model, hidden FROM phases ORDER BY position, key",
-            )
-            .and_then(|mut stmt| stmt.query_map([], phase_from_row).map(|rows| rows.flatten().collect::<Vec<_>>()))
-            .unwrap_or_default();
-        Phases::new(rows)
+        self.try_phases()
+            .unwrap_or_else(|_| Phases::new(Vec::new()))
+    }
+
+    /// `phases`, failing when SQLite does (see `read_board`).
+    pub fn try_phases(&self) -> rusqlite::Result<Phases> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, label, approval, worker, intake, hint, aliases, model, hidden FROM phases ORDER BY position, key",
+        )?;
+        let rows = collect_rows(stmt.query_map([], phase_from_row)?)?;
+        Ok(Phases::new(rows))
     }
 
     /// Add a phase at position `index` (0-based).
@@ -1073,16 +1093,12 @@ impl Db {
     }
 
     /// Every task set to autopilot.
-    pub fn autopilot_tasks(&self) -> std::collections::HashSet<String> {
-        let Ok(mut stmt) = self
+    pub fn try_autopilot_tasks(&self) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let mut stmt = self
             .conn
-            .prepare("SELECT task_id FROM task_modes WHERE mode = 'autopilot'")
-        else {
-            return Default::default();
-        };
-        stmt.query_map([], |r| r.get::<_, String>(0))
-            .map(|it| it.flatten().collect())
-            .unwrap_or_default()
+            .prepare("SELECT task_id FROM task_modes WHERE mode = 'autopilot'")?;
+        let rows = collect_rows(stmt.query_map([], |r| r.get::<_, String>(0))?)?;
+        Ok(rows.into_iter().collect())
     }
 
     /// A task's mode; Loop when it was never set.
@@ -1364,15 +1380,34 @@ impl Db {
 
     /// Every project orchestrator, by project.
     pub fn leads(&self) -> Vec<LeadRow> {
-        let Ok(mut stmt) = self
+        self.try_leads().unwrap_or_default()
+    }
+
+    /// `leads`, failing when SQLite does (see `read_board`).
+    pub fn try_leads(&self) -> rusqlite::Result<Vec<LeadRow>> {
+        let mut stmt = self
             .conn
-            .prepare("SELECT project, session_id, repo FROM project_leads ORDER BY project")
-        else {
-            return Vec::new();
+            .prepare("SELECT project, session_id, repo FROM project_leads ORDER BY project")?;
+        let rows = collect_rows(stmt.query_map([], lead_from_row)?)?;
+        Ok(rows)
+    }
+
+    /// Everything the board shows, read in one transaction (one snapshot).
+    /// Any SQLite error (busy, I/O) fails the whole read, so the caller
+    /// keeps what it has: an empty board read as "every task is gone"
+    /// would close the focus view and move the reply box's keys to the bar.
+    pub fn read_board(&self) -> rusqlite::Result<BoardRead> {
+        let tx = self.conn.unchecked_transaction()?;
+        let board = BoardRead {
+            tasks: self.try_load_tasks()?,
+            members: self.try_load_members()?,
+            autopilot: self.try_autopilot_tasks()?,
+            leads: self.try_leads()?,
+            projects: self.try_list_projects()?,
+            phases: self.try_phases()?,
         };
-        stmt.query_map([], lead_from_row)
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
+        tx.commit()?;
+        Ok(board)
     }
 
     /// The project whose orchestrator is `session_id`.
@@ -1472,6 +1507,26 @@ mod tests {
     use super::*;
     use crate::session::Backend;
     use rusqlite::Connection;
+
+    #[test]
+    fn a_failed_board_read_is_an_error_not_an_empty_board() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("s1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let b = db.read_board().unwrap();
+        assert!(b.tasks.contains_key(&t.id));
+        assert_eq!(b.members["s1"].task_id, t.id);
+        // Any SQLite error stands in for busy or I/O errors.
+        db.conn.execute_batch("DROP TABLE task_sessions").unwrap();
+        assert!(db.read_board().is_err());
+        assert!(db.try_load_members().is_err());
+        assert!(
+            db.load_members().is_empty(),
+            "the old reader still reads empty"
+        );
+        assert!(db.try_load_tasks().unwrap().contains_key(&t.id));
+    }
 
     #[test]
     fn doc_waits_round_trip() {

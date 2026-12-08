@@ -816,11 +816,14 @@ impl App {
 
     /// Take a reload read by the poller (see `refresh_sessions`).
     pub(crate) fn apply_refresh(&mut self, r: crate::poller::RefreshScan) {
-        self.apply_tasks(r.tasks, r.members, r.autopilot, r.leads);
-        self.drop_lost_focus();
-        self.apply_projects(r.projects);
-        self.phases = r.phases;
-        self.fix_board_column();
+        // A failed read keeps the board as it is (see `Db::read_board`).
+        if let Some(b) = r.board {
+            self.apply_tasks(b.tasks, b.members, b.autopilot, b.leads);
+            self.drop_lost_focus();
+            self.apply_projects(b.projects);
+            self.phases = b.phases;
+            self.fix_board_column();
+        }
         self.merge_disk_sessions(r.disk);
         for sess in &mut self.sessions {
             let ready = r.ready.contains(&sess.name);
@@ -899,8 +902,9 @@ impl App {
     /// TUI (orchestra project delete) falls back to All.
     pub(crate) fn reload_projects(&mut self) {
         self.reloaded_here = Some(Instant::now());
-        let projects = self.db.list_projects();
-        self.apply_projects(projects);
+        if let Ok(projects) = self.db.try_list_projects() {
+            self.apply_projects(projects);
+        }
     }
 
     fn apply_projects(&mut self, projects: Vec<String>) {
@@ -1007,9 +1011,10 @@ impl App {
     /// longer on the board falls back to the last board column.
     pub(crate) fn reload_phases(&mut self) {
         self.reloaded_here = Some(Instant::now());
-        let phases = self.db.phases();
-        self.phases = phases;
-        self.fix_board_column();
+        if let Ok(phases) = self.db.try_phases() {
+            self.phases = phases;
+            self.fix_board_column();
+        }
     }
 
     /// ctrl+o or a click on a hidden-column chip: show or hide hidden phases.
@@ -1204,9 +1209,9 @@ impl App {
     /// the column on screen); the follow waits until the bar is empty.
     pub(crate) fn reload_tasks(&mut self) {
         self.reloaded_here = Some(Instant::now());
-        let (tasks, members) = (self.db.load_tasks(), self.db.load_members());
-        let (autopilot, leads) = (self.db.autopilot_tasks(), self.db.leads());
-        self.apply_tasks(tasks, members, autopilot, leads);
+        // A failed read keeps the board as it is (see `Db::read_board`).
+        let Ok(b) = self.db.read_board() else { return };
+        self.apply_tasks(b.tasks, b.members, b.autopilot, b.leads);
     }
 
     /// Take tasks, members, autopilot tasks and leads as read from the db
@@ -5671,12 +5676,7 @@ mod tests {
             live: HashMap::new(),
             disk,
             ready: HashSet::new(),
-            tasks: app.db.load_tasks(),
-            members: app.db.load_members(),
-            autopilot: app.db.autopilot_tasks(),
-            leads: app.db.leads(),
-            projects: app.db.list_projects(),
-            phases: app.db.phases(),
+            board: app.db.read_board().ok(),
         }
     }
 
@@ -7183,6 +7183,90 @@ mod tests {
         let new_selected = 2usize;
         let will_execute_after_change = matches!(pending, Some(p) if p == new_selected);
         assert!(!will_execute_after_change);
+    }
+
+    fn type_keys(app: &mut App, s: &str) {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for c in s.chars() {
+            let m = if c.is_uppercase() {
+                KeyModifiers::SHIFT
+            } else {
+                KeyModifiers::NONE
+            };
+            crate::keys::handle_key(app, KeyEvent::new(KeyCode::Char(c), m));
+        }
+    }
+
+    /// A refresh as the poller sends it when its db read failed.
+    fn failed_refresh_scan() -> crate::poller::RefreshScan {
+        crate::poller::RefreshScan {
+            live: HashMap::new(),
+            disk: vec![],
+            ready: HashSet::new(),
+            board: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_board_read_keeps_the_reply_box() {
+        let (mut app, _) = task_with_workers();
+        app.focus_orchestrator_reply();
+        // Capitals and M/P/F/D/A type into the bar from the board: they
+        // must stay in the reply box.
+        type_keys(&mut app, "MPF ");
+        app.apply_refresh(failed_refresh_scan());
+        app.sync_rhs_draft();
+        type_keys(&mut app, "DAo");
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert_eq!(app.rhs_input, "MPF DAo");
+        assert!(app.input.is_empty(), "nothing typed into the bar");
+        assert_eq!(app.rhs_session(), Some(0), "the panel still shows the task");
+    }
+
+    #[test]
+    fn a_failed_board_read_keeps_the_focus_view() {
+        let (mut app, _) = task_with_workers();
+        app.open_focus();
+        type_keys(&mut app, "Hel");
+        app.apply_refresh(failed_refresh_scan());
+        app.sync_rhs_draft();
+        type_keys(&mut app, "lo");
+        assert!(app.focus_task.is_some());
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert_eq!(app.rhs_input, "Hello");
+        assert!(app.input.is_empty(), "nothing typed into the bar");
+    }
+
+    #[test]
+    fn refreshes_while_typing_keep_the_reply_box() {
+        // The shown task moves phase, with a worker in the chat, and a new
+        // task lands in the column: keys stay in the box, text with them.
+        let (mut app, ids) = task_with_workers();
+        app.focus_orchestrator_reply();
+        app.cycle_agent(1);
+        let shown = app.rhs_session();
+        type_keys(&mut app, "Hel");
+        app.db
+            .move_phase(&ids[0], "plan", "implementation", None)
+            .unwrap();
+        let n = session("new", SessionState::Idle);
+        app.db
+            .create_task(
+                &n.id,
+                "default",
+                IngestKind::Feature,
+                "implementation",
+                None,
+            )
+            .unwrap();
+        let scan = refresh_scan(&app, vec![n]);
+        app.apply_refresh(scan);
+        app.sync_rhs_draft();
+        type_keys(&mut app, "lo");
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert_eq!(app.rhs_session(), shown);
+        assert_eq!(app.rhs_input, "Hello");
+        assert!(app.input.is_empty());
     }
 }
 
