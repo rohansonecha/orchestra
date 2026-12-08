@@ -2195,11 +2195,12 @@ impl App {
             return;
         }
         self.activity_scanned = Some(Instant::now());
+        let approvals = self.db.last_approvals();
         self.needs_rohan = self
             .tasks
             .values()
             .filter(|t| !self.phases.is_last(&t.phase))
-            .filter(|t| crate::lead::needs_rohan_in(&self.tasks_dir.join(&t.id), &self.phases, t))
+            .filter(|t| crate::lead::needs_rohan_in(&self.tasks_dir.join(&t.id), &self.phases, t, &approvals))
             .map(|t| t.id.clone())
             .collect();
         // Codex sessions orchestra started: record their thread id once
@@ -3946,6 +3947,35 @@ fn claude_agents_wait_line(line: &str) -> bool {
     rest.starts_with(" background agent to finish") || rest.starts_with(" background agents to finish")
 }
 
+/// Whether a Claude Code session has a Monitor running: its turn ended,
+/// but each monitor event starts a new one. Claude shows it on the done
+/// line above the input box ("✻ Worked for 1s · done 1:14 AM · 1 monitor
+/// still running") and in the status bar under the box ("⏵⏵ auto mode on ·
+/// 1 monitor · ← 2 agents"). Only those two places count, so output that
+/// mentions monitors does not. "← N agents" alone is not work: it stays
+/// after a session finishes.
+fn claude_monitor_running(lines: &[&str]) -> bool {
+    let monitors = |t: &str| {
+        let d: String = t.chars().take_while(char::is_ascii_digit).collect();
+        !d.is_empty() && d != "0" && matches!(&t[d.len()..], " monitor" | " monitors")
+    };
+    let done_line = line_above_input(lines).is_some_and(|l| {
+        l.rsplit_once('·').is_some_and(|(_, last)| {
+            let last = last.trim();
+            last.strip_suffix(" still running").is_some_and(|n| n.split(", ").any(monitors))
+        })
+    });
+    let status_bar = lines
+        .iter()
+        .rposition(|l| l.starts_with('❯'))
+        .and_then(|input| {
+            let rule = input + 1 + lines[input + 1..].iter().position(|l| l.trim_start().starts_with('─'))?;
+            lines[rule + 1..].iter().find(|l| !l.trim().is_empty())
+        })
+        .is_some_and(|bar| bar.split(['·', ',']).any(|seg| monitors(seg.trim())));
+    done_line || status_bar
+}
+
 /// The last non-empty line above the input box's top rule: where Claude
 /// Code draws its spinner or waiting line while a turn runs. `lines` must
 /// have the agent list already dropped. None if there is no input box.
@@ -4143,7 +4173,7 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
     if tail5.iter().any(|l| l.trim_start().starts_with('❯') && numbered(l)) {
         return PaneState::Waiting;
     }
-    if agents_wait || live_agent {
+    if agents_wait || live_agent || claude_monitor_running(&lines) {
         return PaneState::Working;
     }
     PaneState::Idle
@@ -5190,8 +5220,12 @@ mod pane_state_tests {
         // line still says the agent is working.
         let cut = "● Got it.\n\n✶ Doodling… (2m 43s · ↓ 12.2k tokens · thought for 2s)\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · ⧉ GLM-5.3 on Ironwood: Ag… · esc …\n";
         assert_eq!(classify_pane(cut), PaneState::Working);
+        // A done turn with monitors still running is Working (see
+        // running_monitor_is_working); with only shells it is not.
         let done = "✻ Crunched for 2m 14s · done 6:28 PM · 2 shells, 2 monitors still running\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells, 2 monitors · ⧉ GLM-5.3 o\n";
-        assert_ne!(classify_pane(done), PaneState::Working);
+        assert_eq!(classify_pane(done), PaneState::Working);
+        let shells = "✻ Crunched for 2m 14s · done 6:28 PM · 2 shells still running\n\n──── Slack thread ─\n❯ \n────\n  ⏵⏵ auto mode on · ← 2 agents · PR #4133 · 2 shells · ⧉ GLM-5.3 o\n";
+        assert_ne!(classify_pane(shells), PaneState::Working);
         assert_ne!(classify_pane("· Use the … (in a list)\n❯ \n"), PaneState::Working);
         // The verb changes from turn to turn; any word counts.
         for line in ["✢ Thinking…", "· Crafting… (12s · esc …)", "✳ Clauding… (1m 3s)", "✽ Moseying… (4s · ↑ 1.2k tokens)", "* Spelunking…"] {
@@ -5229,6 +5263,33 @@ mod pane_state_tests {
             long.push_str(&format!("  ◯ general-purpose  task {i}\n"));
         }
         assert_eq!(classify_pane(&long), PaneState::Working);
+    }
+
+    #[test]
+    fn running_monitor_is_working() {
+        // Captured from the "Clean up home share" session between Monitor
+        // events (2026-12-08): the turn is done, the monitor still runs.
+        let both = "● Deleting in the background; I'll report as each batch finishes.\n✻ Worked for 1s · done 1:14 AM · 1 monitor still running\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · 1 monitor · ← 2 agents · ↓ to manage\n";
+        assert_eq!(classify_pane(both), PaneState::Working);
+        // Live capture with a draft in the box (free-space-on-727).
+        let draft = "✻ Cogitated for 1s · done 1:21 AM · 1 monitor still running\n\n────────\n❯\u{a0}how much time is left?\n────────\n  ⏵⏵ auto mode on · 1 monitor · ← 2 agents · ↓ to manage\n\n\n";
+        assert_eq!(classify_pane(draft), PaneState::Working);
+        // The done line alone (status bar without the monitor count).
+        let done_line = "✻ Worked for 1s · done 1:14 AM · 2 monitors still running\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(done_line), PaneState::Working);
+        // The status bar alone (monitor output pushed the done line up).
+        let bar = "✻ Worked for 1s · done 1:14 AM\n● Batch 3 removed.\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · 1 monitor · ← 2 agents · ↓ to manage\n";
+        assert_eq!(classify_pane(bar), PaneState::Working);
+        // Monitors that ended: the done line has no count and neither has
+        // the status bar; "← 2 agents" alone stays Idle.
+        let ended = "✻ Worked for 1s · done 1:20 AM\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(ended), PaneState::Idle);
+        // Mentions of monitors in output, or in the draft, are not a count.
+        let quoted = "● The pane said 1 monitor still running · and 1 monitor.\n✻ Brewed for 4s · done 1:30 AM\n────────\n❯ is 1 monitor · still on?\n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(quoted), PaneState::Idle);
+        // Shells still running are not a monitor (unchanged behavior).
+        let shells = "✻ Worked for 17s · done 9:51 PM · 2 shells still running\n────────\n❯ \n────────\n  ⏵⏵ auto mode on · ← 2 agents\n";
+        assert_eq!(classify_pane(shells), PaneState::Idle);
     }
 
     #[test]

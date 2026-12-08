@@ -217,9 +217,10 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
         }));
     }
+    let approvals = db.last_approvals();
     let needs_rohan: Vec<&String> = tasks_map
         .values()
-        .filter(|t| !phases.is_last(&t.phase) && lead::needs_rohan(&phases, t))
+        .filter(|t| !phases.is_last(&t.phase) && lead::needs_rohan_in(&crate::paths::task_dir(&t.id), &phases, t, &approvals))
         .map(|t| &t.id)
         .collect();
     // Tasks with a session at work, for the lead cards' notes.

@@ -1048,6 +1048,16 @@ impl Db {
         Ok(())
     }
 
+    /// The newest approval time per (task id, point), used or not.
+    pub fn last_approvals(&self) -> std::collections::HashMap<(String, String), u64> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT task_id, point, MAX(created_at) FROM approvals GROUP BY task_id, point") else {
+            return Default::default();
+        };
+        stmt.query_map([], |r| Ok(((r.get(0)?, r.get(1)?), r.get::<_, i64>(2)? as u64)))
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
     /// A task's approvals, oldest first.
     pub fn approvals_for(&self, task_id: &str) -> Vec<Approval> {
         self.approvals_where("WHERE task_id = ?1 ORDER BY id ASC", &[&task_id])

@@ -238,10 +238,37 @@ impl Session {
         }
         self.state = if self.is_ready() {
             SessionState::Working
-        } else {
+        } else if still_starting(tmux_session_created(&self.name), unix_now()) {
             SessionState::Initializing
+        } else {
+            // Its marker never came (another spawn removed it, or its
+            // watcher died): a session this old is not starting, and an
+            // agent idle at its prompt would show "Starting…" for good.
+            let _ = std::fs::write(self.ready_path(), "");
+            SessionState::Working
         };
     }
+}
+
+/// Seconds after its tmux session is created that a session without a
+/// ready marker still counts as starting. spawn's watcher writes the
+/// marker within 15 s.
+pub const START_GRACE_SECS: u64 = 60;
+
+/// Whether a live session without a ready marker, created at `created`
+/// (None: unknown), is still starting at `now`.
+pub fn still_starting(created: Option<u64>, now: u64) -> bool {
+    created.is_none_or(|c| now.saturating_sub(c) <= START_GRACE_SECS)
+}
+
+/// When tmux session `name` (exact name) was created, in unix seconds.
+pub fn tmux_session_created(name: &str) -> Option<u64> {
+    let out = Command::new("tmux")
+        .args(["display-message", "-p", "-t", &format!("={name}:"), "#{session_created}"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
 /// A prompt's first line as a readable name: whitespace collapsed, first
@@ -709,6 +736,12 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
 /// user can return to the orchestra TUI without killing the agent. Use
 /// Escape to interrupt agent operations.
 pub fn spawn(sess: &Session) -> std::io::Result<()> {
+    // Two resumes at once (the board, orchestra watch, serve): the second
+    // must not remove the first one's ready marker, or that session shows
+    // "Starting…" until the grace in `refresh_state` runs out.
+    if tmux_sessions().contains_key(&sess.name) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is already running", sess.name)));
+    }
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
@@ -1141,9 +1174,14 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
             }
         }
     }
+    sess.stopped = None;
+    if tmux_sessions().contains_key(&sess.name) {
+        // Already resumed by someone else: keep its agent and its marker.
+        save_session(sess);
+        return Ok(());
+    }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Initializing;
-    sess.stopped = None;
     spawn(sess).map_err(|e| format!("Resume failed: {e}"))?;
     save_session(sess);
     Ok(())
@@ -1181,6 +1219,15 @@ mod tests {
 
     fn stop(reason: StopReason, idle_minutes: u64) -> Stop {
         Stop { at: ts(3, 10, 40, 12), reason, idle_minutes }
+    }
+
+    #[test]
+    fn a_session_without_marker_stops_starting_after_the_grace() {
+        let now = 10_000;
+        assert!(still_starting(Some(now - 5), now), "just created");
+        assert!(still_starting(Some(now - START_GRACE_SECS), now));
+        assert!(!still_starting(Some(now - START_GRACE_SECS - 1), now), "idle at its prompt for an hour");
+        assert!(still_starting(None, now), "creation time unknown");
     }
 
     #[test]
