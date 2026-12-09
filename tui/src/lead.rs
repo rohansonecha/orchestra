@@ -291,7 +291,7 @@ pub fn unanswered_text(
         utc_time(told_at)
     );
     let Some((last, at)) = last else {
-        return format!("{head} It has written nothing since.");
+        return format!("{head} It has sent no text message since (it may have run tools).");
     };
     let flat = last.split_whitespace().collect::<Vec<_>>().join(" ");
     let quote: String = if flat.chars().count() > QUOTE_CHARS {
@@ -954,7 +954,9 @@ mod tests {
             )
         );
         let none = unanswered_text("T", "0123456789", "Plan", told, "stopped", None);
-        assert!(none.ends_with("its session is stopped. It has written nothing since."));
+        assert!(none.ends_with(
+            "its session is stopped. It has sent no text message since (it may have run tools)."
+        ));
         assert!(!none.contains("last message"));
         let long_text = "x".repeat(2000);
         let long = unanswered_text(
