@@ -76,7 +76,7 @@ pub(crate) struct Ops<'a> {
     pub saved: &'a dyn Fn(&str) -> Option<Session>,
     pub spawn: &'a dyn Fn(&Session) -> Result<(), String>,
     pub resume: &'a dyn Fn(&mut Session) -> Result<(), String>,
-    pub send: &'a dyn Fn(&str, &str) -> Result<(), String>,
+    pub send: &'a dyn Fn(&Session, &str) -> Result<(), String>,
     pub save: &'a dyn Fn(&Session),
 }
 
@@ -113,7 +113,13 @@ pub fn ensure(
         saved: &spawn::find_session,
         spawn: &|s| session::spawn(s).map_err(|e| e.to_string()),
         resume: &session::resume,
-        send: &commands::send_to_session,
+        send: &|s: &Session, t: &str| {
+            commands::send_to_session_as(
+                s,
+                t,
+                &std::sync::atomic::AtomicU8::new(commands::SEND_PENDING),
+            )
+        },
         save: &session::save_session,
     };
     ensure_with(db, project, fallback_repo, first_message, &ops)
@@ -134,7 +140,7 @@ pub(crate) fn ensure_with(
         if !(ops.alive)(&s.name) {
             (ops.resume)(&mut s)?;
         }
-        (ops.send)(&s.name, first_message)?;
+        (ops.send)(&s, first_message)?;
         return Ok((s, false));
     }
     let project = db
@@ -154,7 +160,7 @@ pub(crate) fn ensure_with(
             if !(ops.alive)(&s.name) {
                 (ops.resume)(&mut s)?;
             }
-            (ops.send)(&s.name, first_message)?;
+            (ops.send)(&s, first_message)?;
             return Ok((s, false));
         }
         if (ops.alive)(&name) || owner.is_some() {
@@ -1244,8 +1250,8 @@ mod tests {
                 }
             };
             let resume = |_: &mut Session| Ok(());
-            let send = |n: &str, t: &str| {
-                self.sent.borrow_mut().push((n.to_string(), t.to_string()));
+            let send = |s: &Session, t: &str| {
+                self.sent.borrow_mut().push((s.name.clone(), t.to_string()));
                 Ok(())
             };
             let save = |_: &Session| {};

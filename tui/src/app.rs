@@ -399,6 +399,8 @@ pub(crate) struct App {
     pub(crate) rhs_cursor: usize,
     /// Session id the RHS reply buffer belongs to.
     pub(crate) rhs_owner: Option<String>,
+    /// The session the chat keeps showing after its card left the board (moved to a hidden phase), until the selection moves.
+    pub(crate) rhs_hold: Option<String>,
     /// Unsent RHS replies of other tasks, by session id: (text, cursor).
     pub(crate) rhs_drafts: HashMap<String, (String, usize)>,
     /// Which session and document each task's panel shows, by task id.
@@ -590,6 +592,7 @@ impl App {
             rhs_input: String::new(),
             rhs_cursor: 0,
             rhs_owner: None,
+            rhs_hold: None,
             rhs_drafts: HashMap::new(),
             rhs_views: HashMap::new(),
             focus_task: None,
@@ -1055,6 +1058,7 @@ impl App {
     }
 
     pub(crate) fn set_col_sel(&mut self, key: &str, i: usize) {
+        self.rhs_hold = None;
         self.kanban_col_sel.insert(key.to_string(), i);
     }
 
@@ -1101,7 +1105,10 @@ impl App {
 
     /// The project whose not-yet-started orchestrator card is selected.
     pub(crate) fn selected_unstarted_lead(&self) -> Option<String> {
-        if self.kanban_phase != ORCHESTRATE_KEY || self.focus_task.is_some() {
+        if self.kanban_phase != ORCHESTRATE_KEY
+            || self.focus_task.is_some()
+            || self.held_index().is_some()
+        {
             return None;
         }
         let slots = self.orchestrate_slots();
@@ -1226,6 +1233,7 @@ impl App {
         let selected = self
             .follow_pending
             .take()
+            .or_else(|| self.rhs_hold.clone())
             .or_else(|| self.kanban_selected().map(|i| self.sessions[i].id.clone()));
         self.tasks = tasks;
         self.members = members;
@@ -1236,6 +1244,7 @@ impl App {
             .collect();
         let Some(id) = selected else { return };
         let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+            self.rhs_hold = None;
             return;
         };
         match self.board_position(i) {
@@ -1247,7 +1256,22 @@ impl App {
                 self.follow_pending = Some(id);
             }
             Some(_) => self.select_on_board(i),
-            None => {}
+            None => {
+                // The card left the board (e.g. moved to Done): the chat keeps
+                // showing it instead of the card that slides into its slot.
+                if self.rhs_hold.is_none() && self.focus_task.is_none() {
+                    let s = &self.sessions[i];
+                    let to = self
+                        .task_of(s)
+                        .map(|t| self.phases.label(&t.phase).to_string())
+                        .unwrap_or_else(|| "another phase".into());
+                    self.status_message = format!(
+                        "'{}' moved to {to}; the chat still shows it until you select a card",
+                        s.display_title()
+                    );
+                    self.rhs_hold = Some(id);
+                }
+            }
         }
     }
 
@@ -1277,7 +1301,21 @@ impl App {
         self.focus_task
             .as_deref()
             .and_then(|t| self.orchestrator_index(t))
+            .or_else(|| self.held_index())
             .or_else(|| self.kanban_selected())
+    }
+
+    /// End the chat's hold on a card that left the board: a board action
+    /// that starts from the highlighted card acts on that card, and the
+    /// chat follows it.
+    pub(crate) fn end_hold(&mut self) {
+        self.rhs_hold = None;
+    }
+
+    /// The session the chat holds after its card left the board.
+    pub(crate) fn held_index(&self) -> Option<usize> {
+        let id = self.rhs_hold.as_deref()?;
+        self.sessions.iter().position(|s| s.id == id)
     }
 
     /// Task id of the card the panel is about.
@@ -1471,6 +1509,7 @@ impl App {
 
     /// Open the selected card in the full-screen focus view.
     pub(crate) fn open_focus(&mut self) {
+        self.end_hold();
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "Select a task to focus on".into();
             return;
@@ -1550,6 +1589,7 @@ impl App {
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         self.follow_pending = None;
+        self.rhs_hold = None;
         let cols = self.board_columns();
         let cur_i = cols
             .iter()
@@ -1572,6 +1612,7 @@ impl App {
 
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
         self.follow_pending = None;
+        self.rhs_hold = None;
         let ci = self.kanban_phase.clone();
         let len = self.column_len(&ci);
         if len == 0 {
@@ -1589,6 +1630,7 @@ impl App {
     /// Move the selected task to the previous (-1) or next (+1) phase. A move
     /// never switches the orchestrator's agent or model.
     pub(crate) fn kanban_move_task_phase(&mut self, delta: isize) {
+        self.end_hold();
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "No task selected to move".into();
             return;
@@ -1649,6 +1691,7 @@ impl App {
 
     /// Open picker to move the selected task to another project.
     pub(crate) fn open_move_project_picker(&mut self) {
+        self.end_hold();
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "Select a task to move to another project".into();
             return;
@@ -1706,6 +1749,7 @@ impl App {
                 self.projects = self.db.list_projects();
                 self.kanban_project = Some(p.clone());
                 self.kanban_col_sel.clear();
+                self.rhs_hold = None;
                 self.preview_scroll = 0;
                 self.status_message = format!("Project '{p}' ready");
             }
@@ -2285,8 +2329,9 @@ impl App {
             .or_default()
             .push((text.clone(), state.clone()));
         let tx = self.sent_tx.clone();
+        let target = self.sessions[idx].clone_for_read();
         std::thread::spawn(move || {
-            let result = commands::send_to_session_claimed(&name, &text, &state);
+            let result = commands::send_to_session_as(&target, &text, &state);
             let _ = tx.send(SentReply {
                 session: name,
                 sid,
@@ -3138,6 +3183,7 @@ impl App {
         match command::parse(&prompt) {
             command::DispatchCommand::Rename { new_name } => {
                 self.clear_input();
+                self.end_hold();
                 self.status_message = match self.selected() {
                     Some(i) => self.set_title(i, &new_name),
                     None => "Select a session to rename".into(),
@@ -3200,6 +3246,7 @@ impl App {
             }
             command::DispatchCommand::Switch { target } => {
                 self.clear_input();
+                self.end_hold();
                 self.status_message = match self.selected() {
                     Some(idx) => match self.resolve_target(&target) {
                         Ok(t) => self.switch_session(idx, &t),
@@ -3220,6 +3267,7 @@ impl App {
     /// Session commands (/code-review, /simplify, /loop, ...); see
     /// commands.rs for what each sends.
     pub(crate) fn run_command(&mut self, name: &str, args: &str) {
+        self.end_hold();
         let selected = self.selected();
         let need = |app: &mut App| -> Option<usize> {
             if selected.is_none() {
@@ -3565,6 +3613,7 @@ impl App {
 
     /// Ctrl+F: pick an agent/model to fork the selected session into.
     pub(crate) fn open_fork_picker(&mut self) {
+        self.end_hold();
         if self.mode == ViewMode::Agent {
             if let Some(ext) = self.selected_external() {
                 self.open_picker(PickPurpose::ForkExternal {
@@ -3635,6 +3684,7 @@ impl App {
     }
 
     pub(crate) fn open_switch_picker(&mut self) {
+        self.end_hold();
         match self.selected() {
             Some(i) => {
                 let name = self.sessions[i].name.clone();
@@ -4571,6 +4621,7 @@ impl App {
 
     /// Ctrl+R in Agent View: edit the selected session's name in place.
     pub(crate) fn start_session_rename(&mut self) {
+        self.end_hold();
         let Some(i) = self.selected() else {
             self.status_message = "Select one of your sessions to rename".into();
             return;
@@ -4734,6 +4785,7 @@ impl App {
     /// press (while the same session is selected) executes. Any other key
     /// cancels.
     pub(crate) fn handle_delete_key_agent(&mut self) {
+        self.end_hold();
         let Some(idx) = self.selected() else {
             self.status_message = "No session selected".to_string();
             return;
@@ -5760,6 +5812,107 @@ mod tests {
     fn select_in_plan(app: &mut App, pos: usize) {
         app.kanban_phase = "plan".into();
         app.set_col_sel("plan", pos);
+    }
+
+    /// `board_app` with `b` selected and its chat focused.
+    fn held_setup() -> (App, Vec<String>, usize) {
+        let (mut app, ids) = board_app();
+        let b = app.sessions.iter().position(|s| s.name == "b").unwrap();
+        let pos = app
+            .kanban_column_indices("plan")
+            .iter()
+            .position(|&i| i == b)
+            .unwrap();
+        select_in_plan(&mut app, pos);
+        app.focus_orchestrator_reply();
+        assert_eq!(app.rhs_session(), Some(b));
+        app.db.move_phase(&ids[1], "plan", "done", None).unwrap();
+        app.reload_tasks();
+        (app, ids, b)
+    }
+
+    #[test]
+    fn a_card_that_leaves_the_board_keeps_the_chat() {
+        let (app, _, b) = held_setup();
+        assert_eq!(app.rhs_session(), Some(b));
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert!(
+            app.status_message.contains("moved to Done"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(app.selected_unstarted_lead(), None);
+    }
+
+    #[test]
+    fn move_row_in_a_one_card_column_ends_the_hold() {
+        let (mut app, ids, _) = held_setup();
+        // Leave one card in plan: `c` follows `b` to Done (no hold change,
+        // the chat holds `b`).
+        app.db.move_phase(&ids[2], "plan", "done", None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_column_indices("plan").len(), 1);
+        assert!(app.rhs_hold.is_some());
+        app.kanban_move_row(1);
+        assert!(app.rhs_hold.is_none());
+        assert_eq!(app.rhs_session(), app.kanban_selected());
+    }
+
+    #[test]
+    fn a_card_action_while_held_acts_on_the_highlighted_card() {
+        let (mut app, _, b) = held_setup();
+        let shown = app.kanban_selected().unwrap();
+        assert_ne!(shown, b);
+        app.open_focus();
+        assert!(app.rhs_hold.is_none());
+        assert_eq!(
+            app.focus_task,
+            app.task_of(&app.sessions[shown]).map(|t| t.id.clone())
+        );
+    }
+
+    #[test]
+    fn a_refused_send_puts_the_text_back() {
+        let (mut app, _, b) = held_setup();
+        let s = &app.sessions[b];
+        let (name, sid, title) = (s.name.clone(), s.id.clone(), s.display_title());
+        app.rhs_owner = Some(sid.clone());
+        app.sent_tx
+            .send(SentReply {
+                session: name.clone(),
+                sid,
+                title,
+                text: "hello there".into(),
+                before: 0,
+                result: Err(format!(
+                    "not sent: tmux session {name} runs claude --resume x"
+                )),
+            })
+            .unwrap();
+        app.poll_sent();
+        assert_eq!(app.rhs_input, "hello there");
+        assert!(
+            app.status_message.contains("not sent"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn selecting_a_card_ends_the_hold() {
+        let (mut app, _, _) = held_setup();
+        app.kanban_move_row(1);
+        assert!(app.rhs_hold.is_none());
+        assert_eq!(app.rhs_session(), app.kanban_selected());
+    }
+
+    #[test]
+    fn a_held_card_back_on_the_board_is_selected() {
+        let (mut app, ids, b) = held_setup();
+        app.db.move_phase(&ids[1], "done", "plan", None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_selected(), Some(b));
+        assert!(app.rhs_hold.is_none());
     }
 
     #[test]
