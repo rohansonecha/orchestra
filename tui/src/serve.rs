@@ -455,14 +455,25 @@ fn api_reply(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         let _ = session::spawn(s);
         session::save_session(s);
     }
+    // Refuse at once, so the caller keeps its text, when the pane runs
+    // another session; the typing itself stays off this request.
+    commands::wait_until_ready(&s.name);
+    let checked = commands::pane_procs(&s.name)
+        .ok_or_else(|| format!("no pane for tmux session {}", s.name))
+        .and_then(|procs| commands::pane_runs(s, &procs));
+    if let Err(e) = checked {
+        return json_err(409, &format!("not sent: {e}"));
+    }
     let target = s.clone_for_read();
     let text_owned = text.to_string();
     std::thread::spawn(move || {
-        let _ = commands::send_to_session_as(
+        if let Err(e) = commands::send_to_session_as(
             &target,
             &text_owned,
             &std::sync::atomic::AtomicU8::new(commands::SEND_PENDING),
-        );
+        ) {
+            eprintln!("reply to {} not delivered: {e}", target.name);
+        }
     });
     json_ok(json!({ "ok": true }))
 }

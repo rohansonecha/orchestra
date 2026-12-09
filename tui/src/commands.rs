@@ -491,10 +491,11 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
 }
 
 /// Whether the pane described by `procs` runs `sess`'s agent. Claude
-/// sessions: a process argument contains the session's id
-/// (`claude --resume <id>`, `claude --session-id <id>`,
-/// `orchestra claude-open <id>`), or a process runs `claude attach <a>`
-/// with `a` at least 8 characters and a prefix of the id. pi and Codex
+/// sessions: a `claude` process (argv[0]'s file name) or a process with a
+/// `claude-open` argument names the session's id right after `--resume`,
+/// `--session-id` or `claude-open`, or names at least its first 8
+/// characters right after `attach` (`claude attach <a>`). Other arguments,
+/// such as a prompt that mentions an id, do not count. pi and Codex
 /// sessions: the pane's working directory is the session's directory.
 pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
     match sess.backend {
@@ -505,19 +506,22 @@ pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
                 .into_iter()
                 .chain(std::iter::once(sess.id.as_str()))
                 .collect();
-            let by_arg = procs
-                .argv
-                .iter()
-                .flatten()
-                .any(|a| ids.iter().any(|id| a.contains(id)));
-            let by_attach = procs.argv.iter().any(|argv| {
-                argv.windows(2).any(|w| {
-                    w[0] == "attach"
-                        && w[1].len() >= 8
-                        && ids.iter().any(|id| id.starts_with(w[1].as_str()))
-                })
-            });
-            if by_arg || by_attach {
+            let names_id = |argv: &Vec<String>| {
+                let is_claude = argv.first().is_some_and(|a0| {
+                    Path::new(a0).file_name().and_then(|f| f.to_str()) == Some("claude")
+                }) || argv.iter().any(|a| a == "claude-open");
+                is_claude
+                    && argv.windows(2).any(|w| match w[0].as_str() {
+                        "--resume" | "--session-id" | "claude-open" => {
+                            ids.iter().any(|id| w[1] == *id)
+                        }
+                        "attach" => {
+                            w[1].len() >= 8 && ids.iter().any(|id| id.starts_with(w[1].as_str()))
+                        }
+                        _ => false,
+                    })
+            };
+            if procs.argv.iter().any(names_id) {
                 return Ok(());
             }
             let want = sess.external_id.as_deref().unwrap_or(&sess.id);
@@ -1016,6 +1020,34 @@ mod tests {
             &["claude", "--resume", &s.id, "--model", "opus"],
         ]);
         assert_eq!(pane_runs(&s, &p), Ok(()));
+    }
+
+    #[test]
+    fn pane_runs_claude_by_claude_open() {
+        let s = claude_sess();
+        let p = procs(&[&["/usr/bin/orchestra", "claude-open", &s.id]]);
+        assert_eq!(pane_runs(&s, &p), Ok(()));
+    }
+
+    #[test]
+    fn pane_runs_ignores_a_bash_wrapper() {
+        let s = claude_sess();
+        let cmd = format!("claude --resume {}", s.id);
+        let p = procs(&[&["bash", "-c", &cmd]]);
+        assert!(pane_runs(&s, &p).is_err());
+    }
+
+    #[test]
+    fn pane_runs_ignores_id_in_a_prompt() {
+        let s = claude_sess();
+        let prompt = format!("look at {}", s.id);
+        let p = procs(&[&[
+            "claude",
+            "--session-id",
+            "76569aae-ad9e-47fd-af04-119508e6c427",
+            &prompt,
+        ]]);
+        assert!(pane_runs(&s, &p).is_err());
     }
 
     #[test]

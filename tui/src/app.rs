@@ -1305,6 +1305,13 @@ impl App {
             .or_else(|| self.kanban_selected())
     }
 
+    /// End the chat's hold on a card that left the board: a board action
+    /// that starts from the highlighted card acts on that card, and the
+    /// chat follows it.
+    pub(crate) fn end_hold(&mut self) {
+        self.rhs_hold = None;
+    }
+
     /// The session the chat holds after its card left the board.
     pub(crate) fn held_index(&self) -> Option<usize> {
         let id = self.rhs_hold.as_deref()?;
@@ -1502,6 +1509,7 @@ impl App {
 
     /// Open the selected card in the full-screen focus view.
     pub(crate) fn open_focus(&mut self) {
+        self.end_hold();
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "Select a task to focus on".into();
             return;
@@ -1604,6 +1612,7 @@ impl App {
 
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
         self.follow_pending = None;
+        self.rhs_hold = None;
         let ci = self.kanban_phase.clone();
         let len = self.column_len(&ci);
         if len == 0 {
@@ -1621,6 +1630,7 @@ impl App {
     /// Move the selected task to the previous (-1) or next (+1) phase. A move
     /// never switches the orchestrator's agent or model.
     pub(crate) fn kanban_move_task_phase(&mut self, delta: isize) {
+        self.end_hold();
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "No task selected to move".into();
             return;
@@ -1681,6 +1691,7 @@ impl App {
 
     /// Open picker to move the selected task to another project.
     pub(crate) fn open_move_project_picker(&mut self) {
+        self.end_hold();
         let Some(idx) = self.kanban_selected() else {
             self.status_message = "Select a task to move to another project".into();
             return;
@@ -3172,6 +3183,7 @@ impl App {
         match command::parse(&prompt) {
             command::DispatchCommand::Rename { new_name } => {
                 self.clear_input();
+                self.end_hold();
                 self.status_message = match self.selected() {
                     Some(i) => self.set_title(i, &new_name),
                     None => "Select a session to rename".into(),
@@ -3234,6 +3246,7 @@ impl App {
             }
             command::DispatchCommand::Switch { target } => {
                 self.clear_input();
+                self.end_hold();
                 self.status_message = match self.selected() {
                     Some(idx) => match self.resolve_target(&target) {
                         Ok(t) => self.switch_session(idx, &t),
@@ -3254,6 +3267,7 @@ impl App {
     /// Session commands (/code-review, /simplify, /loop, ...); see
     /// commands.rs for what each sends.
     pub(crate) fn run_command(&mut self, name: &str, args: &str) {
+        self.end_hold();
         let selected = self.selected();
         let need = |app: &mut App| -> Option<usize> {
             if selected.is_none() {
@@ -3599,6 +3613,7 @@ impl App {
 
     /// Ctrl+F: pick an agent/model to fork the selected session into.
     pub(crate) fn open_fork_picker(&mut self) {
+        self.end_hold();
         if self.mode == ViewMode::Agent {
             if let Some(ext) = self.selected_external() {
                 self.open_picker(PickPurpose::ForkExternal {
@@ -3669,6 +3684,7 @@ impl App {
     }
 
     pub(crate) fn open_switch_picker(&mut self) {
+        self.end_hold();
         match self.selected() {
             Some(i) => {
                 let name = self.sessions[i].name.clone();
@@ -4605,6 +4621,7 @@ impl App {
 
     /// Ctrl+R in Agent View: edit the selected session's name in place.
     pub(crate) fn start_session_rename(&mut self) {
+        self.end_hold();
         let Some(i) = self.selected() else {
             self.status_message = "Select one of your sessions to rename".into();
             return;
@@ -4768,6 +4785,7 @@ impl App {
     /// press (while the same session is selected) executes. Any other key
     /// cancels.
     pub(crate) fn handle_delete_key_agent(&mut self) {
+        self.end_hold();
         let Some(idx) = self.selected() else {
             self.status_message = "No session selected".to_string();
             return;
@@ -5824,6 +5842,60 @@ mod tests {
             app.status_message
         );
         assert_eq!(app.selected_unstarted_lead(), None);
+    }
+
+    #[test]
+    fn move_row_in_a_one_card_column_ends_the_hold() {
+        let (mut app, ids, _) = held_setup();
+        // Leave one card in plan: `c` follows `b` to Done (no hold change,
+        // the chat holds `b`).
+        app.db.move_phase(&ids[2], "plan", "done", None).unwrap();
+        app.reload_tasks();
+        assert_eq!(app.kanban_column_indices("plan").len(), 1);
+        assert!(app.rhs_hold.is_some());
+        app.kanban_move_row(1);
+        assert!(app.rhs_hold.is_none());
+        assert_eq!(app.rhs_session(), app.kanban_selected());
+    }
+
+    #[test]
+    fn a_card_action_while_held_acts_on_the_highlighted_card() {
+        let (mut app, _, b) = held_setup();
+        let shown = app.kanban_selected().unwrap();
+        assert_ne!(shown, b);
+        app.open_focus();
+        assert!(app.rhs_hold.is_none());
+        assert_eq!(
+            app.focus_task,
+            app.task_of(&app.sessions[shown]).map(|t| t.id.clone())
+        );
+    }
+
+    #[test]
+    fn a_refused_send_puts_the_text_back() {
+        let (mut app, _, b) = held_setup();
+        let s = &app.sessions[b];
+        let (name, sid, title) = (s.name.clone(), s.id.clone(), s.display_title());
+        app.rhs_owner = Some(sid.clone());
+        app.sent_tx
+            .send(SentReply {
+                session: name.clone(),
+                sid,
+                title,
+                text: "hello there".into(),
+                before: 0,
+                result: Err(format!(
+                    "not sent: tmux session {name} runs claude --resume x"
+                )),
+            })
+            .unwrap();
+        app.poll_sent();
+        assert_eq!(app.rhs_input, "hello there");
+        assert!(
+            app.status_message.contains("not sent"),
+            "{}",
+            app.status_message
+        );
     }
 
     #[test]

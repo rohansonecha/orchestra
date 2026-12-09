@@ -595,6 +595,7 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
         KeyCode::PageDown => scroll_panel(app, 8),
         KeyCode::Enter => {
             if app.input.trim().is_empty() {
+                app.end_hold();
                 if let Some(idx) = app.kanban_selected() {
                     open_session_idx(app, idx);
                 } else if app.selected_unstarted_lead().is_some() {
