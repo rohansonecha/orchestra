@@ -795,11 +795,12 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                 })
                 .collect(),
         };
-        let reply_to = agents.get(agent_sel).map(|a| a.label.clone()).unwrap_or_else(|| role.to_string());
+        let reply_to = format!("{} in {}", agents.get(agent_sel).map(|a| a.label.clone()).unwrap_or_else(|| role.to_string()), s.name);
+        let held = app.rhs_hold.as_deref() == Some(app.sessions[card].id.as_str());
         let others = if idx == card { String::new() } else { format!(" · task: {}", app.sessions[card].display_title()) };
         kanban_view::TaskPreview {
             title: app.sessions[card].display_title(),
-            meta: format!("{proj} · {phase_lbl} · {role} · {}{others}", s.tag()),
+            meta: panel_meta(proj, &phase_lbl, role, &s.tag(), &s.name, &others, held),
             status,
             status_label,
             tick,
@@ -967,8 +968,46 @@ fn backend_name(b: Backend) -> &'static str {
     }
 }
 
+/// The chat's meta line: where the shown session lives and its tmux
+/// session name, so the target of a reply is always on screen.
+pub(crate) fn panel_meta(
+    proj: &str,
+    phase: &str,
+    role: &str,
+    tag: &str,
+    name: &str,
+    others: &str,
+    held: bool,
+) -> String {
+    let off = if held { " · off the board" } else { "" };
+    format!("{proj} · {phase} · {role} · {tag} · {name}{others}{off}")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn panel_meta_names_the_tmux_session() {
+        let m = |held| {
+            super::panel_meta(
+                "Personal Site",
+                "Orchestrate",
+                "project orchestrator",
+                "claude (opus)",
+                "lead-personal-site",
+                "",
+                held,
+            )
+        };
+        assert_eq!(
+            m(false),
+            "Personal Site · Orchestrate · project orchestrator · claude (opus) · lead-personal-site"
+        );
+        assert_eq!(
+            m(true),
+            "Personal Site · Orchestrate · project orchestrator · claude (opus) · lead-personal-site · off the board"
+        );
+    }
+
     #[test]
     fn lead_note_drops_zero_counts() {
         assert_eq!(super::lead_note(0, 0), None);

@@ -302,6 +302,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     app.input_mode = InputMode::Dispatch;
                     app.kanban_project = proj.clone();
                     app.kanban_col_sel.clear();
+                    app.rhs_hold = None;
                     app.preview_scroll = 0;
                     return;
                 }
@@ -549,11 +550,13 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 if idx == 0 {
                     app.kanban_project = None;
                     app.kanban_col_sel.clear();
+                    app.rhs_hold = None;
                     app.preview_scroll = 0;
                     return false;
                 } else if let Some(proj) = app.projects.get(idx - 1).cloned() {
                     app.kanban_project = Some(proj);
                     app.kanban_col_sel.clear();
+                    app.rhs_hold = None;
                     app.preview_scroll = 0;
                     return false;
                 }

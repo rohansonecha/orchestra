@@ -455,10 +455,14 @@ fn api_reply(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         let _ = session::spawn(s);
         session::save_session(s);
     }
-    let name = s.name.clone();
+    let target = s.clone_for_read();
     let text_owned = text.to_string();
     std::thread::spawn(move || {
-        let _ = commands::send_to_session(&name, &text_owned);
+        let _ = commands::send_to_session_as(
+            &target,
+            &text_owned,
+            &std::sync::atomic::AtomicU8::new(commands::SEND_PENDING),
+        );
     });
     json_ok(json!({ "ok": true }))
 }

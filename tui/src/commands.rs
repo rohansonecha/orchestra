@@ -370,8 +370,30 @@ pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
 /// (see `claim_send`): then nothing is typed and it returns
 /// `SEND_CANCELLED_ERR`.
 pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Result<(), String> {
+    send_checked(name, None, text, state)
+}
+
+/// `send_to_session_claimed` to `sess`'s tmux session, refusing when its
+/// pane does not run `sess`'s agent (see `pane_runs`).
+pub fn send_to_session_as(sess: &Session, text: &str, state: &AtomicU8) -> Result<(), String> {
+    send_checked(&sess.name, Some(sess), text, state)
+}
+
+/// The send behind `send_to_session_claimed`; with `expect`, it first
+/// checks that the pane runs that session's agent.
+fn send_checked(
+    name: &str,
+    expect: Option<&Session>,
+    text: &str,
+    state: &AtomicU8,
+) -> Result<(), String> {
     let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     wait_until_ready(name);
+    if let Some(s) = expect {
+        let procs =
+            pane_procs(name).ok_or_else(|| format!("not sent: no pane for tmux session {name}"))?;
+        pane_runs(s, &procs).map_err(|e| format!("not sent: {e}"))?;
+    }
     if !claim_send(state, SEND_TYPING) {
         return Err(SEND_CANCELLED_ERR.into());
     }
@@ -407,6 +429,137 @@ pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Resu
     Err(format!(
         "typed into {name}, but it did not take the message; open the session and press Enter"
     ))
+}
+
+/// What runs in a tmux session's pane: the pane process's working
+/// directory and the arguments of it and of every process under it.
+#[derive(Debug, Default)]
+pub struct PaneProcs {
+    pub cwd: Option<std::path::PathBuf>,
+    pub argv: Vec<Vec<String>>,
+}
+
+/// Read `PaneProcs` for tmux session `name` from /proc; None when tmux
+/// reports no pane pid.
+pub fn pane_procs(name: &str) -> Option<PaneProcs> {
+    let out = Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={name}:"),
+            "#{pane_pid}",
+        ])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let mut procs = PaneProcs {
+        cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
+        argv: Vec::new(),
+    };
+    let mut stack = vec![pid];
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(pid);
+    while let Some(p) = stack.pop() {
+        if let Ok(raw) = std::fs::read(format!("/proc/{p}/cmdline")) {
+            let args: Vec<String> = raw
+                .split(|b| *b == 0u8)
+                .filter(|a| !a.is_empty())
+                .map(|a| String::from_utf8_lossy(a).into_owned())
+                .collect();
+            procs.argv.push(args);
+        }
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
+            continue;
+        };
+        for t in tasks.flatten() {
+            let Ok(children) = std::fs::read_to_string(t.path().join("children")) else {
+                continue;
+            };
+            for c in children
+                .split_whitespace()
+                .filter_map(|c| c.parse::<u32>().ok())
+            {
+                if seen.len() < 256 && seen.insert(c) {
+                    stack.push(c);
+                }
+            }
+        }
+    }
+    Some(procs)
+}
+
+/// Whether the pane described by `procs` runs `sess`'s agent. Claude
+/// sessions: a process argument contains the session's id
+/// (`claude --resume <id>`, `claude --session-id <id>`,
+/// `orchestra claude-open <id>`), or a process runs `claude attach <a>`
+/// with `a` at least 8 characters and a prefix of the id. pi and Codex
+/// sessions: the pane's working directory is the session's directory.
+pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
+    match sess.backend {
+        Backend::Claude => {
+            let ids: Vec<&str> = sess
+                .external_id
+                .as_deref()
+                .into_iter()
+                .chain(std::iter::once(sess.id.as_str()))
+                .collect();
+            let by_arg = procs
+                .argv
+                .iter()
+                .flatten()
+                .any(|a| ids.iter().any(|id| a.contains(id)));
+            let by_attach = procs.argv.iter().any(|argv| {
+                argv.windows(2).any(|w| {
+                    w[0] == "attach"
+                        && w[1].len() >= 8
+                        && ids.iter().any(|id| id.starts_with(w[1].as_str()))
+                })
+            });
+            if by_arg || by_attach {
+                return Ok(());
+            }
+            let want = sess.external_id.as_deref().unwrap_or(&sess.id);
+            let found = procs
+                .argv
+                .iter()
+                .find(|argv| argv.iter().any(|a| a.ends_with("claude")))
+                .map(|argv| argv.join(" ").chars().take(80).collect::<String>())
+                .unwrap_or_else(|| "no Claude process".into());
+            Err(format!(
+                "tmux session {} runs {}, not the Claude session of '{}' ({})",
+                sess.name,
+                found,
+                sess.display_title(),
+                want
+            ))
+        }
+        _ => {
+            let want = Path::new(&sess.worktree_path);
+            let same = procs.cwd.as_deref().is_some_and(|cwd| {
+                match (cwd.canonicalize(), want.canonicalize()) {
+                    (Ok(a), Ok(b)) => a == b,
+                    _ => cwd == want,
+                }
+            });
+            if same {
+                return Ok(());
+            }
+            let cwd_display = procs
+                .cwd
+                .as_ref()
+                .map(|c| c.display().to_string())
+                .unwrap_or_else(|| "an unknown directory".into());
+            Err(format!(
+                "tmux session {} runs in {}, not in the directory of '{}' ({})",
+                sess.name,
+                cwd_display,
+                sess.display_title(),
+                sess.worktree_path
+            ))
+        }
+    }
 }
 
 /// Whether an input box's `text` holds every one of `pending`, ignoring
@@ -833,6 +986,97 @@ mod tests {
     const SENT: &str = "❯ what are these templates?\n\n⏺ Working…\n──────────────────────────────\n❯ \n──────────────────────────────\n  ⏵⏵ auto mode on\n";
     const STUCK: &str = "⏺ done\n──────────────────────────────\n❯ what are these templates?\n──────────────────────────────\n  ⏵⏵ auto mode on\n";
     const WRAPPED: &str = "──────────────────────────────\n❯ drop doc, keep approve\n  and feedback please\n──────────────────────────────\n";
+
+    fn claude_sess() -> Session {
+        let mut s = Session::new(
+            "lead-personal-site".into(),
+            "build the personal site".into(),
+            "/tmp".into(),
+            Backend::Claude,
+        );
+        s.title = Some("Personal Site".into());
+        s
+    }
+
+    fn procs(argv: &[&[&str]]) -> PaneProcs {
+        PaneProcs {
+            cwd: None,
+            argv: argv
+                .iter()
+                .map(|a| a.iter().map(|s| s.to_string()).collect())
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn pane_runs_claude_by_resume_id() {
+        let s = claude_sess();
+        let p = procs(&[
+            &["bash", "-c", "claude --resume"],
+            &["claude", "--resume", &s.id, "--model", "opus"],
+        ]);
+        assert_eq!(pane_runs(&s, &p), Ok(()));
+    }
+
+    #[test]
+    fn pane_runs_claude_by_external_id() {
+        let mut s = claude_sess();
+        s.external_id = Some("ext-1234-5678".into());
+        let p = procs(&[&["claude", "--resume", "ext-1234-5678"]]);
+        assert_eq!(pane_runs(&s, &p), Ok(()));
+    }
+
+    #[test]
+    fn pane_runs_claude_by_attach_prefix() {
+        let s = claude_sess();
+        let p = procs(&[&["claude", "attach", &s.id[..8]]]);
+        assert_eq!(pane_runs(&s, &p), Ok(()));
+    }
+
+    #[test]
+    fn pane_runs_refuses_short_attach_prefix() {
+        let s = claude_sess();
+        let p = procs(&[&["claude", "attach", &s.id[..4]]]);
+        assert!(pane_runs(&s, &p).is_err());
+    }
+
+    #[test]
+    fn pane_runs_refuses_another_claude_session() {
+        let s = claude_sess();
+        let p = procs(&[&["claude", "--resume", "76569aae-ad9e-47fd-af04-119508e6c427"]]);
+        let e = pane_runs(&s, &p).unwrap_err();
+        assert!(
+            e.contains("tmux session lead-personal-site runs claude --resume 76569aae"),
+            "{e}"
+        );
+        assert!(e.contains(&s.display_title()), "{e}");
+    }
+
+    #[test]
+    fn pane_runs_refuses_no_claude() {
+        let s = claude_sess();
+        let e = pane_runs(&s, &procs(&[&["bash"]])).unwrap_err();
+        assert!(e.contains("no Claude process"), "{e}");
+    }
+
+    #[test]
+    fn pane_runs_pi_by_cwd() {
+        let tmp = std::env::temp_dir();
+        let s = Session::new(
+            "pi-1".into(),
+            "p".into(),
+            tmp.to_string_lossy().into_owned(),
+            Backend::Pi,
+        );
+        let mut p = PaneProcs {
+            cwd: Some(tmp.clone()),
+            argv: vec![],
+        };
+        assert_eq!(pane_runs(&s, &p), Ok(()));
+        p.cwd = Some("/".into());
+        let e = pane_runs(&s, &p).unwrap_err();
+        assert!(e.contains("runs in /"), "{e}");
+    }
 
     #[test]
     fn typed_text_ignores_dim_suggestions() {
