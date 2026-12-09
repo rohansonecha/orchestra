@@ -1068,6 +1068,13 @@ pub fn read_pi(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
 /// The latest assistant text in a transcript, reading only its tail, for
 /// the one-line summary in the session list.
 pub fn last_assistant_text(backend: Backend, path: &Path) -> Option<String> {
+    last_assistant_text_at(backend, path).map(|(t, _)| t)
+}
+
+/// [`last_assistant_text`] with the time its line was written (Unix
+/// seconds), from the line's top-level RFC 3339 `"timestamp"`; `None` when
+/// the line has none.
+pub fn last_assistant_text_at(backend: Backend, path: &Path) -> Option<(String, Option<u64>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
@@ -1126,7 +1133,12 @@ pub fn last_assistant_text(backend: Backend, path: &Path) -> Option<String> {
                 .map(str::trim)
                 .find(|l| !l.is_empty() && !l.starts_with("```"))
                 .unwrap_or("");
-            return Some(strip_markdown_line(line));
+            let at = v
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+                .map(|d| d.timestamp().max(0) as u64);
+            return Some((strip_markdown_line(line), at));
         }
     }
     None
@@ -2150,6 +2162,27 @@ mod tests {
             .contains("[called shell] ls"));
         let back = read_codex(&file, 0).unwrap();
         assert_eq!(back.len(), 3);
+    }
+
+    #[test]
+    fn last_assistant_text_at_reads_the_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        write_jsonl(
+            &cc,
+            &[
+                json!({"type":"assistant","timestamp":"2026-12-09T02:14:47.307Z","message":{"content":[{"type":"text","text":"old"}]}}),
+                json!({"type":"assistant","timestamp":"2026-12-09T20:35:00.000Z","message":{"content":[{"type":"text","text":"new"}]}}),
+                json!({"type":"user","timestamp":"2026-12-09T20:36:00.000Z","message":{"content":"thanks"}}),
+            ],
+        );
+        let want = chrono::DateTime::parse_from_rfc3339("2026-12-09T20:35:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        assert_eq!(
+            last_assistant_text_at(Backend::Claude, &cc),
+            Some(("new".into(), Some(want)))
+        );
     }
 
     #[test]

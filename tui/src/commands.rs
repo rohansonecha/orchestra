@@ -149,6 +149,37 @@ pub fn wait_until_ready(name: &str) {
     }
 }
 
+/// Resume `sess` if its tmux session is gone and wait until its agent can
+/// take input. Errors when the agent could not start or exited right away
+/// (its tmux session is then killed, so the next try resumes it afresh).
+pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
+    if crate::session::tmux_alive(&sess.name) {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    if let Err(e) = crate::session::resume(sess) {
+        return Err(format!("could not resume {}: {e}", sess.name));
+    }
+    // An agent that exits within 5 s leaves the wrapper's "Press Enter"
+    // prompt; typing there would restart it and drop the text.
+    wait_until_ready(&sess.name);
+    std::thread::sleep(std::time::Duration::from_secs(6).saturating_sub(started.elapsed()));
+    let mut screen = capture(&sess.name);
+    if screen.is_none() {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        screen = capture(&sess.name);
+    }
+    let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
+    if exited || !crate::session::tmux_alive(&sess.name) {
+        // Stopped again, so the next try resumes it afresh.
+        let _ = Command::new("tmux")
+            .args(["kill-session", "-t", &sess.name])
+            .status();
+        return Err(format!("resume failed: agent exited ({})", sess.name));
+    }
+    Ok(())
+}
+
 /// The text of the agent's input box, when the screen has one: the lines
 /// between the last two horizontal rules. Claude Code draws its box between
 /// two rules; pi's top rule may carry a label, e.g. `── ⠏ Working ───`.
