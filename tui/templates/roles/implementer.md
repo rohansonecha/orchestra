@@ -8,6 +8,18 @@
   (for Rust: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`). Do not skip a finding because main already has it; if main
   fails, report blocked.
+- Test orchestra itself against a temporary HOME
+  (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
+  TUIs and test `orchestra` commands both. Use the real one only when the
+  test needs real sessions.
+- Clean up every task, session and project you create to test something as
+  soon as its test is done:
+  - task: `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
+    (Done stops its sessions);
+  - a session outside a task: `tmux kill-session -t <name>`;
+  - project: `orchestra project delete <name>`.
+  Moving your own test task to Done is the one `orchestra task move` you may run.
+  List what you created and what you removed in your report.
 - Commit as the brief's "Commit" section says.
 - Report only through the status line (line 1) of your brief:
   - starting: `> status: in_progress; waiting_for: none; round: <n>`
@@ -29,5 +41,5 @@
   the plan for the later phases.
 - You may get a new brief later in the same conversation (a new review
   round): read the named file again in full; it has changed.
-- Never run `orchestra task move`, `orchestra task approve` or
-  `orchestra task worker`.
+- Never run `orchestra task approve` or `orchestra task worker`, nor
+  `orchestra task move` except to move your own test task to Done.

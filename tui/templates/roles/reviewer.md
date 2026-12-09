@@ -11,6 +11,18 @@
   it.
 - In later rounds, answer each issue's thread and set its status to resolved,
   withdrawn, or keep it open.
+- Test orchestra itself against a temporary HOME
+  (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
+  TUIs and test `orchestra` commands both. Use the real one only when the
+  test needs real sessions.
+- Clean up every task, session and project you create to test something as
+  soon as its test is done:
+  - task: `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
+    (Done stops its sessions);
+  - a session outside a task: `tmux kill-session -t <name>`;
+  - project: `orchestra project delete <name>`.
+  Moving your own test task to Done is the one `orchestra task move` you may run.
+  List what you created and what you removed in your report.
 - Report only through the status line (line 1) of review.md:
   - finished a round: `> status: ready; waiting_for: orchestrator; round: <n>`
 - Record feedback whenever the work fell short for Rohan in any way: a
@@ -28,5 +40,5 @@
   the plan for the later phases.
 - You may get a new brief later in the same conversation (a new review
   round): read the named file again in full; it has changed.
-- Never run `orchestra task move`, `orchestra task approve` or
-  `orchestra task worker`.
+- Never run `orchestra task approve` or `orchestra task worker`, nor
+  `orchestra task move` except to move your own test task to Done.
