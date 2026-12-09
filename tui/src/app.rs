@@ -5439,7 +5439,7 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         .take(3)
         .collect();
     if tail.iter().any(|l| {
-        l.contains("Esc to cancel")
+        l.to_lowercase().contains("esc to cancel")
             || l.contains("Enter to select")
             || l.contains("Do you want to proceed?")
     }) {
@@ -7426,6 +7426,24 @@ mod tests {
 #[cfg(test)]
 mod pane_state_tests {
     use super::{classify_pane, PaneState};
+
+    #[test]
+    fn permission_prompt_with_lowercase_hint_is_waiting() {
+        let pane = "  Calling Claude Artifacts… (ctrl+o to expand)
+
+────────────────────────────────────────────────────────────────────────────────
+ Tool use
+ Claude Artifacts — Delete this artifact Tool: (MCP)
+ slug: \"42e3c8af-4093-4fbd-8510-1a24777b487e\"
+
+ Do you want to proceed?
+ ❯ No
+   Yes
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+";
+        assert_eq!(classify_pane(pane), PaneState::Waiting);
+    }
 
     #[test]
     fn question_menu_at_bottom_is_waiting() {

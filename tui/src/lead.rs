@@ -265,28 +265,33 @@ pub fn reply_owed_since(task_id: &str) -> Option<u64> {
 /// `unanswered_text`.
 const QUOTE_CHARS: usize = 1500;
 
+/// `secs` since the epoch as `2026-12-09 20:35 UTC`; empty when out of range.
+pub fn utc_time(secs: u64) -> String {
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_default()
+}
+
 /// What the lead is told when a task's orchestrator went quiet after a
-/// relayed tell without `orchestra project notify`: its last message, on
-/// one line (a newline typed into a session would send it early).
+/// relayed tell without `orchestra project notify`. `last` is its last
+/// message, only when written after the tell; an older one is never quoted.
+/// On one line: a newline typed into a session would send it early.
 pub fn unanswered_text(
     title: &str,
     task_id: &str,
     phase_label: &str,
-    asking: bool,
-    last: Option<&str>,
+    told_at: u64,
+    state: &str,
+    last: Option<(&str, u64)>,
 ) -> String {
-    let state = if asking {
-        "is waiting for an answer in its session"
-    } else {
-        "stopped working"
-    };
     let head = format!(
-        "[orchestra] {title} ({}, {phase_label}) {state} without answering your \
-         message with orchestra project notify.",
-        short(task_id)
+        "[orchestra] {title} ({}, {phase_label}) did not answer your message (sent {}) \
+         with orchestra project notify; its session is {state}.",
+        short(task_id),
+        utc_time(told_at)
     );
-    let Some(last) = last else {
-        return format!("{head} It has no last message to quote.");
+    let Some((last, at)) = last else {
+        return format!("{head} It has written nothing since.");
     };
     let flat = last.split_whitespace().collect::<Vec<_>>().join(" ");
     let quote: String = if flat.chars().count() > QUOTE_CHARS {
@@ -295,7 +300,7 @@ pub fn unanswered_text(
     } else {
         flat
     };
-    format!("{head} Its last message: \"{quote}\"")
+    format!("{head} Its last message ({}): \"{quote}\"", utc_time(at))
 }
 
 /// What the lead is told when a task of its project reaches the last phase.
@@ -789,12 +794,13 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .orchestrator_of(&t.id)
                 .and_then(|id| spawn::find_session(&id))
                 .ok_or("the task has no orchestrator session")?;
-            if !session::tmux_alive(&orch.name) {
-                session::resume(&mut orch)?;
-            }
-            commands::send_to_session(&orch.name, &relay_text(via.as_deref(), &text))?;
+            commands::resume_ready(&mut orch).map_err(|e| format!("Not told: {e}"))?;
+            let sent_at = session::unix_now();
+            let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
+            commands::send_to_session_as(&orch, &relay_text(via.as_deref(), &text), &state)
+                .map_err(|e| format!("Not told: {e}"))?;
             if via.is_some() {
-                set_reply_owed(&t.id, session::unix_now());
+                set_reply_owed(&t.id, sent_at);
             }
             println!("Told the orchestrator of \"{}\".", orch.display_title());
         }
@@ -928,24 +934,40 @@ mod tests {
 
     #[test]
     fn unanswered_quotes_the_last_message_on_one_line() {
+        let told = 1796848494;
         let t = unanswered_text(
             "TPUs",
             "0123456789",
             "Investigate",
-            false,
-            Some("a\n\nb  c"),
+            told,
+            "idle",
+            Some(("a\n\nb  c", told + 30)),
         );
         assert_eq!(
             t,
-            "[orchestra] TPUs (01234567, Investigate) stopped working without answering \
-             your message with orchestra project notify. Its last message: \"a b c\""
+            format!(
+                "[orchestra] TPUs (01234567, Investigate) did not answer your message \
+                 (sent {}) with orchestra project notify; its session is idle. Its last \
+                 message ({}): \"a b c\"",
+                utc_time(told),
+                utc_time(told + 30)
+            )
         );
-        let asking = unanswered_text("T", "0123456789", "Plan", true, None);
-        assert!(asking.contains("is waiting for an answer in its session"));
-        assert!(asking.ends_with("It has no last message to quote."));
-        let long = unanswered_text("T", "0123456789", "Plan", false, Some(&"x".repeat(2000)));
+        let none = unanswered_text("T", "0123456789", "Plan", told, "stopped", None);
+        assert!(none.ends_with("its session is stopped. It has written nothing since."));
+        assert!(!none.contains("last message"));
+        let long_text = "x".repeat(2000);
+        let long = unanswered_text(
+            "T",
+            "0123456789",
+            "Plan",
+            told,
+            "idle",
+            Some((&long_text, told + 1)),
+        );
         assert!(long.ends_with("…\""));
         assert!(!long.contains(&"x".repeat(QUOTE_CHARS + 1)));
+        assert_eq!(utc_time(0), "1970-01-01 00:00 UTC");
     }
 
     #[test]

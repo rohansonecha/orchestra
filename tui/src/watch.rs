@@ -11,7 +11,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::{pane_state, PaneState};
 use crate::commands;
@@ -307,8 +307,8 @@ enum Owed {
 }
 
 /// What to do about a reply owed since `told_at` by an orchestrator in
-/// state `agent`: wait while it works, forward its last message once it
-/// is idle, asking or stopped.
+/// state `agent`: wait while it works; forward once it is idle, asking or
+/// stopped: its reply if written after the tell, else that none came.
 fn owed(told_at: u64, now: u64, agent: Agent) -> Owed {
     let age = now.saturating_sub(told_at);
     if age > OWED_MAX_SECS {
@@ -321,6 +321,25 @@ fn owed(told_at: u64, now: u64, agent: Agent) -> Owed {
         Agent::Working => Owed::Wait,
         Agent::Missing => Owed::Drop,
         Agent::Idle | Agent::Asking | Agent::Stopped => Owed::Forward,
+    }
+}
+
+/// How the forwarded note names the state of the task orchestrator's session.
+fn state_words(a: Agent) -> &'static str {
+    match a {
+        Agent::Idle => "idle (its turn ended)",
+        Agent::Asking => "waiting on a question or permission prompt; open it to answer",
+        Agent::Stopped => "stopped",
+        Agent::Working => "working",
+        Agent::Missing => "missing",
+    }
+}
+
+/// The last message, only when it carries a time no earlier than the tell.
+fn reply_since(last: Option<(String, Option<u64>)>, told_at: u64) -> Option<(String, u64)> {
+    match last {
+        Some((t, Some(at))) if at >= told_at => Some((t, at)),
+        _ => None,
     }
 }
 
@@ -359,13 +378,15 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
         let last = orch
             .as_ref()
             .and_then(|s| Some((s.backend, switch::native_transcript(s)?)))
-            .and_then(|(b, p)| history::last_assistant_text(b, &p));
+            .and_then(|(b, p)| history::last_assistant_text_at(b, &p));
+        let last = reply_since(last, told_at);
         let text = lead::unanswered_text(
             &lead::task_title(db, t),
             &t.id,
             phases.label(&t.phase),
-            state == Agent::Asking,
-            last.as_deref(),
+            told_at,
+            state_words(state),
+            last.as_ref().map(|(s, at)| (s.as_str(), *at)),
         );
         log(&format!("{short} owed reply forwarded to {}", lead_s.name));
         std::thread::spawn(move || {
@@ -380,31 +401,8 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
 /// delivery that fails marks its doc_waits row Retry (decide sends again
 /// after `RETRY_SECS`), or Stuck when it was Retry already.
 fn deliver(mut s: Session, pending: Vec<Pending>) {
-    if !session::tmux_alive(&s.name) {
-        let started = Instant::now();
-        if let Err(e) = session::resume(&mut s) {
-            return failed(&pending, &format!("could not resume {}: {e}", s.name));
-        }
-        // An agent that exits within 5 s leaves the wrapper's "Press Enter"
-        // prompt; typing there would restart it and drop the text.
-        commands::wait_until_ready(&s.name);
-        std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
-        let mut screen = commands::capture(&s.name);
-        if screen.is_none() {
-            std::thread::sleep(Duration::from_secs(1));
-            screen = commands::capture(&s.name);
-        }
-        let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
-        if exited || !session::tmux_alive(&s.name) {
-            // Stopped again, so the next try resumes it afresh.
-            let _ = std::process::Command::new("tmux")
-                .args(["kill-session", "-t", &s.name])
-                .status();
-            return failed(
-                &pending,
-                &format!("resume failed: agent exited ({})", s.name),
-            );
-        }
+    if let Err(e) = commands::resume_ready(&mut s) {
+        return failed(&pending, &e);
     }
     for p in pending {
         match commands::send_to_session(&s.name, &p.text) {
@@ -482,6 +480,18 @@ fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_reply_after_the_tell_is_quoted() {
+        assert_eq!(reply_since(Some(("old".into(), Some(100))), 200), None);
+        assert_eq!(
+            reply_since(Some(("new".into(), Some(200))), 200),
+            Some(("new".into(), 200))
+        );
+        assert_eq!(reply_since(Some(("x".into(), None)), 200), None);
+        assert_eq!(reply_since(None, 200), None);
+        assert!(state_words(Agent::Asking).contains("permission prompt"));
+    }
 
     #[test]
     fn owed_reply_waits_for_a_quiet_orchestrator() {
