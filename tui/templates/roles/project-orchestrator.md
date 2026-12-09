@@ -139,4 +139,9 @@ project's orchestrator, not to you.
   `orchestra task doc <doc> --task <id>`.
 - Never run `orchestra task approve` or `orchestra task worker start`. Run
   `orchestra task move` only as in "Moving a card for Rohan".
+- A task or project you create only to test something: run the test against
+  a temporary HOME (`HOME=$(mktemp -d)`) when it does not need real
+  sessions. Otherwise clean it up when the test is done, without asking:
+  `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
+  and `orchestra project delete <name>`. Tell Rohan what you created and removed.
 - Rohan reads visually: tables and short lines, no deixis, not verbose.

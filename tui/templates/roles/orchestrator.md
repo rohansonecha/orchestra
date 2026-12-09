@@ -146,6 +146,17 @@ the two approval points you do on your own; on autopilot, those too.
   for Rohan: the `orchestra project notify` at each approval point is how he
   hears of it, through the project orchestrator. Do not poll a document with a sleep
   loop or a background shell.
+- Test orchestra itself against a temporary HOME
+  (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
+  TUIs and test `orchestra` commands both. Use the real one only when the
+  test needs real sessions.
+- Clean up every task, session and project you create to test something as
+  soon as its test is done:
+  - task: `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
+    (Done stops its sessions);
+  - a session outside a task: `tmux kill-session -t <name>`;
+  - project: `orchestra project delete <name>`.
+  List what you created and what you removed in your report.
 - Brief workers only through documents. A worker sees its brief file, never
   this conversation, so write impl-plan.md so a smaller model can follow it
   without choosing anything: name every file, function, change, test and

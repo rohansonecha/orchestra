@@ -509,9 +509,6 @@ fn restore_terminal() {
     .ok();
 }
 
-/// Pull latest code and rebuild the TUI binary. tmux sessions are
-/// independent processes — they survive the upgrade. The user just
-/// needs to restart the TUI after upgrading.
 /// Re-point the `orchestra` symlink on PATH at the freshly built binary.
 /// Installs from before the binary was renamed link to
 /// target/release/orchestra-tui, which a rebuild no longer updates.
@@ -520,6 +517,9 @@ const RELINK: &str = "for L in \"${ORCHESTRA_BIN_DIR:-/nonexistent}/orchestra\" 
     if [ -L \"$L\" ]; then ln -sf \"$PWD/target/release/orchestra\" \"$L\" 2>/dev/null \
     || sudo -n ln -sf \"$PWD/target/release/orchestra\" \"$L\"; fi; done; true";
 
+/// Pull latest code and rebuild the binary, then restart `orchestra serve`
+/// and `orchestra watch` if they run in tmux. Agent sessions are separate
+/// tmux sessions and survive; the user restarts the TUI.
 fn upgrade() -> anyhow::Result<()> {
     println!("Upgrading orchestra...");
 
@@ -537,9 +537,44 @@ fn upgrade() -> anyhow::Result<()> {
     }
 
     println!("\nOrchestra upgraded successfully.");
+    for name in restart_background_services() {
+        println!("Restarted {name} on the new build.");
+    }
     println!("Your sessions are preserved in tmux — they are unaffected.");
     println!("Run 'orchestra' to start the TUI with the new version.");
     Ok(())
+}
+
+/// tmux sessions that run orchestra's background processes. `upgrade`
+/// restarts them so they stop running the old build.
+const BACKGROUND_SERVICES: [&str; 2] = ["orchestra-serve", "orchestra-watch"];
+
+/// Restart each background service that runs in tmux, with the command its
+/// pane was started with (`respawn-pane -k` without a command reuses it).
+/// Returns the sessions it restarted.
+fn restart_background_services() -> Vec<&'static str> {
+    BACKGROUND_SERVICES
+        .into_iter()
+        .filter(|name| {
+            let target = format!("={name}");
+            let running = Command::new("tmux")
+                .args(["has-session", "-t", &target])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !running {
+                return false;
+            }
+            let ok = Command::new("tmux")
+                .args(["respawn-pane", "-k", "-t", &format!("{target}:")])
+                .status()
+                .is_ok_and(|s| s.success());
+            if !ok {
+                eprintln!("Could not restart {name}; restart it by hand.");
+            }
+            ok
+        })
+        .collect()
 }
 
 #[cfg(test)]
