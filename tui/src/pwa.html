@@ -125,7 +125,8 @@
   }
   .send-btn:disabled { opacity: 0.45; }
   .toast {
-    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 68px);
+    position: fixed; left: 50%;
+    top: calc(var(--app-top, 0px) + var(--app-h, 100dvh) - 68px - env(safe-area-inset-bottom));
     transform: translateX(-50%); background: var(--text); color: var(--bg);
     padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 500;
     z-index: 30; max-width: 90vw; text-align: center; pointer-events: none;
