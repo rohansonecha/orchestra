@@ -513,12 +513,27 @@ fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
     if !valid_task_id(task_id) {
         return json_err(404, "task not found");
     }
-    let db = Db::open_default();
+    api_doc_in(
+        &Db::open_default(),
+        &crate::paths::task_dir(task_id),
+        task_id,
+        spec,
+    )
+}
+
+/// `api_doc` once the key and id are checked: the task `task_id` from `db`
+/// and its document `spec` in `dir`.
+fn api_doc_in(
+    db: &Db,
+    dir: &Path,
+    task_id: &str,
+    spec: &docs::DocSpec,
+) -> (u16, &'static str, Vec<u8>) {
     let tasks = db.load_tasks();
     let Some(task) = tasks.get(task_id) else {
         return json_err(404, "task not found");
     };
-    let Some((status, body)) = read_doc(&crate::paths::task_dir(task_id), spec) else {
+    let Some((status, body)) = read_doc(dir, spec) else {
         return json_err(404, &format!("{} is not written yet", spec.file));
     };
     json_ok(json!({
@@ -526,7 +541,7 @@ fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
         "key": spec.key,
         "file": spec.file,
         "label": spec.tab_label(&db.phases()),
-        "title": lead::task_title(&db, task),
+        "title": lead::task_title(db, task),
         "status": status_json(status.as_ref()),
         "body": body,
     }))
@@ -773,6 +788,29 @@ mod tests {
         for bad in ["", "..", "a/b", "a b", "a.b"] {
             assert!(!valid_task_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn api_doc_serves_a_known_tasks_plan() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("s1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plan.md"),
+            "> status: ready; waiting_for: rohan; round: 1\n# Plan: T\n",
+        )
+        .unwrap();
+        let plan = docs::spec("plan").unwrap();
+        let (code, _, body) = api_doc_in(&db, dir.path(), &t.id, plan);
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["key"], json!("plan"));
+        assert_eq!(v["status"]["waiting_for"], json!("rohan"));
+        assert!(v["body"].as_str().unwrap().starts_with("# Plan: T"), "{v}");
+        assert!(!v["title"].as_str().unwrap().is_empty(), "{v}");
+        assert_eq!(api_doc_in(&db, dir.path(), "no-such-task", plan).0, 404);
     }
 
     #[test]

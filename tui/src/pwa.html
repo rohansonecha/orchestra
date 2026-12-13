@@ -303,7 +303,21 @@ function renderMd(md) {
     t = t.replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
     return linkDocs(t);
   };
-  const cells = (tr) => tr.replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim());
+  // Split a table row on its pipes, except `\|` and pipes inside code spans.
+  const cells = (tr) => {
+    const row = tr.replace(/^\|/, '').replace(/\|$/, '');
+    const out = [];
+    let cur = '', inTick = false;
+    for (let i = 0; i < row.length; i++) {
+      const ch = row[i];
+      if (ch === '\\' && row[i + 1] === '|') { cur += '|'; i++; continue; }
+      if (ch === '`') inTick = !inTick;
+      if (ch === '|' && !inTick) { out.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    out.push(cur.trim());
+    return out;
+  };
   const closeList = () => { if (list) { html += `</${list}>`; list = null; } };
   const closeTable = () => {
     if (!table) return;
@@ -545,7 +559,9 @@ document.getElementById('backBtn').onclick = () => {
   fetchBoard();
 };
 
+let docSeq = 0;
 async function openDoc(task, key) {
+  const seq = ++docSeq;
   state.docOpen = { task, key };
   document.getElementById('docView').classList.add('open');
   document.getElementById('docTitle').textContent = key;
@@ -558,11 +574,12 @@ async function openDoc(task, key) {
     d = await r.json();
     if (!r.ok) throw new Error(d.error || r.statusText);
   } catch (e) {
+    if (seq !== docSeq) return;
     body.innerHTML = `<div class="empty">${esc(e.message || 'Could not load the document')}</div>`;
     return;
   }
   // Another document was opened (or the view closed) while this one loaded.
-  if (!state.docOpen || state.docOpen.task !== task || state.docOpen.key !== key) return;
+  if (seq !== docSeq) return;
   document.getElementById('docTitle').textContent = `${d.label} · ${d.title}`;
   const st = d.status;
   document.getElementById('docStatus').textContent = st
@@ -573,6 +590,7 @@ async function openDoc(task, key) {
 }
 
 function closeDoc() {
+  docSeq++;
   state.docOpen = null;
   document.getElementById('docView').classList.remove('open');
 }
