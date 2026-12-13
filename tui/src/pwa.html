@@ -127,7 +127,7 @@
   .toast {
     position: fixed; left: 50%;
     top: calc(var(--app-top, 0px) + var(--app-h, 100dvh) - 68px - env(safe-area-inset-bottom));
-    transform: translateX(-50%); background: var(--text); color: var(--bg);
+    transform: translate(-50%, -100%); background: var(--text); color: var(--bg);
     padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 500;
     z-index: 30; max-width: 90vw; text-align: center; pointer-events: none;
     opacity: 0; transition: opacity 0.2s;
@@ -633,7 +633,7 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     // the pan so the header and composer stay on screen.
     const top = Math.round(vv.offsetTop);
     if (top !== lastTop) { lastTop = top; root.style.setProperty('--app-top', top + 'px'); }
-    root.classList.toggle('kb', vv.height < window.innerHeight - 100);
+    root.classList.toggle('kb', vv.height < root.clientHeight - 100);
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
