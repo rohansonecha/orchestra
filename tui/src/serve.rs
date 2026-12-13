@@ -899,4 +899,15 @@ mod tests {
         assert_eq!(st2, 200);
         assert!(serde_json::from_slice::<Value>(&mbody).is_ok());
     }
+
+    #[test]
+    fn pwa_keeps_composer_above_ios_keyboard() {
+        let (_, _, body) = route("GET", "/", b"");
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains("visualViewport"));
+        assert!(html.contains("var(--app-h, 100dvh)"));
+        assert!(html.contains("interactive-widget=resizes-content"));
+        assert!(html.contains("--app-top"));
+        assert!(!html.contains("scrollIntoView"));
+    }
 }

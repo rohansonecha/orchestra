@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Orchestra">
@@ -30,8 +30,12 @@
     margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
     font-size: 15px; line-height: 1.45; overflow: hidden;
+    overscroll-behavior: none;
   }
-  #app { display: flex; flex-direction: column; height: 100dvh; }
+  #app {
+    position: fixed; top: var(--app-top, 0px); left: 0; right: 0;
+    display: flex; flex-direction: column; height: var(--app-h, 100dvh);
+  }
   header {
     padding: calc(env(safe-area-inset-top) + 10px) 14px 8px;
     background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
@@ -50,7 +54,7 @@
   }
   .pill.active { background: var(--text); color: var(--bg); border-color: var(--text); }
   .phase-tabs {
-    display: flex; gap: 4px; overflow-x: auto; padding: 8px 12px 6px;
+    position: relative; display: flex; gap: 4px; overflow-x: auto; padding: 8px 12px 6px;
     background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
     scrollbar-width: none;
   }
@@ -107,9 +111,11 @@
     padding: 8px 12px calc(env(safe-area-inset-bottom) + 10px);
     background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0;
   }
+  /* Keyboard open: iOS keeps the home-indicator inset, which would leave a gap. */
+  .kb .composer { padding-bottom: 10px; }
   .composer textarea {
     flex: 1; resize: none; border: 1px solid var(--border); border-radius: 18px;
-    padding: 9px 14px; font: inherit; font-size: 15px; background: var(--bg); color: var(--text);
+    padding: 9px 14px; font: inherit; font-size: 16px; background: var(--bg); color: var(--text);
     max-height: 110px; outline: none; line-height: 1.35;
   }
   .composer textarea:focus { border-color: var(--accent); }
@@ -119,8 +125,9 @@
   }
   .send-btn:disabled { opacity: 0.45; }
   .toast {
-    position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 68px);
-    transform: translateX(-50%); background: var(--text); color: var(--bg);
+    position: fixed; left: 50%;
+    top: calc(var(--app-top, 0px) + var(--app-h, 100dvh) - 68px - env(safe-area-inset-bottom));
+    transform: translate(-50%, -100%); background: var(--text); color: var(--bg);
     padding: 7px 14px; border-radius: 999px; font-size: 13px; font-weight: 500;
     z-index: 30; max-width: 90vw; text-align: center; pointer-events: none;
     opacity: 0; transition: opacity 0.2s;
@@ -129,8 +136,8 @@
 
   /* Chat / Detail View */
   #detail {
-    position: fixed; inset: 0; background: var(--bg); z-index: 20;
-    display: none; flex-direction: column; height: 100dvh;
+    position: fixed; top: var(--app-top, 0px); left: 0; right: 0; background: var(--bg); z-index: 20;
+    display: none; flex-direction: column; height: var(--app-h, 100dvh);
   }
   #detail.open { display: flex; }
   .detail-head {
@@ -266,6 +273,15 @@ let state = {
   projects: ['default'], tasks: [], leads: [], needsRohan: [], needsRohanDoc: {}, docOpen: null, project: null, phase: 'plan', openId: null,
   showHidden: false, taskMode: false,
 };
+
+// Rewrite an element only when its markup changed, so the 2.5 s poll does not
+// churn the layout while the iPhone keyboard is open.
+function setHtml(el, html) {
+  if (el._html === html) return false;
+  el._html = html;
+  el.innerHTML = html;
+  return true;
+}
 
 // The tabs shown: Orchestrate, then every phase not hidden (all when shown).
 function visibleTabs() {
@@ -404,9 +420,9 @@ function filteredTasks(phase) {
 function renderBoard() {
   const pp = document.getElementById('projectPills');
   const allPills = [{ id: null, label: 'All' }, ...state.projects.map(p => ({ id: p, label: p }))];
-  pp.innerHTML = allPills.map(p =>
+  setHtml(pp, allPills.map(p =>
     `<button class="pill ${state.project === p.id ? 'active' : ''}" data-proj="${p.id === null ? '' : esc(p.id)}">${esc(p.label)}</button>`
-  ).join('');
+  ).join(''));
   pp.querySelectorAll('button').forEach(b => b.onclick = () => {
     state.project = b.dataset.proj || null;
     renderBoard();
@@ -414,12 +430,12 @@ function renderBoard() {
 
   const pt = document.getElementById('phaseTabs');
   const arrow = state.showHidden ? '◂' : '▸';
-  pt.innerHTML = visibleTabs().map(p => {
+  setHtml(pt, visibleTabs().map(p => {
     const n = filteredTasks(p.id).length;
     return `<button class="phase-tab ${state.phase === p.id ? 'active' : ''}" data-phase="${p.id}">${esc(p.label)}<span class="cnt">${n}</span></button>`;
   }).join('') + PHASES.filter(p => p.hidden).map(p =>
     `<button class="phase-tab hidden-chip ${state.showHidden ? 'shown' : ''}" data-chip="1">${esc(p.label)} ${filteredTasks(p.id).length} ${arrow}</button>`
-  ).join('');
+  ).join(''));
   pt.querySelectorAll('button').forEach(b => b.onclick = () => {
     if (b.dataset.chip) {
       state.showHidden = !state.showHidden;
@@ -431,19 +447,25 @@ function renderBoard() {
     renderBoard();
   });
   const activeTab = pt.querySelector('.phase-tab.active');
-  if (activeTab) activeTab.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  if (activeTab) {
+    // Horizontal only: the browser's scroll-into-view call would also scroll
+    // the window and fight Safari's keyboard pan (flicker on iPhone).
+    const l = activeTab.offsetLeft, r = l + activeTab.offsetWidth;
+    if (l < pt.scrollLeft) pt.scrollLeft = l;
+    else if (r > pt.scrollLeft + pt.clientWidth) pt.scrollLeft = r - pt.clientWidth;
+  }
 
   const list = document.getElementById('cardList');
   const cards = filteredTasks(state.phase);
   if (!cards.length) {
-    list.innerHTML = state.phase === ORCHESTRATE.id
+    setHtml(list, state.phase === ORCHESTRATE.id
       ? `<div class="empty">No project orchestrator yet.<br>Type below; the classifier picks the project's orchestrator.</div>`
-      : `<div class="empty">No items in ${esc((PHASES.find(p => p.id === state.phase) || {label: state.phase}).label)}.<br>Type below to start one.</div>`;
+      : `<div class="empty">No items in ${esc((PHASES.find(p => p.id === state.phase) || {label: state.phase}).label)}.<br>Type below to start one.</div>`);
     return;
   }
   const idx = PHASES.findIndex(p => p.id === state.phase);
   const needs = new Set(state.needsRohan);
-  list.innerHTML = cards.map(c => c.lead ? `
+  setHtml(list, cards.map(c => c.lead ? `
     <div class="card" data-id="${esc(c.id)}">
       <div class="card-head">
         <span class="dot ${esc(c.status)}"></span>
@@ -467,7 +489,7 @@ function renderBoard() {
         </span>
       </div>
     </div>
-  `).join('');
+  `).join(''));
   list.querySelectorAll('.card').forEach(el => el.onclick = (e) => {
     if (e.target.classList.contains('mv')) return;
     openTask(el.dataset.id);
@@ -508,11 +530,13 @@ async function loadMessages(id, scrollToBottom) {
   document.getElementById('detailProject').style.display = d.lead ? 'none' : '';
 
   const phSel = document.getElementById('detailPhase');
-  phSel.innerHTML = PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join('');
+  setHtml(phSel, PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join(''));
+  phSel.value = d.phase; // setHtml may skip the write; undo a refused pick
   phSel.onchange = () => movePhase(id, phSel.value);
 
   const prSel = document.getElementById('detailProject');
-  prSel.innerHTML = state.projects.map(p => `<option value="${esc(p)}" ${p === d.project ? 'selected' : ''}>${esc(p)}</option>`).join('');
+  setHtml(prSel, state.projects.map(p => `<option value="${esc(p)}" ${p === d.project ? 'selected' : ''}>${esc(p)}</option>`).join(''));
+  prSel.value = d.project;
   prSel.onchange = async () => {
     await fetch(`api/tasks/${encodeURIComponent(id)}/project`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
@@ -549,8 +573,8 @@ async function loadMessages(id, scrollToBottom) {
     html += `<div class="queued-label">Queued · taken in at the agent's next step</div>` +
       queued.map(m => `<div class="msg-user queued">${linkDocs(esc(m.text))}</div>`).join('');
   }
-  sc.innerHTML = html || '<div class="empty">No messages yet.</div>';
-  if (nearBottom) sc.scrollTop = sc.scrollHeight;
+  const changed = setHtml(sc, html || '<div class="empty">No messages yet.</div>');
+  if (nearBottom && (changed || scrollToBottom)) sc.scrollTop = sc.scrollHeight;
 }
 
 document.getElementById('backBtn').onclick = () => {
@@ -759,6 +783,30 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     const dy = e.changedTouches[0].clientY - sy;
     if (dx > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) closeDoc();
   }, { passive: true });
+})();
+
+// iOS Safari does not shrink 100dvh for the keyboard and ignores
+// interactive-widget; size the app to the visual viewport instead and keep
+// the window unscrolled, so the composer sits right above the keyboard.
+(() => {
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const root = document.documentElement;
+  let last = 0, lastTop = 0;
+  const fit = () => {
+    const h = Math.round(vv.height);
+    if (h !== last) { last = h; root.style.setProperty('--app-h', h + 'px'); }
+    // Safari can pan the visual viewport without moving window.scrollY; follow
+    // the pan so the header and composer stay on screen.
+    const top = Math.round(vv.offsetTop);
+    if (top !== lastTop) { lastTop = top; root.style.setProperty('--app-top', top + 'px'); }
+    root.classList.toggle('kb', vv.height < root.clientHeight - 100);
+    if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
+  };
+  vv.addEventListener('resize', fit);
+  vv.addEventListener('scroll', fit);
+  window.addEventListener('focusin', () => setTimeout(fit, 50));
+  fit();
 })();
 
 fetchBoard();
