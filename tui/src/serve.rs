@@ -697,6 +697,7 @@ mod tests {
         assert!(html.contains("visualViewport"));
         assert!(html.contains("var(--app-h, 100dvh)"));
         assert!(html.contains("interactive-widget=resizes-content"));
+        assert!(html.contains("--app-top"));
         assert!(!html.contains("scrollIntoView"));
     }
 }

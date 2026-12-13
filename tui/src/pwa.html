@@ -32,7 +32,10 @@
     font-size: 15px; line-height: 1.45; overflow: hidden;
     overscroll-behavior: none;
   }
-  #app { display: flex; flex-direction: column; height: var(--app-h, 100dvh); }
+  #app {
+    position: fixed; top: var(--app-top, 0px); left: 0; right: 0;
+    display: flex; flex-direction: column; height: var(--app-h, 100dvh);
+  }
   header {
     padding: calc(env(safe-area-inset-top) + 10px) 14px 8px;
     background: var(--bg); border-bottom: 1px solid var(--border); flex-shrink: 0;
@@ -132,7 +135,7 @@
 
   /* Chat / Detail View */
   #detail {
-    position: fixed; top: 0; left: 0; right: 0; background: var(--bg); z-index: 20;
+    position: fixed; top: var(--app-top, 0px); left: 0; right: 0; background: var(--bg); z-index: 20;
     display: none; flex-direction: column; height: var(--app-h, 100dvh);
   }
   #detail.open { display: flex; }
@@ -619,10 +622,14 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   const vv = window.visualViewport;
   if (!vv) return;
   const root = document.documentElement;
-  let last = 0;
+  let last = 0, lastTop = 0;
   const fit = () => {
     const h = Math.round(vv.height);
     if (h !== last) { last = h; root.style.setProperty('--app-h', h + 'px'); }
+    // Safari can pan the visual viewport without moving window.scrollY; follow
+    // the pan so the header and composer stay on screen.
+    const top = Math.round(vv.offsetTop);
+    if (top !== lastTop) { lastTop = top; root.style.setProperty('--app-top', top + 'px'); }
     root.classList.toggle('kb', vv.height < window.innerHeight - 100);
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
   };
