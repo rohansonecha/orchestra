@@ -433,10 +433,12 @@ async function loadMessages(id, scrollToBottom) {
 
   const phSel = document.getElementById('detailPhase');
   setHtml(phSel, PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join(''));
+  phSel.value = d.phase; // setHtml may skip the write; undo a refused pick
   phSel.onchange = () => movePhase(id, phSel.value);
 
   const prSel = document.getElementById('detailProject');
   setHtml(prSel, state.projects.map(p => `<option value="${esc(p)}" ${p === d.project ? 'selected' : ''}>${esc(p)}</option>`).join(''));
+  prSel.value = d.project;
   prSel.onchange = async () => {
     await fetch(`api/tasks/${encodeURIComponent(id)}/project`, {
       method: 'POST', headers: {'Content-Type':'application/json'},
