@@ -318,7 +318,7 @@ pub fn current_doc_status(phases: &Phases, task: &TaskRecord) -> Option<DocStatu
 
 /// The document a task is on now (review.md from the reviewer's phase on,
 /// else plan.md) and the approval point that answers it.
-fn current_doc(phases: &Phases, task: &TaskRecord) -> (&'static str, &'static str) {
+pub(crate) fn current_doc(phases: &Phases, task: &TaskRecord) -> (&'static str, &'static str) {
     let at = phases.index(&task.phase);
     let review_from = phases
         .for_worker(Role::Reviewer)

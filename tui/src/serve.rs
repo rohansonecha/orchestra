@@ -7,6 +7,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
@@ -14,6 +15,7 @@ use crate::app::{pane_state, PaneState};
 use crate::classify::{self, IngestKind};
 use crate::commands;
 use crate::db::Db;
+use crate::docs;
 use crate::kanban_view::{self, PreviewKind};
 use crate::lead;
 use crate::phases::Phases;
@@ -153,6 +155,14 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
         ("POST", "/api/lead") => api_lead(body),
         ("POST", "/api/projects") => api_create_project(body),
         _ => {
+            if let Some(rest) = path.strip_prefix("/api/docs/") {
+                return match (method, rest.split_once('/')) {
+                    ("GET", Some((id_enc, key))) => {
+                        api_doc(&percent_decode(id_enc), &percent_decode(key))
+                    }
+                    _ => json_err(404, "not found"),
+                };
+            }
             if let Some(rest) = path.strip_prefix("/api/tasks/") {
                 if let Some((id_enc, action)) = rest.split_once('/') {
                     let id = percent_decode(id_enc);
@@ -223,6 +233,55 @@ fn phases_json(phases: &Phases) -> Vec<Value> {
         .collect()
 }
 
+/// A task id from a URL: letters, digits and dashes only, so it can never
+/// name a path outside `~/.orchestra/tasks/`.
+fn valid_task_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A document's status line as JSON (`null` when it has none).
+fn status_json(s: Option<&docs::DocStatus>) -> Value {
+    s.map_or(
+        Value::Null,
+        |s| json!({"state": s.state, "waiting_for": s.waiting_for, "round": s.round}),
+    )
+}
+
+/// A task document in `dir`: its parsed status line and the markdown after
+/// that line. `None` when the file does not exist.
+fn read_doc(dir: &Path, spec: &docs::DocSpec) -> Option<(Option<docs::DocStatus>, String)> {
+    let text = std::fs::read_to_string(dir.join(spec.file)).ok()?;
+    let status = docs::parse_status(&text);
+    let trimmed = text.trim_start();
+    let body = if trimmed.starts_with("> status:") {
+        trimmed
+            .split_once('\n')
+            .map(|(_, rest)| rest.trim_start_matches(['\n', '\r']))
+            .unwrap_or("")
+            .to_string()
+    } else {
+        text.clone()
+    };
+    Some((status, body))
+}
+
+/// Every document of the task in `dir`, in `docs::DOCS` order, for the
+/// detail view's chips: `{key, label, exists, status}`.
+fn docs_list(dir: &Path, phases: &Phases) -> Vec<Value> {
+    docs::DOCS
+        .iter()
+        .map(|spec| {
+            let p = dir.join(spec.file);
+            json!({
+                "key": spec.key,
+                "label": spec.tab_label(phases),
+                "exists": p.exists(),
+                "status": status_json(docs::read_status(&p).as_ref()),
+            })
+        })
+        .collect()
+}
+
 fn api_board() -> (u16, &'static str, Vec<u8>) {
     let db = Db::open_default();
     let projects = db.list_projects();
@@ -282,6 +341,12 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
         })
         .map(|t| &t.id)
         .collect();
+    // The document each of those tasks waits on, so the card's "?" opens it.
+    let needs_rohan_doc: serde_json::Map<String, Value> = needs_rohan
+        .iter()
+        .filter_map(|id| tasks_map.get(*id))
+        .map(|t| (t.id.clone(), json!(lead::current_doc(&phases, t).0)))
+        .collect();
     // Tasks with a session at work, for the lead cards' notes.
     let working: std::collections::HashSet<&str> = sessions
         .iter()
@@ -317,6 +382,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
         "tasks": tasks,
         "leads": leads,
         "needs_rohan": needs_rohan,
+        "needs_rohan_doc": needs_rohan_doc,
     }))
 }
 
@@ -432,7 +498,37 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "model": s.tag(),
         "status": status,
         "lead": db.lead_of_session(&s.id),
+        "task_id": t.map(|r| r.id.as_str()),
+        "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),
         "messages": messages,
+    }))
+}
+
+/// `GET api/docs/<task id>/<key>`: one of the task's own documents, read-only.
+/// Only `docs::DOCS` keys and known task ids; nothing else is read.
+fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
+    let Some(spec) = docs::spec(key) else {
+        return json_err(404, "unknown document");
+    };
+    if !valid_task_id(task_id) {
+        return json_err(404, "task not found");
+    }
+    let db = Db::open_default();
+    let tasks = db.load_tasks();
+    let Some(task) = tasks.get(task_id) else {
+        return json_err(404, "task not found");
+    };
+    let Some((status, body)) = read_doc(&crate::paths::task_dir(task_id), spec) else {
+        return json_err(404, &format!("{} is not written yet", spec.file));
+    };
+    json_ok(json!({
+        "task_id": task_id,
+        "key": spec.key,
+        "file": spec.file,
+        "label": spec.tab_label(&db.phases()),
+        "title": lead::task_title(&db, task),
+        "status": status_json(status.as_ref()),
+        "body": body,
     }))
 }
 
@@ -617,6 +713,82 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_doc_splits_status_line_from_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let plan = docs::spec("plan").unwrap();
+        assert!(read_doc(dir.path(), plan).is_none());
+        std::fs::write(
+            dir.path().join("plan.md"),
+            "> status: ready; waiting_for: rohan; round: 2\n\n# Plan: X\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+        )
+        .unwrap();
+        let (status, body) = read_doc(dir.path(), plan).unwrap();
+        let s = status.unwrap();
+        assert_eq!(
+            (s.state.as_str(), s.waiting_for.as_str(), s.round),
+            ("ready", "rohan", 2)
+        );
+        assert!(body.starts_with("# Plan: X"), "{body}");
+        assert!(!body.contains("> status:"));
+        std::fs::write(dir.path().join("plan.md"), "# No status\nbody\n").unwrap();
+        let (status, body) = read_doc(dir.path(), plan).unwrap();
+        assert!(status.is_none());
+        assert_eq!(body, "# No status\nbody\n");
+    }
+
+    #[test]
+    fn docs_list_has_every_doc_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plan.md"),
+            "> status: ready; waiting_for: rohan; round: 1\n# P\n",
+        )
+        .unwrap();
+        let v = docs_list(dir.path(), &Phases::seed());
+        let keys: Vec<&str> = v.iter().map(|d| d["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["plan", "impl-plan", "test-plan", "review"]);
+        assert_eq!(v[0]["label"], json!("plan"));
+        assert_eq!(v[0]["exists"], json!(true));
+        assert_eq!(v[0]["status"]["waiting_for"], json!("rohan"));
+        assert_eq!(v[1]["exists"], json!(false));
+        assert_eq!(v[1]["status"], Value::Null);
+    }
+
+    #[test]
+    fn doc_route_only_serves_task_documents() {
+        for p in [
+            "/api/docs/abc/secrets",
+            "/api/docs/abc/..%2F..%2Fetc%2Fpasswd",
+            "/api/docs/abc/../../etc/passwd",
+            "/api/docs/..%2F..%2Fetc/plan",
+            "/api/docs/abc",
+            "/api/docs/",
+        ] {
+            assert_eq!(route("GET", p, b"").0, 404, "{p}");
+        }
+        assert_eq!(route("POST", "/api/docs/abc/plan", b"").0, 404);
+        assert!(valid_task_id("01a27163-9e02-77f1-8c91-5ae3670b79f7"));
+        for bad in ["", "..", "a/b", "a b", "a.b"] {
+            assert!(!valid_task_id(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn page_opens_task_documents() {
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        for needle in [
+            "fetch(`api/docs/",
+            "id=\"docView\"",
+            "id=\"detailDocs\"",
+            "function linkDocs",
+            "needs_rohan_doc",
+        ] {
+            assert!(page.contains(needle), "{needle}");
+        }
+    }
 
     #[test]
     fn percent_decode_handles_ids() {
