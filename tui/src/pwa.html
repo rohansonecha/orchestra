@@ -108,6 +108,8 @@
     padding: 8px 12px calc(env(safe-area-inset-bottom) + 10px);
     background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0;
   }
+  /* Keyboard open: iOS keeps the home-indicator inset, which would leave a gap. */
+  .kb .composer { padding-bottom: 10px; }
   .composer textarea {
     flex: 1; resize: none; border: 1px solid var(--border); border-radius: 18px;
     padding: 9px 14px; font: inherit; font-size: 16px; background: var(--bg); color: var(--text);
@@ -621,6 +623,7 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   const fit = () => {
     const h = Math.round(vv.height);
     if (h !== last) { last = h; root.style.setProperty('--app-h', h + 'px'); }
+    root.classList.toggle('kb', vv.height < window.innerHeight - 100);
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
