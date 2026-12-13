@@ -1160,10 +1160,10 @@ fn render_rhs(
                 _ => "Starting…",
             };
             rendered.push(Line::from(vec![
-                Span::styled(
-                    format!(" {frame} "),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
+                // Not bold: iTerm2 draws Braille from a fallback font and its
+                // synthesized bold spills into the next cell, which flickers
+                // as the frame changes.
+                Span::styled(format!(" {frame} "), Style::default().fg(color)),
                 Span::styled(
                     fit(label, inner_w.saturating_sub(3)),
                     Style::default().fg(color),
@@ -2769,6 +2769,22 @@ mod tests {
         assert_eq!(layout.cards[0].1, "plan");
         assert_eq!(layout.cards[0].2, 0);
         assert!(layout.rhs_area.width >= 20);
+    }
+
+    #[test]
+    fn working_spinner_is_not_bold() {
+        // sample_vm's preview is Working at tick 0: frame "⠋".
+        let vm = sample_vm();
+        let area = Rect::new(0, 0, 120, 30);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let cell = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].clone())
+            .find(|c| c.symbol() == "⠋")
+            .expect("spinner drawn");
+        assert_eq!(cell.fg, crate::agent_view::yellow());
+        assert!(!cell.modifier.contains(Modifier::BOLD));
     }
 
     fn render_vm(vm: &KanbanViewModel, w: u16) -> (String, KanbanLayout) {
