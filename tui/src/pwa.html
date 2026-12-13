@@ -177,6 +177,35 @@
   .working-bar.waiting { color: var(--blue); }
   .queued-label { color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
   .msg-user.queued { opacity: 0.55; font-style: italic; }
+  .msg-asst ol { margin: 4px 0 10px; padding-left: 22px; }
+  .msg-asst blockquote {
+    margin: 6px 0 10px; padding: 4px 10px; border-left: 3px solid var(--accent); color: var(--muted);
+  }
+  .msg-asst .tbl { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 6px 0 12px; }
+  .msg-asst table { border-collapse: collapse; font-size: 13px; min-width: 100%; }
+  .msg-asst th, .msg-asst td {
+    border: 1px solid var(--border); padding: 5px 7px; text-align: left; vertical-align: top;
+  }
+  .msg-asst th { background: var(--surface2); font-weight: 600; }
+  a.doc-link { color: var(--blue); text-decoration: underline; word-break: break-all; }
+  .doc-chips { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+  .doc-chips:empty { display: none; }
+  .doc-chip {
+    border: 1px solid var(--border); background: var(--surface); color: var(--text);
+    border-radius: 999px; padding: 4px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .doc-chip.rohan { border-color: var(--accent); color: var(--accent); }
+  .badge[data-doc] { cursor: pointer; }
+  #docView {
+    position: fixed; inset: 0; background: var(--bg); z-index: 25;
+    display: none; flex-direction: column; height: 100dvh;
+  }
+  #docView.open { display: flex; }
+  .doc-body.msg-asst {
+    flex: 1; margin: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 14px 14px calc(env(safe-area-inset-bottom) + 24px); font-size: 15px; line-height: 1.5;
+  }
+  .doc-body h2 { font-size: 18px; }
 </style>
 </head>
 <body>
@@ -208,12 +237,24 @@
       <select id="detailProject"></select>
       <span class="pill" id="detailModel" style="cursor:default"></span>
     </div>
+    <div class="doc-chips" id="detailDocs"></div>
   </div>
   <div class="chat-scroll" id="chatScroll"></div>
   <form class="composer" id="replyForm">
     <textarea id="replyInput" rows="1" placeholder="Reply to assistant…"></textarea>
     <button class="send-btn" type="submit" id="replyBtn">Send</button>
   </form>
+</div>
+<div id="docView">
+  <div class="detail-head">
+    <div class="detail-top">
+      <button class="back-btn" id="docBackBtn">‹ Back</button>
+      <div class="detail-title" id="docTitle"></div>
+      <button class="mini-btn" id="docReloadBtn" title="Reload">↻</button>
+    </div>
+    <div class="detail-controls"><span class="pill" id="docStatus" style="cursor:default"></span></div>
+  </div>
+  <div class="doc-body msg-asst" id="docBody"></div>
 </div>
 
 <div class="toast" id="toast"></div>
@@ -222,7 +263,7 @@
 let PHASES = [];
 const ORCHESTRATE = { id: 'orchestrate', label: 'Orchestrate' };
 let state = {
-  projects: ['default'], tasks: [], leads: [], needsRohan: [], project: null, phase: 'plan', openId: null,
+  projects: ['default'], tasks: [], leads: [], needsRohan: [], needsRohanDoc: {}, docOpen: null, project: null, phase: 'plan', openId: null,
   showHidden: false, taskMode: false,
 };
 
@@ -244,38 +285,93 @@ function esc(s) {
   return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
 
+// Doc paths (…/.orchestra/tasks/<task id>/<doc>.md) in escaped text become
+// links that open the doc view (approval notices carry these paths).
+const DOC_PATH = /(?:~|\/[\w.\-]+)*\/\.orchestra\/tasks\/([0-9A-Za-z\-]+)\/(plan|impl-plan|test-plan|review)\.md/g;
+function linkDocs(html) {
+  return html.replace(DOC_PATH, (m, task, key) =>
+    `<a href="#" class="doc-link" data-task="${task}" data-doc="${key}">${m}</a>`);
+}
+
 function renderMd(md) {
   const lines = String(md || '').split('\n');
-  let html = '', inCode = false, inUl = false;
-  const closeUl = () => { if (inUl) { html += '</ul>'; inUl = false; } };
+  let html = '', inCode = false, list = null, table = null, quote = [];
   const inline = (s) => {
     let t = esc(s);
     t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
     t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
-    return t;
+    return linkDocs(t);
   };
+  // Split a table row on its pipes, except `\|` and pipes inside code spans.
+  const cells = (tr) => {
+    const row = tr.replace(/^\|/, '').replace(/\|$/, '');
+    const out = [];
+    let cur = '', inTick = false;
+    for (let i = 0; i < row.length; i++) {
+      const ch = row[i];
+      if (ch === '\\' && row[i + 1] === '|') { cur += '|'; i++; continue; }
+      if (ch === '`') inTick = !inTick;
+      if (ch === '|' && !inTick) { out.push(cur.trim()); cur = ''; continue; }
+      cur += ch;
+    }
+    out.push(cur.trim());
+    return out;
+  };
+  const closeList = () => { if (list) { html += `</${list}>`; list = null; } };
+  const closeTable = () => {
+    if (!table) return;
+    const [head, ...rows] = table;
+    html += '<div class="tbl"><table><thead><tr>' +
+      head.map(c => `<th>${inline(c)}</th>`).join('') + '</tr></thead><tbody>' +
+      rows.map(r => '<tr>' + r.map(c => `<td>${inline(c)}</td>`).join('') + '</tr>').join('') +
+      '</tbody></table></div>';
+    table = null;
+  };
+  const closeQuote = () => {
+    if (quote.length) { html += `<blockquote>${quote.map(inline).join('<br>')}</blockquote>`; quote = []; }
+  };
+  const closeAll = () => { closeList(); closeTable(); closeQuote(); };
   for (const raw of lines) {
     const tr = raw.trim();
     if (tr.startsWith('```')) {
-      closeUl();
+      closeAll();
       if (!inCode) { html += '<pre><code>'; inCode = true; }
       else { html += '</code></pre>'; inCode = false; }
       continue;
     }
     if (inCode) { html += esc(raw) + '\n'; continue; }
-    if (!tr) { closeUl(); continue; }
+    if (!tr) { closeAll(); continue; }
+    if (tr.length > 1 && tr.startsWith('|') && tr.endsWith('|')) {
+      closeList(); closeQuote();
+      if (/^\|(\s*:?-+:?\s*\|)+$/.test(tr)) continue; // header separator row
+      (table = table || []).push(cells(tr));
+      continue;
+    }
+    closeTable();
+    if (tr.startsWith('>')) { closeList(); quote.push(tr.replace(/^>\s?/, '')); continue; }
+    closeQuote();
     const hm = tr.match(/^(#{1,6})\s+(.*)$/);
-    if (hm) { closeUl(); html += `<h3>${inline(hm[2])}</h3>`; continue; }
+    if (hm) {
+      closeList();
+      const lvl = Math.min(hm[1].length + 1, 4);
+      html += `<h${lvl}>${inline(hm[2])}</h${lvl}>`;
+      continue;
+    }
     if (/^[-*]\s+/.test(tr)) {
-      if (!inUl) { html += '<ul>'; inUl = true; }
+      if (list !== 'ul') { closeList(); html += '<ul>'; list = 'ul'; }
       html += `<li>${inline(tr.replace(/^[-*]\s+/, ''))}</li>`;
       continue;
     }
-    closeUl();
+    if (/^\d+[.)]\s+/.test(tr)) {
+      if (list !== 'ol') { closeList(); html += '<ol>'; list = 'ol'; }
+      html += `<li>${inline(tr.replace(/^\d+[.)]\s+/, ''))}</li>`;
+      continue;
+    }
+    closeList();
     html += `<p>${inline(tr)}</p>`;
   }
-  closeUl();
+  closeAll();
   if (inCode) html += '</code></pre>';
   return html;
 }
@@ -288,6 +384,7 @@ async function fetchBoard() {
     state.tasks = d.tasks || [];
     state.leads = d.leads || [];
     state.needsRohan = d.needs_rohan || [];
+    state.needsRohanDoc = d.needs_rohan_doc || {};
     if (Array.isArray(d.phases) && d.phases.length) PHASES = d.phases;
     const tabs = visibleTabs();
     if (!tabs.some(p => p.id === state.phase)) state.phase = tabs[tabs.length - 1].id;
@@ -360,7 +457,7 @@ function renderBoard() {
       <div class="card-head">
         <span class="dot ${esc(c.status)}"></span>
         <div class="card-title">${esc(c.title)}</div>
-        ${needs.has(c.task_id) ? '<span class="badge" title="Waiting for you">?</span>' : ''}
+        ${needs.has(c.task_id) ? `<span class="badge" ${state.needsRohanDoc[c.task_id] ? `data-task="${esc(c.task_id)}" data-doc="${esc(state.needsRohanDoc[c.task_id])}"` : ''} title="Open the document waiting for you">?</span>` : ''}
       </div>
       <div class="card-meta">
         <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${esc(c.age)}</span>
@@ -425,12 +522,19 @@ async function loadMessages(id, scrollToBottom) {
     fetchBoard();
   };
 
+  // One chip per written document; the one waiting for Rohan is highlighted.
+  const chips = document.getElementById('detailDocs');
+  const chipsHtml = (d.docs || []).filter(x => x.exists).map(x =>
+    `<button type="button" class="doc-chip${x.status && x.status.waiting_for === 'rohan' ? ' rohan' : ''}" data-task="${esc(d.task_id)}" data-doc="${esc(x.key)}">📄 ${esc(x.label)}</button>`
+  ).join('');
+  if (chips.dataset.src !== chipsHtml) { chips.innerHTML = chipsHtml; chips.dataset.src = chipsHtml; }
+
   const sc = document.getElementById('chatScroll');
   const nearBottom = scrollToBottom || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80);
   const msgs = d.messages || [];
   let html = msgs.filter(m => m.role !== 'queued').map(m =>
     m.role === 'user'
-      ? `<div class="msg-user">${esc(m.text)}</div>`
+      ? `<div class="msg-user">${linkDocs(esc(m.text))}</div>`
       : `<div class="msg-asst">${renderMd(m.text)}</div>`
   ).join('');
   if (d.status === 'working' || d.status === 'starting') {
@@ -443,7 +547,7 @@ async function loadMessages(id, scrollToBottom) {
   const queued = msgs.filter(m => m.role === 'queued');
   if (queued.length) {
     html += `<div class="queued-label">Queued · taken in at the agent's next step</div>` +
-      queued.map(m => `<div class="msg-user queued">${esc(m.text)}</div>`).join('');
+      queued.map(m => `<div class="msg-user queued">${linkDocs(esc(m.text))}</div>`).join('');
   }
   sc.innerHTML = html || '<div class="empty">No messages yet.</div>';
   if (nearBottom) sc.scrollTop = sc.scrollHeight;
@@ -454,6 +558,56 @@ document.getElementById('backBtn').onclick = () => {
   document.getElementById('detail').classList.remove('open');
   fetchBoard();
 };
+
+let docSeq = 0;
+async function openDoc(task, key) {
+  const seq = ++docSeq;
+  state.docOpen = { task, key };
+  document.getElementById('docView').classList.add('open');
+  document.getElementById('docTitle').textContent = key;
+  document.getElementById('docStatus').textContent = '';
+  const body = document.getElementById('docBody');
+  body.innerHTML = '<div class="empty">Loading…</div>';
+  let d;
+  try {
+    const r = await fetch(`api/docs/${encodeURIComponent(task)}/${encodeURIComponent(key)}`);
+    d = await r.json();
+    if (!r.ok) throw new Error(d.error || r.statusText);
+  } catch (e) {
+    if (seq !== docSeq) return;
+    body.innerHTML = `<div class="empty">${esc(e.message || 'Could not load the document')}</div>`;
+    return;
+  }
+  // Another document was opened (or the view closed) while this one loaded.
+  if (seq !== docSeq) return;
+  document.getElementById('docTitle').textContent = `${d.label} · ${d.title}`;
+  const st = d.status;
+  document.getElementById('docStatus').textContent = st
+    ? `${st.state} · waiting for ${st.waiting_for} · round ${st.round}`
+    : 'no status line';
+  body.innerHTML = renderMd(d.body);
+  body.scrollTop = 0;
+}
+
+function closeDoc() {
+  docSeq++;
+  state.docOpen = null;
+  document.getElementById('docView').classList.remove('open');
+}
+
+document.getElementById('docBackBtn').onclick = closeDoc;
+document.getElementById('docReloadBtn').onclick = () => {
+  if (state.docOpen) openDoc(state.docOpen.task, state.docOpen.key);
+};
+// Doc links, chips and the card's "?" badge: capture phase, so a tap on the
+// badge does not also open the card.
+document.addEventListener('click', e => {
+  const a = e.target.closest && e.target.closest('[data-doc]');
+  if (!a) return;
+  e.preventDefault();
+  e.stopPropagation();
+  openDoc(a.dataset.task, a.dataset.doc);
+}, true);
 
 document.getElementById('newProjBtn').onclick = async () => {
   const name = prompt('New project name:');
@@ -582,7 +736,7 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     if (e.touches.length !== 1) return;
     sx = e.touches[0].clientX;
     sy = e.touches[0].clientY;
-    inPre = !!(e.target && e.target.closest && e.target.closest('pre'));
+    inPre = !!(e.target && e.target.closest && e.target.closest('pre, .tbl'));
   }, { passive: true });
   detail.addEventListener('touchend', e => {
     if (inPre || e.changedTouches.length !== 1) return;
@@ -591,6 +745,19 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     if (dx > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) {
       document.getElementById('backBtn').click();
     }
+  }, { passive: true });
+  const docView = document.getElementById('docView');
+  docView.addEventListener('touchstart', e => {
+    if (e.touches.length !== 1) return;
+    sx = e.touches[0].clientX;
+    sy = e.touches[0].clientY;
+    inPre = !!(e.target && e.target.closest && e.target.closest('pre, .tbl'));
+  }, { passive: true });
+  docView.addEventListener('touchend', e => {
+    if (inPre || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - sx;
+    const dy = e.changedTouches[0].clientY - sy;
+    if (dx > 60 && Math.abs(dx) > Math.abs(dy) * 1.4) closeDoc();
   }, { passive: true });
 })();
 
