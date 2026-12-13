@@ -489,6 +489,12 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
         cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
         argv: Vec::new(),
     };
+    // Build a parent→children map from /proc/*/stat (field 4 is ppid, and
+    // /proc/<pid>/stat is in every Linux /proc). The /proc/<pid>/task/<tid>/children
+    // file is only present when the kernel is built with CONFIG_CHECKPOINT_RESTORE,
+    // which some sandboxed kernels (e.g., Sail sailboxes) do not enable; in that
+    // case children walks turn up empty and `pane_runs` cannot find the agent.
+    let children_by_parent = proc_children_by_parent();
     let mut stack = vec![pid];
     let mut seen = std::collections::HashSet::new();
     seen.insert(pid);
@@ -501,17 +507,8 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
                 .collect();
             procs.argv.push(args);
         }
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{p}/task")) else {
-            continue;
-        };
-        for t in tasks.flatten() {
-            let Ok(children) = std::fs::read_to_string(t.path().join("children")) else {
-                continue;
-            };
-            for c in children
-                .split_whitespace()
-                .filter_map(|c| c.parse::<u32>().ok())
-            {
+        if let Some(children) = children_by_parent.get(&p) {
+            for &c in children {
                 if seen.len() < 256 && seen.insert(c) {
                     stack.push(c);
                 }
@@ -519,6 +516,38 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
         }
     }
     Some(procs)
+}
+
+/// All processes on the host indexed by their parent pid, read from
+/// `/proc/<pid>/stat`. Field layout is `pid (comm) state ppid …`, where
+/// `comm` can contain spaces or parens, so we locate the rightmost `)`
+/// and parse ppid as the second whitespace-separated field after it.
+fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
+    let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some(rparen) = stat.rfind(')') else {
+            continue;
+        };
+        let mut fields = stat[rparen + 1..].split_whitespace();
+        let _state = fields.next();
+        let Some(ppid) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        map.entry(ppid).or_default().push(pid);
+    }
+    map
 }
 
 /// Whether the pane described by `procs` runs `sess`'s agent. Claude
