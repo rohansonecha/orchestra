@@ -153,7 +153,7 @@ pub fn wait_until_ready(name: &str) {
 /// take input. Errors when the agent could not start or exited right away
 /// (its tmux session is then killed, so the next try resumes it afresh).
 pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
-    if crate::session::tmux_alive(&sess.name) {
+    if agent_alive(&sess.name) {
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -468,6 +468,8 @@ fn send_checked(
 pub struct PaneProcs {
     pub cwd: Option<std::path::PathBuf>,
     pub argv: Vec<Vec<String>>,
+    /// tmux reports the pane as dead (its wrapper exited; remain-on-exit kept it).
+    pub dead: bool,
 }
 
 /// Read `PaneProcs` for tmux session `name` from /proc; None when tmux
@@ -479,15 +481,19 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
             "-p",
             "-t",
             &format!("={name}:"),
-            "#{pane_pid}",
+            "#{pane_pid} #{pane_dead}",
         ])
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut fields = stdout.split_whitespace();
+    let pid: u32 = fields.next()?.parse().ok()?;
+    let dead = fields.next() == Some("1");
     let mut procs = PaneProcs {
         cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
         argv: Vec::new(),
+        dead,
     };
     // Build a parent→children map from /proc/*/stat (field 4 is ppid, and
     // /proc/<pid>/stat is in every Linux /proc). The /proc/<pid>/task/<tid>/children
@@ -516,6 +522,63 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
         }
     }
     Some(procs)
+}
+
+/// Commands the tmux wrapper (see `session::spawn`) runs itself; any
+/// other process under the pane is the agent.
+const WRAPPER_PROCS: &[&str] = &[
+    "bash", "sh", "sleep", "seq", "date", "tmux", "grep", "touch",
+];
+
+/// Seconds after its tmux session is created that a session counts as
+/// running its agent even when none shows yet (two resumes at once must
+/// not kill each other's fresh session).
+pub const AGENT_START_SECS: u64 = 10;
+
+/// Whether the pane in `procs` runs an agent: the pane is not dead and a
+/// process below the pane's own (the wrapper) is not a wrapper helper.
+pub fn runs_agent(procs: &PaneProcs) -> bool {
+    !procs.dead
+        && procs.argv.iter().skip(1).any(|argv| {
+            argv.first()
+                .and_then(|a0| Path::new(a0).file_name())
+                .and_then(|f| f.to_str())
+                .is_some_and(|name| !WRAPPER_PROCS.contains(&name))
+        })
+}
+
+/// `agent_alive` from its parts: the tmux session's creation time
+/// (None: unknown), now, and its pane's processes (None: no pane).
+pub fn agent_alive_at(created: Option<u64>, now: u64, procs: Option<&PaneProcs>) -> bool {
+    created.is_some_and(|c| now.saturating_sub(c) < AGENT_START_SECS)
+        || procs.is_some_and(runs_agent)
+}
+
+/// Whether tmux session `name` exists and runs its agent (or was
+/// created moments ago). A wrapper whose agent exited (at its retry
+/// prompt, or a dead pane) is not alive.
+pub fn agent_alive(name: &str) -> bool {
+    crate::session::tmux_alive(name)
+        && agent_alive_at(
+            crate::session::tmux_session_created(name),
+            crate::session::unix_now(),
+            pane_procs(name).as_ref(),
+        )
+}
+
+/// Kill tmux session `name` when it exists but runs no agent, and remove
+/// its ready marker, so a resume starts it afresh. True when it killed it.
+pub fn clear_stale(name: &str) -> bool {
+    if !crate::session::tmux_alive(name) || agent_alive(name) {
+        return false;
+    }
+    let _ = Command::new("tmux")
+        .args(["kill-session", "-t", &format!("={name}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::fs::remove_file(crate::session::ready_marker(name));
+    true
 }
 
 /// All processes on the host indexed by their parent pid, read from
@@ -1069,7 +1132,65 @@ mod tests {
                 .iter()
                 .map(|a| a.iter().map(|s| s.to_string()).collect())
                 .collect(),
+            dead: false,
         }
+    }
+
+    #[test]
+    fn runs_agent_with_claude_child() {
+        assert!(runs_agent(&procs(&[
+            &["bash", "-c", "…"],
+            &["claude", "--resume", "x"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_with_claude_open_child() {
+        assert!(runs_agent(&procs(&[
+            &["bash", "-c", "…"],
+            &["/root/.orchestra/bin/orchestra", "claude-open", "x"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_with_pi_node_child() {
+        assert!(runs_agent(&procs(&[
+            &["bash", "-c", "…"],
+            &["node", "/usr/lib/pi/cli.js"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_ignores_wrapper_helpers() {
+        assert!(!runs_agent(&procs(&[
+            &["bash", "-c", "claude …"],
+            &["bash", "-c", "…"],
+            &["sleep", "1"],
+            &["/usr/bin/tmux", "capture-pane"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_false_when_pane_only() {
+        assert!(!runs_agent(&procs(&[&["bash", "-c", "…"]])));
+        assert!(!runs_agent(&procs(&[])));
+    }
+
+    #[test]
+    fn runs_agent_false_when_dead() {
+        let mut p = procs(&[&["bash", "-c", "…"], &["claude", "--resume", "x"]]);
+        p.dead = true;
+        assert!(!runs_agent(&p));
+    }
+
+    #[test]
+    fn agent_alive_at_grace() {
+        let wrapper_only = procs(&[&["bash", "-c", "…"]]);
+        let with_claude = procs(&[&["bash", "-c", "…"], &["claude"]]);
+        assert!(agent_alive_at(Some(100), 105, None));
+        assert!(!agent_alive_at(Some(100), 111, None));
+        assert!(!agent_alive_at(None, 111, Some(&wrapper_only)));
+        assert!(agent_alive_at(Some(100), 500, Some(&with_claude)));
     }
 
     #[test]
@@ -1163,6 +1284,7 @@ mod tests {
         let mut p = PaneProcs {
             cwd: Some(tmp.clone()),
             argv: vec![],
+            dead: false,
         };
         assert_eq!(pane_runs(&s, &p), Ok(()));
         p.cwd = Some("/".into());

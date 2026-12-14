@@ -2389,7 +2389,8 @@ impl App {
         if matches!(
             self.sessions[idx].state,
             SessionState::Completed | SessionState::Failed
-        ) {
+        ) || !commands::agent_alive(&self.sessions[idx].name)
+        {
             let _ = self.resume_session(idx);
         }
         let name = self.sessions[idx].name.clone();

@@ -134,7 +134,7 @@ pub fn run() -> anyhow::Result<()> {
 /// What a role's session is doing.
 fn agent(s: Option<&Session>) -> Agent {
     let Some(s) = s else { return Agent::Missing };
-    if !session::tmux_alive(&s.name) {
+    if !commands::agent_alive(&s.name) {
         return Agent::Stopped;
     }
     match pane_state(&s.name) {
@@ -367,7 +367,7 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
         }
         // Cleared before sending, so a slow send is never repeated.
         lead::clear_reply_owed(&t.id);
-        let Some(lead_s) = lead::session(db, &t.project).filter(|s| session::tmux_alive(&s.name))
+        let Some(lead_s) = lead::session(db, &t.project).filter(|s| commands::agent_alive(&s.name))
         else {
             log(&format!(
                 "{short} owed reply: {} orchestrator not running",

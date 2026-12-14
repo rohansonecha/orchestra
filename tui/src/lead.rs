@@ -109,7 +109,7 @@ pub fn ensure(
 ) -> Result<(Session, bool), String> {
     let _lock = lock(&tmux_name(project))?;
     let ops = Ops {
-        alive: &session::tmux_alive,
+        alive: &commands::agent_alive,
         saved: &spawn::find_session,
         spawn: &|s| session::spawn(s).map_err(|e| e.to_string()),
         resume: &session::resume,
@@ -370,7 +370,7 @@ pub(crate) fn task_title(db: &Db, task: &TaskRecord) -> String {
 
 /// One session's state for `orchestra project status`.
 fn live_state(s: &Session) -> &'static str {
-    if !session::tmux_alive(&s.name) {
+    if !commands::agent_alive(&s.name) {
         return "stopped";
     }
     match crate::app::pane_state(&s.name) {
@@ -779,7 +779,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let p = t.project.clone();
             let phases = db.phases();
             let msg = notice_text(&task_title(&db, &t), &t.id, phases.label(&t.phase), &text);
-            match session(&db, &p).filter(|s| session::tmux_alive(&s.name)) {
+            match session(&db, &p).filter(|s| commands::agent_alive(&s.name)) {
                 Some(s) => {
                     commands::send_to_session(&s.name, &msg)?;
                     println!("Told the {p} orchestrator.");
