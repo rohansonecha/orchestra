@@ -25,6 +25,7 @@ use ratatui::Terminal;
 
 mod agent_view;
 mod app;
+mod bugreport;
 mod classify;
 mod cleanup;
 mod command;
@@ -196,8 +197,12 @@ fn main() -> anyhow::Result<()> {
                 }
                 return serve::run(&bind);
             }
-            "version" => {
-                println!("orchestra {}", env!("CARGO_PKG_VERSION"));
+            "version" | "--version" | "-V" => {
+                println!(
+                    "orchestra {} ({})",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("ORCHESTRA_GIT_COMMIT")
+                );
                 return Ok(());
             }
             "rename" => return rename_cli(),
@@ -387,7 +392,7 @@ fn main() -> anyhow::Result<()> {
         app.save_view();
         frame.mark("save view");
         let mut built = None;
-        terminal.draw(|f| {
+        let completed = terminal.draw(|f| {
             ui(f, &mut app);
             built = Some(Instant::now());
         })?;
@@ -396,6 +401,13 @@ fn main() -> anyhow::Result<()> {
             health::profile("flush", b);
         }
         let view = describe_view(&app);
+        app.frames.record(
+            completed.buffer,
+            frame.total_ms(),
+            frame.summary(),
+            view.clone(),
+        );
+        frame.mark("bug ring");
         frame.finish(&view);
         if let Some(p) = &frame_log {
             use std::io::Write;
@@ -477,7 +489,7 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// What the screen shows, for the health status file.
-fn describe_view(app: &App) -> String {
+pub(crate) fn describe_view(app: &App) -> String {
     let overlay = match &app.overlay {
         None => "none",
         Some(app::Overlay::Help) => "help",

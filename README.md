@@ -232,7 +232,8 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/suspend` | Stop the selected session now to free resources; Enter resumes it |
 | `/import`, `/import all` | Jump to outside sessions; show them from every directory |
 | `/theme <light\|dark>` | Colors for orchestra and new pi sessions |
-| `/bug <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
+| `/bug <what went wrong>` | Save the screen (with styles), the last frames, sessions and logs to `~/.orchestra/bugs/<time>/` and send it to the project's orchestrator |
+| `/issue <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
 
 On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] [--autopilot|--loop [--said TEXT]] <prompt>` (start a task from the session it runs in; `--loop` and `--autopilot` set its mode instead of the project default, `--said` records your words that asked for it; see `orchestra spawn --help`), `orchestra project status|start|notify|tell|repo|forget|create|delete` (talk to a project's orchestrator; `create <name> [--repo DIR]` and `delete <name>` add and remove projects; see `orchestra project --help`), `orchestra task status|list|move|approve|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; `orchestra phase set <phase> hidden yes|no` hides a column; see `orchestra phase --help`), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
@@ -335,7 +336,8 @@ orchestra/
 │   ├── history.rs       # reads and writes each agent's transcript format; tool mapping
 │   ├── switch.rs        # switching sessions between agents and models
 │   ├── import.rs        # finds Claude Code, Codex and pi sessions on disk
-│   ├── commands.rs      # session commands (/btw, /loop, /code-review, /bug, …)
+│   ├── commands.rs      # session commands (/btw, /loop, /code-review, /issue, …)
+│   ├── bugreport.rs     # /bug: frame ring, redaction, bug bundle
 │   ├── spawn.rs         # orchestra spawn, /spawn, /subtask
 │   ├── task.rs          # Kanban tasks: roles, moves and approvals, workers, orchestra task
 │   ├── docs.rs          # task documents: templates and status lines

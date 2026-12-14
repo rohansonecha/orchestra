@@ -13,6 +13,7 @@ use std::time::{Instant, SystemTime};
 use ratatui::widgets::ListState;
 
 use crate::agent_view;
+use crate::bugreport;
 use crate::classify::{self, Classification, IngestKind};
 use crate::command;
 use crate::commands;
@@ -217,7 +218,7 @@ pub(crate) enum Overlay {
         subtitle: String,
         body: String,
     },
-    /// /bug draft waiting for Enter to file it.
+    /// /issue draft waiting for Enter to file it.
     Bug {
         title: String,
         body: String,
@@ -465,6 +466,8 @@ pub(crate) struct App {
     pub(crate) externals_shown: Vec<(Backend, PathBuf)>,
     /// The thread that writes view.json (None in tests: written in place).
     pub(crate) view_saver: Option<std::sync::mpsc::Sender<crate::view_state::ViewState>>,
+    /// The last drawn frames, for /bug.
+    pub(crate) frames: crate::bugreport::FrameRing,
 }
 
 impl App {
@@ -492,6 +495,7 @@ impl App {
         if !app.sessions.is_empty() {
             app.list_state.select(Some(0));
         }
+        app.frames = bugreport::FrameRing::with_literals(bugreport::secret_literals());
         let saved = crate::view_state::load_from(&crate::view_state::file());
         app.restore_view(&saved);
         app.saved_view = app.view_state();
@@ -627,6 +631,7 @@ impl App {
             waited_on: HashSet::new(),
             externals_shown: Vec::new(),
             view_saver: None,
+            frames: Default::default(),
         }
     }
 
@@ -1844,6 +1849,82 @@ impl App {
         }
     }
 
+    /// What /bug records about the TUI's state.
+    pub(crate) fn bug_input(&self, description: &str) -> bugreport::BugInput<'_> {
+        let sel = self.selected();
+        let selected = sel
+            .and_then(|i| self.sessions.get(i))
+            .map(|s| match self.task_of(s) {
+                Some(t) => format!(
+                    "{} · task {} · {}",
+                    s.name,
+                    t.id.chars().take(8).collect::<String>(),
+                    t.phase
+                ),
+                None => s.name.clone(),
+            });
+        let sessions = self
+            .sessions
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let task = self.task_of(s);
+                bugreport::SessionRow {
+                    name: s.name.clone(),
+                    id: s.id.clone(),
+                    backend: s.backend.as_str().to_string(),
+                    model: s.model.clone().unwrap_or_default(),
+                    state: format!("{:?}", s.state),
+                    project: task.map(|t| t.project.clone()).unwrap_or_default(),
+                    phase: task.map(|t| t.phase.clone()).unwrap_or_default(),
+                    selected: sel == Some(i),
+                }
+            })
+            .collect();
+        let checkout_head = Command::new("git")
+            .arg("-C")
+            .arg(paths::orchestra_checkout())
+            .args(["rev-parse", "--short=12", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+        bugreport::BugInput {
+            description: description.to_string(),
+            view: crate::describe_view(self),
+            project: self.fallback_project(),
+            phase: self.kanban_phase.clone(),
+            selected,
+            status: self.status_message.clone(),
+            sessions,
+            terminal: bugreport::terminal_info(),
+            ring: &self.frames,
+            logs_dir: paths::state_dir().join("logs"),
+            pid: std::process::id(),
+            checkout_head,
+            literals: bugreport::secret_literals(),
+        }
+    }
+
+    /// /bug: write the bug bundle and send it to the project's orchestrator.
+    pub(crate) fn file_bug_report(&mut self, description: &str) {
+        let input = self.bug_input(description);
+        let res = bugreport::write_bundle(&paths::state_dir().join("bugs"), &input);
+        let (message, note) = match res {
+            Ok(dir) => (
+                bugreport::bug_message_for(&input, Ok(&dir)),
+                format!("Bug saved to {}", tilde(&dir)),
+            ),
+            Err(e) => (
+                bugreport::bug_message_for(&input, Err(&e.to_string())),
+                format!("Bug bundle failed: {e}"),
+            ),
+        };
+        self.send_to_lead(self.fallback_project(), message, &note);
+    }
+
     /// Send `text` to `project`'s orchestrator on a worker thread, starting
     /// it when it has none.
     pub(crate) fn send_to_lead(&mut self, project: String, text: String, note: &str) {
@@ -1889,7 +1970,8 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.status_message = format!("Could not reach the {p} orchestrator: {e}")
+                    self.status_message =
+                        format!("{} · could not reach the {p} orchestrator: {e}", done.note)
                 }
             }
         }
@@ -3461,7 +3543,14 @@ impl App {
                     let _ = tx.send(res);
                 });
             }
-            "feature" | "review" | "bug" | "qq" => {
+            "bug" => {
+                if args.trim().is_empty() {
+                    self.status_message = "usage: /bug <what went wrong>".into();
+                    return;
+                }
+                self.file_bug_report(args.trim());
+            }
+            "feature" | "review" | "qq" => {
                 if args.trim().is_empty() {
                     self.status_message = format!("usage: /{name} <prompt>");
                     return;
@@ -3475,7 +3564,7 @@ impl App {
                         let phase = self.kanban_phase.clone();
                         self.route_ingested(args.trim(), IngestKind::Feature, &phase, &proj, None)
                     }
-                    "review" | "bug" | "qq" => {
+                    "review" | "qq" => {
                         let kind = IngestKind::parse(name).unwrap_or(IngestKind::Feature);
                         let phase = self.phases.for_kind(kind).key.clone();
                         self.route_ingested(args.trim(), kind, &phase, &proj, None)
@@ -5552,7 +5641,10 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
         "/review",
         "<prompt> — start a Review directly in Kanban's Review column",
     ),
-    ("/bug", "<prompt> — start a Bug investigation"),
+    (
+        "/bug",
+        "<what went wrong> — capture the screen and send it to the project's orchestrator",
+    ),
     (
         "/spawn",
         "[phase] <prompt> — start a follow-up task from the selected session",
@@ -5703,6 +5795,57 @@ mod tests {
             App::from_parts(db, sessions, None, "/tmp".into(), Config::default()),
             ids,
         )
+    }
+
+    #[test]
+    fn lead_failure_keeps_note() {
+        let (mut app, _) = board_app();
+        app.lead_tx
+            .send(LeadDone {
+                project: "p".into(),
+                note: "Bug saved to ~/x".into(),
+                result: Err("boom".into()),
+            })
+            .unwrap();
+        app.poll_leads();
+        assert_eq!(
+            app.status_message,
+            "Bug saved to ~/x · could not reach the p orchestrator: boom"
+        );
+    }
+
+    #[test]
+    fn bug_without_text_shows_usage() {
+        let (mut app, _) = board_app();
+        app.run_command("bug", "  ");
+        assert_eq!(app.status_message, "usage: /bug <what went wrong>");
+    }
+
+    #[test]
+    fn bug_input_reports_project_and_selection() {
+        let (mut app, _) = board_app();
+        app.sessions.truncate(1);
+        app.kanban_phase = "plan".into();
+        let name = app.sessions[0].name.clone();
+        let input = app.bug_input("x");
+        assert_eq!(input.project, app.fallback_project());
+        assert!(
+            input.selected.as_deref().unwrap_or("").starts_with(&name),
+            "{:?}",
+            input.selected
+        );
+        assert_eq!(input.sessions.len(), 1);
+        assert!(input.sessions[0].selected);
+    }
+
+    #[test]
+    fn bug_input_after_draw_has_frame() {
+        let (mut app, _) = board_app();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| crate::render::ui(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        app.frames.record(&buf, 1, "draw 1".into(), "kanban".into());
+        assert!(app.bug_input("x").ring.current().is_some());
     }
 
     /// A reload read from the db as it is now, plus `disk` sessions.
