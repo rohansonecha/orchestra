@@ -53,6 +53,7 @@ mod session;
 mod spawn;
 mod switch;
 mod task;
+mod term_frame;
 mod view_state;
 mod watch;
 mod worktree;
@@ -392,10 +393,17 @@ fn main() -> anyhow::Result<()> {
         app.save_view();
         frame.mark("save view");
         let mut built = None;
-        let completed = terminal.draw(|f| {
+        term_frame::begin(terminal.backend_mut())?;
+        let completed = match terminal.draw(|f| {
             ui(f, &mut app);
             built = Some(Instant::now());
-        })?;
+        }) {
+            Ok(c) => c,
+            Err(e) => {
+                term_frame::end(terminal.backend_mut()).ok();
+                return Err(e.into());
+            }
+        };
         if let Some(b) = built {
             frame.mark("draw");
             health::profile("flush", b);
@@ -407,6 +415,7 @@ fn main() -> anyhow::Result<()> {
             frame.summary(),
             view.clone(),
         );
+        term_frame::end(terminal.backend_mut())?;
         frame.mark("bug ring");
         frame.finish(&view);
         if let Some(p) = &frame_log {
@@ -507,12 +516,13 @@ pub(crate) fn describe_view(app: &App) -> String {
     )
 }
 
-/// Leave raw mode and the alternate screen, and show the cursor again, so
+/// Leave raw mode, any synchronized update and the alternate screen, and show the cursor again, so
 /// the shell is exactly as it was before orchestra started.
 fn restore_terminal() {
     disable_raw_mode().ok();
     execute!(
         io::stdout(),
+        crossterm::terminal::EndSynchronizedUpdate,
         event::DisableMouseCapture,
         event::DisableBracketedPaste,
         LeaveAlternateScreen,
