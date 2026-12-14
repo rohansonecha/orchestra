@@ -375,6 +375,7 @@ fn main() -> anyhow::Result<()> {
     'main: loop {
         let mut frame = input_frame.take().unwrap_or_default();
         let returned = app.needs_clear;
+        term_frame::begin(terminal.backend_mut())?;
         if app.needs_clear {
             terminal.clear()?;
             app.needs_clear = false;
@@ -393,7 +394,6 @@ fn main() -> anyhow::Result<()> {
         app.save_view();
         frame.mark("save view");
         let mut built = None;
-        term_frame::begin(terminal.backend_mut())?;
         let completed = match terminal.draw(|f| {
             ui(f, &mut app);
             built = Some(Instant::now());

@@ -6,8 +6,9 @@
 //! spinner tick, the gap between the spinner and its label. iTerm2 paints
 //! that moment, and the gap flickers. `begin` hides the cursor and starts a
 //! synchronized update (DEC mode 2026); `end` finishes it, so the terminal
-//! paints only the finished frame. Terminals without mode 2026 ignore it
-//! and still never show the cursor in transit.
+//! paints only the finished frame. Terminals without mode 2026 ignore it,
+//! and the cursor is hidden for the whole frame except the few bytes
+//! between ratatui showing it and moving it.
 
 use std::io::{self, Write};
 
@@ -33,7 +34,7 @@ mod tests {
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
     use ratatui::style::Style;
-    use ratatui::{Frame, Terminal};
+    use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -61,8 +62,13 @@ mod tests {
     #[test]
     fn spinner_tick_hides_cursor_inside_one_synchronized_frame() {
         let out = Shared::default();
-        let mut term = Terminal::new(CrosstermBackend::new(out.clone())).unwrap();
-        term.resize(Rect::new(0, 0, 20, 3)).unwrap();
+        let mut term = Terminal::with_options(
+            CrosstermBackend::new(out.clone()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 20, 3)),
+            },
+        )
+        .unwrap();
         term.draw(|f| draw(f, "⠋")).unwrap();
         out.0.borrow_mut().clear();
 
