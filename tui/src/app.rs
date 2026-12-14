@@ -4119,10 +4119,11 @@ impl App {
         };
         self.cleaning = None;
         self.status_message = format!(
-            "Cleaned up {title}: {} stopped, {} worktrees removed, {} kept (see ~/.orchestra/logs/cleanup.log)",
+            "Cleaned up {title}: {} stopped, {} worktrees removed, {} kept, {} unmerged branches kept (see ~/.orchestra/logs/cleanup.log)",
             r.stopped.len(),
             r.removed.len(),
-            r.kept.len()
+            r.kept.len(),
+            r.branches_kept.len()
         );
         self.sync_external_state(&session::tmux_sessions());
     }

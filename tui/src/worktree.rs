@@ -337,6 +337,101 @@ pub fn remove_worktree(repo_root: &Path, worktree_path: &Path, branch: &str) -> 
     removed.map(|_| ())
 }
 
+/// Remove a worktree but keep its branch (it holds unmerged work).
+pub fn remove_worktree_keep_branch(repo_root: &Path, worktree_path: &Path) -> Result<(), String> {
+    let wt = worktree_path.to_string_lossy().to_string();
+    run(repo_root, &["worktree", "remove", "--force", &wt]).map(|_| ())
+}
+
+/// `git branch -D <branch>`.
+pub fn delete_branch(repo_root: &Path, branch: &str) -> Result<(), String> {
+    run(repo_root, &["branch", "-D", branch]).map(|_| ())
+}
+
+/// The branch checked out in the worktree; `None` on a detached HEAD or
+/// any git failure.
+pub fn current_branch(worktree: &Path) -> Option<String> {
+    run(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Put a detached worktree on a new `branch` at its HEAD (`git switch -c`),
+/// keeping uncommitted changes, so a later commit lands on that branch.
+/// Fails when `branch` already exists.
+pub fn save_detached(worktree: &Path, branch: &str) -> Result<(), String> {
+    run(worktree, &["switch", "--quiet", "-c", branch]).map(|_| ())
+}
+
+/// Commit every change in the worktree, untracked files included. Uses the
+/// configured identity; falls back to an orchestra one when none is set.
+pub fn commit_wip(worktree: &Path, task_short: &str) -> Result<(), String> {
+    run(worktree, &["add", "-A"])?;
+    let msg = format!("orchestra: WIP saved when task {task_short} moved to Done");
+    // A WIP save must not fail on a signing setup with no agent reachable.
+    let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
+    if run(worktree, &["config", "user.email"]).is_err() {
+        args.extend([
+            "-c",
+            "user.name=orchestra",
+            "-c",
+            "user.email=orchestra@localhost",
+        ]);
+    }
+    args.extend(["commit", "--quiet", "--no-verify", "-m", &msg]);
+    run(worktree, &args).map(|_| ())
+}
+
+/// Delete cargo target dirs (any directory holding a `CACHEDIR.TAG`) up to
+/// three levels below `worktree`, skipping `.git`. Returns how many were
+/// removed.
+pub fn remove_cargo_targets(worktree: &Path) -> u64 {
+    fn walk(dir: &Path, depth: u32) -> u64 {
+        if depth > 3 {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut n = 0;
+        for e in entries.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if !ft.is_dir() || e.file_name() == ".git" {
+                continue;
+            }
+            let p = e.path();
+            if p.join("CACHEDIR.TAG").is_file() {
+                if std::fs::remove_dir_all(&p).is_ok() {
+                    n += 1;
+                }
+            } else {
+                n += walk(&p, depth + 1);
+            }
+        }
+        n
+    }
+    walk(worktree, 1)
+}
+
+/// Total bytes of regular files under `path`, not following symlinks. 0 if
+/// missing; unreadable entries are skipped.
+pub fn dir_size(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.is_file() {
+        return meta.len();
+    }
+    if !meta.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return 0;
+    };
+    entries.flatten().map(|e| dir_size(&e.path())).sum()
+}
+
 /// True when the worktree has no uncommitted or untracked files. A missing
 /// directory counts as clean.
 pub fn is_clean(worktree: &Path) -> bool {
@@ -549,5 +644,58 @@ mod tests {
         std::fs::remove_file(clone.join("new")).unwrap();
         assert!(is_clean(&clone));
         assert!(is_clean(&clone.join("missing")));
+    }
+
+    #[test]
+    fn current_branch_and_detached() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let wt = create_worktree(&repo, "cb").unwrap();
+        assert_eq!(current_branch(&wt.path).as_deref(), Some("worktree-cb"));
+        crate::repo::tests::sh(&wt.path, &["checkout", "-q", "--detach"]);
+        assert_eq!(current_branch(&wt.path), None);
+    }
+
+    #[test]
+    fn commit_wip_commits_untracked_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let wt = create_worktree(&repo, "wip").unwrap();
+        // Signing that cannot work must not stop the WIP save (review R3).
+        crate::repo::tests::sh(&clone, &["config", "commit.gpgsign", "true"]);
+        crate::repo::tests::sh(&clone, &["config", "gpg.program", "false"]);
+        std::fs::write(wt.path.join("untracked"), "x").unwrap();
+        assert!(!is_clean(&wt.path));
+        commit_wip(&wt.path, "abcd1234").unwrap();
+        assert!(is_clean(&wt.path));
+        let subject = git(&wt.path, &["log", "-1", "--format=%s"]).unwrap();
+        assert!(subject.starts_with("orchestra: WIP saved"), "{subject}");
+    }
+
+    #[test]
+    fn remove_cargo_targets_only_tagged_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("tui/target/debug")).unwrap();
+        std::fs::write(root.join("tui/target/CACHEDIR.TAG"), "tag").unwrap();
+        std::fs::write(root.join("tui/target/debug/x"), "x").unwrap();
+        std::fs::create_dir_all(root.join("tui/src")).unwrap();
+        std::fs::write(root.join("tui/src/a.rs"), "fn a() {}").unwrap();
+        assert_eq!(remove_cargo_targets(root), 1);
+        assert!(!root.join("tui/target").exists());
+        assert!(root.join("tui/src/a.rs").exists());
+    }
+
+    #[test]
+    fn dir_size_counts_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/three"), "123").unwrap();
+        std::fs::write(root.join("a/b/five"), "12345").unwrap();
+        assert_eq!(dir_size(root), 8);
+        assert_eq!(dir_size(&root.join("missing")), 0);
     }
 }

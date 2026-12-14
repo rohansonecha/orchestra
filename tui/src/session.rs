@@ -440,6 +440,20 @@ pub struct Launch {
     pub restart: String,
 }
 
+/// Shell line exporting a per-repo shared cargo build dir (cargo's
+/// `build.build-dir`) for sessions in an orchestra-owned worktree, so
+/// compiled dependencies are shared across task worktrees while each
+/// worktree keeps its own final binaries in `target/`. Empty otherwise.
+pub fn cargo_env_line(sess: &Session) -> String {
+    match sess.owned_worktree() {
+        Some((repo_root, _, _)) => format!(
+            "export CARGO_BUILD_BUILD_DIR={}",
+            sq(&repo_root.join(".orchestra/cargo-build").to_string_lossy())
+        ),
+        None => String::new(),
+    }
+}
+
 pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
     let prompt_arg = if sess.prompt.trim().is_empty() || sess.origin != Origin::New {
         String::new()
@@ -892,6 +906,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let cmd_str = format!(
         "[ -f {env_file} ] && {{ set -a; . {env_file}; set +a; }}
         export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
+        {cargo_env}
         (
             for i in $(seq 1 30); do
                 if {ready_check}; then break; fi
@@ -915,6 +930,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         done",
         first = launch.first,
         restart = launch.restart,
+        cargo_env = cargo_env_line(sess),
     );
 
     // Write ~/.tmux.conf if it doesn't exist. The tmux server reads this
@@ -1809,6 +1825,18 @@ mod tests {
         assert!(legacy.owned_worktree().is_some());
         legacy.origin = Origin::Resumed;
         assert!(legacy.owned_worktree().is_none());
+    }
+
+    #[test]
+    fn cargo_env_line_only_for_owned_worktrees() {
+        let mut s = sess(Backend::Pi, "p");
+        assert_eq!(cargo_env_line(&s), "");
+        s.repo_root = Some("/r".into());
+        s.branch = Some("b".into());
+        assert_eq!(
+            cargo_env_line(&s),
+            "export CARGO_BUILD_BUILD_DIR='/r/.orchestra/cargo-build'"
+        );
     }
 
     #[test]

@@ -1,6 +1,8 @@
 // cleanup.rs — stop a task's agents when their work is done, and clean up a
-// task when it moves to Done. Never deletes records: only tmux sessions, and
-// worktrees/branches that are merged and clean.
+// task when it moves to Done. Never deletes records: only tmux sessions,
+// the task's worktrees (uncommitted work is committed to the branch first),
+// merged branches (unmerged ones are kept), and an oversized shared cargo
+// build dir.
 
 use std::path::PathBuf;
 
@@ -256,13 +258,41 @@ pub struct Report {
     pub removed: Vec<String>,
     /// "<worktree> (<branch>): <reason>" kept.
     pub kept: Vec<String>,
+    /// "<branch>: not merged into <base>" branches kept after their
+    /// worktree was removed.
+    pub branches_kept: Vec<String>,
+}
+
+/// The shared cargo build dir (`<repo>/.orchestra/cargo-build`) is deleted
+/// at Done cleanup once it is larger than this.
+pub const SHARED_BUILD_CAP: u64 = 4 << 30;
+
+/// Whether a `cargo` process may be running: false only when pgrep runs and
+/// reports no match (exit 1). A missing pgrep or any other result counts as
+/// running, so the shared build dir is never deleted under a build.
+fn cargo_running() -> bool {
+    match std::process::Command::new("pgrep")
+        .args(["-x", "cargo"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(st) => st.code() != Some(1),
+        Err(_) => true,
+    }
 }
 
 /// Clean up a Done task: stop every agent (orchestrator included), fetch the
-/// base, remove each owned worktree and branch that is merged and clean, keep
-/// the others and say why, then record the cleanup with what was kept (kept
-/// worktrees are retried later, see `needs_cleaning`). Session state files,
-/// transcripts, documents and DB rows are never touched.
+/// base, and remove every owned worktree. Cargo target dirs are deleted, then
+/// uncommitted work is committed to the worktree's branch (a detached HEAD is
+/// first switched onto a new `<branch>-saved`). Only the task's own branches
+/// (the recorded one and `<branch>-saved`) are deleted, and only when merged;
+/// unmerged ones are kept (`branches_kept`), and any other branch checked out
+/// in the worktree is left alone. A
+/// worktree is kept only when saving or removing it fails; those are recorded
+/// and retried later (see `needs_cleaning`). Finally the repo's shared cargo
+/// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs.
+/// Session state files, transcripts, documents and DB rows are never touched.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session)
 }
@@ -272,6 +302,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
     let mut r = Report::default();
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
+    let mut roots: Vec<PathBuf> = Vec::new();
     for m in db.members_of(task_id) {
         let Some(mut sess) = find(&m.session_id) else {
             continue;
@@ -294,26 +325,99 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             let _ = worktree::fetch_base(&repo_root, &base, std::time::Duration::from_secs(20));
             fetched.push((repo_root.clone(), base.clone()));
         }
-        let reason = if !worktree::is_clean(&wt) {
-            Some("uncommitted changes".to_string())
-        } else if !worktree::is_merged(&repo_root, &branch, &base) {
-            Some(format!("not merged into {base}"))
-        } else {
-            None
-        };
-        let why = match reason {
-            None => match worktree::remove_worktree(&repo_root, &wt, &branch) {
-                Ok(()) => {
-                    let item = format!("{} ({branch})", wt.display());
-                    log(&format!("removed {item}"));
-                    r.removed.push(item);
-                    continue;
+        if !roots.contains(&repo_root) {
+            roots.push(repo_root.clone());
+        }
+        let short_id = short(task_id);
+        let work = match worktree::current_branch(&wt) {
+            Some(head) => head,
+            None => {
+                let saved = format!("{branch}-saved");
+                match worktree::save_detached(&wt, &saved) {
+                    Ok(()) => saved,
+                    Err(e) => {
+                        r.kept.push(format!(
+                            "{} ({branch}): detached HEAD, could not save: {e}",
+                            wt.display()
+                        ));
+                        worktree::remove_cargo_targets(&wt);
+                        continue;
+                    }
                 }
-                Err(e) => e,
-            },
-            Some(why) => why,
+            }
         };
-        r.kept.push(format!("{} ({branch}): {why}", wt.display()));
+        // Build output is never worth saving: drop it before the WIP commit
+        // so `git add -A` cannot pick up an unignored target dir.
+        worktree::remove_cargo_targets(&wt);
+        if !worktree::is_clean(&wt) {
+            if let Err(e) = worktree::commit_wip(&wt, short_id) {
+                r.kept.push(format!(
+                    "{} ({work}): uncommitted changes, WIP commit failed: {e}",
+                    wt.display()
+                ));
+                continue;
+            }
+            log(&format!(
+                "saved uncommitted changes in {} as a commit on {work}",
+                wt.display()
+            ));
+        }
+        // Only branches the task created may be deleted; any other branch
+        // checked out here (e.g. Rohan's own, or local main) is left alone.
+        let owned = work == branch || work == format!("{branch}-saved");
+        let merged = worktree::is_merged(&repo_root, &work, &base);
+        let removed = if !owned {
+            worktree::remove_worktree_keep_branch(&repo_root, &wt).map(|()| {
+                log(&format!(
+                    "removed {}; left branch {work} (not created by the task)",
+                    wt.display()
+                ));
+                r.removed.push(wt.display().to_string());
+                if !merged {
+                    r.branches_kept
+                        .push(format!("{work}: not merged into {base}"));
+                }
+            })
+        } else if merged {
+            worktree::remove_worktree(&repo_root, &wt, &work).map(|()| {
+                let item = format!("{} ({work})", wt.display());
+                log(&format!("removed {item}"));
+                r.removed.push(item);
+            })
+        } else {
+            worktree::remove_worktree_keep_branch(&repo_root, &wt).map(|()| {
+                log(&format!(
+                    "removed {}; kept branch {work} (not merged into {base})",
+                    wt.display()
+                ));
+                r.removed.push(wt.display().to_string());
+                r.branches_kept
+                    .push(format!("{work}: not merged into {base}"));
+            })
+        };
+        match removed {
+            // The session switched branches: drop the recorded one too
+            // when it holds nothing unmerged.
+            Ok(()) if work != branch && worktree::is_merged(&repo_root, &branch, &base) => {
+                let _ = worktree::delete_branch(&repo_root, &branch);
+            }
+            Ok(()) => {}
+            Err(e) => {
+                r.kept.push(format!("{} ({work}): {e}", wt.display()));
+                worktree::remove_cargo_targets(&wt);
+            }
+        }
+    }
+    for root in &roots {
+        let dir = root.join(".orchestra/cargo-build");
+        let size = worktree::dir_size(&dir);
+        if size > SHARED_BUILD_CAP && !cargo_running() && std::fs::remove_dir_all(&dir).is_ok() {
+            log(&format!(
+                "removed shared build dir {} ({:.1} GiB)",
+                dir.display(),
+                size as f64 / (1u64 << 30) as f64
+            ));
+        }
     }
     let kept = r.kept.join("\n");
     // Log kept worktrees only when the list changed since the last check,
@@ -325,10 +429,11 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
     }
     let _ = db.record_cleanup(task_id, &kept);
     log(&format!(
-        "task {s} cleaned: {} stopped, {} removed, {} kept",
+        "task {s} cleaned: {} stopped, {} removed, {} kept, {} branches kept",
         r.stopped.len(),
         r.removed.len(),
-        r.kept.len()
+        r.kept.len(),
+        r.branches_kept.len()
     ));
     r
 }
@@ -608,34 +713,30 @@ mod tests {
         assert_eq!(db.cleanup_row(&t.id).unwrap().kept, "");
     }
 
-    #[test]
-    fn cleanup_keeps_dirty_and_unmerged_worktrees() {
-        use crate::repo::tests::{clone_fixture, sh};
-        let tmp = tempfile::tempdir().unwrap();
-        let clone = clone_fixture(tmp.path());
-        let wt = |name: &str| {
-            let p = tmp.path().join(name);
-            sh(
-                &clone,
-                &[
-                    "worktree",
-                    "add",
-                    "-q",
-                    "-b",
-                    &format!("b-{name}"),
-                    p.to_str().unwrap(),
-                    "trunk",
-                ],
-            );
-            p
-        };
-        let (dirty, unmerged, merged) = (wt("dirty"), wt("unmerged"), wt("merged"));
-        std::fs::write(dirty.join("scratch"), "x").unwrap();
-        std::fs::write(unmerged.join("f"), "f").unwrap();
-        sh(&unmerged, &["add", "."]);
-        sh(&unmerged, &["commit", "-q", "-m", "f"]);
+    /// A worktree at `<tmp>/<name>` on a new branch `b-<name>` off trunk.
+    fn worktree_fixture(tmp: &std::path::Path, clone: &std::path::Path, name: &str) -> PathBuf {
+        let p = tmp.join(name);
+        crate::repo::tests::sh(
+            clone,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("b-{name}"),
+                p.to_str().unwrap(),
+                "trunk",
+            ],
+        );
+        p
+    }
 
-        let mut db = Db::open_in_memory().unwrap();
+    /// Run `cleanup_with` on a Done task whose members own `wts`.
+    fn run_cleanup(
+        db: &mut Db,
+        clone: &std::path::Path,
+        wts: &[(&str, PathBuf)],
+    ) -> (String, Report) {
         let t = db
             .create_task(
                 "cleanup-fixture-orch-x1",
@@ -645,11 +746,6 @@ mod tests {
                 None,
             )
             .unwrap();
-        let wts = [
-            ("dirty", &dirty),
-            ("unmerged", &unmerged),
-            ("merged", &merged),
-        ];
         for (name, _) in wts {
             db.add_member(
                 &t.id,
@@ -658,7 +754,7 @@ mod tests {
             )
             .unwrap();
         }
-        let r = cleanup_with(&db, &t.id, |id| {
+        let r = cleanup_with(db, &t.id, |id| {
             let (name, path) = wts
                 .iter()
                 .find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
@@ -674,24 +770,114 @@ mod tests {
             s.base_ref = Some("origin/trunk".into());
             Some(s)
         });
+        (t.id, r)
+    }
+
+    fn branch_tip(clone: &std::path::Path, branch: &str) -> Option<String> {
+        crate::repo::git(
+            clone,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ],
+        )
+    }
+
+    #[test]
+    fn cleanup_removes_every_worktree_keeping_unmerged_work() {
+        use crate::repo::tests::{clone_fixture, sh};
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let wt = |n| worktree_fixture(tmp.path(), &clone, n);
+        let (merged, unmerged, dirty, renamed) =
+            (wt("merged"), wt("unmerged"), wt("dirty"), wt("renamed"));
+        std::fs::write(unmerged.join("f"), "f").unwrap();
+        sh(&unmerged, &["add", "."]);
+        sh(&unmerged, &["commit", "-q", "-m", "f"]);
+        let unmerged_tip = crate::repo::git(&unmerged, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(dirty.join("scratch"), "x").unwrap();
+        sh(&renamed, &["checkout", "-q", "-b", "other"]);
+        std::fs::write(renamed.join("g"), "g").unwrap();
+        sh(&renamed, &["add", "."]);
+        sh(&renamed, &["commit", "-q", "-m", "g"]);
+        // A pre-existing merged branch checked out in the worktree is left
+        // alone (review R2).
+        sh(&clone, &["branch", "b-existing", "trunk"]);
+        let existing = wt("ext");
+        sh(&existing, &["checkout", "-q", "b-existing"]);
+
+        let mut db = Db::open_in_memory().unwrap();
+        let wts = [
+            ("merged", merged.clone()),
+            ("unmerged", unmerged.clone()),
+            ("dirty", dirty.clone()),
+            ("renamed", renamed.clone()),
+            ("ext", existing.clone()),
+        ];
+        let (id, r) = run_cleanup(&mut db, &clone, &wts);
         assert!(r.stopped.is_empty());
-        assert_eq!(r.removed, vec![format!("{} (b-merged)", merged.display())]);
-        assert_eq!(r.kept.len(), 2, "{:?}", r.kept);
-        assert!(
-            r.kept
-                .iter()
-                .any(|k| k.contains("(b-dirty): uncommitted changes")),
-            "{:?}",
-            r.kept
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        assert_eq!(r.removed.len(), 5, "{:?}", r.removed);
+        assert!(r
+            .removed
+            .contains(&format!("{} (b-merged)", merged.display())));
+        for p in [&merged, &unmerged, &dirty, &renamed, &existing] {
+            assert!(!p.exists(), "{} still exists", p.display());
+        }
+        // Merged: branch deleted.
+        assert_eq!(branch_tip(&clone, "b-merged"), None);
+        // Unmerged: branch kept with its commit.
+        assert_eq!(branch_tip(&clone, "b-unmerged"), Some(unmerged_tip));
+        assert!(r
+            .branches_kept
+            .contains(&"b-unmerged: not merged into origin/trunk".to_string()));
+        // Dirty: the untracked file was committed to its branch.
+        assert!(branch_tip(&clone, "b-dirty").is_some());
+        assert_eq!(
+            crate::repo::git(&clone, &["show", "b-dirty:scratch"]).as_deref(),
+            Some("x")
         );
-        assert!(
-            r.kept
-                .iter()
-                .any(|k| k.contains("(b-unmerged): not merged into origin/trunk")),
-            "{:?}",
-            r.kept
+        // Renamed: the checked-out branch is kept, the recorded one deleted.
+        assert!(branch_tip(&clone, "other").is_some());
+        assert_eq!(branch_tip(&clone, "b-renamed"), None);
+        // Existing: not created by the task, so kept; recorded b-ext deleted.
+        assert!(branch_tip(&clone, "b-existing").is_some());
+        assert_eq!(branch_tip(&clone, "b-ext"), None);
+        assert_eq!(r.branches_kept.len(), 3, "{:?}", r.branches_kept);
+        assert_eq!(db.cleanup_row(&id).unwrap().kept, "");
+    }
+
+    #[test]
+    fn cleanup_saves_detached_head() {
+        use crate::repo::tests::{clone_fixture, sh};
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let detached = worktree_fixture(tmp.path(), &clone, "detached");
+        sh(&detached, &["checkout", "-q", "--detach"]);
+        std::fs::write(detached.join("d"), "d").unwrap();
+        sh(&detached, &["add", "."]);
+        sh(&detached, &["commit", "-q", "-m", "d"]);
+        let tip = crate::repo::git(&detached, &["rev-parse", "HEAD"]).unwrap();
+        // Detached at trunk (merged) with uncommitted work (review R1): the
+        // WIP must land on the saved branch, which is then kept.
+        let dirty = worktree_fixture(tmp.path(), &clone, "dirtydet");
+        sh(&dirty, &["checkout", "-q", "--detach"]);
+        std::fs::write(dirty.join("wip"), "w").unwrap();
+
+        let mut db = Db::open_in_memory().unwrap();
+        let (_, r) = run_cleanup(
+            &mut db,
+            &clone,
+            &[("detached", detached.clone()), ("dirtydet", dirty.clone())],
         );
-        assert!(dirty.exists() && unmerged.exists() && !merged.exists());
-        assert_eq!(db.cleanup_row(&t.id).unwrap().kept, r.kept.join("\n"));
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        assert!(!detached.exists() && !dirty.exists());
+        assert_eq!(branch_tip(&clone, "b-detached-saved"), Some(tip));
+        assert_eq!(
+            crate::repo::git(&clone, &["show", "b-dirtydet-saved:wip"]).as_deref(),
+            Some("w")
+        );
     }
 }
