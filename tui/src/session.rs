@@ -723,7 +723,7 @@ fn find_running(json: &str, session_id: &str) -> Option<RunningClaude> {
 }
 
 /// One `~/.claude/sessions/<pid>.json` record.
-struct ClaudeProc {
+pub(crate) struct ClaudeProc {
     pid: u32,
     proc_start: String,
     session_id: String,
@@ -732,7 +732,12 @@ struct ClaudeProc {
     updated: u64,
 }
 
-fn read_claude_procs(dir: &Path) -> Vec<ClaudeProc> {
+/// Claude Code's process records, read once per scan.
+pub(crate) fn claude_procs() -> Vec<ClaudeProc> {
+    read_claude_procs(&paths::claude_sessions_dir())
+}
+
+pub(crate) fn read_claude_procs(dir: &Path) -> Vec<ClaudeProc> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -785,39 +790,65 @@ pub fn pid_start(pid: u32) -> Option<String> {
     rest.split_whitespace().nth(19).map(str::to_string)
 }
 
+/// Whether process `pid` runs and started at `start` (not a reused pid).
+pub fn pid_alive(pid: u32, start: &str) -> bool {
+    pid_start(pid).as_deref() == Some(start)
+}
+
 /// The Claude Code session id that session `current` of tmux session
 /// `name` has moved to, if it moved. A live Claude process in that tmux
 /// session decides; with none, follow Claude Code's record of earlier
-/// ids (`formerNames`) from `current`.
+/// ids (`formerNames`) from `current` among that tmux session's records.
 pub fn rotated_claude_id(name: &str, current: &str) -> Option<String> {
-    rotated_claude_id_in(
-        &paths::claude_sessions_dir(),
-        name,
-        current,
-        |pid, start| pid_start(pid).as_deref() == Some(start),
-    )
+    rotated_claude_id_from(&claude_procs(), name, current, pid_alive)
 }
 
+#[cfg(test)]
 pub(crate) fn rotated_claude_id_in(
     dir: &Path,
     name: &str,
     current: &str,
     alive: impl Fn(u32, &str) -> bool,
 ) -> Option<String> {
-    let procs = read_claude_procs(dir);
+    rotated_claude_id_from(&read_claude_procs(dir), name, current, alive)
+}
+
+pub(crate) fn rotated_claude_id_from(
+    procs: &[ClaudeProc],
+    name: &str,
+    current: &str,
+    alive: impl Fn(u32, &str) -> bool,
+) -> Option<String> {
     let prefix = format!("{name}:");
-    let live = procs
+    let ours: Vec<&ClaudeProc> = procs
         .iter()
-        .filter(|p| {
-            p.tmux.starts_with(&prefix) && !p.proc_start.is_empty() && alive(p.pid, &p.proc_start)
-        })
-        .max_by_key(|p| p.updated);
-    if let Some(p) = live {
-        return (p.session_id != current).then(|| p.session_id.clone());
+        .filter(|p| p.tmux.starts_with(&prefix))
+        .collect();
+    let live: Vec<&ClaudeProc> = ours
+        .iter()
+        .copied()
+        .filter(|p| !p.proc_start.is_empty() && alive(p.pid, &p.proc_start))
+        .collect();
+    let moved_to = |id: &str| (id != current).then(|| id.to_string());
+    match live.as_slice() {
+        [] => {}
+        [one] => return moved_to(&one.session_id),
+        _ => {
+            // Another Claude in the same tmux session (a second window):
+            // only one linked to `current` may move it.
+            let linked: Vec<&&ClaudeProc> = live
+                .iter()
+                .filter(|p| p.session_id == current || p.former.iter().any(|f| f == current))
+                .collect();
+            return match linked.as_slice() {
+                [one] => moved_to(&one.session_id),
+                _ => None,
+            };
+        }
     }
     let mut cur = current.to_string();
     for _ in 0..8 {
-        let next = procs
+        let next = ours
             .iter()
             .filter(|p| p.former.contains(&cur) && p.session_id != cur)
             .max_by_key(|p| p.updated);
@@ -827,6 +858,14 @@ pub(crate) fn rotated_claude_id_in(
         }
     }
     (cur != current).then_some(cur)
+}
+
+/// Whether Claude Code has written a transcript for `sess` under `id` (a
+/// new id has none until its first write, e.g. right after /clear).
+pub fn claude_transcript_exists(sess: &Session, id: &str) -> bool {
+    let mut c = sess.clone_for_read();
+    c.external_id = Some(id.to_string());
+    crate::switch::native_transcript(&c).is_some()
 }
 
 /// Record that Claude Code moved `sess` to session id `new`.
@@ -850,11 +889,11 @@ pub fn follow_claude_rotation(sess: &mut Session) -> bool {
     }
     let current = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
     match rotated_claude_id(&sess.name, &current) {
-        Some(new) => {
+        Some(new) if claude_transcript_exists(sess, &new) => {
             adopt_claude_id(sess, &new);
             true
         }
-        None => false,
+        _ => false,
     }
 }
 
@@ -2174,17 +2213,88 @@ mod tests {
             &[
                 (
                     "2.json",
-                    r#"{"pid":2,"sessionId":"B","formerNames":[{"sessionId":"A"}]}"#,
+                    r#"{"pid":2,"sessionId":"B","tmux":"s1:@1.%1","formerNames":[{"sessionId":"A"}]}"#,
                 ),
                 (
                     "3.json",
-                    r#"{"pid":3,"sessionId":"C","formerNames":[{"sessionId":"B"}]}"#,
+                    r#"{"pid":3,"sessionId":"C","tmux":"s1:@1.%1","formerNames":[{"sessionId":"B"}]}"#,
                 ),
             ],
         );
         let got = rotated_claude_id_in(&dir, "s1", "A", |_, _| false);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(got.as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn rotation_two_live_records_keep_current() {
+        let dir = rot_dir(
+            "two-keep",
+            &[
+                (
+                    "1.json",
+                    r#"{"pid":1,"procStart":"10","sessionId":"A","tmux":"s1:@1.%1","updatedAt":1}"#,
+                ),
+                (
+                    "2.json",
+                    r#"{"pid":2,"procStart":"20","sessionId":"B","tmux":"s1:@2.%2","updatedAt":9}"#,
+                ),
+            ],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "A", |_, _| true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn rotation_two_live_records_follow_linked() {
+        let dir = rot_dir(
+            "two-follow",
+            &[
+                (
+                    "2.json",
+                    r#"{"pid":2,"procStart":"20","sessionId":"B","tmux":"s1:@1.%1","updatedAt":1,"formerNames":[{"sessionId":"A"}]}"#,
+                ),
+                (
+                    "3.json",
+                    r#"{"pid":3,"procStart":"30","sessionId":"C","tmux":"s1:@2.%2","updatedAt":9}"#,
+                ),
+            ],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "A", |_, _| true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.as_deref(), Some("B"));
+    }
+
+    #[test]
+    fn rotation_chain_ignores_other_tmux() {
+        let dir = rot_dir(
+            "chain-other",
+            &[(
+                "2.json",
+                r#"{"pid":2,"sessionId":"B","tmux":"other:@1.%1","formerNames":[{"sessionId":"A"}]}"#,
+            )],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "A", |_, _| false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn claude_transcript_exists_false_without_file() {
+        let wt = std::env::temp_dir().join(format!("orchestra-cte-{}", std::process::id()));
+        std::fs::create_dir_all(&wt).unwrap();
+        let s = Session::new(
+            "n".into(),
+            "p".into(),
+            wt.to_string_lossy().into_owned(),
+            Backend::Claude,
+        );
+        let id = uuid::Uuid::new_v4().to_string();
+        let got = claude_transcript_exists(&s, &id);
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert!(!got);
+        assert_eq!(s.external_id, None);
     }
 
     #[test]
