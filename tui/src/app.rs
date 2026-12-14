@@ -2294,6 +2294,14 @@ impl App {
         true
     }
 
+    /// Esc to the menu the selected task is waiting on (e.g. to dismiss a
+    /// Claude Code question), keeping the reply box open.
+    pub(crate) fn send_menu_escape(&mut self) {
+        if self.send_menu_key("Escape") {
+            self.status_message = "Sent Esc to the agent · ctrl+g back to board".into();
+        }
+    }
+
     pub(crate) fn start_rhs_reply(&mut self) {
         if let Some(id) = self.follow_pending.take() {
             if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
@@ -2678,9 +2686,9 @@ impl App {
         }
     }
 
-    /// Esc in the reply box: with messages queued for a working agent,
-    /// interrupt it so they go in now; otherwise leave the reply box.
     /// Esc in the reply box, first match wins:
+    /// 0. a menu is showing and nothing is typed: keys.rs sends Esc to the
+    ///    agent instead (see `handle_rhs_reply_key`);
     /// 1. the chosen agent is working or has queued messages: interrupt it
     ///    (and send the queue), as Esc does in the agent's own terminal;
     /// 2. the board's document viewer is open: close it;
@@ -2730,6 +2738,13 @@ impl App {
                 return;
             }
         }
+        self.rhs_leave();
+    }
+
+    /// Leave the reply box without touching the agent: close the board's
+    /// document viewer if it is open, else go back to the board's prompt
+    /// (and out of the focus view). Ctrl+G, and Esc's last steps.
+    pub(crate) fn rhs_leave(&mut self) {
         self.interrupted = None;
         if self.focus_task.is_none() && self.rhs_task_id().is_some() && self.rhs_view().doc_open {
             self.close_doc();
@@ -6525,6 +6540,92 @@ mod tests {
             "the next Esc goes to the board's prompt"
         );
         assert!(app.interrupted.is_none());
+    }
+
+    fn show_menu(app: &mut App) {
+        let idx = app.rhs_session().unwrap();
+        let name = app.sessions[idx].name.clone();
+        app.activity.insert(
+            name,
+            Activity {
+                waiting: true,
+                menu: Some(vec!["1. Yes".into(), "2. No".into()]),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers) {
+        crate::keys::handle_rhs_reply_key(app, crossterm::event::KeyEvent::new(code, mods));
+    }
+
+    #[test]
+    fn reply_esc_with_menu_stays_in_reply_box() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        show_menu(&mut app);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(
+            app.input_mode,
+            InputMode::RhsReply,
+            "Esc goes to the agent's menu"
+        );
+        assert!(app.interrupted.is_none());
+    }
+
+    #[test]
+    fn reply_esc_with_menu_and_text_leaves() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        show_menu(&mut app);
+        app.rhs_input = "hi".into();
+        app.rhs_cursor = 2;
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn reply_ctrl_g_leaves_even_with_menu() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        show_menu(&mut app);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn reply_ctrl_g_closes_documents_first() {
+        let (mut app, _) = task_with_workers();
+        app.select_doc(0);
+        app.input_mode = InputMode::RhsReply;
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert!(
+            !app.rhs_view().doc_open,
+            "the first Ctrl+G closes the viewer"
+        );
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
     }
 
     fn queued_state(v: u8) -> Arc<AtomicU8> {

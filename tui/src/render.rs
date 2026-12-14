@@ -47,7 +47,8 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                 &[
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
                     ("enter", "open selected task full-screen"),
-                    ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9)"),
+                    ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9, esc goes to the agent)"),
+                    ("ctrl+g in reply", "leave the reply box, back to the board (esc goes to the agent while it shows a question)"),
                     ("ctrl+f", "focus view: conversation left, documents right; esc back"),
                     ("tab / shift+tab / ctrl+d", "show the task's documents next to the chat; × closes them"),
                     ("< > / tab in reply", "previous / next document: plan, implementation, testing, review"),
@@ -905,7 +906,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
         if app.selected_menu().is_some() {
-            "answering — ↑↓ move · enter selects · 1–9 picks · esc back to board (then enter opens the session)".into()
+            "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g back to board".into()
         } else if app.selected_has_queue() {
             "replying — enter to send · ↑ edits the queued messages · tab document · esc interrupts the agent and sends the queued messages".into()
         } else if app
