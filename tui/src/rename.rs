@@ -73,12 +73,15 @@ pub fn sanitize_name(raw: &str) -> String {
 }
 
 fn tmux_alive(name: &str) -> bool {
-    Command::new("tmux")
+    crate::tmux::cmd([
         // `=`: exact name; without it tmux falls back to a prefix match.
-        .args(["has-session", "-t", &format!("={name}")])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+        "has-session",
+        "-t",
+        &format!("={name}"),
+    ])
+    .output()
+    .map(|o| o.status.success())
+    .unwrap_or(false)
 }
 
 /// Rename a session end-to-end. `display` is the raw user input; the
@@ -110,8 +113,7 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
 
     // 1. tmux session.
     if tmux_alive(old) {
-        let ok = Command::new("tmux")
-            .args(["rename-session", "-t", old, &new])
+        let ok = crate::tmux::cmd(["rename-session", "-t", old, &new])
             .status()
             .map(|s| s.success())
             .unwrap_or(false);

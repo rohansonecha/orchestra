@@ -111,8 +111,7 @@ pub fn current_session() -> Option<Session> {
         return Some(s);
     }
     std::env::var_os("TMUX")?;
-    let out = std::process::Command::new("tmux")
-        .args(["display-message", "-p", "#S"])
+    let out = crate::tmux::cmd(["display-message", "-p", "#S"])
         .output()
         .ok()?;
     find_session(String::from_utf8_lossy(&out.stdout).trim())

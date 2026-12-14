@@ -54,6 +54,7 @@ mod spawn;
 mod switch;
 mod task;
 mod term_frame;
+mod tmux;
 mod view_state;
 mod watch;
 mod worktree;
@@ -585,16 +586,14 @@ fn restart_background_services() -> Vec<&'static str> {
         .into_iter()
         .filter(|name| {
             let target = format!("={name}");
-            let running = Command::new("tmux")
-                .args(["has-session", "-t", &target])
+            let running = crate::tmux::cmd(["has-session", "-t", &target])
                 .stderr(std::process::Stdio::null())
                 .status()
                 .is_ok_and(|s| s.success());
             if !running {
                 return false;
             }
-            let ok = Command::new("tmux")
-                .args(["respawn-pane", "-k", "-t", &format!("{target}:")])
+            let ok = crate::tmux::cmd(["respawn-pane", "-k", "-t", &format!("{target}:")])
                 .status()
                 .is_ok_and(|s| s.success());
             if !ok {

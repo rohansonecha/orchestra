@@ -2,7 +2,6 @@
 // inline input modes (dispatch, rename, new project), plus tmux attach.
 
 use std::io;
-use std::process::Command;
 
 use crossterm::event::{self, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use crossterm::execute;
@@ -766,10 +765,7 @@ pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
 
     session::session_look(name);
     crate::health::phase(crate::health::ATTACHED);
-    let status = Command::new("tmux")
-        .arg("attach")
-        .arg("-t")
-        .arg(name)
+    let status = crate::tmux::cmd(["attach", "-t", name])
         .env("TERM", "xterm-256color")
         .status();
 

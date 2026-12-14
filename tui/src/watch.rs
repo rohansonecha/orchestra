@@ -9,6 +9,7 @@
 // re-execs itself.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -54,16 +55,21 @@ pub fn ensure() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let _ = std::process::Command::new("tmux")
-        .args(["new-session", "-d", "-s", &name, "-e"])
-        .arg(format!("HOME={}", paths::home().display()))
-        .arg("-e")
-        .arg(format!("ORCHESTRA_WATCH_NAME={name}"))
-        .arg(&exe)
-        .arg("watch")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    let _ = crate::tmux::cmd([
+        OsStr::new("new-session"),
+        OsStr::new("-d"),
+        OsStr::new("-s"),
+        OsStr::new(&name),
+        OsStr::new("-e"),
+        OsStr::new(&format!("HOME={}", paths::home().display())),
+        OsStr::new("-e"),
+        OsStr::new(&format!("ORCHESTRA_WATCH_NAME={name}")),
+        exe.as_os_str(),
+        OsStr::new("watch"),
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null())
+    .status();
     let _ = tmux(&["set-option", "-t", &name, "remain-on-exit", "off"]);
 }
 
@@ -72,16 +78,14 @@ pub fn watcher_running(name: &str) -> bool {
     if !session::tmux_alive(name) {
         return false;
     }
-    let out = std::process::Command::new("tmux")
-        .args(["display-message", "-p", "-t", name, "#{pane_dead}"])
+    let out = crate::tmux::cmd(["display-message", "-p", "-t", name, "#{pane_dead}"])
         .stderr(std::process::Stdio::null())
         .output();
     matches!(out, Ok(o) if o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "0")
 }
 
 fn tmux(args: &[&str]) -> std::io::Result<std::process::ExitStatus> {
-    std::process::Command::new("tmux")
-        .args(args)
+    crate::tmux::cmd(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()

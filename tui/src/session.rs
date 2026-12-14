@@ -292,17 +292,16 @@ pub fn still_starting(created: Option<u64>, now: u64) -> bool {
 
 /// When tmux session `name` (exact name) was created, in unix seconds.
 pub fn tmux_session_created(name: &str) -> Option<u64> {
-    let out = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &format!("={name}:"),
-            "#{session_created}",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = crate::tmux::cmd([
+        "display-message",
+        "-p",
+        "-t",
+        &format!("={name}:"),
+        "#{session_created}",
+    ])
+    .stderr(Stdio::null())
+    .output()
+    .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
@@ -556,9 +555,7 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
 pub fn bind_typing_in_copy_mode() {
     const MARK: &str = "@orchestra_typing_keys";
     const VERSION: &str = "1";
-    let current = Command::new("tmux")
-        .args(["show-options", "-gqv", MARK])
-        .output();
+    let current = crate::tmux::cmd(["show-options", "-gqv", MARK]).output();
     if current.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == VERSION) {
         return;
     }
@@ -575,8 +572,7 @@ pub fn bind_typing_in_copy_mode() {
             }
             call.extend(cmd.iter().map(String::as_str));
         }
-        let ok = Command::new("tmux")
-            .args(&call)
+        let ok = crate::tmux::cmd(&call)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -719,6 +715,7 @@ fn find_running(json: &str, session_id: &str) -> Option<RunningClaude> {
 /// Shell command tmux runs on Left (see `orchestra tmux-left`). If the
 /// orchestra binary is gone the command fails and Left goes to the agent.
 fn left_key_check() -> String {
+    // Runs inside the tmux server, so bare tmux reaches that same server.
     format!(
         "{} tmux-left '#{{session_name}}' '#{{pane_id}}' '#{{cursor_x}}' '#{{cursor_y}}'",
         sq(&orchestra_bin())
@@ -847,8 +844,7 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
     // ANSI escapes when x == 0 so Left inside text moves the cursor instead
     // of detaching.
     if x == 0 {
-        if let Ok(out) = Command::new("tmux")
-            .args(["capture-pane", "-p", "-e", "-t", pane])
+        if let Ok(out) = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", pane])
             .stderr(Stdio::null())
             .output()
         {
@@ -859,8 +855,7 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
         }
     }
     let y = y.to_string();
-    let line = Command::new("tmux")
-        .args(["capture-pane", "-p", "-t", pane, "-S", &y, "-E", &y])
+    let line = crate::tmux::cmd(["capture-pane", "-p", "-t", pane, "-S", &y, "-E", &y])
         .stderr(Stdio::null())
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
@@ -946,6 +941,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
     let env_file = sq(&paths::env_file().to_string_lossy());
+    // Runs inside the tmux server, so bare tmux reaches that same server.
     let ready_check = match sess.backend {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
@@ -988,19 +984,24 @@ bind-key -n C-c detach-client
 
     // Long scrollback, so the whole conversation stays scrollable. It
     // applies to panes created after it is set, hence before new-session.
-    let _ = Command::new("tmux")
-        .args(["set-option", "-g", "history-limit", "50000"])
+    let _ = crate::tmux::cmd(["set-option", "-g", "history-limit", "50000"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let status = Command::new("tmux")
-        .args(["new-session", "-d", "-s", name, "-c", &sess.worktree_path])
-        .arg("bash")
-        .arg("-c")
-        .arg(&cmd_str)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
+    let status = crate::tmux::cmd([
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "-c",
+        &sess.worktree_path,
+        "bash",
+        "-c",
+        &cmd_str,
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()?;
     if !status.success() {
         return Err(std::io::Error::other("tmux new-session failed"));
     }
@@ -1022,21 +1023,19 @@ bind-key -n C-c detach-client
 pub fn apply_tmux_setup(left_check: &str) {
     // Set keybindings after session creation as a fallback, in case
     // the tmux server was already running without ~/.tmux.conf.
-    let _ = Command::new("tmux")
-        .args([
-            "bind-key",
-            "-n",
-            "Left",
-            "if-shell",
-            left_check,
-            "detach-client",
-            "send-keys Left",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    let _ = Command::new("tmux")
-        .args(["bind-key", "-n", "C-c", "detach-client"])
+    let _ = crate::tmux::cmd([
+        "bind-key",
+        "-n",
+        "Left",
+        "if-shell",
+        left_check,
+        "detach-client",
+        "send-keys Left",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status();
+    let _ = crate::tmux::cmd(["bind-key", "-n", "C-c", "detach-client"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -1046,17 +1045,14 @@ pub fn apply_tmux_setup(left_check: &str) {
     // highlight (a kept one lingers while scrolling) and stay at the
     // scrolled position. No "Copied" message: tmux cannot know whether the
     // terminal accepted it.
-    let _ = Command::new("tmux")
-        .args(["set-option", "-s", "set-clipboard", "on"])
-        .status();
+    let _ = crate::tmux::cmd(["set-option", "-s", "set-clipboard", "on"]).status();
     // Modified keys (Shift+Enter, Shift+Tab, ...) reach the agents in the
     // CSI u encoding pi and Claude Code expect; tmux's default (xterm)
     // makes pi warn at startup. The format option is tmux 3.5+.
     // Agents print links as OSC 8 hyperlinks (text like "PR #5" that
     // points at a URL). tmux passes them to the terminal only if it is
     // told the terminal supports them; otherwise Cmd+click does nothing.
-    let has_hyperlinks = Command::new("tmux")
-        .args(["show-options", "-sv", "terminal-features"])
+    let has_hyperlinks = crate::tmux::cmd(["show-options", "-sv", "terminal-features"])
         .output()
         .is_ok_and(|o| {
             String::from_utf8_lossy(&o.stdout)
@@ -1064,20 +1060,17 @@ pub fn apply_tmux_setup(left_check: &str) {
                 .any(|l| l.trim() == "*:hyperlinks")
         });
     if !has_hyperlinks {
-        let _ = Command::new("tmux")
-            .args(["set-option", "-as", "terminal-features", ",*:hyperlinks"])
+        let _ = crate::tmux::cmd(["set-option", "-as", "terminal-features", ",*:hyperlinks"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
-    let _ = Command::new("tmux")
-        .args(["set-option", "-s", "extended-keys", "on"])
+    let _ = crate::tmux::cmd(["set-option", "-s", "extended-keys", "on"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     if tmux_server_version().is_some_and(|v| v >= (3, 5)) {
-        let _ = Command::new("tmux")
-            .args(["set-option", "-s", "extended-keys-format", "csi-u"])
+        let _ = crate::tmux::cmd(["set-option", "-s", "extended-keys-format", "csi-u"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1088,46 +1081,44 @@ pub fn apply_tmux_setup(left_check: &str) {
     // clicking clears it.
     let tiny = "#{&&:#{==:#{selection_start_y},#{selection_end_y}},#{&&:#{<=:#{e|-|:#{selection_end_x},#{selection_start_x}},1},#{>=:#{e|-|:#{selection_end_x},#{selection_start_x}},-1}}}";
     for table in ["copy-mode", "copy-mode-vi"] {
-        let _ = Command::new("tmux")
-            .args([
-                "bind-key",
-                "-T",
-                table,
-                "MouseDragEnd1Pane",
-                "if-shell",
-                "-F",
-                tiny,
-                "send-keys -X cancel",
-                "send-keys -X copy-pipe-no-clear",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = crate::tmux::cmd([
+            "bind-key",
+            "-T",
+            table,
+            "MouseDragEnd1Pane",
+            "if-shell",
+            "-F",
+            tiny,
+            "send-keys -X cancel",
+            "send-keys -X copy-pipe-no-clear",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
         for (key, dir) in [
             ("WheelUpPane", "scroll-up"),
             ("WheelDownPane", "scroll-down"),
         ] {
-            let _ = Command::new("tmux")
-                .args([
-                    "bind-key",
-                    "-T",
-                    table,
-                    key,
-                    "select-pane",
-                    "\\;",
-                    "send-keys",
-                    "-X",
-                    "clear-selection",
-                    "\\;",
-                    "send-keys",
-                    "-X",
-                    "-N",
-                    "5",
-                    dir,
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = crate::tmux::cmd([
+                "bind-key",
+                "-T",
+                table,
+                key,
+                "select-pane",
+                "\\;",
+                "send-keys",
+                "-X",
+                "clear-selection",
+                "\\;",
+                "send-keys",
+                "-X",
+                "-N",
+                "5",
+                dir,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
         }
     }
     bind_typing_in_copy_mode();
@@ -1142,8 +1133,7 @@ pub fn apply_tmux_setup(left_check: &str) {
         ("bg=#264f78,fg=default", "bg=default,fg=#999999")
     };
     for (opt, val) in [("mode-style", mode), ("message-style", msg)] {
-        let _ = Command::new("tmux")
-            .args(["set-option", "-g", opt, val])
+        let _ = crate::tmux::cmd(["set-option", "-g", opt, val])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1155,8 +1145,7 @@ pub fn apply_tmux_setup(left_check: &str) {
             ("copy-mode-position-format", ""),
             ("copy-mode-selection-style", mode),
         ] {
-            let _ = Command::new("tmux")
-                .args(["set-option", "-g", opt, val])
+            let _ = crate::tmux::cmd(["set-option", "-g", opt, val])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
@@ -1171,8 +1160,7 @@ pub fn apply_tmux_setup(left_check: &str) {
         let hook = format!(
             "if-shell -F \"#{{&&:#{{@orchestra}},#{{pane_in_mode}}}}\" \"set -w cursor-colour {bg} ; set -w cursor-style bar\" \"set -wu cursor-colour ; set -wu cursor-style\""
         );
-        let _ = Command::new("tmux")
-            .args(["set-hook", "-g", "pane-mode-changed", &hook])
+        let _ = crate::tmux::cmd(["set-hook", "-g", "pane-mode-changed", &hook])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1190,9 +1178,7 @@ pub fn apply_tmux_setup(left_check: &str) {
         ("copy-mode", "MouseUp1Pane", ["if-shell", "-F", "#{@orchestra}", "send-keys -X cancel", "send-keys -X clear-selection"]),
         ("copy-mode-vi", "MouseUp1Pane", ["if-shell", "-F", "#{@orchestra}", "send-keys -X cancel", "send-keys -X clear-selection"]),
     ] {
-        let _ = Command::new("tmux")
-            .args(["bind-key", "-T", table, key])
-            .args(cmd)
+        let _ = crate::tmux::cmd(["bind-key", "-T", table, key].into_iter().chain(cmd))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1201,27 +1187,25 @@ pub fn apply_tmux_setup(left_check: &str) {
     // orchestra", not "move the copy-mode cursor".
     let is_orch = format!("{} is-orchestra '#{{session_name}}'", sq(&orchestra_bin()));
     for table in ["copy-mode", "copy-mode-vi"] {
-        let _ = Command::new("tmux")
-            .args([
-                "bind-key",
-                "-T",
-                table,
-                "Left",
-                "if-shell",
-                &is_orch,
-                "send-keys -X cancel ; detach-client",
-                "send-keys -X cursor-left",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let _ = crate::tmux::cmd([
+            "bind-key",
+            "-T",
+            table,
+            "Left",
+            "if-shell",
+            &is_orch,
+            "send-keys -X cancel ; detach-client",
+            "send-keys -X cursor-left",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
     }
 }
 
 /// The running tmux server's version as (major, minor), e.g. "3.7c" → (3, 7).
 fn tmux_server_version() -> Option<(u32, u32)> {
-    let out = Command::new("tmux")
-        .args(["display-message", "-p", "#{version}"])
+    let out = crate::tmux::cmd(["display-message", "-p", "#{version}"])
         .output()
         .ok()?;
     parse_tmux_version(String::from_utf8_lossy(&out.stdout).trim())
@@ -1238,13 +1222,9 @@ fn parse_tmux_version(v: &str) -> Option<(u32, u32)> {
 /// server now (typing keys are re-bound even if already marked), and tag
 /// and style every running orchestra session.
 pub fn tmux_setup_now() {
-    let _ = Command::new("tmux")
-        .args(["set-option", "-gu", "@orchestra_typing_keys"])
-        .status();
+    let _ = crate::tmux::cmd(["set-option", "-gu", "@orchestra_typing_keys"]).status();
     apply_tmux_setup(&left_key_check());
-    let out = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output();
+    let out = crate::tmux::cmd(["list-sessions", "-F", "#{session_name}"]).output();
     for name in out
         .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
         .unwrap_or_default()
@@ -1260,8 +1240,7 @@ pub fn tmux_setup_now() {
 /// (mouse rules above apply only to these), no status bar, mouse on.
 pub fn session_look(name: &str) {
     for (opt, val) in [("@orchestra", "1"), ("status", "off"), ("mouse", "on")] {
-        let _ = Command::new("tmux")
-            .args(["set-option", "-t", name, opt, val])
+        let _ = crate::tmux::cmd(["set-option", "-t", name, opt, val])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1309,15 +1288,13 @@ pub fn save_sessions(_sessions: &[Session]) {}
 /// Every tmux session, and whether a terminal has it open, from a single
 /// `tmux list-sessions` call (empty when no tmux server is running).
 pub fn tmux_sessions() -> HashMap<String, bool> {
-    let Ok(out) = Command::new("tmux")
-        .args([
-            "list-sessions",
-            "-F",
-            "#{session_name}\t#{session_attached}",
-        ])
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let Ok(out) = crate::tmux::cmd([
+        "list-sessions",
+        "-F",
+        "#{session_name}\t#{session_attached}",
+    ])
+    .stderr(Stdio::null())
+    .output() else {
         return HashMap::new();
     };
     String::from_utf8_lossy(&out.stdout)
@@ -1329,16 +1306,17 @@ pub fn tmux_sessions() -> HashMap<String, bool> {
 
 /// Check if a tmux session is alive.
 pub fn tmux_alive(name: &str) -> bool {
-    Command::new("tmux")
-        .arg("has-session")
-        .arg("-t")
+    crate::tmux::cmd([
+        "has-session",
+        "-t",
         // `=`: exact name; without it tmux falls back to a prefix match.
-        .arg(format!("={name}"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        &format!("={name}"),
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .status()
+    .map(|s| s.success())
+    .unwrap_or(false)
 }
 
 /// Save a single session's state to disk. Called immediately after
@@ -1426,8 +1404,7 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
-    let _ = Command::new("tmux")
-        .args(["kill-session", "-t", &sess.name])
+    let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
