@@ -9,6 +9,8 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+source "$SCRIPT_DIR/lib/tmux-isolation.sh"
+trap orch_test_cleanup EXIT
 
 echo "============================================"
 echo "  Orchestra Test Suite"
@@ -28,11 +30,11 @@ bash "$SCRIPT_DIR/upgrade.sh"
 echo ""
 
 echo "--- orchestra task CLI ---"
-(cd "$SCRIPT_DIR/../tui" && source ~/.cargo/env && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
+(cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
 echo ""
 
 echo "--- Rust unit tests ---"
-cd "$SCRIPT_DIR/../tui" && source ~/.cargo/env && env -u TMUX cargo test --quiet 2>&1 | tail -5
+cd "$SCRIPT_DIR/../tui" && env -u TMUX cargo test --quiet 2>&1 | tail -5
 echo ""
 
 echo "============================================"
