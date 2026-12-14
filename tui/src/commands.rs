@@ -827,12 +827,18 @@ pub fn loop_tmux_name(session: &str) -> String {
     format!("loop-{session}")
 }
 
+/// The exact-match tmux target for a loop runner: a bare `-t loop-x`
+/// would also match a session whose name only starts with `loop-x`.
+fn loop_tmux_target(session: &str) -> String {
+    format!("={}", loop_tmux_name(session))
+}
+
 /// Start (or replace) the loop runner: its own tmux session that waits,
 /// and types the prompt only when the agent is idle.
 pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> {
     let runner = loop_tmux_name(session);
     let _ = Command::new("tmux")
-        .args(["kill-session", "-t", &runner])
+        .args(["kill-session", "-t", &loop_tmux_target(session)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -857,14 +863,14 @@ pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> 
 
 pub fn stop_loop(session: &str) -> bool {
     Command::new("tmux")
-        .args(["kill-session", "-t", &loop_tmux_name(session)])
+        .args(["kill-session", "-t", &loop_tmux_target(session)])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
 }
 
 pub fn loop_running(session: &str) -> bool {
-    crate::session::tmux_alive(&loop_tmux_name(session))
+    crate::session::tmux_alive(&loop_tmux_target(session))
 }
 
 // ---------------------------------------------------------------------------

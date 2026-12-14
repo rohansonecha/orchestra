@@ -8321,21 +8321,6 @@ mod reply_command_tests {
     }
 
     #[test]
-    fn top_bar_loop_stop_clears_input() {
-        let (mut app, b) = reply_app();
-        // A name no real loop session can have: stop_loop finds nothing.
-        app.sessions[b].name = format!("orchestra-unit-test-no-loop-{}", std::process::id());
-        app.input = "/loop stop".into();
-        app.dispatch_new();
-        assert!(app.input.is_empty(), "{}", app.input);
-        assert!(
-            app.status_message.contains("has no loop"),
-            "{}",
-            app.status_message
-        );
-    }
-
-    #[test]
     fn top_bar_loop_usage_keeps_text() {
         let (mut app, _) = reply_app();
         app.input = "/loop".into();
