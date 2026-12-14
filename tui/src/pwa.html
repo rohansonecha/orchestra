@@ -108,10 +108,10 @@
   .empty { text-align: center; color: var(--dim); padding: 48px 20px; font-size: 14px; }
   .composer {
     display: flex; gap: 8px; align-items: flex-end;
-    padding: 8px 12px calc(env(safe-area-inset-bottom) + 10px);
+    padding: 8px 12px max(10px, env(safe-area-inset-bottom));
     background: var(--surface); border-top: 1px solid var(--border); flex-shrink: 0;
   }
-  /* Keyboard open: iOS keeps the home-indicator inset, which would leave a gap. */
+  /* Keyboard open: iOS keeps the home-indicator inset, which would leave a gap above the keyboard. */
   .kb .composer { padding-bottom: 10px; }
   .composer textarea {
     flex: 1; resize: none; border: 1px solid var(--border); border-radius: 18px;
@@ -792,7 +792,7 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   const vv = window.visualViewport;
   if (!vv) return;
   const root = document.documentElement;
-  let last = 0, lastTop = 0;
+  let last = 0, lastTop = 0, tallest = 0, lastW = 0;
   const fit = () => {
     const h = Math.round(vv.height);
     if (h !== last) { last = h; root.style.setProperty('--app-h', h + 'px'); }
@@ -800,7 +800,13 @@ document.getElementById('replyForm').onsubmit = async (e) => {
     // the pan so the header and composer stay on screen.
     const top = Math.round(vv.offsetTop);
     if (top !== lastTop) { lastTop = top; root.style.setProperty('--app-top', top + 'px'); }
-    root.classList.toggle('kb', vv.height < root.clientHeight - 100);
+    // Keyboard open = the visual viewport is well below the tallest height seen
+    // at this width. Do not rely on clientHeight alone: some iOS versions shrink
+    // it with the keyboard, and then kb never turned on. Rotation resets it.
+    const w = Math.round(vv.width);
+    if (w !== lastW) { lastW = w; tallest = 0; }
+    tallest = Math.max(tallest, h, root.clientHeight);
+    root.classList.toggle('kb', h < tallest - 100);
     if (window.scrollY !== 0 || window.scrollX !== 0) window.scrollTo(0, 0);
   };
   vv.addEventListener('resize', fit);
