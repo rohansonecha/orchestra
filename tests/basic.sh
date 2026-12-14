@@ -23,6 +23,8 @@ source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
 
 ORCHESTRA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BIN="${BIN:-$ORCHESTRA_DIR/tui/target/release/orchestra}"
+(cd "$ORCHESTRA_DIR/tui" && cargo build --release --quiet)
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 
 PASS=0
 FAIL=0

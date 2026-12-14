@@ -16,6 +16,7 @@ TMUX="$(command tmux -L "$OUTER" display-message -p -t =victim: '#{socket_path}'
 export TMUX
 
 source "$TESTS_DIR/lib/tmux-isolation.sh"
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 
 PASS=0; FAIL=0
 pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
