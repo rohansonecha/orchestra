@@ -92,11 +92,17 @@ pub(crate) fn handle_doc_focus_key(app: &mut App, key: event::KeyEvent) -> bool 
     false
 }
 
-fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
+pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
+        // Answering a menu with nothing typed: Esc goes to the agent (e.g. to
+        // dismiss a Claude Code question); Ctrl+G leaves the reply box.
+        KeyCode::Esc if app.rhs_input.is_empty() && app.selected_menu().is_some() => {
+            app.send_menu_escape()
+        }
         KeyCode::Esc => app.rhs_escape(),
+        KeyCode::Char('g') if ctrl => app.rhs_leave(),
         KeyCode::Char('c') if ctrl => return true,
         // D would be typed into the box: Ctrl+D opens the document viewer.
         KeyCode::Char('d') if ctrl => app.open_doc(),

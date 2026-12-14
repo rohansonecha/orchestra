@@ -2270,8 +2270,14 @@ impl App {
             return false;
         };
         let name = self.sessions[idx].name.clone();
+        #[cfg(test)]
+        {
+            SENT_KEYS.with(|k| k.borrow_mut().push((name.clone(), key.to_string())));
+            return true;
+        }
+        #[cfg_attr(test, allow(unreachable_code))]
         let ok = Command::new("tmux")
-            .args(["send-keys", "-t", &name, key])
+            .args(["send-keys", "-t", &exact_pane(&name), key])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -2292,6 +2298,14 @@ impl App {
         // And once more on the regular scan shortly after, for slower redraws.
         self.activity_scanned = Instant::now().checked_sub(std::time::Duration::from_millis(1200));
         true
+    }
+
+    /// Esc to the menu the selected task is waiting on (e.g. to dismiss a
+    /// Claude Code question), keeping the reply box open.
+    pub(crate) fn send_menu_escape(&mut self) {
+        if self.send_menu_key("Escape") {
+            self.status_message = "Sent Esc to the agent · ctrl+g back to board".into();
+        }
     }
 
     pub(crate) fn start_rhs_reply(&mut self) {
@@ -2678,9 +2692,9 @@ impl App {
         }
     }
 
-    /// Esc in the reply box: with messages queued for a working agent,
-    /// interrupt it so they go in now; otherwise leave the reply box.
     /// Esc in the reply box, first match wins:
+    /// 0. a menu is showing and nothing is typed: keys.rs sends Esc to the
+    ///    agent instead (see `handle_rhs_reply_key`);
     /// 1. the chosen agent is working or has queued messages: interrupt it
     ///    (and send the queue), as Esc does in the agent's own terminal;
     /// 2. the board's document viewer is open: close it;
@@ -2688,8 +2702,8 @@ impl App {
     ///    for the board).
     ///
     /// A second Esc within 5 s of an interrupt skips step 1, since the
-    /// agent's status lags the interrupt. Esc is the only key that closes
-    /// the document viewer.
+    /// agent's status lags the interrupt. Esc and Ctrl+G close the document
+    /// viewer (only Ctrl+G while a menu is showing).
     pub(crate) fn rhs_escape(&mut self) {
         if let Some(idx) = self.rhs_session() {
             let sid = self.sessions[idx].id.clone();
@@ -2730,6 +2744,13 @@ impl App {
                 return;
             }
         }
+        self.rhs_leave();
+    }
+
+    /// Leave the reply box without touching the agent: close the board's
+    /// document viewer if it is open, else go back to the board's prompt
+    /// (and out of the focus view). Ctrl+G, and Esc's last steps.
+    pub(crate) fn rhs_leave(&mut self) {
         self.interrupted = None;
         if self.focus_task.is_none() && self.rhs_task_id().is_some() && self.rhs_view().doc_open {
             self.close_doc();
@@ -5046,11 +5067,31 @@ pub(crate) fn mark_highlights(ansi: &str) -> String {
     out
 }
 
+// Tests record the keys `send_menu_key` would send instead of touching tmux.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SENT_KEYS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// tmux pane target for exactly the session `name` (no prefix match).
+pub(crate) fn exact_pane(name: &str) -> String {
+    format!("={name}:")
+}
+
 /// What a session's pane shows: its state and, while waiting, its menu
 /// (with highlight marks).
 pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> {
     let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-e", "-t", name, "-S", "-60"])
+        .args([
+            "capture-pane",
+            "-p",
+            "-e",
+            "-t",
+            &exact_pane(name),
+            "-S",
+            "-60",
+        ])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -6525,6 +6566,107 @@ mod tests {
             "the next Esc goes to the board's prompt"
         );
         assert!(app.interrupted.is_none());
+    }
+
+    fn show_menu(app: &mut App) {
+        let idx = app.rhs_session().unwrap();
+        let name = app.sessions[idx].name.clone();
+        app.activity.insert(
+            name,
+            Activity {
+                waiting: true,
+                menu: Some(vec!["1. Yes".into(), "2. No".into()]),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn press(app: &mut App, code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers) {
+        crate::keys::handle_rhs_reply_key(app, crossterm::event::KeyEvent::new(code, mods));
+    }
+
+    #[test]
+    fn exact_pane_targets_whole_name() {
+        assert_eq!(exact_pane("abc-xyz"), "=abc-xyz:");
+    }
+
+    #[test]
+    fn reply_esc_with_menu_stays_in_reply_box() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        show_menu(&mut app);
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        SENT_KEYS.with(|k| k.borrow_mut().clear());
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(
+            app.input_mode,
+            InputMode::RhsReply,
+            "Esc goes to the agent's menu"
+        );
+        assert!(app.interrupted.is_none());
+        assert_eq!(
+            SENT_KEYS.with(|k| k.borrow().clone()),
+            vec![(name, "Escape".to_string())]
+        );
+    }
+
+    #[test]
+    fn reply_esc_with_menu_and_text_leaves() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        show_menu(&mut app);
+        app.rhs_input = "hi".into();
+        app.rhs_cursor = 2;
+        SENT_KEYS.with(|k| k.borrow_mut().clear());
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
+        assert!(SENT_KEYS.with(|k| k.borrow().is_empty()));
+    }
+
+    #[test]
+    fn reply_ctrl_g_leaves_even_with_menu() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        show_menu(&mut app);
+        SENT_KEYS.with(|k| k.borrow_mut().clear());
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
+        assert!(SENT_KEYS.with(|k| k.borrow().is_empty()));
+    }
+
+    #[test]
+    fn reply_ctrl_g_closes_documents_first() {
+        let (mut app, _) = task_with_workers();
+        app.select_doc(0);
+        app.input_mode = InputMode::RhsReply;
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert!(
+            !app.rhs_view().doc_open,
+            "the first Ctrl+G closes the viewer"
+        );
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
     }
 
     fn queued_state(v: u8) -> Arc<AtomicU8> {
