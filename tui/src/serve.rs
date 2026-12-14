@@ -902,5 +902,10 @@ mod tests {
         assert!(html.contains("interactive-widget=resizes-content"));
         assert!(html.contains("--app-top"));
         assert!(!html.contains("scrollIntoView"));
+        assert!(html.contains("max(10px, env(safe-area-inset-bottom))"));
+        assert!(!html.contains("env(safe-area-inset-bottom) + 10px"));
+        assert!(html.contains(".kb .composer { padding-bottom: 10px; }"));
+        assert!(html.contains("h < t - 100"));
+        assert!(html.contains("tallestByW"));
     }
 }
