@@ -70,8 +70,10 @@ pub fn session(db: &Db, project: &str) -> Option<Session> {
 /// The side effects `ensure` has, so tests can run it without tmux or the
 /// sessions directory.
 pub(crate) struct Ops<'a> {
-    /// Is the tmux session with this name running?
+    /// Does the tmux session with this name run its agent?
     pub alive: &'a dyn Fn(&str) -> bool,
+    /// Does a tmux session hold this name at all (agent or not)?
+    pub exists: &'a dyn Fn(&str) -> bool,
     /// The saved session with this id or tmux name.
     pub saved: &'a dyn Fn(&str) -> Option<Session>,
     pub spawn: &'a dyn Fn(&Session) -> Result<(), String>,
@@ -110,6 +112,7 @@ pub fn ensure(
     let _lock = lock(&tmux_name(project))?;
     let ops = Ops {
         alive: &commands::agent_alive,
+        exists: &session::tmux_alive,
         saved: &spawn::find_session,
         spawn: &|s| session::spawn(s).map_err(|e| e.to_string()),
         resume: &session::resume,
@@ -163,10 +166,10 @@ pub(crate) fn ensure_with(
             (ops.send)(&s, first_message)?;
             return Ok((s, false));
         }
-        if (ops.alive)(&name) || owner.is_some() {
+        if (ops.exists)(&name) || owner.is_some() {
             return Err(in_use(&name));
         }
-    } else if (ops.alive)(&name) {
+    } else if (ops.exists)(&name) {
         return Err(in_use(&name));
     }
     let target = db.phase_target("plan").unwrap_or_else(|| {
@@ -1241,6 +1244,8 @@ mod tests {
     struct Fake {
         saved: Vec<Session>,
         alive: Vec<String>,
+        /// tmux sessions that hold a name but run no agent.
+        agentless: Vec<String>,
         spawn_err: bool,
         spawned: std::cell::RefCell<Vec<String>>,
         sent: std::cell::RefCell<Vec<(String, String)>>,
@@ -1251,6 +1256,7 @@ mod tests {
             Fake {
                 saved,
                 alive: alive.iter().map(|s| s.to_string()).collect(),
+                agentless: Vec::new(),
                 spawn_err: false,
                 spawned: Default::default(),
                 sent: Default::default(),
@@ -1259,6 +1265,7 @@ mod tests {
 
         fn run(&self, db: &mut Db, project: &str) -> Result<(Session, bool), String> {
             let alive = |n: &str| self.alive.iter().any(|a| a == n);
+            let exists = |n: &str| alive(n) || self.agentless.iter().any(|a| a == n);
             let saved = |k: &str| {
                 self.saved
                     .iter()
@@ -1281,6 +1288,7 @@ mod tests {
             let save = |_: &Session| {};
             let ops = Ops {
                 alive: &alive,
+                exists: &exists,
                 saved: &saved,
                 spawn: &spawn,
                 resume: &resume,
@@ -1338,6 +1346,26 @@ mod tests {
         assert!(f.run(&mut db, "web").unwrap_err().contains("in use"));
         // A saved session with another title.
         let f = Fake::new(vec![sess("lead-api", "something else")], &["lead-api"]);
+        assert!(f.run(&mut db, "api").unwrap_err().contains("in use"));
+        assert!(f.spawned.borrow().is_empty());
+    }
+
+    #[test]
+    fn ensure_refuses_a_name_held_by_an_agentless_foreign_session() {
+        let mut db = Db::open_in_memory().unwrap();
+        // A tmux session orchestra knows nothing about, with only a shell.
+        let mut f = Fake::new(vec![], &[]);
+        f.agentless = vec!["lead-web".into()];
+        assert!(f.run(&mut db, "web").unwrap_err().contains("in use"));
+        // Another project's orchestrator whose agent exited.
+        let other = sess("lead-gpu", "GPU orchestrator");
+        db.set_lead("GPU", &other.id, "/r").unwrap();
+        let mut f = Fake::new(vec![other], &[]);
+        f.agentless = vec!["lead-gpu".into()];
+        assert!(f.run(&mut db, "gpu").unwrap_err().contains("in use"));
+        // A saved session with another title, agentless.
+        let mut f = Fake::new(vec![sess("lead-api", "something else")], &[]);
+        f.agentless = vec!["lead-api".into()];
         assert!(f.run(&mut db, "api").unwrap_err().contains("in use"));
         assert!(f.spawned.borrow().is_empty());
     }
