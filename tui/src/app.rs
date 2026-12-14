@@ -1969,7 +1969,8 @@ impl App {
                     }
                 }
                 Err(e) => {
-                    self.status_message = format!("Could not reach the {p} orchestrator: {e}")
+                    self.status_message =
+                        format!("{} · could not reach the {p} orchestrator: {e}", done.note)
                 }
             }
         }
@@ -5793,6 +5794,23 @@ mod tests {
             App::from_parts(db, sessions, None, "/tmp".into(), Config::default()),
             ids,
         )
+    }
+
+    #[test]
+    fn lead_failure_keeps_note() {
+        let (mut app, _) = board_app();
+        app.lead_tx
+            .send(LeadDone {
+                project: "p".into(),
+                note: "Bug saved to ~/x".into(),
+                result: Err("boom".into()),
+            })
+            .unwrap();
+        app.poll_leads();
+        assert_eq!(
+            app.status_message,
+            "Bug saved to ~/x · could not reach the p orchestrator: boom"
+        );
     }
 
     #[test]
