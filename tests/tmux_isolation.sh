@@ -41,7 +41,7 @@ for f in "$TESTS_DIR"/*.sh; do
     name="$(basename "$f")"
     [ "$name" = "tmux_isolation.sh" ] && continue
     if grep -qE 'tmux|orchestra|\$BIN' "$f"; then
-        if grep -q 'lib/tmux-isolation.sh' "$f"; then pass "$name sources lib/tmux-isolation.sh"; else fail "$name sources lib/tmux-isolation.sh"; fi
+        if grep -qE '^[[:space:]]*(source|\.)[[:space:]].*lib/tmux-isolation\.sh' "$f"; then pass "$name sources lib/tmux-isolation.sh"; else fail "$name sources lib/tmux-isolation.sh"; fi
     fi
     if grep -q 'kill-server' "$f"; then fail "$name has no kill-server"; else pass "$name has no kill-server"; fi
 done
