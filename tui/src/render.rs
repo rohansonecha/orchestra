@@ -906,7 +906,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
         if app.selected_menu().is_some() {
-            "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g back to board".into()
+            if app.doc_shown() {
+                "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g closes the documents".into()
+            } else {
+                "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g back to board".into()
+            }
         } else if app.selected_has_queue() {
             "replying — enter to send · ↑ edits the queued messages · tab document · esc interrupts the agent and sends the queued messages".into()
         } else if app

@@ -2270,8 +2270,15 @@ impl App {
             return false;
         };
         let name = self.sessions[idx].name.clone();
+        #[cfg(test)]
+        {
+            SENT_KEYS.with(|k| k.borrow_mut().push((name.clone(), key.to_string())));
+            return true;
+        }
+        // `=name`: an exact session name, never a prefix of another session's.
+        #[cfg_attr(test, allow(unreachable_code))]
         let ok = Command::new("tmux")
-            .args(["send-keys", "-t", &name, key])
+            .args(["send-keys", "-t", &format!("={name}"), key])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -2696,8 +2703,8 @@ impl App {
     ///    for the board).
     ///
     /// A second Esc within 5 s of an interrupt skips step 1, since the
-    /// agent's status lags the interrupt. Esc is the only key that closes
-    /// the document viewer.
+    /// agent's status lags the interrupt. Esc and Ctrl+G close the document
+    /// viewer (only Ctrl+G while a menu is showing).
     pub(crate) fn rhs_escape(&mut self) {
         if let Some(idx) = self.rhs_session() {
             let sid = self.sessions[idx].id.clone();
@@ -5061,11 +5068,26 @@ pub(crate) fn mark_highlights(ansi: &str) -> String {
     out
 }
 
+// Tests record the keys `send_menu_key` would send instead of touching tmux.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SENT_KEYS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// What a session's pane shows: its state and, while waiting, its menu
 /// (with highlight marks).
 pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> {
     let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-e", "-t", name, "-S", "-60"])
+        .args([
+            "capture-pane",
+            "-p",
+            "-e",
+            "-t",
+            &format!("={name}"),
+            "-S",
+            "-60",
+        ])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -6564,6 +6586,8 @@ mod tests {
         let (mut app, _) = task_with_workers();
         app.input_mode = InputMode::RhsReply;
         show_menu(&mut app);
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        SENT_KEYS.with(|k| k.borrow_mut().clear());
         press(
             &mut app,
             crossterm::event::KeyCode::Esc,
@@ -6575,6 +6599,10 @@ mod tests {
             "Esc goes to the agent's menu"
         );
         assert!(app.interrupted.is_none());
+        assert_eq!(
+            SENT_KEYS.with(|k| k.borrow().clone()),
+            vec![(name, "Escape".to_string())]
+        );
     }
 
     #[test]
@@ -6584,12 +6612,14 @@ mod tests {
         show_menu(&mut app);
         app.rhs_input = "hi".into();
         app.rhs_cursor = 2;
+        SENT_KEYS.with(|k| k.borrow_mut().clear());
         press(
             &mut app,
             crossterm::event::KeyCode::Esc,
             crossterm::event::KeyModifiers::NONE,
         );
         assert_ne!(app.input_mode, InputMode::RhsReply);
+        assert!(SENT_KEYS.with(|k| k.borrow().is_empty()));
     }
 
     #[test]
@@ -6597,12 +6627,14 @@ mod tests {
         let (mut app, _) = task_with_workers();
         app.input_mode = InputMode::RhsReply;
         show_menu(&mut app);
+        SENT_KEYS.with(|k| k.borrow_mut().clear());
         press(
             &mut app,
             crossterm::event::KeyCode::Char('g'),
             crossterm::event::KeyModifiers::CONTROL,
         );
         assert_ne!(app.input_mode, InputMode::RhsReply);
+        assert!(SENT_KEYS.with(|k| k.borrow().is_empty()));
     }
 
     #[test]
