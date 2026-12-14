@@ -3193,9 +3193,17 @@ impl App {
             }
             // Claude Code moved the session to a new id: follow it.
             if let Some(id) = s.claude_id {
+                let mut moved = false;
                 if let Some(sess) = self.sessions.iter_mut().find(|x| x.id == s.id) {
                     session::adopt_claude_id(sess, &id);
                     session::save_session(sess);
+                    moved = true;
+                }
+                if moved {
+                    // The new transcript may have been written before we noticed the
+                    // move: reload the panel now instead of waiting for its next write.
+                    self.transcript_mtimes.remove(&s.id);
+                    self.mark_preview_stale(&s.id);
                 }
             }
             if scan.panel.as_deref() == Some(s.name.as_str()) {
@@ -6048,6 +6056,8 @@ mod tests {
         assert_eq!(sess.external_id.as_deref(), Some("NEW"));
         assert!(sess.former_ids.contains(&id));
         assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/new.jsonl"));
+        assert!(app.preview_stale.contains(&id));
+        assert!(!app.transcript_mtimes.contains_key(&id));
     }
 
     fn selected_name(app: &App) -> &str {
