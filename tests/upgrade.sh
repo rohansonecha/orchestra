@@ -16,7 +16,7 @@
 # tui-use writes to. We use `tmux detach-client` directly to test detach.
 #
 # Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
-#   bash ~/orchestra/tests/upgrade.sh
+#   bash tests/upgrade.sh
 
 set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
@@ -76,7 +76,7 @@ wait_for_ready() {
     local timeout="${1:-30}"
     local elapsed=0
     while [ "$elapsed" -lt "$((timeout * 2))" ]; do
-        if ls ~/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
+        if ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
             return 0
         fi
         sleep 0.5
@@ -116,7 +116,7 @@ else
 fi
 
 # Verify tmux session exists before upgrade
-SESSION_NAME=$(ls ~/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
+SESSION_NAME=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
 if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
     echo "  PASS: tmux session alive before upgrade"
     PASS=$((PASS + 1))
@@ -218,7 +218,7 @@ tui-use press arrow_left
 sleep 2
 
 # Record session name
-SESSION_NAME=$(ls ~/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
+SESSION_NAME=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
 
 # Upgrade
 do_upgrade

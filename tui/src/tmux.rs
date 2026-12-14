@@ -6,7 +6,7 @@ use std::process::Command;
 
 /// Names a private tmux socket (`tmux -L <name>`).
 pub const SOCKET_ENV: &str = "ORCHESTRA_TMUX_SOCKET";
-/// Set to `1` by test scripts; turns on the default-socket guard.
+/// Set to 1 by test scripts; with no ORCHESTRA_TMUX_SOCKET, every tmux call is refused.
 pub const TEST_ENV: &str = "ORCHESTRA_TEST";
 
 /// The socket orchestra uses; None means tmux's default (or `$TMUX`'s).
@@ -37,15 +37,14 @@ fn kill_kind(arg: &str) -> Option<&'static str> {
 
 /// Why tmux must not run `args`, or None.
 fn refusal(args: &[OsString], socket: Option<&str>, test_mode: bool) -> Option<String> {
+    if socket.is_none() && test_mode {
+        return Some(
+            "ORCHESTRA_TEST=1 needs ORCHESTRA_TMUX_SOCKET; refusing the default tmux socket".into(),
+        );
+    }
     for a in args.iter().filter_map(|a| a.to_str()) {
-        match kill_kind(a) {
-            Some("kill-server") => return Some("orchestra never runs kill-server".into()),
-            Some("kill-session") if socket.is_none() && test_mode => {
-                return Some(
-                    "kill-session on the default tmux socket while ORCHESTRA_TEST=1".into(),
-                )
-            }
-            _ => {}
+        if kill_kind(a) == Some("kill-server") {
+            return Some("orchestra never runs kill-server".into());
         }
     }
     None
@@ -129,11 +128,13 @@ mod tests {
     }
 
     #[test]
-    fn kill_session_refused_only_on_default_socket_in_test_mode() {
+    fn default_socket_refused_in_test_mode() {
+        let ls = v(&["ls"]);
         let a = v(&["kill-session", "-t", "a"]);
+        assert!(refusal(&ls, None, true).is_some());
         assert!(refusal(&a, None, true).is_some());
         assert!(refusal(&a, Some("x"), true).is_none());
-        assert!(refusal(&a, None, false).is_none());
+        assert!(refusal(&ls, None, false).is_none());
     }
 
     #[test]
@@ -143,7 +144,7 @@ mod tests {
             &["kill-pane", "-t", "a"],
             &["kill-window"],
         ] {
-            assert!(refusal(&v(args), None, true).is_none(), "{args:?}");
+            assert!(refusal(&v(args), Some("x"), true).is_none(), "{args:?}");
         }
     }
 

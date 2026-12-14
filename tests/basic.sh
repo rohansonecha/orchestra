@@ -16,7 +16,7 @@
 # detach behavior, and separately verify the keybinding is set.
 #
 # Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
-#   bash ~/orchestra/tests/basic.sh
+#   bash tests/basic.sh
 
 set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
@@ -88,7 +88,7 @@ assert_contains "dispatched status" "$snapshot" "Dispatched"
 echo "  Waiting for session to be ready..."
 READY=0
 for i in $(seq 1 60); do
-    if ls ~/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
+    if ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
         READY=1
         break
     fi
@@ -130,7 +130,7 @@ assert_contains "Left arrow bound to detach" "$keybindings" "Left"
 assert_contains "Left arrow detaches" "$keybindings" "detach-client"
 
 # Verify tmux session still alive after detach
-if tmux has-session -t "$(ls ~/.orchestra/sessions/*.ready | head -1 | xargs basename | sed 's/\.ready//')" 2>/dev/null; then
+if tmux has-session -t "$(ls "$HOME"/.orchestra/sessions/*.ready | head -1 | xargs basename | sed 's/\.ready//')" 2>/dev/null; then
     echo "  PASS: tmux session alive after detach"
     PASS=$((PASS + 1))
 else
