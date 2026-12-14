@@ -144,4 +144,10 @@ project's orchestrator, not to you.
   sessions. Otherwise clean it up when the test is done, without asking:
   `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
   and `orchestra project delete <name>`. Tell Rohan what you created and removed.
+- Never run `tmux kill-server`, and never kill a tmux session you did not
+  create. Tests run tmux only on a private server with TMUX unset:
+  `env -u TMUX tmux -L test-$$ ...`. Run orchestra under test with
+  `env -u TMUX HOME=$(mktemp -d) ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET=test-$$ orchestra ...`,
+  and `cargo test` with `env -u TMUX`. In orchestra's repo, shell tests
+  source `tests/lib/tmux-isolation.sh`.
 - Rohan reads visually: tables and short lines, no deixis, not verbose.
