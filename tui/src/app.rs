@@ -256,6 +256,20 @@ pub(crate) struct LeadDone {
     pub(crate) project: String,
     pub(crate) note: String,
     pub(crate) result: Result<(Session, bool), String>,
+    pub(crate) origin: Option<ReplyOrigin>,
+}
+
+/// The reply box a command came from, so a failure can put the text back.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplyOrigin {
+    pub(crate) sid: String,
+    pub(crate) text: String,
+}
+
+/// A finished /spawn or /subtask, from the worker thread.
+pub(crate) struct SpawnDone {
+    pub(crate) result: Result<String, String>,
+    pub(crate) origin: Option<ReplyOrigin>,
 }
 
 /// A finished /btw or /recap, from the worker thread.
@@ -326,8 +340,8 @@ pub(crate) struct App {
     pub(crate) pi_models_rx: Option<std::sync::mpsc::Receiver<Vec<(String, String, String)>>>,
     pub(crate) side_rx: Option<std::sync::mpsc::Receiver<SideAnswer>>,
     /// Finished /spawn and /subtask workers: a status line or an error.
-    pub(crate) spawn_tx: std::sync::mpsc::Sender<Result<String, String>>,
-    pub(crate) spawn_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    pub(crate) spawn_tx: std::sync::mpsc::Sender<SpawnDone>,
+    pub(crate) spawn_rx: std::sync::mpsc::Receiver<SpawnDone>,
     /// Replies typed in the RHS that are still being delivered, by session
     /// name, each with its send state (`commands::SEND_PENDING` …); shown in
     /// the preview until the agent takes them.
@@ -1839,11 +1853,12 @@ impl App {
     pub(crate) fn poll_lead_routes(&mut self) {
         while let Ok(r) = self.lead_route_rx.try_recv() {
             match r.result {
-                Ok(p) => self.send_to_lead(p, r.text, "classified"),
+                Ok(p) => self.send_to_lead(p, r.text, "classified", None),
                 Err(_) => self.send_to_lead(
                     self.lead_target_without_classifier(),
                     r.text,
                     "classifier unavailable",
+                    None,
                 ),
             }
         }
@@ -1909,7 +1924,7 @@ impl App {
     }
 
     /// /report: write the bug bundle and send it to the project's orchestrator.
-    pub(crate) fn file_bug_report(&mut self, description: &str) {
+    pub(crate) fn file_bug_report(&mut self, description: &str, origin: Option<ReplyOrigin>) {
         let input = self.bug_input(description);
         let res = bugreport::write_bundle(&paths::state_dir().join("bugs"), &input);
         let (message, note) = match res {
@@ -1922,12 +1937,18 @@ impl App {
                 format!("Bug bundle failed: {e}"),
             ),
         };
-        self.send_to_lead(self.fallback_project(), message, &note);
+        self.send_to_lead(self.fallback_project(), message, &note, origin);
     }
 
     /// Send `text` to `project`'s orchestrator on a worker thread, starting
     /// it when it has none.
-    pub(crate) fn send_to_lead(&mut self, project: String, text: String, note: &str) {
+    pub(crate) fn send_to_lead(
+        &mut self,
+        project: String,
+        text: String,
+        note: &str,
+        origin: Option<ReplyOrigin>,
+    ) {
         let fallback = self
             .repo
             .as_ref()
@@ -1935,7 +1956,6 @@ impl App {
             .unwrap_or_else(|| self.launch_dir.clone());
         let tx = self.lead_tx.clone();
         let note = note.to_string();
-        self.clear_input();
         self.status_message = format!("{note} · sending to the {project} orchestrator…");
         std::thread::spawn(move || {
             let mut db = Db::open_default();
@@ -1944,6 +1964,7 @@ impl App {
                 project,
                 note,
                 result,
+                origin,
             });
         });
     }
@@ -1971,7 +1992,12 @@ impl App {
                 }
                 Err(e) => {
                     self.status_message =
-                        format!("{} · could not reach the {p} orchestrator: {e}", done.note)
+                        format!("{} · could not reach the {p} orchestrator: {e}", done.note);
+                    if let Some(o) = done.origin {
+                        self.restore_rhs_text(o.sid, o.text);
+                        self.status_message
+                            .push_str(" — it is back in the reply box");
+                    }
                 }
             }
         }
@@ -2375,12 +2401,17 @@ impl App {
         if text.is_empty() {
             return;
         }
+        // Orchestra's own commands run here; any other `/` text is the agent's.
+        if let Some((name, args)) = command::parse_reply(&text) {
+            self.run_reply_command(&name, &args, &text);
+            return;
+        }
         let Some(idx) = self.rhs_session() else {
             // A project orchestrator that has not started: this starts it.
             if let Some(project) = self.selected_unstarted_lead() {
                 self.rhs_input.clear();
                 self.rhs_cursor = 0;
-                self.send_to_lead(project, text, "Reply");
+                self.send_to_lead(project, text, "Reply", None);
                 return;
             }
             self.status_message = "No task selected".into();
@@ -2420,6 +2451,29 @@ impl App {
                 result,
             });
         });
+    }
+
+    /// An orchestra command typed in the reply box (see
+    /// `command::REPLY_BOX_COMMANDS`): run it on the agent the chat shows.
+    /// The box is cleared only when the command is accepted, and the top
+    /// bar's draft is kept whatever the command does.
+    fn run_reply_command(&mut self, name: &str, args: &str, text: &str) {
+        let target = self.rhs_session();
+        let origin = target.map(|i| ReplyOrigin {
+            sid: self.sessions[i].id.clone(),
+            text: text.to_string(),
+        });
+        let input = std::mem::take(&mut self.input);
+        let cursor = self.cursor_pos;
+        let pastes = std::mem::take(&mut self.pastes);
+        let accepted = self.run_command_on(name, args, target, origin);
+        self.input = input;
+        self.cursor_pos = cursor;
+        self.pastes = pastes;
+        if accepted {
+            self.rhs_input.clear();
+            self.rhs_cursor = 0;
+        }
     }
 
     /// Whether the selected task's agent is working with messages queued
@@ -2759,6 +2813,23 @@ impl App {
         self.cancel_rhs_reply();
     }
 
+    /// Put `text` back in session `sid`'s reply box (the open box when it
+    /// owns it, else its parked draft) unless that box already has text.
+    pub(crate) fn restore_rhs_text(&mut self, sid: String, text: String) {
+        if self.rhs_owner.as_deref() == Some(sid.as_str()) {
+            if self.rhs_input.is_empty() {
+                self.rhs_cursor = text.chars().count();
+                self.rhs_input = text;
+            }
+        } else {
+            let d = self.rhs_drafts.entry(sid).or_default();
+            if d.0.is_empty() {
+                d.1 = text.chars().count();
+                d.0 = text;
+            }
+        }
+    }
+
     /// Settle finished RHS replies: drop them from `sending`, and on failure
     /// put the text back in that task's reply box so nothing is lost.
     pub(crate) fn poll_sent(&mut self) {
@@ -2797,18 +2868,7 @@ impl App {
                         "Reply to '{}' not delivered: {e} — it is back in the reply box",
                         done.title
                     );
-                    if self.rhs_owner.as_deref() == Some(done.sid.as_str()) {
-                        if self.rhs_input.is_empty() {
-                            self.rhs_input = done.text;
-                            self.rhs_cursor = self.rhs_input.len();
-                        }
-                    } else {
-                        let d = self.rhs_drafts.entry(done.sid).or_default();
-                        if d.0.is_empty() {
-                            d.1 = done.text.len();
-                            d.0 = done.text;
-                        }
-                    }
+                    self.restore_rhs_text(done.sid, done.text);
                 }
             }
         }
@@ -3033,11 +3093,18 @@ impl App {
     }
 
     pub(crate) fn poll_spawns(&mut self) {
-        while let Ok(res) = self.spawn_rx.try_recv() {
-            self.status_message = match res {
-                Ok(msg) => msg,
-                Err(e) => format!("Spawn failed: {e}"),
-            };
+        while let Ok(done) = self.spawn_rx.try_recv() {
+            match done.result {
+                Ok(msg) => self.status_message = msg,
+                Err(e) => {
+                    self.status_message = format!("Spawn failed: {e}");
+                    if let Some(o) = done.origin {
+                        self.restore_rhs_text(o.sid, o.text);
+                        self.status_message
+                            .push_str(" — it is back in the reply box");
+                    }
+                }
+            }
             // Pick up the new session and task now rather than on the next sync.
             self.reload_tasks();
             self.activity_scanned = None;
@@ -3323,8 +3390,9 @@ impl App {
                 self.needs_clear = true;
             }
             command::DispatchCommand::Session { name, args } => {
-                self.clear_input();
-                self.run_command(&name, &args);
+                if self.run_command(&name, &args) {
+                    self.clear_input();
+                }
             }
             command::DispatchCommand::Switch { target } if target.is_empty() => {
                 self.clear_input();
@@ -3350,11 +3418,22 @@ impl App {
         }
     }
 
-    /// Session commands (/code-review, /simplify, /loop, ...); see
-    /// commands.rs for what each sends.
-    pub(crate) fn run_command(&mut self, name: &str, args: &str) {
+    /// A session command from the top bar: acts on the selected card.
+    pub(crate) fn run_command(&mut self, name: &str, args: &str) -> bool {
+        let target = self.selected();
+        self.run_command_on(name, args, target, None)
+    }
+
+    /// Session commands (/code-review, /simplify, /loop, ...) on session `target`; see commands.rs. Returns false when the command was refused (usage error, nothing selected), so the caller keeps the typed text.
+    pub(crate) fn run_command_on(
+        &mut self,
+        name: &str,
+        args: &str,
+        target: Option<usize>,
+        origin: Option<ReplyOrigin>,
+    ) -> bool {
         self.end_hold();
-        let selected = self.selected();
+        let selected = target;
         let need = |app: &mut App| -> Option<usize> {
             if selected.is_none() {
                 app.status_message =
@@ -3406,7 +3485,7 @@ impl App {
                 );
             }
             "simplify" | "autofix-pr" => {
-                let Some(i) = need(self) else { return };
+                let Some(i) = need(self) else { return false };
                 let s = &self.sessions[i];
                 let text = commands::session_prompt(s.backend, name, args);
                 self.status_message = match commands::send_to_session(&s.name, &text) {
@@ -3415,7 +3494,7 @@ impl App {
                 };
             }
             "loop" => {
-                let Some(i) = need(self) else { return };
+                let Some(i) = need(self) else { return false };
                 let sname = self.sessions[i].name.clone();
                 if args.trim() == "stop" {
                     self.status_message = if commands::stop_loop(&sname) {
@@ -3423,7 +3502,7 @@ impl App {
                     } else {
                         format!("{sname} has no loop")
                     };
-                    return;
+                    return false;
                 }
                 match commands::parse_loop(args) {
                     None => {
@@ -3446,16 +3525,16 @@ impl App {
             "background" => {
                 if args.trim().is_empty() {
                     self.status_message = "Every orchestra session already runs in the background; /background <prompt> starts one".into();
-                } else {
-                    self.dispatch_session(args.trim(), self.config.default_backend);
+                    return false;
                 }
+                self.dispatch_session(args.trim(), self.config.default_backend);
             }
             "branch" => {
-                let Some(i) = need(self) else { return };
+                let Some(i) = need(self) else { return false };
                 self.status_message = self.branch_session(i, args.trim());
             }
             "btw" | "recap" => {
-                let Some(i) = need(self) else { return };
+                let Some(i) = need(self) else { return false };
                 let recap = name == "recap";
                 let question = if recap {
                     commands::RECAP_QUESTION.to_string()
@@ -3464,12 +3543,12 @@ impl App {
                 };
                 if question.is_empty() {
                     self.status_message = "usage: /btw <question>".into();
-                    return;
+                    return false;
                 }
                 let Some(model) = commands::side_model(self.config.model_for(Backend::Pi)) else {
                     self.status_message =
                         "/btw needs a pi model (add one to ~/.pi/agent/models.json)".into();
-                    return;
+                    return false;
                 };
                 let sess = self.sessions[i].clone_for_read();
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -3493,20 +3572,21 @@ impl App {
                 );
             }
             "spawn" | "subtask" => {
-                let Some(i) = need(self) else { return };
+                let reply_origin = origin;
+                let Some(i) = need(self) else { return false };
                 let sub = name == "subtask";
                 let (phase, text) = split_phase(args, &self.phases);
                 if text.is_empty() {
                     self.status_message =
                         format!("usage: /{name} [phase] <what the new task should do>");
-                    return;
+                    return false;
                 }
                 let phases = self.phases.clone();
                 let origin = self.sessions[i].clone_for_read();
                 let origin_task = self.task_of(&origin).cloned();
                 if sub && origin_task.is_none() {
                     self.status_message = "/subtask: the selected session is not a Kanban task; use /spawn for a standalone follow-up".into();
-                    return;
+                    return false;
                 }
                 let project = origin_task
                     .as_ref()
@@ -3561,20 +3641,23 @@ impl App {
                             phases.label(&phase)
                         ))
                     })();
-                    let _ = tx.send(res);
+                    let _ = tx.send(SpawnDone {
+                        result: res,
+                        origin: reply_origin,
+                    });
                 });
             }
             "report" => {
                 if args.trim().is_empty() {
                     self.status_message = "usage: /report <what went wrong>".into();
-                    return;
+                    return false;
                 }
-                self.file_bug_report(args.trim());
+                self.file_bug_report(args.trim(), origin);
             }
             "feature" | "review" | "qq" => {
                 if args.trim().is_empty() {
                     self.status_message = format!("usage: /{name} <prompt>");
-                    return;
+                    return false;
                 }
                 let proj = self
                     .kanban_project
@@ -3596,6 +3679,7 @@ impl App {
             "phase" => {
                 let words: Vec<String> = args.split_whitespace().map(str::to_string).collect();
                 let result = phases::exec(&self.db, &words);
+                let ok = result.is_ok();
                 if result.is_ok() {
                     self.reload_phases();
                 }
@@ -3614,26 +3698,30 @@ impl App {
                 } else {
                     self.status_message = text.to_string();
                 }
+                if !ok {
+                    return false;
+                }
             }
             "issue" => {
                 if args.trim().is_empty() {
                     self.status_message = "usage: /issue <what went wrong>".into();
-                    return;
+                    return false;
                 }
                 let sel = selected.map(|i| &self.sessions[i]);
                 let (title, body) = commands::bug_draft(args, sel, "");
                 self.overlay = Some(Overlay::Bug { title, body });
             }
             "suspend" => {
-                let Some(i) = need(self) else { return };
+                let Some(i) = need(self) else { return false };
                 if commands::loop_running(&self.sessions[i].name) {
                     commands::stop_loop(&self.sessions[i].name);
                 }
                 let msg = self.suspend_session(i, session::StopReason::Command);
                 self.status_message = format!("{msg} — its conversation is kept; Enter resumes it");
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     /// /branch: a new session with a copy of this one's conversation and
@@ -5829,7 +5917,7 @@ mod tests {
 
     /// An App over an in-memory db with sessions a, b, c, each the
     /// orchestrator of a task in Plan. Returns the app and the task ids.
-    fn board_app() -> (App, Vec<String>) {
+    pub(super) fn board_app() -> (App, Vec<String>) {
         let mut db = Db::open_in_memory().unwrap();
         let sessions: Vec<Session> = ["a", "b", "c"]
             .iter()
@@ -5857,6 +5945,7 @@ mod tests {
                 project: "p".into(),
                 note: "Bug saved to ~/x".into(),
                 result: Err("boom".into()),
+                origin: None,
             })
             .unwrap();
         app.poll_leads();
@@ -5996,7 +6085,7 @@ mod tests {
         &app.sessions[app.kanban_selected().unwrap()].name
     }
 
-    fn select_in_plan(app: &mut App, pos: usize) {
+    pub(super) fn select_in_plan(app: &mut App, pos: usize) {
         app.kanban_phase = "plan".into();
         app.set_col_sel("plan", pos);
     }
@@ -8092,5 +8181,121 @@ mod rhs_draft_tests {
         assert_eq!((input.as_str(), cursor), ("half-written reply", 4));
         go(Some("b"), &mut input, &mut cursor);
         assert_eq!(input, "other");
+    }
+}
+
+#[cfg(test)]
+mod reply_command_tests {
+    use super::*;
+
+    /// `board_app` with card `b` selected and its reply box focused.
+    fn reply_app() -> (App, usize) {
+        let (mut app, _) = super::tests::board_app();
+        let b = app.sessions.iter().position(|s| s.name == "b").unwrap();
+        let pos = app
+            .kanban_column_indices("plan")
+            .iter()
+            .position(|&i| i == b)
+            .unwrap();
+        super::tests::select_in_plan(&mut app, pos);
+        app.focus_orchestrator_reply();
+        app.sync_rhs_draft();
+        (app, b)
+    }
+
+    #[test]
+    fn reply_box_runs_phase_list_locally() {
+        let (mut app, _) = reply_app();
+        app.rhs_input = "/phase list".into();
+        app.send_rhs_reply();
+        assert!(app.rhs_input.is_empty());
+        assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
+        assert!(app.sending.is_empty());
+    }
+
+    #[test]
+    fn reply_box_keeps_text_on_usage_error() {
+        let (mut app, _) = reply_app();
+        app.rhs_input = "/spawn".into();
+        app.send_rhs_reply();
+        assert_eq!(app.rhs_input, "/spawn");
+        assert!(
+            app.status_message.contains("usage: /spawn"),
+            "{}",
+            app.status_message
+        );
+        assert!(app.sending.is_empty());
+    }
+
+    #[test]
+    fn reply_box_issue_keeps_top_bar_draft() {
+        let (mut app, _) = reply_app();
+        app.input = "half typed".into();
+        app.cursor_pos = 4;
+        app.rhs_input = "/issue it froze".into();
+        app.send_rhs_reply();
+        assert!(matches!(app.overlay, Some(Overlay::Bug { .. })));
+        assert_eq!(app.input, "half typed");
+        assert_eq!(app.cursor_pos, 4);
+        assert!(app.rhs_input.is_empty());
+    }
+
+    #[test]
+    fn spawn_failure_puts_text_back() {
+        let (mut app, b) = reply_app();
+        let sid = app.sessions[b].id.clone();
+        app.spawn_tx
+            .send(SpawnDone {
+                result: Err("boom".into()),
+                origin: Some(ReplyOrigin {
+                    sid,
+                    text: "/spawn x".into(),
+                }),
+            })
+            .unwrap();
+        app.poll_spawns();
+        assert_eq!(app.rhs_input, "/spawn x");
+        assert_eq!(app.rhs_cursor, 8);
+        assert!(
+            app.status_message.contains("back in the reply box"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn lead_failure_puts_text_back_in_parked_draft() {
+        let (mut app, _) = reply_app();
+        app.lead_tx
+            .send(LeadDone {
+                project: "p".into(),
+                note: "n".into(),
+                result: Err("down".into()),
+                origin: Some(ReplyOrigin {
+                    sid: "other".into(),
+                    text: "/report x".into(),
+                }),
+            })
+            .unwrap();
+        app.poll_leads();
+        assert_eq!(app.rhs_drafts["other"].0, "/report x");
+        assert!(app.rhs_input.is_empty());
+    }
+
+    #[test]
+    fn top_bar_keeps_text_on_usage_error() {
+        let (mut app, _) = reply_app();
+        app.input = "/spawn".into();
+        app.dispatch_new();
+        assert_eq!(app.input, "/spawn");
+    }
+
+    #[test]
+    fn top_bar_runs_phase() {
+        let (mut app, _) = reply_app();
+        app.input = "/phase list".into();
+        app.dispatch_new();
+        assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
+        assert!(app.input.is_empty());
     }
 }

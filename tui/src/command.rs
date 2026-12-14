@@ -11,6 +11,7 @@
 //   /switch <target>              move the selected session to another
 //                                 agent/model, keeping the conversation
 //   /rename <name>
+//   (the RHS reply box runs only REPLY_BOX_COMMANDS; see parse_reply)
 //
 // Parsing is intentionally strict: a `/rename` command must have a name.
 // Anything else falls through to `Other` so the caller can show an error
@@ -107,7 +108,7 @@ pub fn parse(input: &str) -> DispatchCommand {
         },
         "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw"
         | "recap" | "issue" | "feature" | "review" | "report" | "qq" | "suspend" | "spawn"
-        | "subtask" => DispatchCommand::Session {
+        | "subtask" | "phase" => DispatchCommand::Session {
             name: cmd.to_string(),
             args: rest.to_string(),
         },
@@ -124,9 +125,83 @@ pub fn parse(input: &str) -> DispatchCommand {
     }
 }
 
+/// Orchestra commands the RHS reply box runs itself; every other
+/// `/`-text goes to the agent. Only names no agent (Claude Code, Codex,
+/// pi) has as a built-in: see the task plan's D1 before adding one.
+pub const REPLY_BOX_COMMANDS: &[&str] = &[
+    "report", "spawn", "subtask", "phase", "suspend", "issue", "feature", "qq",
+];
+
+/// A reply-box line that is one of `REPLY_BOX_COMMANDS`: (name, args).
+/// None for anything else, which the caller sends to the agent.
+pub fn parse_reply(input: &str) -> Option<(String, String)> {
+    match parse(input) {
+        DispatchCommand::Session { name, args } if REPLY_BOX_COMMANDS.contains(&name.as_str()) => {
+            Some((name, args))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phase_is_a_session_command() {
+        assert_eq!(
+            parse("/phase list"),
+            DispatchCommand::Session {
+                name: "phase".into(),
+                args: "list".into()
+            }
+        );
+    }
+
+    #[test]
+    fn reply_box_catches_orchestra_commands() {
+        for (input, name, args) in [
+            ("/report it froze", "report", "it froze"),
+            ("/spawn do x", "spawn", "do x"),
+            ("/subtask impl do x", "subtask", "impl do x"),
+            ("/phase list", "phase", "list"),
+            ("/suspend", "suspend", ""),
+            ("/issue x", "issue", "x"),
+            ("/feature x", "feature", "x"),
+            ("/qq x", "qq", "x"),
+        ] {
+            assert_eq!(
+                parse_reply(input),
+                Some((name.to_string(), args.to_string())),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn reply_box_passes_agent_commands_through() {
+        for input in [
+            "/model opus",
+            "/loop 5m check",
+            "/btw why",
+            "/branch",
+            "/recap",
+            "/review",
+            "/rename x",
+            "/theme dark",
+            "/code-review",
+            "/simplify",
+            "/bug x",
+            "/compact",
+            "/foo bar",
+            "/claude hi",
+            "/task x",
+            "hello",
+            "",
+        ] {
+            assert_eq!(parse_reply(input), None, "{input}");
+        }
+    }
 
     #[test]
     fn report_is_a_session_command() {
