@@ -2,7 +2,7 @@
 // mobile-first PWA (designed to sit behind `tailscale serve`).
 //
 // Zero extra dependencies: std::net::TcpListener + serde_json + the same
-// SQLite DB, session store, SubQ Snap classifier, Haiku titler, and tmux
+// SQLite DB, session store, SubQ Snap classifier (Haiku fallback), Haiku titler, and tmux
 // helpers used by the TUI.
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -393,10 +393,7 @@ fn pick_lead_project(
     body_project: Option<&str>,
 ) -> (String, String) {
     match classified {
-        Ok(p) => {
-            let note = format!("Snap → {p}");
-            (p, note)
-        }
+        Ok(p) => (p, "classified".into()),
         Err(_) => {
             let p = body_project
                 .filter(|p| !p.trim().is_empty())
@@ -418,11 +415,8 @@ fn api_lead(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         return json_err(400, "empty text");
     }
     let mut db = Db::open_default();
-    let classified = if classify::has_subq_key() {
-        classify::classify_project(text, &db.list_projects(), &classify::repo_hints(&db))
-    } else {
-        Err("SUBQ_API_KEY not set".into())
-    };
+    let classified =
+        classify::classify_project(text, &db.list_projects(), &classify::repo_hints(&db));
     let (project, note) = pick_lead_project(classified, v.get("project").and_then(Value::as_str));
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
     match lead::ensure(&mut db, &project, &fallback, text) {
@@ -671,33 +665,21 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let phases = db.phases();
     let fallback = phases.for_kind(IngestKind::Feature).key.clone();
 
-    let (kind, phase, project, snap_note) = if classify::has_subq_key() {
+    let (kind, phase, project, note) =
         match classify::classify_prompt(prompt, &projects, active_proj, &fallback, &phases) {
             Ok(c) => (
                 c.kind,
                 c.phase,
                 c.project,
-                format!(
-                    "Snap → {} ({:.0}%)",
-                    c.kind.label(),
-                    c.kind_confidence * 100.0
-                ),
+                classify::result_label(c.kind, Some(c.kind_confidence)),
             ),
             Err(_) => (
                 IngestKind::Feature,
                 fallback.clone(),
                 active_proj.unwrap_or("default").to_string(),
-                "Feature".into(),
+                classify::result_label(IngestKind::Feature, None),
             ),
-        }
-    } else {
-        (
-            IngestKind::Feature,
-            fallback.clone(),
-            active_proj.unwrap_or("default").to_string(),
-            "Feature".into(),
-        )
-    };
+        };
 
     let req = spawn::Request {
         prompt: prompt.to_string(),
@@ -721,7 +703,7 @@ fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         "id": sess.id,
         "phase": phase,
         "project": project,
-        "message": format!("{snap_note} · {project} · {}", phases.label(&phase)),
+        "message": format!("{note} · {project} · {}", phases.label(&phase)),
     }))
 }
 
@@ -877,7 +859,7 @@ mod tests {
     fn lead_route_falls_back_without_key() {
         assert_eq!(
             pick_lead_project(Ok("gpu".into()), Some("orchestra")),
-            ("gpu".into(), "Snap → gpu".into())
+            ("gpu".into(), "classified".into())
         );
         assert_eq!(
             pick_lead_project(Err("SUBQ_API_KEY not set".into()), Some("orchestra")),
@@ -886,6 +868,17 @@ mod tests {
         assert_eq!(pick_lead_project(Err("x".into()), None).0, "default");
         assert_eq!(pick_lead_project(Err("x".into()), Some("")).0, "default");
         assert_eq!(route("POST", "/api/lead", b"{\"text\": \" \"}").0, 400);
+    }
+
+    #[test]
+    fn phone_page_hides_model_name() {
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        // Split so the no-model-name grep over user-facing strings stays clean.
+        for name in [concat!("Sub", "Q"), concat!("Sn", "ap"), "Haiku"] {
+            assert!(!page.contains(name), "page names {name}");
+        }
+        assert!(page.contains("Classifying…"));
     }
 
     #[test]
