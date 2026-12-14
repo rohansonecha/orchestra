@@ -236,7 +236,7 @@ pub(crate) struct SwitchDone {
     pub(crate) kanban_meta: Option<(String, IngestKind, String)>,
 }
 
-/// Result of async SubQ Snap classification for an ingested prompt.
+/// Result of async prompt classification (SubQ Snap, else Haiku) for an ingested prompt.
 pub(crate) struct ClassifyDone {
     pub(crate) prompt: String,
     pub(crate) result: Result<Classification, String>,
@@ -1757,8 +1757,8 @@ impl App {
         }
     }
 
-    /// Universal prompt bar ingestion: classify with SubQ Snap when
-    /// `SUBQ_API_KEY` is set, else fall back to the active view's default.
+    /// Universal prompt bar ingestion: classify with SubQ Snap, else Claude
+    /// Haiku, on a worker thread; when both fail, the active view's default.
     pub(crate) fn ingest_prompt(&mut self, prompt: &str) {
         let active_proj = self.kanban_project.clone();
         let fallback_phase = if self.kanban_phase == ORCHESTRATE_KEY {
@@ -1766,34 +1766,28 @@ impl App {
         } else {
             self.kanban_phase.clone()
         };
-        if classify::has_subq_key() {
-            let prompt_owned = prompt.to_string();
-            let projects = self.projects.clone();
-            let phases = self.phases.clone();
-            let tx = self.classify_tx.clone();
-            let project = active_proj.clone();
-            self.clear_input();
-            self.status_message = "Classifying with SubQ Snap…".into();
-            std::thread::spawn(move || {
-                let result = classify::classify_prompt(
-                    &prompt_owned,
-                    &projects,
-                    active_proj.as_deref(),
-                    &fallback_phase,
-                    &phases,
-                );
-                let _ = tx.send(ClassifyDone {
-                    prompt: prompt_owned,
-                    result,
-                    fallback_phase,
-                    project,
-                });
+        let prompt_owned = prompt.to_string();
+        let projects = self.projects.clone();
+        let phases = self.phases.clone();
+        let tx = self.classify_tx.clone();
+        let project = active_proj.clone();
+        self.clear_input();
+        self.status_message = "Classifying…".into();
+        std::thread::spawn(move || {
+            let result = classify::classify_prompt(
+                &prompt_owned,
+                &projects,
+                active_proj.as_deref(),
+                &fallback_phase,
+                &phases,
+            );
+            let _ = tx.send(ClassifyDone {
+                prompt: prompt_owned,
+                result,
+                fallback_phase,
+                project,
             });
-        } else {
-            let proj = active_proj.unwrap_or_else(|| "default".to_string());
-            let kind = self.phases.typed_kind(&fallback_phase);
-            self.route_ingested(prompt, kind, &fallback_phase, &proj, None);
-        }
+        });
     }
 
     /// `/task [!] [phase] <prompt>`: start a task directly. A first word
@@ -1822,17 +1816,9 @@ impl App {
     }
 
     /// A plain board prompt: the classifier picks the project from the
-    /// text and it goes to that project's orchestrator. Without a key, to
-    /// the open tab's project.
+    /// text and it goes to that project's orchestrator. Without a
+    /// classifier answer, to the open tab's project.
     pub(crate) fn route_to_lead(&mut self, text: &str) {
-        if !classify::has_subq_key() {
-            self.send_to_lead(
-                self.lead_target_without_classifier(),
-                text.to_string(),
-                "classifier unavailable",
-            );
-            return;
-        }
         let projects = self.projects.clone();
         let hints = classify::repo_hints(&self.db);
         let tx = self.lead_route_tx.clone();
@@ -1848,13 +1834,12 @@ impl App {
     pub(crate) fn poll_lead_routes(&mut self) {
         while let Ok(r) = self.lead_route_rx.try_recv() {
             match r.result {
-                Ok(p) => {
-                    let note = format!("Snap → {p}");
-                    self.send_to_lead(p, r.text, &note);
-                }
-                Err(_) => {
-                    self.send_to_lead(self.fallback_project(), r.text, "classifier unavailable")
-                }
+                Ok(p) => self.send_to_lead(p, r.text, "classified"),
+                Err(_) => self.send_to_lead(
+                    self.lead_target_without_classifier(),
+                    r.text,
+                    "classifier unavailable",
+                ),
             }
         }
     }
@@ -1922,7 +1907,7 @@ impl App {
                         Some(c.kind_confidence),
                     );
                 }
-                Err(e) => {
+                Err(_) => {
                     let proj = done
                         .project
                         .clone()
@@ -1934,7 +1919,8 @@ impl App {
                         &proj,
                         None,
                     );
-                    self.status_message = format!("Snap fallback ({e}) → {}", self.status_message);
+                    self.status_message =
+                        format!("Classifier unavailable → {}", self.status_message);
                 }
             }
         }
@@ -2029,17 +2015,14 @@ impl App {
         self.select_on_board(new_idx);
         self.preview_scroll = 0;
 
-        let snap_tag = match confidence {
-            Some(c) => format!("Snap → {} ({:.0}%) · ", kind.label(), c * 100.0),
-            None => format!("{} · ", kind.label()),
-        };
+        let tag = format!("{} · ", classify::result_label(kind, confidence));
         let warn = if warnings.is_empty() {
             String::new()
         } else {
             format!(" — {}", warnings.join("; "))
         };
         self.status_message = format!(
-            "{snap_tag}{project} · {} [{label}]{warn}",
+            "{tag}{project} · {} [{label}]{warn}",
             self.phases.label(phase)
         );
     }

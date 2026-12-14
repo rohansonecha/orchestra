@@ -427,7 +427,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         footer,
         footer_is_status,
         overlay,
-        empty_text: "No bugs or questions yet — type below (SubQ Snap routes automatically)".into(),
+        empty_text: "No bugs or questions yet — type below (routed automatically)".into(),
         suggestions,
     }
 }

@@ -668,7 +668,7 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
   const text = inp.value.trim();
   if (!text) return;
   btn.disabled = true;
-  toast('Classifying with SubQ Snap…');
+  toast('Classifying…');
   if (!state.taskMode) {
     try {
       const r = await fetch('api/lead', {

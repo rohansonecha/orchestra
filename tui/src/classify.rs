@@ -1,19 +1,29 @@
-// classify.rs — Fast decision-model classification via SubQ Snap 1.2
-// (POST https://api.subq.ai/v1/systemone) for Orchestra's universal prompt bar.
+// classify.rs — Prompt classification for Orchestra's universal prompt bar via
+// SubQ Snap 1.2 (POST https://api.subq.ai/v1/systemone), falling back to Claude
+// Haiku (`claude -p --model haiku`) when Snap has no key or fails.
 //
 // Uses `curl` via std::process::Command (run off the UI thread) so we add
 // zero extra HTTP/TLS crates to Cargo.toml.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::paths;
 use crate::phases::Phases;
 
 const SYSTEMONE_URL: &str = "https://api.subq.ai/v1/systemone";
 const DEFAULT_MODEL: &str = "subq-snap-1.2";
+const HAIKU_TIMEOUT_SECS: u64 = 30;
+/// `post`'s error without a key: the normal case on hosts using Haiku only.
+const NO_SUBQ_KEY: &str = "SUBQ_API_KEY not set";
+
+/// A model call: takes the Snap payload, returns a Snap-shaped JSON body.
+pub type ModelCall<'a> = &'a dyn Fn(&Value) -> Result<String, String>;
 
 /// What kind of work item an ingested prompt represents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,10 +72,6 @@ pub struct Classification {
     /// Phase key.
     pub phase: String,
     pub project: String,
-}
-
-pub fn has_subq_key() -> bool {
-    std::env::var("SUBQ_API_KEY").is_ok_and(|k| !k.trim().is_empty())
 }
 
 /// The `project` question: one choice per project. `repo_hints` are
@@ -193,12 +199,23 @@ pub fn parse_project_response(body: &str, projects: &[String]) -> Result<String,
 }
 
 /// Which of `projects` `prompt` belongs to, for the board prompt and the
-/// phone composer. One project needs no call. Errors when the key is
-/// missing, the call fails or the answer is unsure.
+/// phone composer, asked of SubQ Snap, else Claude Haiku. One project needs
+/// no call. Errors only when both models fail or are unsure.
 pub fn classify_project(
     prompt: &str,
     projects: &[String],
     repo_hints: &[(String, String)],
+) -> Result<String, String> {
+    classify_project_with(prompt, projects, repo_hints, &post, &ask_haiku)
+}
+
+/// `classify_project` with the model calls passed in (`snap`, then `haiku`).
+pub fn classify_project_with(
+    prompt: &str,
+    projects: &[String],
+    repo_hints: &[(String, String)],
+    snap: ModelCall,
+    haiku: ModelCall,
 ) -> Result<String, String> {
     if projects.len() <= 1 {
         return Ok(projects
@@ -206,8 +223,24 @@ pub fn classify_project(
             .cloned()
             .unwrap_or_else(|| "default".into()));
     }
-    let body = post(&build_project_request(prompt, projects, repo_hints))?;
-    parse_project_response(&body, projects)
+    let payload = build_project_request(prompt, projects, repo_hints);
+    let parse = |b: String| parse_project_response(&b, projects);
+    match snap(&payload).and_then(parse) {
+        Ok(p) => Ok(p),
+        Err(snap_err) => match haiku(&payload).and_then(parse) {
+            Ok(p) => {
+                if snap_err != NO_SUBQ_KEY {
+                    log(&format!("snap failed ({snap_err}); classified with haiku"));
+                }
+                Ok(p)
+            }
+            Err(e) => {
+                let msg = format!("snap: {snap_err}; haiku: {e}");
+                log(&msg);
+                Err(msg)
+            }
+        },
+    }
 }
 
 /// (project, repo dir with `~`) for every project whose orchestrator repo is
@@ -293,7 +326,7 @@ pub fn parse_response(
     })
 }
 
-/// Classify `prompt` synchronously using SubQ Snap 1.2 (call from a worker thread).
+/// Classify `prompt` with SubQ Snap, else Claude Haiku (call from a worker thread).
 pub fn classify_prompt(
     prompt: &str,
     projects: &[String],
@@ -301,17 +334,61 @@ pub fn classify_prompt(
     fallback_phase: &str,
     phases: &Phases,
 ) -> Result<Classification, String> {
+    classify_prompt_with(
+        prompt,
+        projects,
+        active_project,
+        fallback_phase,
+        phases,
+        &post,
+        &ask_haiku,
+    )
+}
+
+/// `classify_prompt` with the model calls passed in (`snap`, then `haiku`).
+pub fn classify_prompt_with(
+    prompt: &str,
+    projects: &[String],
+    active_project: Option<&str>,
+    fallback_phase: &str,
+    phases: &Phases,
+    snap: ModelCall,
+    haiku: ModelCall,
+) -> Result<Classification, String> {
     let payload = build_request(prompt, projects, phases, active_project.is_none(), &[]);
-    let text = post(&payload)?;
-    parse_response(&text, active_project, fallback_phase, phases)
+    let parse = |b: String| parse_response(&b, active_project, fallback_phase, phases);
+    match snap(&payload).and_then(parse) {
+        Ok(c) => Ok(c),
+        Err(snap_err) => match haiku(&payload).and_then(parse) {
+            Ok(c) => {
+                if snap_err != NO_SUBQ_KEY {
+                    log(&format!("snap failed ({snap_err}); classified with haiku"));
+                }
+                Ok(c)
+            }
+            Err(e) => {
+                let msg = format!("snap: {snap_err}; haiku: {e}");
+                log(&msg);
+                Err(msg)
+            }
+        },
+    }
+}
+
+/// "Bug (82%)", or "Bug" without a confidence. Shown to users: no model name.
+pub fn result_label(kind: IngestKind, confidence: Option<f64>) -> String {
+    match confidence {
+        Some(c) => format!("{} ({:.0}%)", kind.label(), c * 100.0),
+        None => kind.label().to_string(),
+    }
 }
 
 /// POST `payload` to SubQ System One; returns the response body.
 fn post(payload: &Value) -> Result<String, String> {
-    let key = std::env::var("SUBQ_API_KEY").map_err(|_| "SUBQ_API_KEY not set".to_string())?;
+    let key = std::env::var("SUBQ_API_KEY").map_err(|_| NO_SUBQ_KEY.to_string())?;
     let key = key.trim();
     if key.is_empty() {
-        return Err("SUBQ_API_KEY is empty".into());
+        return Err(NO_SUBQ_KEY.into());
     }
     let body_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
 
@@ -347,6 +424,94 @@ fn post(payload: &Value) -> Result<String, String> {
         return Err(format!("SubQ request failed: {}", err.trim()));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// The Haiku prompt for a Snap `payload`: its questions and the user prompt.
+fn haiku_prompt(payload: &Value) -> String {
+    let questions = serde_json::to_string_pretty(&payload["questions"]).unwrap_or_default();
+    let prompt: String = payload["state"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(4000)
+        .collect();
+    format!(
+        "You classify a software engineering prompt. For each question below, pick exactly one key from its \"criteria\" object, using its \"instructions\" and the criteria descriptions. Reply with ONLY a JSON object, no prose and no code fences, shaped like {{\"answers\": {{\"<question name>\": {{\"choice\": \"<criteria key>\", \"confidence\": <number from 0 to 1>}}}}}}. Answer every question.\n\nQuestions:\n{questions}\n\nPrompt:\n{prompt}"
+    )
+}
+
+/// The text from the first `{` to the last `}` of `raw`.
+fn extract_json(raw: &str) -> Result<String, String> {
+    match (raw.find('{'), raw.rfind('}')) {
+        (Some(a), Some(b)) if b > a => Ok(raw[a..=b].to_string()),
+        _ => Err("no JSON in Haiku reply".into()),
+    }
+}
+
+/// Ask Claude Haiku the Snap `payload`'s questions; returns a Snap-shaped body.
+fn ask_haiku(payload: &Value) -> Result<String, String> {
+    use std::os::unix::process::CommandExt;
+    let child = Command::new("claude")
+        .args([
+            "-p",
+            "--model",
+            "haiku",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--",
+            &haiku_prompt(payload),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("failed to run claude: {e}"))?;
+    // Its own process group, so a timeout kills `claude` and anything it started.
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    // wait_with_output drains stdout while waiting, so a long reply never blocks.
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(Duration::from_secs(HAIKU_TIMEOUT_SECS)) {
+        Ok(r) => r.map_err(|e| format!("claude failed: {e}"))?,
+        Err(_) => {
+            let _ = Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            return Err(format!("Haiku timed out after {HAIKU_TIMEOUT_SECS}s"));
+        }
+    };
+    if !out.status.success() {
+        return Err(format!("Haiku exited with {}", out.status));
+    }
+    extract_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn log(line: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let p = paths::state_dir().join("logs/classify.log");
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&p)
+    {
+        let _ = writeln!(
+            f,
+            "{} {line}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+    }
 }
 
 /// Ask Claude Haiku for a 2–4 word title for `prompt` (run on a worker thread).
@@ -577,6 +742,156 @@ mod tests {
             classify_project("x", &["solo".to_string()], &[]).unwrap(),
             "solo"
         );
+    }
+
+    #[test]
+    fn haiku_classifies_when_snap_fails() {
+        use std::cell::Cell;
+        let calls = Cell::new(0u32);
+        let saw_kind = Cell::new(false);
+        let haiku = |p: &Value| {
+            calls.set(calls.get() + 1);
+            saw_kind.set(p["questions"].get("kind").is_some());
+            Ok(answer("bug", "plan", 0.9))
+        };
+        let c = classify_prompt_with(
+            "x",
+            &projects(),
+            None,
+            "plan",
+            &Phases::seed(),
+            &|_| Err(NO_SUBQ_KEY.into()),
+            &haiku,
+        )
+        .unwrap();
+        assert_eq!(c.kind, IngestKind::Bug);
+        assert_eq!(c.phase, "investigate");
+        assert_eq!(calls.get(), 1);
+        assert!(saw_kind.get());
+    }
+
+    #[test]
+    fn snap_answer_skips_haiku() {
+        use std::cell::Cell;
+        let calls = Cell::new(0u32);
+        let haiku = |_: &Value| {
+            calls.set(calls.get() + 1);
+            Err("unused".to_string())
+        };
+        let c = classify_prompt_with(
+            "x",
+            &projects(),
+            None,
+            "plan",
+            &Phases::seed(),
+            &|_| Ok(answer("review", "plan", 0.9)),
+            &haiku,
+        )
+        .unwrap();
+        assert_eq!(c.kind, IngestKind::Review);
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn both_models_failing_is_an_error() {
+        let e = classify_prompt_with(
+            "x",
+            &projects(),
+            None,
+            "plan",
+            &Phases::seed(),
+            &|_| Err("a".into()),
+            &|_| Err("b".into()),
+        )
+        .unwrap_err();
+        assert!(e.contains('a') && e.contains('b'), "{e}");
+    }
+
+    #[test]
+    fn unparsable_snap_reply_falls_to_haiku() {
+        let c = classify_prompt_with(
+            "x",
+            &projects(),
+            None,
+            "plan",
+            &Phases::seed(),
+            &|_| Ok("not json".into()),
+            &|_| Ok(answer("qq", "plan", 0.9)),
+        )
+        .unwrap();
+        assert_eq!(c.kind, IngestKind::Qq);
+    }
+
+    #[test]
+    fn project_falls_back_to_haiku() {
+        use std::cell::Cell;
+        let reply = r#"{"answers": {"project": {"choice": "gpu", "confidence": 0.9}}}"#;
+        assert_eq!(
+            classify_project_with("x", &projects(), &[], &|_| Err("no key".into()), &|_| Ok(
+                reply.to_string()
+            ),)
+            .unwrap(),
+            "gpu"
+        );
+        let calls = Cell::new(0u32);
+        let count = |_: &Value| {
+            calls.set(calls.get() + 1);
+            Ok(reply.to_string())
+        };
+        assert_eq!(
+            classify_project_with("x", &["solo".to_string()], &[], &count, &count).unwrap(),
+            "solo"
+        );
+        assert_eq!(calls.get(), 0);
+    }
+
+    #[test]
+    fn extracts_json_from_haiku_reply() {
+        assert_eq!(
+            extract_json("```json\n{\"a\": 1}\n```").unwrap(),
+            "{\"a\": 1}"
+        );
+        assert_eq!(
+            extract_json("Sure: {\"a\": {\"b\": 2}} done").unwrap(),
+            "{\"a\": {\"b\": 2}}"
+        );
+        assert!(extract_json("nope").is_err());
+    }
+
+    #[test]
+    fn haiku_prompt_carries_questions_and_prompt() {
+        let p = haiku_prompt(&build_request(
+            "fix the crash",
+            &projects(),
+            &Phases::seed(),
+            true,
+            &[],
+        ));
+        for want in ["fix the crash", "\"kind\"", "\"project\"", "confidence"] {
+            assert!(p.contains(want), "missing {want}: {p}");
+        }
+    }
+
+    #[test]
+    fn result_label_has_no_model_name() {
+        assert_eq!(result_label(IngestKind::Bug, Some(0.82)), "Bug (82%)");
+        assert_eq!(result_label(IngestKind::Feature, None), "Feature");
+    }
+
+    #[test]
+    #[ignore = "calls the claude CLI"]
+    fn live_haiku_classifies() {
+        let c = classify_prompt_with(
+            "the board crashes when a project has no tasks, find out why",
+            &projects(),
+            None,
+            "plan",
+            &Phases::seed(),
+            &|_| Err("no key".into()),
+            &ask_haiku,
+        )
+        .unwrap();
+        assert!(matches!(c.kind, IngestKind::Bug | IngestKind::Qq), "{c:?}");
     }
 
     #[test]
