@@ -21,6 +21,9 @@
 set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
 
+ORCHESTRA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${BIN:-$ORCHESTRA_DIR/tui/target/release/orchestra}"
+
 PASS=0
 FAIL=0
 
@@ -56,6 +59,26 @@ assert_not_contains() {
     fi
 }
 
+# The dispatched session is on the private tmux server, not the default one.
+assert_private_session() {
+    local name
+    name=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs -r basename | sed 's/\.ready//' || true)
+    if [ -n "$name" ] && tmux ls 2>/dev/null | grep -q "^$name:"; then
+        echo "  PASS: session on the private tmux server"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: session '$name' not on the private tmux server"
+        FAIL=$((FAIL + 1))
+    fi
+    if [ -n "$name" ] && env -u TMUX tmux ls 2>/dev/null | grep -q "^$name:"; then
+        echo "  FAIL: session '$name' is on the default tmux server"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS: session not on the default tmux server"
+        PASS=$((PASS + 1))
+    fi
+}
+
 reset_state() { tui-use kill 2>/dev/null || true; orch_test_tmux_reset; sleep 1; rm -rf "$HOME/.orchestra/sessions/"* 2>/dev/null || true; }
 
 trap 'reset_state; orch_test_cleanup' EXIT
@@ -66,7 +89,7 @@ echo "=== Basic Dispatch/Attach/Detach Test ==="
 reset_state
 
 # Start TUI
-tui-use start orchestra
+tui-use start env HOME="$HOME" ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$ORCHESTRA_TMUX_SOCKET" "$BIN"
 sleep 2
 
 # Verify TUI is running
@@ -101,6 +124,7 @@ else
     echo "  FAIL: session did not become ready within 30s"
     FAIL=$((FAIL + 1))
 fi
+assert_private_session
 
 # Verify state transitioned to Working (●)
 sleep 1

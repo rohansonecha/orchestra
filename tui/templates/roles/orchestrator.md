@@ -150,17 +150,20 @@ the two approval points you do on your own; on autopilot, those too.
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
   test needs real sessions.
-- Never run `tmux kill-server`, and never kill a tmux session you did not
-  create. Tests run tmux only on a private server with TMUX unset:
-  `env -u TMUX tmux -L test-$$ ...`. Run orchestra under test with
-  `env -u TMUX HOME=$(mktemp -d) ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET=test-$$ orchestra ...`,
-  and `cargo test` with `env -u TMUX`. In orchestra's repo, shell tests
-  source `tests/lib/tmux-isolation.sh`.
+- Never run a bare `tmux kill-server`, and never kill a tmux session you did
+  not create. Tests run tmux only on a private server named after your own
+  session, fixed for the whole task: `S=test-<your tmux session name>`. Use
+  `env -u TMUX tmux -L $S ...`; run orchestra under test with
+  `env -u TMUX HOME=<one temp dir you reuse> ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET=$S orchestra ...`,
+  and `cargo test` with `env -u TMUX`. Clean up with
+  `env -u TMUX tmux -L $S kill-server` (the only kill-server allowed) and
+  remove the temp dir. In orchestra's repo, shell tests source
+  `tests/lib/tmux-isolation.sh`.
 - Clean up every task, session and project you create to test something as
   soon as its test is done:
   - task: `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
     (Done stops its sessions);
-  - a session outside a task that you created: `tmux kill-session -t =<name>` (exact name);
+  - a session outside a task that you created: `tmux kill-session -t =<name>` (add `-L $S` if you made it on your test server);
   - project: `orchestra project delete <name>`.
   List what you created and what you removed in your report.
 - Brief workers only through documents. A worker sees its brief file, never

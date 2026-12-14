@@ -111,6 +111,9 @@ pub fn current_session() -> Option<Session> {
         return Some(s);
     }
     std::env::var_os("TMUX")?;
+    if !crate::tmux::env_matches_socket() {
+        return None;
+    }
     let out = crate::tmux::cmd(["display-message", "-p", "#S"])
         .output()
         .ok()?;

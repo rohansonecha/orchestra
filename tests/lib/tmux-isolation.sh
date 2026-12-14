@@ -19,5 +19,9 @@ ORCH_TEST_HOME="$(mktemp -d)"
 export HOME="$ORCH_TEST_HOME"
 tmux() { command tmux -L "$ORCHESTRA_TMUX_SOCKET" "$@"; }
 export -f tmux
-orch_test_tmux_reset() { command tmux -L "$ORCHESTRA_TMUX_SOCKET" kill-server 2>/dev/null || true; }
+# tmux leaves the socket file behind when its server exits; remove it too.
+orch_test_tmux_reset() {
+    command tmux -L "$ORCHESTRA_TMUX_SOCKET" kill-server 2>/dev/null || true
+    rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$ORCHESTRA_TMUX_SOCKET"
+}
 orch_test_cleanup() { orch_test_tmux_reset; rm -rf "$ORCH_TEST_HOME"; }

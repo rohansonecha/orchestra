@@ -11,7 +11,7 @@ BIN="${BIN:-$(cd "$(dirname "$0")/.." && pwd)/tui/target/debug/orchestra}"
 
 OUTER="orchestra-outer-$$"
 command tmux -L "$OUTER" new-session -d -s victim sleep 300
-trap 'command tmux -L "$OUTER" kill-server 2>/dev/null || true; orch_test_cleanup 2>/dev/null || true' EXIT
+trap 'command tmux -L "$OUTER" kill-server 2>/dev/null || true; rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$OUTER"; orch_test_cleanup 2>/dev/null || true' EXIT
 TMUX="$(command tmux -L "$OUTER" display-message -p -t =victim: '#{socket_path}'),1,0"
 export TMUX
 

@@ -56,6 +56,19 @@ fn tmux_env_names(tmux: &str, name: &str) -> bool {
     std::path::Path::new(path).file_name() == Some(OsStr::new(name))
 }
 
+/// False when orchestra uses its own socket and `$TMUX` names another
+/// server: then this process is not inside one of orchestra's sessions.
+pub fn env_matches_socket() -> bool {
+    env_matches(socket().as_deref(), std::env::var("TMUX").ok().as_deref())
+}
+
+fn env_matches(socket: Option<&str>, tmux_env: Option<&str>) -> bool {
+    match socket {
+        None => true,
+        Some(s) => tmux_env.is_some_and(|t| tmux_env_names(t, s)),
+    }
+}
+
 /// `tmux <args>` on orchestra's socket. Pass every argument here, never
 /// with a later `.arg`/`.args`, so the guard sees them. A refused call
 /// becomes `false` (fails, prints nothing on stdout) and is reported on stderr.
@@ -187,6 +200,15 @@ mod tests {
     }
 
     #[test]
+    fn env_matches_socket_rules() {
+        assert!(env_matches(None, None));
+        assert!(env_matches(None, Some("/tmp/tmux-0/default,1,0")));
+        assert!(env_matches(Some("s1"), Some("/tmp/tmux-0/s1,1,0")));
+        assert!(!env_matches(Some("s1"), Some("/tmp/tmux-0/default,1,0")));
+        assert!(!env_matches(Some("s1"), None));
+    }
+
+    #[test]
     fn refused_call_runs_false() {
         let c = build(v(&["kill-server"]), Some("s1".into()), false, None);
         assert_eq!(c.get_program(), "false");
@@ -209,32 +231,51 @@ mod tests {
             concat!(".args([", "\"kill-"),
             concat!(".args(&[", "\"kill-"),
         ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut bad = Vec::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name == "tmux.rs" {
-                continue;
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") && path != src.join("tmux.rs")
+                {
+                    files.push(path);
+                }
             }
+        }
+        let mut bad = Vec::new();
+        for path in files {
+            let name = path.strip_prefix(&src).unwrap().display().to_string();
             let text = std::fs::read_to_string(&path).unwrap();
             for (i, line) in text.lines().enumerate() {
                 if needles.iter().any(|n| line.contains(n)) {
                     bad.push(format!("{name}:{}", i + 1));
                 }
             }
+            // Catches a call that rustfmt split over lines; reports the file.
+            let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            if flat.contains(needles[0]) && !bad.iter().any(|b| b.starts_with(&format!("{name}:")))
+            {
+                bad.push(name);
+            }
         }
         assert!(bad.is_empty(), "tmux calls outside tmux::cmd: {bad:?}");
     }
 
-    /// Kills the outer test server however the test ends.
-    struct Outer(String);
+    /// Kills the outer test server and removes its socket file (tmux
+    /// leaves it behind) however the test ends.
+    struct Outer(String, Option<String>);
     impl Drop for Outer {
         fn drop(&mut self) {
             let _ = Command::new("tmux")
                 .args(["-L", &self.0])
                 .arg(concat!("kill-", "server"))
                 .output();
+            if let Some(path) = &self.1 {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -246,10 +287,11 @@ mod tests {
         let name = format!("orchestra-outer-{}", std::process::id());
         let raw = |args: &[&str]| Command::new("tmux").args(["-L", &name]).args(args).output();
         let started = raw(&["new-session", "-d", "-s", "victim", "sleep", "300"]).unwrap();
-        let _outer = Outer(name.clone());
+        let mut outer = Outer(name.clone(), None);
         assert!(started.status.success(), "{started:?}");
         let out = raw(&["display-message", "-p", "-t", "=victim:", "#{socket_path}"]).unwrap();
         let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        outer.1 = Some(path.clone());
         assert!(!path.is_empty());
 
         let mut kill = build(
