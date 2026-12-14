@@ -1,7 +1,7 @@
 // spawn.rs — Create Kanban tasks from an existing session (#13): sub-tasks
 // linked to it, or standalone follow-ups in a chosen project. Shared by
-// `orchestra spawn` (run by agents inside a session), the TUI's /spawn and
-// /subtask, and the PWA's ingest endpoint.
+// `orchestra spawn` (run by agents inside a session) and the TUI's /spawn and
+// /subtask.
 
 use std::path::{Path, PathBuf};
 

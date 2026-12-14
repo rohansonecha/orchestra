@@ -21,7 +21,6 @@ use crate::lead;
 use crate::phases::Phases;
 use crate::render::ago;
 use crate::session::{self, Session, SessionState};
-use crate::spawn;
 use crate::switch;
 use crate::task::{self, Caller, Role};
 
@@ -151,7 +150,6 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
         ),
         ("GET", "/icon.svg") => (200, "image/svg+xml", ICON_SVG.as_bytes().to_vec()),
         ("GET", "/api/board") => api_board(),
-        ("POST", "/api/ingest") => api_ingest(body),
         ("POST", "/api/lead") => api_lead(body),
         ("POST", "/api/projects") => api_create_project(body),
         _ => {
@@ -648,68 +646,19 @@ fn api_create_project(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     }
 }
 
-fn api_ingest(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
-    let Ok(v) = serde_json::from_slice::<Value>(body) else {
-        return json_err(400, "invalid json");
-    };
-    let prompt = v.get("prompt").and_then(Value::as_str).unwrap_or("").trim();
-    if prompt.is_empty() {
-        return json_err(400, "empty prompt");
-    }
-    let active_proj = v
-        .get("project")
-        .and_then(Value::as_str)
-        .filter(|p| !p.is_empty());
-    let mut db = Db::open_default();
-    let projects = db.list_projects();
-    let phases = db.phases();
-    let fallback = phases.for_kind(IngestKind::Feature).key.clone();
-
-    let (kind, phase, project, note) =
-        match classify::classify_prompt(prompt, &projects, active_proj, &fallback, &phases) {
-            Ok(c) => (
-                c.kind,
-                c.phase,
-                c.project,
-                classify::result_label(c.kind, Some(c.kind_confidence)),
-            ),
-            Err(_) => (
-                IngestKind::Feature,
-                fallback.clone(),
-                active_proj.unwrap_or("default").to_string(),
-                classify::result_label(IngestKind::Feature, None),
-            ),
-        };
-
-    let req = spawn::Request {
-        prompt: prompt.to_string(),
-        project: project.clone(),
-        kind,
-        phase: phase.clone(),
-        parent_id: None,
-        spawned_from: None,
-        repo_dir: None,
-        title: None,
-        mode: None,
-        said: None,
-    };
-    let sess = match spawn::create(&mut db, &req) {
-        Ok(s) => s,
-        Err(e) => return json_err(500, &e),
-    };
-
-    json_ok(json!({
-        "ok": true,
-        "id": sess.id,
-        "phase": phase,
-        "project": project,
-        "message": format!("{note} · {project} · {}", phases.label(&phase)),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn board_composer_only_tells_an_orchestrator() {
+        assert_eq!(route("POST", "/api/ingest", b"{\"prompt\": \"x\"}").0, 404);
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        assert!(!page.contains("taskToggle"));
+        assert!(!page.contains("api/ingest"));
+        assert!(page.contains("Tell an orchestrator…"));
+    }
 
     #[test]
     fn read_doc_splits_status_line_from_body() {
