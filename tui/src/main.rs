@@ -97,6 +97,9 @@ fn claude_open_cli() -> anyhow::Result<()> {
         eprintln!("usage: orchestra claude-open <session-id> [claude args...]");
         std::process::exit(2);
     };
+    // The wrapper keeps the id it was started with; Claude Code may have
+    // moved the session since.
+    let id = &session::current_claude_id(id);
     let err = match session::running_claude(id) {
         Some(session::RunningClaude::Background { short_id }) => {
             Command::new("claude").args(["attach", &short_id]).exec()

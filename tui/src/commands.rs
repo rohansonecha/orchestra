@@ -697,7 +697,8 @@ fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
 
 /// Whether the pane described by `procs` runs `sess`'s agent. Claude
 /// sessions: a `claude` process (argv[0]'s file name) or a process with a
-/// `claude-open` argument names the session's id right after `--resume`,
+/// `claude-open` argument names the session's id (or an id it had before
+/// Claude Code moved it: `former_ids`) right after `--resume`,
 /// `--session-id` or `claude-open`, or names at least its first 8
 /// characters right after `attach` (`claude attach <a>`). Other arguments,
 /// such as a prompt that mentions an id, do not count. pi and Codex
@@ -710,6 +711,7 @@ pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
                 .as_deref()
                 .into_iter()
                 .chain(std::iter::once(sess.id.as_str()))
+                .chain(sess.former_ids.iter().map(String::as_str))
                 .collect();
             let names_id = |argv: &Vec<String>| {
                 let is_claude = argv.first().is_some_and(|a0| {
@@ -1618,5 +1620,16 @@ mod tests {
     #[ignore]
     fn live_pull_queued_codex() {
         live_pull(Backend::Codex);
+    }
+
+    #[test]
+    fn pane_runs_claude_by_former_id() {
+        let mut s = claude_sess();
+        s.external_id = Some("new-id-1234".into());
+        s.former_ids = vec!["old-id-5678".into()];
+        assert_eq!(
+            pane_runs(&s, &procs(&[&["claude", "--resume", "old-id-5678"]])),
+            Ok(())
+        );
     }
 }

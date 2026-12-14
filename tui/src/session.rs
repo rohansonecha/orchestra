@@ -117,6 +117,11 @@ pub struct Session {
     /// Claude Code / Codex session id for resumed sessions.
     #[serde(default)]
     pub external_id: Option<String>,
+    /// Claude Code session ids this session had before Claude Code moved it
+    /// to `external_id` (it branches a session into a new id, e.g. when it
+    /// resumes it under another account). Oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_ids: Vec<String>,
     /// Each agent this conversation has run in, oldest first (filled in on
     /// the first switch). See switch.rs.
     #[serde(default)]
@@ -162,6 +167,7 @@ impl Session {
             base_ref: None,
             branch: None,
             external_id: None,
+            former_ids: Vec::new(),
             segments: Vec::new(),
             title: None,
             stopped: None,
@@ -713,6 +719,167 @@ fn find_running(json: &str, session_id: &str) -> Option<RunningClaude> {
                 pid: field("pid").unwrap_or_else(|| "?".to_string()),
             }),
         }
+    })
+}
+
+/// One `~/.claude/sessions/<pid>.json` record.
+struct ClaudeProc {
+    pid: u32,
+    proc_start: String,
+    session_id: String,
+    tmux: String,
+    former: Vec<String>,
+    updated: u64,
+}
+
+fn read_claude_procs(dir: &Path) -> Vec<ClaudeProc> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| {
+            let text = std::fs::read_to_string(e.path()).ok()?;
+            let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+            let pid = u32::try_from(v.get("pid")?.as_u64()?).ok()?;
+            let session_id = v.get("sessionId")?.as_str()?.to_string();
+            let proc_start = match v.get("procStart") {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(n @ serde_json::Value::Number(_)) => n.to_string(),
+                _ => String::new(),
+            };
+            let tmux = v
+                .get("tmux")
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let former = v
+                .get("formerNames")
+                .and_then(|f| f.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|n| n.get("sessionId")?.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let num = |k: &str| v.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
+            let updated = num("updatedAt").max(num("startedAt"));
+            Some(ClaudeProc {
+                pid,
+                proc_start,
+                session_id,
+                tmux,
+                former,
+                updated,
+            })
+        })
+        .collect()
+}
+
+/// The start time of process `pid` (field 22 of /proc/<pid>/stat), None
+/// when it is not running.
+pub fn pid_start(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19).map(str::to_string)
+}
+
+/// The Claude Code session id that session `current` of tmux session
+/// `name` has moved to, if it moved. A live Claude process in that tmux
+/// session decides; with none, follow Claude Code's record of earlier
+/// ids (`formerNames`) from `current`.
+pub fn rotated_claude_id(name: &str, current: &str) -> Option<String> {
+    rotated_claude_id_in(
+        &paths::claude_sessions_dir(),
+        name,
+        current,
+        |pid, start| pid_start(pid).as_deref() == Some(start),
+    )
+}
+
+pub(crate) fn rotated_claude_id_in(
+    dir: &Path,
+    name: &str,
+    current: &str,
+    alive: impl Fn(u32, &str) -> bool,
+) -> Option<String> {
+    let procs = read_claude_procs(dir);
+    let prefix = format!("{name}:");
+    let live = procs
+        .iter()
+        .filter(|p| {
+            p.tmux.starts_with(&prefix) && !p.proc_start.is_empty() && alive(p.pid, &p.proc_start)
+        })
+        .max_by_key(|p| p.updated);
+    if let Some(p) = live {
+        return (p.session_id != current).then(|| p.session_id.clone());
+    }
+    let mut cur = current.to_string();
+    for _ in 0..8 {
+        let next = procs
+            .iter()
+            .filter(|p| p.former.contains(&cur) && p.session_id != cur)
+            .max_by_key(|p| p.updated);
+        match next {
+            Some(p) => cur = p.session_id.clone(),
+            None => break,
+        }
+    }
+    (cur != current).then_some(cur)
+}
+
+/// Record that Claude Code moved `sess` to session id `new`.
+pub fn adopt_claude_id(sess: &mut Session, new: &str) {
+    let old = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
+    if old == new {
+        return;
+    }
+    if !sess.former_ids.contains(&old) {
+        sess.former_ids.push(old);
+    }
+    sess.former_ids.retain(|f| f != new);
+    sess.external_id = Some(new.to_string());
+}
+
+/// Follow a Claude session to the id Claude Code moved it to. True when
+/// `sess` changed (the caller saves it).
+pub fn follow_claude_rotation(sess: &mut Session) -> bool {
+    if sess.backend != Backend::Claude {
+        return false;
+    }
+    let current = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
+    match rotated_claude_id(&sess.name, &current) {
+        Some(new) => {
+            adopt_claude_id(sess, &new);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The Claude session id to open for `id`, the id the tmux wrapper was
+/// started with: the current id of the orchestra session that has (or
+/// had) `id`, following Claude Code's moves; `id` itself when no
+/// orchestra session claims it. Saves the session when it moved.
+pub fn current_claude_id(id: &str) -> String {
+    let mut sessions = load_sessions();
+    let Some(sess) = claimant(&mut sessions, id) else {
+        return id.to_string();
+    };
+    if follow_claude_rotation(sess) {
+        save_session(sess);
+    }
+    sess.external_id.clone().unwrap_or_else(|| sess.id.clone())
+}
+
+/// The Claude session whose id, external id or former id is `id`.
+pub(crate) fn claimant<'a>(sessions: &'a mut [Session], id: &str) -> Option<&'a mut Session> {
+    sessions.iter_mut().find(|s| {
+        s.backend == Backend::Claude
+            && (s.id == id
+                || s.external_id.as_deref() == Some(id)
+                || s.former_ids.iter().any(|f| f == id))
     })
 }
 
@@ -1454,6 +1621,9 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
             sess.worktree_path
         ));
     }
+    // Claude Code may have moved the session to a new id (a branch, e.g.
+    // after an account change): resume that one, not the old copy.
+    follow_claude_rotation(sess);
     match (sess.backend, crate::switch::native_transcript(sess)) {
         (_, None) => {} // nothing recorded yet: start fresh with its prompt
         (Backend::Pi, Some(_)) => sess.origin = Origin::Resumed,
@@ -1916,5 +2086,159 @@ mod tests {
         assert_eq!(s.tag(), "cc");
         s.model = Some("anthropic/claude-opus-5-5".into());
         assert_eq!(s.tag(), "cc:claude-opus-5-5");
+    }
+
+    #[test]
+    fn former_ids_default_and_skipped() {
+        let s = Session::new("n".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("former_ids"), "{json}");
+        let back: Session = serde_json::from_str(&json).unwrap();
+        assert!(back.former_ids.is_empty());
+        let mut s = back;
+        s.former_ids = vec!["a".into()];
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Session = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.former_ids, vec!["a".to_string()]);
+    }
+
+    fn rot_dir(test: &str, records: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("orchestra-rot-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, body) in records {
+            std::fs::write(dir.join(file), body).unwrap();
+        }
+        dir
+    }
+
+    const LIVE_NEW: (&str, &str) = (
+        "1.json",
+        r#"{"pid":1,"procStart":"10","sessionId":"NEW","tmux":"s1:@1.%1"}"#,
+    );
+
+    #[test]
+    fn rotation_live_pane_wins() {
+        let dir = rot_dir("live", &[LIVE_NEW]);
+        let got = rotated_claude_id_in(&dir, "s1", "OLD", |_, _| true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.as_deref(), Some("NEW"));
+    }
+
+    #[test]
+    fn rotation_live_pane_same_id() {
+        let dir = rot_dir(
+            "same",
+            &[
+                (
+                    "1.json",
+                    r#"{"pid":1,"procStart":"10","sessionId":"OLD","tmux":"s1:@1.%1"}"#,
+                ),
+                (
+                    "2.json",
+                    r#"{"pid":2,"procStart":"20","sessionId":"X","formerNames":[{"sessionId":"OLD"}]}"#,
+                ),
+            ],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "OLD", |pid, _| pid == 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn rotation_dead_pid_ignored() {
+        let dir = rot_dir("dead", &[LIVE_NEW]);
+        let got = rotated_claude_id_in(&dir, "s1", "OLD", |_, _| false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn rotation_other_tmux_ignored() {
+        let dir = rot_dir(
+            "other",
+            &[(
+                "1.json",
+                r#"{"pid":1,"procStart":"10","sessionId":"NEW","tmux":"s10:@1.%1"}"#,
+            )],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "OLD", |_, _| true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn rotation_follows_former_chain() {
+        let dir = rot_dir(
+            "chain",
+            &[
+                (
+                    "2.json",
+                    r#"{"pid":2,"sessionId":"B","formerNames":[{"sessionId":"A"}]}"#,
+                ),
+                (
+                    "3.json",
+                    r#"{"pid":3,"sessionId":"C","formerNames":[{"sessionId":"B"}]}"#,
+                ),
+            ],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "A", |_, _| false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn rotation_skips_bad_files() {
+        let dir = rot_dir(
+            "bad",
+            &[
+                ("bad.json", "not json"),
+                ("4.json", r#"{"pid":4,"procStart":"10","tmux":"s1:@1.%1"}"#),
+                LIVE_NEW,
+            ],
+        );
+        let got = rotated_claude_id_in(&dir, "s1", "OLD", |_, _| true);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got.as_deref(), Some("NEW"));
+    }
+
+    #[test]
+    fn adopt_claude_id_records_old() {
+        let mut s = Session::new("n".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        s.id = "I".into();
+        adopt_claude_id(&mut s, "N");
+        assert_eq!(s.external_id.as_deref(), Some("N"));
+        assert_eq!(s.former_ids, vec!["I"]);
+        adopt_claude_id(&mut s, "M");
+        assert_eq!(s.former_ids, vec!["I", "N"]);
+        adopt_claude_id(&mut s, "I");
+        assert_eq!(s.external_id.as_deref(), Some("I"));
+        assert_eq!(s.former_ids, vec!["N", "M"]);
+    }
+
+    #[test]
+    fn pid_start_of_self() {
+        assert!(pid_start(std::process::id()).is_some());
+        assert!(pid_start(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn claimant_matches_former_ids() {
+        let new = |id: &str, backend| {
+            let mut s = Session::new(id.into(), "p".into(), "/tmp".into(), backend);
+            s.id = id.into();
+            s
+        };
+        let mut b = new("b", Backend::Claude);
+        b.external_id = Some("b2".into());
+        let mut c = new("c", Backend::Claude);
+        c.former_ids = vec!["c0".into()];
+        let mut all = vec![new("a", Backend::Claude), b, c, new("x", Backend::Codex)];
+        let who = |all: &mut Vec<Session>, id: &str| claimant(all, id).map(|s| s.id.clone());
+        assert_eq!(who(&mut all, "b2").as_deref(), Some("b"));
+        assert_eq!(who(&mut all, "c0").as_deref(), Some("c"));
+        assert_eq!(who(&mut all, "a").as_deref(), Some("a"));
+        assert_eq!(who(&mut all, "x"), None);
+        assert_eq!(who(&mut all, "zz"), None);
     }
 }
