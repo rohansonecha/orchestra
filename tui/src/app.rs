@@ -1828,7 +1828,7 @@ impl App {
                 };
                 let project = self.fallback_project();
                 let kind = self.phases.typed_kind(&phase);
-                self.route_ingested(&prompt, kind, &phase, &project, None);
+                let _ = self.route_ingested(&prompt, kind, &phase, &project, None);
             }
             _ => self.ingest_prompt(text),
         }
@@ -1865,8 +1865,14 @@ impl App {
     }
 
     /// What /report records about the TUI's state.
-    pub(crate) fn bug_input(&self, description: &str) -> bugreport::BugInput<'_> {
-        let sel = self.selected();
+    /// `target` is the session the report is about: the selected card from
+    /// the top bar, the agent the chat shows from the reply box.
+    pub(crate) fn bug_input(
+        &self,
+        description: &str,
+        target: Option<usize>,
+    ) -> bugreport::BugInput<'_> {
+        let sel = target;
         let selected = sel
             .and_then(|i| self.sessions.get(i))
             .map(|s| match self.task_of(s) {
@@ -1924,8 +1930,13 @@ impl App {
     }
 
     /// /report: write the bug bundle and send it to the project's orchestrator.
-    pub(crate) fn file_bug_report(&mut self, description: &str, origin: Option<ReplyOrigin>) {
-        let input = self.bug_input(description);
+    pub(crate) fn file_bug_report(
+        &mut self,
+        description: &str,
+        target: Option<usize>,
+        origin: Option<ReplyOrigin>,
+    ) {
+        let input = self.bug_input(description, target);
         let res = bugreport::write_bundle(&paths::state_dir().join("bugs"), &input);
         let (message, note) = match res {
             Ok(dir) => (
@@ -2035,6 +2046,8 @@ impl App {
     }
 
     /// Create an ingested prompt's task in `phase` on the Kanban board.
+    /// Returns false when the task could not be started (the status line
+    /// says why), so a caller can keep the typed text.
     pub(crate) fn route_ingested(
         &mut self,
         prompt: &str,
@@ -2042,7 +2055,7 @@ impl App {
         phase: &str,
         project: &str,
         confidence: Option<f64>,
-    ) {
+    ) -> bool {
         let (prompt, autopilot) = autopilot_prefix(prompt);
         let target = self.phase_target(phase);
         let name = session::generate_name(prompt);
@@ -2067,7 +2080,7 @@ impl App {
                 }
                 Err(e) => {
                     self.status_message = format!("Worktree failed: {e}");
-                    return;
+                    return false;
                 }
             },
             (Some(repo), false) => {
@@ -2088,7 +2101,7 @@ impl App {
             Ok(rec) => rec,
             Err(e) => {
                 self.status_message = format!("Task DB write failed: {e}");
-                return;
+                return false;
             }
         };
         if autopilot {
@@ -2101,7 +2114,7 @@ impl App {
         if let Err(e) = session::spawn(&sess) {
             let _ = self.db.delete_task(&rec.id);
             self.status_message = format!("{} spawn failed: {e}", sess.backend.as_str());
-            return;
+            return false;
         }
         session::save_session(&sess);
         self.reload_tasks();
@@ -2133,6 +2146,7 @@ impl App {
             "{tag}{project} · {} [{label}]{warn}",
             self.phases.label(phase)
         );
+        true
     }
 
     pub(crate) fn finish_titles(&mut self) {
@@ -3424,7 +3438,10 @@ impl App {
         self.run_command_on(name, args, target, None)
     }
 
-    /// Session commands (/code-review, /simplify, /loop, ...) on session `target`; see commands.rs. Returns false when the command was refused (usage error, nothing selected), so the caller keeps the typed text.
+    /// Session commands (/code-review, /simplify, /loop, ...) on session
+    /// `target`; see commands.rs. Returns false when the command was refused
+    /// (usage error, nothing selected, a failure), so the caller keeps the
+    /// typed text.
     pub(crate) fn run_command_on(
         &mut self,
         name: &str,
@@ -3488,10 +3505,13 @@ impl App {
                 let Some(i) = need(self) else { return false };
                 let s = &self.sessions[i];
                 let text = commands::session_prompt(s.backend, name, args);
-                self.status_message = match commands::send_to_session(&s.name, &text) {
-                    Ok(()) => format!("Sent /{name} to {}", s.name),
-                    Err(e) => e,
-                };
+                match commands::send_to_session(&s.name, &text) {
+                    Ok(()) => self.status_message = format!("Sent /{name} to {}", s.name),
+                    Err(e) => {
+                        self.status_message = e;
+                        return false;
+                    }
+                }
             }
             "loop" => {
                 let Some(i) = need(self) else { return false };
@@ -3502,23 +3522,27 @@ impl App {
                     } else {
                         format!("{sname} has no loop")
                     };
-                    return false;
+                    return true;
                 }
                 match commands::parse_loop(args) {
                     None => {
                         self.status_message =
-                            "usage: /loop [30s|5m|1h] <prompt>   ·   /loop stop".into()
+                            "usage: /loop [30s|5m|1h] <prompt>   ·   /loop stop".into();
+                        return false;
                     }
-                    Some((secs, prompt)) => {
-                        self.status_message = match commands::start_loop(&sname, secs, &prompt) {
-                            Ok(()) => format!(
+                    Some((secs, prompt)) => match commands::start_loop(&sname, secs, &prompt) {
+                        Ok(()) => {
+                            self.status_message = format!(
                                 "{sname} gets \"{}\" every {} when idle — /loop stop to end",
                                 import::one_line(&prompt, 40),
                                 fmt_secs(secs)
-                            ),
-                            Err(e) => e,
-                        };
-                    }
+                            )
+                        }
+                        Err(e) => {
+                            self.status_message = e;
+                            return false;
+                        }
+                    },
                 }
                 self.activity_scanned = None;
             }
@@ -3652,7 +3676,7 @@ impl App {
                     self.status_message = "usage: /report <what went wrong>".into();
                     return false;
                 }
-                self.file_bug_report(args.trim(), origin);
+                self.file_bug_report(args.trim(), selected, origin);
             }
             "feature" | "review" | "qq" => {
                 if args.trim().is_empty() {
@@ -3663,17 +3687,14 @@ impl App {
                     .kanban_project
                     .clone()
                     .unwrap_or_else(|| "default".to_string());
-                match name {
-                    "feature" => {
-                        let phase = self.kanban_phase.clone();
-                        self.route_ingested(args.trim(), IngestKind::Feature, &phase, &proj, None)
-                    }
-                    "review" | "qq" => {
-                        let kind = IngestKind::parse(name).unwrap_or(IngestKind::Feature);
-                        let phase = self.phases.for_kind(kind).key.clone();
-                        self.route_ingested(args.trim(), kind, &phase, &proj, None)
-                    }
-                    _ => {}
+                let (kind, phase) = if name == "feature" {
+                    (IngestKind::Feature, self.kanban_phase.clone())
+                } else {
+                    let kind = IngestKind::parse(name).unwrap_or(IngestKind::Feature);
+                    (kind, self.phases.for_kind(kind).key.clone())
+                };
+                if !self.route_ingested(args.trim(), kind, &phase, &proj, None) {
+                    return false;
                 }
             }
             "phase" => {
@@ -5977,7 +5998,7 @@ mod tests {
         app.sessions.truncate(1);
         app.kanban_phase = "plan".into();
         let name = app.sessions[0].name.clone();
-        let input = app.bug_input("x");
+        let input = app.bug_input("x", app.selected());
         assert_eq!(input.project, app.fallback_project());
         assert!(
             input.selected.as_deref().unwrap_or("").starts_with(&name),
@@ -5995,7 +6016,7 @@ mod tests {
         term.draw(|f| crate::render::ui(f, &mut app)).unwrap();
         let buf = term.backend().buffer().clone();
         app.frames.record(&buf, 1, "draw 1".into(), "kanban".into());
-        assert!(app.bug_input("x").ring.current().is_some());
+        assert!(app.bug_input("x", app.selected()).ring.current().is_some());
     }
 
     /// A reload read from the db as it is now, plus `disk` sessions.
@@ -6306,7 +6327,7 @@ mod tests {
         app.tasks_dir = dir;
     }
 
-    fn task_with_workers() -> (App, Vec<String>) {
+    pub(super) fn task_with_workers() -> (App, Vec<String>) {
         let (mut app, ids) = board_app();
         let t = session("t", SessionState::Idle);
         let i = session("i", SessionState::Idle);
@@ -8297,5 +8318,69 @@ mod reply_command_tests {
         app.dispatch_new();
         assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
         assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn top_bar_loop_stop_clears_input() {
+        let (mut app, b) = reply_app();
+        // A name no real loop session can have: stop_loop finds nothing.
+        app.sessions[b].name = format!("orchestra-unit-test-no-loop-{}", std::process::id());
+        app.input = "/loop stop".into();
+        app.dispatch_new();
+        assert!(app.input.is_empty(), "{}", app.input);
+        assert!(
+            app.status_message.contains("has no loop"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn top_bar_loop_usage_keeps_text() {
+        let (mut app, _) = reply_app();
+        app.input = "/loop".into();
+        app.dispatch_new();
+        assert_eq!(app.input, "/loop");
+        assert!(
+            app.status_message.starts_with("usage: /loop"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn reply_box_feature_keeps_text_when_worktree_fails() {
+        let (mut app, _) = reply_app();
+        // A symlinked .orchestra makes create_worktree refuse before git runs.
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(dir.path(), dir.path().join(".orchestra")).unwrap();
+        app.repo = Some(crate::repo::Repo {
+            root: dir.path().to_path_buf(),
+            base_ref: "HEAD".into(),
+        });
+        app.rhs_input = "/feature do x".into();
+        app.send_rhs_reply();
+        assert_eq!(app.rhs_input, "/feature do x");
+        assert!(
+            app.status_message.contains("Worktree failed"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn report_names_the_agent_the_chat_shows() {
+        let (mut app, _) = super::tests::task_with_workers();
+        let i = app.sessions.iter().position(|s| s.name == "i").unwrap();
+        app.select_agent(i);
+        assert_eq!(app.rhs_session(), Some(i));
+        let input = app.bug_input("x", app.rhs_session());
+        assert!(
+            input.selected.as_deref().unwrap_or("").starts_with("i"),
+            "{:?}",
+            input.selected
+        );
+        assert!(input.sessions.iter().any(|r| r.name == "i" && r.selected));
+        assert!(!input.sessions.iter().any(|r| r.name == "a" && r.selected));
     }
 }
