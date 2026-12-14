@@ -197,7 +197,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 return serve::run(&bind);
             }
-            "version" => {
+            "version" | "--version" | "-V" => {
                 println!(
                     "orchestra {} ({})",
                     env!("CARGO_PKG_VERSION"),

@@ -30,11 +30,11 @@ fn main() {
     }
     println!("cargo:rustc-env=ORCHESTRA_GIT_COMMIT={commit}");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src");
     if let Some(d) = git(&["rev-parse", "--git-dir"]) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            absolute(&d).join("HEAD").display()
-        );
+        let d = absolute(&d);
+        println!("cargo:rerun-if-changed={}", d.join("HEAD").display());
+        println!("cargo:rerun-if-changed={}", d.join("index").display());
     }
     if let Some(c) = git(&["rev-parse", "--git-common-dir"]) {
         let c = absolute(&c);

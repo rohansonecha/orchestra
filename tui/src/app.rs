@@ -495,6 +495,7 @@ impl App {
         if !app.sessions.is_empty() {
             app.list_state.select(Some(0));
         }
+        app.frames = bugreport::FrameRing::with_literals(bugreport::secret_literals());
         let saved = crate::view_state::load_from(&crate::view_state::file());
         app.restore_view(&saved);
         app.saved_view = app.view_state();
@@ -1913,11 +1914,11 @@ impl App {
         let res = bugreport::write_bundle(&paths::state_dir().join("bugs"), &input);
         let (message, note) = match res {
             Ok(dir) => (
-                bugreport::lead_message(description, Some(&tilde(&dir)), None),
+                bugreport::bug_message_for(&input, Ok(&dir)),
                 format!("Bug saved to {}", tilde(&dir)),
             ),
             Err(e) => (
-                bugreport::lead_message(description, None, Some(&e.to_string())),
+                bugreport::bug_message_for(&input, Err(&e.to_string())),
                 format!("Bug bundle failed: {e}"),
             ),
         };

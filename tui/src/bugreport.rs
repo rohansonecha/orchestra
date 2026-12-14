@@ -10,8 +10,10 @@ use std::path::{Path, PathBuf};
 use ratatui::buffer::{Buffer, Cell};
 use ratatui::style::{Color, Modifier};
 
-pub(crate) const RING_LEN: usize = 40;
+pub(crate) const RING_LEN: usize = 200;
 pub(crate) const MAX_CHANGED_CELLS: usize = 4000;
+/// Changed cells kept over the whole ring; the oldest records go first.
+pub(crate) const MAX_RING_CELLS: usize = 100_000;
 
 pub(crate) struct FrameRecord {
     pub(crate) at: chrono::DateTime<chrono::Local>,
@@ -26,18 +28,34 @@ pub(crate) struct FrameRecord {
     pub(crate) changed: Vec<(u16, u16, Cell)>,
     /// Changed cells left out past MAX_CHANGED_CELLS.
     pub(crate) dropped: usize,
+    /// Loop passes after this frame that drew nothing new (not stored).
+    pub(crate) idle_after: u32,
 }
 
 #[derive(Default)]
 pub(crate) struct FrameRing {
     frames: VecDeque<FrameRecord>,
     last: Option<Buffer>,
+    /// Secret values masked in changed cells as they are recorded.
+    literals: Vec<String>,
+    /// Sum of `changed.len()` over `frames`.
+    cells: usize,
 }
 
 impl FrameRing {
-    /// Record a drawn frame: its cells that changed since the last one.
+    /// A ring that also masks these secret values (see `secret_literals`).
+    pub(crate) fn with_literals(literals: Vec<String>) -> Self {
+        Self {
+            literals,
+            ..Self::default()
+        }
+    }
+
+    /// Record a drawn frame: its cells that changed since the last one,
+    /// with secrets masked against the whole row. A pass that changed
+    /// nothing only bumps the last record's idle count.
     pub(crate) fn record(&mut self, buf: &Buffer, total_ms: u128, timing: String, view: String) {
-        let (changed, dropped, full_redraw) = match self.last.as_mut() {
+        let (mut changed, dropped, full_redraw) = match self.last.as_mut() {
             Some(prev) if prev.area == buf.area => {
                 let diff = prev.diff(buf);
                 let dropped = diff.len().saturating_sub(MAX_CHANGED_CELLS);
@@ -54,6 +72,14 @@ impl FrameRing {
                 (Vec::new(), 0, true)
             }
         };
+        if !full_redraw && changed.is_empty() {
+            if let Some(last) = self.frames.back_mut() {
+                last.idle_after += 1;
+                return;
+            }
+        }
+        mask_changed(buf, &mut changed, &self.literals);
+        self.cells += changed.len();
         self.frames.push_back(FrameRecord {
             at: chrono::Local::now(),
             total_ms,
@@ -62,9 +88,13 @@ impl FrameRing {
             full_redraw,
             changed,
             dropped,
+            idle_after: 0,
         });
-        while self.frames.len() > RING_LEN {
-            self.frames.pop_front();
+        while self.frames.len() > RING_LEN || self.cells > MAX_RING_CELLS {
+            match self.frames.pop_front() {
+                Some(r) => self.cells -= r.changed.len(),
+                None => break,
+            }
         }
     }
 
@@ -123,7 +153,13 @@ const VALUE_KEYWORDS: &[&str] = &[
     "authorization",
 ];
 
-/// Secret values to mask: every value of the env file, and environment
+/// The variable name looks like it holds a secret.
+fn secret_name(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    SECRET_NAME_WORDS.iter().any(|w| upper.contains(w))
+}
+
+/// Secret values to mask: values of env-file entries and environment
 /// variables whose name looks like a secret. Longest first.
 pub(crate) fn secret_literals_from(
     env_file: &str,
@@ -136,9 +172,12 @@ pub(crate) fn secret_literals_from(
             continue;
         }
         let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((_, value)) = line.split_once('=') else {
+        let Some((name, value)) = line.split_once('=') else {
             continue;
         };
+        if !secret_name(name) {
+            continue;
+        }
         let mut v = value.trim();
         for q in ['"', '\''] {
             if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
@@ -151,8 +190,7 @@ pub(crate) fn secret_literals_from(
         }
     }
     for (name, value) in vars {
-        let upper = name.to_uppercase();
-        if value.chars().count() >= 8 && SECRET_NAME_WORDS.iter().any(|w| upper.contains(w)) {
+        if value.chars().count() >= 8 && secret_name(&name) {
             out.push(value);
         }
     }
@@ -265,21 +303,155 @@ pub(crate) fn redact(s: &str, literals: &[String]) -> String {
         .collect()
 }
 
-/// Mask secrets in a drawn frame, one row at a time; styles are kept.
+fn is_border(sym: &str) -> bool {
+    sym == "|"
+        || sym
+            .chars()
+            .next()
+            .is_some_and(|c| ('\u{2500}'..='\u{257F}').contains(&c))
+}
+
+fn is_token_cell(buf: &Buffer, x: u16, y: u16) -> bool {
+    let s = buf[(x, y)].symbol().as_bytes();
+    s.len() == 1 && is_token_char(s[0])
+}
+
+/// The cell column `end` (exclusive) sits at a pane's right edge: only
+/// spaces before a border char or the row end.
+fn ends_at_edge(buf: &Buffer, y: u16, end: u16) -> bool {
+    let right = buf.area.right();
+    let mut x = end;
+    while x < right && buf[(x, y)].symbol() == " " {
+        x += 1;
+    }
+    x == right || is_border(buf[(x, y)].symbol())
+}
+
+/// The first column of the pane holding column `start`: the column after
+/// the last border char before it, else the row start.
+fn left_edge(buf: &Buffer, y: u16, start: u16) -> u16 {
+    (buf.area.left()..start)
+        .rev()
+        .find(|&x| is_border(buf[(x, y)].symbol()))
+        .map(|x| x + 1)
+        .unwrap_or(buf.area.left())
+}
+
+fn token_runs(buf: &Buffer, y: u16) -> Vec<Range<u16>> {
+    let mut runs = Vec::new();
+    let right = buf.area.right();
+    let mut x = buf.area.left();
+    while x < right {
+        if is_token_cell(buf, x, y) {
+            let start = x;
+            while x < right && is_token_cell(buf, x, y) {
+                x += 1;
+            }
+            runs.push(start..x);
+        } else {
+            x += 1;
+        }
+    }
+    runs
+}
+
+/// Cell columns of row `y` that hold a secret: `secret_spans` of the whole
+/// row, high-entropy runs, a literal's head cut at the pane edge, and the
+/// wrapped tail of a secret that ended row y-1 at its pane edge
+/// (`carry_from` = that pane's left edge, see `carry_of`).
+pub(crate) fn row_spans(
+    buf: &Buffer,
+    y: u16,
+    literals: &[String],
+    carry_from: Option<u16>,
+) -> Vec<Range<u16>> {
+    let area = buf.area;
+    let mut row = String::new();
+    let mut cell_at: Vec<u16> = Vec::new();
+    for x in area.left()..area.right() {
+        let sym = buf[(x, y)].symbol();
+        row.push_str(sym);
+        cell_at.extend(std::iter::repeat_n(x, sym.len()));
+    }
+    let mut spans: Vec<Range<u16>> = secret_spans(&row, literals)
+        .into_iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| cell_at[r.start]..cell_at[r.end - 1] + 1)
+        .collect();
+    let text = |r: &Range<u16>| -> String { r.clone().map(|x| buf[(x, y)].symbol()).collect() };
+    for r in token_runs(buf, y) {
+        let t = text(&r);
+        // Entropy: a long run mixing digits, upper and lower case.
+        if t.len() >= 16
+            && t.bytes().any(|b| b.is_ascii_digit())
+            && t.bytes().any(|b| b.is_ascii_uppercase())
+            && t.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            spans.push(r.clone());
+            continue;
+        }
+        // A literal's head, cut where the pane wraps it.
+        if t.len() >= 6 && ends_at_edge(buf, y, r.end) && literals.iter().any(|l| l.starts_with(&t))
+        {
+            spans.push(r.clone());
+            continue;
+        }
+        // The wrapped tail of a secret from the row above.
+        if let Some(l) = carry_from {
+            if r.start >= l && r.start <= l + 3 {
+                spans.push(r.clone());
+            }
+        }
+    }
+    spans.sort_by_key(|r| (r.start, r.end));
+    spans
+}
+
+/// When a span of row `y` ends at its pane's right edge, the left edge of
+/// that pane: row y+1 then masks its leading token run.
+pub(crate) fn carry_of(buf: &Buffer, y: u16, spans: &[Range<u16>]) -> Option<u16> {
+    spans
+        .iter()
+        .find(|s| ends_at_edge(buf, y, s.end))
+        .map(|s| left_edge(buf, y, s.start))
+}
+
+/// Mask secrets in a drawn frame, row by row with wrapped tails carried to
+/// the next row; styles are kept.
 pub(crate) fn redact_buffer(buf: &mut Buffer, literals: &[String]) {
     let area = buf.area;
+    let mut carry = None;
     for y in area.top()..area.bottom() {
-        let mut row = String::new();
-        let mut cell_at: Vec<u16> = Vec::new();
-        for x in area.left()..area.right() {
-            let sym = buf[(x, y)].symbol();
-            row.push_str(sym);
-            cell_at.extend(std::iter::repeat_n(x, sym.len()));
-        }
-        for span in secret_spans(&row, literals) {
-            for &x in &cell_at[span] {
+        let spans = row_spans(buf, y, literals, carry);
+        carry = carry_of(buf, y, &spans);
+        for span in spans {
+            for x in span {
                 buf[(x, y)].set_symbol("*");
             }
+        }
+    }
+}
+
+/// Mask the changed cells of `buf` that fall in a secret of their full row.
+fn mask_changed(buf: &Buffer, changed: &mut [(u16, u16, Cell)], literals: &[String]) {
+    let Some(max_y) = changed.iter().map(|c| c.1).max() else {
+        return;
+    };
+    let mut rows: std::collections::HashMap<u16, Vec<Range<u16>>> = Default::default();
+    let mut carry = None;
+    for y in buf.area.top()..=max_y {
+        let spans = row_spans(buf, y, literals, carry);
+        carry = carry_of(buf, y, &spans);
+        if !spans.is_empty() {
+            rows.insert(y, spans);
+        }
+    }
+    for (x, y, cell) in changed.iter_mut() {
+        if rows
+            .get(y)
+            .is_some_and(|spans| spans.iter().any(|s| s.contains(x)))
+        {
+            cell.set_symbol("*");
         }
     }
 }
@@ -422,7 +594,7 @@ pub(crate) fn frames_text(ring: &FrameRing, literals: &[String]) -> String {
         if n > 0 {
             out.push('\n');
         }
-        let _ = writeln!(
+        let _ = write!(
             out,
             "#{} {} total {} ms · {} · view: {}",
             n + 1,
@@ -431,6 +603,10 @@ pub(crate) fn frames_text(ring: &FrameRing, literals: &[String]) -> String {
             redact(&r.timing, literals),
             redact(&r.view, literals),
         );
+        if r.idle_after > 0 {
+            let _ = write!(out, " (+{} idle passes)", r.idle_after);
+        }
+        out.push('\n');
         if r.full_redraw {
             out.push_str("full redraw\n");
         } else {
@@ -699,6 +875,16 @@ pub(crate) fn write_bundle(root: &Path, input: &BugInput) -> std::io::Result<Pat
     Ok(dir)
 }
 
+/// The message /bug sends for `input`: the description redacted, then the
+/// bundle path or the reason it could not be written.
+pub(crate) fn bug_message_for(input: &BugInput, bundle: Result<&Path, &str>) -> String {
+    let description = redact(&input.description, &input.literals);
+    match bundle {
+        Ok(dir) => lead_message(&description, Some(&crate::app::tilde(dir)), None),
+        Err(e) => lead_message(&description, None, Some(e)),
+    }
+}
+
 /// The message /bug sends to the project's orchestrator.
 pub(crate) fn lead_message(description: &str, bundle: Option<&str>, error: Option<&str>) -> String {
     let first = format!("Rohan filed a bug from the orchestra TUI with /bug: {description}");
@@ -765,13 +951,147 @@ mod tests {
     }
 
     #[test]
-    fn ring_keeps_last_40() {
+    fn ring_keeps_last_200() {
         let mut ring = FrameRing::default();
-        let b = buf(10, 3);
-        for _ in 0..45 {
+        for i in 0..205 {
+            let mut b = buf(10, 3);
+            put(&mut b, 0, 0, if i % 2 == 0 { "a" } else { "b" });
             rec(&mut ring, &b);
         }
-        assert_eq!(ring.frames().count(), 40);
+        assert_eq!(ring.frames().count(), RING_LEN);
+    }
+
+    #[test]
+    fn idle_passes_are_counted_not_stored() {
+        let mut ring = FrameRing::default();
+        let b = buf(10, 3);
+        for _ in 0..5 {
+            rec(&mut ring, &b);
+        }
+        assert_eq!(ring.frames().count(), 1);
+        assert_eq!(ring.frames().next().unwrap().idle_after, 4);
+        assert!(frames_text(&ring, &[]).contains("(+4 idle passes)"));
+    }
+
+    #[test]
+    fn ring_total_cells_capped() {
+        let mut ring = FrameRing::default();
+        for i in 0..40 {
+            let mut b = buf(100, 50);
+            let sym = if i % 2 == 0 { "x" } else { "y" };
+            for y in 0..50 {
+                for x in 0..100 {
+                    b[(x, y)].set_symbol(sym);
+                }
+            }
+            rec(&mut ring, &b);
+        }
+        let sum: usize = ring.frames().map(|r| r.changed.len()).sum();
+        assert_eq!(sum, ring.cells);
+        assert!(sum <= MAX_RING_CELLS, "{sum}");
+        assert!(ring.frames().count() < 40);
+    }
+
+    #[test]
+    fn style_flip_survives_typing() {
+        let mut ring = FrameRing::default();
+        let mut b = buf(60, 2);
+        put(&mut b, 0, 0, "⠋");
+        rec(&mut ring, &b);
+        b[(0, 0)].set_style(Style::default().add_modifier(Modifier::BOLD));
+        rec(&mut ring, &b);
+        let typed = "/bug the spinner flickers when the board redraws often";
+        for (k, c) in typed.chars().enumerate() {
+            b[(k as u16, 1)].set_symbol(&c.to_string());
+            rec(&mut ring, &b);
+        }
+        assert!(typed.chars().count() >= 50);
+        let t = frames_text(&ring, &[]);
+        assert!(
+            t.lines()
+                .any(|l| l.starts_with("y=0 x=0..1") && l.contains("BOLD")),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn frames_text_masks_partial_token_change() {
+        let token = "lin_api_AAAABBBBCCCC1111";
+        let mut ring = FrameRing::default();
+        let mut a = buf(40, 1);
+        put(&mut a, 0, 0, &format!("key {token} end"));
+        rec(&mut ring, &a);
+        let token2 = "lin_api_AAAABBBBCCCC2222";
+        let mut b = buf(40, 1);
+        put(&mut b, 0, 0, &format!("key {token2} end"));
+        rec(&mut ring, &b);
+        let t = frames_text(&ring, &[]);
+        assert!(t.contains("4 cells changed"), "{t}");
+        for tok in [token, token2] {
+            let chars: Vec<char> = tok.chars().collect();
+            for w in chars.windows(4) {
+                let piece: String = w.iter().collect();
+                assert!(!t.contains(&piece), "{piece} in {t}");
+            }
+        }
+    }
+
+    fn rows(b: &Buffer) -> Vec<String> {
+        plain_text(b).lines().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn redact_buffer_masks_wrapped_prefix_token() {
+        // A 20-wide pane between borders; the key wraps onto row 1.
+        let mut b = buf(22, 2);
+        put(&mut b, 0, 0, "│sk-ant-api03-ABCDEFG│");
+        put(&mut b, 0, 1, "│hijklmnopqrstu  x   │");
+        redact_buffer(&mut b, &[]);
+        let r = rows(&b);
+        assert_eq!(r[0], "│********************│", "{r:?}");
+        assert_eq!(r[1], "│**************  x   │", "{r:?}");
+    }
+
+    #[test]
+    fn redact_buffer_masks_wrapped_literal() {
+        let lit = vec!["s3cr3tvalue-abcdefgh".to_string()];
+        let mut b = buf(11, 2);
+        put(&mut b, 0, 0, "x s3cr3tval");
+        put(&mut b, 0, 1, "ue-abcdefgh");
+        redact_buffer(&mut b, &lit);
+        let r = rows(&b);
+        assert_eq!(r[0], "x *********", "{r:?}");
+        assert_eq!(r[1], "***********", "{r:?}");
+    }
+
+    #[test]
+    fn entropy_rule_spares_uuids_and_shas() {
+        let line = "id 0190a2b3-c4d5-7e6f-8a9b-0c1d2e3f4a5b sha 3f786850e387550fdab836ed7e6dc881de23001b .";
+        let mut b = buf(line.chars().count() as u16, 1);
+        put(&mut b, 0, 0, line);
+        redact_buffer(&mut b, &[]);
+        assert_eq!(rows(&b)[0], line);
+        // A mixed-case run with digits is masked.
+        let mut b = buf(30, 1);
+        put(&mut b, 0, 0, "v Ab3dEf7hIj9kLmNoP2 .");
+        redact_buffer(&mut b, &[]);
+        assert_eq!(rows(&b)[0], "v ****************** .");
+    }
+
+    #[test]
+    fn bug_message_for_redacts_description() {
+        let ring = FrameRing::default();
+        let logs = tempfile::tempdir().unwrap();
+        let mut inp = input(&ring, logs.path());
+        inp.description = "it broke with PLANTEDVALUE99 shown".into();
+        inp.literals = vec!["PLANTEDVALUE99".into()];
+        let m = bug_message_for(&inp, Ok(Path::new("/x/bugs/1")));
+        assert!(!m.contains("PLANTEDVALUE99"), "{m}");
+        assert!(m.contains("it broke with"));
+        assert!(m.contains("/x/bugs/1"));
+        let m = bug_message_for(&inp, Err("disk full"));
+        assert!(!m.contains("PLANTEDVALUE99"), "{m}");
+        assert!(m.contains("disk full"));
     }
 
     #[test]
@@ -832,7 +1152,7 @@ mod tests {
 
     #[test]
     fn secret_literals_parse_env_file_and_vars() {
-        let env = "export LINEAR_TOKEN=\"lin_api_xyz12345\"\n# c\nFOO=short\n";
+        let env = "export LINEAR_TOKEN=\"lin_api_xyz12345\"\n# c\nFOO=short\nORCHESTRA_MODEL=some-long-model-name\n";
         let vars = vec![
             ("GH_TOKEN".to_string(), "abcdefgh9".to_string()),
             ("HOME".to_string(), "/home/someone".to_string()),
@@ -842,6 +1162,7 @@ mod tests {
         assert!(l.contains(&"abcdefgh9".to_string()));
         assert!(!l.contains(&"/home/someone".to_string()));
         assert!(!l.contains(&"short".to_string()));
+        assert!(!l.contains(&"some-long-model-name".to_string()));
     }
 
     #[test]
