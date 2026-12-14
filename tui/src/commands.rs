@@ -498,6 +498,13 @@ fn parse_pane_line(line: &str) -> Option<(u32, bool, Option<u64>, Option<String>
 /// Read `PaneProcs` for tmux session `name` from /proc; None when tmux
 /// reports no pane pid.
 pub fn pane_procs(name: &str) -> Option<PaneProcs> {
+    procs_from_reply(&pane_reply(name)?)
+}
+
+/// tmux's `display-message` reply for session `name`'s pane (the line
+/// `parse_pane_line` reads); empty when no session has that exact name,
+/// None when tmux could not be run.
+fn pane_reply(name: &str) -> Option<String> {
     let out = Command::new("tmux")
         .args([
             "display-message",
@@ -509,7 +516,12 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let (pid, dead, created, session_id) = parse_pane_line(&String::from_utf8_lossy(&out.stdout))?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `PaneProcs` from a `pane_reply` line and /proc; None without a pane pid.
+fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
+    let (pid, dead, created, session_id) = parse_pane_line(reply)?;
     let mut procs = PaneProcs {
         cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
         argv: Vec::new(),
@@ -597,13 +609,20 @@ pub fn agent_state(procs: Option<&PaneProcs>) -> Option<bool> {
 /// `agent_alive` for tmux session `name` from one read of its pane, and
 /// the id of the session that read saw.
 fn liveness(name: &str) -> (bool, Option<String>) {
-    let procs = pane_procs(name);
-    let alive = agent_alive_at(
-        procs.as_ref().and_then(|p| p.created),
-        crate::session::unix_now(),
-        agent_state(procs.as_ref()),
-    );
+    let reply = pane_reply(name);
+    let procs = reply.as_deref().and_then(procs_from_reply);
+    let alive = alive_from_reply(reply.as_deref(), procs.as_ref(), crate::session::unix_now());
     (alive, procs.and_then(|p| p.session_id))
+}
+
+/// `liveness`'s verdict from the tmux reply (None: tmux could not be run)
+/// and the pane read from it. An empty reply means no session has the
+/// exact name: stopped, not unknown.
+fn alive_from_reply(reply: Option<&str>, procs: Option<&PaneProcs>, now: u64) -> bool {
+    if reply.is_some_and(|r| r.trim().is_empty()) {
+        return false;
+    }
+    agent_alive_at(procs.and_then(|p| p.created), now, agent_state(procs))
 }
 
 /// `agent_alive` from its parts: the tmux session's creation time
@@ -1200,6 +1219,17 @@ mod tests {
             created: None,
             session_id: None,
         }
+    }
+
+    #[test]
+    fn empty_pane_reply_is_not_alive() {
+        // No session has the exact name: stopped.
+        assert!(!alive_from_reply(Some(""), None, 500));
+        assert!(!alive_from_reply(Some("\n"), None, 500));
+        // tmux could not be run: unknown, counts as alive.
+        assert!(alive_from_reply(None, None, 500));
+        // A reply tmux gave but that has no pid: unknown.
+        assert!(alive_from_reply(Some("garbage"), None, 500));
     }
 
     #[test]

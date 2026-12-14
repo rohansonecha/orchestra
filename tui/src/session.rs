@@ -1332,7 +1332,8 @@ pub fn tmux_alive(name: &str) -> bool {
     Command::new("tmux")
         .arg("has-session")
         .arg("-t")
-        .arg(name)
+        // `=`: exact name; without it tmux falls back to a prefix match.
+        .arg(format!("={name}"))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
