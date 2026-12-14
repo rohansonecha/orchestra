@@ -40,7 +40,13 @@ pub(crate) struct FrameRing {
     literals: Vec<String>,
     /// Sum of `changed.len()` over `frames`.
     cells: usize,
+    /// Per row of `last`: its secret spans and its carry-out (see
+    /// `carry_of`), so a frame rescans only the rows it changed.
+    row_cache: Vec<RowMask>,
 }
+
+/// A row's secret spans and the left edges it carries to the next row.
+type RowMask = (Vec<Range<u16>>, Vec<u16>);
 
 impl FrameRing {
     /// A ring that also masks these secret values (see `secret_literals`).
@@ -55,9 +61,17 @@ impl FrameRing {
     /// with secrets masked against the whole row. A pass that changed
     /// nothing only bumps the last record's idle count.
     pub(crate) fn record(&mut self, buf: &Buffer, total_ms: u128, timing: String, view: String) {
+        let top = buf.area.top();
         let (mut changed, dropped, full_redraw) = match self.last.as_mut() {
             Some(prev) if prev.area == buf.area => {
                 let diff = prev.diff(buf);
+                let mut dirty = vec![false; buf.area.height as usize];
+                for (_, y, _) in &diff {
+                    dirty[(y - top) as usize] = true;
+                }
+                if !diff.is_empty() {
+                    update_row_cache(&mut self.row_cache, buf, &dirty, &self.literals);
+                }
                 let dropped = diff.len().saturating_sub(MAX_CHANGED_CELLS);
                 let changed: Vec<(u16, u16, Cell)> = diff
                     .into_iter()
@@ -69,6 +83,7 @@ impl FrameRing {
             }
             _ => {
                 self.last = Some(buf.clone());
+                self.row_cache = full_row_cache(buf, &self.literals);
                 (Vec::new(), 0, true)
             }
         };
@@ -78,7 +93,12 @@ impl FrameRing {
                 return;
             }
         }
-        mask_changed(buf, &mut changed, &self.literals);
+        for (x, y, cell) in changed.iter_mut() {
+            let spans = &self.row_cache[(*y - top) as usize].0;
+            if spans.iter().any(|s| s.contains(x)) {
+                cell.set_symbol("*");
+            }
+        }
         self.cells += changed.len();
         self.frames.push_back(FrameRecord {
             at: chrono::Local::now(),
@@ -363,7 +383,7 @@ pub(crate) fn row_spans(
     buf: &Buffer,
     y: u16,
     literals: &[String],
-    carry_from: Option<u16>,
+    carry_from: &[u16],
 ) -> Vec<Range<u16>> {
     let area = buf.area;
     let mut row = String::new();
@@ -381,8 +401,10 @@ pub(crate) fn row_spans(
     let text = |r: &Range<u16>| -> String { r.clone().map(|x| buf[(x, y)].symbol()).collect() };
     for r in token_runs(buf, y) {
         let t = text(&r);
-        // Entropy: a long run mixing digits, upper and lower case.
+        // Entropy: a long run mixing digits, upper and lower case, other
+        // than an issue key such as SKY-5856-fix-gpu-metrics.
         if t.len() >= 16
+            && !is_issue_key(&t)
             && t.bytes().any(|b| b.is_ascii_digit())
             && t.bytes().any(|b| b.is_ascii_uppercase())
             && t.bytes().any(|b| b.is_ascii_lowercase())
@@ -397,61 +419,85 @@ pub(crate) fn row_spans(
             continue;
         }
         // The wrapped tail of a secret from the row above.
-        if let Some(l) = carry_from {
-            if r.start >= l && r.start <= l + 3 {
-                spans.push(r.clone());
-            }
+        if carry_from.iter().any(|&l| r.start >= l && r.start <= l + 3) {
+            spans.push(r.clone());
         }
     }
     spans.sort_by_key(|r| (r.start, r.end));
     spans
 }
 
-/// When a span of row `y` ends at its pane's right edge, the left edge of
-/// that pane: row y+1 then masks its leading token run.
-pub(crate) fn carry_of(buf: &Buffer, y: u16, spans: &[Range<u16>]) -> Option<u16> {
-    spans
+/// Issue-key form: uppercase letters, `-`, digits, then any number of
+/// `-` + alphanumeric groups (SKY-5856, SKY-5856-integrate-gpu-metrics).
+fn is_issue_key(t: &str) -> bool {
+    let mut parts = t.split('-');
+    let (Some(team), Some(num)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    !team.is_empty()
+        && team.bytes().all(|b| b.is_ascii_uppercase())
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// For each span of row `y` that ends at its pane's right edge, the left
+/// edge of that pane: row y+1 then masks the token run starting there.
+pub(crate) fn carry_of(buf: &Buffer, y: u16, spans: &[Range<u16>]) -> Vec<u16> {
+    let mut edges: Vec<u16> = spans
         .iter()
-        .find(|s| ends_at_edge(buf, y, s.end))
+        .filter(|s| ends_at_edge(buf, y, s.end))
         .map(|s| left_edge(buf, y, s.start))
+        .collect();
+    edges.dedup();
+    edges
+}
+
+/// Spans and carry-out of every row of `buf`.
+fn full_row_cache(buf: &Buffer, literals: &[String]) -> Vec<RowMask> {
+    let mut out: Vec<RowMask> = Vec::with_capacity(buf.area.height as usize);
+    for y in buf.area.top()..buf.area.bottom() {
+        let carry_in = out.last().map(|r| r.1.as_slice()).unwrap_or(&[]);
+        let spans = row_spans(buf, y, literals, carry_in);
+        let carry = carry_of(buf, y, &spans);
+        out.push((spans, carry));
+    }
+    out
+}
+
+/// Rescan the rows of `cache` that `dirty` marks, and the rows below them
+/// whose carry-in changed as a result; the rest keep their cached spans.
+fn update_row_cache(cache: &mut [RowMask], buf: &Buffer, dirty: &[bool], literals: &[String]) {
+    let top = buf.area.top();
+    // Carry-out of the row above: before this frame, and now.
+    let mut old_above: Vec<u16> = Vec::new();
+    let mut new_above: Vec<u16> = Vec::new();
+    for (i, entry) in cache.iter_mut().enumerate() {
+        if dirty[i] || old_above != new_above {
+            let y = top + i as u16;
+            let spans = row_spans(buf, y, literals, &new_above);
+            let carry = carry_of(buf, y, &spans);
+            old_above = std::mem::replace(entry, (spans, carry)).1;
+            new_above.clone_from(&entry.1);
+        } else {
+            old_above.clone_from(&entry.1);
+            new_above.clone_from(&entry.1);
+        }
+    }
 }
 
 /// Mask secrets in a drawn frame, row by row with wrapped tails carried to
 /// the next row; styles are kept.
 pub(crate) fn redact_buffer(buf: &mut Buffer, literals: &[String]) {
     let area = buf.area;
-    let mut carry = None;
+    let mut carry: Vec<u16> = Vec::new();
     for y in area.top()..area.bottom() {
-        let spans = row_spans(buf, y, literals, carry);
+        let spans = row_spans(buf, y, literals, &carry);
         carry = carry_of(buf, y, &spans);
         for span in spans {
             for x in span {
                 buf[(x, y)].set_symbol("*");
             }
-        }
-    }
-}
-
-/// Mask the changed cells of `buf` that fall in a secret of their full row.
-fn mask_changed(buf: &Buffer, changed: &mut [(u16, u16, Cell)], literals: &[String]) {
-    let Some(max_y) = changed.iter().map(|c| c.1).max() else {
-        return;
-    };
-    let mut rows: std::collections::HashMap<u16, Vec<Range<u16>>> = Default::default();
-    let mut carry = None;
-    for y in buf.area.top()..=max_y {
-        let spans = row_spans(buf, y, literals, carry);
-        carry = carry_of(buf, y, &spans);
-        if !spans.is_empty() {
-            rows.insert(y, spans);
-        }
-    }
-    for (x, y, cell) in changed.iter_mut() {
-        if rows
-            .get(y)
-            .is_some_and(|spans| spans.iter().any(|s| s.contains(x)))
-        {
-            cell.set_symbol("*");
         }
     }
 }
@@ -1076,6 +1122,87 @@ mod tests {
         put(&mut b, 0, 0, "v Ab3dEf7hIj9kLmNoP2 .");
         redact_buffer(&mut b, &[]);
         assert_eq!(rows(&b)[0], "v ****************** .");
+    }
+
+    #[test]
+    fn cached_masks_match_redact_buffer() {
+        let lit = vec!["s3cr3tvalue-abcdefgh".to_string()];
+        let mut ring = FrameRing::with_literals(lit.clone());
+        // A 20-wide pane between borders.
+        fn pane(b: &mut Buffer, y: u16, inner: &str) {
+            put(b, 0, y, &format!("│{inner:<20}│"));
+        }
+        let mut b = buf(22, 5);
+        pane(&mut b, 0, " hello");
+        pane(&mut b, 1, " x");
+        pane(&mut b, 2, "");
+        pane(&mut b, 4, " ⠋ working");
+        type Step = Box<dyn Fn(&mut Buffer)>;
+        let mut steps: Vec<Step> = Vec::new();
+        // 1. A tail on row 1 with nothing above it yet: kept.
+        steps.push(Box::new(|b| pane(b, 1, "hijklmnopqrstu")));
+        // 2. The head appears on row 0: row 1 is unchanged but now carried.
+        steps.push(Box::new(|b| pane(b, 0, "sk-ant-api03-ABCDEFG")));
+        // 3. A spinner tick far below.
+        steps.push(Box::new(|b| pane(b, 4, " ⠙ working")));
+        // 4. The carried tail changes: the cached carry must mask it.
+        steps.push(Box::new(|b| pane(b, 1, "hijklmnopqXYZu")));
+        // 5. A literal wraps from row 2 into row 3 and the head goes away.
+        steps.push(Box::new(|b| {
+            pane(b, 0, " hello");
+            pane(b, 2, " x s3cr3tval");
+            pane(b, 3, "ue-abcdefgh");
+        }));
+        rec(&mut ring, &b);
+        for (n, step) in steps.iter().enumerate() {
+            step(&mut b);
+            rec(&mut ring, &b);
+            let mut want = b.clone();
+            redact_buffer(&mut want, &lit);
+            let r = ring.frames().last().unwrap();
+            assert!(!r.changed.is_empty(), "step {}", n + 1);
+            for (x, y, cell) in &r.changed {
+                assert_eq!(
+                    cell.symbol(),
+                    want[(*x, *y)].symbol(),
+                    "step {} cell ({x},{y})",
+                    n + 1
+                );
+            }
+            assert_eq!(ring.row_cache, full_row_cache(&b, &lit), "step {}", n + 1);
+            if n == 3 {
+                assert!(
+                    r.changed.iter().all(|(_, _, c)| c.symbol() == "*"),
+                    "step 4"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn entropy_rule_keeps_issue_keys() {
+        let line = "see SKY-5856-integrate-gpu-metrics and SKY-5856 .";
+        let mut b = buf(line.chars().count() as u16, 1);
+        put(&mut b, 0, 0, line);
+        redact_buffer(&mut b, &[]);
+        assert_eq!(rows(&b)[0], line);
+        let token = "aB3dE5fG7hJ9kL1mN2pQ4rS6";
+        assert_eq!(token.len(), 24);
+        let mut b = buf(30, 1);
+        put(&mut b, 0, 0, &format!("v {token} ."));
+        redact_buffer(&mut b, &[]);
+        assert_eq!(rows(&b)[0], format!("v {} .", "*".repeat(24)));
+    }
+
+    #[test]
+    fn carry_handles_two_panes() {
+        let mut b = buf(31, 2);
+        put(&mut b, 0, 0, "│ghp_ABCDEFGHIJ│ghp_KLMNOPQRST│");
+        put(&mut b, 0, 1, "│abcdefghij    │klmnopqrst    │");
+        redact_buffer(&mut b, &[]);
+        let r = rows(&b);
+        assert_eq!(r[0], "│**************│**************│", "{r:?}");
+        assert_eq!(r[1], "│**********    │**********    │", "{r:?}");
     }
 
     #[test]

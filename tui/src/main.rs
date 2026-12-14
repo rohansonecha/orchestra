@@ -407,6 +407,7 @@ fn main() -> anyhow::Result<()> {
             frame.summary(),
             view.clone(),
         );
+        frame.mark("bug ring");
         frame.finish(&view);
         if let Some(p) = &frame_log {
             use std::io::Write;
