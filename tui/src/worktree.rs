@@ -357,9 +357,11 @@ pub fn current_branch(worktree: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Point `branch` at the worktree's (detached) HEAD, creating or moving it.
+/// Put a detached worktree on a new `branch` at its HEAD (`git switch -c`),
+/// keeping uncommitted changes, so a later commit lands on that branch.
+/// Fails when `branch` already exists.
 pub fn save_detached(worktree: &Path, branch: &str) -> Result<(), String> {
-    run(worktree, &["branch", "-f", branch, "HEAD"]).map(|_| ())
+    run(worktree, &["switch", "--quiet", "-c", branch]).map(|_| ())
 }
 
 /// Commit every change in the worktree, untracked files included. Uses the
@@ -367,7 +369,8 @@ pub fn save_detached(worktree: &Path, branch: &str) -> Result<(), String> {
 pub fn commit_wip(worktree: &Path, task_short: &str) -> Result<(), String> {
     run(worktree, &["add", "-A"])?;
     let msg = format!("orchestra: WIP saved when task {task_short} moved to Done");
-    let mut args: Vec<&str> = Vec::new();
+    // A WIP save must not fail on a signing setup with no agent reachable.
+    let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
     if run(worktree, &["config", "user.email"]).is_err() {
         args.extend([
             "-c",
@@ -660,6 +663,9 @@ mod tests {
         let clone = clone_fixture(tmp.path());
         let repo = detect(&clone).unwrap();
         let wt = create_worktree(&repo, "wip").unwrap();
+        // Signing that cannot work must not stop the WIP save (review R3).
+        crate::repo::tests::sh(&clone, &["config", "commit.gpgsign", "true"]);
+        crate::repo::tests::sh(&clone, &["config", "gpg.program", "false"]);
         std::fs::write(wt.path.join("untracked"), "x").unwrap();
         assert!(!is_clean(&wt.path));
         commit_wip(&wt.path, "abcd1234").unwrap();
