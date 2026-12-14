@@ -15,12 +15,14 @@
 # Ctrl+C) because tmux attach reads from /dev/tty, not the PTY that
 # tui-use writes to. We use `tmux detach-client` directly to test detach.
 #
-# Kills every tmux session: run only on a scratch machine or container.
+# Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
 #   bash ~/orchestra/tests/upgrade.sh
 
 set -euo pipefail
+source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
 
-ORCHESTRA_DIR="$HOME/orchestra"
+ORCHESTRA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$ORCHESTRA_DIR/tui/target/release:$PATH"
 
 PASS=0
 FAIL=0
@@ -51,14 +53,7 @@ assert_not_contains() {
     fi
 }
 
-cleanup() {
-    tui-use kill 2>/dev/null || true
-    pkill -x orchestra 2>/dev/null || true
-    tmux kill-server 2>/dev/null || true
-    sleep 1
-    rm -rf ~/.orchestra/sessions/* ~/orchestra/worktrees/* ~/work-repos/prototype/.orchestra/worktrees/* 2>/dev/null || true
-    git -C ~/work-repos/prototype worktree prune 2>/dev/null || true
-}
+reset_state() { tui-use kill 2>/dev/null || true; orch_test_tmux_reset; sleep 1; rm -rf "$HOME/.orchestra/sessions/"* 2>/dev/null || true; }
 
 # Simulate an upgrade: kill TUI, rebuild, restart.
 # tmux sessions survive because they're independent processes.
@@ -66,13 +61,11 @@ cleanup() {
 # can be killed and rebuilt without affecting tmux (data plane).
 do_upgrade() {
     echo "  [upgrade] Killing TUI process..."
-    pkill -x orchestra 2>/dev/null || true
-    pkill -f tui-use 2>/dev/null || true
+    tui-use kill 2>/dev/null || true
     sleep 1
 
     echo "  [upgrade] Rebuilding binary..."
-    cd "$ORCHESTRA_DIR" && git pull origin main 2>&1 | tail -1
-    cd "$ORCHESTRA_DIR/tui" && source ~/.cargo/env && cargo build --release 2>&1 | tail -1
+    cd "$ORCHESTRA_DIR/tui" && cargo build --release 2>&1 | tail -1
 
     echo "  [upgrade] Restarting TUI..."
     tui-use start orchestra
@@ -92,7 +85,7 @@ wait_for_ready() {
     return 1
 }
 
-trap cleanup EXIT
+trap 'reset_state; orch_test_cleanup' EXIT
 
 echo "=== Upgrade Safety Tests ==="
 echo ""
@@ -104,7 +97,7 @@ echo ""
 # Test 1: Upgrade after dispatch, before attach
 # ---------------------------------------------------------------------------
 echo "--- Test 1: Upgrade after dispatch, before attach ---"
-cleanup
+reset_state
 
 tui-use start orchestra
 sleep 2
@@ -164,7 +157,7 @@ echo ""
 # Test 2: Upgrade while session is initializing
 # ---------------------------------------------------------------------------
 echo "--- Test 2: Upgrade while session is initializing ---"
-cleanup
+reset_state
 
 tui-use start orchestra
 sleep 2
@@ -207,7 +200,7 @@ echo ""
 # Test 3: Upgrade after detach, verify re-attach
 # ---------------------------------------------------------------------------
 echo "--- Test 3: Upgrade after detach, re-attach ---"
-cleanup
+reset_state
 
 tui-use start orchestra
 sleep 2

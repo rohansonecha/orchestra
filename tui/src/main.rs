@@ -243,6 +243,11 @@ fn main() -> anyhow::Result<()> {
                     1
                 });
             }
+            // Prints the tmux socket orchestra uses; for tests.
+            "tmux-socket" => {
+                println!("{}", tmux::socket().unwrap_or_else(|| "default".into()));
+                std::process::exit(0);
+            }
             "spawn" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = spawn::run_cli(&a) {

@@ -15,10 +15,11 @@
 # tui-use writes to. We use `tmux detach-client` directly to test the
 # detach behavior, and separately verify the keybinding is set.
 #
-# Kills every tmux session: run only on a scratch machine or container.
+# Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
 #   bash ~/orchestra/tests/basic.sh
 
 set -euo pipefail
+source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
 
 PASS=0
 FAIL=0
@@ -55,21 +56,14 @@ assert_not_contains() {
     fi
 }
 
-cleanup() {
-    tui-use kill 2>/dev/null || true
-    pkill -x orchestra 2>/dev/null || true
-    tmux kill-server 2>/dev/null || true
-    sleep 1
-    rm -rf ~/.orchestra/sessions/* ~/orchestra/worktrees/* ~/work-repos/prototype/.orchestra/worktrees/* 2>/dev/null || true
-    git -C ~/work-repos/prototype worktree prune 2>/dev/null || true
-}
+reset_state() { tui-use kill 2>/dev/null || true; orch_test_tmux_reset; sleep 1; rm -rf "$HOME/.orchestra/sessions/"* 2>/dev/null || true; }
 
-trap cleanup EXIT
+trap 'reset_state; orch_test_cleanup' EXIT
 
 echo "=== Basic Dispatch/Attach/Detach Test ==="
 
 # Clean state
-cleanup
+reset_state
 
 # Start TUI
 tui-use start orchestra

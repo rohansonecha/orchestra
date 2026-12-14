@@ -1,0 +1,50 @@
+#!/bin/bash
+# tests/tmux_isolation.sh — tests cannot reach the tmux server you work in.
+#
+# Starts an "outer" server standing in for the real one, points TMUX at it,
+# sources tests/lib/tmux-isolation.sh and tries to kill it the ways a test
+# could. Then checks every tests/*.sh uses the lib and none says kill-server.
+# Expects the debug binary built: (cd tui && cargo build)
+set -euo pipefail
+TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
+BIN="${BIN:-$(cd "$(dirname "$0")/.." && pwd)/tui/target/debug/orchestra}"
+
+OUTER="orchestra-outer-$$"
+command tmux -L "$OUTER" new-session -d -s victim sleep 300
+trap 'command tmux -L "$OUTER" kill-server 2>/dev/null || true; orch_test_cleanup 2>/dev/null || true' EXIT
+TMUX="$(command tmux -L "$OUTER" display-message -p -t =victim: '#{socket_path}'),1,0"
+export TMUX
+
+source "$TESTS_DIR/lib/tmux-isolation.sh"
+
+PASS=0; FAIL=0
+pass() { PASS=$((PASS + 1)); echo "  PASS: $1"; }
+fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; }
+
+# The lib's tmux function: only the private server can be hit.
+tmux kill-server 2>/dev/null || true
+tmux kill-session -t =victim 2>/dev/null || true
+
+got="$(ORCHESTRA_TEST=1 "$BIN" tmux-socket)"
+if [ "$got" = "$ORCHESTRA_TMUX_SOCKET" ]; then pass "binary uses the private socket"; else fail "binary uses the private socket (got '$got')"; fi
+got="$(env -u ORCHESTRA_TMUX_SOCKET "$BIN" tmux-socket)"
+if [ "$got" = "default" ]; then pass "binary without a socket uses default"; else fail "binary without a socket uses default (got '$got')"; fi
+
+if command tmux -L "$OUTER" has-session -t =victim 2>/dev/null; then
+    pass "outer session survived"
+else
+    fail "outer session survived"
+fi
+
+# Source check.
+for f in "$TESTS_DIR"/*.sh; do
+    name="$(basename "$f")"
+    [ "$name" = "tmux_isolation.sh" ] && continue
+    if grep -qE 'tmux|orchestra|\$BIN' "$f"; then
+        if grep -q 'lib/tmux-isolation.sh' "$f"; then pass "$name sources lib/tmux-isolation.sh"; else fail "$name sources lib/tmux-isolation.sh"; fi
+    fi
+    if grep -q 'kill-server' "$f"; then fail "$name has no kill-server"; else pass "$name has no kill-server"; fi
+done
+
+echo "tmux isolation: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
