@@ -67,7 +67,8 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("[ ] / drag │", "resize conversation pane"),
                     ("PgUp / PgDn", "scroll conversation preview"),
                     ("ctrl+r / ctrl+x×2", "rename / delete task"),
-                    ("/feature /review /bug /qq", "force work type (otherwise auto-classified)"),
+                    ("/feature /review /qq", "force work type (otherwise auto-classified)"),
+                    ("/report <what went wrong>", "save the screen and logs and send them to the project's orchestrator"),
                     ("/spawn /subtask", "start a follow-up or sub-task from the selected task"),
                     ("/phase", "add, rename, move, set or delete a phase"),
                     ("tab", "switch to Sessions list"),
@@ -86,8 +87,12 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("/model", "default for new sessions"),
                     ("← (in session)", "back to this list"),
                     (
-                        "/feature /review /bug /qq",
+                        "/feature /review /qq",
                         "force work type (otherwise auto-classified)",
+                    ),
+                    (
+                        "/report <what went wrong>",
+                        "save the screen and logs and send them to the project's orchestrator",
                     ),
                     ("tab", "complete / Kanban view"),
                     ("esc", "clear the prompt"),

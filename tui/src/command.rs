@@ -106,7 +106,7 @@ pub fn parse(input: &str) -> DispatchCommand {
             },
         },
         "code-review" | "simplify" | "autofix-pr" | "loop" | "background" | "branch" | "btw"
-        | "recap" | "issue" | "feature" | "review" | "bug" | "qq" | "suspend" | "spawn"
+        | "recap" | "issue" | "feature" | "review" | "report" | "qq" | "suspend" | "spawn"
         | "subtask" => DispatchCommand::Session {
             name: cmd.to_string(),
             args: rest.to_string(),
@@ -127,6 +127,25 @@ pub fn parse(input: &str) -> DispatchCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_is_a_session_command() {
+        assert_eq!(
+            parse("/report it froze"),
+            DispatchCommand::Session {
+                name: "report".into(),
+                args: "it froze".into()
+            }
+        );
+    }
+
+    #[test]
+    fn bug_is_not_an_orchestra_command() {
+        assert!(matches!(
+            parse("/bug it froze"),
+            DispatchCommand::Unknown { .. }
+        ));
+    }
 
     #[test]
     fn plain_prompt() {

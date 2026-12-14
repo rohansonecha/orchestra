@@ -1,5 +1,5 @@
 //! Bakes the git commit orchestra was built from into ORCHESTRA_GIT_COMMIT,
-//! for `orchestra version` and /bug. A missing git never fails the build.
+//! for `orchestra version` and /report. A missing git never fails the build.
 
 use std::path::PathBuf;
 use std::process::Command;

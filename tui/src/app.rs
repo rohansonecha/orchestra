@@ -466,7 +466,7 @@ pub(crate) struct App {
     pub(crate) externals_shown: Vec<(Backend, PathBuf)>,
     /// The thread that writes view.json (None in tests: written in place).
     pub(crate) view_saver: Option<std::sync::mpsc::Sender<crate::view_state::ViewState>>,
-    /// The last drawn frames, for /bug.
+    /// The last drawn frames, for /report.
     pub(crate) frames: crate::bugreport::FrameRing,
 }
 
@@ -1849,7 +1849,7 @@ impl App {
         }
     }
 
-    /// What /bug records about the TUI's state.
+    /// What /report records about the TUI's state.
     pub(crate) fn bug_input(&self, description: &str) -> bugreport::BugInput<'_> {
         let sel = self.selected();
         let selected = sel
@@ -1908,7 +1908,7 @@ impl App {
         }
     }
 
-    /// /bug: write the bug bundle and send it to the project's orchestrator.
+    /// /report: write the bug bundle and send it to the project's orchestrator.
     pub(crate) fn file_bug_report(&mut self, description: &str) {
         let input = self.bug_input(description);
         let res = bugreport::write_bundle(&paths::state_dir().join("bugs"), &input);
@@ -3255,7 +3255,7 @@ impl App {
                 };
             }
             command::DispatchCommand::Unknown { raw } => {
-                self.status_message = format!("Unknown command: {raw}");
+                self.status_message = unknown_command_message(&raw);
                 self.input.clear();
                 self.cursor_pos = 0;
             }
@@ -3543,9 +3543,9 @@ impl App {
                     let _ = tx.send(res);
                 });
             }
-            "bug" => {
+            "report" => {
                 if args.trim().is_empty() {
-                    self.status_message = "usage: /bug <what went wrong>".into();
+                    self.status_message = "usage: /report <what went wrong>".into();
                     return;
                 }
                 self.file_bug_report(args.trim());
@@ -5592,6 +5592,16 @@ pub(crate) fn tilde(p: &std::path::Path) -> String {
     }
 }
 
+/// Status text for an unknown slash command. `/bug` was orchestra's bug
+/// report until it was renamed to `/report` (Claude Code owns `/bug`).
+pub(crate) fn unknown_command_message(raw: &str) -> String {
+    if raw.split_whitespace().next() == Some("/bug") {
+        format!("Unknown command: {raw} · orchestra's bug report is now /report")
+    } else {
+        format!("Unknown command: {raw}")
+    }
+}
+
 /// Slash commands for the completion list above the prompt.
 pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     (
@@ -5642,7 +5652,7 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
         "<prompt> — start a Review directly in Kanban's Review column",
     ),
     (
-        "/bug",
+        "/report",
         "<what went wrong> — capture the screen and send it to the project's orchestrator",
     ),
     (
@@ -5815,10 +5825,19 @@ mod tests {
     }
 
     #[test]
-    fn bug_without_text_shows_usage() {
+    fn report_without_text_shows_usage() {
         let (mut app, _) = board_app();
-        app.run_command("bug", "  ");
-        assert_eq!(app.status_message, "usage: /bug <what went wrong>");
+        app.run_command("report", "  ");
+        assert_eq!(app.status_message, "usage: /report <what went wrong>");
+    }
+
+    #[test]
+    fn unknown_bug_points_to_report() {
+        assert_eq!(
+            unknown_command_message("/bug it froze"),
+            "Unknown command: /bug it froze · orchestra's bug report is now /report"
+        );
+        assert_eq!(unknown_command_message("/nope"), "Unknown command: /nope");
     }
 
     #[test]
