@@ -1,4 +1,4 @@
-//! /bug: a ring of the last drawn frames (with styles and timings), secret
+//! /report: a ring of the last drawn frames (with styles and timings), secret
 //! redaction, and the bug bundle written to ~/.orchestra/bugs/<time>/ for the
 //! project's orchestrator to read.
 
@@ -921,7 +921,7 @@ pub(crate) fn write_bundle(root: &Path, input: &BugInput) -> std::io::Result<Pat
     Ok(dir)
 }
 
-/// The message /bug sends for `input`: the description redacted, then the
+/// The message /report sends for `input`: the description redacted, then the
 /// bundle path or the reason it could not be written.
 pub(crate) fn bug_message_for(input: &BugInput, bundle: Result<&Path, &str>) -> String {
     let description = redact(&input.description, &input.literals);
@@ -931,9 +931,9 @@ pub(crate) fn bug_message_for(input: &BugInput, bundle: Result<&Path, &str>) -> 
     }
 }
 
-/// The message /bug sends to the project's orchestrator.
+/// The message /report sends to the project's orchestrator.
 pub(crate) fn lead_message(description: &str, bundle: Option<&str>, error: Option<&str>) -> String {
-    let first = format!("Rohan filed a bug from the orchestra TUI with /bug: {description}");
+    let first = format!("Rohan filed a bug from the orchestra TUI with /report: {description}");
     let decide =
         "Decide: start an investigate task for it, add it to an existing task, or answer Rohan.";
     match bundle {
@@ -1046,7 +1046,7 @@ mod tests {
         rec(&mut ring, &b);
         b[(0, 0)].set_style(Style::default().add_modifier(Modifier::BOLD));
         rec(&mut ring, &b);
-        let typed = "/bug the spinner flickers when the board redraws often";
+        let typed = "/report the spinner flickers when the board redraws often";
         for (k, c) in typed.chars().enumerate() {
             b[(k as u16, 1)].set_symbol(&c.to_string());
             rec(&mut ring, &b);
@@ -1456,6 +1456,7 @@ mod tests {
     #[test]
     fn lead_message_names_bundle() {
         let m = lead_message("it froze", Some("~/.orchestra/bugs/x"), None);
+        assert!(m.contains("with /report: it froze"));
         assert!(m.contains("it froze"));
         assert!(m.contains("~/.orchestra/bugs/x"));
         assert!(m.contains("Decide:"));

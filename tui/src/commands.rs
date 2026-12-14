@@ -1,7 +1,7 @@
 // commands.rs — Session commands that work the same on every agent
 // (Claude Code, Codex, pi): prompts to send into a session, side
 // questions that leave its conversation untouched, recurring prompts, and
-// the GitHub issue draft for /bug.
+// the GitHub issue draft for /issue.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -948,7 +948,7 @@ pub fn side_question(sess: &Session, question: &str, model: &str) -> Result<Stri
 }
 
 // ---------------------------------------------------------------------------
-// /bug
+// /issue
 // ---------------------------------------------------------------------------
 
 pub const BUG_REPO: &str = "rohansonecha/orchestra";
@@ -975,7 +975,7 @@ fn version_of(cmd: &str, args: &[&str]) -> String {
         .unwrap_or_else(|| "not installed".into())
 }
 
-/// Issue title and body for `/bug <description>`. Contains no paths under
+/// Issue title and body for `/issue <description>`. Contains no paths under
 /// $HOME beyond the repo name and no environment values.
 pub fn bug_draft(
     description: &str,
@@ -1004,7 +1004,7 @@ pub fn bug_draft(
         None => String::new(),
     };
     let body = format!(
-        "{description}\n\n## Environment\n\n- orchestra {}\n- {}\n- pi: {}\n- claude: {}\n- codex: {}\n- tmux: {}\n{session}{}\n_Filed from orchestra with /bug._\n",
+        "{description}\n\n## Environment\n\n- orchestra {}\n- {}\n- pi: {}\n- claude: {}\n- codex: {}\n- tmux: {}\n{session}{}\n_Filed from orchestra with /issue._\n",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
         version_of("pi", &["--version"]),

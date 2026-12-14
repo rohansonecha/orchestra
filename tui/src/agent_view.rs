@@ -136,7 +136,7 @@ impl Group {
 pub enum Overlay {
     /// Two-column shortcut list.
     Help(Vec<(String, String)>),
-    /// A titled block of text (a /btw answer, a /bug draft).
+    /// A titled block of text (a /btw answer, a /issue draft).
     Text {
         title: String,
         subtitle: String,
