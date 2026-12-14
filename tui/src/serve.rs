@@ -553,7 +553,7 @@ fn api_reply(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         return json_err(404, "task not found");
     };
     s.refresh_state(&live);
-    if !live.contains_key(&s.name) {
+    if !commands::agent_alive(&s.name) {
         s.origin = session::Origin::Resumed;
         let _ = session::spawn(s);
         session::save_session(s);

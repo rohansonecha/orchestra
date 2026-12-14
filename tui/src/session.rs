@@ -868,6 +868,50 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
     at_input_start(&line, x)
 }
 
+/// The bash script tmux runs for a session: load the env file, write the
+/// ready marker once `ready_check` passes, run `first`, then `restart`
+/// whenever the agent exits. An agent that exits right after starting is
+/// retried on a timer (30 s doubling to 300 s), or at once on Enter.
+fn wrapper_script(
+    env_file: &str,
+    ready_check: &str,
+    ready_marker: &str,
+    cargo_env: &str,
+    first: &str,
+    restart: &str,
+) -> String {
+    format!(
+        "[ -f {env_file} ] && {{ set -a; . {env_file}; set +a; }}
+        export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
+        {cargo_env}
+        (
+            for i in $(seq 1 30); do
+                if {ready_check}; then break; fi
+                sleep 0.5
+            done
+            touch {ready_marker}
+        ) &
+        started=$(date +%s)
+        delay=30
+        {first}
+        while true; do
+            # An agent that exits right after starting would otherwise be
+            # relaunched every second, flooding the pane with its error. Retry
+            # on a timer (30 s doubling to 300 s) so it heals by itself.
+            if [ $(( $(date +%s) - started )) -lt 5 ]; then
+                printf '\n[orchestra] The agent exited right after starting. Retrying in %ss; press Enter to retry now.\n' \"$delay\"
+                read -r -t \"$delay\" _
+                delay=$(( delay * 2 > 300 ? 300 : delay * 2 ))
+            else
+                delay=30
+                sleep 1
+            fi
+            started=$(date +%s)
+            {restart}
+        done"
+    )
+}
+
 /// Spawn the session's agent inside a detached tmux session.
 ///
 /// A background subshell polls the pane until the agent UI has rendered,
@@ -879,6 +923,9 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
 /// user can return to the orchestra TUI without killing the agent. Use
 /// Escape to interrupt agent operations.
 pub fn spawn(sess: &Session) -> std::io::Result<()> {
+    // A tmux session whose agent exited (wrapper at its retry prompt, or a
+    // dead pane) is not running: replace it.
+    crate::commands::clear_stale(&sess.name);
     // Two resumes at once (the board, orchestra watch, serve): the second
     // must not remove the first one's ready marker, or that session shows
     // "Starting…" until the grace in `refresh_state` runs out.
@@ -903,34 +950,13 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
-    let cmd_str = format!(
-        "[ -f {env_file} ] && {{ set -a; . {env_file}; set +a; }}
-        export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
-        {cargo_env}
-        (
-            for i in $(seq 1 30); do
-                if {ready_check}; then break; fi
-                sleep 0.5
-            done
-            touch {ready_marker}
-        ) &
-        started=$(date +%s)
-        {first}
-        while true; do
-            # An agent that exits right after starting would otherwise be
-            # relaunched every second, flooding the pane with its error.
-            if [ $(( $(date +%s) - started )) -lt 5 ]; then
-                printf '\n[orchestra] The agent exited right after starting. Press Enter to start it again.\n'
-                read -r _
-            else
-                sleep 1
-            fi
-            started=$(date +%s)
-            {restart}
-        done",
-        first = launch.first,
-        restart = launch.restart,
-        cargo_env = cargo_env_line(sess),
+    let cmd_str = wrapper_script(
+        &env_file,
+        &ready_check,
+        &ready_marker,
+        &cargo_env_line(sess),
+        &launch.first,
+        &launch.restart,
     );
 
     // Write ~/.tmux.conf if it doesn't exist. The tmux server reads this
@@ -1306,7 +1332,8 @@ pub fn tmux_alive(name: &str) -> bool {
     Command::new("tmux")
         .arg("has-session")
         .arg("-t")
-        .arg(name)
+        // `=`: exact name; without it tmux falls back to a prefix match.
+        .arg(format!("={name}"))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1447,6 +1474,9 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
         }
     }
     sess.stopped = None;
+    // A tmux session whose agent exited (wrapper at its retry prompt, or a
+    // dead pane) is not running: replace it.
+    crate::commands::clear_stale(&sess.name);
     if tmux_sessions().contains_key(&sess.name) {
         // Already resumed by someone else: keep its agent and its marker.
         save_session(sess);
@@ -1483,6 +1513,33 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapper_retries_on_a_timer() {
+        let s = wrapper_script("E", "true", "M", "export CARGO_X=1", "FIRST", "RESTART");
+        assert!(s.contains("read -r -t \"$delay\" _"), "{s}");
+        assert!(!s.contains("read -r _"), "{s}");
+        assert!(s.contains("exited right after starting"), "{s}");
+        assert!(s.contains("FIRST"), "{s}");
+        assert!(s.contains("RESTART"), "{s}");
+        assert!(s.contains("export CARGO_X=1"), "{s}");
+    }
+
+    #[test]
+    fn wrapper_script_is_valid_bash() {
+        let s = wrapper_script("E", "true", "M", "export CARGO_X=1", "FIRST", "RESTART");
+        let path =
+            std::env::temp_dir().join(format!("orchestra-wrapper-test-{}.sh", std::process::id()));
+        std::fs::write(&path, &s).unwrap();
+        let ok = Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success();
+        let _ = std::fs::remove_file(&path);
+        assert!(ok, "{s}");
+    }
 
     fn ts(d: u32, h: u32, m: u32, sec: u32) -> u64 {
         use chrono::TimeZone;

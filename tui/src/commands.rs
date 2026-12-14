@@ -153,7 +153,7 @@ pub fn wait_until_ready(name: &str) {
 /// take input. Errors when the agent could not start or exited right away
 /// (its tmux session is then killed, so the next try resumes it afresh).
 pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
-    if crate::session::tmux_alive(&sess.name) {
+    if agent_alive(&sess.name) {
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -468,26 +468,67 @@ fn send_checked(
 pub struct PaneProcs {
     pub cwd: Option<std::path::PathBuf>,
     pub argv: Vec<Vec<String>>,
+    /// tmux reports the pane as dead (its wrapper exited; remain-on-exit kept it).
+    pub dead: bool,
+    /// The pane process's own /proc/<pid>/cmdline was read (its argv is
+    /// `argv[0]`).
+    pub pane_read: bool,
+    /// The tmux session's creation time, in unix seconds.
+    pub created: Option<u64>,
+    /// The tmux session's id (e.g. `$12`), read with the pane: a session
+    /// created later under the same name has another id.
+    pub session_id: Option<String>,
+}
+
+/// The pane fields of `pane_procs`'s display-message line
+/// (`#{pane_pid} #{pane_dead} #{session_created} #{session_id}`):
+/// pid, dead, created, session id. None without a pid.
+fn parse_pane_line(line: &str) -> Option<(u32, bool, Option<u64>, Option<String>)> {
+    let mut fields = line.split_whitespace();
+    let pid: u32 = fields.next()?.parse().ok()?;
+    let dead = fields.next() == Some("1");
+    let created = fields.next().and_then(|c| c.parse().ok());
+    let id = fields
+        .next()
+        .filter(|i| i.starts_with('$'))
+        .map(str::to_string);
+    Some((pid, dead, created, id))
 }
 
 /// Read `PaneProcs` for tmux session `name` from /proc; None when tmux
 /// reports no pane pid.
 pub fn pane_procs(name: &str) -> Option<PaneProcs> {
+    procs_from_reply(&pane_reply(name)?)
+}
+
+/// tmux's `display-message` reply for session `name`'s pane (the line
+/// `parse_pane_line` reads); empty when no session has that exact name,
+/// None when tmux could not be run.
+fn pane_reply(name: &str) -> Option<String> {
     let out = Command::new("tmux")
         .args([
             "display-message",
             "-p",
             "-t",
             &format!("={name}:"),
-            "#{pane_pid}",
+            "#{pane_pid} #{pane_dead} #{session_created} #{session_id}",
         ])
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `PaneProcs` from a `pane_reply` line and /proc; None without a pane pid.
+fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
+    let (pid, dead, created, session_id) = parse_pane_line(reply)?;
     let mut procs = PaneProcs {
         cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
         argv: Vec::new(),
+        dead,
+        pane_read: false,
+        created,
+        session_id,
     };
     // Build a parent→children map from /proc/*/stat (field 4 is ppid, and
     // /proc/<pid>/stat is in every Linux /proc). The /proc/<pid>/task/<tid>/children
@@ -505,6 +546,9 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
                 .filter(|a| !a.is_empty())
                 .map(|a| String::from_utf8_lossy(a).into_owned())
                 .collect();
+            if p == pid {
+                procs.pane_read = true;
+            }
             procs.argv.push(args);
         }
         if let Some(children) = children_by_parent.get(&p) {
@@ -516,6 +560,107 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
         }
     }
     Some(procs)
+}
+
+/// Commands the tmux wrapper (see `session::spawn`) runs itself; any
+/// other process under the pane is the agent.
+const WRAPPER_PROCS: &[&str] = &[
+    "bash", "sh", "sleep", "seq", "date", "tmux", "grep", "touch",
+];
+
+/// Seconds after its tmux session is created that a session counts as
+/// running its agent even when none shows yet (two resumes at once must
+/// not kill each other's fresh session).
+pub const AGENT_START_SECS: u64 = 10;
+
+/// Whether the pane in `procs` runs an agent: the pane is not dead and a
+/// process below the pane's own (the wrapper) is not a wrapper helper.
+pub fn runs_agent(procs: &PaneProcs) -> bool {
+    !procs.dead
+        && procs.argv.iter().skip(1).any(|argv| {
+            argv.first()
+                .and_then(|a0| Path::new(a0).file_name())
+                .and_then(|f| f.to_str())
+                .is_some_and(|name| !WRAPPER_PROCS.contains(&name))
+        })
+}
+
+/// Whether the pane in `procs` runs an agent, from a scan where /proc was
+/// readable (`proc_ok`): Some(true) runs one, Some(false) positively runs
+/// none (a dead pane, or a readable wrapper with no agent below it), None
+/// when the scan cannot tell.
+pub fn agent_verdict(procs: &PaneProcs, proc_ok: bool) -> Option<bool> {
+    if procs.dead {
+        return Some(false);
+    }
+    if !proc_ok || !procs.pane_read {
+        return None;
+    }
+    Some(runs_agent(procs))
+}
+
+/// Whether the pane read in `procs` runs its agent: None (unknown) when
+/// tmux reported no pane or /proc cannot be read (e.g. macOS, hidepid).
+pub fn agent_state(procs: Option<&PaneProcs>) -> Option<bool> {
+    let proc_ok = std::fs::metadata("/proc/self/stat").is_ok();
+    agent_verdict(procs?, proc_ok)
+}
+
+/// `agent_alive` for tmux session `name` from one read of its pane, and
+/// the id of the session that read saw.
+fn liveness(name: &str) -> (bool, Option<String>) {
+    let reply = pane_reply(name);
+    let procs = reply.as_deref().and_then(procs_from_reply);
+    let alive = alive_from_reply(reply.as_deref(), procs.as_ref(), crate::session::unix_now());
+    (alive, procs.and_then(|p| p.session_id))
+}
+
+/// `liveness`'s verdict from the tmux reply (None: tmux could not be run)
+/// and the pane read from it. An empty reply means no session has the
+/// exact name: stopped, not unknown.
+fn alive_from_reply(reply: Option<&str>, procs: Option<&PaneProcs>, now: u64) -> bool {
+    if reply.is_some_and(|r| r.trim().is_empty()) {
+        return false;
+    }
+    agent_alive_at(procs.and_then(|p| p.created), now, agent_state(procs))
+}
+
+/// `agent_alive` from its parts: the tmux session's creation time
+/// (None: unknown), now, and the `agent_state` verdict. Unknown counts as
+/// alive: only positive evidence makes a session agentless.
+pub fn agent_alive_at(created: Option<u64>, now: u64, agent: Option<bool>) -> bool {
+    created.is_some_and(|c| now.saturating_sub(c) < AGENT_START_SECS) || agent.unwrap_or(true)
+}
+
+/// Whether tmux session `name` exists and runs its agent (or was
+/// created moments ago, or we cannot tell). A wrapper whose agent exited
+/// (at its retry prompt, or a dead pane) is not alive.
+pub fn agent_alive(name: &str) -> bool {
+    crate::session::tmux_alive(name) && liveness(name).0
+}
+
+/// Kill tmux session `name` when it exists but positively runs no agent,
+/// and remove its ready marker, so a resume starts it afresh. True when
+/// it killed it. It kills the session it inspected (by id), so a session
+/// another resume created under the name meanwhile survives.
+pub fn clear_stale(name: &str) -> bool {
+    if !crate::session::tmux_alive(name) {
+        return false;
+    }
+    let (alive, id) = liveness(name);
+    let Some(id) = id.filter(|_| !alive) else {
+        return false;
+    };
+    let killed = Command::new("tmux")
+        .args(["kill-session", "-t", &id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if killed {
+        let _ = std::fs::remove_file(crate::session::ready_marker(name));
+    }
+    killed
 }
 
 /// All processes on the host indexed by their parent pid, read from
@@ -1069,7 +1214,107 @@ mod tests {
                 .iter()
                 .map(|a| a.iter().map(|s| s.to_string()).collect())
                 .collect(),
+            dead: false,
+            pane_read: !argv.is_empty(),
+            created: None,
+            session_id: None,
         }
+    }
+
+    #[test]
+    fn empty_pane_reply_is_not_alive() {
+        // No session has the exact name: stopped.
+        assert!(!alive_from_reply(Some(""), None, 500));
+        assert!(!alive_from_reply(Some("\n"), None, 500));
+        // tmux could not be run: unknown, counts as alive.
+        assert!(alive_from_reply(None, None, 500));
+        // A reply tmux gave but that has no pid: unknown.
+        assert!(alive_from_reply(Some("garbage"), None, 500));
+    }
+
+    #[test]
+    fn parse_pane_line_reads_session_id() {
+        assert_eq!(
+            parse_pane_line("4242 0 1700000000 $12\n"),
+            Some((4242, false, Some(1_700_000_000), Some("$12".to_string())))
+        );
+        assert_eq!(parse_pane_line("7 1"), Some((7, true, None, None)));
+        assert_eq!(parse_pane_line(""), None);
+        assert_eq!(parse_pane_line("x 0 1 $1"), None);
+    }
+
+    #[test]
+    fn runs_agent_with_claude_child() {
+        assert!(runs_agent(&procs(&[
+            &["bash", "-c", "…"],
+            &["claude", "--resume", "x"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_with_claude_open_child() {
+        assert!(runs_agent(&procs(&[
+            &["bash", "-c", "…"],
+            &["/root/.orchestra/bin/orchestra", "claude-open", "x"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_with_pi_node_child() {
+        assert!(runs_agent(&procs(&[
+            &["bash", "-c", "…"],
+            &["node", "/usr/lib/pi/cli.js"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_ignores_wrapper_helpers() {
+        assert!(!runs_agent(&procs(&[
+            &["bash", "-c", "claude …"],
+            &["bash", "-c", "…"],
+            &["sleep", "1"],
+            &["/usr/bin/tmux", "capture-pane"]
+        ])));
+    }
+
+    #[test]
+    fn runs_agent_false_when_pane_only() {
+        assert!(!runs_agent(&procs(&[&["bash", "-c", "…"]])));
+        assert!(!runs_agent(&procs(&[])));
+    }
+
+    #[test]
+    fn runs_agent_false_when_dead() {
+        let mut p = procs(&[&["bash", "-c", "…"], &["claude", "--resume", "x"]]);
+        p.dead = true;
+        assert!(!runs_agent(&p));
+    }
+
+    #[test]
+    fn agent_alive_at_grace() {
+        let wrapper_only = procs(&[&["bash", "-c", "…"]]);
+        let with_claude = procs(&[&["bash", "-c", "…"], &["claude"]]);
+        let v = |p: &PaneProcs| agent_verdict(p, true);
+        assert!(agent_alive_at(Some(100), 105, None));
+        assert!(agent_alive_at(Some(100), 105, Some(false)));
+        // Unknown (no pane, or /proc unreadable) counts as alive.
+        assert!(agent_alive_at(Some(100), 111, None));
+        assert!(agent_alive_at(None, 111, None));
+        assert!(!agent_alive_at(Some(100), 111, Some(false)));
+        assert!(!agent_alive_at(None, 111, v(&wrapper_only)));
+        assert!(agent_alive_at(Some(100), 500, v(&with_claude)));
+    }
+
+    #[test]
+    fn agent_verdict_unknown_without_proc() {
+        let wrapper_only = procs(&[&["bash", "-c", "…"]]);
+        // Empty argv: the pane's own cmdline could not be read.
+        assert_eq!(agent_verdict(&procs(&[]), true), None);
+        assert_eq!(agent_verdict(&wrapper_only, false), None);
+        assert_eq!(agent_verdict(&wrapper_only, true), Some(false));
+        let mut dead = procs(&[]);
+        dead.dead = true;
+        assert_eq!(agent_verdict(&dead, false), Some(false));
     }
 
     #[test]
@@ -1163,6 +1408,10 @@ mod tests {
         let mut p = PaneProcs {
             cwd: Some(tmp.clone()),
             argv: vec![],
+            dead: false,
+            pane_read: false,
+            created: None,
+            session_id: None,
         };
         assert_eq!(pane_runs(&s, &p), Ok(()));
         p.cwd = Some("/".into());

@@ -74,7 +74,8 @@ pub fn sanitize_name(raw: &str) -> String {
 
 fn tmux_alive(name: &str) -> bool {
     Command::new("tmux")
-        .args(["has-session", "-t", name])
+        // `=`: exact name; without it tmux falls back to a prefix match.
+        .args(["has-session", "-t", &format!("={name}")])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)

@@ -235,7 +235,7 @@ fn main() -> anyhow::Result<()> {
             // Used by /loop's runner.
             "tmux-idle" => {
                 let name = std::env::args().nth(2).unwrap_or_default();
-                std::process::exit(if session::tmux_alive(&name) && !pane_working(&name) {
+                std::process::exit(if commands::agent_alive(&name) && !pane_working(&name) {
                     0
                 } else {
                     1
@@ -300,16 +300,22 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("no session named {}", a[0]);
                     std::process::exit(1);
                 };
-                if session::tmux_alive(&s.name) {
-                    println!("{} is already running.", s.name);
-                } else if let Err(e) = session::resume(&mut s) {
+                // An agentless session (agent exited, wrapper waiting) is
+                // stopped: resume_ready restarts it and reports an agent
+                // that exits again instead of typing into its prompt.
+                let running = commands::agent_alive(&s.name);
+                if let Err(e) = commands::resume_ready(&mut s) {
                     eprintln!("{e}");
                     std::process::exit(1);
+                }
+                if running {
+                    println!("{} is already running.", s.name);
                 } else {
                     println!("Resumed {}.", s.name);
                 }
                 if let Some(text) = a.get(1) {
-                    if let Err(e) = commands::send_to_session(&s.name, text) {
+                    let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
+                    if let Err(e) = commands::send_to_session_as(&s, text, &state) {
                         eprintln!("{e}");
                         std::process::exit(1);
                     }

@@ -330,7 +330,7 @@ pub fn move_task_said(
         // Reopened: clean it again when it next reaches Done, and wake the
         // orchestrator the cleanup stopped so the notice reaches it.
         let _ = db.clear_cleanup(task_id);
-        if let Some(o) = orch.as_mut().filter(|o| !session::tmux_alive(&o.name)) {
+        if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
             if !Path::new(&o.worktree_path).is_dir() {
                 note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());
             } else if let Err(e) = session::resume(o) {
@@ -436,7 +436,7 @@ pub fn autopilot_suggestion(db: &Db, project: &str) -> Option<String> {
 
 /// Type a notice into the orchestrator's session. False when it is not running.
 pub fn send_notice(n: &(String, String)) -> bool {
-    session::tmux_alive(&n.0) && commands::send_to_session(&n.0, &n.1).is_ok()
+    commands::agent_alive(&n.0) && commands::send_to_session(&n.0, &n.1).is_ok()
 }
 
 /// Instructions for the orchestrator, added to its system prompt.
@@ -547,7 +547,7 @@ pub fn start_worker(
             if model.is_some() {
                 println!("--model ignored: reusing {}", s.name);
             }
-            if session::tmux_alive(&s.name) {
+            if commands::agent_alive(&s.name) {
                 commands::send_to_session(&s.name, &worker_message(role, &brief))?;
                 return Ok(Started::Sent(s));
             }
@@ -615,7 +615,7 @@ fn local_time(unix: u64) -> String {
 }
 
 fn session_state(s: &Session) -> &'static str {
-    if !session::tmux_alive(&s.name) {
+    if !commands::agent_alive(&s.name) {
         return "stopped";
     }
     match pane_state(&s.name) {
