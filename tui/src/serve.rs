@@ -912,6 +912,7 @@ mod tests {
         assert!(html.contains("max(10px, env(safe-area-inset-bottom))"));
         assert!(!html.contains("env(safe-area-inset-bottom) + 10px"));
         assert!(html.contains(".kb .composer { padding-bottom: 10px; }"));
-        assert!(html.contains("tallest - 100"));
+        assert!(html.contains("h < t - 100"));
+        assert!(html.contains("tallestByW"));
     }
 }
