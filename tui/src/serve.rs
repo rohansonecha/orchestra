@@ -443,6 +443,10 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         return json_err(404, "task not found");
     };
     s.refresh_state(&live);
+    // Claude Code may have moved the session to a new id: read that one.
+    if session::follow_claude_rotation(s) {
+        session::save_session(s);
+    }
     let task = db.task_for_session(&s.id).map(|(t, _)| t);
     let t = task.as_ref();
     let status = live_status(s, &live);

@@ -2971,6 +2971,9 @@ impl App {
         if let Some(ext) = &s.external_id {
             keys.push(format!("{}:{ext}", s.backend.as_str()));
         }
+        for f in &s.former_ids {
+            keys.push(format!("{}:{f}", s.backend.as_str()));
+        }
         keys
     }
 
@@ -3267,6 +3270,21 @@ impl App {
                 {
                     sess.external_id = Some(id);
                     session::save_session(sess);
+                }
+            }
+            // Claude Code moved the session to a new id: follow it.
+            if let Some(id) = s.claude_id {
+                let mut moved = false;
+                if let Some(sess) = self.sessions.iter_mut().find(|x| x.id == s.id) {
+                    session::adopt_claude_id(sess, &id);
+                    session::save_session(sess);
+                    moved = true;
+                }
+                if moved {
+                    // The new transcript may have been written before we noticed the
+                    // move: reload the panel now instead of waiting for its next write.
+                    self.transcript_mtimes.remove(&s.id);
+                    self.mark_preview_stale(&s.id);
                 }
             }
             if scan.panel.as_deref() == Some(s.name.as_str()) {
@@ -6083,6 +6101,7 @@ mod tests {
                 looping: false,
                 attached: false,
                 codex_id: None,
+                claude_id: None,
                 pane_reply: None,
             }],
             panel: None,
@@ -6101,6 +6120,54 @@ mod tests {
         assert_eq!(act.summary.as_deref(), Some("did a thing"));
         assert_eq!(app.transcript_mtime(&id), Some(Some(at)));
         assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/a.jsonl"));
+    }
+
+    #[test]
+    fn apply_activity_follows_claude_id() {
+        let (mut app, _) = board_app();
+        let (p, tx) = crate::poller::tests::fake();
+        app.poller = Some(p);
+        app.activity_pending = true;
+        // save_session writes under sessions_dir()/<name>: an absolute name
+        // keeps the test out of the real ~/.orchestra.
+        let tmp = std::env::temp_dir().join(format!("orchestra-adopt-{}", std::process::id()));
+        app.sessions[0].name = tmp.to_string_lossy().into_owned();
+        let id = app.sessions[0].id.clone();
+        let scan = crate::poller::ActivityScan {
+            live: HashMap::new(),
+            tidy: None,
+            sessions: vec![crate::poller::SessionScan {
+                id: id.clone(),
+                name: app.sessions[0].name.clone(),
+                path: Some("/tmp/new.jsonl".into()),
+                mtime: None,
+                state: PaneState::Idle,
+                queued: Vec::new(),
+                background: None,
+                menu: None,
+                summary: None,
+                looping: false,
+                attached: false,
+                codex_id: None,
+                claude_id: Some("NEW".into()),
+                pane_reply: None,
+            }],
+            panel: None,
+            needs_rohan: HashSet::new(),
+            waited_on: HashSet::new(),
+            stuck: None,
+            summaries: Vec::new(),
+        };
+        tx.send(crate::poller::Reply::Activity(Box::new(scan)))
+            .unwrap();
+        app.poll_background();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let sess = &app.sessions[0];
+        assert_eq!(sess.external_id.as_deref(), Some("NEW"));
+        assert!(sess.former_ids.contains(&id));
+        assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/new.jsonl"));
+        assert!(app.preview_stale.contains(&id));
+        assert!(!app.transcript_mtimes.contains_key(&id));
     }
 
     fn selected_name(app: &App) -> &str {

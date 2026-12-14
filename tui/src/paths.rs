@@ -74,6 +74,11 @@ pub fn claude_projects_dir() -> PathBuf {
     home().join(".claude").join("projects")
 }
 
+/// Claude Code's per-process records (`<pid>.json`).
+pub fn claude_sessions_dir() -> PathBuf {
+    home().join(".claude").join("sessions")
+}
+
 pub fn codex_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)

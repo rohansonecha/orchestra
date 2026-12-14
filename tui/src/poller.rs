@@ -81,6 +81,8 @@ pub struct SessionScan {
     pub looping: bool,
     pub attached: bool,
     pub codex_id: Option<String>,
+    /// Claude: the session id Claude Code moved the session to.
+    pub claude_id: Option<String>,
     /// The panel session only: the last finished turn read from its pane.
     pub pane_reply: Option<(String, String)>,
 }
@@ -242,8 +244,35 @@ pub fn activity(
         .collect();
     let live = session::tmux_sessions();
     let mut out = Vec::with_capacity(req.sessions.len());
-    for s in req.sessions {
+    // Claude Code's process records, read once for every Claude session.
+    let claude_procs = if req.sessions.iter().any(|s| s.backend == Backend::Claude) {
+        session::claude_procs()
+    } else {
+        Vec::new()
+    };
+    for mut s in req.sessions {
         let is_live = live.contains_key(&s.name);
+        // Claude Code may have moved the session to a new id: find its
+        // transcript under that one.
+        let claude_id = match s.session.as_mut() {
+            Some(copy) if is_live && copy.backend == Backend::Claude => {
+                let current = copy.external_id.clone().unwrap_or_else(|| copy.id.clone());
+                // Adopt only once the new id has a transcript; the next
+                // scan retries.
+                let new = session::rotated_claude_id_from(
+                    &claude_procs,
+                    &copy.name,
+                    &current,
+                    session::pid_alive,
+                )
+                .filter(|n| session::claude_transcript_exists(copy, n));
+                if let Some(n) = &new {
+                    session::adopt_claude_id(copy, n);
+                }
+                new
+            }
+            _ => None,
+        };
         let path = match (&s.session, is_live) {
             (Some(copy), true) => switch::native_transcript(copy),
             (Some(copy), false) => s
@@ -305,6 +334,7 @@ pub fn activity(
             menu,
             summary,
             codex_id,
+            claude_id,
             pane_reply,
         });
     }
