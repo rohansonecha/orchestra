@@ -2275,10 +2275,9 @@ impl App {
             SENT_KEYS.with(|k| k.borrow_mut().push((name.clone(), key.to_string())));
             return true;
         }
-        // `=name`: an exact session name, never a prefix of another session's.
         #[cfg_attr(test, allow(unreachable_code))]
         let ok = Command::new("tmux")
-            .args(["send-keys", "-t", &format!("={name}"), key])
+            .args(["send-keys", "-t", &exact_pane(&name), key])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -5075,6 +5074,11 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// tmux pane target for exactly the session `name` (no prefix match).
+pub(crate) fn exact_pane(name: &str) -> String {
+    format!("={name}:")
+}
+
 /// What a session's pane shows: its state and, while waiting, its menu
 /// (with highlight marks).
 pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> {
@@ -5084,7 +5088,7 @@ pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> 
             "-p",
             "-e",
             "-t",
-            &format!("={name}"),
+            &exact_pane(name),
             "-S",
             "-60",
         ])
@@ -6579,6 +6583,11 @@ mod tests {
 
     fn press(app: &mut App, code: crossterm::event::KeyCode, mods: crossterm::event::KeyModifiers) {
         crate::keys::handle_rhs_reply_key(app, crossterm::event::KeyEvent::new(code, mods));
+    }
+
+    #[test]
+    fn exact_pane_targets_whole_name() {
+        assert_eq!(exact_pane("abc-xyz"), "=abc-xyz:");
     }
 
     #[test]
