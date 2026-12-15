@@ -650,8 +650,7 @@ pub(crate) fn start_repo(db: &Db, project: &str, cwd: &Path) -> Result<PathBuf, 
 }
 
 fn kill_tmux(name: &str) {
-    let _ = std::process::Command::new("tmux")
-        .args(["kill-session", "-t", name])
+    let _ = crate::tmux::cmd(["kill-session", "-t", name])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

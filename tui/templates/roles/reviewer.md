@@ -15,11 +15,20 @@
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
   test needs real sessions.
+- Never run a bare `tmux kill-server`, and never kill a tmux session you did
+  not create. Tests run tmux only on a private server named after your own
+  session, fixed for the whole task: `S=test-<your tmux session name>`. Use
+  `env -u TMUX tmux -L $S ...`; run orchestra under test with
+  `env -u TMUX HOME=<one temp dir you reuse> ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET=$S orchestra ...`,
+  and `cargo test` with `env -u TMUX`. Clean up with
+  `env -u TMUX tmux -L $S kill-server` (the only kill-server allowed) and
+  remove the temp dir. In orchestra's repo, shell tests source
+  `tests/lib/tmux-isolation.sh`.
 - Clean up every task, session and project you create to test something as
   soon as its test is done:
   - task: `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
     (Done stops its sessions);
-  - a session outside a task: `tmux kill-session -t <name>`;
+  - a session outside a task that you created: `tmux kill-session -t =<name>` (add `-L $S` if you made it on your test server);
   - project: `orchestra project delete <name>`.
   Moving your own test task to Done is the one `orchestra task move` you may run.
   List what you created and what you removed in your report.

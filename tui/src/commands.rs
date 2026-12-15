@@ -95,8 +95,7 @@ pub fn review_prompt(target: &str) -> String {
 static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn capture(name: &str) -> Option<String> {
-    let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-t", name])
+    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", name])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -106,8 +105,7 @@ pub fn capture(name: &str) -> Option<String> {
 }
 
 fn capture_e(name: &str) -> Option<String> {
-    let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-e", "-t", name])
+    let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", name])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -172,9 +170,7 @@ pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
     let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
     if exited || !crate::session::tmux_alive(&sess.name) {
         // Stopped again, so the next try resumes it afresh.
-        let _ = Command::new("tmux")
-            .args(["kill-session", "-t", &sess.name])
-            .status();
+        let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name]).status();
         return Err(format!("resume failed: agent exited ({})", sess.name));
     }
     Ok(())
@@ -319,8 +315,7 @@ fn box_text(screen_e: &str, backend: Backend) -> String {
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {
     let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = Command::new("tmux")
-        .args(["send-keys", "-t", name, "Escape"])
+    let ok = crate::tmux::cmd(["send-keys", "-t", name, "Escape"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -340,8 +335,7 @@ pub fn interrupt(name: &str) -> Result<(), String> {
 pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), String> {
     let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let key = |k: &str| -> Result<(), String> {
-        let ok = Command::new("tmux")
-            .args(["send-keys", "-t", name, k])
+        let ok = crate::tmux::cmd(["send-keys", "-t", name, k])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -361,8 +355,7 @@ pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), Str
     key("Escape")?;
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let out = Command::new("tmux")
-            .args(["capture-pane", "-p", "-e", "-t", name])
+        let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", name])
             .stderr(Stdio::null())
             .output();
         let Ok(out) = out else { break };
@@ -428,8 +421,7 @@ fn send_checked(
     if !claim_send(state, SEND_TYPING) {
         return Err(SEND_CANCELLED_ERR.into());
     }
-    let ok = Command::new("tmux")
-        .args(["send-keys", "-t", name, "-l", text])
+    let ok = crate::tmux::cmd(["send-keys", "-t", name, "-l", text])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -445,8 +437,7 @@ fn send_checked(
         } else {
             700
         }));
-        Command::new("tmux")
-            .args(["send-keys", "-t", name, "Enter"])
+        crate::tmux::cmd(["send-keys", "-t", name, "Enter"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -505,17 +496,16 @@ pub fn pane_procs(name: &str) -> Option<PaneProcs> {
 /// `parse_pane_line` reads); empty when no session has that exact name,
 /// None when tmux could not be run.
 fn pane_reply(name: &str) -> Option<String> {
-    let out = Command::new("tmux")
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            &format!("={name}:"),
-            "#{pane_pid} #{pane_dead} #{session_created} #{session_id}",
-        ])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
+    let out = crate::tmux::cmd([
+        "display-message",
+        "-p",
+        "-t",
+        &format!("={name}:"),
+        "#{pane_pid} #{pane_dead} #{session_created} #{session_id}",
+    ])
+    .stderr(Stdio::null())
+    .output()
+    .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -651,8 +641,7 @@ pub fn clear_stale(name: &str) -> bool {
     let Some(id) = id.filter(|_| !alive) else {
         return false;
     };
-    let killed = Command::new("tmux")
-        .args(["kill-session", "-t", &id])
+    let killed = crate::tmux::cmd(["kill-session", "-t", &id])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -816,8 +805,7 @@ fn pull_queued_into(
 ) -> Result<(), String> {
     let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
     let key = |k: &str| -> Result<(), String> {
-        let ok = Command::new("tmux")
-            .args(["send-keys", "-t", name, k])
+        let ok = crate::tmux::cmd(["send-keys", "-t", name, k])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -984,20 +972,19 @@ fn loop_tmux_target(session: &str) -> String {
 /// and types the prompt only when the agent is idle.
 pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> {
     let runner = loop_tmux_name(session);
-    let _ = Command::new("tmux")
-        .args(["kill-session", "-t", &loop_tmux_target(session)])
+    let _ = crate::tmux::cmd(["kill-session", "-t", &loop_tmux_target(session)])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
     let bin = sq(&crate::session::orchestra_bin());
+    // Runs inside the tmux server, so bare tmux reaches that same server.
     let script = format!(
         "while tmux has-session -t {s} 2>/dev/null; do sleep {secs}; \
          {bin} tmux-idle {s} && {bin} send {s} {p}; done",
         s = sq(session),
         p = sq(prompt),
     );
-    let ok = Command::new("tmux")
-        .args(["new-session", "-d", "-s", &runner, "bash", "-c", &script])
+    let ok = crate::tmux::cmd(["new-session", "-d", "-s", &runner, "bash", "-c", &script])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -1009,8 +996,7 @@ pub fn start_loop(session: &str, secs: u64, prompt: &str) -> Result<(), String> 
 }
 
 pub fn stop_loop(session: &str) -> bool {
-    Command::new("tmux")
-        .args(["kill-session", "-t", &loop_tmux_target(session)])
+    crate::tmux::cmd(["kill-session", "-t", &loop_tmux_target(session)])
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
@@ -1569,6 +1555,7 @@ mod tests {
     // QTEST_TRANSCRIPT (Claude's transcript; default: the newest
     // ~/.claude/projects/*qtest*/*.jsonl) and QTEST_EXPECT: `empty`, `err`
     // or the number of messages expected back.
+    // Set ORCHESTRA_TMUX_SOCKET to the socket that holds QTEST_SESSION (`default` for the box's default socket); unit tests otherwise use a private socket.
     fn live_pull(backend: Backend) {
         let name = std::env::var("QTEST_SESSION").expect("set QTEST_SESSION");
         let transcript = std::env::var("QTEST_TRANSCRIPT")

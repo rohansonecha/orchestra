@@ -15,12 +15,17 @@
 # Ctrl+C) because tmux attach reads from /dev/tty, not the PTY that
 # tui-use writes to. We use `tmux detach-client` directly to test detach.
 #
-# Kills every tmux session: run only on a scratch machine or container.
-#   bash ~/orchestra/tests/upgrade.sh
+# Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
+#   bash tests/upgrade.sh
 
 set -euo pipefail
+source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
 
-ORCHESTRA_DIR="$HOME/orchestra"
+ORCHESTRA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export PATH="$ORCHESTRA_DIR/tui/target/release:$PATH"
+BIN="${BIN:-$ORCHESTRA_DIR/tui/target/release/orchestra}"
+(cd "$ORCHESTRA_DIR/tui" && cargo build --release --quiet)
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 
 PASS=0
 FAIL=0
@@ -51,14 +56,27 @@ assert_not_contains() {
     fi
 }
 
-cleanup() {
-    tui-use kill 2>/dev/null || true
-    pkill -x orchestra 2>/dev/null || true
-    tmux kill-server 2>/dev/null || true
-    sleep 1
-    rm -rf ~/.orchestra/sessions/* ~/orchestra/worktrees/* ~/work-repos/prototype/.orchestra/worktrees/* 2>/dev/null || true
-    git -C ~/work-repos/prototype worktree prune 2>/dev/null || true
+# The dispatched session is on the private tmux server, not the default one.
+assert_private_session() {
+    local name
+    name=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs -r basename | sed 's/\.ready//' || true)
+    if [ -n "$name" ] && tmux ls 2>/dev/null | grep -q "^$name:"; then
+        echo "  PASS: session on the private tmux server"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: session '$name' not on the private tmux server"
+        FAIL=$((FAIL + 1))
+    fi
+    if [ -n "$name" ] && env -u TMUX tmux ls 2>/dev/null | grep -q "^$name:"; then
+        echo "  FAIL: session '$name' is on the default tmux server"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS: session not on the default tmux server"
+        PASS=$((PASS + 1))
+    fi
 }
+
+reset_state() { tui-use kill 2>/dev/null || true; orch_test_tmux_reset; sleep 1; rm -rf "$HOME/.orchestra/sessions/"* 2>/dev/null || true; }
 
 # Simulate an upgrade: kill TUI, rebuild, restart.
 # tmux sessions survive because they're independent processes.
@@ -66,16 +84,14 @@ cleanup() {
 # can be killed and rebuilt without affecting tmux (data plane).
 do_upgrade() {
     echo "  [upgrade] Killing TUI process..."
-    pkill -x orchestra 2>/dev/null || true
-    pkill -f tui-use 2>/dev/null || true
+    tui-use kill 2>/dev/null || true
     sleep 1
 
     echo "  [upgrade] Rebuilding binary..."
-    cd "$ORCHESTRA_DIR" && git pull origin main 2>&1 | tail -1
-    cd "$ORCHESTRA_DIR/tui" && source ~/.cargo/env && cargo build --release 2>&1 | tail -1
+    cd "$ORCHESTRA_DIR/tui" && cargo build --release 2>&1 | tail -1
 
     echo "  [upgrade] Restarting TUI..."
-    tui-use start orchestra
+    tui-use start env HOME="$HOME" ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$ORCHESTRA_TMUX_SOCKET" "$BIN"
     sleep 2
 }
 
@@ -83,7 +99,7 @@ wait_for_ready() {
     local timeout="${1:-30}"
     local elapsed=0
     while [ "$elapsed" -lt "$((timeout * 2))" ]; do
-        if ls ~/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
+        if ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
             return 0
         fi
         sleep 0.5
@@ -92,7 +108,7 @@ wait_for_ready() {
     return 1
 }
 
-trap cleanup EXIT
+trap 'reset_state; orch_test_cleanup' EXIT
 
 echo "=== Upgrade Safety Tests ==="
 echo ""
@@ -104,9 +120,9 @@ echo ""
 # Test 1: Upgrade after dispatch, before attach
 # ---------------------------------------------------------------------------
 echo "--- Test 1: Upgrade after dispatch, before attach ---"
-cleanup
+reset_state
 
-tui-use start orchestra
+tui-use start env HOME="$HOME" ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$ORCHESTRA_TMUX_SOCKET" "$BIN"
 sleep 2
 tui-use type "write a hello world script"
 sleep 0.3
@@ -123,7 +139,8 @@ else
 fi
 
 # Verify tmux session exists before upgrade
-SESSION_NAME=$(ls ~/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
+SESSION_NAME=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
+assert_private_session
 if tmux has-session -t "$SESSION_NAME" 2>/dev/null; then
     echo "  PASS: tmux session alive before upgrade"
     PASS=$((PASS + 1))
@@ -164,9 +181,9 @@ echo ""
 # Test 2: Upgrade while session is initializing
 # ---------------------------------------------------------------------------
 echo "--- Test 2: Upgrade while session is initializing ---"
-cleanup
+reset_state
 
-tui-use start orchestra
+tui-use start env HOME="$HOME" ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$ORCHESTRA_TMUX_SOCKET" "$BIN"
 sleep 2
 tui-use type "write a comprehensive test suite for the authentication module with unit tests integration tests and mock fixtures"
 sleep 0.3
@@ -190,6 +207,7 @@ else
     echo "  FAIL: session did not become ready after upgrade"
     FAIL=$((FAIL + 1))
 fi
+assert_private_session
 
 # Attach after upgrade — verify we left the TUI
 tui-use press arrow_right
@@ -207,9 +225,9 @@ echo ""
 # Test 3: Upgrade after detach, verify re-attach
 # ---------------------------------------------------------------------------
 echo "--- Test 3: Upgrade after detach, re-attach ---"
-cleanup
+reset_state
 
-tui-use start orchestra
+tui-use start env HOME="$HOME" ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$ORCHESTRA_TMUX_SOCKET" "$BIN"
 sleep 2
 tui-use type "write a hello world script"
 sleep 0.3
@@ -225,7 +243,8 @@ tui-use press arrow_left
 sleep 2
 
 # Record session name
-SESSION_NAME=$(ls ~/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
+SESSION_NAME=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs basename | sed 's/\.ready//')
+assert_private_session
 
 # Upgrade
 do_upgrade

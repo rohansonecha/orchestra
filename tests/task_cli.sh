@@ -1,10 +1,11 @@
 #!/bin/bash
 # tests/task_cli.sh — orchestra task CLI against a migrated v1 database.
-# Uses a temporary HOME; touches no tmux session and starts no agent.
+# Uses a temporary HOME and a private tmux socket; starts no agent.
 set -euo pipefail
 BIN="${BIN:-$(cd "$(dirname "$0")/.." && pwd)/tui/target/debug/orchestra}"
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-export HOME="$T"; unset TMUX
+T=$(mktemp -d); trap 'rm -rf "$T"; orch_test_cleanup' EXIT
+source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"; export HOME="$T"
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 mkdir -p "$T/.orchestra/sessions/orch-1"
 sqlite3 "$T/.orchestra/orchestra.db" <<'SQL'
 CREATE TABLE projects (name TEXT PRIMARY KEY, created_at INTEGER NOT NULL);

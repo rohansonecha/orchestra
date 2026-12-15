@@ -2316,8 +2316,7 @@ impl App {
             return true;
         }
         #[cfg_attr(test, allow(unreachable_code))]
-        let ok = Command::new("tmux")
-            .args(["send-keys", "-t", &exact_pane(&name), key])
+        let ok = crate::tmux::cmd(["send-keys", "-t", &exact_pane(&name), key])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -4375,8 +4374,7 @@ impl App {
                     };
                     self.sessions[idx] = done.session;
                     let sess = &mut self.sessions[idx];
-                    let _ = Command::new("tmux")
-                        .args(["kill-session", "-t", &name])
+                    let _ = crate::tmux::cmd(["kill-session", "-t", &name])
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
@@ -4906,8 +4904,7 @@ impl App {
         }
 
         // 1. Kill the tmux session.
-        let kill = Command::new("tmux")
-            .args(["kill-session", "-t", name])
+        let kill = crate::tmux::cmd(["kill-session", "-t", name])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
@@ -5083,8 +5080,7 @@ pub(crate) fn pane_state(name: &str) -> PaneState {
 
 /// The visible pane plus `back` lines of scrollback.
 pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
-    let out = Command::new("tmux")
-        .args(["capture-pane", "-p", "-t", name, "-S", &format!("-{back}")])
+    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", name, "-S", &format!("-{back}")])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
@@ -5093,19 +5089,18 @@ pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
 
 /// The visible pane plus `back` lines of scrollback, wrapped lines joined.
 pub(crate) fn pane_capture_joined(name: &str, back: u32) -> Option<String> {
-    let out = Command::new("tmux")
-        .args([
-            "capture-pane",
-            "-p",
-            "-J",
-            "-t",
-            name,
-            "-S",
-            &format!("-{back}"),
-        ])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let out = crate::tmux::cmd([
+        "capture-pane",
+        "-p",
+        "-J",
+        "-t",
+        name,
+        "-S",
+        &format!("-{back}"),
+    ])
+    .stderr(std::process::Stdio::null())
+    .output()
+    .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -5210,19 +5205,18 @@ pub(crate) fn exact_pane(name: &str) -> String {
 /// What a session's pane shows: its state and, while waiting, its menu
 /// (with highlight marks).
 pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> {
-    let out = Command::new("tmux")
-        .args([
-            "capture-pane",
-            "-p",
-            "-e",
-            "-t",
-            &exact_pane(name),
-            "-S",
-            "-60",
-        ])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+    let out = crate::tmux::cmd([
+        "capture-pane",
+        "-p",
+        "-e",
+        "-t",
+        &exact_pane(name),
+        "-S",
+        "-60",
+    ])
+    .stderr(std::process::Stdio::null())
+    .output()
+    .ok()?;
     let marked = mark_highlights(&String::from_utf8_lossy(&out.stdout));
     let state = classify_pane(&strip_marks(&marked));
     let menu = if state == PaneState::Waiting {

@@ -15,10 +15,16 @@
 # tui-use writes to. We use `tmux detach-client` directly to test the
 # detach behavior, and separately verify the keybinding is set.
 #
-# Kills every tmux session: run only on a scratch machine or container.
-#   bash ~/orchestra/tests/basic.sh
+# Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
+#   bash tests/basic.sh
 
 set -euo pipefail
+source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"
+
+ORCHESTRA_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="${BIN:-$ORCHESTRA_DIR/tui/target/release/orchestra}"
+(cd "$ORCHESTRA_DIR/tui" && cargo build --release --quiet)
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 
 PASS=0
 FAIL=0
@@ -55,24 +61,37 @@ assert_not_contains() {
     fi
 }
 
-cleanup() {
-    tui-use kill 2>/dev/null || true
-    pkill -x orchestra 2>/dev/null || true
-    tmux kill-server 2>/dev/null || true
-    sleep 1
-    rm -rf ~/.orchestra/sessions/* ~/orchestra/worktrees/* ~/work-repos/prototype/.orchestra/worktrees/* 2>/dev/null || true
-    git -C ~/work-repos/prototype worktree prune 2>/dev/null || true
+# The dispatched session is on the private tmux server, not the default one.
+assert_private_session() {
+    local name
+    name=$(ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | head -1 | xargs -r basename | sed 's/\.ready//' || true)
+    if [ -n "$name" ] && tmux ls 2>/dev/null | grep -q "^$name:"; then
+        echo "  PASS: session on the private tmux server"
+        PASS=$((PASS + 1))
+    else
+        echo "  FAIL: session '$name' not on the private tmux server"
+        FAIL=$((FAIL + 1))
+    fi
+    if [ -n "$name" ] && env -u TMUX tmux ls 2>/dev/null | grep -q "^$name:"; then
+        echo "  FAIL: session '$name' is on the default tmux server"
+        FAIL=$((FAIL + 1))
+    else
+        echo "  PASS: session not on the default tmux server"
+        PASS=$((PASS + 1))
+    fi
 }
 
-trap cleanup EXIT
+reset_state() { tui-use kill 2>/dev/null || true; orch_test_tmux_reset; sleep 1; rm -rf "$HOME/.orchestra/sessions/"* 2>/dev/null || true; }
+
+trap 'reset_state; orch_test_cleanup' EXIT
 
 echo "=== Basic Dispatch/Attach/Detach Test ==="
 
 # Clean state
-cleanup
+reset_state
 
 # Start TUI
-tui-use start orchestra
+tui-use start env HOME="$HOME" ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$ORCHESTRA_TMUX_SOCKET" "$BIN"
 sleep 2
 
 # Verify TUI is running
@@ -94,7 +113,7 @@ assert_contains "dispatched status" "$snapshot" "Dispatched"
 echo "  Waiting for session to be ready..."
 READY=0
 for i in $(seq 1 60); do
-    if ls ~/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
+    if ls "$HOME"/.orchestra/sessions/*.ready 2>/dev/null | grep -q .; then
         READY=1
         break
     fi
@@ -107,6 +126,7 @@ else
     echo "  FAIL: session did not become ready within 30s"
     FAIL=$((FAIL + 1))
 fi
+assert_private_session
 
 # Verify state transitioned to Working (●)
 sleep 1
@@ -136,7 +156,7 @@ assert_contains "Left arrow bound to detach" "$keybindings" "Left"
 assert_contains "Left arrow detaches" "$keybindings" "detach-client"
 
 # Verify tmux session still alive after detach
-if tmux has-session -t "$(ls ~/.orchestra/sessions/*.ready | head -1 | xargs basename | sed 's/\.ready//')" 2>/dev/null; then
+if tmux has-session -t "$(ls "$HOME"/.orchestra/sessions/*.ready | head -1 | xargs basename | sed 's/\.ready//')" 2>/dev/null; then
     echo "  PASS: tmux session alive after detach"
     PASS=$((PASS + 1))
 else
