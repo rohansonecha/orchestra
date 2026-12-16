@@ -20,7 +20,7 @@ cat > "$T/.orchestra/sessions/orch-1/state.json" <<'JSON'
 {"name":"orch-1","prompt":"Make the widget faster","worktree_path":"/tmp","created_at":1,"last_activity":1,"state":"Completed","id":"aaaaaaaa-1111-2222-3333-444444444444","backend":"claude"}
 JSON
 PASS=0; FAIL=0
-check() { if echo "$2" | grep -qF -- "$3"; then PASS=$((PASS+1)); echo "  PASS: $1"; else FAIL=$((FAIL+1)); echo "  FAIL: $1"; echo "$2" | head -20; fi; }
+check() { if grep -qF -- "$3" <<<"$2"; then PASS=$((PASS+1)); echo "  PASS: $1"; else FAIL=$((FAIL+1)); echo "  FAIL: $1"; echo "$2" | head -20; fi; }
 K="--task aaaaaaaa"
 DB="$T/.orchestra/orchestra.db"
 check "list shows migrated task" "$("$BIN" task list)" "aaaaaaaa  plan"

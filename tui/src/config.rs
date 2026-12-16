@@ -100,13 +100,18 @@ pub fn pi_models_matching(pattern: &str) -> Result<Vec<String>, String> {
     Ok(parse_list_models(&text))
 }
 
-/// pi's settings.json (`$PI_CODING_AGENT_DIR`, else ~/.pi/agent).
-pub fn pi_settings() -> Option<serde_json::Value> {
-    let dir = std::env::var_os("PI_CODING_AGENT_DIR")
+/// pi's own directory: `$PI_CODING_AGENT_DIR`, else ~/.pi/agent.
+pub fn pi_agent_dir() -> std::path::PathBuf {
+    std::env::var_os("PI_CODING_AGENT_DIR")
         .filter(|d| !d.is_empty())
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::paths::home().join(".pi").join("agent"));
-    serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).ok()?).ok()
+        .unwrap_or_else(|| crate::paths::home().join(".pi").join("agent"))
+}
+
+/// pi's settings.json.
+pub fn pi_settings() -> Option<serde_json::Value> {
+    let file = pi_agent_dir().join("settings.json");
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
 }
 
 /// pi's `enabledModels` patterns, if set and non-empty.

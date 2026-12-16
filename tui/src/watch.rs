@@ -6,7 +6,7 @@
 // A single-row lease in the DB keeps it to one process. Every 5 s it reads
 // every open task's documents, decides with docwatch::decide, and sends
 // (resuming a stopped session first). When the binary is rebuilt it
-// re-execs itself.
+// re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -110,6 +110,7 @@ pub fn run() -> anyhow::Result<()> {
             Ok(true) => {
                 refused = 0;
                 tick(&db, now);
+                crate::sail::tick(&db, now);
             }
             Ok(false) => {
                 refused += 1;
@@ -459,7 +460,7 @@ fn failed(pending: &[Pending], why: &str) {
 }
 
 /// Append one line, prefixed with the local time, to logs/watch.log.
-fn log(line: &str) {
+pub(crate) fn log(line: &str) {
     use std::io::Write;
     if cfg!(test) {
         return;

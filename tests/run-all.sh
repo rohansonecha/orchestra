@@ -33,6 +33,10 @@ echo "--- orchestra task CLI ---"
 (cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
 echo ""
 
+echo "--- Sail model sync ---"
+bash "$SCRIPT_DIR/sail_models.sh"
+echo ""
+
 echo "--- Rust unit tests ---"
 cd "$SCRIPT_DIR/../tui" && env -u TMUX cargo test --quiet 2>&1 | tail -5
 echo ""

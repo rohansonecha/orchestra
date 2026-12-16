@@ -48,6 +48,7 @@ mod poller;
 mod rename;
 mod render;
 mod repo;
+mod sail;
 mod serve;
 mod session;
 mod spawn;
@@ -282,6 +283,14 @@ fn main() -> anyhow::Result<()> {
                 if let Err(e) = phases::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "models" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = sail::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
                 }
                 return Ok(());
             }
