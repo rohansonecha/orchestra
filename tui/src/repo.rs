@@ -123,7 +123,7 @@ fn env_file_value(content: &str, key: &str) -> Option<String> {
 
 /// Every non-empty `KEY=value` in a shell env file, in file order
 /// (optional `export`, quotes, a leading `$HOME`; comments skipped).
-fn env_file_entries(content: &str) -> Vec<(String, String)> {
+pub(crate) fn env_file_entries(content: &str) -> Vec<(String, String)> {
     content
         .lines()
         .filter_map(|l| {
