@@ -57,6 +57,8 @@ struct State {
     kept: Vec<String>,
     /// New ids Sail gave incomplete data for, already reported.
     incomplete: Vec<String>,
+    /// How many models the last success left out for their id.
+    odd_ids: usize,
     /// Removed models by id, put back when Sail offers them again.
     withdrawn: BTreeMap<String, Withdrawn>,
     /// The first failure, unix seconds, when no sync has worked since; else 0.
@@ -135,7 +137,10 @@ impl Files {
     fn read_env(&self) -> Env {
         let text = std::fs::read_to_string(&self.env).unwrap_or_default();
         let mut env: Env = repo::env_file_entries(&text).into_iter().collect();
-        // The parser does not expand `$PATH`; `sh` must still be found.
+        // The parser expands nothing and keeps comments. For a value that
+        // needs a shell, this process's environment is used instead.
+        env.retain(|_, v| !v.contains(['$', '`']) && !v.contains(" #"));
+        // `sh` must still be found.
         env.remove("PATH");
         env
     }
@@ -578,6 +583,7 @@ fn sync(
     state.withdrawn = merged.withdrawn;
     state.kept = merged.changes.kept.iter().map(|k| k.0.clone()).collect();
     state.incomplete = incomplete.clone();
+    state.odd_ids = offers.odd_ids;
     Ok(Some(Outcome {
         changes: merged.changes,
         skipped: offers.skipped,
@@ -621,8 +627,24 @@ fn refresh(
     }
 }
 
-/// What uses a Sail model now, by its id.
-fn users_of(db: &Db) -> impl Fn(&str) -> Vec<String> {
+/// The model ORCHESTRA_MODEL and ORCHESTRA_PROVIDER name, as
+/// `provider/id`. Each is looked up in `env` first, then in `process`.
+fn orchestra_model(env: &Env, process: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let get = |name: &str| {
+        env.get(name)
+            .cloned()
+            .or_else(|| process(name))
+            .filter(|v| !v.is_empty())
+    };
+    let model = get("ORCHESTRA_MODEL")?;
+    Some(match get("ORCHESTRA_PROVIDER") {
+        Some(p) if !model.starts_with("sail/") => format!("{p}/{model}"),
+        _ => model,
+    })
+}
+
+/// What uses a Sail model now, by its id. `env`: see `Files::read_env`.
+fn users_of(db: &Db, env: &Env) -> impl Fn(&str) -> Vec<String> {
     let mut used: Vec<(String, String)> = Vec::new();
     for p in db.phases().all() {
         if let Some(t) = p.model.as_ref().filter(|t| t.backend == Backend::Pi) {
@@ -634,12 +656,7 @@ fn users_of(db: &Db) -> impl Fn(&str) -> Vec<String> {
     if let Some(m) = Config::load().model_for(Backend::Pi) {
         used.push((m, "the /model default".into()));
     }
-    let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-    if let Some(m) = env("ORCHESTRA_MODEL") {
-        let m = match env("ORCHESTRA_PROVIDER") {
-            Some(p) if !m.starts_with("sail/") => format!("{p}/{m}"),
-            _ => m,
-        };
+    if let Some(m) = orchestra_model(env, &|name| std::env::var(name).ok()) {
         used.push((m, "ORCHESTRA_MODEL".into()));
     }
     if let Some(s) = config::pi_settings() {
@@ -773,6 +790,7 @@ fn daily(
         Ok(Some(Outcome {
             mut changes,
             mut incomplete,
+            odd_ids,
             ..
         })) => {
             changes.kept.retain(|(id, _)| !before.kept.contains(id));
@@ -783,6 +801,9 @@ fn daily(
                     "Sail offers {} without full data (price or limits): not added",
                     incomplete.join(", ")
                 ));
+            }
+            if odd_ids > before.odd_ids {
+                parts.push(format!("{odd_ids} models left out: unexpected id"));
             }
             (!parts.is_empty()).then(|| parts.join("; "))
         }
@@ -820,7 +841,7 @@ fn run(now: u64) -> Result<(), String> {
     let last_try = LAST_TRY.load(Ordering::SeqCst);
     if start_sync(&load_state(&files.state), last_try, now) {
         LAST_TRY.store(now, Ordering::SeqCst);
-        if let Some(text) = daily(&files, now, &fetch, &users_of(&db))? {
+        if let Some(text) = daily(&files, now, &fetch, &users_of(&db, &files.read_env()))? {
             log(&format!("sail models: {text}"));
         }
     }
@@ -912,7 +933,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     let _lock = lead::lock("sail-models")?;
-    let users = users_of(&Db::open_default());
+    let users = users_of(&Db::open_default(), &files.read_env());
     match refresh(&files, session::unix_now(), dry_run, &fetch, &users)? {
         Some(outcome) => println!("{}", report(&outcome, dry_run)),
         None => println!("No sail provider in {}.", files.models.display()),
@@ -1350,6 +1371,11 @@ mod tests {
         }
         let pair = |k: &str| (k.to_string(), k.to_string());
         assert_eq!(*seen.borrow(), [pair("first"), pair("second")]);
+        // A value that needs a shell is left to this process's environment.
+        let text = "SAIL_API_KEY=\"$OTHER\"\nA=abc # sail\nB=`id`\nC=old\nC=$(id)\nD=x#y\n";
+        std::fs::write(&env.files.env, text).unwrap();
+        let want = Env::from([("D".to_string(), "x#y".to_string())]);
+        assert_eq!(env.files.read_env(), want);
         // It also wins over this process's own environment.
         let vars = Env::from([("HOME".to_string(), "/other".to_string())]);
         assert_eq!(resolve("$HOME", &vars).unwrap(), "/other");
@@ -1469,5 +1495,44 @@ mod tests {
         std::fs::write(&env.files.state, old).unwrap();
         let state = load_state(&env.files.state);
         assert_eq!((state.checked_at, state.kept.len()), (7, 1));
+    }
+
+    #[test]
+    fn odd_ids_are_reported_when_their_number_grows() {
+        let env = Fixture::new(json!([]));
+        let reply = |odd: &[&str]| {
+            let mut items = vec![item("a/one")];
+            items.extend(odd.iter().map(|id| item(id)));
+            Ok(body(&items))
+        };
+        let text = daily_at(&env, 1, reply(&["bad id"])).unwrap();
+        assert_eq!(text, "added a/one; 1 models left out: unexpected id");
+        assert_eq!(load_state(&env.files.state).notice, Some(text));
+        assert_eq!(daily_at(&env, 2, reply(&["bad id"])), None);
+        let text = daily_at(&env, 3, reply(&["bad id", "a+b"]));
+        assert_eq!(text.as_deref(), Some("2 models left out: unexpected id"));
+        assert_eq!(daily_at(&env, 4, reply(&["bad id"])), None, "fewer");
+        assert_eq!(load_state(&env.files.state).odd_ids, 1);
+        assert!(daily_at(&env, 5, reply(&["bad id", "a+b"])).is_some());
+    }
+
+    #[test]
+    fn orchestra_model_comes_from_the_env_file_first() {
+        let vars = |pairs: &[(&str, &str)]| -> Env {
+            let own = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+            pairs.iter().map(own).collect()
+        };
+        let name = |file: &[(&str, &str)], process: &[(&str, &str)]| {
+            let process = vars(process);
+            orchestra_model(&vars(file), &|name| process.get(name).cloned())
+        };
+        let old = [("ORCHESTRA_PROVIDER", "sail"), ("ORCHESTRA_MODEL", "a/old")];
+        let new = [("ORCHESTRA_MODEL", "a/new")];
+        assert_eq!(name(&new, &old).as_deref(), Some("sail/a/new"));
+        assert_eq!(name(&[], &old).as_deref(), Some("sail/a/old"));
+        let full = [("ORCHESTRA_MODEL", "sail/a/new")];
+        assert_eq!(name(&full, &old).as_deref(), Some("sail/a/new"));
+        assert_eq!(name(&new, &[]).as_deref(), Some("a/new"));
+        assert_eq!(name(&[], &[("ORCHESTRA_MODEL", "")]), None);
     }
 }
