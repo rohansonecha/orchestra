@@ -338,6 +338,8 @@ pub(crate) struct App {
     /// a second or two) so the picker opens instantly.
     pub(crate) pi_models: Option<Vec<(String, String, String)>>,
     pub(crate) pi_models_rx: Option<std::sync::mpsc::Receiver<Vec<(String, String, String)>>>,
+    /// mtime of pi's models.json when `pi_models` was loaded.
+    pub(crate) pi_models_mtime: Option<SystemTime>,
     pub(crate) side_rx: Option<std::sync::mpsc::Receiver<SideAnswer>>,
     /// Finished /spawn and /subtask workers: a status line or an error.
     pub(crate) spawn_tx: std::sync::mpsc::Sender<SpawnDone>,
@@ -491,13 +493,7 @@ impl App {
         let repo = repo::detect_for_launch(&launch_dir);
         let db = Db::open_default();
         let mut app = Self::from_parts(db, sessions, repo, launch_dir, Config::load());
-        app.pi_models_rx = {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(config::pi_models_table());
-            });
-            Some(rx)
-        };
+        app.load_pi_models();
         app.rescan_import();
         // Start on the first session rather than a group heading.
         app.sel = app
@@ -571,6 +567,7 @@ impl App {
             overlay: None,
             pi_models: None,
             pi_models_rx: None,
+            pi_models_mtime: None,
             side_rx: None,
             spawn_tx,
             spawn_rx,
@@ -836,6 +833,58 @@ impl App {
         }
     }
 
+    /// Load the picker's pi models on a thread.
+    fn load_pi_models(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(config::pi_models_table());
+        });
+        self.pi_models_rx = Some(rx);
+    }
+
+    /// Reload the picker's pi models when models.json changed. While a load
+    /// runs it does nothing: the next refresh tries again.
+    fn note_models_mtime(&mut self, mtime: Option<SystemTime>) {
+        if mtime.is_none() || mtime == self.pi_models_mtime || self.pi_models_rx.is_some() {
+            return;
+        }
+        // Seen for the first time: the list loaded at start is current.
+        let first = self.pi_models_mtime.is_none();
+        self.pi_models_mtime = mtime;
+        if !first {
+            self.load_pi_models();
+        }
+    }
+
+    /// Take a loaded list of pi models, and say what a reload changed.
+    fn take_pi_models(&mut self, new: Vec<(String, String, String)>) {
+        if let Some(old) = &self.pi_models {
+            if new.is_empty() && !old.is_empty() {
+                return; // pi failed to run
+            }
+            let missing_in = |from: &[(String, String, String)],
+                              list: &[(String, String, String)]| {
+                from.iter()
+                    .filter(|a| !list.iter().any(|b| a.0 == b.0 && a.1 == b.1))
+                    .map(|(provider, id, _)| format!("{provider}/{id}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let changes: Vec<String> = [
+                ("added", missing_in(&new, old)),
+                ("removed", missing_in(old, &new)),
+            ]
+            .into_iter()
+            .filter(|(_, ids)| !ids.is_empty())
+            .map(|(what, ids)| format!("{what} {ids}"))
+            .collect();
+            if !changes.is_empty() {
+                self.status_message = format!("pi models: {}", changes.join("; "));
+            }
+        }
+        self.pi_models = Some(new);
+    }
+
     /// Take a reload read by the poller (see `refresh_sessions`).
     pub(crate) fn apply_refresh(&mut self, r: crate::poller::RefreshScan) {
         // A failed read keeps the board as it is (see `Db::read_board`).
@@ -851,6 +900,7 @@ impl App {
             let ready = r.ready.contains(&sess.name);
             sess.set_state(&r.live, ready);
         }
+        self.note_models_mtime(r.models_mtime);
     }
 
     /// Take what the poller's threads read: reloads, activity scans and
@@ -3142,8 +3192,8 @@ impl App {
         crate::health::timed("finish_import_scan", || self.finish_import_scan());
         if let Some(rx) = &self.pi_models_rx {
             if let Ok(m) = rx.try_recv() {
-                self.pi_models = Some(m);
                 self.pi_models_rx = None;
+                self.take_pi_models(m);
             }
         }
         self.finish_cleanup();
@@ -6039,6 +6089,7 @@ mod tests {
             disk,
             ready: HashSet::new(),
             board: app.db.read_board().ok(),
+            models_mtime: None,
         }
     }
 
@@ -7817,7 +7868,39 @@ mod tests {
             disk: vec![],
             ready: HashSet::new(),
             board: None,
+            models_mtime: None,
         }
+    }
+
+    #[test]
+    fn a_changed_models_file_updates_the_picker() {
+        let (mut app, _) = board_app();
+        let model = |id: &str| ("sail".to_string(), id.to_string(), "200K".to_string());
+        app.take_pi_models(vec![model("a/old")]);
+        assert!(app.status_message.is_empty(), "{}", app.status_message);
+        app.take_pi_models(vec![model("a/old"), model("a/new")]);
+        assert_eq!(app.status_message, "pi models: added sail/a/new");
+        let offers = |app: &mut App, id: &str| {
+            app.pick_options()
+                .iter()
+                .any(|o| o.name == format!("pi · {id}"))
+        };
+        assert!(offers(&mut app, "a/new"));
+        app.take_pi_models(vec![]);
+        assert!(offers(&mut app, "a/new"), "an empty list changes nothing");
+        assert_eq!(app.status_message, "pi models: added sail/a/new");
+        app.take_pi_models(vec![model("a/new")]);
+        assert_eq!(app.status_message, "pi models: removed sail/a/old");
+    }
+
+    #[test]
+    fn models_mtime_first_seen_does_not_reload() {
+        let (mut app, _) = board_app();
+        let t = SystemTime::UNIX_EPOCH;
+        app.note_models_mtime(None);
+        app.note_models_mtime(Some(t));
+        assert!(app.pi_models_rx.is_none());
+        assert_eq!(app.pi_models_mtime, Some(t));
     }
 
     #[test]

@@ -85,7 +85,7 @@ pub(crate) struct Ops<'a> {
 /// Hold `~/.orchestra/locks/<name>.lock` until the returned file is dropped.
 /// Serializes `ensure` for one tmux name across threads and processes (the
 /// TUI, `orchestra serve`, `orchestra project start`).
-fn lock(name: &str) -> Result<std::fs::File, String> {
+pub(crate) fn lock(name: &str) -> Result<std::fs::File, String> {
     let dir = crate::paths::state_dir().join("locks");
     std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{name}.lock"));

@@ -107,6 +107,8 @@ pub struct RefreshScan {
     /// Tasks, members, projects and phases; None when the read failed
     /// (SQLite busy or an I/O error), and the board keeps what it has.
     pub board: Option<BoardRead>,
+    /// pi's models.json, to reload the picker.
+    pub models_mtime: Option<SystemTime>,
 }
 
 /// The panel's files to follow.
@@ -206,6 +208,7 @@ pub fn refresh(db: &Db, names: &[String]) -> RefreshScan {
         disk,
         ready,
         board: db.read_board().ok(),
+        models_mtime: mtime(&crate::config::pi_agent_dir().join("models.json")),
     }
 }
 
