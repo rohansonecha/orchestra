@@ -1,11 +1,14 @@
 //! Commands agents run (builds, tests) get the kernel's SCHED_IDLE class:
 //! they use all free CPU time and yield to everything else. The agent itself
-//! stays normal, so its chat stays responsive. Children inherit the class, so
-//! each command is changed once. Linux only; elsewhere /proc is missing and
-//! nothing happens.
+//! stays normal, so its chat stays responsive. Every agent starts commands in
+//! a process group of their own; what stays in the agent's group (MCP
+//! servers, hooks) belongs to the agent. Children inherit the class, so each
+//! command is changed once. Linux only; elsewhere /proc is missing and nothing
+//! happens.
 
 use std::collections::{HashMap, HashSet};
 
+use crate::commands::WRAPPER_PROCS;
 use crate::paths;
 
 /// One process.
@@ -21,10 +24,7 @@ struct Proc {
 /// By pid.
 type Procs = HashMap<u32, Proc>;
 
-const SHELLS: [&str; 5] = ["bash", "sh", "zsh", "dash", "fish"];
 const AGENTS: [&str; 3] = ["claude", "codex", "pi"];
-/// What the wrapper shell of a pane runs besides the agent.
-const WRAPPER_TOOLS: [&str; 7] = ["sleep", "seq", "date", "tmux", "grep", "touch", "cat"];
 
 /// Parse `/proc/<pid>/stat`. The name may hold spaces and parentheses, so it
 /// ends at the last `)`.
@@ -72,8 +72,7 @@ fn commands(procs: &Procs, panes: &[u32]) -> Vec<u32> {
     let mut found = Vec::new();
     let mut todo: Vec<u32> = Vec::new();
     for agent in panes.iter().flat_map(|pane| below(*pane)) {
-        let comm = procs[&agent].comm.as_str();
-        if !SHELLS.contains(&comm) && !WRAPPER_TOOLS.contains(&comm) {
+        if !WRAPPER_PROCS.contains(&procs[&agent].comm.as_str()) {
             todo.extend(below(agent));
         }
     }
@@ -84,11 +83,10 @@ fn commands(procs: &Procs, panes: &[u32]) -> Vec<u32> {
             continue;
         }
         let p = &procs[&pid];
-        let comm = p.comm.as_str();
-        // pi and Codex start commands in their own process group, and
-        // `bash -c "cargo test"` replaces itself with cargo, so no shell may
-        // be left to see: hence `pgrp == pid`.
-        if !AGENTS.contains(&comm) && (SHELLS.contains(&comm) || p.pgrp == pid) {
+        // Every agent starts a command in a process group of its own. What
+        // stays in the agent's group is part of the agent, shells included:
+        // `npx` starts an MCP server through `sh -c`.
+        if !AGENTS.contains(&p.comm.as_str()) && p.pgrp == pid {
             found.push(pid);
         } else {
             todo.extend(below(pid));
@@ -180,22 +178,35 @@ fn lower_tree(root: u32) {
     }
 }
 
-/// Move `pid` to SCHED_IDLE. The call is per thread, hence the loop. Errors
-/// are ignored: the process may be gone.
+/// Move `pid` to SCHED_IDLE. The call is per thread, hence the loop. Lists
+/// the threads again until none is new: one started during a pass by a
+/// thread not yet lowered has the old class. Errors are ignored: the process
+/// may be gone.
 #[cfg(target_os = "linux")]
 fn set_idle(pid: u32) {
-    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-        return;
-    };
-    for tid in dir
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
-    {
-        // SAFETY: a zeroed sched_param is valid, and priority 0 is the only
-        // one SCHED_IDLE accepts.
-        unsafe {
-            let param: libc::sched_param = std::mem::zeroed();
-            libc::sched_setscheduler(tid, libc::SCHED_IDLE, &param);
+    let mut handled: HashSet<libc::pid_t> = HashSet::new();
+    for _ in 0..5 {
+        let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            return;
+        };
+        let mut new = false;
+        for tid in dir
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<libc::pid_t>().ok())
+        {
+            if !handled.insert(tid) {
+                continue;
+            }
+            new = true;
+            // SAFETY: a zeroed sched_param is valid, and priority 0 is the
+            // only one SCHED_IDLE accepts.
+            unsafe {
+                let param: libc::sched_param = std::mem::zeroed();
+                libc::sched_setscheduler(tid, libc::SCHED_IDLE, &param);
+            }
+        }
+        if !new {
+            return;
         }
     }
 }
@@ -231,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_shells_and_own_group_commands() {
+    fn finds_commands_by_their_own_group() {
         let procs = vec![
             (10, p("bash", 1, 10)),
             (11, p("claude", 10, 10)),
@@ -241,6 +252,19 @@ mod tests {
             (15, p("node", 11, 10)),
         ];
         assert_eq!(found(procs, &[10]), [12, 14]);
+    }
+
+    #[test]
+    fn helpers_in_the_agents_group_stay_normal() {
+        // An MCP server started with `npx`.
+        let procs = vec![
+            (10, p("bash", 1, 10)),
+            (11, p("claude", 10, 10)),
+            (12, p("npm", 11, 10)),
+            (13, p("sh", 12, 10)),
+            (14, p("node", 13, 10)),
+        ];
+        assert!(found(procs, &[10]).is_empty());
     }
 
     #[test]
