@@ -41,6 +41,7 @@ mod kanban_view;
 mod keys;
 mod lead;
 mod line_edit;
+mod lowprio;
 mod paths;
 mod phases;
 mod poller;
