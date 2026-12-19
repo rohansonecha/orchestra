@@ -701,9 +701,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
     crate::health::profile("columns", t0);
     let t0 = std::time::Instant::now();
+    // Slow on purpose: each step is a frame sent over the user's link, and
+    // moves the cursor there and back.
     let tick = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_millis() / 200) as u64)
+        .map(|d| (d.as_millis() / 400) as u64)
         .unwrap_or(0);
 
     // The panel's document, read from disk when it changed; a document
