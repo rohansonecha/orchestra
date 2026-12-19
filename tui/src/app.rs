@@ -2520,6 +2520,10 @@ impl App {
             .entry(name.clone())
             .or_default()
             .push((text.clone(), state.clone()));
+        // A new message: the next Esc sends it, however recent the last one.
+        if self.interrupted.as_ref().is_some_and(|(id, _)| id == &sid) {
+            self.interrupted = None;
+        }
         let tx = self.sent_tx.clone();
         let target = self.sessions[idx].clone_for_read();
         std::thread::spawn(move || {
@@ -2854,12 +2858,18 @@ impl App {
         // The chat still shows a queued message though the agent looks idle:
         // one of the two is out of date. Send it once. A queue entry that a
         // killed agent left open would otherwise keep Esc from ever leaving.
-        let cached_queue = self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
-            lines
-                .iter()
-                .any(|l| l.kind == kanban_view::PreviewKind::Queued)
-        });
-        if status == agent_view::Status::Ready && cached_queue && interrupted.is_none() {
+        // Claude Code's queue is in the cached chat, pi's and Codex's in
+        // `activity`.
+        let shown_queue = self
+            .activity
+            .get(&s.name)
+            .is_some_and(|a| !a.queued.is_empty())
+            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
+                lines
+                    .iter()
+                    .any(|l| l.kind == kanban_view::PreviewKind::Queued)
+            });
+        if status == agent_view::Status::Ready && shown_queue && interrupted.is_none() {
             return EscAction::SendQueue;
         }
         let (_, delivered) = self.rhs_pending_texts(idx);
@@ -6955,6 +6965,56 @@ mod tests {
         age_interrupt(&mut app);
         press_esc(&mut app);
         assert_ne!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn esc_sends_a_pi_queue_the_status_missed() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        app.activity.insert(
+            name,
+            Activity {
+                queued: vec!["q".into()],
+                working: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
+    }
+
+    /// Send "more" from the reply box. The session's directory is missing,
+    /// so the resume that a dead agent gets starts nothing.
+    fn send_reply(app: &mut App) {
+        let idx = app.rhs_session().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        app.sessions[idx].worktree_path = dir.path().join("gone").to_string_lossy().into_owned();
+        app.rhs_input = "more".into();
+        app.send_rhs_reply();
+        assert!(app.sending.contains_key(&app.sessions[idx].name));
+    }
+
+    #[test]
+    fn a_new_reply_makes_esc_send_again() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        add_queued_line(&mut app);
+        press_esc(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::Hold);
+        send_reply(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
+    }
+
+    #[test]
+    fn a_new_reply_after_an_old_interrupt_is_sent_when_idle() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        age_interrupt(&mut app);
+        send_reply(&mut app);
+        app.sending.clear();
+        add_queued_line(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
     }
 
     #[test]

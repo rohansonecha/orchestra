@@ -893,7 +893,9 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             "documents — ↑↓ PgUp PgDn scroll · tab / shift+tab next / previous · shift+← chat · esc closes".into()
         }
-    } else if app.focus_task.is_some() && app.selected_menu().is_none() {
+    } else if app.focus_task.is_some()
+        && (app.selected_menu().is_none() || !app.rhs_input.is_empty())
+    {
         let esc = match app.rhs_esc_action() {
             EscAction::SendQueue => "esc interrupts and sends the queued messages",
             EscAction::Interrupt => "esc interrupts the agent",
@@ -903,7 +905,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         format!("focus — enter sends to the {} · {arrows} · tab / shift+tab document · shift+→ documents · PgUp PgDn scroll · {esc}",
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
-        if app.selected_menu().is_some() {
+        if app.selected_menu().is_some() && app.rhs_input.is_empty() {
             if app.doc_shown() {
                 "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g closes the documents".into()
             } else {
