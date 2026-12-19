@@ -16,13 +16,14 @@
     --bg: #faf9f5; --surface: #ffffff; --surface2: #f2f0e8; --border: #e5e2d8;
     --text: #1c1b18; --muted: #6b685f; --dim: #9c988d;
     --accent: #d77757; --blue: #5769f7; --green: #2c7a39; --yellow: #b8821c;
-    --radius: 12px;
+    --red: #d1242f; --radius: 12px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #141413; --surface: #1e1e1c; --surface2: #272724; --border: #33332f;
       --text: #eceae4; --muted: #9e9b92; --dim: #6f6d66;
       --accent: #e08666; --blue: #8fa0ff; --green: #6cc977; --yellow: #eab84b;
+      --red: #f85149;
     }
   }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -180,6 +181,10 @@
   .working-bar .dot { margin-top: 5.5px; }
   .queued-label { color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
   .msg-user.queued { opacity: 0.55; font-style: italic; }
+  .msg-user.failed { border: 1px solid var(--red, #f85149); }
+  .not-delivered { color: var(--red, #f85149); font-size: 13px; margin: -8px 0 6px; word-break: break-word; }
+  .outbox-actions { display: flex; gap: 8px; margin: 0 0 14px; }
+  .outbox-actions button { min-height: 36px; padding: 6px 14px; font-size: 14px; }
   .msg-asst ol { margin: 4px 0 10px; padding-left: 22px; }
   .msg-asst blockquote {
     margin: 6px 0 10px; padding: 4px 10px; border-left: 3px solid var(--accent); color: var(--muted);
@@ -514,6 +519,25 @@ async function openTask(id) {
   await loadMessages(id, true);
 }
 
+// Messages that did not reach the agent yet (the outbox): being sent, not
+// delivered, or held until the agent runs.
+function outboxHtml(rows) {
+  const pinned = (state, label) => {
+    const of = rows.filter(m => m.state === state);
+    return of.length ? `<div class="queued-label">${label}</div>` +
+      of.map(m => `<div class="msg-user queued">${linkDocs(esc(m.text))}</div>`).join('') : '';
+  };
+  const button = (m, act, label) =>
+    `<button type="button" class="mini-btn" data-outbox="${esc(m.id)}" data-act="${act}">${label}</button>`;
+  return pinned('held', 'Waiting for this agent to start') +
+    rows.filter(m => m.state === 'failed').map(m =>
+      `<div class="msg-user failed">${linkDocs(esc(m.text))}</div>` +
+      `<div class="not-delivered">Not delivered: ${esc(m.error)}</div>` +
+      `<div class="outbox-actions">${button(m, 'resend', 'Resend')}${button(m, 'discard', 'Discard')}</div>`
+    ).join('') +
+    pinned('sending', 'Sending…');
+}
+
 async function loadMessages(id, scrollToBottom) {
   const r = await fetch(`api/tasks/${encodeURIComponent(id)}/messages`);
   if (!r.ok) return;
@@ -568,6 +592,7 @@ async function loadMessages(id, scrollToBottom) {
     html += `<div class="queued-label">Queued · taken in at the agent's next step</div>` +
       queued.map(m => `<div class="msg-user queued">${linkDocs(esc(m.text))}</div>`).join('');
   }
+  html += outboxHtml(d.outbox || []);
   const changed = setHtml(sc, html || '<div class="empty">No messages yet.</div>');
   if (nearBottom && (changed || scrollToBottom)) sc.scrollTop = sc.scrollHeight;
 }
@@ -649,27 +674,78 @@ function autoGrow(el) {
   el.addEventListener('input', () => autoGrow(el));
 });
 
+// Resend and Discard on messages that were not delivered.
+document.getElementById('chatScroll').addEventListener('click', async e => {
+  const b = e.target.closest && e.target.closest('[data-outbox]');
+  if (!b) return;
+  const act = b.dataset.act;
+  b.disabled = true;
+  try {
+    const r = await postJson(`api/outbox/${encodeURIComponent(b.dataset.outbox)}/${act}`, {});
+    if (r.ok) toast(act === 'resend' ? 'Sending…' : 'Discarded');
+    else toast((await r.json()).error || 'Failed');
+    if (state.openId) await loadMessages(state.openId, false);
+  } catch (err) {
+    toast('No answer from orchestra. Try again.');
+  } finally {
+    b.disabled = false;
+  }
+});
+
+// POST `body` as JSON; gives up after 15 s, so a lost connection shows.
+async function postJson(url, body) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
+  try {
+    const r = await fetch(url, {
+      method: 'POST', headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(body), signal: ctl.signal
+    });
+    // Read the body under the same limit; callers read it as from `fetch`.
+    const text = await r.text();
+    return { ok: r.ok, status: r.status, json: async () => JSON.parse(text) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Each message has an id, so orchestra takes it once. A text sent again to
+// the same place after a failed request keeps its id; a sent one drops it.
+const unsent = {};
+function messageId(where, text) {
+  const u = unsent[where];
+  if (u && u.text === text) return u.id;
+  const id = window.crypto && crypto.randomUUID ? crypto.randomUUID()
+    : Date.now() + '-' + Math.random().toString(36).slice(2, 12);
+  unsent[where] = { text, id };
+  return id;
+}
+const NO_ANSWER = 'No answer from orchestra. Your text is kept; press send again.';
+
 document.getElementById('ingestForm').onsubmit = async (e) => {
   e.preventDefault();
   const inp = document.getElementById('ingestInput');
   const btn = document.getElementById('ingestBtn');
   const text = inp.value.trim();
   if (!text) return;
+  const label = btn.textContent;
   btn.disabled = true;
+  btn.textContent = 'Sending…';
   toast('Classifying…');
   try {
-    const r = await fetch('api/lead', {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ text, project: state.project })
-    });
+    const r = await postJson('api/lead', { text, project: state.project, msg_id: messageId('lead', text) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed'); return; }
+    delete unsent.lead;
     inp.value = ''; autoGrow(inp);
     state.phase = ORCHESTRATE.id;
     toast(d.message || 'Sent');
     await fetchBoard();
     if (d.id) openTask(d.id);
+  } catch (err) {
+    toast(NO_ANSWER);
   } finally {
+    btn.textContent = label;
     btn.disabled = false;
   }
 };
@@ -681,21 +757,25 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   const btn = document.getElementById('replyBtn');
   const text = inp.value.trim();
   if (!text) return;
+  const to = state.openId;
+  const label = btn.textContent;
   btn.disabled = true;
+  btn.textContent = 'Sending…';
   try {
-    const r = await fetch(`api/tasks/${encodeURIComponent(state.openId)}/reply`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ text })
-    });
+    const r = await postJson(`api/tasks/${encodeURIComponent(to)}/reply`, { text, msg_id: messageId(to, text) });
     if (r.ok) {
+      delete unsent[to];
       inp.value = ''; autoGrow(inp);
-      toast('Sent');
+      toast('Sending…');
       setTimeout(() => loadMessages(state.openId, true), 600);
     } else {
       const d = await r.json();
       toast(d.error || 'Send failed');
     }
+  } catch (err) {
+    toast(NO_ANSWER);
   } finally {
+    btn.textContent = label;
     btn.disabled = false;
   }
 };

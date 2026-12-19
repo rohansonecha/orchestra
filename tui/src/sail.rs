@@ -19,9 +19,10 @@ use crate::commands;
 use crate::config::{self, Config};
 use crate::db::Db;
 use crate::lead;
+use crate::outbox::{self, Told};
 use crate::paths;
 use crate::repo;
-use crate::session::{self, Backend};
+use crate::session::{self, Backend, Session};
 use crate::watch::log;
 
 const PROVIDER: &str = "sail";
@@ -732,10 +733,9 @@ fn can_deliver(alive: bool, pane: PaneState) -> bool {
 }
 
 /// The default project's orchestrator, when it can take a notice.
-fn running_lead(db: &Db) -> Option<String> {
+fn running_lead(db: &Db) -> Option<Session> {
     lead::session(db, "default")
-        .map(|s| s.name)
-        .filter(|name| can_deliver(commands::agent_alive(name), pane_state(name)))
+        .filter(|s| can_deliver(commands::agent_alive(&s.name), pane_state(&s.name)))
 }
 
 /// Whether a `tick` thread is running.
@@ -849,18 +849,18 @@ fn run(now: u64) -> Result<(), String> {
     if state.notice.is_none() {
         return Ok(());
     }
-    let Some(name) = running_lead(&db) else {
+    let Some(lead) = running_lead(&db) else {
         return Ok(());
     };
     let text = state.notice.take().unwrap_or_default();
     // Cleared before sending, so a slow send is never repeated.
     save_state(&files.state, &state)?;
     drop(lock);
-    commands::send_to_session(
-        &name,
-        &format!("[orchestra] Sail model list: {text}. Tell Rohan in one line."),
-    )
-    .map_err(|e| format!("could not tell {name}: {e}"))
+    let text = format!("[orchestra] Sail model list: {text}. Tell Rohan in one line.");
+    match outbox::notify(&db, &lead, &text) {
+        Told::Sent | Told::Held => Ok(()),
+        Told::Failed(e) => Err(format!("could not tell {}: {e}", lead.name)),
+    }
 }
 
 /// What `orchestra models refresh` prints.

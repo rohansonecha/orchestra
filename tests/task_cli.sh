@@ -23,7 +23,7 @@ PASS=0; FAIL=0
 check() { if grep -qF -- "$3" <<<"$2"; then PASS=$((PASS+1)); echo "  PASS: $1"; else FAIL=$((FAIL+1)); echo "  FAIL: $1"; echo "$2" | head -20; fi; }
 K="--task aaaaaaaa"
 DB="$T/.orchestra/orchestra.db"
-check "list shows migrated task" "$("$BIN" task list)" "aaaaaaaa  plan"
+check "list shows migrated task" "$("$BIN" task list)" "aaaaaaaa-1111  plan"
 check "schema is v4" "$(sqlite3 "$DB" 'PRAGMA user_version')" "4"
 check "backup written" "$(ls "$T/.orchestra")" "orchestra.db.v1-backup"
 check "session log backfilled" "$(sqlite3 "$DB" 'select role from session_log')" "orchestrator"

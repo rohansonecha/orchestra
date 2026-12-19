@@ -814,7 +814,10 @@ fn accept_summary(name: &str, sess: &Session, state: &AtomicU8) -> Result<bool, 
 /// `tmux send-keys` to `name`'s pane; false when tmux refused.
 fn press(name: &str, keys: &[&str]) -> bool {
     let target = pane_target(name);
-    let mut args = vec!["send-keys", "-t", &target];
+    // A pane left scrolled up, or showing tmux's own messages, is in a tmux
+    // mode that swallows typed text: leave it first, in the same call.
+    let mut args = vec!["if-shell", "-F", "-t", &target, "#{pane_in_mode}"];
+    args.extend(["send-keys -X cancel", ";", "send-keys", "-t", &target]);
     args.extend(keys);
     crate::tmux::cmd(args)
         .stdout(Stdio::null())

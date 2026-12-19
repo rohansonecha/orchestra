@@ -97,6 +97,8 @@ Every project has a card in Orchestrate, even before its orchestrator starts. Su
 - Wrong project: tell that orchestrator "this is for gpu-manager"; it acts on it in gpu-manager itself (`orchestra spawn --project gpu-manager …`, or `orchestra project tell <task>` for an existing task).
 - Talking to one task is unchanged: click its card and type in the reply box on the right.
 - On the phone page, the composer does the same; its `Task` toggle starts a task directly.
+- A message from the phone stays in the chat, as `Sending…`, until the agent has it. One that did not get through stays there in red as `Not delivered: <reason>`, on the phone and in the board's chat.
+- **Resend** sends it again and **Discard** drops it; on the board, ↑ in the reply box takes it back for editing. A reason that says to check the chat first means the agent may have it already.
 
 #### Project orchestrator vs task orchestrator
 

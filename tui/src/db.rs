@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 
 use crate::classify::IngestKind;
 use crate::docwatch::{Wait, WaitState};
+use crate::outbox::OutRow;
 use crate::paths;
 use crate::phases::{target_spec, Phase, Phases};
 use crate::session;
@@ -42,6 +43,36 @@ CREATE TABLE IF NOT EXISTS phases (
 /// Version 4: each project's orchestrator ("lead") session and the repo it
 /// starts in.
 const LEADS_TABLE: &str = "CREATE TABLE IF NOT EXISTS project_leads (project TEXT PRIMARY KEY, session_id TEXT NOT NULL, repo TEXT NOT NULL, created_at INTEGER NOT NULL);";
+
+/// Messages on their way to an agent, or not delivered (outbox.rs).
+const OUTBOX_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS outbox (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+    kind TEXT NOT NULL,   -- reply | notice
+    text TEXT NOT NULL,
+    state TEXT NOT NULL,  -- sending | failed | held
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL, tried_at INTEGER NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0
+);
+";
+
+const OUTBOX_COLUMNS: &str =
+    "id, session_id, kind, text, state, error, created_at, tried_at, tries";
+
+fn out_from_row(r: &rusqlite::Row) -> rusqlite::Result<OutRow> {
+    Ok(OutRow {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        kind: r.get(2)?,
+        text: r.get(3)?,
+        state: r.get(4)?,
+        error: r.get(5)?,
+        created_at: r.get::<_, i64>(6)? as u64,
+        tried_at: r.get::<_, i64>(7)? as u64,
+        tries: r.get::<_, i64>(8)? as u64,
+    })
+}
 
 /// Version 2 task tables. Every statement is idempotent.
 const V2_TABLES: &str = "
@@ -524,8 +555,126 @@ impl Db {
         }
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
         self.conn.execute_batch(LEADS_TABLE)?;
+        self.conn.execute_batch(OUTBOX_TABLE)?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
+        Ok(())
+    }
+
+    /// Add a message. False when its id is known already (nothing changed).
+    pub fn outbox_add(&self, r: &OutRow) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO outbox ({OUTBOX_COLUMNS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+            ),
+            params![
+                r.id,
+                r.session_id,
+                r.kind,
+                r.text,
+                r.state,
+                r.error,
+                r.created_at as i64,
+                r.tried_at as i64,
+                r.tries as i64
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Move a message from state `from` to `to`; true when this call did it.
+    pub fn outbox_claim(&self, id: &str, from: &str, to: &str, now: u64) -> bool {
+        self.conn
+            .execute(
+                "UPDATE outbox SET state = ?3, tried_at = ?4 WHERE id = ?1 AND state = ?2",
+                params![id, from, to, now as i64],
+            )
+            .is_ok_and(|n| n > 0)
+    }
+
+    pub fn outbox_fail(&self, id: &str, error: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'failed', error = ?2 WHERE id = ?1",
+            params![id, error],
+        )?;
+        Ok(())
+    }
+
+    /// Hold a notice that could not be typed, for another try; `failed` at
+    /// the third.
+    pub fn outbox_hold_again(&self, id: &str, error: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET tries = tries + 1, error = ?2,
+                 state = CASE WHEN tries + 1 >= 3 THEN 'failed' ELSE 'held' END
+             WHERE id = ?1",
+            params![id, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_remove(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Remove a message nobody is sending; true when it was there.
+    pub fn outbox_discard(&self, id: &str) -> bool {
+        self.conn
+            .execute(
+                "DELETE FROM outbox WHERE id = ?1 AND state IN ('failed', 'held')",
+                params![id],
+            )
+            .is_ok_and(|n| n > 0)
+    }
+
+    pub fn outbox_remove_session(&self, session_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn outbox_row(&self, id: &str) -> Option<OutRow> {
+        self.conn
+            .query_row(
+                &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1"),
+                params![id],
+                out_from_row,
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    /// Every message in the outbox, oldest first.
+    pub fn outbox_rows(&self) -> Vec<OutRow> {
+        let read = || -> rusqlite::Result<Vec<OutRow>> {
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT {OUTBOX_COLUMNS} FROM outbox ORDER BY created_at, rowid"
+            ))?;
+            let rows = stmt.query_map([], out_from_row)?;
+            collect_rows(rows)
+        };
+        read().unwrap_or_default()
+    }
+
+    /// Whether a message to this session is being sent or held for it.
+    pub fn outbox_waits(&self, session_id: &str) -> bool {
+        self.outbox_rows()
+            .iter()
+            .any(|r| r.session_id == session_id && r.state != crate::outbox::FAILED)
+    }
+
+    /// Fail every phone reply left in `sending` by a server that exited.
+    pub fn outbox_fail_sending(&self, error: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE outbox SET state = 'failed', error = ?1
+             WHERE state = 'sending' AND kind = 'reply'",
+            params![error],
+        )?;
         Ok(())
     }
 
@@ -600,25 +749,19 @@ impl Db {
             .flatten()
     }
 
-    /// The task with this id, else the only task whose id starts with `key`
-    /// when `key` has at least 8 characters.
-    pub fn find_task(&self, key: &str) -> Option<TaskRecord> {
-        if let Some(t) = self.task(key) {
-            return Some(t);
-        }
-        if key.len() < 8 {
-            return None;
+    /// Every task whose id starts with `prefix`, oldest first; none when
+    /// `prefix` has fewer than 8 characters.
+    pub fn find_tasks(&self, prefix: &str) -> Vec<TaskRecord> {
+        if prefix.len() < 8 {
+            return Vec::new();
         }
         let mut matches: Vec<TaskRecord> = self
             .load_tasks()
             .into_values()
-            .filter(|t| t.id.starts_with(key))
+            .filter(|t| t.id.starts_with(prefix))
             .collect();
-        if matches.len() == 1 {
-            matches.pop()
-        } else {
-            None
-        }
+        matches.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        matches
     }
 
     /// Every session's task and role, keyed by session id.
@@ -1529,6 +1672,40 @@ mod tests {
     }
 
     #[test]
+    fn outbox_round_trip() {
+        use crate::outbox::{FAILED, HELD, NOTICE, REPLY, SENDING};
+        let db = Db::open_in_memory().unwrap();
+        let row = OutRow::new("m1".into(), "s1", REPLY, "hello", SENDING);
+        assert!(db.outbox_add(&row).unwrap());
+        let again = OutRow::new("m1".into(), "s1", REPLY, "other", SENDING);
+        assert!(!db.outbox_add(&again).unwrap(), "the id is known");
+        assert_eq!(db.outbox_rows(), [row]);
+        assert!(db.outbox_waits("s1") && !db.outbox_waits("s2"));
+        assert!(!db.outbox_discard("m1"), "being sent");
+
+        db.outbox_fail("m1", "no pane").unwrap();
+        assert!(!db.outbox_waits("s1"));
+        assert_eq!(db.outbox_row("m1").unwrap().error, "no pane");
+        assert!(db.outbox_claim("m1", FAILED, SENDING, 5));
+        assert!(!db.outbox_claim("m1", FAILED, SENDING, 6), "won once");
+        assert_eq!(db.outbox_row("m1").unwrap().tried_at, 5);
+        db.outbox_fail_sending("restarted").unwrap();
+        assert_eq!(db.outbox_row("m1").unwrap().state, FAILED);
+        assert!(db.outbox_discard("m1") && !db.outbox_discard("m1"));
+
+        let notice = OutRow::new("n1".into(), "s1", NOTICE, "moved", HELD);
+        assert!(db.outbox_add(&notice).unwrap());
+        for want in [HELD, HELD, FAILED] {
+            db.outbox_hold_again("n1", "busy").unwrap();
+            assert_eq!(db.outbox_row("n1").unwrap().state, want);
+        }
+        db.outbox_remove("n1").unwrap();
+        assert!(db.outbox_add(&notice).unwrap());
+        db.outbox_remove_session("s1").unwrap();
+        assert!(db.outbox_rows().is_empty());
+    }
+
+    #[test]
     fn doc_waits_round_trip() {
         let db = Db::open_in_memory().unwrap();
         assert!(db.doc_wait("t1", "review").is_none());
@@ -1976,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn find_task_by_prefix() {
+    fn find_tasks_by_prefix() {
         let mut db = Db::open_in_memory().unwrap();
         let a = db
             .create_task("a", "default", IngestKind::Feature, "plan", None)
@@ -1986,7 +2163,7 @@ mod tests {
             .create_task("b", "default", IngestKind::Feature, "plan", None)
             .unwrap()
             .id;
-        assert_eq!(db.find_task(&a).unwrap().id, a);
+        assert_eq!(db.find_tasks(&a)[0].id, a);
         // UUID v7 ids made in the same millisecond share their first 8
         // characters, so use the distinct tail of each id's prefix.
         let prefix = |id: &str, other: &str| {
@@ -1997,8 +2174,9 @@ mod tests {
                 .count();
             id[..(n + 1).max(8)].to_string()
         };
-        assert_eq!(db.find_task(&prefix(&b, &a)).unwrap().id, b);
-        assert!(db.find_task("abc").is_none());
+        let found = db.find_tasks(&prefix(&b, &a));
+        assert_eq!((found.len(), &found[0].id), (1, &b));
+        assert!(db.find_tasks("abc").is_empty());
     }
 
     #[test]

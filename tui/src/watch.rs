@@ -22,6 +22,7 @@ use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
 use crate::history;
 use crate::lead;
+use crate::outbox::{self, Told};
 use crate::paths;
 use crate::session::{self, Session};
 use crate::spawn;
@@ -111,6 +112,7 @@ pub fn run() -> anyhow::Result<()> {
             Ok(true) => {
                 refused = 0;
                 tick(&db, now);
+                crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
             }
             Ok(false) => {
@@ -373,10 +375,9 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
         }
         // Cleared before sending, so a slow send is never repeated.
         lead::clear_reply_owed(&t.id);
-        let Some(lead_s) = lead::session(db, &t.project).filter(|s| commands::agent_alive(&s.name))
-        else {
+        let Some(lead_s) = lead::session(db, &t.project) else {
             log(&format!(
-                "{short} owed reply: {} orchestrator not running",
+                "{short} owed reply: {} has no orchestrator",
                 t.project
             ));
             continue;
@@ -395,11 +396,13 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
             last.as_ref().map(|(s, at)| (s.as_str(), *at)),
         );
         log(&format!("{short} owed reply forwarded to {}", lead_s.name));
-        std::thread::spawn(move || {
-            if let Err(e) = commands::send_to_session(&lead_s.name, &text) {
-                log(&format!("owed reply to {}: {e}", lead_s.name));
-            }
-        });
+        std::thread::spawn(
+            move || match outbox::notify(&Db::open_default(), &lead_s, &text) {
+                Told::Sent => {}
+                Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
+                Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
+            },
+        );
     }
 }
 

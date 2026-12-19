@@ -51,6 +51,9 @@ pub(crate) fn green() -> Color {
 pub(crate) fn yellow() -> Color {
     pick(Color::Indexed(220), Color::Rgb(150, 108, 30))
 }
+pub(crate) fn red() -> Color {
+    pick(Color::Indexed(203), Color::Rgb(209, 36, 47))
+}
 /// Dialog titles (Claude Code's pickers use light blue on dark, its
 /// permission blue on light).
 pub(crate) fn title_color() -> Color {

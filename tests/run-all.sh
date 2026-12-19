@@ -33,6 +33,10 @@ echo "--- orchestra task CLI ---"
 (cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
 echo ""
 
+echo "--- Message delivery (about 8 minutes) ---"
+bash "$SCRIPT_DIR/delivery.sh"
+echo ""
+
 echo "--- Sail model sync ---"
 bash "$SCRIPT_DIR/sail_models.sh"
 echo ""

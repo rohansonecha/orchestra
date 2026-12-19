@@ -1618,7 +1618,7 @@ pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now:
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 /// False, with nothing changed, when orchestra stops it on its own (Idle,
-/// Finished) while a message is on its way to it.
+/// Finished) while a message is on its way to it or held for it.
 pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     let _lock = if reason == StopReason::Command {
         None
@@ -1628,6 +1628,9 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
             None => return false,
         }
     };
+    if reason != StopReason::Command && crate::db::Db::open_default().outbox_waits(&sess.id) {
+        return false;
+    }
     let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())

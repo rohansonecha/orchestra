@@ -22,6 +22,7 @@ use crate::db::{Db, Member, TaskRecord};
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
 use crate::keys::attach_to_session;
+use crate::outbox::{self, OutRow};
 use crate::paths;
 use crate::phases::{self, Phases, ORCHESTRATE_KEY};
 use crate::rename;
@@ -73,6 +74,11 @@ pub(crate) struct PulledQueue {
     pub(crate) session: String,
     pub(crate) sid: String,
     pub(crate) result: commands::Pulled,
+}
+
+/// A reply from the phone that was not delivered: Up takes it back.
+fn failed_reply(r: &OutRow) -> bool {
+    r.kind == outbox::REPLY && r.state == outbox::FAILED
 }
 
 /// `text` on one line, runs of whitespace made single spaces.
@@ -444,6 +450,8 @@ pub(crate) struct App {
     pub(crate) docs_watched: Option<Instant>,
     /// Stuck documents by task id: (doc key, role), from db doc_waits.
     pub(crate) stuck: HashMap<String, Vec<(String, Role)>>,
+    /// Messages that did not reach their agent yet, by session id.
+    pub(crate) outbox: HashMap<String, Vec<OutRow>>,
     /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
@@ -623,6 +631,7 @@ impl App {
             tidied: None,
             docs_watched: None,
             stuck: HashMap::new(),
+            outbox: HashMap::new(),
             cleaning: None,
             classify_tx,
             classify_rx,
@@ -1617,9 +1626,7 @@ impl App {
             Ok((msg, notice)) => {
                 self.status_message = msg;
                 if let Some(n) = notice {
-                    std::thread::spawn(move || {
-                        crate::task::send_notice(&n);
-                    });
+                    crate::outbox::notify_on_thread(n);
                 }
                 self.reload_tasks();
             }
@@ -1736,9 +1743,7 @@ impl App {
         self.reload_tasks();
         self.sync_external_state(&session::tmux_sessions());
         for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
-            std::thread::spawn(move || {
-                task::send_notice(&n);
-            });
+            crate::outbox::notify_on_thread(n);
         }
         // A move made here always follows, even with text in the prompt bar.
         self.select_on_board(idx);
@@ -1929,12 +1934,7 @@ impl App {
         let selected = sel
             .and_then(|i| self.sessions.get(i))
             .map(|s| match self.task_of(s) {
-                Some(t) => format!(
-                    "{} · task {} · {}",
-                    s.name,
-                    t.id.chars().take(8).collect::<String>(),
-                    t.phase
-                ),
+                Some(t) => format!("{} · task {} · {}", s.name, task::short_id(&t.id), t.phase),
                 None => s.name.clone(),
             });
         let sessions = self
@@ -2573,8 +2573,9 @@ impl App {
     }
 
     /// Whether the agent the chat shows has messages queued for it that Up
-    /// can take back: undelivered replies, pi/Codex's on-screen queue, or
-    /// Claude Code's transcript queue (as cached for the chat).
+    /// can take back: undelivered replies (typed here, or failed from the
+    /// phone), pi/Codex's on-screen queue, or Claude Code's transcript queue
+    /// (as cached for the chat).
     pub(crate) fn rhs_has_queued(&self) -> bool {
         let Some(idx) = self.rhs_session() else {
             return false;
@@ -2594,6 +2595,10 @@ impl App {
                     .iter()
                     .any(|l| l.kind == kanban_view::PreviewKind::Queued)
             })
+            || self
+                .outbox
+                .get(&s.id)
+                .is_some_and(|rows| rows.iter().any(failed_reply))
     }
 
     /// The chat's lines for session `idx`: the cached thread, then the
@@ -2625,6 +2630,20 @@ impl App {
                     text: t,
                 });
             }
+        }
+        let rows = self.outbox.get(&self.sessions[idx].id);
+        for row in rows.into_iter().flatten() {
+            lines.push(if row.state == outbox::FAILED {
+                PreviewLine {
+                    kind: kanban_view::PreviewKind::Undelivered,
+                    text: format!("Not delivered: {} · {}", row.error, row.text),
+                }
+            } else {
+                PreviewLine {
+                    kind: kanban_view::PreviewKind::Queued,
+                    text: row.text.clone(),
+                }
+            });
         }
         lines
     }
@@ -2698,6 +2717,16 @@ impl App {
         let sid = self.sessions[idx].id.clone();
         let backend = self.sessions[idx].backend;
         let mut taken: Vec<String> = Vec::new();
+        if let Some(rows) = self.outbox.get_mut(&sid) {
+            // Only rows still there: the phone may have sent one again.
+            rows.retain(|r| {
+                let take = failed_reply(r) && self.db.outbox_discard(&r.id);
+                if take {
+                    taken.push(r.text.clone());
+                }
+                !take
+            });
+        }
         if let Some(list) = self.sending.get_mut(&name) {
             list.retain(|(text, state)| {
                 if commands::claim_send(state, commands::SEND_CANCELLED) {
@@ -3307,6 +3336,7 @@ impl App {
         if let Some(stuck) = scan.stuck {
             self.stuck = stuck;
         }
+        self.outbox = scan.outbox;
         for (path, m, sum) in scan.summaries {
             self.summaries.insert(path, (m, sum));
         }
@@ -5061,6 +5091,7 @@ impl App {
                 }
                 None => {}
             }
+            let _ = self.db.outbox_remove_session(&s.id);
             self.preview_cache.remove(&s.id);
             self.preview_stale.remove(&s.id);
         }
@@ -6195,6 +6226,7 @@ mod tests {
             needs_rohan: HashSet::new(),
             waited_on: HashSet::new(),
             stuck: None,
+            outbox: HashMap::new(),
             summaries: Vec::new(),
         };
         tx.send(crate::poller::Reply::Activity(Box::new(scan)))
@@ -6234,6 +6266,7 @@ mod tests {
             needs_rohan: HashSet::new(),
             waited_on: HashSet::new(),
             stuck: None,
+            outbox: HashMap::new(),
             summaries: Vec::new(),
         }
     }
@@ -6302,6 +6335,7 @@ mod tests {
             needs_rohan: HashSet::new(),
             waited_on: HashSet::new(),
             stuck: None,
+            outbox: HashMap::new(),
             summaries: Vec::new(),
         };
         tx.send(crate::poller::Reply::Activity(Box::new(scan)))
@@ -7428,6 +7462,55 @@ mod tests {
             .map(|l| l.text)
             .collect();
         assert_eq!(texts, vec!["earlier question"]);
+    }
+
+    #[test]
+    fn failed_phone_reply_shows_and_up_takes_it_back() {
+        use kanban_view::PreviewKind;
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let row = |id: &str, kind: &str, state: &str, text: &str| {
+            let mut r = OutRow::new(id.into(), &sid, kind, text, state);
+            if state == outbox::FAILED {
+                r.error = "no input box".into();
+            }
+            app.db.outbox_add(&r).unwrap();
+            r
+        };
+        let rows = vec![
+            row("r1", outbox::REPLY, outbox::FAILED, "from the phone"),
+            row("r2", outbox::REPLY, outbox::SENDING, "on its way"),
+            row("n1", outbox::NOTICE, outbox::FAILED, "a notice"),
+        ];
+        app.outbox.insert(sid.clone(), rows);
+        let lines = app.rhs_chat_lines(idx);
+        let last: Vec<(PreviewKind, &str)> = lines[lines.len() - 3..]
+            .iter()
+            .map(|l| (l.kind, l.text.as_str()))
+            .collect();
+        assert_eq!(
+            last,
+            [
+                (
+                    PreviewKind::Undelivered,
+                    "Not delivered: no input box · from the phone"
+                ),
+                (PreviewKind::Queued, "on its way"),
+                (
+                    PreviewKind::Undelivered,
+                    "Not delivered: no input box · a notice"
+                ),
+            ]
+        );
+        assert!(app.rhs_has_queued());
+        app.pull_back_queued();
+        assert_eq!(app.rhs_input, "from the phone");
+        assert!(app.db.outbox_row("r1").is_none());
+        assert_eq!(app.outbox[&sid].len(), 2);
+        assert!(!app.rhs_has_queued());
+        assert!(app.status_message.starts_with("Took back"));
     }
 
     #[test]

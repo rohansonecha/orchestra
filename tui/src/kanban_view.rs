@@ -12,7 +12,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
 use crate::agent_view::{
-    accent, bright, dim, fit, grey, render_overlay, rule, selected_bg, text, title_color,
+    accent, bright, dim, fit, grey, red, render_overlay, rule, selected_bg, text, title_color,
     wrap_prompt, yellow, Overlay, Status,
 };
 
@@ -82,6 +82,8 @@ pub enum PreviewKind {
     /// Sent to a busy agent and not taken in yet; drawn at the bottom,
     /// below the working line, until it shows up in the thread.
     Queued,
+    /// Not delivered, with the reason; drawn like `Queued`, in red.
+    Undelivered,
     /// What the agent is doing in its current turn ("Running: ls · 3
     /// steps"); never drawn in the thread, only as the working line.
     Activity,
@@ -1137,7 +1139,7 @@ fn render_rhs(
             .lines
             .iter()
             .filter(|l| !matches!(l.kind, PreviewKind::Activity | PreviewKind::Background))
-            .partition(|l| l.kind == PreviewKind::Queued);
+            .partition(|l| matches!(l.kind, PreviewKind::Queued | PreviewKind::Undelivered));
         // The lines after the conversation: status, menu, queued messages.
         let mut rendered: Vec<Line<'static>> = Vec::new();
         if matches!(prev.status, Status::Working | Status::Starting) {
@@ -1286,10 +1288,12 @@ fn render_rhs(
         if !queued.is_empty() {
             rendered.push(Line::raw(""));
             rendered.extend(render_conversation_lines(&queued, inner_w));
-            rendered.push(Line::from(Span::styled(
-                " ⎿ Queued · ↑ to edit · esc to send now",
-                Style::default().fg(dim()),
-            )));
+            if queued.iter().any(|l| l.kind == PreviewKind::Queued) {
+                rendered.push(Line::from(Span::styled(
+                    " ⎿ Queued · ↑ to edit · esc to send now",
+                    Style::default().fg(dim()),
+                )));
+            }
         }
         // Lay out only the turns that can be on screen: the newest ones,
         // back to the scroll position (a long transcript is thousands of
@@ -1544,7 +1548,12 @@ fn render_conversation_item(pl: &PreviewLine, inner_w: usize, out: &mut Vec<Line
                 out.push(Line::raw(""));
             }
             PreviewKind::Activity | PreviewKind::Background => {}
-            PreviewKind::Queued => {
+            PreviewKind::Queued | PreviewKind::Undelivered => {
+                let color = if pl.kind == PreviewKind::Undelivered {
+                    red()
+                } else {
+                    grey()
+                };
                 let mut first = true;
                 for chunk in wrap_text(&pl.text, inner_w.saturating_sub(2).max(1)) {
                     let lead = if first { "❯ " } else { "  " };
@@ -1553,7 +1562,7 @@ fn render_conversation_item(pl: &PreviewLine, inner_w: usize, out: &mut Vec<Line
                         Span::styled(format!(" {lead}"), Style::default().fg(dim())),
                         Span::styled(
                             chunk,
-                            Style::default().fg(grey()).add_modifier(Modifier::ITALIC),
+                            Style::default().fg(color).add_modifier(Modifier::ITALIC),
                         ),
                     ]));
                 }
