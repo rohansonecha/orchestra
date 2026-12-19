@@ -1607,9 +1607,27 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
 }
 
+/// Whether a session unused for `last_used_secs` (as this window saw it) may
+/// be stopped as idle at `now`: its tmux session must be that old too, since
+/// another window or the phone may have resumed it meanwhile. An unknown
+/// creation time keeps it running.
+pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now: u64) -> bool {
+    last_used_secs >= after && created.is_some_and(|c| now.saturating_sub(c) >= after)
+}
+
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
-pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
+/// False, with nothing changed, when orchestra stops it on its own (Idle,
+/// Finished) while a message is on its way to it.
+pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
+    let _lock = if reason == StopReason::Command {
+        None
+    } else {
+        match crate::commands::try_stop_lock(&sess.name) {
+            Some(lock) => Some(lock),
+            None => return false,
+        }
+    };
     let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1624,6 +1642,7 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
     append_stop_log(&paths::state_dir().join("logs"), &sess.name, &stop);
     sess.stopped = Some(stop);
     save_session(sess);
+    true
 }
 
 /// Start a stopped session's agent again on its own transcript (pi
@@ -1763,6 +1782,16 @@ mod tests {
         assert!(v.as_object_mut().unwrap().remove("stopped").is_some());
         let back: Session = serde_json::from_value(v).unwrap();
         assert_eq!(back.stopped, None);
+    }
+
+    #[test]
+    fn idle_clock_restarts_with_the_session() {
+        let (now, after) = (10_000, 1800);
+        // Unused here for an hour, but resumed elsewhere 10 s ago.
+        assert!(!idle_stop_due(Some(now - 10), 3600, after, now));
+        assert!(idle_stop_due(Some(now - 3600), 3600, after, now));
+        assert!(!idle_stop_due(Some(now - 3600), 60, after, now));
+        assert!(!idle_stop_due(None, 3600, after, now));
     }
 
     #[test]

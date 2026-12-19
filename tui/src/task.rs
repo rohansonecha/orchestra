@@ -547,13 +547,15 @@ pub fn start_worker(
             if model.is_some() {
                 println!("--model ignored: reusing {}", s.name);
             }
+            let message = worker_message(role, &brief);
             if commands::agent_alive(&s.name) {
-                commands::send_to_session(&s.name, &worker_message(role, &brief))?;
+                commands::send_to_session(&s.name, &message)?;
                 return Ok(Started::Sent(s));
             }
-            match session::resume(&mut s) {
+            match commands::resume_ready(&mut s) {
                 Ok(()) => {
-                    commands::send_to_session(&s.name, &worker_message(role, &brief))?;
+                    let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
+                    commands::resume_and_send(&mut s, &message, &state)?;
                     return Ok(Started::Resumed(s));
                 }
                 Err(e) => print!("could not resume {} ({e}); ", s.name),

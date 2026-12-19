@@ -334,7 +334,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 if let Some(text) = a.get(1) {
                     let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
-                    if let Err(e) = commands::send_to_session_as(&s, text, &state) {
+                    if let Err(e) = commands::resume_and_send(&mut s, text, &state) {
                         eprintln!("{e}");
                         std::process::exit(1);
                     }

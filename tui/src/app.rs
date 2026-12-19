@@ -62,7 +62,10 @@ pub(crate) struct SentReply {
     /// more. Counted at send, since by delivery the thread may already
     /// hold the reply.
     pub(crate) before: usize,
-    pub(crate) result: Result<(), String>,
+    pub(crate) result: Result<(), commands::SendError>,
+    /// What was typed when orchestra sent `text` in its place (`/simplify`):
+    /// this goes back into the reply box when the send fails.
+    pub(crate) typed: Option<String>,
 }
 
 /// Queued messages taken back from an agent (see `App::pull_back_queued`).
@@ -2480,22 +2483,28 @@ impl App {
             self.status_message = "No task selected".into();
             return;
         };
-        if matches!(
-            self.sessions[idx].state,
-            SessionState::Completed | SessionState::Failed
-        ) || !commands::agent_alive(&self.sessions[idx].name)
-        {
-            let _ = self.resume_session(idx);
-        }
-        let name = self.sessions[idx].name.clone();
-        let title = self.sessions[idx].display_title();
-        let sid = self.sessions[idx].id.clone();
         self.rhs_input.clear();
         self.rhs_cursor = 0;
         self.preview_scroll = 0;
+        let title = self.sessions[idx].display_title();
+        self.status_message = format!("Sending reply to '{title}'…");
+        self.send_on_thread(idx, text, None);
+    }
+
+    /// Send `text` to session `idx` from a thread, resuming it first when it
+    /// is stopped; `poll_sent` settles it. `typed`: see `SentReply`.
+    fn send_on_thread(&mut self, idx: usize, text: String, typed: Option<String>) {
+        let mut target = self.sessions[idx].clone_for_read();
+        if !commands::agent_alive(&target.name) {
+            // The thread resumes it; until then the board says "Starting…".
+            self.sessions[idx].state = SessionState::Initializing;
+            self.sessions[idx].stopped = None;
+        }
+        let name = target.name.clone();
+        let title = target.display_title();
+        let sid = target.id.clone();
         self.mark_preview_stale(&sid);
         self.activity_scanned = None;
-        self.status_message = format!("Sending reply to '{title}'…");
         let before = self.user_copies(&sid, &text);
         let state = Arc::new(AtomicU8::new(commands::SEND_PENDING));
         self.sending
@@ -2503,9 +2512,8 @@ impl App {
             .or_default()
             .push((text.clone(), state.clone()));
         let tx = self.sent_tx.clone();
-        let target = self.sessions[idx].clone_for_read();
         std::thread::spawn(move || {
-            let result = commands::send_to_session_as(&target, &text, &state);
+            let result = commands::resume_and_send(&mut target, &text, &state);
             let _ = tx.send(SentReply {
                 session: name,
                 sid,
@@ -2513,6 +2521,7 @@ impl App {
                 text,
                 before,
                 result,
+                typed,
             });
         });
     }
@@ -2878,19 +2887,22 @@ impl App {
     }
 
     /// Put `text` back in session `sid`'s reply box (the open box when it
-    /// owns it, else its parked draft) unless that box already has text.
+    /// owns it, else its parked draft), in front of what that box holds.
     pub(crate) fn restore_rhs_text(&mut self, sid: String, text: String) {
-        if self.rhs_owner.as_deref() == Some(sid.as_str()) {
-            if self.rhs_input.is_empty() {
-                self.rhs_cursor = text.chars().count();
-                self.rhs_input = text;
+        let join = |old: &str| {
+            if old.trim().is_empty() {
+                text.clone()
+            } else {
+                format!("{text} {}", old.trim_start())
             }
+        };
+        if self.rhs_owner.as_deref() == Some(sid.as_str()) {
+            self.rhs_input = join(&self.rhs_input);
+            self.rhs_cursor = self.rhs_input.chars().count();
         } else {
             let d = self.rhs_drafts.entry(sid).or_default();
-            if d.0.is_empty() {
-                d.1 = text.chars().count();
-                d.0 = text;
-            }
+            d.0 = join(&d.0);
+            d.1 = d.0.chars().count();
         }
     }
 
@@ -2903,8 +2915,7 @@ impl App {
         });
         while let Ok(done) = self.sent_rx.try_recv() {
             // Taken back by Up: already out of `sending` and in the reply box.
-            if done.result.as_ref().err().map(String::as_str) == Some(commands::SEND_CANCELLED_ERR)
-            {
+            if matches!(done.result, Err(commands::SendError::Cancelled)) {
                 self.mark_preview_stale(&done.sid);
                 self.activity_scanned = None;
                 continue;
@@ -2925,14 +2936,17 @@ impl App {
                         .entry(done.session.clone())
                         .or_default()
                         .push((done.text.clone(), Instant::now(), done.before));
-                    self.status_message = format!("Sent reply to '{}'", done.title);
+                    self.status_message = match &done.typed {
+                        Some(t) => format!("Sent {t} to '{}'", done.title),
+                        None => format!("Sent reply to '{}'", done.title),
+                    };
                 }
                 Err(e) => {
                     self.status_message = format!(
                         "Reply to '{}' not delivered: {e} — it is back in the reply box",
                         done.title
                     );
-                    self.restore_rhs_text(done.sid, done.text);
+                    self.restore_rhs_text(done.sid, done.typed.unwrap_or(done.text));
                 }
             }
         }
@@ -3356,13 +3370,19 @@ impl App {
             let waiting = s.state == PaneState::Waiting;
             // Background shells and monitors keep a session from being
             // suspended as idle; suspending would kill them.
-            if working
+            // A session stopped since the scan started gets no new clock: the
+            // old one would count against it once it is resumed.
+            let stopped = self.sessions.iter().any(|x| {
+                x.name == s.name
+                    && matches!(x.state, SessionState::Completed | SessionState::Failed)
+            });
+            let in_use = working
                 || s.background.is_some()
                 || s.looping
                 || s.attached
                 || self.switching.contains_key(&s.name)
-                || !self.last_used.contains_key(&s.name)
-            {
+                || !self.last_used.contains_key(&s.name);
+            if in_use && !stopped {
                 self.last_used.insert(s.name.clone(), Instant::now());
             }
             let last_active = s
@@ -3384,6 +3404,8 @@ impl App {
                 },
             );
         }
+        self.last_used
+            .retain(|name, _| scan.live.contains_key(name));
         if rhs_name.is_none()
             || self
                 .pane_reply
@@ -3573,13 +3595,9 @@ impl App {
                 let Some(i) = need(self) else { return false };
                 let s = &self.sessions[i];
                 let text = commands::session_prompt(s.backend, name, args);
-                match commands::send_to_session(&s.name, &text) {
-                    Ok(()) => self.status_message = format!("Sent /{name} to {}", s.name),
-                    Err(e) => {
-                        self.status_message = e;
-                        return false;
-                    }
-                }
+                let typed = format!("/{name} {args}").trim_end().to_string();
+                self.status_message = format!("Sending {typed} to {}…", s.name);
+                self.send_on_thread(i, text, Some(typed));
             }
             "loop" => {
                 let Some(i) = need(self) else { return false };
@@ -3805,8 +3823,12 @@ impl App {
                 if commands::loop_running(&self.sessions[i].name) {
                     commands::stop_loop(&self.sessions[i].name);
                 }
-                let msg = self.suspend_session(i, session::StopReason::Command);
-                self.status_message = format!("{msg} — its conversation is kept; Enter resumes it");
+                let idle = self.idle_secs(i) / 60;
+                self.suspend_session(i, session::StopReason::Command, idle);
+                self.status_message = format!(
+                    "Suspended {} — its conversation is kept; Enter resumes it",
+                    self.sessions[i].display_title()
+                );
             }
             _ => return false,
         }
@@ -4181,11 +4203,21 @@ impl App {
             })
             .collect();
         for i in idle {
-            let msg = self.suspend_session(i, session::StopReason::Idle);
-            self.status_message = format!(
-                "{msg} after {} — Enter resumes it",
-                session::idle_minutes_text(after.as_secs() / 60)
-            );
+            let used = self.idle_secs(i);
+            // Read fresh: another window, the phone or the watcher may have
+            // resumed it since the last scan.
+            let created = session::tmux_session_created(&self.sessions[i].name);
+            if !session::idle_stop_due(created, used, after.as_secs(), now) {
+                continue;
+            }
+            let age = created.map_or(used, |c| now.saturating_sub(c));
+            if self.suspend_session(i, session::StopReason::Idle, used.min(age) / 60) {
+                self.status_message = format!(
+                    "Suspended {} after {} — Enter resumes it",
+                    self.sessions[i].display_title(),
+                    session::idle_minutes_text(after.as_secs() / 60)
+                );
+            }
         }
     }
 
@@ -4283,9 +4315,10 @@ impl App {
                 task.phase,
                 m.role.doc().file
             );
-            crate::cleanup::stop_member(&mut self.sessions[i], &why);
-            self.last_used.remove(&self.sessions[i].name);
-            stopped.push(self.sessions[i].display_title());
+            if crate::cleanup::stop_member(&mut self.sessions[i], &why) {
+                self.last_used.remove(&self.sessions[i].name);
+                stopped.push(self.sessions[i].display_title());
+            }
         }
         if !stopped.is_empty() {
             self.status_message = format!("Stopped finished agents: {}", stopped.join(", "));
@@ -4328,18 +4361,27 @@ impl App {
 
     /// Stop a session's agent to free its memory and CPU. It stays listed
     /// as Stopped; Enter resumes the same conversation. Records the stop in
-    /// Session.stopped and ~/.orchestra/logs/suspend.log.
-    pub(crate) fn suspend_session(&mut self, idx: usize, reason: session::StopReason) -> String {
-        let name = self.sessions[idx].name.clone();
-        let idle_minutes = self
-            .last_used
-            .get(&name)
-            .map(|t| t.elapsed().as_secs() / 60)
-            .unwrap_or(0);
-        self.last_used.remove(&name);
+    /// Session.stopped and ~/.orchestra/logs/suspend.log. False when it was
+    /// left running (see `session::stop`).
+    pub(crate) fn suspend_session(
+        &mut self,
+        idx: usize,
+        reason: session::StopReason,
+        idle_minutes: u64,
+    ) -> bool {
         let s = &mut self.sessions[idx];
-        session::stop(s, reason, idle_minutes);
-        format!("Suspended {}", s.display_title())
+        let stopped = session::stop(s, reason, idle_minutes);
+        if stopped {
+            self.last_used.remove(&s.name);
+        }
+        stopped
+    }
+
+    /// Seconds since session `idx` was last in use, as far as this window saw.
+    fn idle_secs(&self, idx: usize) -> u64 {
+        self.last_used
+            .get(&self.sessions[idx].name)
+            .map_or(0, |t| t.elapsed().as_secs())
     }
 
     /// Bring a stopped session back: start its agent again on its own
@@ -6167,6 +6209,65 @@ mod tests {
         assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/a.jsonl"));
     }
 
+    /// An activity scan that saw session `name` idle and live.
+    fn idle_scan(id: &str, name: &str) -> crate::poller::ActivityScan {
+        crate::poller::ActivityScan {
+            live: HashMap::from([(name.to_string(), false)]),
+            tidy: None,
+            sessions: vec![crate::poller::SessionScan {
+                id: id.into(),
+                name: name.into(),
+                path: None,
+                mtime: None,
+                state: PaneState::Idle,
+                queued: Vec::new(),
+                background: None,
+                menu: None,
+                summary: None,
+                looping: false,
+                attached: false,
+                codex_id: None,
+                claude_id: None,
+                pane_reply: None,
+            }],
+            panel: None,
+            needs_rohan: HashSet::new(),
+            waited_on: HashSet::new(),
+            stuck: None,
+            summaries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn last_used_drops_sessions_that_stopped() {
+        let (mut app, _) = board_app();
+        let (id, name) = (app.sessions[0].id.clone(), app.sessions[0].name.clone());
+        app.sessions[0].state = SessionState::Working;
+        app.last_used.insert("gone".into(), Instant::now());
+        app.apply_activity(idle_scan(&id, &name));
+        assert!(app.last_used.contains_key(&name));
+        assert!(!app.last_used.contains_key("gone"), "not live any more");
+        // A scan started before a suspend must not put the clock back.
+        app.last_used.remove(&name);
+        app.sessions[0].state = SessionState::Completed;
+        app.apply_activity(idle_scan(&id, &name));
+        assert!(!app.last_used.contains_key(&name));
+    }
+
+    #[test]
+    fn undelivered_text_is_put_before_a_draft() {
+        let (mut app, _, b) = held_setup();
+        let sid = app.sessions[b].id.clone();
+        app.rhs_owner = Some(sid.clone());
+        app.rhs_input = "half typed".into();
+        app.restore_rhs_text(sid, "lost reply".into());
+        assert_eq!(app.rhs_input, "lost reply half typed");
+        assert_eq!(app.rhs_cursor, app.rhs_input.chars().count());
+        app.rhs_drafts.insert("other".into(), ("draft".into(), 2));
+        app.restore_rhs_text("other".into(), "/spawn x".into());
+        assert_eq!(app.rhs_drafts["other"].0, "/spawn x draft");
+    }
+
     #[test]
     fn apply_activity_follows_claude_id() {
         let (mut app, _) = board_app();
@@ -6294,9 +6395,10 @@ mod tests {
                 title,
                 text: "hello there".into(),
                 before: 0,
-                result: Err(format!(
+                result: Err(commands::SendError::NotTyped(format!(
                     "not sent: tmux session {name} runs claude --resume x"
-                )),
+                ))),
+                typed: None,
             })
             .unwrap();
         app.poll_sent();
@@ -7109,6 +7211,7 @@ mod tests {
                 text: "new message".into(),
                 before: 0,
                 result: Ok(()),
+                typed: None,
             })
             .unwrap();
         app.poll_sent();
@@ -7230,6 +7333,7 @@ mod tests {
                 text: "yes".into(),
                 before: 1,
                 result: Ok(()),
+                typed: None,
             })
             .unwrap();
         app.poll_sent();
@@ -7270,6 +7374,7 @@ mod tests {
                 text: text.into(),
                 before: 0,
                 result: Ok(()),
+                typed: None,
             })
             .unwrap();
         app.poll_sent();

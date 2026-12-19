@@ -11,11 +11,12 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::AtomicU8;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::{pane_state, PaneState};
-use crate::commands;
+use crate::commands::{self, SendError};
 use crate::db::Db;
 use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
@@ -406,19 +407,23 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
 /// delivery that fails marks its doc_waits row Retry (decide sends again
 /// after `RETRY_SECS`), or Stuck when it was Retry already.
 fn deliver(mut s: Session, pending: Vec<Pending>) {
-    if let Err(e) = commands::resume_ready(&mut s) {
-        return failed(&pending, &e);
-    }
-    for p in pending {
-        match commands::send_to_session(&s.name, &p.text) {
+    for (i, p) in pending.iter().enumerate() {
+        // The first text also resumes it.
+        let sent = if i == 0 {
+            let state = AtomicU8::new(commands::SEND_PENDING);
+            commands::resume_and_send(&mut s, &p.text, &state)
+        } else {
+            commands::send_to_session(&s.name, &p.text)
+        };
+        match sent {
             Ok(()) => {}
-            // The text is in the input box: count it as delivered, so it
-            // is not typed again.
-            Err(e) if e.starts_with("typed into") => {
+            // The text was typed: count it as delivered, so it is not typed
+            // again.
+            Err(SendError::Unconfirmed(e)) => {
                 log(&format!("sent to {} but not taken: {e}", s.name))
             }
             Err(e) => failed(
-                std::slice::from_ref(&p),
+                std::slice::from_ref(p),
                 &format!("could not send to {}: {e}", s.name),
             ),
         }
