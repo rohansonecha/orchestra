@@ -230,7 +230,7 @@ pub struct TaskPreview {
     pub status: Status,
     /// Optional status detail while active (e.g. "Working…" or "Switching to Claude Code (opus)…").
     pub status_label: Option<String>,
-    /// Animation tick (increments ~4×/sec) for the spinner.
+    /// Animation tick (2.5 steps a second) for the spinner.
     pub tick: u64,
     pub lines: Vec<PreviewLine>,
     /// While the task needs input: the menu its agent is showing.

@@ -701,9 +701,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
     crate::health::profile("columns", t0);
     let t0 = std::time::Instant::now();
+    // Slow on purpose: each step is a frame sent over the user's link, and
+    // moves the cursor there and back.
     let tick = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| (d.as_millis() / 200) as u64)
+        .map(|d| (d.as_millis() / 400) as u64)
         .unwrap_or(0);
 
     // The panel's document, read from disk when it changed; a document
@@ -891,37 +893,41 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             "documents — ↑↓ PgUp PgDn scroll · tab / shift+tab next / previous · shift+← chat · esc closes".into()
         }
-    } else if app.focus_task.is_some() && app.selected_menu().is_none() {
-        let esc = if app.selected_has_queue() {
-            "esc interrupts and sends the queued messages"
-        } else if app
-            .rhs_session()
-            .is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working)
-        {
-            "esc interrupts the agent"
-        } else {
-            "esc back to board"
+    } else if app.focus_task.is_some()
+        && (app.selected_menu().is_none() || !app.rhs_input.is_empty())
+    {
+        let esc = match app.rhs_esc_action() {
+            EscAction::SendQueue => "esc interrupts and sends the queued messages",
+            EscAction::Interrupt => "esc interrupts the agent",
+            EscAction::Hold => "ctrl+g back to board",
+            EscAction::Leave => "esc back to board",
         };
         format!("focus — enter sends to the {} · {arrows} · tab / shift+tab document · shift+→ documents · PgUp PgDn scroll · {esc}",
             app.rhs_session().and_then(|i| app.role_of(&app.sessions[i])).map(|r| r.as_str()).unwrap_or("orchestrator"))
     } else if app.input_mode == InputMode::RhsReply {
-        if app.selected_menu().is_some() {
+        if app.selected_menu().is_some() && app.rhs_input.is_empty() {
             if app.doc_shown() {
                 "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g closes the documents".into()
             } else {
                 "answering — ↑↓ move · enter selects · 1–9 picks · esc goes to the agent · ctrl+g back to board".into()
             }
-        } else if app.selected_has_queue() {
+        } else if app.rhs_esc_action() == EscAction::SendQueue {
             "replying — enter to send · ↑ edits the queued messages · tab document · esc interrupts the agent and sends the queued messages".into()
-        } else if app
-            .rhs_session()
-            .is_some_and(|i| app.status_of(&app.sessions[i]) == crate::agent_view::Status::Working)
-        {
+        } else if app.rhs_esc_action() == EscAction::Interrupt {
             if app.doc_shown() {
                 format!("replying — enter to send · {arrows} · tab / shift+tab document · esc interrupts the agent · shift+→ then esc closes the documents")
             } else {
                 format!("replying — enter to send · {arrows} · tab / shift+tab document · shift+→ documents · esc interrupts the agent")
             }
+        } else if app.rhs_esc_action() == EscAction::Hold {
+            let next = if app.doc_shown() {
+                "closes the documents"
+            } else {
+                "back to board"
+            };
+            format!(
+                "replying — enter to send · {arrows} · tab / shift+tab document · ctrl+g {next}"
+            )
         } else if app.doc_shown() {
             format!("replying — enter to send · {arrows} · tab / shift+tab document · shift+→ documents · esc closes the documents")
         } else {
