@@ -24,7 +24,7 @@ import statistics, struct, subprocess, sys, termios, time, unicodedata
 
 ROWS, COLS = 53, 214
 TOKEN = re.compile(
-    rb"\x1b\[(?P<params>[?<>=0-9;]*)(?P<final>[@-~])|\x1b[^\[]|(?P<char>[\x20-\x7e]|[\xc2-\xf4][\x80-\xbf]+)|[\x00-\x1a\x1c-\x1f]"
+    rb"\x1b\[(?P<params>[?<>=0-9;]*)(?P<final>[@-~])|\x1b[^\[]|(?P<char>[\x20-\x7e]|[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3})|[\x00-\x1a\x1c-\x1f]"
 )
 
 
@@ -103,6 +103,8 @@ class Tui:
         self.rng = random.Random(1)
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
+            # Started like this, only orchestra itself notices a closed terminal.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
             os.environ.update(TERM="xterm-256color", COLORTERM="truecolor")
             os.execv(BIN, [BIN])
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))

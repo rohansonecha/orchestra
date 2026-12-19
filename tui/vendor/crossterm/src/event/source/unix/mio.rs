@@ -41,6 +41,16 @@ fn tty_readable(fd: &FileDesc<'static>) -> bool {
     matches!(poll(&mut fds, 0), Ok(n) if n > 0)
 }
 
+/// orchestra patch: whether the terminal is gone. A read then returns 0
+/// bytes or an error for ever, with the fd always "readable".
+fn tty_hung_up(fd: &FileDesc<'static>) -> bool {
+    use rustix::event::{poll, PollFd, PollFlags};
+    let borrowed = unsafe { rustix::fd::BorrowedFd::borrow_raw(fd.raw_fd()) };
+    let mut fds = [PollFd::new(&borrowed, PollFlags::IN)];
+    matches!(poll(&mut fds, 0), Ok(n) if n > 0)
+        && fds[0].revents().intersects(PollFlags::HUP | PollFlags::ERR)
+}
+
 pub(crate) struct UnixInternalEventSource {
     poll: Poll,
     events: Events,
@@ -150,6 +160,12 @@ impl EventSource for UnixInternalEventSource {
 
                             if let Some(event) = self.parser.next() {
                                 return Ok(Some(event));
+                            }
+                            if tty_hung_up(&self.tty_fd) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "the terminal is gone",
+                                ));
                             }
                             // Nothing complete yet: read again only if
                             // more bytes are already waiting.
