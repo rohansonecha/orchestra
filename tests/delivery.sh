@@ -4,7 +4,8 @@
 # (tests/lib/fake-claude.py) on a private tmux socket and a temp HOME.
 # Takes about 8 minutes, most of it waiting for the idle suspender.
 #   bash tests/delivery.sh            every part
-#   bash tests/delivery.sh send phone only these (send, phone, first, board, notices, suspend)
+#   bash tests/delivery.sh send phone only these (send, phone, first, board,
+#                                     notices, marks, suspend)
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -359,6 +360,96 @@ test_notices() {
     tmux kill-session -t =orchestra-watch 2>/dev/null || true
 }
 
+# The newest message in the transcript against what was sent: `exact`, or
+# what it is instead. $1: the parts as JSON, [[text, tagged], ...].
+newest_is() {
+    python3 -c '
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")][1:]
+got = [r["message"]["content"] for r in rows if r["type"] == "user"]
+tag = "pasted_content id=\"f00d\""
+want = "".join(
+    f"\n\n<{tag}>\n{t}\n</{tag}>\n" if tagged else t for t, tagged in json.loads(sys.argv[2])
+)
+if len(got) != 1:
+    print(f"{len(got)} rows")
+else:
+    print("exact" if got[0] == want else f"{len(got[0])} characters: {got[0][:300]!r}")
+' "$TRANSCRIPT" "$1"
+}
+# Post [[text, pasted], ...] as a reply with id $2, and wait until it has left
+# the outbox.
+reply_parts() {
+    post "tasks/$ID/reply" "$(python3 -c '
+import json, sys
+parts = [{"text": t, "pasted": p} for t, p in json.loads(sys.argv[1])]
+text = "".join(p["text"] for p in parts)
+print(json.dumps({"text": text, "parts": parts, "msg_id": sys.argv[2]}))' "$1" "$2")" > /dev/null
+    until_true 60 outbox_is "1=1" 0 || true
+}
+outbox_empty() { check "$1: outbox empty" "$(outbox "select count(*) from outbox")" 0; }
+
+# What Claude Code is told about who wrote a text: typed words arrive bare, a
+# long paste between tags.
+test_marks() {
+    echo "--- typed and pasted text ---"
+    start_serve
+    local typed parts mode
+    typed="$(python3 -c '
+import json
+line = "Typed é 日 words; " * 23
+print(json.dumps([["\n".join(line[:399] + str(i) for i in range(5)), False]]))')"
+    for mode in box stalled; do
+        reset "$mode"; reply_parts "$typed" "marks-typed-$mode"
+        check "long typed reply, $mode: arrives as typed" "$(newest_is "$typed")" exact
+        outbox_empty "long typed reply, $mode"
+    done
+
+    parts="$(python3 -c '
+import json
+paste = "\n".join(f"log line {i};" for i in range(34))
+print(json.dumps([["look at this: ", False], [paste, True], [" what is wrong?", False]]))')"
+    reset box; reply_parts "$parts" marks-mixed
+    check "typed, pasted, typed: only the paste is tagged" "$(newest_is "$parts")" exact
+    outbox_empty "typed, pasted, typed"
+
+    parts="$(python3 -c 'import json; print(json.dumps([["old page " * 99 + "the end...", True]]))')"
+    reset box
+    post "tasks/$ID/reply" "$(python3 -c '
+import json, sys
+print(json.dumps({"text": json.loads(sys.argv[1])[0][0], "msg_id": "marks-no-parts"}))' "$parts")" > /dev/null
+    until_true 60 outbox_is "1=1" 0 || true
+    check "reply without parts: all of it is tagged" "$(newest_is "$parts")" exact
+    outbox_empty "reply without parts"
+
+    reset box
+    reply_parts "$(python3 -c '
+import json
+print(json.dumps([["one\ntwo\x1b[201~\nthree\nfour\nfive", True]]))')" marks-escape
+    check "paste with an end-of-paste code: tagged to its end" \
+        "$(newest_is '[["one\ntwo[201~\nthree\nfour\nfive", true]]')" exact
+    outbox_empty "paste with an end-of-paste code"
+
+    parts="$(python3 -c 'import json; print(json.dumps([["x" * 899 + "y", True]]))')"
+    reset box; "$BIN" resume fake > /dev/null
+    "$BIN" send fake "$(python3 -c 'print("x" * 899 + "y")')" || true
+    check "orchestra send: tagged" "$(newest_is "$parts")" exact
+    outbox_empty "orchestra send"
+
+    reset box; "$BIN" resume fake > /dev/null
+    CLAUDE_CODE_SESSION_ID="$ID" "$BIN" send fake "a short one" || true
+    check "orchestra send from a session: says so" \
+        "$(newest_is '[["[orchestra] From session \"Old\" (not typed by Rohan):\na short one", false]]')" exact
+    outbox_empty "orchestra send from a session"
+
+    typed="$(python3 -c '
+import json
+print(json.dumps([["".join(f"{i:05d} words\n" for i in range(1500)).strip(), False]]))')"
+    reset box; reply_parts "$typed" marks-huge
+    check "18,000 typed characters: arrive as typed" "$(newest_is "$typed")" exact
+    outbox_empty "18,000 typed characters"
+}
+
 # Two windows and the phone: a window whose idle clock is old must not stop a
 # session that the phone resumed just now.
 test_suspend() {
@@ -388,6 +479,6 @@ test_suspend() {
     rm "$HOME/.orchestra/config.json"
 }
 
-[ $# -gt 0 ] || set -- send phone first board notices suspend
+[ $# -gt 0 ] || set -- send phone first board notices marks suspend
 for part in "$@"; do "test_$part"; done
 echo "delivery: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

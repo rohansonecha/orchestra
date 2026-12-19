@@ -120,7 +120,7 @@ Type `/task <prompt>` and press Enter (a plain prompt goes to the project orches
 
 - `/claude <prompt>` or `/codex <prompt>` starts that agent for one task; `/backend codex` makes it the default.
 - `/model` opens a picker for the default agent and model of new sessions.
-- A multi-line paste stays in the prompt as a `[Pasted text #1 +12 lines]` token and is sent in full.
+- A multi-line paste stays in the prompt as a `[Pasted text #1 +12 lines]` token and is sent in full. The reply box does the same. Claude Code gets your typed words as typed and your pastes as pasted; text sent with the CLI (`orchestra send`, `resume`, `project tell`) counts as pasted.
 
 ### 4. Watch and steer a session
 

@@ -76,7 +76,7 @@ pub(crate) struct SentReply {
     pub(crate) session: String,
     pub(crate) sid: String,
     pub(crate) title: String,
-    pub(crate) text: String,
+    pub(crate) text: Message,
     /// User lines of the cached thread holding `text` when Enter was
     /// pressed (see `App::user_copies`): the echo is drawn until there are
     /// more. Counted at send, since by delivery the thread may already
@@ -85,7 +85,7 @@ pub(crate) struct SentReply {
     pub(crate) result: Result<(), commands::SendError>,
     /// What was typed when orchestra sent `text` in its place (`/simplify`):
     /// this goes back into the reply box when the send fails.
-    pub(crate) typed: Option<String>,
+    pub(crate) typed: Option<Message>,
     /// Its outbox row, removed once the text is back in the reply box.
     pub(crate) row: Option<String>,
 }
@@ -103,8 +103,35 @@ fn failed_reply(r: &OutRow) -> bool {
 }
 
 /// `text` on one line, runs of whitespace made single spaces.
-fn flat(text: &str) -> String {
+pub(crate) fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A reply box's unsent content.
+#[derive(Default, Clone, Debug, PartialEq)]
+pub(crate) struct Draft {
+    pub(crate) text: String,
+    pub(crate) cursor: usize,
+    /// Text behind the `[Pasted text #n ...]` tokens in `text`.
+    pub(crate) pastes: Vec<String>,
+}
+
+impl Draft {
+    /// Put `taken` before what the box holds, or after it.
+    fn add(&mut self, taken: &Message, before: bool) {
+        if self.text.trim().is_empty() {
+            self.pastes.clear();
+            self.text = taken.to_box(&mut self.pastes);
+        } else {
+            let t = taken.to_box(&mut self.pastes);
+            self.text = if before {
+                format!("{t}\n{}", self.text.trim_start())
+            } else {
+                format!("{}\n{t}", self.text.trim_end())
+            };
+        }
+        self.cursor = self.text.chars().count();
+    }
 }
 
 /// Which TUI view is active (toggled with Tab).
@@ -277,7 +304,7 @@ pub(crate) struct ClassifyDone {
 
 /// A board prompt classified to a project, from the worker thread.
 pub(crate) struct LeadRoute {
-    pub(crate) text: String,
+    pub(crate) text: Message,
     pub(crate) result: Result<String, String>,
 }
 
@@ -288,7 +315,7 @@ pub(crate) struct LeadDone {
     pub(crate) result: Result<(Session, bool), String>,
     pub(crate) origin: Option<ReplyOrigin>,
     /// The message, kept when it was not delivered.
-    pub(crate) text: String,
+    pub(crate) message: Message,
     /// Its outbox row, when the project had an orchestrator to send it to;
     /// already settled, except for a failed send with an `origin`.
     pub(crate) row: Option<String>,
@@ -298,7 +325,7 @@ pub(crate) struct LeadDone {
 #[derive(Clone, Debug)]
 pub(crate) struct ReplyOrigin {
     pub(crate) sid: String,
-    pub(crate) text: String,
+    pub(crate) text: Message,
 }
 
 /// A finished /spawn or /subtask, from the worker thread.
@@ -382,7 +409,7 @@ pub(crate) struct App {
     /// Replies typed in the RHS that are still being delivered, by session
     /// name, each with its send state (`commands::SEND_PENDING` …); shown in
     /// the preview until the agent takes them.
-    pub(crate) sending: HashMap<String, Vec<(String, Arc<AtomicU8>)>>,
+    pub(crate) sending: HashMap<String, Vec<(Message, Arc<AtomicU8>)>>,
     /// Outbox rows of the replies in `sending`, by send state.
     pub(crate) sending_rows: Vec<(Arc<AtomicU8>, String)>,
     /// The session id whose queued messages are being taken back.
@@ -443,7 +470,7 @@ pub(crate) struct App {
     /// many user lines of the cached thread had that text at delivery. Drawn
     /// after the chat until the thread holds more copies than that (see
     /// `rhs_pending_texts`).
-    pub(crate) delivered: HashMap<String, Vec<(String, Instant, usize)>>,
+    pub(crate) delivered: HashMap<String, Vec<(Message, Instant, usize)>>,
     pub(crate) preview_tx: std::sync::mpsc::Sender<PreviewLoad>,
     pub(crate) preview_rx: std::sync::mpsc::Receiver<PreviewLoad>,
     /// Lines scrolled UP from the bottom of the RHS conversation viewer.
@@ -451,12 +478,14 @@ pub(crate) struct App {
     /// Inline reply buffer for the Kanban RHS panel.
     pub(crate) rhs_input: String,
     pub(crate) rhs_cursor: usize,
+    /// Text behind the `[Pasted text #n ...]` tokens in `rhs_input`.
+    pub(crate) rhs_pastes: Vec<String>,
     /// Session id the RHS reply buffer belongs to.
     pub(crate) rhs_owner: Option<String>,
     /// The session the chat keeps showing after its card left the board (moved to a hidden phase), until the selection moves.
     pub(crate) rhs_hold: Option<String>,
-    /// Unsent RHS replies of other tasks, by session id: (text, cursor).
-    pub(crate) rhs_drafts: HashMap<String, (String, usize)>,
+    /// Unsent RHS replies of other tasks, by session id.
+    pub(crate) rhs_drafts: HashMap<String, Draft>,
     /// Which session and document each task's panel shows, by task id.
     pub(crate) rhs_views: HashMap<String, RhsView>,
     /// Task open in the full-screen focus view (F), by task id.
@@ -646,6 +675,7 @@ impl App {
             preview_scroll: 0,
             rhs_input: String::new(),
             rhs_cursor: 0,
+            rhs_pastes: Vec::new(),
             rhs_owner: None,
             rhs_hold: None,
             rhs_drafts: HashMap::new(),
@@ -1928,11 +1958,16 @@ impl App {
         let projects = self.projects.clone();
         let hints = classify::repo_hints(&self.db);
         let tx = self.lead_route_tx.clone();
-        let text = text.to_string();
+        let typed = Message::from_box(&self.input, &self.pastes).trimmed();
+        let text = if typed.plain() == text {
+            typed
+        } else {
+            Message::pasted(text)
+        };
         self.clear_input();
         self.status_message = "Classifying…".into();
         std::thread::spawn(move || {
-            let result = classify::classify_project(&text, &projects, &hints);
+            let result = classify::classify_project(&text.plain(), &projects, &hints);
             let _ = tx.send(LeadRoute { text, result });
         });
     }
@@ -2030,15 +2065,16 @@ impl App {
                 format!("Bug bundle failed: {e}"),
             ),
         };
+        let message = Message::pasted(&message);
         self.send_to_lead(self.fallback_project(), message, &note, origin);
     }
 
-    /// Send `text` to `project`'s orchestrator on a worker thread, starting
+    /// Send `message` to `project`'s orchestrator on a worker thread, starting
     /// it when it has none.
     pub(crate) fn send_to_lead(
         &mut self,
         project: String,
-        text: String,
+        message: Message,
         note: &str,
         origin: Option<ReplyOrigin>,
     ) {
@@ -2052,10 +2088,10 @@ impl App {
         self.status_message = format!("{note} · sending to the {project} orchestrator…");
         let row = self
             .lead_session_id(&project)
-            .and_then(|sid| self.store_reply(&sid, &text));
+            .and_then(|sid| self.store_reply(&sid, &message));
         std::thread::spawn(move || {
             let mut db = Db::open_default();
-            let result = crate::lead::ensure(&mut db, &project, &fallback, &text);
+            let result = crate::lead::ensure(&mut db, &project, &fallback, &message);
             // With an origin, a failed text goes back to its reply box first.
             if let Some(id) = row.as_ref().filter(|_| result.is_ok() || origin.is_none()) {
                 outbox::settle(id, &result.as_ref().map(|_| ()).map_err(String::clone));
@@ -2065,7 +2101,7 @@ impl App {
                 note,
                 result,
                 origin,
-                text,
+                message,
                 row,
             });
         });
@@ -2080,9 +2116,9 @@ impl App {
 
     /// Store a message before it is sent, so that it survives this process;
     /// returns its outbox row. It is sent even when it cannot be stored.
-    fn store_reply(&self, sid: &str, text: &str) -> Option<String> {
+    fn store_reply(&self, sid: &str, message: &Message) -> Option<String> {
         let id = uuid::Uuid::new_v4().to_string();
-        let row = OutRow::new(id, sid, outbox::REPLY, text, outbox::SENDING);
+        let row = OutRow::new(id, sid, outbox::REPLY, &message.encode(), outbox::SENDING);
         match self.db.outbox_add(&row) {
             Ok(_) => Some(row.id),
             Err(e) => {
@@ -2121,7 +2157,7 @@ impl App {
                     self.status_message =
                         format!("{} · could not reach the {p} orchestrator: {e}", done.note);
                     if let Some(o) = done.origin {
-                        self.restore_rhs_text(o.sid, o.text);
+                        self.restore_rhs_text(o.sid, &o.text);
                         self.status_message
                             .push_str(" — it is back in the reply box");
                         if let Some(id) = &done.row {
@@ -2135,7 +2171,7 @@ impl App {
                             rows.push(row);
                         }
                     } else {
-                        self.keep_lead_text(&done.project, done.text, &e);
+                        self.keep_lead_message(&done.project, &done.message, &e);
                     }
                 }
             }
@@ -2144,9 +2180,10 @@ impl App {
 
     /// Keep a message `project`'s orchestrator did not get: in its chat as
     /// not delivered, or back in the bottom input when it has no chat.
-    fn keep_lead_text(&mut self, project: &str, text: String, error: &str) {
+    fn keep_lead_message(&mut self, project: &str, message: &Message, error: &str) {
         if let Some(sid) = self.lead_session_id(project) {
             let id = uuid::Uuid::new_v4().to_string();
+            let text = message.encode();
             let mut row = OutRow::new(id, &sid, outbox::REPLY, &text, outbox::FAILED);
             row.error = error.to_string();
             if self.db.outbox_add(&row).is_ok() {
@@ -2154,6 +2191,10 @@ impl App {
                 return;
             }
         }
+        if self.input.trim().is_empty() {
+            self.pastes.clear();
+        }
+        let text = message.to_box(&mut self.pastes);
         if self.input.trim().is_empty() {
             self.cursor_pos = text.chars().count();
             self.input = text;
@@ -2553,43 +2594,73 @@ impl App {
             &mut self.rhs_owner,
             &mut self.rhs_input,
             &mut self.rhs_cursor,
+            &mut self.rhs_pastes,
             current,
         );
     }
 
+    fn clear_rhs(&mut self) {
+        self.rhs_input.clear();
+        self.rhs_cursor = 0;
+        self.rhs_pastes.clear();
+    }
+
+    /// What the reply box holds, as typed and pasted parts.
+    fn rhs_message(&self) -> Message {
+        Message::from_box(&self.rhs_input, &self.rhs_pastes).trimmed()
+    }
+
+    /// Add `taken` to session `sid`'s reply box (the open box when it owns
+    /// it, else its parked draft), before or after what that box holds.
+    fn add_to_rhs(&mut self, sid: String, taken: &Message, before: bool) {
+        if self.rhs_owner.as_deref() != Some(sid.as_str()) {
+            self.rhs_drafts.entry(sid).or_default().add(taken, before);
+        } else {
+            self.add_to_open_rhs(taken, before);
+        }
+    }
+
+    fn add_to_open_rhs(&mut self, taken: &Message, before: bool) {
+        let mut d = Draft {
+            text: std::mem::take(&mut self.rhs_input),
+            cursor: self.rhs_cursor,
+            pastes: std::mem::take(&mut self.rhs_pastes),
+        };
+        d.add(taken, before);
+        (self.rhs_input, self.rhs_cursor, self.rhs_pastes) = (d.text, d.cursor, d.pastes);
+    }
+
     /// Send the RHS reply buffer into the currently selected Kanban task's tmux session.
     pub(crate) fn send_rhs_reply(&mut self) {
-        let text = self.rhs_input.trim().to_string();
-        if text.is_empty() {
+        let message = self.rhs_message();
+        if message.is_empty() {
             return;
         }
         // Orchestra's own commands run here; any other `/` text is the agent's.
-        if let Some((name, args)) = command::parse_reply(&text) {
-            self.run_reply_command(&name, &args, &text);
+        if let Some((name, args)) = command::parse_reply(&message.plain()) {
+            self.run_reply_command(&name, &args, &message);
             return;
         }
         let Some(idx) = self.rhs_session() else {
             // A project orchestrator that has not started: this starts it.
             if let Some(project) = self.selected_unstarted_lead() {
-                self.rhs_input.clear();
-                self.rhs_cursor = 0;
-                self.send_to_lead(project, text, "Reply", None);
+                self.clear_rhs();
+                self.send_to_lead(project, message, "Reply", None);
                 return;
             }
             self.status_message = "No task selected".into();
             return;
         };
-        self.rhs_input.clear();
-        self.rhs_cursor = 0;
+        self.clear_rhs();
         self.preview_scroll = 0;
         let title = self.sessions[idx].display_title();
         self.status_message = format!("Sending reply to '{title}'…");
-        self.send_on_thread(idx, text, None);
+        self.send_on_thread(idx, message, None);
     }
 
     /// Send `text` to session `idx` from a thread, resuming it first when it
     /// is stopped; `poll_sent` settles it. `typed`: see `SentReply`.
-    fn send_on_thread(&mut self, idx: usize, text: String, typed: Option<String>) {
+    fn send_on_thread(&mut self, idx: usize, text: Message, typed: Option<Message>) {
         let mut target = self.sessions[idx].clone_for_read();
         if !commands::agent_alive(&target.name) {
             // The thread resumes it; until then the board says "Starting…".
@@ -2601,7 +2672,7 @@ impl App {
         let sid = target.id.clone();
         self.mark_preview_stale(&sid);
         self.activity_scanned = None;
-        let before = self.user_copies(&sid, &text);
+        let before = self.user_copies(&sid, &text.plain());
         let state = Arc::new(AtomicU8::new(commands::SEND_PENDING));
         self.sending
             .entry(name.clone())
@@ -2635,11 +2706,11 @@ impl App {
     /// `command::REPLY_BOX_COMMANDS`): run it on the agent the chat shows.
     /// The box is cleared only when the command is accepted, and the top
     /// bar's draft is kept whatever the command does.
-    fn run_reply_command(&mut self, name: &str, args: &str, text: &str) {
+    fn run_reply_command(&mut self, name: &str, args: &str, message: &Message) {
         let target = self.rhs_session();
         let origin = target.map(|i| ReplyOrigin {
             sid: self.sessions[i].id.clone(),
-            text: text.to_string(),
+            text: message.clone(),
         });
         let input = std::mem::take(&mut self.input);
         let cursor = self.cursor_pos;
@@ -2649,8 +2720,7 @@ impl App {
         self.cursor_pos = cursor;
         self.pastes = pastes;
         if accepted {
-            self.rhs_input.clear();
-            self.rhs_cursor = 0;
+            self.clear_rhs();
         }
     }
 
@@ -2746,12 +2816,12 @@ impl App {
             lines.push(if row.state == outbox::FAILED {
                 PreviewLine {
                     kind: kanban_view::PreviewKind::Undelivered,
-                    text: format!("Not delivered: {} · {}", row.error, row.text),
+                    text: format!("Not delivered: {} · {}", row.error, row.message().plain()),
                 }
             } else {
                 PreviewLine {
                     kind: kanban_view::PreviewKind::Queued,
-                    text: row.text.clone(),
+                    text: row.message().plain(),
                 }
             });
         }
@@ -2775,7 +2845,7 @@ impl App {
         let sending = self
             .sending
             .get(name)
-            .map(|l| l.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>())
+            .map(|l| l.iter().map(|(t, _)| t.plain()).collect::<Vec<_>>())
             .unwrap_or_default();
         let delivered = self
             .delivered
@@ -2783,9 +2853,10 @@ impl App {
             .map(|l| {
                 l.iter()
                     .filter(|(t, at, before)| {
-                        at.elapsed() < DELIVERED_ECHO && self.user_copies(sid, t) <= *before
+                        at.elapsed() < DELIVERED_ECHO
+                            && self.user_copies(sid, &t.plain()) <= *before
                     })
-                    .map(|(t, _, _)| t.clone())
+                    .map(|(t, _, _)| t.plain())
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -2826,13 +2897,13 @@ impl App {
         let name = self.sessions[idx].name.clone();
         let sid = self.sessions[idx].id.clone();
         let backend = self.sessions[idx].backend;
-        let mut taken: Vec<String> = Vec::new();
+        let mut taken: Vec<Message> = Vec::new();
         if let Some(rows) = self.outbox.get_mut(&sid) {
             // Only rows still there: the phone may have sent one again.
             rows.retain(|r| {
                 let take = failed_reply(r) && self.db.outbox_discard(&r.id);
                 if take {
-                    taken.push(r.text.clone());
+                    taken.push(r.message());
                 }
                 !take
             });
@@ -2858,13 +2929,7 @@ impl App {
             }
         }
         if !taken.is_empty() {
-            let t = flat(&taken.join(" "));
-            self.rhs_input = if self.rhs_input.trim().is_empty() {
-                t
-            } else {
-                format!("{} {t}", self.rhs_input.trim_end())
-            };
-            self.rhs_cursor = self.rhs_input.chars().count();
+            self.add_to_open_rhs(&Message::join(&taken).trimmed(), false);
         }
         let agent_has =
             self.activity
@@ -2934,7 +2999,7 @@ impl App {
             } else {
                 format!("Took back {n} queued messages")
             };
-            let t = flat(&texts.join(" "));
+            let t = Message::join(&texts).trimmed();
             if t.is_empty() {
                 self.status_message = match error {
                     Some(e) => format!("Could not take back the queued messages: {e}"),
@@ -2942,21 +3007,7 @@ impl App {
                 };
                 continue;
             }
-            let join = |old: &str| {
-                if old.trim().is_empty() {
-                    t.clone()
-                } else {
-                    format!("{t} {}", old.trim_start())
-                }
-            };
-            if self.rhs_owner.as_deref() == Some(p.sid.as_str()) {
-                self.rhs_input = join(&self.rhs_input);
-                self.rhs_cursor = self.rhs_input.chars().count();
-            } else {
-                let d = self.rhs_drafts.entry(p.sid).or_default();
-                d.0 = join(&d.0);
-                d.1 = d.0.chars().count();
-            }
+            self.add_to_rhs(p.sid, &t, true);
             self.status_message = match error {
                 Some(e) => format!("{took}; then: {e}"),
                 None if n == 1 => format!("{took} — edit it and press Enter to send"),
@@ -3076,24 +3127,10 @@ impl App {
         self.cancel_rhs_reply();
     }
 
-    /// Put `text` back in session `sid`'s reply box (the open box when it
-    /// owns it, else its parked draft), in front of what that box holds.
-    pub(crate) fn restore_rhs_text(&mut self, sid: String, text: String) {
-        let join = |old: &str| {
-            if old.trim().is_empty() {
-                text.clone()
-            } else {
-                format!("{text} {}", old.trim_start())
-            }
-        };
-        if self.rhs_owner.as_deref() == Some(sid.as_str()) {
-            self.rhs_input = join(&self.rhs_input);
-            self.rhs_cursor = self.rhs_input.chars().count();
-        } else {
-            let d = self.rhs_drafts.entry(sid).or_default();
-            d.0 = join(&d.0);
-            d.1 = d.0.chars().count();
-        }
+    /// Put `message` back in session `sid`'s reply box, in front of what that
+    /// box holds.
+    pub(crate) fn restore_rhs_text(&mut self, sid: String, message: &Message) {
+        self.add_to_rhs(sid, message, true);
     }
 
     /// Settle finished RHS replies: drop them from `sending`, and on failure
@@ -3129,7 +3166,7 @@ impl App {
                         .or_default()
                         .push((done.text.clone(), Instant::now(), done.before));
                     self.status_message = match &done.typed {
-                        Some(t) => format!("Sent {t} to '{}'", done.title),
+                        Some(t) => format!("Sent {} to '{}'", t.plain(), done.title),
                         None => format!("Sent reply to '{}'", done.title),
                     };
                 }
@@ -3138,7 +3175,7 @@ impl App {
                         "Reply to '{}' not delivered: {e} — it is back in the reply box",
                         done.title
                     );
-                    self.restore_rhs_text(done.sid, done.typed.unwrap_or(done.text));
+                    self.restore_rhs_text(done.sid, &done.typed.unwrap_or(done.text));
                     if let Some(id) = &done.row {
                         let _ = self.db.outbox_remove(id);
                     }
@@ -3375,7 +3412,7 @@ impl App {
                 Err(e) => {
                     self.status_message = format!("Spawn failed: {e}");
                     if let Some(o) = done.origin {
-                        self.restore_rhs_text(o.sid, o.text);
+                        self.restore_rhs_text(o.sid, &o.text);
                         self.status_message
                             .push_str(" — it is back in the reply box");
                     }
@@ -3793,7 +3830,7 @@ impl App {
                 let text = commands::session_prompt(s.backend, name, args);
                 let typed = format!("/{name} {args}").trim_end().to_string();
                 self.status_message = format!("Sending {typed} to {}…", s.name);
-                self.send_on_thread(i, text, Some(typed));
+                self.send_on_thread(i, Message::pasted(&text), Some(Message::typed(&typed)));
             }
             "loop" => {
                 let Some(i) = need(self) else { return false };
@@ -4687,52 +4724,36 @@ impl App {
     }
 
     /// A paste. Multi-line or long text becomes a `[Pasted text #1 +12
-    /// lines]` token in the prompt (as in Claude Code), expanded to the full
-    /// text on Enter; short single-line text is inserted as typed. The
+    /// lines]` token in the prompt and in the reply box (as in Claude Code),
+    /// expanded to the full text on Enter; short single-line text is inserted as typed. The
     /// rename box takes everything inline, newlines as spaces.
     pub(crate) fn paste(&mut self, text: &str) {
         self.sync_rhs_draft();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let insert = |app: &mut App, t: &str| {
-            let at = app
-                .input
-                .char_indices()
-                .nth(app.cursor_pos)
-                .map(|(i, _)| i)
-                .unwrap_or(app.input.len());
-            app.input.insert_str(at, t);
-            app.cursor_pos += t.chars().count();
-        };
         if self.input_mode == InputMode::DocFocus {
             self.input_mode = InputMode::RhsReply;
         }
         if self.input_mode == InputMode::RhsReply {
-            let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let at = self
-                .rhs_input
-                .char_indices()
-                .nth(self.rhs_cursor)
-                .map(|(i, _)| i)
-                .unwrap_or(self.rhs_input.len());
-            self.rhs_input.insert_str(at, &flat);
-            self.rhs_cursor += flat.chars().count();
+            insert_paste(
+                &mut self.rhs_input,
+                &mut self.rhs_cursor,
+                &mut self.rhs_pastes,
+                &text,
+            );
             return;
         }
         if self.input_mode != InputMode::Dispatch {
-            let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            insert(self, &flat);
-            return;
-        }
-        let lines = text.trim_end_matches('\n').lines().count();
-        if text == "\n" {
+            insert_at(&mut self.input, &mut self.cursor_pos, &flat(&text));
+        } else if text == "\n" {
             // Fallback newline from a paste without bracketed paste.
-            insert(self, "\n");
-        } else if lines > 1 || text.chars().count() > 800 {
-            self.pastes.push(text.trim_end_matches('\n').to_string());
-            let token = paste_token(self.pastes.len(), &self.pastes[self.pastes.len() - 1]);
-            insert(self, &token);
+            insert_at(&mut self.input, &mut self.cursor_pos, "\n");
         } else {
-            insert(self, text.trim_end_matches('\n'));
+            insert_paste(
+                &mut self.input,
+                &mut self.cursor_pos,
+                &mut self.pastes,
+                &text,
+            );
         }
     }
 
@@ -5325,6 +5346,27 @@ impl App {
                 );
             }
         }
+    }
+}
+
+fn insert_at(input: &mut String, cursor: &mut usize, text: &str) {
+    let at = input
+        .char_indices()
+        .nth(*cursor)
+        .map_or(input.len(), |(i, _)| i);
+    input.insert_str(at, text);
+    *cursor += text.chars().count();
+}
+
+/// Put pasted `text` in an input box: as a token when it is long or has
+/// several lines, else as it is.
+fn insert_paste(input: &mut String, cursor: &mut usize, pastes: &mut Vec<String>, text: &str) {
+    let text = text.trim_end_matches('\n');
+    if text.lines().count() > 1 || text.chars().count() > 800 {
+        pastes.push(text.to_string());
+        insert_at(input, cursor, &paste_token(pastes.len(), text));
+    } else {
+        insert_at(input, cursor, text);
     }
 }
 
@@ -6294,7 +6336,7 @@ mod tests {
                 note: "classified".into(),
                 result: Err("boom".into()),
                 origin: None,
-                text: text.into(),
+                message: Message::typed(text),
                 row: None,
             })
             .unwrap();
@@ -6310,7 +6352,7 @@ mod tests {
                 note: "Bug saved to ~/x".into(),
                 result: Err("boom".into()),
                 origin: None,
-                text: "x".into(),
+                message: Message::typed("x"),
                 row: None,
             })
             .unwrap();
@@ -6502,12 +6544,17 @@ mod tests {
         let sid = app.sessions[b].id.clone();
         app.rhs_owner = Some(sid.clone());
         app.rhs_input = "half typed".into();
-        app.restore_rhs_text(sid, "lost reply".into());
-        assert_eq!(app.rhs_input, "lost reply half typed");
+        app.restore_rhs_text(sid, &Message::typed("lost reply"));
+        assert_eq!(app.rhs_input, "lost reply\nhalf typed");
         assert_eq!(app.rhs_cursor, app.rhs_input.chars().count());
-        app.rhs_drafts.insert("other".into(), ("draft".into(), 2));
-        app.restore_rhs_text("other".into(), "/spawn x".into());
-        assert_eq!(app.rhs_drafts["other"].0, "/spawn x draft");
+        let draft = Draft {
+            text: "draft".into(),
+            cursor: 2,
+            pastes: Vec::new(),
+        };
+        app.rhs_drafts.insert("other".into(), draft);
+        app.restore_rhs_text("other".into(), &Message::typed("/spawn x"));
+        assert_eq!(app.rhs_drafts["other"].text, "/spawn x\ndraft");
     }
 
     #[test]
@@ -6636,7 +6683,7 @@ mod tests {
                 session: name.clone(),
                 sid,
                 title,
-                text: "hello there".into(),
+                text: Message::typed("hello there"),
                 before: 0,
                 result: Err(commands::SendError::NotTyped(format!(
                     "not sent: tmux session {name} runs claude --resume x"
@@ -7457,15 +7504,15 @@ mod tests {
         app.sending.insert(
             name.clone(),
             vec![
-                ("first".into(), s1.clone()),
-                ("typing".into(), s2.clone()),
-                ("second".into(), s3.clone()),
+                (Message::typed("first"), s1.clone()),
+                (Message::typed("typing"), s2.clone()),
+                (Message::typed("second"), s3.clone()),
             ],
         );
         app.pull_back_queued();
-        assert_eq!(app.rhs_input, "first second");
-        assert_eq!(app.rhs_cursor, "first second".chars().count());
-        let left: Vec<&str> = app.sending[&name].iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(app.rhs_input, "first\nsecond");
+        assert_eq!(app.rhs_cursor, "first\nsecond".chars().count());
+        let left: Vec<String> = app.sending[&name].iter().map(|(t, _)| t.plain()).collect();
         assert_eq!(left, ["typing"]);
         assert_eq!(s1.load(Ordering::SeqCst), commands::SEND_CANCELLED);
         assert_eq!(s3.load(Ordering::SeqCst), commands::SEND_CANCELLED);
@@ -7478,7 +7525,7 @@ mod tests {
 
     fn pulled(texts: &[&str], error: Option<&str>) -> commands::Pulled {
         commands::Pulled {
-            texts: texts.iter().map(|t| t.to_string()).collect(),
+            texts: texts.iter().map(|t| Message::typed(t)).collect(),
             count: texts.len(),
             error: error.map(str::to_string),
         }
@@ -7512,7 +7559,7 @@ mod tests {
         );
         assert_eq!(
             run(commands::Pulled {
-                texts: vec!["a\nb".into()],
+                texts: vec![Message::typed("a\nb")],
                 count: 2,
                 error: None
             })
@@ -7556,8 +7603,8 @@ mod tests {
             })
             .unwrap();
         app.poll_pulled();
-        assert_eq!(app.rhs_input, "a b c typed");
-        assert_eq!(app.rhs_cursor, "a b c typed".chars().count());
+        assert_eq!(app.rhs_input, "a\nb\nc\ntyped");
+        assert_eq!(app.rhs_cursor, "a\nb\nc\ntyped".chars().count());
         assert!(app.pulling.is_none());
     }
 
@@ -7580,7 +7627,7 @@ mod tests {
             })
             .unwrap();
         app.poll_pulled();
-        assert_eq!(app.rhs_drafts[&sid].0, "a b c");
+        assert_eq!(app.rhs_drafts[&sid].text, "a\nb\nc");
         assert_eq!(app.rhs_input, "typed");
     }
 
@@ -7644,7 +7691,7 @@ mod tests {
         );
         app.preview_loading.insert(sid.clone());
         app.sending.entry(name.clone()).or_default().push((
-            "new message".to_string(),
+            Message::typed("new message"),
             Arc::new(AtomicU8::new(commands::SEND_TYPING)),
         ));
         app.sent_tx
@@ -7652,7 +7699,7 @@ mod tests {
                 session: name.clone(),
                 sid: sid.clone(),
                 title: "a".into(),
-                text: "new message".into(),
+                text: Message::typed("new message"),
                 before: 0,
                 result: Ok(()),
                 typed: None,
@@ -7713,7 +7760,7 @@ mod tests {
             ),
         );
         app.delivered
-            .insert(name, vec![("first".into(), Instant::now(), 0)]);
+            .insert(name, vec![(Message::typed("first"), Instant::now(), 0)]);
         assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
     }
 
@@ -7731,8 +7778,10 @@ mod tests {
         };
         app.preview_cache
             .insert(sid.clone(), (None, vec![user("earlier question")]));
-        app.delivered
-            .insert(name, vec![("idle is fine".into(), Instant::now(), 0)]);
+        app.delivered.insert(
+            name,
+            vec![(Message::typed("idle is fine"), Instant::now(), 0)],
+        );
         // Delivered but not in the thread yet: drawn as queued.
         assert_eq!(queued_texts(&app.rhs_chat_lines(idx)), vec!["idle is fine"]);
         // Text left in the agent's input box joined the reply: the thread
@@ -7775,7 +7824,7 @@ mod tests {
                 session: name.clone(),
                 sid: sid.clone(),
                 title: "a".into(),
-                text: "yes".into(),
+                text: Message::typed("yes"),
                 before: 1,
                 result: Ok(()),
                 typed: None,
@@ -7817,7 +7866,7 @@ mod tests {
                 session: name,
                 sid,
                 title: "a".into(),
-                text: text.into(),
+                text: Message::typed(text),
                 before: 0,
                 result: Ok(()),
                 typed: None,
@@ -7934,7 +7983,7 @@ mod tests {
         assert!(!app.activity.contains_key(&name));
         app.sending.insert(
             name.clone(),
-            vec![("x".into(), queued_state(commands::SEND_PENDING))],
+            vec![(Message::typed("x"), queued_state(commands::SEND_PENDING))],
         );
         assert!(app.rhs_has_queued());
         app.sending.clear();
@@ -7946,10 +7995,10 @@ mod tests {
         let (mut app, _) = task_with_workers();
         let idx = app.rhs_session().unwrap();
         let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
-        let id = app.store_reply(&sid, "edit me").unwrap();
+        let id = app.store_reply(&sid, &Message::typed("edit me")).unwrap();
         let state = queued_state(commands::SEND_PENDING);
         app.sending
-            .insert(name, vec![("edit me".into(), state.clone())]);
+            .insert(name, vec![(Message::typed("edit me"), state.clone())]);
         app.sending_rows.push((state, id));
         app.outbox.insert(sid, app.db.outbox_rows());
         let drawn = app.rhs_chat_lines(idx);
@@ -7966,14 +8015,14 @@ mod tests {
         let idx = app.rhs_session().unwrap();
         let sid = app.sessions[idx].id.clone();
         app.rhs_owner = Some(sid.clone());
-        let row = app.store_reply(&sid, "more");
+        let row = app.store_reply(&sid, &Message::typed("more"));
         assert!(row.is_some() && app.db.outbox_waits(&sid));
         app.sent_tx
             .send(SentReply {
                 session: app.sessions[idx].name.clone(),
                 sid,
                 title: "t".into(),
-                text: "more".into(),
+                text: Message::typed("more"),
                 before: 0,
                 result: Err(commands::SendError::NotTyped("no box".into())),
                 typed: None,
@@ -7991,7 +8040,7 @@ mod tests {
         let name = app.sessions[app.rhs_session().unwrap()].name.clone();
         app.sending.insert(
             name.clone(),
-            vec![("x".into(), queued_state(commands::SEND_TYPING))],
+            vec![(Message::typed("x"), queued_state(commands::SEND_TYPING))],
         );
         assert!(
             !app.rhs_has_queued(),
@@ -8015,13 +8064,15 @@ mod tests {
         let name = app.sessions[before.unwrap()].name.clone();
         app.sending.insert(
             name,
-            vec![("edit me".into(), queued_state(commands::SEND_PENDING))],
+            vec![(
+                Message::typed("edit me"),
+                queued_state(commands::SEND_PENDING),
+            )],
         );
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(app.rhs_input, "edit me");
         assert_eq!(app.rhs_session(), before, "the agent is unchanged");
-        app.rhs_input.clear();
-        app.rhs_cursor = 0;
+        app.clear_rhs();
         crate::keys::handle_key(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_ne!(
             app.rhs_session(),
@@ -8945,27 +8996,30 @@ mod spawn_cmd_tests {
 
 /// Park `input` under `owner` and load `current`'s draft, if the owner changed.
 fn swap_draft(
-    drafts: &mut HashMap<String, (String, usize)>,
+    drafts: &mut HashMap<String, Draft>,
     owner: &mut Option<String>,
     input: &mut String,
     cursor: &mut usize,
+    pastes: &mut Vec<String>,
     current: Option<String>,
 ) {
     if current == *owner {
         return;
     }
-    let text = std::mem::take(input);
-    let cur = std::mem::replace(cursor, 0);
+    let old = Draft {
+        text: std::mem::take(input),
+        cursor: std::mem::take(cursor),
+        pastes: std::mem::take(pastes),
+    };
     if let Some(o) = owner.take() {
-        if text.is_empty() {
+        if old.text.is_empty() {
             drafts.remove(&o);
         } else {
-            drafts.insert(o, (text, cur));
+            drafts.insert(o, old);
         }
     }
-    if let Some((t, c)) = current.as_ref().and_then(|id| drafts.remove(id)) {
-        *input = t;
-        *cursor = c;
+    if let Some(d) = current.as_ref().and_then(|id| drafts.remove(id)) {
+        (*input, *cursor, *pastes) = (d.text, d.cursor, d.pastes);
     }
     *owner = current;
 }
@@ -8978,8 +9032,16 @@ mod rhs_draft_tests {
     fn drafts_stay_with_their_task() {
         let (mut drafts, mut owner, mut input, mut cursor) =
             (HashMap::new(), None, String::new(), 0);
+        let mut pastes = Vec::new();
         let mut go = |to: Option<&str>, input: &mut String, cursor: &mut usize| {
-            swap_draft(&mut drafts, &mut owner, input, cursor, to.map(String::from))
+            swap_draft(
+                &mut drafts,
+                &mut owner,
+                input,
+                cursor,
+                &mut pastes,
+                to.map(String::from),
+            )
         };
         go(Some("a"), &mut input, &mut cursor);
         input.push_str("half-written reply");
@@ -9013,6 +9075,64 @@ mod reply_command_tests {
         app.focus_orchestrator_reply();
         app.sync_rhs_draft();
         (app, b)
+    }
+
+    #[test]
+    fn reply_box_paste_keeps_line_breaks() {
+        let (mut app, _) = reply_app();
+        app.paste("see ");
+        app.paste("one\r\ntwo\nthree\n");
+        assert_eq!(app.rhs_input, "see [Pasted text #1 +3 lines]");
+        assert_eq!(app.rhs_cursor, app.rhs_input.chars().count());
+        assert_eq!(
+            app.rhs_message(),
+            Message::from_parts([("see ".into(), false), ("one\ntwo\nthree".into(), true)])
+        );
+    }
+
+    #[test]
+    fn reply_draft_keeps_its_pastes() {
+        let (mut app, b) = reply_app();
+        let sid = app.sessions[b].id.clone();
+        app.paste("one\ntwo");
+        let message = app.rhs_message();
+        let go = |app: &mut App, to: &str| {
+            swap_draft(
+                &mut app.rhs_drafts,
+                &mut app.rhs_owner,
+                &mut app.rhs_input,
+                &mut app.rhs_cursor,
+                &mut app.rhs_pastes,
+                Some(to.into()),
+            )
+        };
+        go(&mut app, "other");
+        assert!(app.rhs_input.is_empty() && app.rhs_pastes.is_empty());
+        go(&mut app, &sid);
+        assert_eq!(app.rhs_message(), message);
+    }
+
+    #[test]
+    fn failed_reply_comes_back_with_its_paste() {
+        let (mut app, b) = reply_app();
+        let sid = app.sessions[b].id.clone();
+        let message = Message::from_parts([("see ".into(), false), ("one\ntwo".into(), true)]);
+        app.restore_rhs_text(sid, &message);
+        assert_eq!(app.rhs_input, "see [Pasted text #1 +2 lines]");
+        assert_eq!(app.rhs_message(), message);
+    }
+
+    #[test]
+    fn backspace_removes_a_reply_paste() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = reply_app();
+        app.paste("see ");
+        app.paste("one\ntwo");
+        let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+        crate::keys::handle_key(&mut app, key);
+        assert_eq!(app.rhs_input, "see ");
+        crate::keys::handle_key(&mut app, key);
+        assert_eq!(app.rhs_input, "see");
     }
 
     #[test]
@@ -9061,7 +9181,7 @@ mod reply_command_tests {
                 result: Err("boom".into()),
                 origin: Some(ReplyOrigin {
                     sid,
-                    text: "/spawn x".into(),
+                    text: Message::typed("/spawn x"),
                 }),
             })
             .unwrap();
@@ -9085,14 +9205,14 @@ mod reply_command_tests {
                 result: Err("down".into()),
                 origin: Some(ReplyOrigin {
                     sid: "other".into(),
-                    text: "/report x".into(),
+                    text: Message::typed("/report x"),
                 }),
-                text: "bug".into(),
+                message: Message::pasted("bug"),
                 row: None,
             })
             .unwrap();
         app.poll_leads();
-        assert_eq!(app.rhs_drafts["other"].0, "/report x");
+        assert_eq!(app.rhs_drafts["other"].text, "/report x");
         assert!(app.rhs_input.is_empty());
     }
 

@@ -13,14 +13,21 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
   slow-enter     `box`, but the first Enter is ignored
+  stalled        `box`, but it reads nothing for 3 s, so everything typed
+                 arrives in one read
+
+Like Claude Code, it tells pasted from typed text by how it arrives (see
+`keys`) and puts long pastes between tags in the row it writes.
 
 Every text entered with Enter in a box is also appended to $HOME/fake-entered.
 """
 
+import codecs
 import datetime
 import glob
 import json
 import os
+import re
 import sys
 import time
 import tty
@@ -50,13 +57,43 @@ def write(sid, **row):
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+# An escape sequence: End, arrows, and the brackets around a paste.
+ESCAPE = re.compile("(\x1b\\[[0-9;?]*[A-Za-z~])")
+LONG_PASTE = 800
+
+
 def keys():
-    """Each character typed into the pane."""
+    """What is typed into the pane, as (text, pasted) runs; Enter is ("\\r",
+    False). Escape sequences split a read into runs, and a run of more than
+    `LONG_PASTE` characters counts as a paste even without brackets."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+    paste = None  # the text of the bracketed paste being read
+    partial = ""  # an escape sequence cut by the end of a read
     while True:
         data = os.read(0, 65536)
         if not data:
             return
-        yield from data.decode(errors="ignore")
+        data = partial + decoder.decode(data)
+        cut = re.search("\x1b(\\[[0-9;?]*)?$", data)
+        partial = cut.group() if cut else ""
+        data = data[: len(data) - len(partial)]
+        for run in ESCAPE.split(data):
+            if run == "\x1b[200~":
+                paste = ""
+            elif run == "\x1b[201~":
+                if paste is not None:
+                    yield paste.replace("\r\n", "\n").replace("\r", "\n"), True
+                paste = None
+            elif paste is not None:
+                paste += run
+            elif not run or ESCAPE.fullmatch(run):
+                continue
+            elif len(run) > LONG_PASTE:
+                yield run.replace("\r", "\n"), True
+            else:
+                for piece in re.split("(\r)", run):
+                    if piece:
+                        yield piece, False
 
 
 def resume_menu(highlighted):
@@ -80,21 +117,24 @@ def resume_menu(highlighted):
 
 
 def wait_for_enter(typed):
-    for c in typed:
-        if c == "\r":
+    for run, pasted in typed:
+        if run == "\r" and not pasted:
             return
 
 
 def box(sid, mode, typed):
-    text, enters = "", 0
+    # `text` goes in the transcript, `shown` on the screen.
+    text, shown, enters, pastes = "", "", 0, 0
 
     def show():
-        first, *rest = text.split("\n")
+        first, *rest = shown.split("\n")
         draw("hello", "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on")
 
     show()
-    for c in typed:
-        if c == "\r":
+    if mode == "stalled":
+        time.sleep(3)
+    for run, pasted in typed:
+        if run == "\r" and not pasted:
             enters += 1
             if mode == "slow-enter" and enters == 1:
                 continue
@@ -107,9 +147,17 @@ def box(sid, mode, typed):
                 write(sid, type="queue-operation", operation="enqueue", content=text)
             elif mode != "drop":
                 write(sid, type="user", uuid="u", message={"role": "user", "content": text})
-            text = ""
-        elif c == "\n" or c >= " ":
-            text += c
+            text = shown = ""
+        elif pasted and (len(run) > LONG_PASTE or run.count("\n") > 2):
+            pastes += 1
+            lines = run.count("\n")
+            tag = 'pasted_content id="f00d"'
+            text += f"\n\n<{tag}>\n{run}\n</{tag}>\n"
+            shown += f"[Pasted text #{pastes} +{lines} lines]"
+        else:
+            run = "".join(c for c in run if c == "\n" or c >= " ")
+            text += run
+            shown += run
         show()
 
 
@@ -121,6 +169,9 @@ def main():
     with open(f"{HOME}/fake-mode") as f:
         mode, *arg = f.read().split()
     tty.setraw(0)
+    # Ask for pastes between brackets.
+    sys.stdout.write("\x1b[?2004h")
+    sys.stdout.flush()
     typed = keys()
     if mode == "late" and arg:
         end = time.time() + float(arg[0])

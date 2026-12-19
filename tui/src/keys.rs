@@ -92,6 +92,26 @@ pub(crate) fn handle_doc_focus_key(app: &mut App, key: event::KeyEvent) -> bool 
     false
 }
 
+/// Backspace right after a paste token removes the whole token; false when
+/// the cursor is not after one.
+pub(crate) fn delete_token(input: &mut String, cursor: &mut usize, pastes: &[String]) -> bool {
+    let end = input
+        .char_indices()
+        .nth(*cursor)
+        .map_or(input.len(), |(i, _)| i);
+    let Some(token) = pastes
+        .iter()
+        .enumerate()
+        .map(|(i, t)| paste_token(i + 1, t))
+        .find(|token| input[..end].ends_with(token.as_str()))
+    else {
+        return false;
+    };
+    input.replace_range(end - token.len()..end, "");
+    *cursor -= token.chars().count();
+    true
+}
+
 pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -165,6 +185,12 @@ pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool 
             app.answer_menu(c)
         }
         _ => {
+            if key.code == KeyCode::Backspace
+                && key.modifiers.is_empty()
+                && delete_token(&mut app.rhs_input, &mut app.rhs_cursor, &app.rhs_pastes)
+            {
+                return false;
+            }
             if line_edit::apply(&mut app.rhs_input, &mut app.rhs_cursor, key)
                 == line_edit::Edit::NotHandled
             {
@@ -690,38 +716,11 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
     if ctrl && key.code == KeyCode::Char('c') {
         return true;
     }
-    // Backspace right after a paste token removes the whole token.
-    if key.code == KeyCode::Backspace && key.modifiers.is_empty() {
-        let before: String = app.input.chars().take(app.cursor_pos).collect();
-        if before.ends_with(']') {
-            if let Some(start) = before.rfind("[Pasted text #") {
-                let token = &before[start..];
-                if app
-                    .pastes
-                    .iter()
-                    .enumerate()
-                    .any(|(i, t)| paste_token(i + 1, t) == token)
-                {
-                    let n = token.chars().count();
-                    let from = app.cursor_pos - n;
-                    let a = app
-                        .input
-                        .char_indices()
-                        .nth(from)
-                        .map(|(i, _)| i)
-                        .unwrap_or(app.input.len());
-                    let b = app
-                        .input
-                        .char_indices()
-                        .nth(app.cursor_pos)
-                        .map(|(i, _)| i)
-                        .unwrap_or(app.input.len());
-                    app.input.replace_range(a..b, "");
-                    app.cursor_pos = from;
-                    return false;
-                }
-            }
-        }
+    if key.code == KeyCode::Backspace
+        && key.modifiers.is_empty()
+        && delete_token(&mut app.input, &mut app.cursor_pos, &app.pastes)
+    {
+        return false;
     }
     // Typing and line editing (Ctrl+W, Option+Delete, Ctrl+U, Ctrl+A/E, ...).
     if line_edit::apply(&mut app.input, &mut app.cursor_pos, key) != line_edit::Edit::NotHandled {

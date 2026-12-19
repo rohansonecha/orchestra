@@ -8,6 +8,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocSpec};
+use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
 use crate::phases::Phases;
@@ -569,7 +570,7 @@ pub fn start_worker(
             if model.is_some() {
                 println!("--model ignored: reusing {}", s.name);
             }
-            let message = worker_message(role, &brief);
+            let message = Message::pasted(&worker_message(role, &brief));
             if commands::agent_alive(&s.name) {
                 commands::send_to_session(&s.name, &message)?;
                 return Ok(Started::Sent(s));
