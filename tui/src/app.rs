@@ -35,6 +35,24 @@ use crate::worktree;
 /// How long a delivered reply stays drawn while the transcript catches up.
 const DELIVERED_ECHO: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long after an Esc interrupt another Esc does nothing: the agent's
+/// status lags the interrupt, and on a slow link Esc gets pressed twice.
+const INTERRUPT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What Esc in the reply box does now (see `App::rhs_esc_action`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EscAction {
+    /// Interrupt the agent and send the messages queued for it.
+    SendQueue,
+    /// Interrupt the agent.
+    Interrupt,
+    /// Stay in the box and leave the agent alone: it was just interrupted,
+    /// or a reply to it is still on its way.
+    Hold,
+    /// Close the document viewer, or leave the box.
+    Leave,
+}
+
 /// Shown when the document viewer is asked for on a task with none yet.
 const NO_DOCS_YET: &str =
     "This task has no documents yet: plan.md and test-plan.md are written in Plan";
@@ -352,8 +370,8 @@ pub(crate) struct App {
     pub(crate) pulling: Option<String>,
     pub(crate) pulled_tx: std::sync::mpsc::Sender<PulledQueue>,
     pub(crate) pulled_rx: std::sync::mpsc::Receiver<PulledQueue>,
-    /// Last Esc interrupt from the reply box (session id, when): a second
-    /// Esc soon after leaves the reply box instead of interrupting again.
+    /// Last Esc interrupt from the reply box (session id, when): another
+    /// Esc within INTERRUPT_GRACE does nothing.
     pub(crate) interrupted: Option<(String, Instant)>,
     pub(crate) sent_tx: std::sync::mpsc::Sender<SentReply>,
     pub(crate) sent_rx: std::sync::mpsc::Receiver<SentReply>,
@@ -2502,6 +2520,10 @@ impl App {
             .entry(name.clone())
             .or_default()
             .push((text.clone(), state.clone()));
+        // A new message: the next Esc sends it, however recent the last one.
+        if self.interrupted.as_ref().is_some_and(|(id, _)| id == &sid) {
+            self.interrupted = None;
+        }
         let tx = self.sent_tx.clone();
         let target = self.sessions[idx].clone_for_read();
         std::thread::spawn(move || {
@@ -2810,59 +2832,103 @@ impl App {
         }
     }
 
-    /// Esc in the reply box, first match wins:
-    /// 0. a menu is showing and nothing is typed: keys.rs sends Esc to the
-    ///    agent instead (see `handle_rhs_reply_key`);
-    /// 1. the chosen agent is working or has queued messages: interrupt it
-    ///    (and send the queue), as Esc does in the agent's own terminal;
-    /// 2. the board's document viewer is open: close it;
-    /// 3. leave the reply box for the board's prompt (and the focus view
-    ///    for the board).
-    ///
-    /// A second Esc within 5 s of an interrupt skips step 1, since the
-    /// agent's status lags the interrupt. Esc and Ctrl+G close the document
-    /// viewer (only Ctrl+G while a menu is showing).
-    pub(crate) fn rhs_escape(&mut self) {
-        if let Some(idx) = self.rhs_session() {
-            let sid = self.sessions[idx].id.clone();
-            let just_interrupted = self.interrupted.as_ref().is_some_and(|(id, t)| {
-                id == &sid && t.elapsed() < std::time::Duration::from_secs(5)
-            });
-            let queued = self.selected_has_queue();
-            let working = self.status_of(&self.sessions[idx]) == crate::agent_view::Status::Working;
-            if !just_interrupted && (queued || working) {
-                self.interrupted = Some((sid.clone(), Instant::now()));
-                let name = self.sessions[idx].name.clone();
-                let backend = self.sessions[idx].backend;
-                let next = if self.focus_task.is_none() && self.rhs_view().doc_open {
-                    "closes the documents"
-                } else {
-                    "leaves the reply box"
-                };
-                self.status_message = if queued {
-                    format!(
-                        "Interrupted '{}' — sending the queued messages · Esc again {next}",
-                        self.sessions[idx].display_title()
-                    )
-                } else {
-                    format!(
-                        "Interrupted '{}' · Esc again {next}",
-                        self.sessions[idx].display_title()
-                    )
-                };
-                self.mark_preview_stale(&sid);
-                self.activity_scanned = None;
-                std::thread::spawn(move || {
-                    let _ = if queued {
-                        commands::interrupt_and_send_queued(&name, backend)
-                    } else {
-                        commands::interrupt(&name)
-                    };
-                });
-                return;
-            }
+    /// What Esc in the reply box does now. The key and the footer's hint
+    /// both use it. Esc leaves the box only when the agent is not working
+    /// and nothing is queued for it.
+    pub(crate) fn rhs_esc_action(&self) -> EscAction {
+        let Some(idx) = self.rhs_session() else {
+            return EscAction::Leave;
+        };
+        let s = &self.sessions[idx];
+        let interrupted = self
+            .interrupted
+            .as_ref()
+            .filter(|(id, _)| id == &s.id)
+            .map(|(_, at)| at.elapsed());
+        if interrupted.is_some_and(|t| t < INTERRUPT_GRACE) {
+            return EscAction::Hold;
         }
-        self.rhs_leave();
+        let status = self.status_of(s);
+        if self.selected_has_queue() {
+            return EscAction::SendQueue;
+        }
+        if status == agent_view::Status::Working {
+            return EscAction::Interrupt;
+        }
+        // The chat still shows a queued message though the agent looks idle:
+        // one of the two is out of date. Send it once. A queue entry that a
+        // killed agent left open would otherwise keep Esc from ever leaving.
+        // Claude Code's queue is in the cached chat, pi's and Codex's in
+        // `activity`.
+        let shown_queue = self
+            .activity
+            .get(&s.name)
+            .is_some_and(|a| !a.queued.is_empty())
+            || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
+                lines
+                    .iter()
+                    .any(|l| l.kind == kanban_view::PreviewKind::Queued)
+            });
+        if status == agent_view::Status::Ready && shown_queue && interrupted.is_none() {
+            return EscAction::SendQueue;
+        }
+        let (_, delivered) = self.rhs_pending_texts(idx);
+        let sending = self.sending.get(&s.name).is_some_and(|l| !l.is_empty());
+        if sending || !delivered.is_empty() {
+            return EscAction::Hold;
+        }
+        EscAction::Leave
+    }
+
+    /// Esc in the reply box (a menu with nothing typed is handled before, in
+    /// keys.rs `handle_rhs_reply_key`): interrupt the agent and send what is
+    /// queued, as Esc does in the agent's own terminal. The cursor stays in
+    /// the box unless the agent is idle with nothing queued; Ctrl+G always
+    /// leaves. See `rhs_esc_action`.
+    pub(crate) fn rhs_escape(&mut self) {
+        let action = self.rhs_esc_action();
+        let (EscAction::SendQueue | EscAction::Interrupt | EscAction::Hold, Some(idx)) =
+            (action, self.rhs_session())
+        else {
+            self.rhs_leave();
+            return;
+        };
+        let sid = self.sessions[idx].id.clone();
+        let title = self.sessions[idx].display_title();
+        let next = if self.focus_task.is_none() && self.rhs_view().doc_open {
+            "Ctrl+G closes the documents"
+        } else {
+            "Ctrl+G leaves the reply box"
+        };
+        let just_interrupted = self
+            .interrupted
+            .as_ref()
+            .is_some_and(|(id, at)| id == &sid && at.elapsed() < INTERRUPT_GRACE);
+        self.status_message = match action {
+            EscAction::SendQueue => {
+                format!("Interrupted '{title}' — sending the queued messages · {next}")
+            }
+            EscAction::Hold if !just_interrupted => {
+                format!("Your reply is on its way to '{title}' · {next}")
+            }
+            EscAction::Hold => format!("Already interrupted '{title}' · {next}"),
+            _ => format!("Interrupted '{title}' · {next}"),
+        };
+        if action == EscAction::Hold {
+            return;
+        }
+        self.interrupted = Some((sid.clone(), Instant::now()));
+        self.mark_preview_stale(&sid);
+        self.activity_scanned = None;
+        let name = self.sessions[idx].name.clone();
+        let backend = self.sessions[idx].backend;
+        std::thread::spawn(move || {
+            let _ = if action == EscAction::SendQueue {
+                commands::interrupt_and_send_queued(&name, backend)
+            } else {
+                commands::interrupt(&name)
+            };
+        });
     }
 
     /// Leave the reply box without touching the agent: close the board's
@@ -6789,6 +6855,203 @@ mod tests {
             "the next Esc goes to the board's prompt"
         );
         assert!(app.interrupted.is_none());
+    }
+
+    /// The chat's agent is working.
+    fn set_working(app: &mut App) {
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        app.activity.insert(
+            name,
+            Activity {
+                working: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// The chat's cached thread shows a queued message.
+    fn add_queued_line(app: &mut App) {
+        let sid = app.sessions[app.rhs_session().unwrap()].id.clone();
+        app.preview_cache.insert(
+            sid,
+            (
+                None,
+                vec![PreviewLine {
+                    kind: kanban_view::PreviewKind::Queued,
+                    text: "queued one".into(),
+                }],
+            ),
+        );
+    }
+
+    /// The chat's agent was interrupted longer ago than INTERRUPT_GRACE.
+    fn age_interrupt(app: &mut App) {
+        let sid = app.sessions[app.rhs_session().unwrap()].id.clone();
+        let at = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(6))
+            .unwrap();
+        app.interrupted = Some((sid, at));
+    }
+
+    fn press_esc(app: &mut App) {
+        press(
+            app,
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        );
+    }
+
+    #[test]
+    fn esc_with_a_queue_stays_in_the_reply_box() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        add_queued_line(&mut app);
+        press_esc(&mut app);
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert!(app.status_message.contains("sending the queued messages"));
+        assert!(app.interrupted.is_some());
+    }
+
+    #[test]
+    fn a_second_esc_stays_in_the_reply_box() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        add_queued_line(&mut app);
+        press_esc(&mut app);
+        press_esc(&mut app);
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert!(app.status_message.contains("Already interrupted"));
+        assert!(app.status_message.contains("Ctrl+G leaves the reply box"));
+    }
+
+    #[test]
+    fn a_second_esc_keeps_the_documents_open() {
+        let (mut app, _) = task_with_workers();
+        app.select_doc(0);
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        press_esc(&mut app);
+        press_esc(&mut app);
+        assert!(app.rhs_view().doc_open);
+        assert!(app.status_message.contains("Ctrl+G closes the documents"));
+    }
+
+    #[test]
+    fn esc_interrupts_again_after_the_grace() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        age_interrupt(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::Interrupt);
+    }
+
+    #[test]
+    fn esc_sends_a_queue_the_status_missed() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        add_queued_line(&mut app);
+        press_esc(&mut app);
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert!(app.status_message.contains("sending the queued messages"));
+    }
+
+    #[test]
+    fn a_leftover_queue_entry_does_not_trap_the_cursor() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        add_queued_line(&mut app);
+        age_interrupt(&mut app);
+        press_esc(&mut app);
+        assert_ne!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn esc_sends_a_pi_queue_the_status_missed() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        app.activity.insert(
+            name,
+            Activity {
+                queued: vec!["q".into()],
+                working: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
+    }
+
+    /// Send "more" from the reply box. The session's directory is missing,
+    /// so the resume that a dead agent gets starts nothing.
+    fn send_reply(app: &mut App) {
+        let idx = app.rhs_session().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        app.sessions[idx].worktree_path = dir.path().join("gone").to_string_lossy().into_owned();
+        app.rhs_input = "more".into();
+        app.send_rhs_reply();
+        assert!(app.sending.contains_key(&app.sessions[idx].name));
+    }
+
+    #[test]
+    fn a_new_reply_makes_esc_send_again() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        add_queued_line(&mut app);
+        press_esc(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::Hold);
+        send_reply(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
+    }
+
+    #[test]
+    fn a_new_reply_after_an_old_interrupt_is_sent_when_idle() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        age_interrupt(&mut app);
+        send_reply(&mut app);
+        app.sending.clear();
+        add_queued_line(&mut app);
+        assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
+    }
+
+    #[test]
+    fn esc_waits_for_a_reply_on_its_way() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let name = app.sessions[app.rhs_session().unwrap()].name.clone();
+        app.sending.insert(
+            name,
+            vec![("x".into(), queued_state(commands::SEND_TYPING))],
+        );
+        press_esc(&mut app);
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+        assert!(app.interrupted.is_none());
+        assert!(app.status_message.contains("on its way"));
+    }
+
+    #[test]
+    fn esc_leaves_when_idle_with_nothing_queued() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        press_esc(&mut app);
+        assert_ne!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn ctrl_g_leaves_with_a_queue() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        set_working(&mut app);
+        add_queued_line(&mut app);
+        press(
+            &mut app,
+            crossterm::event::KeyCode::Char('g'),
+            crossterm::event::KeyModifiers::CONTROL,
+        );
+        assert_ne!(app.input_mode, InputMode::RhsReply);
     }
 
     fn show_menu(app: &mut App) {
