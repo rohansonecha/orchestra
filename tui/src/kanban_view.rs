@@ -15,6 +15,7 @@ use crate::agent_view::{
     accent, bright, dim, fit, grey, red, render_overlay, rule, selected_bg, text, title_color,
     wrap_prompt, yellow, Overlay, Status,
 };
+use crate::message::Message;
 
 const MAX_PROMPT_LINES: usize = 6;
 const MAX_REPLY_LINES: usize = 4;
@@ -101,7 +102,11 @@ pub fn queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
     let Some(path) = crate::switch::native_transcript(sess) else {
         return Vec::new();
     };
-    to_queued(crate::history::claude_pending(&path))
+    let texts = crate::history::claude_pending(&path)
+        .iter()
+        .map(|t| Message::from_transcript(t).plain().trim().to_string())
+        .collect();
+    to_queued(texts)
 }
 
 /// pi and Codex keep queued messages in memory; read them off the pane.

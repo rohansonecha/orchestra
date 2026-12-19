@@ -669,9 +669,70 @@ function autoGrow(el) {
   el.style.height = 'auto';
   el.style.height = Math.min(el.scrollHeight, 110) + 'px';
 }
+// paste-ranges:start
+// Ranges [start, end) of `next` that were pasted, after an edit that turned
+// `old` into `next` with the caret at `caret`.
+function editRanges(ranges, old, next, caret, pasted) {
+  const max = Math.min(old.length, next.length, caret);
+  let p = 0;
+  while (p < max && old[p] === next[p]) p++;
+  let oldEnd = old.length, newEnd = next.length;
+  while (oldEnd > p && newEnd > p && old[oldEnd - 1] === next[newEnd - 1]) { oldEnd--; newEnd--; }
+  const delta = next.length - old.length;
+  const out = [];
+  for (const [a, b] of ranges) {
+    if (a < Math.min(b, p)) out.push([a, Math.min(b, p)]);
+    if (Math.max(a, oldEnd) < b) out.push([Math.max(a, oldEnd) + delta, b + delta]);
+  }
+  if (pasted && newEnd > p) out.push([p, newEnd]);
+  return out.sort((x, y) => x[0] - y[0]);
+}
+// Whether an input event put in pasted text. Some keyboards insert the
+// clipboard without saying so: one large insert counts as pasted, unless
+// it was dictated.
+function isPaste(inputType, inserted) {
+  if (/^insertFrom(Paste|Drop|Yank)/.test(inputType || '')) return true;
+  if (inputType === 'insertDictationResult') return false;
+  return inserted.length > 800 || inserted.split('\n').length > 4;
+}
+// `text` as [{text, pasted}], without the whitespace around it.
+function messageParts(text, ranges) {
+  const from = text.length - text.trimStart().length, to = text.trimEnd().length;
+  const parts = [];
+  const add = (a, b, pasted) => {
+    a = Math.max(a, from); b = Math.min(b, to);
+    if (a < b) parts.push({ text: text.slice(a, b), pasted });
+  };
+  let at = 0;
+  for (const [a, b] of ranges) { add(at, a, false); add(a, b, true); at = b; }
+  add(at, text.length, false);
+  return parts;
+}
+// paste-ranges:end
+
+// What each text box holds and which ranges of it were pasted.
+const boxes = {};
+function resetBox(id) { boxes[id] = { text: '', ranges: [], pasting: false }; }
+function clearBox(id) {
+  const el = document.getElementById(id);
+  el.value = '';
+  resetBox(id);
+  autoGrow(el);
+}
 ['ingestInput', 'replyInput'].forEach(id => {
   const el = document.getElementById(id);
-  el.addEventListener('input', () => {
+  resetBox(id);
+  for (const type of ['paste', 'drop']) {
+    el.addEventListener(type, () => { boxes[id].pasting = true; });
+  }
+  el.addEventListener('input', e => {
+    const b = boxes[id];
+    const caret = el.selectionStart;
+    const grown = el.value.length - b.text.length;
+    const inserted = el.value.slice(caret - Math.max(grown, 0), caret);
+    b.ranges = editRanges(b.ranges, b.text, el.value, caret, b.pasting || isPaste(e.inputType, inserted));
+    b.text = el.value;
+    b.pasting = false;
     autoGrow(el);
     // An edited or cleared text is another message: it gets its own id.
     const where = id === 'ingestInput' ? 'lead' : state.openId;
@@ -734,15 +795,16 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
   const text = inp.value.trim();
   if (!text) return;
   const label = btn.textContent;
+  const parts = messageParts(inp.value, boxes.ingestInput.ranges);
   btn.disabled = true;
   btn.textContent = 'Sending…';
   toast('Classifying…');
   try {
-    const r = await postJson('api/lead', { text, project: state.project, msg_id: messageId('lead', text) });
+    const r = await postJson('api/lead', { text, parts, project: state.project, msg_id: messageId('lead', text) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed'); return; }
     delete unsent.lead;
-    inp.value = ''; autoGrow(inp);
+    clearBox('ingestInput');
     state.phase = ORCHESTRATE.id;
     toast(d.message || 'Sent');
     await fetchBoard();
@@ -764,13 +826,14 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   if (!text) return;
   const to = state.openId;
   const label = btn.textContent;
+  const parts = messageParts(inp.value, boxes.replyInput.ranges);
   btn.disabled = true;
   btn.textContent = 'Sending…';
   try {
-    const r = await postJson(`api/tasks/${encodeURIComponent(to)}/reply`, { text, msg_id: messageId(to, text) });
+    const r = await postJson(`api/tasks/${encodeURIComponent(to)}/reply`, { text, parts, msg_id: messageId(to, text) });
     if (r.ok) {
       delete unsent[to];
-      inp.value = ''; autoGrow(inp);
+      clearBox('replyInput');
       toast('Sending…');
       setTimeout(() => loadMessages(state.openId, true), 600);
     } else {

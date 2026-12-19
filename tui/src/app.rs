@@ -22,6 +22,7 @@ use crate::db::{Db, Member, TaskRecord};
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
 use crate::keys::attach_to_session;
+use crate::message::{paste_token, Message};
 use crate::outbox::{self, OutRow};
 use crate::paths;
 use crate::phases::{self, Phases, ORCHESTRATE_KEY};
@@ -5329,21 +5330,7 @@ impl App {
 
 /// Replace paste tokens with the text they stand for.
 pub(crate) fn expand_pastes(input: &str, pastes: &[String]) -> String {
-    let mut out = input.to_string();
-    for (i, text) in pastes.iter().enumerate() {
-        out = out.replace(&paste_token(i + 1, text), text);
-    }
-    out
-}
-
-/// How a paste shows in the prompt, e.g. `[Pasted text #1 +12 lines]`.
-pub(crate) fn paste_token(n: usize, text: &str) -> String {
-    let lines = text.lines().count();
-    if lines > 1 {
-        format!("[Pasted text #{n} +{lines} lines]")
-    } else {
-        format!("[Pasted text #{n}, {} chars]", text.chars().count())
-    }
+    Message::from_box(input, pastes).plain()
 }
 
 /// What the agent in a tmux session is doing, read from its pane.

@@ -12,6 +12,7 @@ use crossterm::terminal::{
 use crate::app::*;
 use crate::commands;
 use crate::line_edit;
+use crate::message::paste_token;
 use crate::session::{self, SessionState};
 
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {

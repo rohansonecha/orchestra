@@ -42,6 +42,8 @@ mod keys;
 mod lead;
 mod line_edit;
 mod lowprio;
+#[allow(dead_code)] // the senders do not use all of it yet
+mod message;
 mod outbox;
 mod paths;
 mod phases;

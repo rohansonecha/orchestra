@@ -49,6 +49,10 @@ echo "--- Low-priority commands ---"
 bash "$SCRIPT_DIR/low_priority.sh"
 echo ""
 
+echo "--- Phone page ---"
+node "$SCRIPT_DIR/pwa_paste.mjs"
+echo ""
+
 echo "--- Rust unit tests ---"
 cd "$SCRIPT_DIR/../tui" && env -u TMUX cargo test --quiet 2>&1 | tail -5
 echo ""
