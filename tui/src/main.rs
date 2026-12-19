@@ -20,7 +20,6 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 mod agent_view;
@@ -382,7 +381,7 @@ fn main() -> anyhow::Result<()> {
         event::EnableBracketedPaste,
         event::EnableMouseCapture
     )?;
-    let backend = CrosstermBackend::new(stdout);
+    let backend = term_frame::FrameBackend::new(term_frame::unbuffered_stdout()?);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
@@ -397,37 +396,26 @@ fn main() -> anyhow::Result<()> {
     // when none did) to the end of its draw: the lag Rohan sees.
     let mut input_frame: Option<health::FrameTimer> = None;
     'main: loop {
+        let typed = input_frame.is_some();
         let mut frame = input_frame.take().unwrap_or_default();
         let returned = app.needs_clear;
-        term_frame::begin(terminal.backend_mut())?;
         if app.needs_clear {
             terminal.clear()?;
             app.needs_clear = false;
         }
-        // Session state is reloaded about once a second, and right after
-        // returning from a session, on the poller's thread.
-        health::phase(health::REFRESH);
-        app.poll_background();
-        app.refresh_sessions(returned);
-        frame.mark("refresh");
-        health::phase(health::ACTIVITY);
-        app.refresh_activity();
-        frame.mark("activity");
+        // Input is drawn before anything else runs, so applying a reload
+        // never delays the echo of a key. Other passes draw what they load.
+        if !typed {
+            refresh(&mut app, returned, &mut frame);
+        }
         health::phase(health::DRAW);
         app.sync_rhs_draft();
-        app.save_view();
-        frame.mark("save view");
         let mut built = None;
-        let completed = match terminal.draw(|f| {
+        // Also sends the frame to the terminal, as one write (term_frame.rs).
+        let completed = terminal.draw(|f| {
             ui(f, &mut app);
             built = Some(Instant::now());
-        }) {
-            Ok(c) => c,
-            Err(e) => {
-                term_frame::end(terminal.backend_mut()).ok();
-                return Err(e.into());
-            }
-        };
+        })?;
         if let Some(b) = built {
             frame.mark("draw");
             health::profile("flush", b);
@@ -439,8 +427,12 @@ fn main() -> anyhow::Result<()> {
             frame.summary(),
             view.clone(),
         );
-        term_frame::end(terminal.backend_mut())?;
         frame.mark("bug ring");
+        app.save_view();
+        frame.mark("save view");
+        if typed {
+            refresh(&mut app, returned, &mut frame);
+        }
         frame.finish(&view);
         if let Some(p) = &frame_log {
             use std::io::Write;
@@ -459,7 +451,10 @@ fn main() -> anyhow::Result<()> {
         // next redraw, so fast typing and pastes land at once.
         // Poll faster while an async preview or classification is in flight so
         // the RHS pane updates promptly without blocking arrow keys.
-        let poll_ms = if !app.preview_loading.is_empty() {
+        let poll_ms = if typed {
+            // The refresh above may have changed the screen: draw it soon.
+            15
+        } else if !app.preview_loading.is_empty() {
             40
         } else {
             200
@@ -519,6 +514,19 @@ fn main() -> anyhow::Result<()> {
     view_state::save_to(&view_state::file(), &app.view_state());
     session::save_sessions(&app.sessions);
     Ok(())
+}
+
+/// Apply what the background threads loaded and ask for the next loads.
+/// Session state is reloaded about once a second, and at once when
+/// `returned` from a session, on the poller's thread.
+fn refresh(app: &mut App, returned: bool, frame: &mut health::FrameTimer) {
+    health::phase(health::REFRESH);
+    app.poll_background();
+    app.refresh_sessions(returned);
+    frame.mark("refresh");
+    health::phase(health::ACTIVITY);
+    app.refresh_activity();
+    frame.mark("activity");
 }
 
 /// What the screen shows, for the health status file.

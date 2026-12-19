@@ -29,6 +29,10 @@ echo "--- Upgrade Safety ---"
 bash "$SCRIPT_DIR/upgrade.sh"
 echo ""
 
+echo "--- Typing: cursor and echo ---"
+bash "$SCRIPT_DIR/typing.sh"
+echo ""
+
 echo "--- orchestra task CLI ---"
 (cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
 echo ""
