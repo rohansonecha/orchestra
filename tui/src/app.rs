@@ -7354,7 +7354,7 @@ mod tests {
         let name = app.sessions[app.rhs_session().unwrap()].name.clone();
         app.sending.insert(
             name,
-            vec![("x".into(), queued_state(commands::SEND_TYPING))],
+            vec![(Message::typed("x"), queued_state(commands::SEND_TYPING))],
         );
         press_esc(&mut app);
         assert_eq!(app.input_mode, InputMode::RhsReply);

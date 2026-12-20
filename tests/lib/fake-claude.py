@@ -13,8 +13,8 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
   slow-enter     `box`, but the first Enter is ignored
-  stalled        `box`, but it reads nothing for 3 s, so everything typed
-                 arrives in one read
+  stalled        `box`, but once input arrives it reads nothing for 3 s, so
+                 everything typed arrives in one read
 
 Like Claude Code, it tells pasted from typed text by how it arrives (see
 `keys`) and puts long pastes between tags in the row it writes.
@@ -28,6 +28,7 @@ import glob
 import json
 import os
 import re
+import select
 import sys
 import time
 import tty
@@ -132,6 +133,8 @@ def box(sid, mode, typed):
 
     show()
     if mode == "stalled":
+        # Not from the start: orchestra waits a few seconds before it types.
+        select.select([0], [], [])
         time.sleep(3)
     for run, pasted in typed:
         if run == "\r" and not pasted:
