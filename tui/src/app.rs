@@ -8039,6 +8039,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_reply_keeps_its_paste() {
+        let (mut app, _) = task_with_workers();
+        app.input_mode = InputMode::RhsReply;
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let sent =
+            Message::from_parts([("look at ".into(), false), ("a\nb\nc\nd\ne".into(), true)]);
+        let id = app.store_reply(&sid, &sent).unwrap();
+        app.db.outbox_fail(&id, "no input box").unwrap();
+        app.outbox.insert(sid, app.db.outbox_rows());
+        app.pull_back_queued();
+        assert_eq!(Message::from_box(&app.rhs_input, &app.rhs_pastes), sent);
+        assert!(app.db.outbox_rows().is_empty());
+    }
+
+    #[test]
     fn a_failed_reply_leaves_the_outbox_for_the_reply_box() {
         let (mut app, _) = task_with_workers();
         let idx = app.rhs_session().unwrap();
