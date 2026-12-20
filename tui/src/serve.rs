@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 
 use crate::app::{pane_state, PaneState};
 use crate::classify::{self, IngestKind};
-use crate::commands;
 use crate::db::Db;
 use crate::docs;
 use crate::kanban_view::{self, PreviewKind};
 use crate::lead;
+use crate::outbox::{self, OutRow};
 use crate::phases::Phases;
 use crate::render::ago;
 use crate::session::{self, Session, SessionState};
@@ -53,6 +53,12 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(60));
         crate::watch::ensure();
     });
+    // Rows of no session: the page got no answer and still has the text.
+    let db = Db::open_default();
+    if let Err(e) = db.outbox_remove_session("") {
+        eprintln!("outbox: {e}");
+    }
+    outbox::settle_dead(&db);
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = handle_conn(stream);
@@ -108,6 +114,7 @@ fn write_resp(
         200 => "OK",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -171,6 +178,11 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
                         ("POST", "project") => api_move_project(&id, body),
                         _ => json_err(404, "not found"),
                     };
+                }
+            }
+            if let (Some(rest), "POST") = (path.strip_prefix("/api/outbox/"), method) {
+                if let Some((id, action)) = rest.split_once('/') {
+                    return api_outbox(&Db::open_default(), &percent_decode(id), action);
                 }
             }
             json_err(404, "not found")
@@ -404,7 +416,7 @@ fn pick_lead_project(
 
 /// `POST /api/lead {text, project}`: classify the text to a project and send
 /// it to that project's orchestrator, starting it if needed.
-fn api_lead(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+fn api_lead(body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
@@ -412,12 +424,72 @@ fn api_lead(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     if text.is_empty() {
         return json_err(400, "empty text");
     }
+    match message_id(&v) {
+        Ok(id) => send_to_lead(&id, text, &v),
+        Err(e) => json_err(400, &e),
+    }
+}
+
+/// `api_lead` once the message is checked. An orchestrator that exists gets
+/// it through the outbox; one that does not is started with it.
+fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
     let mut db = Db::open_default();
     let classified =
         classify::classify_project(text, &db.list_projects(), &classify::repo_hints(&db));
     let (project, note) = pick_lead_project(classified, v.get("project").and_then(Value::as_str));
+    // Read before the row below: the first request stores its row, then its
+    // orchestrator, so a repeat that finds the one also finds the other.
+    let orchestrator = lead::session(&db, &project);
+    let still_starting = || {
+        json_err(
+            409,
+            &format!("The {project} orchestrator is still starting; press send again in a moment."),
+        )
+    };
+    // A row of no session: an earlier request with this id started it.
+    if let Some(row) = db.outbox_row(id).filter(|r| r.session_id.is_empty()) {
+        // That request crashed, and its row was failed: start over.
+        if row.state == outbox::SENDING || !db.outbox_discard(id) {
+            return still_starting();
+        }
+    }
+    if let Some(s) = orchestrator {
+        return match send_from_outbox(id, &s.id, text) {
+            Ok(()) => json_ok(json!({
+                "ok": true,
+                "id": s.id,
+                "project": project,
+                "started": false,
+                "message": format!("{note} · sending to the {project} orchestrator"),
+            })),
+            Err(e) => json_err(500, &e),
+        };
+    }
+    // Starting one can outlast the page's 15 s: the row, of no session yet,
+    // refuses the id when the page sends it again meanwhile.
+    let row = OutRow::new(id.into(), "", outbox::REPLY, text, outbox::SENDING);
+    if matches!(db.outbox_add(&row), Ok(false)) {
+        if db.outbox_row(id).is_some_and(|r| r.session_id.is_empty()) {
+            return still_starting();
+        }
+        return json_ok(json!({
+            "ok": true,
+            "project": project,
+            "started": false,
+            "message": format!("{note} · sent to the {project} orchestrator"),
+        }));
+    }
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
-    match lead::ensure(&mut db, &project, &fallback, text) {
+    let sent = lead::ensure(&mut db, &project, &fallback, text);
+    let settled = match &sent {
+        Ok(_) => db.outbox_delivered(id, session::unix_now()),
+        // The page keeps the text and may send it again.
+        Err(_) => db.outbox_remove(id),
+    };
+    if let Err(e) = settled {
+        eprintln!("outbox {id}: {e}");
+    }
+    match sent {
         Ok((s, started)) => {
             let what = if started { "started" } else { "sent to" };
             json_ok(json!({
@@ -433,6 +505,15 @@ fn api_lead(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
             &format!("Could not reach the {project} orchestrator: {e}"),
         ),
     }
+}
+
+/// The session's messages that did not reach its agent yet.
+fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
+    db.outbox_rows()
+        .iter()
+        .filter(|r| r.session_id == session_id)
+        .map(|r| json!({"id": r.id, "kind": r.kind, "text": r.text, "state": r.state, "error": r.error}))
+        .collect()
 }
 
 fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
@@ -497,6 +578,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "task_id": t.map(|r| r.id.as_str()),
         "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),
         "messages": messages,
+        "outbox": outbox_json(&db, &s.id),
     }))
 }
 
@@ -543,7 +625,49 @@ fn api_doc_in(
     }))
 }
 
-fn api_reply(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
+type Response = (u16, &'static str, Vec<u8>);
+
+/// The page's id for a message (8 to 64 characters of `[A-Za-z0-9-]`), or a
+/// new one when it sent none. The page sends the same id again when it got
+/// no answer, so a message is never taken twice.
+fn message_id(v: &Value) -> Result<String, String> {
+    let Some(id) = v.get("msg_id") else {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    };
+    id.as_str()
+        .filter(|id| (8..=64).contains(&id.len()))
+        .filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+        .map(str::to_string)
+        .ok_or_else(|| "malformed msg_id".into())
+}
+
+/// Put a phone message for `session_id` in the outbox and send it from a
+/// thread. An id the outbox knows is not sent again.
+fn send_from_outbox(id: &str, session_id: &str, text: &str) -> Result<(), String> {
+    // Not `open_default`: its in-memory fallback would lose the message.
+    let added = Db::open(&crate::paths::db_file()).and_then(|db| {
+        db.outbox_add(&OutRow::new(
+            id.into(),
+            session_id,
+            outbox::REPLY,
+            text,
+            outbox::SENDING,
+        ))
+    });
+    if added.map_err(|e| format!("not sent: the database is not available ({e})"))? {
+        deliver_on_thread(id);
+    }
+    Ok(())
+}
+
+fn deliver_on_thread(id: &str) {
+    let id = id.to_string();
+    std::thread::spawn(move || outbox::deliver(&id));
+}
+
+/// `POST /api/tasks/<session id>/reply {text, msg_id}`: answers at once; the
+/// chat shows the message as sending until the agent has it.
+fn api_reply(session_id: &str, body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
@@ -551,38 +675,37 @@ fn api_reply(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     if text.is_empty() {
         return json_err(400, "empty reply");
     }
-    let mut sessions = session::load_sessions();
-    let live = session::tmux_sessions();
-    let Some(s) = sessions.iter_mut().find(|s| s.id == id) else {
-        return json_err(404, "task not found");
+    let id = match message_id(&v) {
+        Ok(id) => id,
+        Err(e) => return json_err(400, &e),
     };
-    s.refresh_state(&live);
-    if !commands::agent_alive(&s.name) {
-        s.origin = session::Origin::Resumed;
-        let _ = session::spawn(s);
-        session::save_session(s);
+    if !session::load_sessions().iter().any(|s| s.id == session_id) {
+        return json_err(404, "task not found");
     }
-    // Refuse at once, so the caller keeps its text, when the pane runs
-    // another session; the typing itself stays off this request.
-    commands::wait_until_ready(&s.name);
-    let checked = commands::pane_procs(&s.name)
-        .ok_or_else(|| format!("no pane for tmux session {}", s.name))
-        .and_then(|procs| commands::pane_runs(s, &procs));
-    if let Err(e) = checked {
-        return json_err(409, &format!("not sent: {e}"));
+    match send_from_outbox(&id, session_id, text) {
+        Ok(()) => json_ok(json!({ "ok": true, "id": id })),
+        Err(e) => json_err(500, &e),
     }
-    let target = s.clone_for_read();
-    let text_owned = text.to_string();
-    std::thread::spawn(move || {
-        if let Err(e) = commands::send_to_session_as(
-            &target,
-            &text_owned,
-            &std::sync::atomic::AtomicU8::new(commands::SEND_PENDING),
-        ) {
-            eprintln!("reply to {} not delivered: {e}", target.name);
+}
+
+/// `POST /api/outbox/<id>/resend` and `/discard`.
+fn api_outbox(db: &Db, id: &str, action: &str) -> Response {
+    let done = match action {
+        "resend" => {
+            let claimed = db.outbox_claim(id, outbox::FAILED, outbox::SENDING, session::unix_now());
+            if claimed {
+                deliver_on_thread(id);
+            }
+            claimed
         }
-    });
-    json_ok(json!({ "ok": true }))
+        "discard" => db.outbox_discard(id),
+        _ => return json_err(404, "not found"),
+    };
+    if done {
+        json_ok(json!({ "ok": true }))
+    } else {
+        json_err(409, "this message is being sent or is gone")
+    }
 }
 
 fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
@@ -606,9 +729,7 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         Err(e) => return json_err(400, &e),
     };
     for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
-        std::thread::spawn(move || {
-            task::send_notice(&n);
-        });
+        outbox::notify_on_thread(n);
     }
     let mut message = format!("Moved to {}", moved.to_label);
     if let Some(n) = moved.note {
@@ -662,6 +783,54 @@ mod tests {
         assert!(!page.contains("taskToggle"));
         assert!(!page.contains("api/ingest"));
         assert!(page.contains("Tell an orchestrator…"));
+    }
+
+    #[test]
+    fn malformed_message_ids_are_refused() {
+        for id in ["short", "has space 123", "a/b/c/d/e/f", &"x".repeat(65)] {
+            let body = json!({"text": "hi", "msg_id": id}).to_string();
+            for path in ["/api/tasks/no-such-session/reply", "/api/lead"] {
+                assert_eq!(route("POST", path, body.as_bytes()).0, 400, "{path} {id}");
+            }
+        }
+        let own = json!({"msg_id": "0123-abcd"});
+        assert_eq!(message_id(&own).unwrap(), "0123-abcd");
+        assert_eq!(message_id(&json!({})).unwrap().len(), 36);
+    }
+
+    #[test]
+    fn outbox_actions_need_a_message_that_is_not_being_sent() {
+        let db = Db::open_in_memory().unwrap();
+        for action in ["resend", "discard"] {
+            assert_eq!(api_outbox(&db, "no-such-id", action).0, 409, "{action}");
+        }
+        let row = OutRow::new("m1".into(), "s1", outbox::REPLY, "hi", outbox::SENDING);
+        db.outbox_add(&row).unwrap();
+        assert_eq!(outbox_json(&db, "s1")[0]["state"], json!("sending"));
+        assert!(outbox_json(&db, "s2").is_empty());
+        assert_eq!(api_outbox(&db, "m1", "resend").0, 409);
+        assert_eq!(api_outbox(&db, "m1", "discard").0, 409);
+        db.outbox_fail("m1", "no pane").unwrap();
+        assert_eq!(api_outbox(&db, "m1", "discard").0, 200);
+        assert_eq!(api_outbox(&db, "m1", "other").0, 404);
+    }
+
+    #[test]
+    fn page_drops_the_id_of_an_edited_message() {
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        let (_, listener) = page.split_once("el.addEventListener('input'").unwrap();
+        let (listener, _) = listener.split_once("});").unwrap();
+        assert!(listener.contains("delete unsent[where]"), "{listener}");
+    }
+
+    #[test]
+    fn page_shows_undelivered_messages() {
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        for needle in ["data-outbox", "Not delivered:", "msg_id", "AbortController"] {
+            assert!(page.contains(needle), "{needle}");
+        }
     }
 
     #[test]

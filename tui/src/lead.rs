@@ -9,6 +9,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocStatus};
+use crate::outbox::{self, Told};
 use crate::phases::Phases;
 use crate::repo;
 use crate::session::{self, Session};
@@ -86,18 +87,25 @@ pub(crate) struct Ops<'a> {
 /// Serializes `ensure` for one tmux name across threads and processes (the
 /// TUI, `orchestra serve`, `orchestra project start`).
 pub(crate) fn lock(name: &str) -> Result<std::fs::File, String> {
-    let dir = crate::paths::state_dir().join("locks");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let f = open_lock(&locks_dir(), name)?;
+    f.lock().map_err(|e| format!("cannot lock {name}: {e}"))?;
+    Ok(f)
+}
+
+pub(crate) fn locks_dir() -> PathBuf {
+    crate::paths::state_dir().join("locks")
+}
+
+/// Open `<dir>/<name>.lock`, creating both, without locking it.
+pub(crate) fn open_lock(dir: &Path, name: &str) -> Result<std::fs::File, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{name}.lock"));
-    let f = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    f.lock()
-        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
-    Ok(f)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
 /// Send `first_message` to `project`'s orchestrator, resuming it when
@@ -115,13 +123,14 @@ pub fn ensure(
         exists: &session::tmux_alive,
         saved: &spawn::find_session,
         spawn: &|s| session::spawn(s).map_err(|e| e.to_string()),
-        resume: &session::resume,
+        resume: &commands::resume_ready,
         send: &|s: &Session, t: &str| {
             commands::send_to_session_as(
                 s,
                 t,
                 &std::sync::atomic::AtomicU8::new(commands::SEND_PENDING),
             )
+            .map_err(String::from)
         },
         save: &session::save_session,
     };
@@ -210,7 +219,7 @@ fn in_use(name: &str) -> String {
 }
 
 fn short(id: &str) -> String {
-    id.chars().take(8).collect()
+    task::short_id(id)
 }
 
 /// What a task orchestrator's `orchestra project notify` types into the lead.
@@ -459,7 +468,7 @@ pub fn status_text(db: &Db, project: &str) -> String {
     }
     let now = session::unix_now();
     out.push_str(&format!(
-        "{:<8}  {:<18} {:<11} {:<24} {:<14} title\n",
+        "{:<13}  {:<18} {:<11} {:<24} {:<14} title\n",
         "task", "phase since", "mode", "state", "waits for"
     ));
     for t in &open {
@@ -650,10 +659,7 @@ pub(crate) fn start_repo(db: &Db, project: &str, cwd: &Path) -> Result<PathBuf, 
 }
 
 fn kill_tmux(name: &str) {
-    let _ = crate::tmux::cmd(["kill-session", "-t", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    session::kill_tmux(name);
 }
 
 /// Move `s`'s files in `dir` from `<name>` to `<name>-<id8>` and rename it,
@@ -661,7 +667,8 @@ fn kill_tmux(name: &str) {
 /// Returns the new directory.
 pub(crate) fn move_aside_in(dir: &Path, s: &mut Session) -> Result<PathBuf, String> {
     let old = dir.join(&s.name);
-    s.name = format!("{}-{}", s.name, short(&s.id));
+    let id8: String = s.id.chars().take(8).collect();
+    s.name = format!("{}-{id8}", s.name);
     let new = dir.join(&s.name);
     std::fs::rename(&old, &new).map_err(|e| format!("cannot move {}: {e}", old.display()))?;
     let json = serde_json::to_string_pretty(&*s).map_err(|e| e.to_string())?;
@@ -781,12 +788,16 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let p = t.project.clone();
             let phases = db.phases();
             let msg = notice_text(&task_title(&db, &t), &t.id, phases.label(&t.phase), &text);
-            match session(&db, &p).filter(|s| commands::agent_alive(&s.name)) {
-                Some(s) => {
-                    commands::send_to_session(&s.name, &msg)?;
-                    println!("Told the {p} orchestrator.");
-                }
-                None => println!("The {p} orchestrator is not running; it will see the task in orchestra project status."),
+            let Some(s) = session(&db, &p) else {
+                return Err(format!(
+                    "The {p} project has no orchestrator; tell Rohan here."
+                ));
+            };
+            match outbox::notify(&db, &s, &msg) {
+                Told::Sent => println!("Told the {p} orchestrator."),
+                Told::Held if commands::agent_alive(&s.name) => println!("{}", task::held_on_question(&p)),
+                Told::Held => println!("Queued for the {p} orchestrator: Rohan sees it in its chat now, and orchestra is starting it."),
+                Told::Failed(e) => return Err(format!("Not confirmed: {e}")),
             }
         }
         Cmd::Tell { task: key, text } => {
@@ -796,10 +807,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .orchestrator_of(&t.id)
                 .and_then(|id| spawn::find_session(&id))
                 .ok_or("the task has no orchestrator session")?;
-            commands::resume_ready(&mut orch).map_err(|e| format!("Not told: {e}"))?;
             let sent_at = session::unix_now();
             let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
-            commands::send_to_session_as(&orch, &relay_text(via.as_deref(), &text), &state)
+            commands::resume_and_send(&mut orch, &relay_text(via.as_deref(), &text), &state)
                 .map_err(|e| format!("Not told: {e}"))?;
             if via.is_some() {
                 set_reply_owed(&t.id, sent_at);
@@ -916,7 +926,7 @@ mod tests {
                 "Plan",
                 "plan ready for approval: /x/plan.md"
             ),
-            "[orchestra] Dark theme (01234567, Plan): plan ready for approval: /x/plan.md"
+            "[orchestra] Dark theme (0123456789abc, Plan): plan ready for approval: /x/plan.md"
         );
         assert_eq!(
             relay_text(Some("orchestra"), "approve the plan"),
@@ -939,7 +949,7 @@ mod tests {
         let told = 1796848494;
         let t = unanswered_text(
             "TPUs",
-            "0123456789",
+            "0123456789abcdef",
             "Investigate",
             told,
             "idle",
@@ -948,7 +958,7 @@ mod tests {
         assert_eq!(
             t,
             format!(
-                "[orchestra] TPUs (01234567, Investigate) did not answer your message \
+                "[orchestra] TPUs (0123456789abc, Investigate) did not answer your message \
                  (sent {}) with orchestra project notify; its session is idle. Its last \
                  message ({}): \"a b c\"",
                 utc_time(told),
@@ -1151,7 +1161,7 @@ mod tests {
             out.starts_with("Project orchestra · default mode: in the loop · lead: none\n"),
             "{out}"
         );
-        // UUID v7 ids made in the same millisecond share their first 8
+        // UUID v7 ids made in the same millisecond share their first 13
         // characters, so check the sections by position.
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 5, "{out}");
@@ -1160,7 +1170,7 @@ mod tests {
             "{out}"
         );
         let open = lines[2];
-        assert!(open.starts_with(&a[..8]), "{open}");
+        assert!(open.starts_with(&a[..13]), "{open}");
         assert!(
             open.contains("Plan ") && open.contains("in the loop") && open.contains("stopped"),
             "{open}"
@@ -1168,9 +1178,9 @@ mod tests {
         // The phase carries the time the task entered it.
         let at = db.entered_at(&a, "plan").unwrap();
         assert!(open.contains(&format!("Plan {}", since(at, at))), "{open}");
-        assert!(open.ends_with(&format!("*{}", &a[..8])), "{open}");
+        assert!(open.ends_with(&format!("*{}", &a[..13])), "{open}");
         assert_eq!(lines[3], "Done in the last 7 days:");
-        assert_eq!(lines[4], format!("{}  {}", &b[..8], &b[..8]));
+        assert_eq!(lines[4], format!("{}  {}", &b[..13], &b[..13]));
         assert!(status_text(&db, "empty").contains("No open tasks."));
     }
 

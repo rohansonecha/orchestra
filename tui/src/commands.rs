@@ -3,9 +3,12 @@
 // questions that leave its conversation untouched, recurring prompts, and
 // the GitHub issue draft for /issue.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 use crate::history;
 use crate::paths;
@@ -90,12 +93,50 @@ pub fn review_prompt(target: &str) -> String {
     CODE_REVIEW.replace("{TARGET}", &t)
 }
 
-/// One send at a time, so two quick replies to a session can't interleave
-/// or land in the same input box.
-static SEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// One typist at a time per session, across every orchestra process (TUI,
+/// serve, watch), so two quick replies can't interleave or land in the same
+/// input box. Held only while typing, never while waiting for the agent.
+fn send_lock(name: &str) -> Option<std::fs::File> {
+    crate::lead::lock(&format!("send-{name}")).ok()
+}
+
+fn delivery_file(dir: &Path, name: &str) -> Option<std::fs::File> {
+    crate::lead::open_lock(dir, &format!("deliver-{name}")).ok()
+}
+
+fn delivery_lock_in(dir: &Path, name: &str) -> Option<std::fs::File> {
+    let f = delivery_file(dir, name)?;
+    f.lock_shared().ok()?;
+    Some(f)
+}
+
+fn try_stop_lock_in(dir: &Path, name: &str) -> Option<std::fs::File> {
+    let f = delivery_file(dir, name)?;
+    f.try_lock().ok()?;
+    Some(f)
+}
+
+/// Held (shared) while a message is on its way to session `name`: orchestra
+/// does not stop the session meanwhile (see `try_stop_lock`). Released on
+/// drop, so a crash frees it.
+pub fn delivery_lock(name: &str) -> Option<std::fs::File> {
+    delivery_lock_in(&crate::lead::locks_dir(), name)
+}
+
+/// The right to stop session `name`, held until dropped; None while any
+/// delivery to it runs. Never take it while holding `delivery_lock`.
+pub fn try_stop_lock(name: &str) -> Option<std::fs::File> {
+    try_stop_lock_in(&crate::lead::locks_dir(), name)
+}
+
+/// tmux target of the active pane of the session with exactly this name
+/// (a bare name also matches a longer one that starts with it).
+fn pane_target(name: &str) -> String {
+    format!("={name}:")
+}
 
 pub fn capture(name: &str) -> Option<String> {
-    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", name])
+    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", &pane_target(name)])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -105,7 +146,7 @@ pub fn capture(name: &str) -> Option<String> {
 }
 
 fn capture_e(name: &str) -> Option<String> {
-    let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", name])
+    let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", &pane_target(name)])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -151,6 +192,7 @@ pub fn wait_until_ready(name: &str) {
 /// take input. Errors when the agent could not start or exited right away
 /// (its tmux session is then killed, so the next try resumes it afresh).
 pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
+    let _delivery = delivery_lock(&sess.name);
     if agent_alive(&sess.name) {
         return Ok(());
     }
@@ -170,10 +212,16 @@ pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
     let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
     if exited || !crate::session::tmux_alive(&sess.name) {
         // Stopped again, so the next try resumes it afresh.
-        let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name]).status();
+        crate::session::kill_tmux(&sess.name);
         return Err(format!("resume failed: agent exited ({})", sess.name));
     }
     Ok(())
+}
+
+/// Whether `l` is a horizontal rule as the agents draw them.
+fn is_rule(l: &str) -> bool {
+    let t = l.trim();
+    t.chars().count() >= 20 && t.starts_with("──") && t.ends_with('─')
 }
 
 /// The text of the agent's input box, when the screen has one: the lines
@@ -181,10 +229,6 @@ pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
 /// two rules; pi's top rule may carry a label, e.g. `── ⠏ Working ───`.
 fn input_box(screen: &str) -> Option<String> {
     let lines: Vec<&str> = screen.lines().collect();
-    let is_rule = |l: &str| {
-        let t = l.trim();
-        t.chars().count() >= 20 && t.starts_with("──") && t.ends_with('─')
-    };
     let rules: Vec<usize> = lines
         .iter()
         .enumerate()
@@ -196,15 +240,21 @@ fn input_box(screen: &str) -> Option<String> {
 }
 
 /// Whether `text` is still sitting unsent in the input box on `screen`.
-/// Screens without a recognisable box count as sent.
-fn still_in_box(screen: &str, text: &str) -> bool {
-    let Some(input) = input_box(screen) else {
-        return false;
-    };
+/// None when the screen has no recognisable box.
+fn still_in_box(screen: &str, text: &str) -> Option<bool> {
+    Some(box_holds(&input_box(screen)?, text))
+}
+
+/// `s` without whitespace: panes and transcripts wrap text differently.
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Whether the input box content `input` ends with `text`, or holds a paste.
+fn box_holds(input: &str, text: &str) -> bool {
     if input.contains("[Pasted text") {
         return true;
     }
-    let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let want = squash(text);
     let tail: String = want
         .chars()
@@ -214,13 +264,24 @@ fn still_in_box(screen: &str, text: &str) -> bool {
         .into_iter()
         .rev()
         .collect();
-    !tail.is_empty() && squash(&input).contains(&tail)
+    !tail.is_empty() && squash(input).contains(&tail)
 }
 
-/// A screen captured with escape codes (`-e`), without dim text and
-/// without escape codes; newlines are kept. Colour codes (`38;2;r;g;b`,
-/// `38;5;n`) are skipped whole, so their numbers are not read as attributes.
+/// `strip_escapes` without dim text (hints and suggestions).
 fn strip_dim(screen_e: &str) -> String {
+    strip_escapes(screen_e, true)
+}
+
+/// `strip_escapes` with dim text kept.
+fn strip_codes(screen_e: &str) -> String {
+    strip_escapes(screen_e, false)
+}
+
+/// A screen captured with escape codes (`-e`), without the codes and, with
+/// `drop_dim`, without dim text; newlines are kept. Colour codes
+/// (`38;2;r;g;b`, `38;5;n`) are skipped whole, so their numbers are not read
+/// as attributes.
+fn strip_escapes(screen_e: &str, drop_dim: bool) -> String {
     let mut plain = String::new();
     let mut dim = false;
     let mut chars = screen_e.chars().peekable();
@@ -250,7 +311,7 @@ fn strip_dim(screen_e: &str) -> String {
             }
             continue;
         }
-        if c == '\n' || !dim {
+        if c == '\n' || !dim || !drop_dim {
             plain.push(c);
         }
     }
@@ -311,11 +372,94 @@ fn box_text(screen_e: &str, backend: Backend) -> String {
     }
 }
 
+/// The lines of `plain` after its last horizontal rule; None without one.
+fn after_last_rule(plain: &str) -> Option<Vec<&str>> {
+    let lines: Vec<&str> = plain.lines().collect();
+    let i = lines.iter().rposition(|l| is_rule(l))?;
+    Some(lines[i + 1..].to_vec())
+}
+
+/// Whether one of the last 3 non-blank lines says "enter to confirm".
+fn asks_to_confirm(plain: &str) -> bool {
+    plain
+        .lines()
+        .rev()
+        .filter(|l| !l.trim().is_empty())
+        .take(3)
+        .any(|l| l.to_lowercase().contains("enter to confirm"))
+}
+
+/// Whether `plain` shows Claude Code's question about resuming an old, long
+/// session, with "Resume from summary" highlighted: Enter then picks it.
+fn summary_highlighted(plain: &str) -> bool {
+    let Some(menu) = after_last_rule(plain) else {
+        return false;
+    };
+    menu.iter()
+        .any(|l| l.trim().starts_with('❯') && l.contains("Resume from summary"))
+        && menu.iter().any(|l| l.contains("Resume full session"))
+        && asks_to_confirm(plain)
+}
+
+/// What an agent's screen can take right now.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// An input box: text can be typed.
+    Box,
+    /// Claude Code's resume question, with the summary highlighted.
+    SummaryMenu,
+    /// A question or permission menu, named by its first line.
+    Menu(String),
+    /// None of these: the agent is starting, or something else runs.
+    NotReady,
+}
+
+/// Read a screen captured with escape codes (`-e`).
+pub fn read_screen(screen_e: &str, backend: Backend) -> Screen {
+    let plain = strip_codes(screen_e);
+    if backend == Backend::Claude && summary_highlighted(&plain) {
+        return Screen::SummaryMenu;
+    }
+    if crate::app::classify_pane(&plain) == crate::app::PaneState::Waiting
+        || asks_to_confirm(&plain)
+    {
+        let title = after_last_rule(&plain)
+            .unwrap_or_else(|| plain.lines().collect())
+            .into_iter()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| l.chars().take(80).collect())
+            .unwrap_or_else(|| "a question".to_string());
+        return Screen::Menu(title);
+    }
+    let has_box = match backend {
+        Backend::Claude => input_box(&plain).is_some_and(|b| {
+            b.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .is_some_and(|l| l.starts_with(['❯', '>', '!']))
+        }),
+        Backend::Pi => input_box(&plain).is_some(),
+        Backend::Codex => plain.lines().any(|l| {
+            l.trim().strip_prefix('›').is_some_and(|rest| {
+                let rest = rest.trim_start();
+                let after = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+                after.len() == rest.len() || !after.starts_with(". ")
+            })
+        }),
+    };
+    if has_box {
+        Screen::Box
+    } else {
+        Screen::NotReady
+    }
+}
+
 /// Stop what a session's agent is doing: Esc, the interrupt key of both
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {
-    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ok = crate::tmux::cmd(["send-keys", "-t", name, "Escape"])
+    let _guard = send_lock(name);
+    let ok = crate::tmux::cmd(["send-keys", "-t", &pane_target(name), "Escape"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -333,9 +477,9 @@ pub fn interrupt(name: &str) -> Result<(), String> {
 /// stops the turn and sends the queue as the next one. pi and Codex get
 /// Esc, then Enter if the queued text comes back to the input box.
 pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), String> {
-    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = send_lock(name);
     let key = |k: &str| -> Result<(), String> {
-        let ok = crate::tmux::cmd(["send-keys", "-t", name, k])
+        let ok = crate::tmux::cmd(["send-keys", "-t", &pane_target(name), k])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -355,7 +499,7 @@ pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), Str
     key("Escape")?;
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", name])
+        let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", &pane_target(name)])
             .stderr(Stdio::null())
             .output();
         let Ok(out) = out else { break };
@@ -375,6 +519,32 @@ pub const SEND_TYPING: u8 = 2;
 /// The error a cancelled send returns.
 pub const SEND_CANCELLED_ERR: &str = "taken back before it was typed";
 
+/// Why a message was not delivered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SendError {
+    /// Taken back by Up before it was typed.
+    Cancelled,
+    /// Nothing was typed: safe to send again.
+    NotTyped(String),
+    /// Typed, but the agent did not show that it took it: sending again may repeat it.
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str(SEND_CANCELLED_ERR),
+            Self::NotTyped(e) | Self::Unconfirmed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<SendError> for String {
+    fn from(e: SendError) -> Self {
+        e.to_string()
+    }
+}
+
 /// Claim a pending reply for the sender or for Up; true if this call won.
 pub fn claim_send(state: &AtomicU8, to: u8) -> bool {
     state
@@ -382,75 +552,426 @@ pub fn claim_send(state: &AtomicU8, to: u8) -> bool {
         .is_ok()
 }
 
-/// Type `text` into a session's agent and submit it. Waits for an agent
-/// that is still starting, and presses Enter again if the text is still
-/// in the input box (an agent busy loading or treating a fast Enter as
-/// part of a paste drops it).
-pub fn send_to_session(name: &str, text: &str) -> Result<(), String> {
+/// Where a Claude transcript ended before a message was typed.
+pub struct Mark {
+    path: Option<PathBuf>,
+    len: u64,
+    /// UTC time in the transcript's format.
+    since: String,
+}
+
+/// The transcript of `sess` as it is now, at the id Claude Code may have
+/// moved it to (nothing is saved).
+fn current_transcript(sess: &Session) -> Option<PathBuf> {
+    let mut copy = sess.clone_for_read();
+    crate::session::follow_claude_rotation(&mut copy);
+    switch::native_transcript(&copy)
+}
+
+fn mark(sess: &Session) -> Mark {
+    mark_at(current_transcript(sess))
+}
+
+fn mark_at(path: Option<PathBuf>) -> Mark {
+    let len = path
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or(0, |m| m.len());
+    Mark {
+        path,
+        len,
+        since: chrono::Utc::now()
+            .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+            .to_string(),
+    }
+}
+
+/// The complete rows of the transcript at `path` written after `m`.
+fn rows_after(path: &Path, m: &Mark) -> Vec<Value> {
+    use std::io::{Read, Seek, SeekFrom};
+    let same = m.path.as_deref() == Some(path);
+    let mut bytes = Vec::new();
+    let read = std::fs::File::open(path).and_then(|mut f| {
+        f.seek(SeekFrom::Start(if same { m.len } else { 0 }))?;
+        f.read_to_end(&mut bytes)
+    });
+    if read.is_err() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        // A row still being written is not complete JSON: the next read has it.
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|r| {
+            same || r
+                .get("timestamp")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t >= m.since.as_str())
+        })
+        .collect()
+}
+
+fn new_rows(sess: &Session, m: &Mark) -> Vec<Value> {
+    current_transcript(sess)
+        .map(|p| rows_after(&p, m))
+        .unwrap_or_default()
+}
+
+/// Whether the transcript holds `text`, written after `m`.
+fn received(sess: &Session, m: &Mark, text: &str) -> bool {
+    row_is(&new_rows(sess, m), text)
+}
+
+/// Whether Claude Code has written its summary of the conversation since `m`.
+fn compacted(sess: &Session, m: &Mark) -> bool {
+    new_rows(sess, m).iter().any(|r| {
+        r.get("type").and_then(Value::as_str) == Some("system")
+            && r.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+    })
+}
+
+/// Whether Claude Code may write no transcript row for `text`: a `!` shell
+/// line, or a slash command (`/name`, `/plugin:name`), but not a path.
+fn leaves_no_row(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    first.starts_with('!')
+        || first.strip_prefix('/').is_some_and(|name| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+        })
+}
+
+/// The pure part: whether one of `rows` is the message `text`. A row counts
+/// when it contains the text, since text already in the box joins it.
+fn row_is(rows: &[Value], text: &str) -> bool {
+    let want = squash(text);
+    let command = text
+        .split_whitespace()
+        .next()
+        .filter(|w| w.starts_with('/'));
+    rows.iter().any(|r| {
+        let field = |k: &str| r.get(k).and_then(Value::as_str);
+        let got = match field("type") {
+            Some("user") => match r.pointer("/message/content") {
+                Some(Value::String(s)) => s.clone(),
+                Some(Value::Array(blocks)) => blocks
+                    .iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => return false,
+            },
+            Some("queue-operation") if field("operation") == Some("enqueue") => {
+                field("content").unwrap_or_default().to_string()
+            }
+            _ => return false,
+        };
+        squash(&got).contains(&want)
+            || command.is_some_and(|c| {
+                got.split_once("<command-name>")
+                    .and_then(|(_, rest)| rest.split_once("</command-name>"))
+                    .is_some_and(|(name, _)| name.trim() == c)
+            })
+    })
+}
+
+/// How long a send waits for the agent's input box.
+const BOX_WAIT: Duration = Duration::from_secs(60);
+/// How long a menu must stay on the screen before a send gives up.
+const MENU_WAIT: Duration = Duration::from_secs(3);
+/// How long Claude Code may take to summarize an old conversation.
+const SUMMARY_WAIT: Duration = Duration::from_secs(300);
+/// How long a typed message may take to show in Claude's transcript.
+const RECEIPT_WAIT: Duration = Duration::from_secs(15);
+/// No input box for this long after a command: the command opened a panel.
+const PANEL_WAIT: Duration = Duration::from_millis(1500);
+/// How long a typed message may stay in the box of pi or Codex.
+const BOX_CLEAR_WAIT: Duration = Duration::from_secs(3);
+
+/// Type `text` into a session's agent and submit it, and check that the
+/// agent took it. Waits for an agent that is still starting, never types
+/// into a menu, and presses Enter again if the text is still in the input
+/// box (an agent busy loading or treating a fast Enter as part of a paste
+/// drops it).
+pub fn send_to_session(name: &str, text: &str) -> Result<(), SendError> {
     send_to_session_claimed(name, text, &AtomicU8::new(SEND_PENDING))
 }
 
 /// `send_to_session` for a reply whose send `state` Up may claim first
-/// (see `claim_send`): then nothing is typed and it returns
-/// `SEND_CANCELLED_ERR`.
-pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Result<(), String> {
+/// (see `claim_send`): then nothing is typed and it returns `Cancelled`.
+pub fn send_to_session_claimed(name: &str, text: &str, state: &AtomicU8) -> Result<(), SendError> {
     send_checked(name, None, text, state)
 }
 
 /// `send_to_session_claimed` to `sess`'s tmux session, refusing when its
 /// pane does not run `sess`'s agent (see `pane_runs`).
-pub fn send_to_session_as(sess: &Session, text: &str, state: &AtomicU8) -> Result<(), String> {
+pub fn send_to_session_as(sess: &Session, text: &str, state: &AtomicU8) -> Result<(), SendError> {
     send_checked(&sess.name, Some(sess), text, state)
 }
 
-/// The send behind `send_to_session_claimed`; with `expect`, it first
-/// checks that the pane runs that session's agent.
+/// Resume `sess` when it is stopped, then send it `text`. Orchestra does not
+/// stop the session in between; when something else did and nothing was
+/// typed, it does both once more.
+pub fn resume_and_send(sess: &mut Session, text: &str, state: &AtomicU8) -> Result<(), SendError> {
+    let _delivery = delivery_lock(&sess.name);
+    resume_ready(sess).map_err(SendError::NotTyped)?;
+    match send_to_session_as(sess, text, state) {
+        Err(SendError::NotTyped(_)) if !agent_alive(&sess.name) => {
+            resume_ready(sess).map_err(SendError::NotTyped)?;
+            send_to_session_as(sess, text, state)
+        }
+        sent => sent,
+    }
+}
+
+/// What `wait_for_box` saw.
+#[derive(PartialEq, Eq)]
+enum Ready {
+    Box,
+    /// The resume menu with the summary highlighted (see `accept_summary`).
+    Summary,
+    /// No box, in a session orchestra does not know: typed into as it is.
+    Unknown,
+}
+
+fn no_pane(name: &str) -> SendError {
+    SendError::NotTyped(format!("not sent: no pane for tmux session {name}"))
+}
+
+fn no_box(name: &str) -> SendError {
+    SendError::NotTyped(format!(
+        "not sent: {name} shows no input box; if a panel is open there, close it with Esc and send again"
+    ))
+}
+
+/// Read the screen until `name` can take text, or say why it cannot.
+/// `may_accept`: the resume menu may be answered (see `accept_summary`).
+fn wait_for_box(
+    name: &str,
+    sess: Option<&Session>,
+    state: &AtomicU8,
+    deadline: Instant,
+    may_accept: bool,
+) -> Result<Ready, SendError> {
+    let backend = sess.map_or(Backend::Claude, |s| s.backend);
+    let mut one_is_enough = crate::session::ready_marker(name).exists();
+    let (mut boxes, mut summaries) = (0, 0);
+    let mut menu_since: Option<Instant> = None;
+    loop {
+        if state.load(Ordering::SeqCst) == SEND_CANCELLED {
+            return Err(SendError::Cancelled);
+        }
+        let mut screen = read_screen(&capture_e(name).ok_or_else(|| no_pane(name))?, backend);
+        if screen == Screen::SummaryMenu && !may_accept {
+            screen = Screen::Menu("resume from summary?".into());
+        }
+        boxes = if screen == Screen::Box { boxes + 1 } else { 0 };
+        summaries = if screen == Screen::SummaryMenu {
+            summaries + 1
+        } else {
+            0
+        };
+        match screen {
+            Screen::Box if boxes >= 2 || one_is_enough => return Ok(Ready::Box),
+            Screen::SummaryMenu if summaries >= 2 => return Ok(Ready::Summary),
+            Screen::NotReady if sess.is_none() => return Ok(Ready::Unknown),
+            Screen::Menu(menu) => {
+                if menu_since.get_or_insert_with(Instant::now).elapsed() >= MENU_WAIT {
+                    return Err(SendError::NotTyped(format!(
+                        "not sent: {name} is asking a question (\"{menu}\"); answer it first"
+                    )));
+                }
+            }
+            _ => menu_since = None,
+        }
+        one_is_enough = false;
+        if Instant::now() >= deadline {
+            return Err(no_box(name));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Pick the highlighted "Resume from summary" and wait until Claude Code has
+/// written the summary. False when the menu was gone by then (no key sent).
+fn accept_summary(name: &str, sess: &Session, state: &AtomicU8) -> Result<bool, SendError> {
+    let m = {
+        let _guard = send_lock(name);
+        let screen = capture_e(name).ok_or_else(|| no_pane(name))?;
+        if read_screen(&screen, sess.backend) != Screen::SummaryMenu {
+            return Ok(false);
+        }
+        let m = mark(sess);
+        if !press(name, &["Enter"]) {
+            return Err(no_pane(name));
+        }
+        m
+    };
+    let started = Instant::now();
+    while started.elapsed() < SUMMARY_WAIT {
+        if compacted(sess, &m) {
+            return Ok(true);
+        }
+        if state.load(Ordering::SeqCst) == SEND_CANCELLED {
+            return Err(SendError::Cancelled);
+        }
+        if capture_e(name).is_none() {
+            return Err(no_pane(name));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(SendError::NotTyped(format!(
+        "not sent: {name} is still preparing its summary"
+    )))
+}
+
+/// `tmux send-keys` to `name`'s pane; false when tmux refused.
+fn press(name: &str, keys: &[&str]) -> bool {
+    let target = pane_target(name);
+    // A pane left scrolled up, or showing tmux's own messages, is in a tmux
+    // mode that swallows typed text: leave it first, in the same call.
+    // With its own target: without one tmux takes the newest session.
+    let leave = format!("copy-mode -q -t {}", sq(&target));
+    let mut args = vec!["if-shell", "-F", "-t", &target, "#{pane_in_mode}"];
+    args.extend([leave.as_str(), ";"]);
+    args.extend(["send-keys", "-t", &target]);
+    args.extend(keys);
+    crate::tmux::cmd(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Type `text` and press Enter until the box no longer holds it. The caller
+/// holds the send lock and has claimed the send.
+fn type_and_enter(name: &str, text: &str, state: &AtomicU8) -> Result<(), SendError> {
+    // `--`: a text may start with a dash. tmux reads a last `;` as the end
+    // of its command and drops it, unless it is escaped.
+    let escaped = text.strip_suffix(';').map(|t| format!("{t}\\;"));
+    if !press(name, &["-l", "--", escaped.as_deref().unwrap_or(text)]) {
+        // Nothing was typed: another try may claim it again.
+        state.store(SEND_PENDING, Ordering::SeqCst);
+        return Err(SendError::NotTyped(format!("could not type into {name}")));
+    }
+    for attempt in 0..5 {
+        // A short pause so the agent's input box has taken the paste before
+        // Enter arrives.
+        std::thread::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
+        press(name, &["Enter"]);
+        std::thread::sleep(Duration::from_millis(400));
+        // A screen without a box is neither sent nor unsent: no more Enter,
+        // the receipt decides.
+        if capture(name).and_then(|screen| still_in_box(&screen, text)) != Some(true) {
+            return Ok(());
+        }
+    }
+    Err(SendError::Unconfirmed(format!(
+        "typed into {name}, but it did not take the message; open the session and press Enter"
+    )))
+}
+
+/// The send behind `send_to_session_claimed`; with `expect`, it also checks
+/// that the pane runs that session's agent.
 fn send_checked(
     name: &str,
     expect: Option<&Session>,
     text: &str,
     state: &AtomicU8,
-) -> Result<(), String> {
-    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    wait_until_ready(name);
-    if let Some(s) = expect {
-        let procs =
-            pane_procs(name).ok_or_else(|| format!("not sent: no pane for tmux session {name}"))?;
-        pane_runs(s, &procs).map_err(|e| format!("not sent: {e}"))?;
+) -> Result<(), SendError> {
+    let _delivery = delivery_lock(name);
+    let sess = expect
+        .map(Session::clone_for_read)
+        .or_else(|| crate::spawn::find_session(name));
+    let sess = sess.as_ref();
+    let backend = sess.map_or(Backend::Claude, |s| s.backend);
+    if sess.is_none() {
+        wait_until_ready(name);
     }
-    if !claim_send(state, SEND_TYPING) {
-        return Err(SEND_CANCELLED_ERR.into());
-    }
-    let ok = crate::tmux::cmd(["send-keys", "-t", name, "-l", text])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success());
-    if !ok.unwrap_or(false) {
-        return Err(format!("could not type into {name}"));
-    }
-    for attempt in 0..5 {
-        // A short pause so the agent's input box has taken the paste before
-        // Enter arrives.
-        std::thread::sleep(std::time::Duration::from_millis(if attempt == 0 {
-            300
-        } else {
-            700
-        }));
-        crate::tmux::cmd(["send-keys", "-t", name, "Enter"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| e.to_string())?;
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        match capture(name) {
-            Some(screen) if still_in_box(&screen, text) => continue,
-            _ => return Ok(()),
+    let mut deadline = Instant::now() + BOX_WAIT;
+    let mut accepted = false;
+    let (m, ready) = loop {
+        let ready = wait_for_box(name, sess, state, deadline, sess.is_some() && !accepted)?;
+        if let (Ready::Summary, Some(s)) = (&ready, sess) {
+            if accept_summary(name, s, state)? {
+                accepted = true;
+                deadline = Instant::now() + BOX_WAIT;
+            }
+            continue;
+        }
+        let guard = send_lock(name);
+        if let Some(s) = expect {
+            let procs = pane_procs(name).ok_or_else(|| no_pane(name))?;
+            pane_runs(s, &procs).map_err(|e| SendError::NotTyped(format!("not sent: {e}")))?;
+        }
+        let screen = read_screen(&capture_e(name).ok_or_else(|| no_pane(name))?, backend);
+        let still = screen == Screen::Box || (sess.is_none() && screen == Screen::NotReady);
+        if !still {
+            drop(guard);
+            if Instant::now() >= deadline {
+                return Err(no_box(name));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
+        if !claim_send(state, SEND_TYPING) {
+            return Err(SendError::Cancelled);
+        }
+        let m = sess.map(mark);
+        type_and_enter(name, text, state)?;
+        break (m, ready);
+    };
+    let unconfirmed = SendError::Unconfirmed(format!(
+        "typed into {name}, but it is not in its conversation; check the chat before sending it again"
+    ));
+    let typed_at = Instant::now();
+    if let (Some(s), Some(m), Backend::Claude) = (sess, &m, backend) {
+        let no_receipt = leaves_no_row(text);
+        let mut covered_since: Option<Instant> = None;
+        loop {
+            if received(s, m, text) {
+                return Ok(());
+            }
+            if let Some(screen) = capture(name).filter(|_| no_receipt) {
+                match still_in_box(&screen, text) {
+                    Some(false) => return Ok(()),
+                    Some(true) => covered_since = None,
+                    // A panel the command opened covers the box.
+                    None => {
+                        if covered_since.get_or_insert_with(Instant::now).elapsed() >= PANEL_WAIT {
+                            return Ok(());
+                        }
+                    }
+                }
+            } else {
+                covered_since = None;
+            }
+            if typed_at.elapsed() >= RECEIPT_WAIT {
+                return Err(unconfirmed);
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
     }
-    Err(format!(
-        "typed into {name}, but it did not take the message; open the session and press Enter"
-    ))
+    if ready == Ready::Unknown {
+        // Not an agent orchestra can read: nothing on the screen can tell.
+        return Ok(());
+    }
+    loop {
+        let taken = capture_e(name).is_some_and(|screen| {
+            read_screen(&screen, backend) == Screen::Box
+                && !box_holds(&box_text(&screen, backend), text)
+        });
+        if taken {
+            return Ok(());
+        }
+        if typed_at.elapsed() >= BOX_CLEAR_WAIT {
+            return Err(unconfirmed);
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
 }
 
 /// What runs in a tmux session's pane: the pane process's working
@@ -787,7 +1308,7 @@ pub struct Pulled {
 /// agent's box is then cleared with Ctrl+U and Backspace (never Esc,
 /// which interrupts). Nothing in `texts` when nothing is queued any more.
 pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> Pulled {
-    let _guard = SEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = send_lock(name);
     let mut out = Pulled::default();
     if let Err(e) = pull_queued_into(name, backend, transcript, &mut out) {
         out.error = Some(e);
@@ -805,7 +1326,7 @@ fn pull_queued_into(
 ) -> Result<(), String> {
     let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
     let key = |k: &str| -> Result<(), String> {
-        let ok = crate::tmux::cmd(["send-keys", "-t", name, k])
+        let ok = crate::tmux::cmd(["send-keys", "-t", &pane_target(name), k])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -1186,6 +1707,8 @@ pub fn file_bug(title: &str, body: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    const PI_EDITOR: &str = " Restored 2 queued messages to editor\n── ⠏ Working ──────────────────────────────────────────\npi one\npi two\n───────────────────────────────────────────────────────\n/tmp/cc\n0.2%/1.0M (auto)                        zai-org/GLM-5.3\n";
+    const CODEX_COMPOSER: &str = "\x1b[1m›\x1b[0m tab three is a longer line that should wrap\n  on\n  \x1b[38;2;246;226;183mGPT-6-Astra high\x1b[39m · /tmp/cc\n  \x1b[1mtab\x1b[0m to queue message\n";
     const SENT: &str = "❯ what are these templates?\n\n⏺ Working…\n──────────────────────────────\n❯ \n──────────────────────────────\n  ⏵⏵ auto mode on\n";
     const STUCK: &str = "⏺ done\n──────────────────────────────\n❯ what are these templates?\n──────────────────────────────\n  ⏵⏵ auto mode on\n";
     const WRAPPED: &str = "──────────────────────────────\n❯ drop doc, keep approve\n  and feedback please\n──────────────────────────────\n";
@@ -1425,17 +1948,167 @@ mod tests {
 
     #[test]
     fn detects_text_left_in_the_input_box() {
-        assert!(!still_in_box(SENT, "what are these templates?"));
-        assert!(still_in_box(STUCK, "what are these templates?"));
-        assert!(still_in_box(
-            WRAPPED,
-            "drop doc, keep approve and feedback please"
-        ));
-        assert!(!still_in_box(
-            "no box at all\nwhat are these templates?",
-            "what are these templates?"
-        ));
-        assert!(still_in_box("──────────────────────────────\n❯ [Pasted text #1 +12 lines]\n──────────────────────────────\n", "x"));
+        assert_eq!(still_in_box(SENT, "what are these templates?"), Some(false));
+        assert_eq!(still_in_box(STUCK, "what are these templates?"), Some(true));
+        assert_eq!(
+            still_in_box(WRAPPED, "drop doc, keep approve and feedback please"),
+            Some(true)
+        );
+        assert_eq!(
+            still_in_box(
+                "no box at all\nwhat are these templates?",
+                "what are these templates?"
+            ),
+            None
+        );
+        assert_eq!(still_in_box("──────────────────────────────\n❯ [Pasted text #1 +12 lines]\n──────────────────────────────\n", "x"), Some(true));
+    }
+
+    /// Claude Code's resume menu with the cursor on option `at` (1 to 3).
+    fn resume_menu(at: usize) -> String {
+        let rule = "─".repeat(60);
+        let options = [
+            "Resume from summary (instant, recommended)",
+            "Resume full session as-is",
+            "Don't ask again",
+        ];
+        let options: String = options
+            .iter()
+            .enumerate()
+            .map(|(i, o)| {
+                let cursor = if i + 1 == at { "❯" } else { " " };
+                format!("  {cursor} {}. {o}\n", i + 1)
+            })
+            .collect();
+        format!(
+            "{rule}\n  This session is 18h 40m old and 350k tokens.\n  Resuming the full session uses a lot of your usage limits. Resuming from a summary uses less.\n{options}  enter to confirm · esc to cancel\n"
+        )
+    }
+
+    fn trust_question() -> String {
+        format!(
+            "{}\n Accessing workspace:\n /tmp/x\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n",
+            "─".repeat(60)
+        )
+    }
+
+    #[test]
+    fn only_a_highlighted_summary_is_accepted() {
+        assert!(summary_highlighted(&resume_menu(1)));
+        assert!(!summary_highlighted(&resume_menu(2)));
+        assert!(!summary_highlighted(&resume_menu(3)));
+        assert!(!summary_highlighted(&trust_question()));
+        let quoted = format!("{}{RULE30}\n❯ \n{RULE30}\n  auto mode on\n", resume_menu(1));
+        assert!(!summary_highlighted(&quoted));
+    }
+
+    #[test]
+    fn read_screen_tells_menus_from_the_box() {
+        let claude = |s: &str| read_screen(s, Backend::Claude);
+        assert_eq!(claude(&resume_menu(1)), Screen::SummaryMenu);
+        let above = format!("{}\n⏺ an answer\n{}", "─".repeat(60), resume_menu(1));
+        assert_eq!(claude(&above), Screen::SummaryMenu);
+        assert_eq!(
+            claude(&resume_menu(2)),
+            Screen::Menu("This session is 18h 40m old and 350k tokens.".into())
+        );
+        assert_eq!(
+            claude(&trust_question()),
+            Screen::Menu("Accessing workspace:".into())
+        );
+        assert_eq!(claude(SENT), Screen::Box);
+        assert_eq!(claude(STUCK), Screen::Box);
+        assert_eq!(claude("\n\n\n"), Screen::NotReady);
+        assert_eq!(
+            claude("[orchestra] The agent exited right after starting."),
+            Screen::NotReady
+        );
+        assert_eq!(read_screen(PI_EDITOR, Backend::Pi), Screen::Box);
+        assert_eq!(read_screen(CODEX_COMPOSER, Backend::Codex), Screen::Box);
+        assert_eq!(
+            read_screen("› 1. Yes, proceed\n  2. No\n", Backend::Codex),
+            Screen::NotReady
+        );
+    }
+
+    fn rows(lines: &[&str]) -> Vec<Value> {
+        lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn only_commands_need_no_row() {
+        for text in ["/cost", "/plugin:name x", "!ls"] {
+            assert!(leaves_no_row(text), "{text}");
+        }
+        for text in ["/root/x is broken", "/ ", "hello"] {
+            assert!(!leaves_no_row(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn receipt_reads_user_queue_and_command_rows() {
+        let text = "check the\n  tests";
+        for row in [
+            r#"{"type":"user","message":{"role":"user","content":"check the tests"}}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"a draft, check the tests"}]}}"#,
+            r#"{"type":"queue-operation","operation":"enqueue","content":"check the tests"}"#,
+        ] {
+            assert!(row_is(&rows(&[row]), text), "{row}");
+        }
+        let command = r#"{"type":"user","message":{"role":"user","content":"<command-name>/simplify</command-name>\n<command-args>the parser</command-args>"}}"#;
+        assert!(row_is(&rows(&[command]), "/simplify the parser"));
+        assert!(!row_is(&rows(&[command]), "/compact"));
+        for row in [
+            r#"{"type":"queue-operation","operation":"remove","content":"check the tests"}"#,
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"check the tests"}]}}"#,
+            r#"{"type":"last-prompt","lastPrompt":"check the tests"}"#,
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"check the tests"}]}}"#,
+        ] {
+            assert!(!row_is(&rows(&[row]), text), "{row}");
+        }
+    }
+
+    #[test]
+    fn receipt_ignores_rows_before_the_mark() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        let yes = |at: &str| {
+            format!(
+                "{{\"type\":\"user\",\"timestamp\":\"{at}\",\"message\":{{\"role\":\"user\",\"content\":\"yes\"}}}}\n"
+            )
+        };
+        std::fs::write(&path, yes("2026-12-01T00:00:00.000Z")).unwrap();
+        let m = mark_at(Some(path.clone()));
+        assert!(!row_is(&rows_after(&path, &m), "yes"));
+        let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+        let new = yes("2999-01-01T00:00:00.000Z");
+        f.write_all(&new.as_bytes()[..30]).unwrap();
+        assert!(!row_is(&rows_after(&path, &m), "yes"), "half a row");
+        f.write_all(&new.as_bytes()[30..]).unwrap();
+        assert!(row_is(&rows_after(&path, &m), "yes"));
+        // Claude Code moved the session: the new file repeats the old rows.
+        let moved = dir.path().join("b.jsonl");
+        std::fs::write(&moved, yes("2026-12-01T00:00:00.000Z")).unwrap();
+        assert!(!row_is(&rows_after(&moved, &m), "yes"));
+        std::fs::write(&moved, new).unwrap();
+        assert!(row_is(&rows_after(&moved, &m), "yes"));
+    }
+
+    #[test]
+    fn stop_lock_is_refused_during_a_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = delivery_lock_in(dir.path(), "s").unwrap();
+        let second = delivery_lock_in(dir.path(), "s").unwrap();
+        assert!(try_stop_lock_in(dir.path(), "s").is_none());
+        drop(first);
+        assert!(try_stop_lock_in(dir.path(), "s").is_none());
+        assert!(try_stop_lock_in(dir.path(), "other").is_some());
+        drop(second);
+        assert!(try_stop_lock_in(dir.path(), "s").is_some());
     }
 
     use super::*;
@@ -1444,8 +2117,7 @@ mod tests {
 
     #[test]
     fn input_box_reads_pi_editor_under_a_labelled_rule() {
-        let pi = " Restored 2 queued messages to editor\n── ⠏ Working ──────────────────────────────────────────\npi one\npi two\n───────────────────────────────────────────────────────\n/tmp/cc\n0.2%/1.0M (auto)                        zai-org/GLM-5.3\n";
-        assert_eq!(input_box(pi).as_deref(), Some("pi one\npi two"));
+        assert_eq!(input_box(PI_EDITOR).as_deref(), Some("pi one\npi two"));
     }
 
     #[test]
@@ -1456,9 +2128,8 @@ mod tests {
 
     #[test]
     fn codex_box_reads_wrapped_text() {
-        let screen = "\x1b[1m›\x1b[0m tab three is a longer line that should wrap\n  on\n  \x1b[38;2;246;226;183mGPT-6-Astra high\x1b[39m · /tmp/cc\n  \x1b[1mtab\x1b[0m to queue message\n";
         assert_eq!(
-            codex_box(screen),
+            codex_box(CODEX_COMPOSER),
             "tab three is a longer line that should wrap on"
         );
     }

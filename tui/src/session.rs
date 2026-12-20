@@ -779,11 +779,25 @@ pub(crate) fn read_claude_procs(dir: &Path) -> Vec<ClaudeProc> {
 }
 
 /// The start time of process `pid` (field 22 of /proc/<pid>/stat), None
-/// when it is not running.
+/// when it is not running. One that ended but was not collected by its parent
+/// yet (a zombie) is not running.
 pub fn pid_start(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &stat[stat.rfind(')')? + 1..];
+    if rest.trim_start().starts_with(['Z', 'X']) {
+        return None;
+    }
     rest.split_whitespace().nth(19).map(str::to_string)
+}
+
+/// This process as `<pid> <start>` (see `pid_start`), so others can tell
+/// whether it still runs; empty when its start time is not known.
+pub fn this_process() -> &'static str {
+    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ME.get_or_init(|| {
+        let pid = std::process::id();
+        pid_start(pid).map_or_else(String::new, |start| format!("{pid} {start}"))
+    })
 }
 
 /// Whether process `pid` runs and started at `start` (not a reused pid).
@@ -1510,6 +1524,16 @@ pub fn tmux_sessions() -> HashMap<String, bool> {
         .collect()
 }
 
+/// Kill tmux session `name`; true when it was there.
+pub fn kill_tmux(name: &str) -> bool {
+    // `=`: exact name; else tmux may kill one whose name starts with it.
+    crate::tmux::cmd(["kill-session", "-t", &format!("={name}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Check if a tmux session is alive.
 pub fn tmux_alive(name: &str) -> bool {
     crate::tmux::cmd([
@@ -1607,13 +1631,31 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
 }
 
+/// Whether a session unused for `last_used_secs` (as this window saw it) may
+/// be stopped as idle at `now`: its tmux session must be that old too, since
+/// another window or the phone may have resumed it meanwhile. An unknown
+/// creation time keeps it running.
+pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now: u64) -> bool {
+    last_used_secs >= after && created.is_some_and(|c| now.saturating_sub(c) >= after)
+}
+
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
-pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
-    let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+/// False, with nothing changed, when orchestra stops it on its own (Idle,
+/// Finished) while a message is on its way to it or held for it.
+pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
+    let _lock = if reason == StopReason::Command {
+        None
+    } else {
+        match crate::commands::try_stop_lock(&sess.name) {
+            Some(lock) => Some(lock),
+            None => return false,
+        }
+    };
+    if reason != StopReason::Command && crate::db::Db::open_default().outbox_waits(&sess.id) {
+        return false;
+    }
+    kill_tmux(&sess.name);
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Completed;
     let stop = Stop {
@@ -1624,6 +1666,7 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) {
     append_stop_log(&paths::state_dir().join("logs"), &sess.name, &stop);
     sess.stopped = Some(stop);
     save_session(sess);
+    true
 }
 
 /// Start a stopped session's agent again on its own transcript (pi
@@ -1763,6 +1806,16 @@ mod tests {
         assert!(v.as_object_mut().unwrap().remove("stopped").is_some());
         let back: Session = serde_json::from_value(v).unwrap();
         assert_eq!(back.stopped, None);
+    }
+
+    #[test]
+    fn idle_clock_restarts_with_the_session() {
+        let (now, after) = (10_000, 1800);
+        // Unused here for an hour, but resumed elsewhere 10 s ago.
+        assert!(!idle_stop_due(Some(now - 10), 3600, after, now));
+        assert!(idle_stop_due(Some(now - 3600), 3600, after, now));
+        assert!(!idle_stop_due(Some(now - 3600), 60, after, now));
+        assert!(!idle_stop_due(None, 3600, after, now));
     }
 
     #[test]
@@ -2304,9 +2357,46 @@ mod tests {
     }
 
     #[test]
+    fn kill_tmux_spares_longer_names() {
+        if crate::tmux::cmd(["-V"]).output().is_err() {
+            return;
+        }
+        let long = "kill-test-gpu-manager";
+        let new = ["new-session", "-d", "-s", long, "sleep", "60"];
+        assert!(crate::tmux::cmd(new).status().unwrap().success());
+        let show = ["display-message", "-p", "#{socket_path}"];
+        let socket = crate::tmux::cmd(show).output().unwrap().stdout;
+        assert!(!kill_tmux("kill-test-gpu"));
+        assert!(tmux_alive(long));
+        assert!(crate::commands::capture("kill-test-gpu").is_none());
+        assert!(crate::commands::interrupt("kill-test-gpu").is_err());
+        assert!(crate::commands::interrupt(long).is_ok());
+        assert!(kill_tmux(long));
+        assert!(!tmux_alive(long));
+        // tmux leaves the private server's socket file behind.
+        let _ = std::fs::remove_file(String::from_utf8_lossy(&socket).trim());
+    }
+
+    #[test]
     fn pid_start_of_self() {
         assert!(pid_start(std::process::id()).is_some());
         assert!(pid_start(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_zombie_is_not_running() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let start = pid_start(child.id()).unwrap();
+        child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pid_alive(child.id(), &start) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!pid_alive(child.id(), &start), "not waited for yet");
+        child.wait().unwrap();
     }
 
     #[test]

@@ -20,6 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::{self, PaneState};
 use crate::db::{BoardRead, CleanupRow, Db, TaskRecord};
+use crate::outbox::OutRow;
 use crate::phases::Phases;
 use crate::session::{self, Backend, Session};
 use crate::switch;
@@ -96,6 +97,8 @@ pub struct ActivityScan {
     pub needs_rohan: HashSet<String>,
     pub waited_on: HashSet<(String, Role)>,
     pub stuck: Option<HashMap<String, Vec<(String, Role)>>>,
+    /// Messages that did not reach their agent yet, by session id.
+    pub outbox: HashMap<String, Vec<OutRow>>,
     pub summaries: Vec<(PathBuf, SystemTime, Option<String>)>,
 }
 
@@ -372,6 +375,10 @@ pub fn activity(
         crate::watch::ensure();
         db.stuck_docs()
     });
+    let mut outbox: HashMap<String, Vec<OutRow>> = HashMap::new();
+    for row in db.outbox_rows() {
+        outbox.entry(row.session_id.clone()).or_default().push(row);
+    }
     ActivityScan {
         live,
         tidy,
@@ -380,6 +387,7 @@ pub fn activity(
         needs_rohan,
         waited_on,
         stuck,
+        outbox,
         summaries: summaries_out,
     }
 }

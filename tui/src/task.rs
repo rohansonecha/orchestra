@@ -8,6 +8,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocSpec};
+use crate::outbox::{self, Told};
 use crate::paths;
 use crate::phases::Phases;
 use crate::session::{self, Session};
@@ -142,20 +143,19 @@ pub enum Caller {
 }
 
 /// The result of a move.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Moved {
-    /// Phase keys.
-    pub from: String,
+    /// The new phase's key.
     pub to: String,
     /// Phase labels at the time of the move.
     pub from_label: String,
     pub to_label: String,
     pub title: String,
-    /// (orchestrator tmux name, text) to send when Rohan moved the task.
-    pub notice: Option<(String, String)>,
-    /// (project orchestrator tmux name, text) to send when the task reached
-    /// the last phase and its project has an orchestrator.
-    pub lead_notice: Option<(String, String)>,
+    /// (orchestrator, text) to send when Rohan moved the task.
+    pub notice: Option<(Session, String)>,
+    /// (project orchestrator, text) to send when the task reached the last
+    /// phase and its project has an orchestrator.
+    pub lead_notice: Option<(Session, String)>,
     /// tmux names of agents stopped because their work is done (cleanup.rs).
     pub stopped: Vec<String>,
     /// Something Rohan should know about the move (reopening a cleaned-up task).
@@ -187,17 +187,17 @@ pub fn move_notice(
     to_label: &str,
     caller: &Caller,
     said: Option<&str>,
-    orchestrator_tmux: Option<&str>,
-) -> Option<(String, String)> {
-    match (caller, orchestrator_tmux) {
-        (Caller::Human(_), Some(name)) => Some((
-            name.to_string(),
+    orchestrator: Option<&Session>,
+) -> Option<(Session, String)> {
+    match (caller, orchestrator) {
+        (Caller::Human(_), Some(o)) => Some((
+            o.clone_for_read(),
             format!(
                 "[orchestra] Rohan moved this task from {from_label} to {to_label}. Run orchestra task status, then carry on from the {to_label} phase."
             ),
         )),
-        (Caller::Lead(p), Some(name)) => Some((
-            name.to_string(),
+        (Caller::Lead(p), Some(o)) => Some((
+            o.clone_for_read(),
             format!(
                 "[orchestra] Rohan, via the {p} project orchestrator: \"{}\". He moved this task from {from_label} to {to_label}. Run orchestra task status, then carry on from the {to_label} phase.",
                 said.unwrap_or("")
@@ -344,15 +344,16 @@ pub fn move_task_said(
         &to.label,
         caller,
         said,
-        orch.as_ref().map(|s| s.name.as_str()),
+        // A finished task's stopped orchestrator has nothing left to do.
+        orch.as_ref()
+            .filter(|o| !phases.is_last(&to.key) || commands::agent_alive(&o.name)),
     );
     let lead_notice = if phases.is_last(&to.key) && lead_hears_done(caller, &task.project) {
-        crate::lead::session(db, &task.project).map(|l| (l.name, crate::lead::done_text(&title)))
+        crate::lead::session(db, &task.project).map(|l| (l, crate::lead::done_text(&title)))
     } else {
         None
     };
     Ok(Moved {
-        from: task.phase.clone(),
         to: to.key.clone(),
         from_label,
         to_label: to.label.clone(),
@@ -385,7 +386,7 @@ pub fn set_mode(
     mode: Mode,
     said: Option<&str>,
     caller: &Caller,
-) -> Result<(String, Option<(String, String)>), String> {
+) -> Result<(String, Option<(Session, String)>), String> {
     match caller {
         Caller::Human(_) | Caller::Member(Role::Orchestrator) | Caller::Lead(_) => {}
         other => may_drive(other, task_id)?,
@@ -413,7 +414,7 @@ pub fn set_mode(
                 Mode::Autopilot => format!("[orchestra] {who} switched this task to autopilot: pass the approval points yourself (orchestra records the approval), tell him in one line at each, and carry on. Still stop for anything irreversible or outside the repo, and when a worker is blocked twice."),
                 Mode::Loop => format!("[orchestra] {who} switched this task to in the loop: stop and ask him at each approval point again."),
             };
-            (o.name.clone(), text)
+            (o, text)
         })
     });
     Ok((format!("This task is now {}.", mode.label()), notice))
@@ -434,9 +435,30 @@ pub fn autopilot_suggestion(db: &Db, project: &str) -> Option<String> {
     })
 }
 
-/// Type a notice into the orchestrator's session. False when it is not running.
-pub fn send_notice(n: &(String, String)) -> bool {
-    commands::agent_alive(&n.0) && commands::send_to_session(&n.0, &n.1).is_ok()
+/// Send the task's orchestrator a notice; returns what to print.
+fn tell_orchestrator(db: &Db, n: &(Session, String)) -> String {
+    match outbox::notify(db, &n.0, &n.1) {
+        Told::Sent => "Told the orchestrator.".into(),
+        Told::Held => {
+            "Held for the orchestrator (not running): it gets this when it next runs.".into()
+        }
+        Told::Failed(e) => format!("Not confirmed by the orchestrator: {e}"),
+    }
+}
+
+/// What to print when `project`'s orchestrator runs but cannot take a notice.
+pub fn held_on_question(project: &str) -> String {
+    format!("Held for the {project} orchestrator: it is asking a question; it gets this once that is answered.")
+}
+
+/// `tell_orchestrator` for the orchestrator of `project`.
+fn tell_project_orchestrator(db: &Db, project: &str, n: &(Session, String)) -> String {
+    match outbox::notify(db, &n.0, &n.1) {
+        Told::Sent => "Told the project orchestrator.".into(),
+        Told::Held if commands::agent_alive(&n.0.name) => held_on_question(project),
+        Told::Held => "Queued for the project orchestrator: orchestra is starting it.".into(),
+        Told::Failed(e) => format!("Not confirmed by the project orchestrator: {e}"),
+    }
 }
 
 /// Instructions for the orchestrator, added to its system prompt.
@@ -547,13 +569,15 @@ pub fn start_worker(
             if model.is_some() {
                 println!("--model ignored: reusing {}", s.name);
             }
+            let message = worker_message(role, &brief);
             if commands::agent_alive(&s.name) {
-                commands::send_to_session(&s.name, &worker_message(role, &brief))?;
+                commands::send_to_session(&s.name, &message)?;
                 return Ok(Started::Sent(s));
             }
-            match session::resume(&mut s) {
+            match commands::resume_ready(&mut s) {
                 Ok(()) => {
-                    commands::send_to_session(&s.name, &worker_message(role, &brief))?;
+                    let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
+                    commands::resume_and_send(&mut s, &message, &state)?;
                     return Ok(Started::Resumed(s));
                 }
                 Err(e) => print!("could not resume {} ({e}); ", s.name),
@@ -767,7 +791,7 @@ pub fn list_text(db: &Db) -> String {
             .map(|s| s.display_title())
             .unwrap_or_else(|| "(no orchestrator)".into());
         let n = db.members_of(&t.id).len();
-        let short: String = t.id.chars().take(8).collect();
+        let short = short_id(&t.id);
         out.push_str(&format!(
             "{short}  {:<14} {:<12} {title}  ({n} sessions)\n",
             t.phase, t.project
@@ -1013,17 +1037,36 @@ fn follow_worker(
     move_task(db, task_id, &to, who).map(Some)
 }
 
+/// A task id as orchestra prints it: the first 13 characters. Ids start with
+/// the time in ms, so 8 of them are shared by every task of the same minute.
+pub fn short_id(id: &str) -> String {
+    id.chars().take(13).collect()
+}
+
 /// The task named by `--task`, else the task of this tmux session.
 pub(crate) fn resolve(db: &Db, key: Option<&str>) -> Result<TaskRecord, String> {
     match key {
-        Some(k) => db
-            .find_task(k)
-            .or_else(|| {
-                spawn::find_session(k)
-                    .and_then(|s| db.task_for_session(&s.id))
-                    .map(|(t, _)| t)
-            })
-            .ok_or_else(|| format!("no task or task session matches {k}")),
+        Some(k) => {
+            if let Some(t) = db.task(k) {
+                return Ok(t);
+            }
+            let mut found = db.find_tasks(k);
+            if found.len() > 1 {
+                let lines: Vec<String> = found
+                    .iter()
+                    .map(|t| format!("  {}  {}", short_id(&t.id), crate::lead::task_title(db, t)))
+                    .collect();
+                return Err(format!("{k} matches several tasks:\n{}", lines.join("\n")));
+            }
+            found
+                .pop()
+                .or_else(|| {
+                    spawn::find_session(k)
+                        .and_then(|s| db.task_for_session(&s.id))
+                        .map(|(t, _)| t)
+                })
+                .ok_or_else(|| format!("no task or task session matches {k}"))
+        }
         None => spawn::current_session()
             .and_then(|s| db.task_for_session(&s.id))
             .map(|(t, _)| t)
@@ -1093,7 +1136,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("No feedback yet.");
             }
             for f in rows {
-                let short: String = f.task_id.chars().take(8).collect();
+                let short = short_id(&f.task_id);
                 println!(
                     "#{} {} {} {} {} \"{}\" → {}  (task {short})",
                     f.id,
@@ -1126,16 +1169,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("Note: {n}.");
             }
             if let Some(n) = &m.notice {
-                if send_notice(n) {
-                    println!("Told the orchestrator.");
-                } else {
-                    println!("The orchestrator is not running; it will see the move in orchestra task status.");
-                }
+                println!("{}", tell_orchestrator(&db, n));
             }
             if let Some(n) = &m.lead_notice {
-                if send_notice(n) {
-                    println!("Told the project orchestrator.");
-                }
+                println!("{}", tell_project_orchestrator(&db, &task.project, n));
             }
         }
         Cmd::Approve { point, said } => {
@@ -1158,9 +1195,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let (msg, notice) = set_mode(&db, &task.id, mode, said.as_deref(), &who)?;
             println!("{msg}");
             if let Some(n) = notice {
-                if send_notice(&n) {
-                    println!("Told the orchestrator.");
-                }
+                println!("{}", tell_orchestrator(&db, &n));
             }
         }
         Cmd::Doc(spec) => {
@@ -1279,8 +1314,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            (m.from.as_str(), m.to.as_str()),
-            ("review", "implementation")
+            (m.from_label.as_str(), m.to.as_str()),
+            ("Review", "implementation")
         );
         assert_eq!(phase(&db), "implementation");
         // Already there, or not the orchestrator: no move.
@@ -1699,6 +1734,31 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_task_id_lists_matches() {
+        let mut db = Db::open_in_memory().unwrap();
+        let a = task_in(&mut db, "plan");
+        let b = db
+            .create_task("o2", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        // Ids made in the same minute share their first 8 characters.
+        assert_eq!(a[..8], b[..8]);
+        let e = resolve(&db, Some(&a[..8])).unwrap_err();
+        assert!(
+            e.starts_with(&format!("{} matches several tasks:\n", &a[..8])),
+            "{e}"
+        );
+        for id in [&a, &b] {
+            assert!(e.contains(&format!("\n  {}  ", short_id(id))), "{e}");
+            assert_eq!(&resolve(&db, Some(id)).unwrap().id, id);
+        }
+        assert_eq!(e.lines().count(), 3, "{e}");
+        assert!(resolve(&db, Some("zzzzzzzz"))
+            .unwrap_err()
+            .contains("no task or task session matches"));
+    }
+
+    #[test]
     fn reopening_done_clears_cleanup() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "done");
@@ -1710,15 +1770,21 @@ mod tests {
 
     #[test]
     fn notice_for_rohan_and_the_lead() {
+        let orch = Session::new(
+            "orch-1".into(),
+            "p".into(),
+            "/tmp".into(),
+            session::Backend::Claude,
+        );
         let n = move_notice(
             "Plan",
             "Implementation",
             &Caller::Human("TUI"),
             None,
-            Some("orch-1"),
+            Some(&orch),
         )
         .unwrap();
-        assert_eq!(n.0, "orch-1");
+        assert_eq!(n.0.id, orch.id);
         assert!(
             n.1.starts_with("[orchestra] Rohan moved this task from Plan to Implementation"),
             "{}",
@@ -1729,7 +1795,7 @@ mod tests {
             "Implementation",
             &Caller::Member(Role::Orchestrator),
             None,
-            Some("orch-1")
+            Some(&orch)
         )
         .is_none());
         assert!(move_notice("Plan", "Implementation", &Caller::Human("TUI"), None, None).is_none());
@@ -1738,19 +1804,12 @@ mod tests {
             "Done",
             &Caller::Lead("gpu".into()),
             Some("close it"),
-            Some("orch-1"),
+            Some(&orch),
         )
         .unwrap();
-        assert_eq!(n.0, "orch-1");
+        assert_eq!(n.0.id, orch.id);
         assert!(n.1.starts_with("[orchestra] Rohan, via the gpu project orchestrator: \"close it\". He moved this task from Review to Done."), "{}", n.1);
-        assert!(move_notice(
-            "Review",
-            "Done",
-            &Caller::Outsider,
-            Some("x"),
-            Some("orch-1")
-        )
-        .is_none());
+        assert!(move_notice("Review", "Done", &Caller::Outsider, Some("x"), Some(&orch)).is_none());
     }
 
     #[test]

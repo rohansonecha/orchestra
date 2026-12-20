@@ -123,10 +123,14 @@ pub fn session_may_stop(f: StopFacts) -> bool {
     f.pane == PaneState::Idle && !f.attached && !f.looping && !f.waited_on
 }
 
-/// Stop a member's agent and log why.
-pub fn stop_member(sess: &mut Session, why: &str) {
-    session::stop(sess, StopReason::Finished, 0);
-    log(&format!("stopped {} ({why})", sess.name));
+/// Stop a member's agent and log why. False when it was left running (see
+/// `session::stop`).
+pub fn stop_member(sess: &mut Session, why: &str) -> bool {
+    let stopped = session::stop(sess, StopReason::Finished, 0);
+    if stopped {
+        log(&format!("stopped {} ({why})", sess.name));
+    }
+    stopped
 }
 
 /// After a task moved to `to` (CLI, PWA or TUI): stop its finished workers,
@@ -157,8 +161,9 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
         } else {
             format!("task {s} moved to {to}; {} done", m.role.doc().file)
         };
-        stop_member(&mut sess, &why);
-        stopped.push(sess.name.clone());
+        if stop_member(&mut sess, &why) {
+            stopped.push(sess.name.clone());
+        }
     }
     stopped
 }
@@ -308,7 +313,14 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            stop_member(&mut sess, &format!("task {s} is done"));
+            if !stop_member(&mut sess, &format!("task {s} is done")) {
+                // Its agent still works there; the next cleanup takes it.
+                r.kept.push(format!(
+                    "{} ({}): a message is on its way to it",
+                    sess.worktree_path, sess.name
+                ));
+                continue;
+            }
             r.stopped.push(sess.name.clone());
         }
         let Some((repo_root, wt, branch)) = sess.owned_worktree() else {

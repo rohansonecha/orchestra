@@ -11,16 +11,18 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::Path;
+use std::sync::atomic::AtomicU8;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::{pane_state, PaneState};
-use crate::commands;
+use crate::commands::{self, SendError};
 use crate::db::Db;
 use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
 use crate::history;
 use crate::lead;
+use crate::outbox::{self, Told};
 use crate::paths;
 use crate::session::{self, Session};
 use crate::spawn;
@@ -50,7 +52,7 @@ pub fn ensure() {
         return;
     }
     if session::tmux_alive(&name) {
-        let _ = tmux(&["kill-session", "-t", &name]);
+        session::kill_tmux(&name);
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -95,14 +97,20 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// Seconds between two ticks of the watcher.
+const TICK_SECS: u64 = 5;
+/// Refused leases in a row before a watcher gives up. One started just after
+/// another one ended must outlast the old lease, which is free only when it
+/// is more than 30 s old: the 8th try comes 35 s after the first.
+const LEASE_TRIES: u64 = 8;
+
 /// The watcher's loop. Exits when another watcher holds the lease.
 pub fn run() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let built = mtime(&exe);
     let db = Db::open_default();
     log(&format!("started (pid {})", std::process::id()));
-    // Refused leases in a row. A watcher started just after another one
-    // exited waits out the old lease (30 s) before giving up.
+    // Refused leases in a row.
     let mut refused = 0;
     let mut sweeping = false;
     loop {
@@ -123,11 +131,12 @@ pub fn run() -> anyhow::Result<()> {
                     });
                 }
                 tick(&db, now);
+                crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
             }
             Ok(false) => {
                 refused += 1;
-                if refused >= 7 {
+                if refused >= LEASE_TRIES {
                     log("another watcher holds the lease; exiting");
                     return Ok(());
                 }
@@ -145,7 +154,7 @@ pub fn run() -> anyhow::Result<()> {
             log(&format!("re-exec failed: {e}; exiting"));
             return Ok(());
         }
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(TICK_SECS));
     }
 }
 
@@ -385,10 +394,9 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
         }
         // Cleared before sending, so a slow send is never repeated.
         lead::clear_reply_owed(&t.id);
-        let Some(lead_s) = lead::session(db, &t.project).filter(|s| commands::agent_alive(&s.name))
-        else {
+        let Some(lead_s) = lead::session(db, &t.project) else {
             log(&format!(
-                "{short} owed reply: {} orchestrator not running",
+                "{short} owed reply: {} has no orchestrator",
                 t.project
             ));
             continue;
@@ -407,10 +415,10 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
             last.as_ref().map(|(s, at)| (s.as_str(), *at)),
         );
         log(&format!("{short} owed reply forwarded to {}", lead_s.name));
-        std::thread::spawn(move || {
-            if let Err(e) = commands::send_to_session(&lead_s.name, &text) {
-                log(&format!("owed reply to {}: {e}", lead_s.name));
-            }
+        std::thread::spawn(move || match outbox::notify_stored(&lead_s, &text) {
+            Told::Sent => {}
+            Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
+            Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
         });
     }
 }
@@ -419,19 +427,23 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
 /// delivery that fails marks its doc_waits row Retry (decide sends again
 /// after `RETRY_SECS`), or Stuck when it was Retry already.
 fn deliver(mut s: Session, pending: Vec<Pending>) {
-    if let Err(e) = commands::resume_ready(&mut s) {
-        return failed(&pending, &e);
-    }
-    for p in pending {
-        match commands::send_to_session(&s.name, &p.text) {
+    for (i, p) in pending.iter().enumerate() {
+        // The first text also resumes it.
+        let sent = if i == 0 {
+            let state = AtomicU8::new(commands::SEND_PENDING);
+            commands::resume_and_send(&mut s, &p.text, &state)
+        } else {
+            commands::send_to_session(&s.name, &p.text)
+        };
+        match sent {
             Ok(()) => {}
-            // The text is in the input box: count it as delivered, so it
-            // is not typed again.
-            Err(e) if e.starts_with("typed into") => {
+            // The text was typed: count it as delivered, so it is not typed
+            // again.
+            Err(SendError::Unconfirmed(e)) => {
                 log(&format!("sent to {} but not taken: {e}", s.name))
             }
             Err(e) => failed(
-                std::slice::from_ref(&p),
+                std::slice::from_ref(p),
                 &format!("could not send to {}: {e}", s.name),
             ),
         }
@@ -498,6 +510,15 @@ pub(crate) fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_watcher_outlasts_the_lease_of_a_dead_one() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.take_watcher_lease(1, 1000).unwrap());
+        let took =
+            (0..LEASE_TRIES).find(|i| db.take_watcher_lease(2, 1000 + i * TICK_SECS).unwrap());
+        assert_eq!(took, Some(LEASE_TRIES - 1), "only the last try gets it");
+    }
 
     #[test]
     fn only_a_reply_after_the_tell_is_quoted() {
