@@ -2364,11 +2364,15 @@ mod tests {
         let long = "kill-test-gpu-manager";
         let new = ["new-session", "-d", "-s", long, "sleep", "60"];
         assert!(crate::tmux::cmd(new).status().unwrap().success());
+        let show = ["display-message", "-p", "#{socket_path}"];
+        let socket = crate::tmux::cmd(show).output().unwrap().stdout;
         assert!(!kill_tmux("kill-test-gpu"));
         assert!(tmux_alive(long));
         assert!(crate::commands::capture("kill-test-gpu").is_none());
         assert!(kill_tmux(long));
         assert!(!tmux_alive(long));
+        // tmux leaves the private server's socket file behind.
+        let _ = std::fs::remove_file(String::from_utf8_lossy(&socket).trim());
     }
 
     #[test]
