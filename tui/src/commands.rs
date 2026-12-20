@@ -630,6 +630,19 @@ fn compacted(sess: &Session, m: &Mark) -> bool {
     })
 }
 
+/// Whether Claude Code may write no transcript row for `text`: a `!` shell
+/// line, or a slash command (`/name`, `/plugin:name`), but not a path.
+fn leaves_no_row(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    first.starts_with('!')
+        || first.strip_prefix('/').is_some_and(|name| {
+            name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+        })
+}
+
 /// The pure part: whether one of `rows` is the message `text`. A row counts
 /// when it contains the text, since text already in the box joins it.
 fn row_is(rows: &[Value], text: &str) -> bool {
@@ -674,6 +687,8 @@ const SUMMARY_WAIT: Duration = Duration::from_secs(300);
 /// How long a typed message may take to show in Claude's transcript.
 const RECEIPT_WAIT: Duration = Duration::from_secs(15);
 /// How long a typed message may stay in the box of pi or Codex.
+/// No input box for this long after a command: the command opened a panel.
+const PANEL_WAIT: Duration = Duration::from_millis(1500);
 const BOX_CLEAR_WAIT: Duration = Duration::from_secs(3);
 
 /// Type `text` into a session's agent and submit it, and check that the
@@ -816,8 +831,11 @@ fn press(name: &str, keys: &[&str]) -> bool {
     let target = pane_target(name);
     // A pane left scrolled up, or showing tmux's own messages, is in a tmux
     // mode that swallows typed text: leave it first, in the same call.
+    // With its own target: without one tmux takes the newest session.
+    let leave = format!("copy-mode -q -t {}", sq(&target));
     let mut args = vec!["if-shell", "-F", "-t", &target, "#{pane_in_mode}"];
-    args.extend(["send-keys -X cancel", ";", "send-keys", "-t", &target]);
+    args.extend([leave.as_str(), ";"]);
+    args.extend(["send-keys", "-t", &target]);
     args.extend(keys);
     crate::tmux::cmd(args)
         .stdout(Stdio::null())
@@ -909,13 +927,25 @@ fn send_checked(
     ));
     let typed_at = Instant::now();
     if let (Some(s), Some(m), Backend::Claude) = (sess, &m, backend) {
-        // Commands and `!` shell lines may leave no row.
-        let no_receipt = text.trim_start().starts_with(['/', '!']);
+        let no_receipt = leaves_no_row(text);
+        let mut covered_since: Option<Instant> = None;
         loop {
-            if received(s, m, text)
-                || no_receipt && capture(name).and_then(|t| still_in_box(&t, text)) == Some(false)
-            {
+            if received(s, m, text) {
                 return Ok(());
+            }
+            if let Some(screen) = capture(name).filter(|_| no_receipt) {
+                match still_in_box(&screen, text) {
+                    Some(false) => return Ok(()),
+                    Some(true) => covered_since = None,
+                    // A panel the command opened covers the box.
+                    None => {
+                        if covered_since.get_or_insert_with(Instant::now).elapsed() >= PANEL_WAIT {
+                            return Ok(());
+                        }
+                    }
+                }
+            } else {
+                covered_since = None;
             }
             if typed_at.elapsed() >= RECEIPT_WAIT {
                 return Err(unconfirmed);
@@ -2004,6 +2034,16 @@ mod tests {
             .iter()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect()
+    }
+
+    #[test]
+    fn only_commands_need_no_row() {
+        for text in ["/cost", "/plugin:name x", "!ls"] {
+            assert!(leaves_no_row(text), "{text}");
+        }
+        for text in ["/root/x is broken", "/ ", "hello"] {
+            assert!(!leaves_no_row(text), "{text}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
   menu           the trust question; Enter writes $HOME/menu-answered
   busy           `box`, but the row is a `queue-operation` enqueue
   drop           `box`, but the text is cleared and nothing is written
+  panel          `box`, but Enter draws a panel over the box, writes nothing
   slow-enter     `box`, but the first Enter is ignored
 
 Every text entered with Enter in a box is also appended to $HOME/fake-entered.
@@ -99,6 +100,9 @@ def box(sid, mode, typed):
                 continue
             with open(f"{HOME}/fake-entered", "a") as f:
                 f.write(text + "\n")
+            if mode == "panel":
+                draw("hello", RULE, "  Usage", "  Total cost: $0.00", "  esc to cancel")
+                continue
             if mode == "busy":
                 write(sid, type="queue-operation", operation="enqueue", content=text)
             elif mode != "drop":

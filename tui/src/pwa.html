@@ -529,7 +529,7 @@ function outboxHtml(rows) {
   };
   const button = (m, act, label) =>
     `<button type="button" class="mini-btn" data-outbox="${esc(m.id)}" data-act="${act}">${label}</button>`;
-  return pinned('held', 'Waiting for this agent to start') +
+  return pinned('held', 'Waiting for this agent to take it') +
     rows.filter(m => m.state === 'failed').map(m =>
       `<div class="msg-user failed">${linkDocs(esc(m.text))}</div>` +
       `<div class="not-delivered">Not delivered: ${esc(m.error)}</div>` +

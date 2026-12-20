@@ -5,11 +5,9 @@
 // SQLite DB, session store, SubQ Snap classifier (Haiku fallback), Haiku titler, and tmux
 // helpers used by the TUI.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::Mutex;
 
 use serde_json::{json, Value};
 
@@ -55,9 +53,13 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
         std::thread::sleep(std::time::Duration::from_secs(60));
         crate::watch::ensure();
     });
-    if let Err(e) = Db::open_default().outbox_fail_sending(
-        "orchestra restarted while sending; check the chat before sending it again",
-    ) {
+    // Rows of no session: the page got no answer and still has the text.
+    let db = Db::open_default();
+    if let Err(e) = db.outbox_remove_session("").and_then(|()| {
+        db.outbox_fail_sending(
+            "orchestra restarted while sending; check the chat before sending it again",
+        )
+    }) {
         eprintln!("outbox: {e}");
     }
     for stream in listener.incoming().flatten() {
@@ -426,7 +428,7 @@ fn api_lead(body: &[u8]) -> Response {
         return json_err(400, "empty text");
     }
     match message_id(&v) {
-        Ok(id) => once(&id, || send_to_lead(&id, text, &v)),
+        Ok(id) => send_to_lead(&id, text, &v),
         Err(e) => json_err(400, &e),
     }
 }
@@ -450,8 +452,28 @@ fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
             Err(e) => json_err(500, &e),
         };
     }
+    // Starting one can outlast the page's 15 s: the row, of no session yet,
+    // marks the id as taken when the page sends it again meanwhile.
+    let row = OutRow::new(id.into(), "", outbox::REPLY, text, outbox::SENDING);
+    if matches!(db.outbox_add(&row), Ok(false)) {
+        return json_ok(json!({
+            "ok": true,
+            "project": project,
+            "started": false,
+            "message": format!("{note} · starting the {project} orchestrator"),
+        }));
+    }
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
-    match lead::ensure(&mut db, &project, &fallback, text) {
+    let sent = lead::ensure(&mut db, &project, &fallback, text);
+    let settled = match &sent {
+        Ok(_) => db.outbox_delivered(id, session::unix_now()),
+        // The page keeps the text and may send it again.
+        Err(_) => db.outbox_remove(id),
+    };
+    if let Err(e) = settled {
+        eprintln!("outbox {id}: {e}");
+    }
+    match sent {
         Ok((s, started)) => {
             let what = if started { "started" } else { "sent to" };
             json_ok(json!({
@@ -603,31 +625,6 @@ fn message_id(v: &Value) -> Result<String, String> {
         .ok_or_else(|| "malformed msg_id".into())
 }
 
-/// Answers given to messages, by id; None while one is being worked on. A
-/// delivered message leaves the outbox, so its row cannot tell a repeat.
-static ANSWERS: Mutex<Option<HashMap<String, Option<Response>>>> = Mutex::new(None);
-
-/// Run `f` for message `id` unless it ran already: then repeat its answer.
-/// A refused message may be sent again.
-fn once(id: &str, f: impl FnOnce() -> Response) -> Response {
-    let answers = || ANSWERS.lock().unwrap_or_else(|e| e.into_inner());
-    match answers().get_or_insert_default().get(id) {
-        Some(Some(answer)) => return answer.clone(),
-        Some(None) => return json_err(409, "still working on it; press send again in a moment"),
-        None => {}
-    }
-    answers().get_or_insert_default().insert(id.into(), None);
-    let answer = f();
-    if answer.0 == 200 {
-        answers()
-            .get_or_insert_default()
-            .insert(id.into(), Some(answer.clone()));
-    } else {
-        answers().get_or_insert_default().remove(id);
-    }
-    answer
-}
-
 /// Put a phone message for `session_id` in the outbox and send it from a
 /// thread. An id the outbox knows is not sent again.
 fn send_from_outbox(id: &str, session_id: &str, text: &str) -> Result<(), String> {
@@ -666,15 +663,13 @@ fn api_reply(session_id: &str, body: &[u8]) -> Response {
         Ok(id) => id,
         Err(e) => return json_err(400, &e),
     };
-    once(&id, || {
-        if !session::load_sessions().iter().any(|s| s.id == session_id) {
-            return json_err(404, "task not found");
-        }
-        match send_from_outbox(&id, session_id, text) {
-            Ok(()) => json_ok(json!({ "ok": true, "id": id })),
-            Err(e) => json_err(500, &e),
-        }
-    })
+    if !session::load_sessions().iter().any(|s| s.id == session_id) {
+        return json_err(404, "task not found");
+    }
+    match send_from_outbox(&id, session_id, text) {
+        Ok(()) => json_ok(json!({ "ok": true, "id": id })),
+        Err(e) => json_err(500, &e),
+    }
 }
 
 /// `POST /api/outbox/<id>/resend` and `/discard`.
@@ -785,18 +780,6 @@ mod tests {
         let own = json!({"msg_id": "0123-abcd"});
         assert_eq!(message_id(&own).unwrap(), "0123-abcd");
         assert_eq!(message_id(&json!({})).unwrap().len(), 36);
-    }
-
-    #[test]
-    fn a_message_is_taken_once() {
-        let id = "test-a-message-is-taken-once";
-        assert_eq!(once(id, || json_err(500, "down")).0, 500);
-        let first = once(id, || {
-            assert_eq!(once(id, || unreachable!()).0, 409, "still at it");
-            json_ok(json!({"n": 1}))
-        });
-        assert_eq!(first.0, 200);
-        assert_eq!(once(id, || json_ok(json!({"n": 2}))), first);
     }
 
     #[test]

@@ -16,7 +16,7 @@ Rohan reads the project orchestrator, not your session. Run
 - ask Rohan a question or a decision, in any phase;
 - reach an approval point or get blocked (see the flow below).
 
-If it prints "Queued", Rohan sees the notice in the project orchestrator's
+If it prints "Queued" or "Held", Rohan sees the notice in the project orchestrator's
 chat; do not send it again.
 
 If the task needs no code change (a question, or an investigation that ends in

@@ -18,7 +18,8 @@ use crate::spawn;
 
 /// Seconds before a held notice is tried again.
 const RETRY_SECS: u64 = 60;
-/// A row nobody acted on is dropped after this long.
+/// A row nobody acted on is dropped, and a delivered id forgotten, after this
+/// long.
 const KEEP_SECS: u64 = 7 * 24 * 3600;
 /// A row still `sending` after this long lost its sender.
 const SENDING_SECS: u64 = 10 * 60;
@@ -105,7 +106,7 @@ pub fn deliver(id: &str) {
         crate::watch::log(&format!("reply {id} not delivered: {e}"));
     }
     with_db("record a reply", |db| match &sent {
-        Ok(()) => db.outbox_remove(id),
+        Ok(()) => db.outbox_delivered(id, session::unix_now()),
         Err(e) => db.outbox_fail(id, &e.to_string()),
     });
 }
@@ -171,6 +172,7 @@ fn can_take(db: &Db, sess: &Session) -> bool {
 /// Called by the watcher every 5 s: send held notices to the sessions that
 /// can take them now, and settle rows nobody works on any more.
 pub fn tick(db: &Db, now: u64) {
+    let _ = db.outbox_forget(now.saturating_sub(KEEP_SECS));
     let mut held: Vec<(String, Vec<OutRow>)> = Vec::new();
     for row in db.outbox_rows() {
         if row.state == SENDING {

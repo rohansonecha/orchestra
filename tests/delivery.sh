@@ -18,6 +18,8 @@ trap cleanup EXIT
 export LC_ALL=C.UTF-8
 # This shell may itself be an agent's: the fake session must not be taken for it.
 unset CLAUDE_CODE_SESSION_ID
+# No classifier outside this machine.
+unset SUBQ_API_KEY
 
 ID=aaaaaaaa-1111-2222-3333-444444444444
 WORK="$HOME/proj"
@@ -30,7 +32,14 @@ cat > "$HOME/bin/claude" <<EOF
 #!/bin/bash
 exec -a claude python3 "$TESTS/lib/fake-claude.py" "\$@"
 EOF
-chmod +x "$HOME/bin/claude"
+# A new project orchestrator runs pi, with its first message as last argument.
+cat > "$HOME/bin/pi" <<'EOF'
+#!/bin/bash
+echo "${!#}" >> "$HOME/fake-entered"
+printf '%s\n' hello pi box
+exec sleep 600
+EOF
+chmod +x "$HOME/bin/claude" "$HOME/bin/pi"
 export PATH="$HOME/bin:$PATH"
 printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
 
@@ -71,6 +80,7 @@ EOF
 send() { RC=0; OUT="$("$BIN" resume fake "$1" 2>&1)" || RC=$?; }
 
 PORT=""
+stop_serve() { kill "$SERVE"; wait "$SERVE" 2>/dev/null || true; SERVE=""; }
 start_serve() {
     [ -z "$SERVE" ] || return 0
     PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
@@ -94,11 +104,20 @@ test_send() {
     send "a second one"
     check "running: exit 0" "$RC $OUT" "0 fake is already running."
     check "running: in the transcript once" "$(count "a second one" "$TRANSCRIPT")" 1
-    # Scrolled up, tmux takes typed letters as copy-mode keys.
+    # Scrolled up, tmux takes typed letters as copy-mode keys. A newer session
+    # must not get the keys that leave the mode.
+    tmux new-session -d -s newer "sleep 60"
     tmux copy-mode -t =fake:
     send "while scrolled up"
     check "scrolled up: exit 0" "$RC $OUT" "0 fake is already running."
     check "scrolled up: in the transcript once" "$(count "\"while scrolled up\"" "$TRANSCRIPT")" 1
+    tmux kill-session -t =newer
+    tmux copy-mode -t =fake:
+    tmux choose-tree -t =fake:
+    check "two modes: both on" "$(tmux display-message -p -t =fake: '#{pane_in_mode}')" 2
+    send "while in two modes"
+    check "two modes: exit 0" "$RC $OUT" "0 fake is already running."
+    check "two modes: in the transcript once" "$(count "\"while in two modes\"" "$TRANSCRIPT")" 1
 
     reset summary; send "after the summary"
     check "summary: exit 0" "$RC $OUT" "0 Resumed fake."
@@ -120,6 +139,16 @@ test_send() {
     check "drop: exit 1" "$RC" 1
     check "drop: says why" "$(has "not in its conversation" "$OUT")" yes
     check "drop: typed once" "$(count "dropped text" "$HOME/fake-entered")" 1
+
+    reset panel; "$BIN" resume fake > /dev/null
+    sleep 2
+    local start=$(date +%s%N)
+    send "/cost"
+    check "panel: a command counts as sent" "$RC $OUT" "0 fake is already running."
+    check "panel: within 5 s" "$([ $((($(date +%s%N) - start) / 1000000)) -lt 5000 ] && echo yes)" yes
+    reset panel; send "a normal message"
+    check "panel: a message does not: exit 1" "$RC" 1
+    check "panel: says why" "$(has "not in its conversation" "$OUT")" yes
 }
 
 test_phone() {
@@ -144,6 +173,28 @@ test_phone() {
     reply "only one copy" phone-msg-2 > /dev/null
     sleep 5
     check "same msg_id: one copy" "$(count "only one copy" "$TRANSCRIPT")" 1
+    stop_serve; start_serve
+    check "same msg_id after a restart: accepted" "$(has '"ok":true' "$(reply "only one copy" phone-msg-2)")" yes
+    sleep 5
+    check "same msg_id after a restart: one copy" "$(count "only one copy" "$TRANSCRIPT")" 1
+
+    echo box > "$HOME/fake-mode"; rm -f "$HOME/fake-entered"
+    local first='{"text":"start the project","project":"default","msg_id":"phone-msg-4"}'
+    post lead "$first" > "$HOME/first.json" &
+    local posting=$!
+    until_true 60 outbox_is "id='phone-msg-4'" 1 || true
+    check "first message, sent again while it starts the orchestrator: accepted" \
+        "$(has '"ok":true' "$(post lead "$first")")" yes
+    wait "$posting"
+    check "first message: started the orchestrator" "$(has '"started":true' "$(cat "$HOME/first.json")")" yes
+    check "first message, sent again after it: accepted" "$(has '"ok":true' "$(post lead "$first")")" yes
+    sleep 5
+    check "first message: one copy" "$(count "start the project" "$HOME/fake-entered")" 1
+    check "first message: no row left" "$(outbox "select count(*) from outbox")" 0
+    local lead; lead="$(outbox "select session_id from project_leads")"
+    outbox "delete from project_leads;"
+    for s in $(tmux list-sessions -F '#{session_name}' | grep -v '^orchestra-watch$\|^fake$'); do tmux kill-session -t "=$s"; done
+    grep -l "$lead" "$HOME"/.orchestra/sessions/*/state.json | while read -r f; do rm -r "$(dirname "$f")"; done
 }
 
 test_notices() {
@@ -171,7 +222,15 @@ test_notices() {
     until_true 60 outbox_is "1=1" 0 || true
     sleep 3
     check "stopped project orchestrator: started and told once" "$(count "news for the lead" "$TRANSCRIPT")" 1
-    outbox "delete from project_leads;"
+
+    # It runs, but is on a question.
+    tmux kill-session -t =orchestra-watch 2>/dev/null || true
+    reset menu; "$BIN" resume fake > /dev/null
+    sleep 2
+    check "project orchestrator on a question: says so" \
+        "$(has "Held for the default orchestrator: it is asking a question" "$("$BIN" task move done --task "$ID" 2>&1)")" yes
+    check "project orchestrator on a question: held" "$(outbox "select state, kind from outbox")" "held|notice"
+    outbox "delete from outbox; delete from project_leads;"
     tmux kill-session -t =orchestra-watch 2>/dev/null || true
 }
 

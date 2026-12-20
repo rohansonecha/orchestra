@@ -446,10 +446,16 @@ fn tell_orchestrator(db: &Db, n: &(Session, String)) -> String {
     }
 }
 
-/// `tell_orchestrator` for the project's orchestrator.
-fn tell_project_orchestrator(db: &Db, n: &(Session, String)) -> String {
+/// What to print when `project`'s orchestrator runs but cannot take a notice.
+pub fn held_on_question(project: &str) -> String {
+    format!("Held for the {project} orchestrator: it is asking a question; it gets this once that is answered.")
+}
+
+/// `tell_orchestrator` for the orchestrator of `project`.
+fn tell_project_orchestrator(db: &Db, project: &str, n: &(Session, String)) -> String {
     match outbox::notify(db, &n.0, &n.1) {
         Told::Sent => "Told the project orchestrator.".into(),
+        Told::Held if commands::agent_alive(&n.0.name) => held_on_question(project),
         Told::Held => "Queued for the project orchestrator: orchestra is starting it.".into(),
         Told::Failed(e) => format!("Not confirmed by the project orchestrator: {e}"),
     }
@@ -1166,7 +1172,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("{}", tell_orchestrator(&db, n));
             }
             if let Some(n) = &m.lead_notice {
-                println!("{}", tell_project_orchestrator(&db, n));
+                println!("{}", tell_project_orchestrator(&db, &task.project, n));
             }
         }
         Cmd::Approve { point, said } => {

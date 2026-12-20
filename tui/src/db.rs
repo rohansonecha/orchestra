@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at INTEGER NOT NULL, tried_at INTEGER NOT NULL DEFAULT 0,
     tries INTEGER NOT NULL DEFAULT 0
 );
+-- Ids of delivered messages, so one sent again is not delivered again.
+CREATE TABLE IF NOT EXISTS outbox_done (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 ";
 
 const OUTBOX_COLUMNS: &str =
@@ -561,12 +563,14 @@ impl Db {
         Ok(())
     }
 
-    /// Add a message. False when its id is known already (nothing changed).
+    /// Add a message. False when its id is known already, waiting or
+    /// delivered (nothing changed).
     pub fn outbox_add(&self, r: &OutRow) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO outbox ({OUTBOX_COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+                 WHERE NOT EXISTS (SELECT 1 FROM outbox_done WHERE id = ?1)"
             ),
             params![
                 r.id,
@@ -616,6 +620,26 @@ impl Db {
     pub fn outbox_remove(&self, id: &str) -> rusqlite::Result<()> {
         self.conn
             .execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// The agent has message `id`: remove it and remember its id.
+    pub fn outbox_delivered(&self, id: &str, now: u64) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO outbox_done (id, at) VALUES (?1, ?2)",
+            params![id, now as i64],
+        )?;
+        tx.execute("DELETE FROM outbox WHERE id = ?1", params![id])?;
+        tx.commit()
+    }
+
+    /// Forget the ids of messages delivered before `before`.
+    pub fn outbox_forget(&self, before: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM outbox_done WHERE at < ?1",
+            params![before as i64],
+        )?;
         Ok(())
     }
 
@@ -1669,6 +1693,21 @@ mod tests {
             "the old reader still reads empty"
         );
         assert!(db.try_load_tasks().unwrap().contains_key(&t.id));
+    }
+
+    #[test]
+    fn a_delivered_id_is_refused() {
+        use crate::outbox::{REPLY, SENDING};
+        let db = Db::open_in_memory().unwrap();
+        let row = OutRow::new("m1".into(), "s1", REPLY, "hello", SENDING);
+        assert!(db.outbox_add(&row).unwrap());
+        db.outbox_delivered("m1", 100).unwrap();
+        assert!(db.outbox_rows().is_empty());
+        assert!(!db.outbox_add(&row).unwrap(), "delivered");
+        db.outbox_forget(100).unwrap();
+        assert!(!db.outbox_add(&row).unwrap(), "not old enough");
+        db.outbox_forget(101).unwrap();
+        assert!(db.outbox_add(&row).unwrap());
     }
 
     #[test]

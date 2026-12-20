@@ -798,6 +798,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             };
             match outbox::notify(&db, &s, &msg) {
                 Told::Sent => println!("Told the {p} orchestrator."),
+                Told::Held if commands::agent_alive(&s.name) => println!("{}", task::held_on_question(&p)),
                 Told::Held => println!("Queued for the {p} orchestrator: Rohan sees it in its chat now, and orchestra is starting it."),
                 Told::Failed(e) => return Err(format!("Not confirmed: {e}")),
             }

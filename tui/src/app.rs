@@ -284,6 +284,8 @@ pub(crate) struct LeadDone {
     pub(crate) note: String,
     pub(crate) result: Result<(Session, bool), String>,
     pub(crate) origin: Option<ReplyOrigin>,
+    /// The message, kept when it was not delivered.
+    pub(crate) text: String,
 }
 
 /// The reply box a command came from, so a failure can put the text back.
@@ -2047,11 +2049,16 @@ impl App {
                 note,
                 result,
                 origin,
+                text,
             });
         });
     }
 
     pub(crate) fn poll_leads(&mut self) {
+        // The bottom input holds a name being edited: wait until it is free.
+        if matches!(self.input_mode, InputMode::Rename | InputMode::NewProject) {
+            return;
+        }
         while let Ok(done) = self.lead_rx.try_recv() {
             let p = &done.project;
             match done.result {
@@ -2079,9 +2086,35 @@ impl App {
                         self.restore_rhs_text(o.sid, o.text);
                         self.status_message
                             .push_str(" — it is back in the reply box");
+                    } else {
+                        self.keep_lead_text(&done.project, done.text, &e);
                     }
                 }
             }
+        }
+    }
+
+    /// Keep a message `project`'s orchestrator did not get: in its chat as
+    /// not delivered, or back in the bottom input when it has no chat.
+    fn keep_lead_text(&mut self, project: &str, text: String, error: &str) {
+        let lead = self.db.lead(project).map(|l| l.session_id).filter(|id| {
+            self.sessions.iter().any(|s| &s.id == id) || spawn::find_session(id).is_some()
+        });
+        if let Some(sid) = lead {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut row = OutRow::new(id, &sid, outbox::REPLY, &text, outbox::FAILED);
+            row.error = error.to_string();
+            if self.db.outbox_add(&row).is_ok() {
+                self.outbox.entry(sid).or_default().push(row);
+                return;
+            }
+        }
+        if self.input.trim().is_empty() {
+            self.cursor_pos = text.chars().count();
+            self.input = text;
+        } else {
+            self.cursor_pos += text.chars().count() + 1;
+            self.input = format!("{text} {}", self.input);
         }
     }
 
@@ -6161,6 +6194,63 @@ mod tests {
     }
 
     #[test]
+    fn failed_board_message_is_kept_in_the_chat() {
+        let (mut app, _) = board_app();
+        let lead = session("lead", SessionState::Idle);
+        let sid = lead.id.clone();
+        app.db.set_lead("default", &sid, "/r").unwrap();
+        app.sessions.push(lead);
+        fail_lead(&mut app, "default", "ship it");
+        assert!(app.input.is_empty());
+        let rows = app.db.outbox_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].kind.as_str(), rows[0].state.as_str()),
+            (outbox::REPLY, outbox::FAILED)
+        );
+        assert_eq!(app.outbox[&sid], rows);
+        let idx = app.sessions.iter().position(|s| s.id == sid).unwrap();
+        let last = app.rhs_chat_lines(idx).pop().unwrap();
+        assert_eq!(last.kind, kanban_view::PreviewKind::Undelivered);
+        assert_eq!(last.text, "Not delivered: boom · ship it");
+    }
+
+    #[test]
+    fn failed_first_message_returns_to_the_input() {
+        let (mut app, _) = board_app();
+        fail_lead(&mut app, "new", "ship it");
+        assert_eq!((app.input.as_str(), app.cursor_pos), ("ship it", 7));
+        app.input = "then".into();
+        app.cursor_pos = 2;
+        fail_lead(&mut app, "new", "first");
+        assert_eq!((app.input.as_str(), app.cursor_pos), ("first then", 8));
+        assert!(app.db.outbox_rows().is_empty());
+
+        // A name being edited is not touched.
+        app.input_mode = InputMode::Rename;
+        fail_lead(&mut app, "new", "later");
+        assert_eq!(app.input, "first then");
+        app.input_mode = InputMode::Dispatch;
+        app.clear_input();
+        app.poll_leads();
+        assert_eq!(app.input, "later");
+    }
+
+    /// A message to `project`'s orchestrator fails.
+    fn fail_lead(app: &mut App, project: &str, text: &str) {
+        app.lead_tx
+            .send(LeadDone {
+                project: project.into(),
+                note: "classified".into(),
+                result: Err("boom".into()),
+                origin: None,
+                text: text.into(),
+            })
+            .unwrap();
+        app.poll_leads();
+    }
+
+    #[test]
     fn lead_failure_keeps_note() {
         let (mut app, _) = board_app();
         app.lead_tx
@@ -6169,6 +6259,7 @@ mod tests {
                 note: "Bug saved to ~/x".into(),
                 result: Err("boom".into()),
                 origin: None,
+                text: "x".into(),
             })
             .unwrap();
         app.poll_leads();
@@ -8895,6 +8986,7 @@ mod reply_command_tests {
                     sid: "other".into(),
                     text: "/report x".into(),
                 }),
+                text: "bug".into(),
             })
             .unwrap();
         app.poll_leads();
