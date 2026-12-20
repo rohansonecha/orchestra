@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::import::{claude_user_text, codex_content_text, codex_user_text, strip_tagged};
+use crate::message::Message;
 use crate::session::Backend;
 
 /// Per tool-result text cap when translating.
@@ -771,6 +772,16 @@ pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Res
         }
     }
     flush(&mut msgs, &mut queued);
+    if reader == Reader::Human {
+        // The paste tags are for the model; a person sees the text.
+        for m in msgs.iter_mut().filter(|m| m.role == Role::User) {
+            for b in &mut m.blocks {
+                if let Block::Text(t) = b {
+                    *t = Message::from_transcript(t).plain().trim().to_string();
+                }
+            }
+        }
+    }
     Ok(msgs)
 }
 
@@ -1866,6 +1877,20 @@ mod tests {
         );
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[2].kind, crate::kanban_view::PreviewKind::Muted);
+    }
+
+    #[test]
+    fn pasted_tags_are_for_agents_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        let tagged = "look:\n\n<pasted_content id=\"62b5\">\na\nb\n</pasted_content id=\"62b5\">\n";
+        write_jsonl(&cc, &[json!({"type":"user","message":{"content":tagged}})]);
+        let text = |r: Reader| match &read_claude_for(&cc, 0, r).unwrap()[0].blocks[0] {
+            Block::Text(t) => t.clone(),
+            b => panic!("{b:?}"),
+        };
+        assert_eq!(text(Reader::Human), "look:a\nb");
+        assert_eq!(text(Reader::Agent), tagged.trim());
     }
 
     #[test]

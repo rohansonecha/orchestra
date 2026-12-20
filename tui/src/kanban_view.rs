@@ -15,6 +15,8 @@ use crate::agent_view::{
     accent, bright, dim, fit, grey, red, render_overlay, rule, selected_bg, text, title_color,
     wrap_prompt, yellow, Overlay, Status,
 };
+use crate::commands::squash;
+use crate::message::Message;
 
 const MAX_PROMPT_LINES: usize = 6;
 const MAX_REPLY_LINES: usize = 4;
@@ -101,7 +103,11 @@ pub fn queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
     let Some(path) = crate::switch::native_transcript(sess) else {
         return Vec::new();
     };
-    to_queued(crate::history::claude_pending(&path))
+    let texts = crate::history::claude_pending(&path)
+        .iter()
+        .map(|t| Message::from_transcript(t).plain().trim().to_string())
+        .collect();
+    to_queued(texts)
 }
 
 /// pi and Codex keep queued messages in memory; read them off the pane.
@@ -121,22 +127,21 @@ pub fn screen_queued_lines(sess: &crate::session::Session) -> Vec<PreviewLine> {
 /// the last user messages of the thread, is skipped (compared without
 /// whitespace differences, since panes and transcripts wrap text).
 pub fn add_queued(lines: &mut Vec<PreviewLine>, texts: Vec<String>) {
-    let norm = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut seen: std::collections::HashSet<String> = lines
         .iter()
         .filter(|l| l.kind == PreviewKind::Queued)
-        .map(|l| norm(&l.text))
+        .map(|l| squash(&l.text))
         .chain(
             lines
                 .iter()
                 .rev()
                 .filter(|l| l.kind == PreviewKind::UserText)
                 .take(3)
-                .map(|l| norm(&l.text)),
+                .map(|l| squash(&l.text)),
         )
         .collect();
     for t in texts {
-        if seen.insert(norm(&t)) {
+        if seen.insert(squash(&t)) {
             lines.push(PreviewLine {
                 kind: PreviewKind::Queued,
                 text: t,

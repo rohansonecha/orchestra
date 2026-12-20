@@ -17,6 +17,7 @@ use crate::db::Db;
 use crate::docs;
 use crate::kanban_view::{self, PreviewKind};
 use crate::lead;
+use crate::message::Message;
 use crate::outbox::{self, OutRow};
 use crate::phases::Phases;
 use crate::render::ago;
@@ -414,28 +415,50 @@ fn pick_lead_project(
     }
 }
 
-/// `POST /api/lead {text, project}`: classify the text to a project and send
+/// The message in a posted `{text, parts: [{text, pasted}]}`.
+fn posted_message(v: &Value) -> Message {
+    let text = |v: &Value| {
+        v.get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    match v.get("parts").and_then(Value::as_array) {
+        Some(parts) => Message::from_parts(parts.iter().map(|p| {
+            let pasted = p.get("pasted").and_then(Value::as_bool).unwrap_or(true);
+            (text(p), pasted)
+        })),
+        // A page loaded before an update cannot say what was pasted.
+        None => Message::pasted(&text(v)),
+    }
+    .trimmed()
+}
+
+/// `POST /api/lead {text, parts, project}`: classify the text to a project and send
 /// it to that project's orchestrator, starting it if needed.
 fn api_lead(body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    if text.is_empty() {
+    let message = posted_message(&v);
+    if message.is_empty() {
         return json_err(400, "empty text");
     }
     match message_id(&v) {
-        Ok(id) => send_to_lead(&id, text, &v),
+        Ok(id) => send_to_lead(&id, &message, &v),
         Err(e) => json_err(400, &e),
     }
 }
 
 /// `api_lead` once the message is checked. An orchestrator that exists gets
 /// it through the outbox; one that does not is started with it.
-fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
+fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     let mut db = Db::open_default();
-    let classified =
-        classify::classify_project(text, &db.list_projects(), &classify::repo_hints(&db));
+    let classified = classify::classify_project(
+        &message.plain(),
+        &db.list_projects(),
+        &classify::repo_hints(&db),
+    );
     let (project, note) = pick_lead_project(classified, v.get("project").and_then(Value::as_str));
     // Read before the row below: the first request stores its row, then its
     // orchestrator, so a repeat that finds the one also finds the other.
@@ -454,7 +477,7 @@ fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
         }
     }
     if let Some(s) = orchestrator {
-        return match send_from_outbox(id, &s.id, text) {
+        return match send_from_outbox(id, &s.id, message) {
             Ok(()) => json_ok(json!({
                 "ok": true,
                 "id": s.id,
@@ -467,7 +490,13 @@ fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
     }
     // Starting one can outlast the page's 15 s: the row, of no session yet,
     // refuses the id when the page sends it again meanwhile.
-    let row = OutRow::new(id.into(), "", outbox::REPLY, text, outbox::SENDING);
+    let row = OutRow::new(
+        id.into(),
+        "",
+        outbox::REPLY,
+        &message.encode(),
+        outbox::SENDING,
+    );
     if matches!(db.outbox_add(&row), Ok(false)) {
         if db.outbox_row(id).is_some_and(|r| r.session_id.is_empty()) {
             return still_starting();
@@ -480,7 +509,7 @@ fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
         }));
     }
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
-    let sent = lead::ensure(&mut db, &project, &fallback, text);
+    let sent = lead::ensure(&mut db, &project, &fallback, message);
     let settled = match &sent {
         Ok(_) => db.outbox_delivered(id, session::unix_now()),
         // The page keeps the text and may send it again.
@@ -512,7 +541,7 @@ fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
     db.outbox_rows()
         .iter()
         .filter(|r| r.session_id == session_id)
-        .map(|r| json!({"id": r.id, "kind": r.kind, "text": r.text, "state": r.state, "error": r.error}))
+        .map(|r| json!({"id": r.id, "kind": r.kind, "text": r.message().plain(), "state": r.state, "error": r.error}))
         .collect()
 }
 
@@ -643,14 +672,14 @@ fn message_id(v: &Value) -> Result<String, String> {
 
 /// Put a phone message for `session_id` in the outbox and send it from a
 /// thread. An id the outbox knows is not sent again.
-fn send_from_outbox(id: &str, session_id: &str, text: &str) -> Result<(), String> {
+fn send_from_outbox(id: &str, session_id: &str, message: &Message) -> Result<(), String> {
     // Not `open_default`: its in-memory fallback would lose the message.
     let added = Db::open(&crate::paths::db_file()).and_then(|db| {
         db.outbox_add(&OutRow::new(
             id.into(),
             session_id,
             outbox::REPLY,
-            text,
+            &message.encode(),
             outbox::SENDING,
         ))
     });
@@ -665,14 +694,14 @@ fn deliver_on_thread(id: &str) {
     std::thread::spawn(move || outbox::deliver(&id));
 }
 
-/// `POST /api/tasks/<session id>/reply {text, msg_id}`: answers at once; the
+/// `POST /api/tasks/<session id>/reply {text, parts, msg_id}`: answers at once; the
 /// chat shows the message as sending until the agent has it.
 fn api_reply(session_id: &str, body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let text = v.get("text").and_then(Value::as_str).unwrap_or("").trim();
-    if text.is_empty() {
+    let message = posted_message(&v);
+    if message.is_empty() {
         return json_err(400, "empty reply");
     }
     let id = match message_id(&v) {
@@ -682,7 +711,7 @@ fn api_reply(session_id: &str, body: &[u8]) -> Response {
     if !session::load_sessions().iter().any(|s| s.id == session_id) {
         return json_err(404, "task not found");
     }
-    match send_from_outbox(&id, session_id, text) {
+    match send_from_outbox(&id, session_id, &message) {
         Ok(()) => json_ok(json!({ "ok": true, "id": id })),
         Err(e) => json_err(500, &e),
     }
@@ -796,6 +825,23 @@ mod tests {
         let own = json!({"msg_id": "0123-abcd"});
         assert_eq!(message_id(&own).unwrap(), "0123-abcd");
         assert_eq!(message_id(&json!({})).unwrap().len(), 36);
+    }
+
+    #[test]
+    fn posted_message_reads_parts() {
+        let parts = json!({"text": "x", "parts": [
+            {"text": " see ", "pasted": false},
+            {"text": "a\nb\n"},
+        ]});
+        assert_eq!(
+            posted_message(&parts),
+            Message::from_parts([("see ".into(), false), ("a\nb".into(), true)])
+        );
+        assert_eq!(
+            posted_message(&json!({"text": " hi "})),
+            Message::pasted("hi")
+        );
+        assert!(posted_message(&json!({"text": " "})).is_empty());
     }
 
     #[test]

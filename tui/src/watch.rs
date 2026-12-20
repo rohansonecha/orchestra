@@ -22,6 +22,7 @@ use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
 use crate::history;
 use crate::lead;
+use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
 use crate::session::{self, Session};
@@ -428,12 +429,13 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
 /// after `RETRY_SECS`), or Stuck when it was Retry already.
 fn deliver(mut s: Session, pending: Vec<Pending>) {
     for (i, p) in pending.iter().enumerate() {
+        let message = Message::pasted(&p.text);
         // The first text also resumes it.
         let sent = if i == 0 {
             let state = AtomicU8::new(commands::SEND_PENDING);
-            commands::resume_and_send(&mut s, &p.text, &state)
+            commands::resume_and_send(&mut s, &message, &state)
         } else {
-            commands::send_to_session(&s.name, &p.text)
+            commands::send_to_session(&s.name, &message)
         };
         match sent {
             Ok(()) => {}

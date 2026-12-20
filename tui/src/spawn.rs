@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::classify::{self, IngestKind};
 use crate::config::Config;
 use crate::db::Db;
+use crate::message::Message;
 use crate::paths;
 use crate::phases::Phases;
 use crate::repo;
@@ -118,6 +119,31 @@ pub fn current_session() -> Option<Session> {
         .output()
         .ok()?;
     find_session(String::from_utf8_lossy(&out.stdout).trim())
+}
+
+/// `text` as the CLI sends it: from inside a session it says so, since
+/// Claude Code does not mark a short paste and an agent's words must not
+/// read as Rohan's. A `/command` stays as it is, or it would not run.
+pub fn cli_message(from: Option<&Session>, text: &str) -> Message {
+    // `/compact` or `/plugin:skill`, but not a path like `/root/x.md`.
+    let command = text
+        .split_whitespace()
+        .next()
+        .filter(|_| text.starts_with('/'))
+        .and_then(|word| word.strip_prefix('/'))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+        });
+    match from {
+        Some(s) if !command => Message::pasted(&format!(
+            "[orchestra] From session \"{}\" (not typed by Rohan):\n{text}",
+            s.display_title()
+        )),
+        _ => Message::pasted(text),
+    }
 }
 
 /// Where a task spawned from `origin` should branch its worktree from.
@@ -437,6 +463,39 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn cli_message_names_the_sending_session() {
+        let mut from = Session::new(
+            "a".into(),
+            "p".into(),
+            "/tmp".into(),
+            session::Backend::Claude,
+        );
+        from.title = Some("Fix login".into());
+        assert_eq!(
+            cli_message(Some(&from), "look\nhere"),
+            Message::pasted(
+                "[orchestra] From session \"Fix login\" (not typed by Rohan):\nlook\nhere"
+            )
+        );
+        let path = "/root/x/review.md is ready, merge it";
+        assert_eq!(
+            cli_message(Some(&from), path),
+            Message::pasted(&format!(
+                "[orchestra] From session \"Fix login\" (not typed by Rohan):\n{path}"
+            ))
+        );
+        assert_eq!(
+            cli_message(Some(&from), "/my-plugin:do_it now"),
+            Message::pasted("/my-plugin:do_it now")
+        );
+        assert_eq!(cli_message(None, "look"), Message::pasted("look"));
+        assert_eq!(
+            cli_message(Some(&from), "/compact"),
+            Message::pasted("/compact")
+        );
     }
 
     #[test]

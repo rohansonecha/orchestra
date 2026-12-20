@@ -42,6 +42,7 @@ mod keys;
 mod lead;
 mod line_edit;
 mod lowprio;
+mod message;
 mod outbox;
 mod paths;
 mod phases;
@@ -334,8 +335,9 @@ fn main() -> anyhow::Result<()> {
                     println!("Resumed {}.", s.name);
                 }
                 if let Some(text) = a.get(1) {
+                    let message = spawn::cli_message(spawn::current_session().as_ref(), text);
                     let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
-                    if let Err(e) = commands::resume_and_send(&mut s, text, &state) {
+                    if let Err(e) = commands::resume_and_send(&mut s, &message, &state) {
                         eprintln!("{e}");
                         std::process::exit(1);
                     }
@@ -348,7 +350,8 @@ fn main() -> anyhow::Result<()> {
                     eprintln!("usage: orchestra send <session> <text>");
                     std::process::exit(2);
                 }
-                if let Err(e) = commands::send_to_session(&a[0], &a[1]) {
+                let message = spawn::cli_message(spawn::current_session().as_ref(), &a[1]);
+                if let Err(e) = commands::send_to_session(&a[0], &message) {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }

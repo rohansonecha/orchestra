@@ -32,6 +32,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test --release
+      - name: phone page
+        run: node ../tests/pwa_paste.mjs
       - name: message delivery
         run: |
           sudo apt-get update

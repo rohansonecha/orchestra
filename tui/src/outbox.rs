@@ -18,6 +18,7 @@ use std::sync::atomic::AtomicU8;
 use crate::app::{pane_state, PaneState};
 use crate::commands::{self, SendError};
 use crate::db::Db;
+use crate::message::Message;
 use crate::session::{self, Session};
 use crate::spawn;
 
@@ -42,6 +43,8 @@ pub struct OutRow {
     pub session_id: String,
     /// `REPLY` (from Rohan) or `NOTICE` (from orchestra).
     pub kind: String,
+    /// A notice's text as it is, a reply as `Message::encode`: read it with
+    /// `message`.
     pub text: String,
     /// `SENDING`, `FAILED` or `HELD`.
     pub state: String,
@@ -69,6 +72,14 @@ impl OutRow {
             owner: session::this_process().into(),
         }
     }
+
+    pub fn message(&self) -> Message {
+        if self.kind == REPLY {
+            Message::decode(&self.text)
+        } else {
+            Message::pasted(&self.text)
+        }
+    }
 }
 
 /// `f` on the real database, tried for a few seconds and logged when it
@@ -94,9 +105,9 @@ fn caught(send: impl FnOnce() -> Result<(), SendError>) -> Result<(), SendError>
     })
 }
 
-fn send_to(sess: &mut Session, text: &str) -> Result<(), SendError> {
+fn send_to(sess: &mut Session, message: &Message) -> Result<(), SendError> {
     let state = AtomicU8::new(commands::SEND_PENDING);
-    caught(|| commands::resume_and_send(sess, text, &state))
+    caught(|| commands::resume_and_send(sess, message, &state))
 }
 
 /// Send row `id`, already claimed as `sending`: gone once delivered, else
@@ -107,7 +118,7 @@ pub fn deliver(id: &str) {
         return;
     };
     let sent = match spawn::find_session(&row.session_id) {
-        Some(mut s) => send_to(&mut s, &row.text),
+        Some(mut s) => send_to(&mut s, &row.message()),
         None => Err(SendError::NotTyped("not sent: the session is gone".into())),
     };
     if let Err(e) = &sent {
@@ -121,10 +132,10 @@ pub fn deliver(id: &str) {
 pub fn send_stored(
     row: Option<&str>,
     sess: &mut Session,
-    text: &str,
+    message: &Message,
     state: &AtomicU8,
 ) -> Result<(), SendError> {
-    let sent = caught(|| commands::resume_and_send(sess, text, state));
+    let sent = caught(|| commands::resume_and_send(sess, message, state));
     if let (Ok(()), Some(id)) = (&sent, row) {
         settle(id, &Ok(()));
     }
@@ -173,7 +184,7 @@ pub fn notify(db: &Db, sess: &Session, text: &str) -> Told {
     }
     // Stored before it is typed: this process may end while it waits.
     let stored = add(SENDING);
-    let sent = caught(|| commands::send_to_session(&sess.name, text));
+    let sent = caught(|| commands::send_to_session(&sess.name, &Message::pasted(text)));
     let id = match stored {
         Ok(id) => id,
         Err(e) => {
@@ -267,7 +278,10 @@ pub fn tick(db: &Db, now: u64) {
         } else if now.saturating_sub(row.created_at) > KEEP_SECS {
             crate::watch::log(&format!(
                 "dropped a {} {} for session {} after 7 days: {}",
-                row.state, row.kind, row.session_id, row.text
+                row.state,
+                row.kind,
+                row.session_id,
+                row.message().plain()
             ));
             let _ = db.outbox_remove(&row.id);
         } else if row.state == HELD && now.saturating_sub(row.tried_at) >= RETRY_SECS {
@@ -295,7 +309,7 @@ fn send_held(mut sess: Session, rows: Vec<OutRow>) {
         .map(|r| r.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let sent = send_to(&mut sess, &text);
+    let sent = send_to(&mut sess, &Message::pasted(&text));
     crate::watch::log(&match &sent {
         Ok(()) => format!("{} held notices sent to {}", rows.len(), sess.name),
         Err(e) => format!("held notices to {}: {e}", sess.name),
@@ -362,6 +376,21 @@ mod tests {
         }
         let error = db.outbox_row("dead").unwrap().error;
         assert!(error.starts_with("the program sending it stopped"));
+    }
+
+    #[test]
+    fn outbox_reply_keeps_its_parts() {
+        let db = Db::open_in_memory().unwrap();
+        let m = Message::from_parts([("see ".into(), false), ("a\nb".into(), true)]);
+        for (id, kind, text) in [("r", REPLY, m.encode()), ("n", NOTICE, "news".into())] {
+            db.outbox_add(&OutRow::new(id.into(), "s", kind, &text, SENDING))
+                .unwrap();
+        }
+        assert_eq!(db.outbox_row("r").unwrap().message(), m);
+        assert_eq!(
+            db.outbox_row("n").unwrap().message(),
+            Message::pasted("news")
+        );
     }
 
     #[test]

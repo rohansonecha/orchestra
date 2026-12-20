@@ -9,6 +9,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocStatus};
+use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::phases::Phases;
 use crate::repo;
@@ -79,7 +80,7 @@ pub(crate) struct Ops<'a> {
     pub saved: &'a dyn Fn(&str) -> Option<Session>,
     pub spawn: &'a dyn Fn(&Session) -> Result<(), String>,
     pub resume: &'a dyn Fn(&mut Session) -> Result<(), String>,
-    pub send: &'a dyn Fn(&Session, &str) -> Result<(), String>,
+    pub send: &'a dyn Fn(&Session, &Message) -> Result<(), String>,
     pub save: &'a dyn Fn(&Session),
 }
 
@@ -115,7 +116,7 @@ pub fn ensure(
     db: &mut Db,
     project: &str,
     fallback_repo: &Path,
-    first_message: &str,
+    first_message: &Message,
 ) -> Result<(Session, bool), String> {
     let _lock = lock(&tmux_name(project))?;
     let ops = Ops {
@@ -124,10 +125,10 @@ pub fn ensure(
         saved: &spawn::find_session,
         spawn: &|s| session::spawn(s).map_err(|e| e.to_string()),
         resume: &commands::resume_ready,
-        send: &|s: &Session, t: &str| {
+        send: &|s: &Session, m: &Message| {
             commands::send_to_session_as(
                 s,
-                t,
+                m,
                 &std::sync::atomic::AtomicU8::new(commands::SEND_PENDING),
             )
             .map_err(String::from)
@@ -142,7 +143,7 @@ pub(crate) fn ensure_with(
     db: &mut Db,
     project: &str,
     fallback_repo: &Path,
-    first_message: &str,
+    first_message: &Message,
     ops: &Ops,
 ) -> Result<(Session, bool), String> {
     if let Some(mut s) = db
@@ -195,12 +196,7 @@ pub(crate) fn ensure_with(
     let root = root.to_string_lossy().to_string();
     // No repo_root or branch: the lead works in the main checkout and
     // deleting it never removes a worktree.
-    let mut sess = Session::new(
-        name,
-        first_message.to_string(),
-        root.clone(),
-        target.backend,
-    );
+    let mut sess = Session::new(name, first_message.plain(), root.clone(), target.backend);
     sess.model = target.model.clone();
     sess.title = Some(format!("{project} orchestrator"));
     // The row exists before the agent starts, so its system prompt is the lead's.
@@ -762,8 +758,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Start { project, text } => {
             let p = this_project(&db, project, current.as_ref());
-            let text =
-                text.unwrap_or_else(|| "Run orchestra project status and wait for Rohan.".into());
+            let message = match text {
+                Some(t) => spawn::cli_message(current.as_ref(), &t),
+                None => Message::pasted("Run orchestra project status and wait for Rohan."),
+            };
             let cwd = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
             // Creating a lead needs the project's repo; this shell's directory
             // is often another project's.
@@ -772,7 +770,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             } else {
                 start_repo(&db, &p, &cwd)?
             };
-            let (s, new) = ensure(&mut db, &p, &fallback, &text)?;
+            let (s, new) = ensure(&mut db, &p, &fallback, &message)?;
             if new {
                 println!("Started the {p} orchestrator ({})", s.name);
             } else {
@@ -809,7 +807,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .ok_or("the task has no orchestrator session")?;
             let sent_at = session::unix_now();
             let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
-            commands::resume_and_send(&mut orch, &relay_text(via.as_deref(), &text), &state)
+            let message = Message::pasted(&relay_text(via.as_deref(), &text));
+            commands::resume_and_send(&mut orch, &message, &state)
                 .map_err(|e| format!("Not told: {e}"))?;
             if via.is_some() {
                 set_reply_owed(&t.id, sent_at);
@@ -1290,8 +1289,8 @@ mod tests {
                 }
             };
             let resume = |_: &mut Session| Ok(());
-            let send = |s: &Session, t: &str| {
-                self.sent.borrow_mut().push((s.name.clone(), t.to_string()));
+            let send = |s: &Session, m: &Message| {
+                self.sent.borrow_mut().push((s.name.clone(), m.plain()));
                 Ok(())
             };
             let save = |_: &Session| {};
@@ -1304,7 +1303,8 @@ mod tests {
                 send: &send,
                 save: &save,
             };
-            ensure_with(db, project, Path::new("/nonexistent-repo"), "hi", &ops)
+            let hi = Message::typed("hi");
+            ensure_with(db, project, Path::new("/nonexistent-repo"), &hi, &ops)
         }
     }
 
