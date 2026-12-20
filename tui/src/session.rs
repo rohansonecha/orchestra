@@ -779,10 +779,14 @@ pub(crate) fn read_claude_procs(dir: &Path) -> Vec<ClaudeProc> {
 }
 
 /// The start time of process `pid` (field 22 of /proc/<pid>/stat), None
-/// when it is not running.
+/// when it is not running. One that ended but was not collected by its parent
+/// yet (a zombie) is not running.
 pub fn pid_start(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let rest = &stat[stat.rfind(')')? + 1..];
+    if rest.trim_start().starts_with(['Z', 'X']) {
+        return None;
+    }
     rest.split_whitespace().nth(19).map(str::to_string)
 }
 
@@ -2371,6 +2375,22 @@ mod tests {
     fn pid_start_of_self() {
         assert!(pid_start(std::process::id()).is_some());
         assert!(pid_start(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_zombie_is_not_running() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let start = pid_start(child.id()).unwrap();
+        child.kill().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pid_alive(child.id(), &start) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!pid_alive(child.id(), &start), "not waited for yet");
+        child.wait().unwrap();
     }
 
     #[test]

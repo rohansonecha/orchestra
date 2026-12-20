@@ -260,10 +260,13 @@ board_reply() { # board_reply <text> <ctrl-c | kill>
     tmux send-keys -t =board: -l "$1"; sleep 0.5
     tmux send-keys -t =board: Enter; sleep 1.5
     check "$2: stored before it is sent" "$(outbox "select state, kind, text from outbox")" "sending|reply|$1"
-    if [ "$2" = kill ]; then kill -9 "$(tmux display-message -p -t =board: '#{pane_pid}')"
+    local pid; pid="$(tmux display-message -p -t =board: '#{pane_pid}')"
+    if [ "$2" = kill ]; then kill -9 "$pid"
     else tmux send-keys -t =board: C-c; fi
-    until_true 5 board_gone || true
-    check "$2: the board is closed" "$(board_gone && echo yes)" yes
+    until_true 5 ended "$pid" || true
+    check "$2: the board is closed" "$(ended "$pid" && echo yes)" yes
+    # Its tmux session can outlive it: tmux waits for all who hold the pane.
+    tmux kill-session -t =board 2>/dev/null || true
     until_true 15 outbox_is "state='failed'" 1 || true
     check "$2: not delivered, with the reason" "$(outbox "select state, kind, text, error from outbox")" \
         "failed|reply|$1|the program sending it stopped; check the chat before sending it again"
@@ -271,7 +274,8 @@ board_reply() { # board_reply <text> <ctrl-c | kill>
     outbox "delete from outbox;"
 }
 board_shows() { tmux capture-pane -p -t =board: 2>/dev/null | grep -qF -- "$1"; }
-board_gone() { ! tmux has-session -t =board 2>/dev/null; }
+# Ended, or a zombie that its parent has not collected yet.
+ended() { case "$(ps -o stat= -p "$1")" in ""|Z*) true ;; *) false ;; esac; }
 
 test_board() {
     echo "--- board closed while sending ---"
