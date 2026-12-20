@@ -16,13 +16,13 @@ use crate::agent_view;
 use crate::bugreport;
 use crate::classify::{self, Classification, IngestKind};
 use crate::command;
-use crate::commands;
+use crate::commands::{self, squash};
 use crate::config::{self, Config};
 use crate::db::{Db, Member, TaskRecord};
 use crate::import::{self, ExternalSession};
 use crate::kanban_view::{self, KanbanLayout, PreviewLine};
 use crate::keys::attach_to_session;
-use crate::message::{paste_token, Message};
+use crate::message::{box_parts, paste_token, Message};
 use crate::outbox::{self, OutRow};
 use crate::paths;
 use crate::phases::{self, Phases, ORCHESTRATE_KEY};
@@ -1958,9 +1958,8 @@ impl App {
         let projects = self.projects.clone();
         let hints = classify::repo_hints(&self.db);
         let tx = self.lead_route_tx.clone();
-        let typed = Message::from_box(&self.input, &self.pastes).trimmed();
-        let text = if typed.plain() == text {
-            typed
+        let text = if self.expanded_input().trim() == text {
+            Message::from_box(&self.input, &self.pastes).trimmed()
         } else {
             Message::pasted(text)
         };
@@ -2637,7 +2636,9 @@ impl App {
             return;
         }
         // Orchestra's own commands run here; any other `/` text is the agent's.
-        if let Some((name, args)) = command::parse_reply(&message.plain()) {
+        if let Some((name, args)) =
+            command::parse_reply(expand_pastes(&self.rhs_input, &self.rhs_pastes).trim())
+        {
             self.run_reply_command(&name, &args, &message);
             return;
         }
@@ -2796,10 +2797,9 @@ impl App {
         let (pending, delivered) = self.rhs_pending_texts(idx);
         kanban_view::add_queued(&mut lines, pending);
         for t in delivered {
-            if !lines
-                .iter()
-                .any(|l| l.kind == kanban_view::PreviewKind::Queued && flat(&l.text) == flat(&t))
-            {
+            if !lines.iter().any(|l| {
+                l.kind == kanban_view::PreviewKind::Queued && squash(&l.text) == squash(&t)
+            }) {
                 lines.push(PreviewLine {
                     kind: kanban_view::PreviewKind::Queued,
                     text: t,
@@ -2864,12 +2864,12 @@ impl App {
     }
 
     /// How many user lines of session `sid`'s cached thread hold `text`
-    /// (whitespace ignored); 0 with no cache entry. A line that only
+    /// (without whitespace: Claude Code adds line breaks around a paste); 0 with no cache entry. A line that only
     /// contains it counts: text already in the agent's input box when a
     /// reply is typed joins it ("what are some of the latest idle is
     /// fine"), and that line is the reply, delivered.
     fn user_copies(&self, sid: &str, text: &str) -> usize {
-        let t = flat(text);
+        let t = squash(text);
         if t.is_empty() {
             return 0;
         }
@@ -2877,7 +2877,7 @@ impl App {
             lines
                 .iter()
                 .filter(|l| {
-                    l.kind == kanban_view::PreviewKind::UserText && flat(&l.text).contains(&t)
+                    l.kind == kanban_view::PreviewKind::UserText && squash(&l.text).contains(&t)
                 })
                 .count()
         })
@@ -5370,9 +5370,10 @@ fn insert_paste(input: &mut String, cursor: &mut usize, pastes: &mut Vec<String>
     }
 }
 
-/// Replace paste tokens with the text they stand for.
+/// Replace paste tokens with the text they stand for, tabs and all: this is
+/// what a new session starts with, and it does not go through a terminal.
 pub(crate) fn expand_pastes(input: &str, pastes: &[String]) -> String {
-    Message::from_box(input, pastes).plain()
+    box_parts(input, pastes).iter().map(|(t, _)| *t).collect()
 }
 
 /// What the agent in a tmux session is doing, read from its pane.
@@ -7765,6 +7766,34 @@ mod tests {
     }
 
     #[test]
+    fn reply_with_words_right_after_a_paste_shows_once() {
+        use crate::kanban_view::PreviewKind;
+        let (mut app, _) = board_app();
+        select_in_plan(&mut app, 0);
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let name = app.sessions[idx].name.clone();
+        let sent = Message::from_parts([
+            ("q1\nq2\nq3\nq4\nq5".into(), true),
+            ("reply ok only".into(), false),
+        ]);
+        // Claude Code puts two line breaks after the end tag.
+        let row = "<pasted_content id=\"62b5\">\nq1\nq2\nq3\nq4\nq5\n</pasted_content id=\"62b5\">\n\nreply ok only";
+        let line = PreviewLine {
+            kind: PreviewKind::UserText,
+            text: Message::from_transcript(row).plain(),
+        };
+        app.preview_cache.insert(sid, (None, vec![line]));
+        let state = queued_state(commands::SEND_TYPING);
+        app.sending
+            .insert(name.clone(), vec![(sent.clone(), state)]);
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
+        app.sending.clear();
+        app.delivered.insert(name, vec![(sent, Instant::now(), 0)]);
+        assert!(queued_texts(&app.rhs_chat_lines(idx)).is_empty());
+    }
+
+    #[test]
     fn delivered_reply_hidden_once_joined_with_box_text_in_thread() {
         use crate::kanban_view::PreviewKind;
         let (mut app, _) = board_app();
@@ -8475,6 +8504,9 @@ mod tests {
             expand_pastes(&input, &pastes),
             format!("review this {} and {}", pastes[0], pastes[1])
         );
+        let pastes = vec!["all:\n\tgo build".to_string()];
+        let input = format!("fix {}", paste_token(1, &pastes[0]));
+        assert_eq!(expand_pastes(&input, &pastes), "fix all:\n\tgo build");
     }
 
     #[test]

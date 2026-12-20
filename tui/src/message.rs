@@ -137,27 +137,10 @@ impl Message {
         out
     }
 
-    /// What an input box with paste tokens stands for. Text inside a paste
-    /// is never scanned, so a token someone pasted stays as it is.
+    /// What an input box with paste tokens stands for (see `box_parts`).
     pub fn from_box(input: &str, pastes: &[String]) -> Message {
-        let tokens: Vec<(String, &String)> = pastes
-            .iter()
-            .enumerate()
-            .map(|(i, text)| (paste_token(i + 1, text), text))
-            .collect();
-        let mut out = Message::default();
-        let mut rest = input;
-        while let Some((at, token, text)) = tokens
-            .iter()
-            .filter_map(|(token, text)| Some((rest.find(token.as_str())?, token, text)))
-            .min_by_key(|(at, _, _)| *at)
-        {
-            out.push(&rest[..at], false);
-            out.push(text, true);
-            rest = &rest[at + token.len()..];
-        }
-        out.push(rest, false);
-        out
+        let parts = box_parts(input, pastes).into_iter();
+        Message::from_parts(parts.map(|(t, pasted)| (t.to_string(), pasted)))
     }
 
     /// The text for an input box: each pasted part goes on `pastes` and
@@ -197,6 +180,30 @@ impl Message {
         out.push(rest, false);
         out
     }
+}
+
+/// An input box's text as `(text, pasted)`, unchanged, with each token
+/// replaced by what it stands for. Text inside a paste is never scanned, so a
+/// token someone pasted stays as it is.
+pub fn box_parts<'a>(input: &'a str, pastes: &'a [String]) -> Vec<(&'a str, bool)> {
+    let tokens: Vec<(String, &str)> = pastes
+        .iter()
+        .enumerate()
+        .map(|(i, text)| (paste_token(i + 1, text), text.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    let mut rest = input;
+    while let Some((at, token, text)) = tokens
+        .iter()
+        .filter_map(|(token, text)| Some((rest.find(token.as_str())?, token, *text)))
+        .min_by_key(|(at, _, _)| *at)
+    {
+        out.push((&rest[..at], false));
+        out.push((text, true));
+        rest = &rest[at + token.len()..];
+    }
+    out.push((rest, false));
+    out
 }
 
 /// The paste that `text` starts with, and what follows its end tag.

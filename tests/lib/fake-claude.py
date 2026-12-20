@@ -9,6 +9,8 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  appends a `compact_boundary` row, then `box`
   summary-moved  the resume menu with its second line highlighted
   menu           the trust question; Enter writes $HOME/menu-answered
+  asks           `box`, but the first Enter also opens a permission prompt, with
+                 the message above it; an Enter there goes in $HOME/fake-approved
   busy           `box`, but the row is a `queue-operation` enqueue
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
@@ -61,6 +63,7 @@ def write(sid, **row):
 # An escape sequence: End, arrows, and the brackets around a paste.
 ESCAPE = re.compile("(\x1b\\[[0-9;?]*[A-Za-z~])")
 LONG_PASTE = 800
+TAG = 'pasted_content id="f00d"'
 
 
 def keys():
@@ -123,6 +126,25 @@ def wait_for_enter(typed):
             return
 
 
+def permission_prompt(message, typed):
+    """Stays open; records each Enter."""
+    draw(
+        "Working",
+        *(f"  {line}" for line in message.split("\n")),
+        RULE,
+        " Bash command",
+        "   rm -rf build",
+        " Do you want to proceed?",
+        " ❯ 1. Yes",
+        "   2. No",
+        " Esc to cancel · Tab to amend",
+    )
+    for run, pasted in typed:
+        if run == "\r" and not pasted:
+            with open(f"{HOME}/fake-approved", "a") as f:
+                f.write("Enter\n")
+
+
 def box(sid, mode, typed):
     # `text` goes in the transcript, `shown` on the screen.
     text, shown, enters, pastes = "", "", 0, 0
@@ -150,15 +172,18 @@ def box(sid, mode, typed):
                 write(sid, type="queue-operation", operation="enqueue", content=text)
             elif mode != "drop":
                 write(sid, type="user", uuid="u", message={"role": "user", "content": text})
+            if mode == "asks":
+                permission_prompt(text, typed)
             text = shown = ""
         elif pasted and (len(run) > LONG_PASTE or run.count("\n") > 2):
             pastes += 1
             lines = run.count("\n")
-            tag = 'pasted_content id="f00d"'
-            text += f"\n\n<{tag}>\n{run}\n</{tag}>\n"
+            text += f"\n\n<{TAG}>\n{run}\n</{TAG}>\n"
             shown += f"[Pasted text #{pastes} +{lines} lines]"
         else:
             run = "".join(c for c in run if c == "\n" or c >= " ")
+            if text.endswith(f"</{TAG}>\n") and not run.startswith("\n"):
+                text += "\n"
             text += run
             shown += run
         show()

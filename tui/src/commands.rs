@@ -243,17 +243,38 @@ fn input_box(screen: &str) -> Option<String> {
 /// Whether `text` is still sitting unsent in the input box on `screen`.
 /// None when the screen has no recognisable box.
 fn still_in_box(screen: &str, text: &str) -> Option<bool> {
-    let input = input_box(screen).or_else(|| {
-        // A box taller than the screen shows only its lower rule.
-        let lines: Vec<&str> = screen.lines().collect();
-        let rule = lines.iter().position(|l| is_rule(l))?;
-        Some(lines[..rule].join("\n"))
-    })?;
+    let input = input_box(screen).or_else(|| tall_box(screen))?;
     Some(box_holds(&input, text))
 }
 
+/// The visible text of an input box taller than the screen, which shows only
+/// its lower rule. A permission prompt has a single rule too, with the
+/// conversation above it, so anything that may be one gives None.
+fn tall_box(screen: &str) -> Option<String> {
+    let lines: Vec<&str> = screen.lines().collect();
+    let rule = lines.iter().position(|l| is_rule(l))?;
+    let below = lines[rule + 1..].iter().filter(|l| !l.trim().is_empty());
+    // Below the box: the status line. The box's own `❯` is off the screen, so
+    // one that shows is a menu's or the conversation's.
+    let a_box = (1..=3).contains(&below.count())
+        && !may_hold_menu(screen)
+        && !lines.iter().any(|l| l.trim_start().starts_with('❯'));
+    a_box.then(|| lines[..rule].join("\n"))
+}
+
+/// Whether the screen may show a question, which Enter would answer.
+fn may_hold_menu(screen: &str) -> bool {
+    let below = after_last_rule(screen).unwrap_or_default();
+    crate::app::classify_pane(screen) == crate::app::PaneState::Waiting
+        || asks_to_confirm(screen)
+        || below.iter().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("❯ ") || l.to_lowercase().contains("esc to cancel")
+        })
+}
+
 /// `s` without whitespace: panes and transcripts wrap text differently.
-fn squash(s: &str) -> String {
+pub(crate) fn squash(s: &str) -> String {
     s.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
@@ -976,15 +997,24 @@ fn type_and_enter(
         return Err(e);
     }
     let text = message.plain();
+    // A screen without a box is neither sent nor unsent: no more Enter, the
+    // receipt decides. The same for one that may ask something.
+    let unsent = || {
+        capture(name).is_some_and(|screen| {
+            still_in_box(&screen, &text) == Some(true) && !may_hold_menu(&screen)
+        })
+    };
     for attempt in 0..5 {
         // A short pause so the agent's input box has taken the paste before
         // Enter arrives.
         std::thread::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
+        // A question may have opened during the pause.
+        if attempt > 0 && !unsent() {
+            return Ok(());
+        }
         press(name, &["Enter"]);
         std::thread::sleep(Duration::from_millis(400));
-        // A screen without a box is neither sent nor unsent: no more Enter,
-        // the receipt decides.
-        if capture(name).and_then(|screen| still_in_box(&screen, &text)) != Some(true) {
+        if !unsent() {
             return Ok(());
         }
     }
@@ -2103,6 +2133,30 @@ mod tests {
         );
         assert_eq!(still_in_box(SENT, "that ends here, at last"), Some(false));
         assert_eq!(still_in_box("that ends here, at last", "at last"), None);
+    }
+
+    #[test]
+    fn a_permission_prompt_is_not_an_unsent_message() {
+        let rule = "──────────────────────────────";
+        let hint = " Esc to cancel · Tab to amend\n";
+        let prompt =
+            " Bash command\n   rm -rf build\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n";
+        let queued = "⏺ Working…\n  ❯ clean up, please\n";
+        for screen in [
+            format!("{queued}{rule}\n{prompt}{hint}"),
+            // Half drawn, and without the marker on the queued message.
+            format!("{queued}{rule}\n Bash command\n"),
+            format!("  clean up, please\n{rule}\n{prompt}"),
+            format!("  clean up, please\n{rule}\n ❯ 1. Yes\n   2. No\n"),
+            format!("  clean up, please\n{rule}\n"),
+        ] {
+            assert_eq!(still_in_box(&screen, "clean up, please"), None, "{screen}");
+        }
+        // Between two rules a short text may match the question itself.
+        assert!(may_hold_menu(&format!(
+            "{rule}\n Clean up?\n{rule}\n{prompt}{hint}"
+        )));
+        assert!(!may_hold_menu(STUCK) && !may_hold_menu(WRAPPED));
     }
 
     #[test]

@@ -75,7 +75,7 @@ stop_fake() {
 reset() {
     stop_fake
     echo "$1" > "$HOME/fake-mode"
-    rm -f "$HOME/menu-answered" "$HOME/fake-entered"
+    rm -f "$HOME/menu-answered" "$HOME/fake-entered" "$HOME/fake-approved"
     cat > "$STATE" <<EOF
 {"name":"fake","prompt":"old","worktree_path":"$WORK","created_at":1,"last_activity":1,"state":"Completed","id":"$ID","external_id":"$ID","backend":"claude"}
 EOF
@@ -141,6 +141,11 @@ test_send() {
         check "$mode: text nowhere" \
             "$(count "not an answer" "$TRANSCRIPT")$(tmux capture-pane -p -t =fake: | grep -c "not an answer" || true)" 00
     done
+
+    reset asks; send "clean up the build, please"
+    sleep 4
+    check "asks: exit 0" "$RC $OUT" "0 Resumed fake."
+    check "asks: the permission prompt gets no Enter" "$(count Enter "$HOME/fake-approved")" ""
 
     reset drop; send "dropped text"
     check "drop: exit 1" "$RC" 1
@@ -368,9 +373,13 @@ import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")][1:]
 got = [r["message"]["content"] for r in rows if r["type"] == "user"]
 tag = "pasted_content id=\"f00d\""
-want = "".join(
-    f"\n\n<{tag}>\n{t}\n</{tag}>\n" if tagged else t for t, tagged in json.loads(sys.argv[2])
-)
+want = ""
+for t, tagged in json.loads(sys.argv[2]):
+    if tagged:
+        t = f"\n\n<{tag}>\n{t}\n</{tag}>\n"
+    elif want.endswith(f"</{tag}>\n") and not t.startswith("\n"):
+        t = "\n" + t
+    want += t
 if len(got) != 1:
     print(f"{len(got)} rows")
 else:

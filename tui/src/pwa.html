@@ -723,7 +723,11 @@ function clearBox(id) {
   const el = document.getElementById(id);
   resetBox(id);
   for (const type of ['paste', 'drop']) {
-    el.addEventListener(type, () => { boxes[id].pasting = true; });
+    el.addEventListener(type, () => {
+      boxes[id].pasting = true;
+      // A pasted image gives no input event to clear it.
+      setTimeout(() => { boxes[id].pasting = false; }, 0);
+    });
   }
   el.addEventListener('input', e => {
     const b = boxes[id];

@@ -125,8 +125,20 @@ pub fn current_session() -> Option<Session> {
 /// Claude Code does not mark a short paste and an agent's words must not
 /// read as Rohan's. A `/command` stays as it is, or it would not run.
 pub fn cli_message(from: Option<&Session>, text: &str) -> Message {
+    // `/compact` or `/plugin:skill`, but not a path like `/root/x.md`.
+    let command = text
+        .split_whitespace()
+        .next()
+        .filter(|_| text.starts_with('/'))
+        .and_then(|word| word.strip_prefix('/'))
+        .is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_:".contains(c))
+        });
     match from {
-        Some(s) if !text.starts_with('/') => Message::pasted(&format!(
+        Some(s) if !command => Message::pasted(&format!(
             "[orchestra] From session \"{}\" (not typed by Rohan):\n{text}",
             s.display_title()
         )),
@@ -467,6 +479,17 @@ mod tests {
             Message::pasted(
                 "[orchestra] From session \"Fix login\" (not typed by Rohan):\nlook\nhere"
             )
+        );
+        let path = "/root/x/review.md is ready, merge it";
+        assert_eq!(
+            cli_message(Some(&from), path),
+            Message::pasted(&format!(
+                "[orchestra] From session \"Fix login\" (not typed by Rohan):\n{path}"
+            ))
+        );
+        assert_eq!(
+            cli_message(Some(&from), "/my-plugin:do_it now"),
+            Message::pasted("/my-plugin:do_it now")
         );
         assert_eq!(cli_message(None, "look"), Message::pasted("look"));
         assert_eq!(
