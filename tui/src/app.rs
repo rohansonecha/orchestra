@@ -7149,6 +7149,9 @@ mod tests {
         age_interrupt(&mut app);
         send_reply(&mut app);
         app.sending.clear();
+        // The send started the stopped agent.
+        let idx = app.rhs_session().unwrap();
+        app.sessions[idx].state = SessionState::Idle;
         add_queued_line(&mut app);
         assert_eq!(app.rhs_esc_action(), EscAction::SendQueue);
     }
