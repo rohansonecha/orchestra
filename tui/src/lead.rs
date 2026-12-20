@@ -659,10 +659,7 @@ pub(crate) fn start_repo(db: &Db, project: &str, cwd: &Path) -> Result<PathBuf, 
 }
 
 fn kill_tmux(name: &str) {
-    let _ = crate::tmux::cmd(["kill-session", "-t", name])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    session::kill_tmux(name);
 }
 
 /// Move `s`'s files in `dir` from `<name>` to `<name>-<id8>` and rename it,

@@ -671,7 +671,12 @@ function autoGrow(el) {
 }
 ['ingestInput', 'replyInput'].forEach(id => {
   const el = document.getElementById(id);
-  el.addEventListener('input', () => autoGrow(el));
+  el.addEventListener('input', () => {
+    autoGrow(el);
+    // An edited or cleared text is another message: it gets its own id.
+    const where = id === 'ingestInput' ? 'lead' : state.openId;
+    if (unsent[where] && unsent[where].text !== el.value.trim()) delete unsent[where];
+  });
 });
 
 // Resend and Discard on messages that were not delivered.

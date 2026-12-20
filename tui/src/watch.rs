@@ -52,7 +52,7 @@ pub fn ensure() {
         return;
     }
     if session::tmux_alive(&name) {
-        let _ = tmux(&["kill-session", "-t", &name]);
+        session::kill_tmux(&name);
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -409,13 +409,11 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
             last.as_ref().map(|(s, at)| (s.as_str(), *at)),
         );
         log(&format!("{short} owed reply forwarded to {}", lead_s.name));
-        std::thread::spawn(
-            move || match outbox::notify(&Db::open_default(), &lead_s, &text) {
-                Told::Sent => {}
-                Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
-                Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
-            },
-        );
+        std::thread::spawn(move || match outbox::notify_stored(&lead_s, &text) {
+            Told::Sent => {}
+            Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
+            Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
+        });
     }
 }
 

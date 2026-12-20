@@ -136,7 +136,7 @@ fn pane_target(name: &str) -> String {
 }
 
 pub fn capture(name: &str) -> Option<String> {
-    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", name])
+    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", &pane_target(name)])
         .stderr(Stdio::null())
         .output()
         .ok()?;
@@ -212,7 +212,7 @@ pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
     let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
     if exited || !crate::session::tmux_alive(&sess.name) {
         // Stopped again, so the next try resumes it afresh.
-        let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name]).status();
+        crate::session::kill_tmux(&sess.name);
         return Err(format!("resume failed: agent exited ({})", sess.name));
     }
     Ok(())
@@ -686,9 +686,9 @@ const MENU_WAIT: Duration = Duration::from_secs(3);
 const SUMMARY_WAIT: Duration = Duration::from_secs(300);
 /// How long a typed message may take to show in Claude's transcript.
 const RECEIPT_WAIT: Duration = Duration::from_secs(15);
-/// How long a typed message may stay in the box of pi or Codex.
 /// No input box for this long after a command: the command opened a panel.
 const PANEL_WAIT: Duration = Duration::from_millis(1500);
+/// How long a typed message may stay in the box of pi or Codex.
 const BOX_CLEAR_WAIT: Duration = Duration::from_secs(3);
 
 /// Type `text` into a session's agent and submit it, and check that the
@@ -742,7 +742,9 @@ fn no_pane(name: &str) -> SendError {
 }
 
 fn no_box(name: &str) -> SendError {
-    SendError::NotTyped(format!("not sent: {name} shows no input box"))
+    SendError::NotTyped(format!(
+        "not sent: {name} shows no input box; if a panel is open there, close it with Esc and send again"
+    ))
 }
 
 /// Read the screen until `name` can take text, or say why it cannot.

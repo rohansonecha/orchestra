@@ -1,10 +1,15 @@
-// outbox.rs — Messages that must not get lost: replies from the phone and
-// notices from orchestra. A row in the `outbox` table lives until the agent
-// took the message or Rohan dropped it.
+// outbox.rs — Messages that must not get lost: replies from the phone and the
+// board, and notices from orchestra. A row in the `outbox` table is written
+// before the message is typed and lives until the agent took the message or
+// Rohan dropped it.
 //
 //   reply   sending ──delivered──▶ (row removed)
 //              ▲ └────error──────▶ failed ──Resend──▶ sending
+//   notice  sending ──▶ (removed) | held | failed
 //   notice  held ──`tick` claims it──▶ sending ──▶ (removed) | held | failed
+//
+// A row in `sending` names the process that sends it; when that process is
+// gone, `settle_dead` fails the row.
 //
 // Both chats (phone and TUI) show the rows of their session.
 
@@ -35,7 +40,7 @@ pub const NOTICE: &str = "notice";
 pub struct OutRow {
     pub id: String,
     pub session_id: String,
-    /// `REPLY` (from the phone) or `NOTICE` (from orchestra).
+    /// `REPLY` (from Rohan) or `NOTICE` (from orchestra).
     pub kind: String,
     pub text: String,
     /// `SENDING`, `FAILED` or `HELD`.
@@ -44,6 +49,8 @@ pub struct OutRow {
     pub created_at: u64,
     pub tried_at: u64,
     pub tries: u64,
+    /// The process that sends it (`session::this_process`), or empty.
+    pub owner: String,
 }
 
 impl OutRow {
@@ -59,6 +66,7 @@ impl OutRow {
             created_at: now,
             tried_at: if state == SENDING { now } else { 0 },
             tries: 0,
+            owner: session::this_process().into(),
         }
     }
 }
@@ -94,7 +102,7 @@ fn send_to(sess: &mut Session, text: &str) -> Result<(), SendError> {
 /// Send row `id`, already claimed as `sending`: gone once delivered, else
 /// `failed` with the reason. Never retries.
 pub fn deliver(id: &str) {
-    let Some(Some(row)) = with_db("read a reply", |db| Ok(db.outbox_row(id))) else {
+    let Some(Some(row)) = with_db("read a reply", |db| db.outbox_read(id)) else {
         crate::watch::log(&format!("outbox {id}: no such message"));
         return;
     };
@@ -105,9 +113,29 @@ pub fn deliver(id: &str) {
     if let Err(e) = &sent {
         crate::watch::log(&format!("reply {id} not delivered: {e}"));
     }
-    with_db("record a reply", |db| match &sent {
+    settle(id, &sent.map_err(String::from));
+}
+
+/// Send a message typed on the board. `row` is its outbox row, gone once the
+/// message is delivered; on an error the board settles it.
+pub fn send_stored(
+    row: Option<&str>,
+    sess: &mut Session,
+    text: &str,
+    state: &AtomicU8,
+) -> Result<(), SendError> {
+    let sent = caught(|| commands::resume_and_send(sess, text, state));
+    if let (Ok(()), Some(id)) = (&sent, row) {
+        settle(id, &Ok(()));
+    }
+    sent
+}
+
+/// Record how sending row `id` ended: delivered, or failed with the reason.
+pub fn settle(id: &str, sent: &Result<(), String>) {
+    with_db("record a reply", |db| match sent {
         Ok(()) => db.outbox_delivered(id, session::unix_now()),
-        Err(e) => db.outbox_fail(id, &e.to_string()),
+        Err(e) => db.outbox_fail(id, e),
     });
 }
 
@@ -123,40 +151,93 @@ pub enum Told {
 
 /// Tell `sess` something from orchestra, or keep it until `sess` can take it.
 pub fn notify(db: &Db, sess: &Session, text: &str) -> Told {
-    let add = |state: &str, error: &str| {
-        let mut row = OutRow::new(
+    let add = |state: &str| {
+        let row = OutRow::new(
             uuid::Uuid::new_v4().to_string(),
             &sess.id,
             NOTICE,
             text,
             state,
         );
-        row.error = error.into();
-        db.outbox_add(&row)
+        db.outbox_add(&row).map(|_| row.id)
     };
-    let hold = || match add(HELD, "") {
-        Ok(_) => {
+    let held = |kept: rusqlite::Result<()>| match kept {
+        Ok(()) => {
             crate::watch::ensure();
             Told::Held
         }
         Err(e) => Told::Failed(format!("could not keep the notice: {e}")),
     };
     if !commands::agent_alive(&sess.name) {
-        return hold();
+        return held(add(HELD).map(|_| ()));
     }
-    match commands::send_to_session(&sess.name, text) {
-        Ok(()) => Told::Sent,
+    // Stored before it is typed: this process may end while it waits.
+    let stored = add(SENDING);
+    let sent = caught(|| commands::send_to_session(&sess.name, text));
+    let id = match stored {
+        Ok(id) => id,
+        Err(e) => {
+            crate::watch::log(&format!("notice to {} not stored: {e}", sess.name));
+            return match sent {
+                Ok(()) => Told::Sent,
+                Err(e) => Told::Failed(e.to_string()),
+            };
+        }
+    };
+    match sent {
+        Ok(()) => {
+            if let Err(e) = db.outbox_remove(&id) {
+                crate::watch::log(&format!("notice {id} sent, but not removed: {e}"));
+            }
+            Told::Sent
+        }
         Err(SendError::Unconfirmed(e)) => {
-            let _ = add(FAILED, &e);
+            let _ = db.outbox_fail(&id, &e);
             Told::Failed(e)
         }
-        Err(SendError::NotTyped(_) | SendError::Cancelled) => hold(),
+        // Tried at 0: `tick` may send it as soon as the agent can take it.
+        Err(e @ (SendError::NotTyped(_) | SendError::Cancelled)) => {
+            if db.outbox_claim(&id, SENDING, HELD, 0) {
+                held(Ok(()))
+            } else {
+                Told::Failed(e.to_string())
+            }
+        }
     }
 }
 
-/// `notify` on its own thread, for callers that must not wait.
+/// `notify` on the real database, for callers that have none open.
+pub fn notify_stored(sess: &Session, text: &str) -> Told {
+    with_db("tell a session", |db| Ok(notify(db, sess, text))).unwrap_or_else(|| {
+        Told::Failed("the database is not available, so the notice was not sent".into())
+    })
+}
+
+/// `notify_stored` on its own thread, for callers that must not wait.
 pub fn notify_on_thread((sess, text): (Session, String)) {
-    std::thread::spawn(move || notify(&Db::open_default(), &sess, &text));
+    std::thread::spawn(move || {
+        if let Told::Failed(e) = notify_stored(&sess, &text) {
+            crate::watch::log(&format!("notice to {}: {e}", sess.name));
+        }
+    });
+}
+
+/// Fail every row whose sender no longer runs. Rows of no known sender are
+/// left to `tick`.
+pub fn settle_dead(db: &Db) {
+    for row in db.outbox_rows().iter().filter(|r| r.state == SENDING) {
+        let Some((pid, start)) = row.owner.split_once(' ') else {
+            continue;
+        };
+        if pid.parse().is_ok_and(|pid| session::pid_alive(pid, start)) {
+            continue;
+        }
+        let _ = db.outbox_fail_owned(
+            &row.id,
+            &row.owner,
+            "the program sending it stopped; check the chat before sending it again",
+        );
+    }
 }
 
 /// Whether held notices may go to `sess` now: its agent runs and is not on a
@@ -172,6 +253,7 @@ fn can_take(db: &Db, sess: &Session) -> bool {
 /// Called by the watcher every 5 s: send held notices to the sessions that
 /// can take them now, and settle rows nobody works on any more.
 pub fn tick(db: &Db, now: u64) {
+    settle_dead(db);
     let _ = db.outbox_forget(now.saturating_sub(KEEP_SECS));
     let mut held: Vec<(String, Vec<OutRow>)> = Vec::new();
     for row in db.outbox_rows() {
@@ -253,6 +335,33 @@ mod tests {
             ),
             (s.id.as_str(), NOTICE, HELD, "[orchestra] hello")
         );
+    }
+
+    #[test]
+    fn a_dead_senders_row_is_failed() {
+        let db = Db::open_in_memory().unwrap();
+        let add = |id: &str, owner: &str| {
+            let mut row = OutRow::new(id.into(), "gone", REPLY, "t", SENDING);
+            row.owner = owner.into();
+            db.outbox_add(&row).unwrap();
+        };
+        let me = session::this_process();
+        let (pid, _) = me.split_once(' ').unwrap();
+        add("live", me);
+        add("dead", &format!("{} 1", u32::MAX));
+        add("reused pid", &format!("{pid} 1"));
+        add("unknown", "");
+        settle_dead(&db);
+        for (id, state) in [
+            ("live", SENDING),
+            ("dead", FAILED),
+            ("reused pid", FAILED),
+            ("unknown", SENDING),
+        ] {
+            assert_eq!(db.outbox_row(id).unwrap().state, state, "{id}");
+        }
+        let error = db.outbox_row("dead").unwrap().error;
+        assert!(error.starts_with("the program sending it stopped"));
     }
 
     #[test]

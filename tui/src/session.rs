@@ -786,6 +786,16 @@ pub fn pid_start(pid: u32) -> Option<String> {
     rest.split_whitespace().nth(19).map(str::to_string)
 }
 
+/// This process as `<pid> <start>` (see `pid_start`), so others can tell
+/// whether it still runs; empty when its start time is not known.
+pub fn this_process() -> &'static str {
+    static ME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ME.get_or_init(|| {
+        let pid = std::process::id();
+        pid_start(pid).map_or_else(String::new, |start| format!("{pid} {start}"))
+    })
+}
+
 /// Whether process `pid` runs and started at `start` (not a reused pid).
 pub fn pid_alive(pid: u32, start: &str) -> bool {
     pid_start(pid).as_deref() == Some(start)
@@ -1510,6 +1520,16 @@ pub fn tmux_sessions() -> HashMap<String, bool> {
         .collect()
 }
 
+/// Kill tmux session `name`; true when it was there.
+pub fn kill_tmux(name: &str) -> bool {
+    // `=`: exact name; else tmux may kill one whose name starts with it.
+    crate::tmux::cmd(["kill-session", "-t", &format!("={name}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Check if a tmux session is alive.
 pub fn tmux_alive(name: &str) -> bool {
     crate::tmux::cmd([
@@ -1631,10 +1651,7 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     if reason != StopReason::Command && crate::db::Db::open_default().outbox_waits(&sess.id) {
         return false;
     }
-    let _ = crate::tmux::cmd(["kill-session", "-t", &sess.name])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    kill_tmux(&sess.name);
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Completed;
     let stop = Stop {
@@ -2333,6 +2350,21 @@ mod tests {
         adopt_claude_id(&mut s, "I");
         assert_eq!(s.external_id.as_deref(), Some("I"));
         assert_eq!(s.former_ids, vec!["N", "M"]);
+    }
+
+    #[test]
+    fn kill_tmux_spares_longer_names() {
+        if crate::tmux::cmd(["-V"]).output().is_err() {
+            return;
+        }
+        let long = "kill-test-gpu-manager";
+        let new = ["new-session", "-d", "-s", long, "sleep", "60"];
+        assert!(crate::tmux::cmd(new).status().unwrap().success());
+        assert!(!kill_tmux("kill-test-gpu"));
+        assert!(tmux_alive(long));
+        assert!(crate::commands::capture("kill-test-gpu").is_none());
+        assert!(kill_tmux(long));
+        assert!(!tmux_alive(long));
     }
 
     #[test]

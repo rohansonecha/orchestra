@@ -53,14 +53,15 @@ CREATE TABLE IF NOT EXISTS outbox (
     state TEXT NOT NULL,  -- sending | failed | held
     error TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL, tried_at INTEGER NOT NULL DEFAULT 0,
-    tries INTEGER NOT NULL DEFAULT 0
+    tries INTEGER NOT NULL DEFAULT 0,
+    owner TEXT NOT NULL DEFAULT ''  -- the process sending it, `<pid> <start>`
 );
 -- Ids of delivered messages, so one sent again is not delivered again.
 CREATE TABLE IF NOT EXISTS outbox_done (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 ";
 
 const OUTBOX_COLUMNS: &str =
-    "id, session_id, kind, text, state, error, created_at, tried_at, tries";
+    "id, session_id, kind, text, state, error, created_at, tried_at, tries, owner";
 
 fn out_from_row(r: &rusqlite::Row) -> rusqlite::Result<OutRow> {
     Ok(OutRow {
@@ -73,6 +74,7 @@ fn out_from_row(r: &rusqlite::Row) -> rusqlite::Result<OutRow> {
         created_at: r.get::<_, i64>(6)? as u64,
         tried_at: r.get::<_, i64>(7)? as u64,
         tries: r.get::<_, i64>(8)? as u64,
+        owner: r.get(9)?,
     })
 }
 
@@ -558,6 +560,15 @@ impl Db {
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
         self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch(OUTBOX_TABLE)?;
+        if !self.has_column("outbox", "owner")? {
+            let added = self
+                .conn
+                .execute_batch("ALTER TABLE outbox ADD COLUMN owner TEXT NOT NULL DEFAULT ''");
+            // Another process may have added it at the same moment.
+            if !self.has_column("outbox", "owner")? {
+                added?;
+            }
+        }
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
         Ok(())
@@ -569,7 +580,7 @@ impl Db {
         let n = self.conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO outbox ({OUTBOX_COLUMNS})
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
                  WHERE NOT EXISTS (SELECT 1 FROM outbox_done WHERE id = ?1)"
             ),
             params![
@@ -581,18 +592,21 @@ impl Db {
                 r.error,
                 r.created_at as i64,
                 r.tried_at as i64,
-                r.tries as i64
+                r.tries as i64,
+                r.owner
             ],
         )?;
         Ok(n > 0)
     }
 
-    /// Move a message from state `from` to `to`; true when this call did it.
+    /// Move a message from state `from` to `to`, owned by this process; true
+    /// when this call did it.
     pub fn outbox_claim(&self, id: &str, from: &str, to: &str, now: u64) -> bool {
         self.conn
             .execute(
-                "UPDATE outbox SET state = ?3, tried_at = ?4 WHERE id = ?1 AND state = ?2",
-                params![id, from, to, now as i64],
+                "UPDATE outbox SET state = ?3, tried_at = ?4, owner = ?5
+                 WHERE id = ?1 AND state = ?2",
+                params![id, from, to, now as i64, session::this_process()],
             )
             .is_ok_and(|n| n > 0)
     }
@@ -662,6 +676,11 @@ impl Db {
     }
 
     pub fn outbox_row(&self, id: &str) -> Option<OutRow> {
+        self.outbox_read(id).ok().flatten()
+    }
+
+    /// `outbox_row`, telling a failed read from a message that is not there.
+    pub fn outbox_read(&self, id: &str) -> rusqlite::Result<Option<OutRow>> {
         self.conn
             .query_row(
                 &format!("SELECT {OUTBOX_COLUMNS} FROM outbox WHERE id = ?1"),
@@ -669,8 +688,6 @@ impl Db {
                 out_from_row,
             )
             .optional()
-            .ok()
-            .flatten()
     }
 
     /// Every message in the outbox, oldest first.
@@ -692,12 +709,13 @@ impl Db {
             .any(|r| r.session_id == session_id && r.state != crate::outbox::FAILED)
     }
 
-    /// Fail every phone reply left in `sending` by a server that exited.
-    pub fn outbox_fail_sending(&self, error: &str) -> rusqlite::Result<()> {
+    /// Fail a message still being sent by `owner`, not one that another
+    /// process has claimed since.
+    pub fn outbox_fail_owned(&self, id: &str, owner: &str, error: &str) -> rusqlite::Result<()> {
         self.conn.execute(
-            "UPDATE outbox SET state = 'failed', error = ?1
-             WHERE state = 'sending' AND kind = 'reply'",
-            params![error],
+            "UPDATE outbox SET state = 'failed', error = ?3
+             WHERE id = ?1 AND owner = ?2 AND state = 'sending'",
+            params![id, owner, error],
         )?;
         Ok(())
     }
@@ -1696,6 +1714,23 @@ mod tests {
     }
 
     #[test]
+    fn an_older_outbox_gets_the_owner_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        drop(Db::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE outbox DROP COLUMN owner;
+             INSERT INTO outbox (id, session_id, kind, text, state, created_at)
+             VALUES ('m1', 's1', 'reply', 'hello', 'failed', 1);",
+        )
+        .unwrap();
+        drop(conn);
+        let row = Db::open(&path).unwrap().outbox_row("m1").unwrap();
+        assert_eq!((row.text.as_str(), row.owner.as_str()), ("hello", ""));
+    }
+
+    #[test]
     fn a_delivered_id_is_refused() {
         use crate::outbox::{REPLY, SENDING};
         let db = Db::open_in_memory().unwrap();
@@ -1728,7 +1763,11 @@ mod tests {
         assert!(db.outbox_claim("m1", FAILED, SENDING, 5));
         assert!(!db.outbox_claim("m1", FAILED, SENDING, 6), "won once");
         assert_eq!(db.outbox_row("m1").unwrap().tried_at, 5);
-        db.outbox_fail_sending("restarted").unwrap();
+        let me = session::this_process();
+        assert_eq!(db.outbox_row("m1").unwrap().owner, me);
+        db.outbox_fail_owned("m1", "1 2", "gone").unwrap();
+        assert_eq!(db.outbox_row("m1").unwrap().state, SENDING, "not its owner");
+        db.outbox_fail_owned("m1", me, "gone").unwrap();
         assert_eq!(db.outbox_row("m1").unwrap().state, FAILED);
         assert!(db.outbox_discard("m1") && !db.outbox_discard("m1"));
 

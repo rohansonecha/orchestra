@@ -4,7 +4,7 @@
 # (tests/lib/fake-claude.py) on a private tmux socket and a temp HOME.
 # Takes about 8 minutes, most of it waiting for the idle suspender.
 #   bash tests/delivery.sh            every part
-#   bash tests/delivery.sh send phone only these (send, phone, notices, suspend)
+#   bash tests/delivery.sh send phone only these (send, phone, first, board, notices, suspend)
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -177,24 +177,127 @@ test_phone() {
     check "same msg_id after a restart: accepted" "$(has '"ok":true' "$(reply "only one copy" phone-msg-2)")" yes
     sleep 5
     check "same msg_id after a restart: one copy" "$(count "only one copy" "$TRANSCRIPT")" 1
+}
 
-    echo box > "$HOME/fake-mode"; rm -f "$HOME/fake-entered"
-    local first='{"text":"start the project","project":"default","msg_id":"phone-msg-4"}'
-    post lead "$first" > "$HOME/first.json" &
-    local posting=$!
-    until_true 60 outbox_is "id='phone-msg-4'" 1 || true
-    check "first message, sent again while it starts the orchestrator: accepted" \
-        "$(has '"ok":true' "$(post lead "$first")")" yes
-    wait "$posting"
-    check "first message: started the orchestrator" "$(has '"started":true' "$(cat "$HOME/first.json")")" yes
-    check "first message, sent again after it: accepted" "$(has '"ok":true' "$(post lead "$first")")" yes
-    sleep 5
-    check "first message: one copy" "$(count "start the project" "$HOME/fake-entered")" 1
-    check "first message: no row left" "$(outbox "select count(*) from outbox")" 0
-    local lead; lead="$(outbox "select session_id from project_leads")"
+# The default project's orchestrator and its sessions, removed.
+drop_lead() {
     outbox "delete from project_leads;"
-    for s in $(tmux list-sessions -F '#{session_name}' | grep -v '^orchestra-watch$\|^fake$'); do tmux kill-session -t "=$s"; done
-    grep -l "$lead" "$HOME"/.orchestra/sessions/*/state.json | while read -r f; do rm -r "$(dirname "$f")"; done
+    tmux kill-session -t =lead-default 2>/dev/null || true
+    rm -rf "$HOME/.orchestra/sessions/lead-default"*
+}
+# post_twice <id> <text> <condition>: post a first message, and once the
+# table in <condition> has a row, post it again while the start is held up.
+post_twice() {
+    BODY="{\"text\":\"$2\",\"project\":\"default\",\"msg_id\":\"$1\"}"
+    post lead "$BODY" > "$HOME/first.json" 9>&- &
+    POSTING=$!
+    until_true 30 started_row "$3" || true
+    AGAIN="$(post lead "$BODY")"
+}
+started_row() { [ "$(outbox "select count(*) from $1")" = 1 ]; }
+
+test_first() {
+    echo "--- first message to a project ---"
+    reset box; start_serve; drop_lead
+    local starting="The default orchestrator is still starting; press send again in a moment."
+    local lock="$HOME/.orchestra/locks/lead-default.lock"
+    mkdir -p "$(dirname "$lock")"
+
+    exec 9>"$lock"; flock 9
+    post_twice first-msg-1 "start the project" "outbox where id='first-msg-1'"
+    check "slow start: sent again, refused" "$(has "$starting" "$AGAIN")" yes
+    exec 9>&-; wait "$POSTING"
+    check "slow start: started" "$(has '"started":true' "$(cat "$HOME/first.json")")" yes
+    check "slow start: sent again after it, accepted" "$(has '"ok":true' "$(post lead "$BODY")")" yes
+    sleep 5
+    check "slow start: one copy" "$(count "start the project" "$HOME/fake-entered")" 1
+    check "slow start: no row left" "$(outbox "select count(*) from outbox")" 0
+    drop_lead
+
+    tmux new-session -d -s lead-default "sleep 600"
+    exec 9>"$lock"; flock 9
+    post_twice first-msg-2 "start it again" "outbox where id='first-msg-2'"
+    check "failed start: sent again, refused" "$(has "$starting" "$AGAIN")" yes
+    exec 9>&-; wait "$POSTING"
+    check "failed start: says so" "$(has "Could not reach the default orchestrator" "$(cat "$HOME/first.json")")" yes
+    tmux kill-session -t =lead-default
+    check "failed start: sent again after it, started" "$(has '"started":true' "$(post lead "$BODY")")" yes
+    sleep 5
+    check "failed start: one copy" "$(count "start it again" "$HOME/fake-entered")" 1
+    drop_lead
+
+    # An orchestrator that lost its project_leads row gets it back before it
+    # is resumed: the repeat finds it, and must still be refused.
+    local id2=bbbbbbbb-1111-2222-3333-444444444444
+    local transcript2="$(dirname "$TRANSCRIPT")/$id2.jsonl"
+    reset menu
+    mkdir -p "$HOME/.orchestra/sessions/lead-default"
+    sed "s/\"name\":\"fake\"/\"name\":\"lead-default\",\"title\":\"default orchestrator\"/; s/$ID/$id2/g" "$STATE" \
+        > "$HOME/.orchestra/sessions/lead-default/state.json"
+    sed "s/$ID/$id2/g" "$TRANSCRIPT" > "$transcript2"
+    post_twice first-msg-3 "to the old one" "project_leads"
+    check "adopted: sent again, refused" "$(has "$starting" "$AGAIN")" yes
+    wait "$POSTING"
+    check "adopted: says why" "$(has "is asking a question" "$(cat "$HOME/first.json")")" yes
+    check "adopted: no row left" "$(outbox "select count(*) from outbox")" 0
+    tmux kill-session -t =lead-default; rm -f "$HOME/.orchestra/sessions/lead-default.ready"
+    echo box > "$HOME/fake-mode"
+    check "adopted: sent again after it, accepted" "$(has '"ok":true' "$(post lead "$BODY")")" yes
+    until_true 60 outbox_is "1=1" 0 || true
+    check "adopted: one copy" "$(count "to the old one" "$transcript2")" 1
+    drop_lead
+}
+
+# Reply from the board to an agent that takes 12 s to load, then end the board.
+board_reply() { # board_reply <text> <ctrl-c | kill>
+    reset late; echo "late 12" > "$HOME/fake-mode"
+    echo "{\"mode\":\"kanban\",\"phase\":\"plan\",\"task\":\"$ID\"}" > "$HOME/.orchestra/view.json"
+    tmux new-session -d -s board -x 200 -y 50 "exec $BIN"
+    until_true 20 board_shows "click here to reply" || true
+    local row; row="$(tmux capture-pane -p -t =board: | grep -n "click here to reply" | head -1 | cut -d: -f1)"
+    tmux send-keys -t =board: -l $'\e'"[<0;150;${row}M"$'\e'"[<0;150;${row}m"
+    until_true 10 board_shows "replying" || true
+    tmux send-keys -t =board: -l "$1"; sleep 0.5
+    tmux send-keys -t =board: Enter; sleep 1.5
+    check "$2: stored before it is sent" "$(outbox "select state, kind, text from outbox")" "sending|reply|$1"
+    if [ "$2" = kill ]; then kill -9 "$(tmux display-message -p -t =board: '#{pane_pid}')"
+    else tmux send-keys -t =board: C-c; fi
+    until_true 5 board_gone || true
+    check "$2: the board is closed" "$(board_gone && echo yes)" yes
+    until_true 15 outbox_is "state='failed'" 1 || true
+    check "$2: not delivered, with the reason" "$(outbox "select state, kind, text, error from outbox")" \
+        "failed|reply|$1|the program sending it stopped; check the chat before sending it again"
+    check "$2: not in the transcript" "$(count "$1" "$TRANSCRIPT")" 0
+    outbox "delete from outbox;"
+}
+board_shows() { tmux capture-pane -p -t =board: 2>/dev/null | grep -qF -- "$1"; }
+board_gone() { ! tmux has-session -t =board 2>/dev/null; }
+
+test_board() {
+    echo "--- board closed while sending ---"
+    reset box
+    "$BIN" task list > /dev/null
+    outbox "insert or ignore into tasks (id, project, kind, phase, created_at, updated_at) values ('$ID', 'default', 'feature', 'plan', 1, 1);
+            update tasks set phase = 'plan';
+            insert or ignore into task_sessions (session_id, task_id, role, created_at) values ('$ID', '$ID', 'orchestrator', 1);"
+    board_reply "closed too early" ctrl-c
+    board_reply "killed too early" kill
+
+    # The bottom input, to the project's orchestrator, which drops the text.
+    reset drop
+    outbox "insert into project_leads (project, session_id, repo, created_at) values ('default', '$ID', '$WORK', 1);"
+    tmux new-session -d -s board -x 200 -y 50 "exec $BIN"
+    until_true 20 board_shows "click here to reply" || true
+    tmux send-keys -t =board: -l "to the orchestrator"; sleep 0.5
+    tmux send-keys -t =board: Enter
+    until_true 60 outbox_is "state='failed'" 1 || true
+    sleep 2
+    check "bottom input: kept as not delivered, once" "$(outbox "select state, kind, text from outbox")" "failed|reply|to the orchestrator"
+    check "bottom input: shown in the chat" "$(board_shows "Not delivered: typed into fake" && echo yes)" yes
+    tmux kill-session -t =board
+    outbox "delete from outbox; delete from project_leads; delete from task_sessions; delete from tasks;"
+    rm -f "$HOME/.orchestra/view.json"
+    tmux kill-session -t =orchestra-watch 2>/dev/null || true
 }
 
 test_notices() {
@@ -230,6 +333,17 @@ test_notices() {
     check "project orchestrator on a question: says so" \
         "$(has "Held for the default orchestrator: it is asking a question" "$("$BIN" task move done --task "$ID" 2>&1)")" yes
     check "project orchestrator on a question: held" "$(outbox "select state, kind from outbox")" "held|notice"
+    outbox "delete from outbox; update tasks set phase = 'plan';"
+
+    # A panel covers its box, so the notice waits; its sender is killed.
+    reset panel; "$BIN" resume fake > /dev/null; sleep 2; send "/cost"
+    "$BIN" task move done --task "$ID" > /dev/null 2>&1 &
+    local sender=$!
+    until_true 10 outbox_is "state='sending'" 1 || true
+    check "notice: stored before it is sent" "$(outbox "select state, kind from outbox")" "sending|notice"
+    kill -9 "$sender"; wait "$sender" 2>/dev/null || true
+    until_true 15 outbox_is "state='failed'" 1 || true
+    check "notice: kept when its sender is killed" "$(outbox "select state, kind from outbox")" "failed|notice"
     outbox "delete from outbox; delete from project_leads;"
     tmux kill-session -t =orchestra-watch 2>/dev/null || true
 }
@@ -263,6 +377,6 @@ test_suspend() {
     rm "$HOME/.orchestra/config.json"
 }
 
-[ $# -gt 0 ] || set -- send phone notices suspend
+[ $# -gt 0 ] || set -- send phone first board notices suspend
 for part in "$@"; do "test_$part"; done
 echo "delivery: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

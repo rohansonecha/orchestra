@@ -55,13 +55,10 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     });
     // Rows of no session: the page got no answer and still has the text.
     let db = Db::open_default();
-    if let Err(e) = db.outbox_remove_session("").and_then(|()| {
-        db.outbox_fail_sending(
-            "orchestra restarted while sending; check the chat before sending it again",
-        )
-    }) {
+    if let Err(e) = db.outbox_remove_session("") {
         eprintln!("outbox: {e}");
     }
+    outbox::settle_dead(&db);
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = handle_conn(stream);
@@ -440,7 +437,23 @@ fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
     let classified =
         classify::classify_project(text, &db.list_projects(), &classify::repo_hints(&db));
     let (project, note) = pick_lead_project(classified, v.get("project").and_then(Value::as_str));
-    if let Some(s) = lead::session(&db, &project) {
+    // Read before the row below: the first request stores its row, then its
+    // orchestrator, so a repeat that finds the one also finds the other.
+    let orchestrator = lead::session(&db, &project);
+    let still_starting = || {
+        json_err(
+            409,
+            &format!("The {project} orchestrator is still starting; press send again in a moment."),
+        )
+    };
+    // A row of no session: an earlier request with this id started it.
+    if let Some(row) = db.outbox_row(id).filter(|r| r.session_id.is_empty()) {
+        // That request crashed, and its row was failed: start over.
+        if row.state == outbox::SENDING || !db.outbox_discard(id) {
+            return still_starting();
+        }
+    }
+    if let Some(s) = orchestrator {
         return match send_from_outbox(id, &s.id, text) {
             Ok(()) => json_ok(json!({
                 "ok": true,
@@ -453,14 +466,17 @@ fn send_to_lead(id: &str, text: &str, v: &Value) -> Response {
         };
     }
     // Starting one can outlast the page's 15 s: the row, of no session yet,
-    // marks the id as taken when the page sends it again meanwhile.
+    // refuses the id when the page sends it again meanwhile.
     let row = OutRow::new(id.into(), "", outbox::REPLY, text, outbox::SENDING);
     if matches!(db.outbox_add(&row), Ok(false)) {
+        if db.outbox_row(id).is_some_and(|r| r.session_id.is_empty()) {
+            return still_starting();
+        }
         return json_ok(json!({
             "ok": true,
             "project": project,
             "started": false,
-            "message": format!("{note} · starting the {project} orchestrator"),
+            "message": format!("{note} · sent to the {project} orchestrator"),
         }));
     }
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
@@ -797,6 +813,15 @@ mod tests {
         db.outbox_fail("m1", "no pane").unwrap();
         assert_eq!(api_outbox(&db, "m1", "discard").0, 200);
         assert_eq!(api_outbox(&db, "m1", "other").0, 404);
+    }
+
+    #[test]
+    fn page_drops_the_id_of_an_edited_message() {
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        let (_, listener) = page.split_once("el.addEventListener('input'").unwrap();
+        let (listener, _) = listener.split_once("});").unwrap();
+        assert!(listener.contains("delete unsent[where]"), "{listener}");
     }
 
     #[test]
