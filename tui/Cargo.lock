@@ -487,6 +487,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossterm",
+ "libc",
  "ratatui",
  "rusqlite",
  "serde",

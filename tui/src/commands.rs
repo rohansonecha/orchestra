@@ -1043,8 +1043,8 @@ fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
 
 /// Commands the tmux wrapper (see `session::spawn`) runs itself; any
 /// other process under the pane is the agent.
-const WRAPPER_PROCS: &[&str] = &[
-    "bash", "sh", "sleep", "seq", "date", "tmux", "grep", "touch",
+pub(crate) const WRAPPER_PROCS: &[&str] = &[
+    "bash", "sh", "sleep", "seq", "date", "tmux", "grep", "touch", "cat",
 ];
 
 /// Seconds after its tmux session is created that a session counts as

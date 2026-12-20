@@ -106,11 +106,24 @@ pub fn run() -> anyhow::Result<()> {
     // Refused leases in a row. A watcher started just after another one
     // exited waits out the old lease (30 s) before giving up.
     let mut refused = 0;
+    let mut sweeping = false;
     loop {
         let now = session::unix_now();
         match db.take_watcher_lease(std::process::id(), now) {
             Ok(true) => {
                 refused = 0;
+                // Only the watcher that holds the lease sweeps; in its own
+                // thread because a tick can take longer than a second.
+                if !sweeping {
+                    sweeping = true;
+                    std::thread::spawn(|| {
+                        let mut sweeper = crate::lowprio::Sweeper::default();
+                        loop {
+                            sweeper.sweep();
+                            std::thread::sleep(Duration::from_secs(1));
+                        }
+                    });
+                }
                 tick(&db, now);
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
