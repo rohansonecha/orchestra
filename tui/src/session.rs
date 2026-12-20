@@ -2369,6 +2369,8 @@ mod tests {
         assert!(!kill_tmux("kill-test-gpu"));
         assert!(tmux_alive(long));
         assert!(crate::commands::capture("kill-test-gpu").is_none());
+        assert!(crate::commands::interrupt("kill-test-gpu").is_err());
+        assert!(crate::commands::interrupt(long).is_ok());
         assert!(kill_tmux(long));
         assert!(!tmux_alive(long));
         // tmux leaves the private server's socket file behind.

@@ -97,14 +97,20 @@ fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// Seconds between two ticks of the watcher.
+const TICK_SECS: u64 = 5;
+/// Refused leases in a row before a watcher gives up. One started just after
+/// another one ended must outlast the old lease, which is free only when it
+/// is more than 30 s old: the 8th try comes 35 s after the first.
+const LEASE_TRIES: u64 = 8;
+
 /// The watcher's loop. Exits when another watcher holds the lease.
 pub fn run() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let built = mtime(&exe);
     let db = Db::open_default();
     log(&format!("started (pid {})", std::process::id()));
-    // Refused leases in a row. A watcher started just after another one
-    // exited waits out the old lease (30 s) before giving up.
+    // Refused leases in a row.
     let mut refused = 0;
     let mut sweeping = false;
     loop {
@@ -130,7 +136,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             Ok(false) => {
                 refused += 1;
-                if refused >= 7 {
+                if refused >= LEASE_TRIES {
                     log("another watcher holds the lease; exiting");
                     return Ok(());
                 }
@@ -148,7 +154,7 @@ pub fn run() -> anyhow::Result<()> {
             log(&format!("re-exec failed: {e}; exiting"));
             return Ok(());
         }
-        std::thread::sleep(Duration::from_secs(5));
+        std::thread::sleep(Duration::from_secs(TICK_SECS));
     }
 }
 
@@ -504,6 +510,15 @@ pub(crate) fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_watcher_outlasts_the_lease_of_a_dead_one() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(db.take_watcher_lease(1, 1000).unwrap());
+        let took =
+            (0..LEASE_TRIES).find(|i| db.take_watcher_lease(2, 1000 + i * TICK_SECS).unwrap());
+        assert_eq!(took, Some(LEASE_TRIES - 1), "only the last try gets it");
+    }
 
     #[test]
     fn only_a_reply_after_the_tell_is_quoted() {

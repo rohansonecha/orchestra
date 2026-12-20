@@ -459,7 +459,7 @@ pub fn read_screen(screen_e: &str, backend: Backend) -> Screen {
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {
     let _guard = send_lock(name);
-    let ok = crate::tmux::cmd(["send-keys", "-t", name, "Escape"])
+    let ok = crate::tmux::cmd(["send-keys", "-t", &pane_target(name), "Escape"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -479,7 +479,7 @@ pub fn interrupt(name: &str) -> Result<(), String> {
 pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), String> {
     let _guard = send_lock(name);
     let key = |k: &str| -> Result<(), String> {
-        let ok = crate::tmux::cmd(["send-keys", "-t", name, k])
+        let ok = crate::tmux::cmd(["send-keys", "-t", &pane_target(name), k])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -499,7 +499,7 @@ pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), Str
     key("Escape")?;
     for _ in 0..6 {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", name])
+        let out = crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", &pane_target(name)])
             .stderr(Stdio::null())
             .output();
         let Ok(out) = out else { break };
@@ -1326,7 +1326,7 @@ fn pull_queued_into(
 ) -> Result<(), String> {
     let pause = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
     let key = |k: &str| -> Result<(), String> {
-        let ok = crate::tmux::cmd(["send-keys", "-t", name, k])
+        let ok = crate::tmux::cmd(["send-keys", "-t", &pane_target(name), k])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()

@@ -46,7 +46,13 @@ printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
 PASS=0; FAIL=0
 check() { # check <name> <got> <want>
     if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  PASS: $1"
-    else FAIL=$((FAIL+1)); echo "  FAIL: $1: got '$2', want '$3'"; screen; fi
+    else FAIL=$((FAIL+1)); echo "  FAIL: $1: got '$2', want '$3'"; screen; watch_log; fi
+}
+# Notices are sent by the watcher: its log says why one was not.
+watch_log() {
+    [ "$part" = notices ] || return 0
+    echo "  --- watch.log at $(date '+%F %T') ---"
+    tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
 }
 screen() { tmux capture-pane -p -t =fake: 2>/dev/null | grep -v '^\s*$' | tail -12 || true; }
 has() { grep -qF -- "$1" <<<"$2" && echo yes || echo "no: $2"; }
@@ -346,7 +352,8 @@ test_notices() {
     until_true 10 outbox_is "state='sending'" 1 || true
     check "notice: stored before it is sent" "$(outbox "select state, kind from outbox")" "sending|notice"
     kill -9 "$sender"; wait "$sender" 2>/dev/null || true
-    until_true 15 outbox_is "state='failed'" 1 || true
+    # The watcher was restarted above: it can need 35 s to take over.
+    until_true 45 outbox_is "state='failed'" 1 || true
     check "notice: kept when its sender is killed" "$(outbox "select state, kind from outbox")" "failed|notice"
     outbox "delete from outbox; delete from project_leads;"
     tmux kill-session -t =orchestra-watch 2>/dev/null || true
