@@ -313,6 +313,8 @@ pub struct KanbanLayout {
     pub total_area: Rect,
     pub divider_x: Option<u16>,
     pub board_area: Rect,
+    /// Each Kanban column on the board, header included.
+    pub columns: Vec<Rect>,
     pub rhs_area: Rect,
     pub project_tabs: Vec<(Rect, Option<String>)>,
     /// The hidden-column chips at the right end of the Projects row.
@@ -516,6 +518,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
             buf,
             board_area,
             vm,
+            &mut layout.columns,
             &mut layout.cards,
             &mut layout.column_models,
         );
@@ -592,6 +595,7 @@ fn render_board(
     buf: &mut Buffer,
     area: Rect,
     vm: &KanbanViewModel,
+    columns: &mut Vec<Rect>,
     card_hits: &mut Vec<(Rect, String, usize)>,
     model_hits: &mut Vec<(Rect, String)>,
 ) {
@@ -610,6 +614,7 @@ fn render_board(
         let col_w = base_w + if (ci as u16) < rem { 1 } else { 0 };
         let col_rect = Rect::new(cx, area.y, col_w, area.height);
         let is_active_col = col.key == vm.selected_phase;
+        columns.push(col_rect);
         render_column(buf, col_rect, col, is_active_col, vm, card_hits, model_hits);
         cx += col_w;
         if ci + 1 < vm.columns.len() && cx < area.right() {

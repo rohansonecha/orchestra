@@ -31,6 +31,7 @@ echo ""
 
 echo "--- Typing: cursor and echo ---"
 bash "$SCRIPT_DIR/typing.sh"
+bash "$SCRIPT_DIR/board_copy.sh"
 echo ""
 
 echo "--- orchestra task CLI ---"

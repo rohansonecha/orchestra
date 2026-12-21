@@ -51,6 +51,7 @@ mod rename;
 mod render;
 mod repo;
 mod sail;
+mod selection;
 mod serve;
 mod session;
 mod spawn;
@@ -379,7 +380,7 @@ fn main() -> anyhow::Result<()> {
     }));
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    // Bracketed paste + mouse capture (Kanban divider drag-to-resize, clicks, scroll).
+    // Bracketed paste + mouse capture (divider drag-to-resize, clicks, scroll, drag-to-copy in selection.rs).
     execute!(
         stdout,
         EnterAlternateScreen,
@@ -395,6 +396,7 @@ fn main() -> anyhow::Result<()> {
     app.poller = Some(poller::start());
     app.view_saver = Some(view_state::spawn_saver(view_state::file()));
     health::start();
+    selection::ensure_tmux_clipboard();
 
     let frame_log = std::env::var_os("ORCHESTRA_FRAME_LOG");
     // A frame is timed from the input that started it (or the loop pass
@@ -468,11 +470,18 @@ fn main() -> anyhow::Result<()> {
             let mut f = health::FrameTimer::new();
             loop {
                 let ev = event::read()?;
+                if let Event::Resize(..) = ev {
+                    app.selection = None;
+                }
                 if let Event::Paste(text) = &ev {
+                    app.selection = None;
                     app.paste(text);
                 }
                 if let Event::Mouse(mouse) = ev {
                     handle_mouse(&mut app, mouse);
+                    if let Some(text) = app.clipboard_out.take() {
+                        selection::send_to_clipboard(&text);
+                    }
                     // Show what a click did now: mouse capture also reports
                     // pointer motion, which would keep this batch going.
                     if matches!(mouse.kind, event::MouseEventKind::Down(_)) {
@@ -480,6 +489,9 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 if let Event::Key(key) = ev {
+                    if key.kind != event::KeyEventKind::Release {
+                        app.selection = None;
+                    }
                     health::key(format!("{:?} {:?} {:?}", key.code, key.modifiers, key.kind));
                     health::phase(health::KEY);
                     // Without bracketed paste, a pasted newline arrives as
