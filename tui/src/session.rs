@@ -510,7 +510,10 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
             // Reopening goes through `orchestra claude-open`, which attaches
             // instead when the session is running as a Claude Code
             // background session (`claude --resume` refuses those).
-            let open = |id: &str| format!("{} claude-open {}{model}", sq(&orchestra_bin()), sq(id));
+            // The system prompt goes along: Claude Code keeps the recorded
+            // one until it compacts, then uses what this launch passed.
+            let open =
+                |id: &str| format!("{} claude-open {}{model}{sp}", sq(&orchestra_bin()), sq(id));
             match &sess.external_id {
                 Some(ext) => Launch {
                     first: open(ext),
@@ -1993,7 +1996,12 @@ mod tests {
             l.first,
             "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'"
         );
-        assert!(l.restart.ends_with(" claude-open 'ID'"), "{}", l.restart);
+        assert!(
+            l.restart
+                .ends_with(" claude-open 'ID' --append-system-prompt \"$(cat '/sp.md')\""),
+            "{}",
+            l.restart
+        );
 
         let mut r = sess(Backend::Claude, "");
         r.origin = Origin::Resumed;
@@ -2006,6 +2014,15 @@ mod tests {
             l.first
         );
         assert_eq!(l.first, l.restart);
+        let l = launch_commands(&r, Some(Path::new("/sp.md")));
+        for cmd in [&l.first, &l.restart] {
+            assert!(
+                cmd.ends_with(
+                    " claude-open 'abc' --model 'opus' --append-system-prompt \"$(cat '/sp.md')\""
+                ),
+                "{cmd}"
+            );
+        }
     }
 
     #[test]
