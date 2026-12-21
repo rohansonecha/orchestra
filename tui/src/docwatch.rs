@@ -95,6 +95,9 @@ pub enum Send {
     Reminder,
     /// The worker role has no session: told to the orchestrator.
     NoWorker,
+    /// The worker did not act on the notice or the reminder: told to the
+    /// orchestrator, once.
+    WorkerStuck,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -246,6 +249,17 @@ pub fn decide(
                     row: wait(WaitState::Reminded),
                 }
             }
+            // The orchestrator ended its turn when it handed over the work,
+            // so nobody else would tell it.
+            _ if role != Role::Orchestrator && !worker_missing => match orchestrator {
+                Agent::Asking => Decision::Nothing,
+                Agent::Missing => Decision::Store(wait(WaitState::Stuck)),
+                _ => Decision::Send {
+                    to: Role::Orchestrator,
+                    send: Send::WorkerStuck,
+                    row: wait(WaitState::Stuck),
+                },
+            },
             _ => Decision::Store(wait(WaitState::Stuck)),
         };
     }
@@ -276,6 +290,11 @@ pub fn text(send: &Send, to: Role, role: Role, doc: &Doc) -> String {
     match send {
         Send::Notice => notice(),
         Send::Reminder => format!("[orchestra] Reminder: {}", notice().trim_start_matches("[orchestra] ")),
+        Send::WorkerStuck => format!(
+            "[orchestra] The {r} has not acted on {file} after a notice and a reminder. Run orchestra task status and read its session, then hand it the work again (orchestra task worker start --role {r} --brief {}) or tell Rohan it is blocked.",
+            doc.path.display(),
+            r = role.as_str()
+        ),
         Send::NoWorker => format!(
             "[orchestra] {file} waits for the {r}, but the task has no {r} session. Start one: orchestra task worker start --role {r} --brief {}",
             doc.path.display(),
@@ -479,6 +498,18 @@ mod tests {
         let reminded = row(&s, Role::Reviewer, WaitState::Reminded, NOW - 601);
         assert_eq!(
             decide(&d, Some(&reminded), Agent::Idle, Agent::Idle, NOW),
+            Decision::Send {
+                to: Role::Orchestrator,
+                send: Send::WorkerStuck,
+                row: row(&s, Role::Reviewer, WaitState::Stuck, NOW)
+            }
+        );
+        assert_eq!(
+            decide(&d, Some(&reminded), Agent::Idle, Agent::Asking, NOW),
+            Decision::Nothing
+        );
+        assert_eq!(
+            decide(&d, Some(&reminded), Agent::Idle, Agent::Missing, NOW),
             Decision::Store(row(&s, Role::Reviewer, WaitState::Stuck, NOW))
         );
         let stuck = row(&s, Role::Reviewer, WaitState::Stuck, NOW - 601);
