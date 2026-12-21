@@ -5595,6 +5595,28 @@ pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> 
     Some((state, menu))
 }
 
+/// The `❯` line of a menu: the option it is on.
+fn is_menu_cursor(l: &str) -> bool {
+    l.trim_start()
+        .strip_prefix('❯')
+        .is_some_and(|r| !r.trim().is_empty())
+}
+
+/// A horizontal rule across the pane.
+fn is_rule(l: &str) -> bool {
+    let t = l.trim();
+    t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
+}
+
+/// A row of the agent list under Claude Code's status bar (see
+/// `split_agent_list`).
+fn is_agent_row(l: &str) -> bool {
+    l.starts_with("  ") && {
+        let t = l.trim_start();
+        t.starts_with("● ") || t.starts_with("◯ ")
+    }
+}
+
 /// The question or permission menu at the bottom of a pane: from the rule
 /// above the live `❯` cursor down to the key hint. None if no menu. Only
 /// called while the pane is waiting, when the agent's input box (which
@@ -5602,16 +5624,7 @@ pub(crate) fn read_menu(name: &str) -> Option<(PaneState, Option<Vec<String>>)> 
 pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
     let plain: Vec<String> = lines.iter().map(|l| strip_marks(l)).collect();
-    let is_cursor = |l: &str| {
-        l.trim_start()
-            .strip_prefix('❯')
-            .is_some_and(|r| !r.trim().is_empty())
-    };
-    let cur = plain.iter().rposition(|l| is_cursor(l))?;
-    let is_rule = |l: &str| {
-        let t = l.trim();
-        t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
-    };
+    let cur = plain.iter().rposition(|l| is_menu_cursor(l))?;
     let start = plain[..cur]
         .iter()
         .rposition(|l| is_rule(l))
@@ -5663,10 +5676,21 @@ pub(crate) fn prompt_name(menu: &[String]) -> String {
 }
 
 /// All of `menu` on one line, without marks and cursor, to tell two
-/// prompts with the same name apart. The name again when the menu shows an
-/// API key, which must not be stored.
+/// prompts with the same name apart. It ends at the first rule or subagent
+/// row below the cursor: those rows show a running time, so the text would
+/// never stay the same. The name again when the menu shows an API key,
+/// which must not be stored.
 pub(crate) fn menu_text(menu: &[String]) -> String {
-    let text = strip_marks(&menu.join(" ")).replace('❯', " ");
+    let lines: Vec<String> = menu.iter().map(|l| strip_marks(l)).collect();
+    let below = lines
+        .iter()
+        .rposition(|l| is_menu_cursor(l))
+        .map_or(lines.len(), |i| i + 1);
+    let end = lines[below..]
+        .iter()
+        .position(|l| is_rule(l) || is_agent_row(l))
+        .map_or(lines.len(), |i| below + i);
+    let text = lines[..end].join(" ").replace('❯', " ");
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() || text.contains("API key") {
         prompt_name(menu)
@@ -5922,16 +5946,10 @@ fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     else {
         return (lines, false);
     };
-    let row = |l: &str| {
-        l.starts_with("  ") && {
-            let t = l.trim_start();
-            t.starts_with("● ") || t.starts_with("◯ ")
-        }
-    };
     let mut kept = Vec::with_capacity(lines.len());
     let mut live = false;
     for (i, l) in lines.iter().enumerate() {
-        if i > rule && row(l) {
+        if i > rule && is_agent_row(l) {
             let name = l.trim_start()[4..].trim_start(); // both glyphs are 3 bytes + space
             if name.split_whitespace().next() != Some("main") {
                 live = true;
@@ -9205,6 +9223,31 @@ mod pane_state_tests {
             text(&["Bash command", "  ls  -l", "   1. Yes", " ❯ 2. No"])
         );
         assert_eq!(menu_text(&[]), "a prompt");
+    }
+
+    #[test]
+    fn menu_text_leaves_out_subagent_rows() {
+        let rule = "─".repeat(60);
+        for cursor in ["❯", " ❯"] {
+            for bar in [
+                format!("{rule}\n  ⏵⏵ auto mode on · ← 1 agent\n"),
+                "\n".into(),
+            ] {
+                let text = |time: &str| {
+                    let pane = format!(
+                        "● ok\n{rule}\n Bash command\n   rm -rf build\n Do you want to proceed?\n\
+                         {cursor} 1. Yes\n   2. No\n Esc to cancel\n{bar}  ● main\n  \
+                         ◯ general-purpose  Checking things… {time} · ↓ 3.1k tokens\n"
+                    );
+                    menu_text(&extract_menu(&pane).unwrap())
+                };
+                assert_eq!(text("8s"), text("13s"));
+                assert_eq!(
+                    text("8s"),
+                    "Bash command rm -rf build Do you want to proceed? 1. Yes 2. No Esc to cancel"
+                );
+            }
+        }
     }
 
     #[test]
