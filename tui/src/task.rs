@@ -8,6 +8,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocSpec};
+use crate::docwatch::{Wait, WaitState};
 use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
@@ -586,6 +587,33 @@ pub fn start_worker(
         }
     }
     new_worker(db, task_id, role, &brief, model, &orch).map(Started::New)
+}
+
+/// `brief`, a document in the task's directory `dir`, was handed to `role`
+/// again: if its wait was given up as stuck, watch it from `now` like after a
+/// first notice. The row is not deleted: an old document would be ignored.
+fn watch_again(db: &Db, task_id: &str, dir: &Path, role: Role, brief: &Path, now: u64) {
+    let Ok(brief) = std::fs::canonicalize(brief) else {
+        return;
+    };
+    let Some(spec) = docs::DOCS
+        .iter()
+        .find(|d| std::fs::canonicalize(dir.join(d.file)).is_ok_and(|p| p == brief))
+    else {
+        return;
+    };
+    if let Some(w) = db.doc_wait(task_id, spec.key) {
+        if w.role == role && w.state == WaitState::Stuck {
+            let told = Wait {
+                state: WaitState::Told,
+                at: now,
+                ..w
+            };
+            if let Err(e) = db.set_doc_wait(task_id, spec.key, &told) {
+                eprintln!("{} is not watched again: {e}", spec.file);
+            }
+        }
+    }
 }
 
 /// Start a new worker session in the orchestrator's worktree.
@@ -1247,6 +1275,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             }
             let started =
                 start_worker(&mut db, &task.id, role, &brief, model.as_deref(), parallel)?;
+            let dir = paths::task_dir(&task.id);
+            watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
             match &started {
                 Started::New(_) => {
@@ -1886,6 +1916,35 @@ mod tests {
         std::fs::write(&empty, "").unwrap();
         let e = start_worker(&mut db, &id, Role::Implementer, &empty, None, false).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
+    }
+
+    #[test]
+    fn a_stuck_brief_handed_over_again_is_watched_again() {
+        let db = Db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("review.md");
+        std::fs::write(&brief, "x").unwrap();
+        let other = dir.path().join("notes.md");
+        std::fs::write(&other, "x").unwrap();
+        let wait = |state, at| Wait {
+            line: "ready; reviewer; 1".into(),
+            role: Role::Reviewer,
+            state,
+            at,
+        };
+        let again = |role, brief: &Path| {
+            watch_again(&db, "t", dir.path(), role, brief, 900);
+            db.doc_wait("t", "review").unwrap()
+        };
+        let stuck = wait(WaitState::Stuck, 5);
+        db.set_doc_wait("t", "review", &stuck).unwrap();
+        assert_eq!(again(Role::Tester, &brief), stuck);
+        assert_eq!(again(Role::Reviewer, &other), stuck);
+        assert_eq!(again(Role::Reviewer, &brief), wait(WaitState::Told, 900));
+        // Only a stuck row changes.
+        let acked = wait(WaitState::Acked, 5);
+        db.set_doc_wait("t", "review", &acked).unwrap();
+        assert_eq!(again(Role::Reviewer, &brief), acked);
     }
 
     #[test]
