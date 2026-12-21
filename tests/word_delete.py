@@ -6,15 +6,17 @@ and as one without it.
 The script plays the terminal: it answers orchestra's queries and keeps every
 byte written, to check when the protocol is pushed and popped. Run it through
 tests/word_delete.sh, which gives it a private tmux server and a temp HOME; it
-refuses to run without one.
+refuses to run without one. Arguments name the cases to run (kitty, legacy,
+opted_out, session_visit); none runs them all.
 """
-import fcntl, os, pty, select, signal, struct, sys, termios, time
+import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
 from vt import ROWS, COLS, Screen, replay
 
 PUSH, POP = b"\x1b[>1u", b"\x1b[<1u"
 KITTY_QUERY, ATTRS_QUERY, LEAVE = b"\x1b[?u", b"\x1b[c", b"\x1b[?1049l"
+ENTER, MOUSE_OFF = b"\x1b[?1049h", b"\x1b[?1000l"
 TYPED = "fix the bug"
 failed = []
 
@@ -158,11 +160,62 @@ def opted_out():
         tui.close()
 
 
+def seed_session():
+    """One idle session, orch-0, whose pane shows AGENT PANE."""
+    home = os.environ["HOME"]
+    root, now = f"{home}/.orchestra", int(time.time())
+    os.makedirs(f"{root}/sessions/orch-0")
+    with open(f"{root}/sessions/orch-0/state.json", "w") as f:
+        json.dump(dict(name="orch-0", prompt="Make a widget", worktree_path=home, created_at=now,
+                       last_activity=now, state="Idle", id="aaaaaaaa-1111-2222-3333-000000000000",
+                       backend="claude"), f)
+    open(f"{root}/sessions/orch-0.ready", "w").close()  # else "still starting"
+    subprocess.run(["tmux", "-L", os.environ["ORCHESTRA_TMUX_SOCKET"], "new-session", "-d", "-s", "orch-0",
+                    "printf 'AGENT PANE\\n'; exec sleep 600"], check=True)
+
+
+def session_visit():
+    """Open a session and detach: the protocol is off while tmux has the terminal."""
+    seed_session()
+    tui = Tui(kitty=True)
+    try:
+        assert tui.pump(10, lambda: "Sessions (1)" in tui.screen.text()), "session not loaded:\n" + tui.screen.text()
+        os.write(tui.fd, b"\t")  # from the board to the Sessions view
+        assert tui.pump(5, lambda: "Make a widget" in tui.screen.text()), "session not listed:\n" + tui.screen.text()
+        tui.pump(1)
+        before = len(tui.out)
+        os.write(tui.fd, b"\r")
+        assert tui.pump(10, lambda: "AGENT PANE" in tui.screen.text()), "session not opened:\n" + tui.screen.text()
+        visit = tui.out[before:]
+        pop, mouse, alt = visit.find(POP), visit.find(MOUSE_OFF), visit.find(ENTER)
+        check("E10a", 0 <= pop < mouse and pop < alt and PUSH not in visit,
+              "opening a session pops before tmux has the terminal",
+              f"pop at {pop}, mouse off at {mouse}, tmux at {alt}, push at {visit.find(PUSH)}")
+        tui.pump(1)
+        before = len(tui.out)
+        os.write(tui.fd, b"\x02d")  # Ctrl+B d
+        assert tui.pump(10, lambda: ENTER in tui.out[before:]), "still in the session:\n" + tui.screen.text()
+        tui.pump(1)
+        back = tui.out[before:]
+        check("E10b", back.count(PUSH) == 1 and back.rfind(ENTER) < back.find(PUSH),
+              "coming back pushes on the alt screen", f"alt screen at {back.rfind(ENTER)}, push at {back.find(PUSH)}")
+        os.write(tui.fd, TYPED.encode())
+        assert tui.pump(5, lambda: TYPED in tui.row()), "typed text not shown:\n" + tui.screen.text()
+        tui.press("E10c", "after the visit CSI 127;3u deletes a word", b"\x1b[127;3u", "fix the ")
+        ended = tui.quit(b"\x1b[99;5u")
+        pushes, pops = tui.out.count(PUSH), tui.out.count(POP)
+        check("E10d", ended and pushes == pops == 2, "Ctrl+C exits; every push is popped",
+              f"exited {ended}, {pushes} pushes, {pops} pops")
+    finally:
+        tui.close()
+
+
 if __name__ == "__main__":
     BIN = os.environ["BIN"]
     if os.environ.get("ORCHESTRA_TEST") != "1" or not os.environ.get("ORCHESTRA_TMUX_SOCKET"):
         sys.exit("run it through tests/word_delete.sh (needs a private tmux server)")
-    for case in (kitty, legacy, opted_out):
+    cases = (kitty, legacy, opted_out, session_visit)
+    for case in [c for c in cases if c.__name__ in sys.argv[1:]] or cases:
         try:
             case()
         except AssertionError as e:
