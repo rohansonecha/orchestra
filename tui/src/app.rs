@@ -3948,18 +3948,26 @@ impl App {
                     let res = (|| {
                         // The user typed a short prompt; pull the context it
                         // needs out of the origin conversation.
-                        let context = model.as_deref().and_then(|m| {
-                            commands::side_question(
-                                &origin,
-                                &commands::spawn_context_question(&text),
-                                m,
-                            )
-                            .ok()
-                        });
+                        let context = model
+                            .as_deref()
+                            .ok_or_else(|| "no model for side questions".to_string())
+                            .and_then(|m| {
+                                commands::side_question(
+                                    &origin,
+                                    &commands::spawn_context_question(&text),
+                                    m,
+                                )
+                            });
                         let mut prompt = text.clone();
-                        if let Some(c) = context.filter(|c| !c.trim().is_empty()) {
-                            prompt.push_str("\n\nContext from the originating session:\n");
-                            prompt.push_str(c.trim());
+                        match context {
+                            Ok(c) => {
+                                prompt.push_str("\n\nContext from the originating session:\n");
+                                prompt.push_str(c.trim());
+                            }
+                            Err(_) => prompt.push_str(
+                                "\n\nThe context of the originating session could not be summarized: \
+                                 read what you need from its transcript, if one is named below.",
+                            ),
                         }
                         prompt.push_str(&spawn::origin_footer(&origin, sub));
                         let mut db = Db::open_default();
