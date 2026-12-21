@@ -383,7 +383,7 @@ pub(crate) enum PromptRole {
 }
 
 /// The orchestra note, the role note (task or project orchestrator), then
-/// each skill.
+/// one line per skill (see `skill_entry`).
 pub(crate) fn system_prompt_text(
     role: PromptRole,
     skills: &[String],
@@ -395,8 +395,41 @@ pub(crate) fn system_prompt_text(
         PromptRole::TaskOrchestrator => parts.push(crate::task::orchestrator_note(phases)),
         PromptRole::Lead(p) => parts.push(LEAD_NOTE.replace("{{project}}", &p)),
     }
-    parts.extend(skills.iter().cloned());
+    if !skills.is_empty() {
+        parts.push(format!(
+            "# Orchestra skills\n\nWhen a task matches a skill below, read its file in full \
+             before you start; it holds the exact commands and rules.\n\n{}\n",
+            skills.join("\n")
+        ));
+    }
     parts.join("\n---\n\n")
+}
+
+/// A skill in the system prompt: its title, its file, the first paragraph
+/// under "## What it does", and all of "## Rules" if it has one, so its
+/// safety rules hold before the file is read (skills/README.md's format).
+fn skill_entry(path: &Path, text: &str) -> String {
+    let title = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .unwrap_or("Untitled skill");
+    let what = text
+        .split_once("## What it does")
+        .map(|(_, rest)| {
+            rest.trim_start()
+                .lines()
+                .take_while(|l| !l.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let rules = text
+        .split_once("\n## Rules\n")
+        .map(|(_, rest)| rest.split("\n## ").next().unwrap_or_default().trim())
+        .filter(|r| !r.is_empty())
+        .map(|r| format!("\n\nRules of {title}, always in force:\n\n{r}\n"))
+        .unwrap_or_default();
+    format!("- **{title}** (`{}`): {what}{rules}", path.display())
 }
 
 /// Write the system prompt for session `id` into one file for
@@ -413,7 +446,7 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
                 continue;
             }
             if let Ok(text) = std::fs::read_to_string(&path) {
-                skills.push(text);
+                skills.push(skill_entry(&path, &text));
             }
         }
     }
@@ -1900,6 +1933,29 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("session=a  reason=idle"));
         assert!(lines[1].contains("session=b  reason=/suspend"));
+    }
+
+    #[test]
+    fn skill_entry_names_file_and_purpose() {
+        let t =
+            "# Linear\n\n## What it does\n\nList issues\nby project.\n\n## Steps\n\nsecret step\n";
+        assert_eq!(
+            skill_entry(Path::new("/s/linear.md"), t),
+            "- **Linear** (`/s/linear.md`): List issues by project."
+        );
+    }
+
+    #[test]
+    fn skill_entry_keeps_the_rules() {
+        let t = "# Prod\n\n## What it does\n\nRead logs.\n\n## Rules\n\n\
+                 1. Never print a secret.\n2. Report a 403.\n\n## Notes\n\nmore\n";
+        let e = skill_entry(Path::new("/s/prod.md"), t);
+        assert!(e.contains("Read logs."), "{e}");
+        assert!(
+            e.contains("1. Never print a secret.\n2. Report a 403."),
+            "{e}"
+        );
+        assert!(!e.contains("more"), "{e}");
     }
 
     #[test]

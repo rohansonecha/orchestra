@@ -364,7 +364,7 @@ orchestra/
 │   ├── themes/                     # orchestra-dark and orchestra-light pi themes
 │   └── models.json.example         # OpenAI-compatible provider template
 ├── docs/switching-agents.md        # what carries over in a switch, and why
-├── skills/              # orchestra skills, loaded into sessions
+├── skills/              # orchestra skills, listed in every session's prompt
 ├── env.example         # template for ~/.orchestra/env
 ├── tests/
 └── install.sh
