@@ -38,6 +38,7 @@ mod health;
 mod history;
 mod import;
 mod kanban_view;
+mod keyboard;
 mod keys;
 mod lead;
 mod line_edit;
@@ -386,6 +387,9 @@ fn main() -> anyhow::Result<()> {
         event::EnableBracketedPaste,
         event::EnableMouseCapture
     )?;
+    // Option+Delete as Alt+Backspace in iTerm2 and others (keyboard.rs).
+    let kitty = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    keyboard::enable(&mut io::stdout(), kitty).ok();
     let backend = term_frame::FrameBackend::new(term_frame::unbuffered_stdout()?);
     let mut terminal = Terminal::new(backend)?;
 
@@ -556,6 +560,7 @@ pub(crate) fn describe_view(app: &App) -> String {
 /// Leave raw mode, any synchronized update and the alternate screen, and show the cursor again, so
 /// the shell is exactly as it was before orchestra started.
 fn restore_terminal() {
+    crate::keyboard::disable(&mut io::stdout()).ok();
     disable_raw_mode().ok();
     execute!(
         io::stdout(),

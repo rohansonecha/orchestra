@@ -759,6 +759,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
 }
 
 pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
+    crate::keyboard::suspend(&mut io::stdout()).ok();
     // Disable mouse capture while tmux owns the terminal; re-enable on return.
     execute!(io::stdout(), event::DisableMouseCapture).ok();
     disable_raw_mode().ok();
@@ -778,6 +779,7 @@ pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
         Clear(ClearType::All)
     )
     .ok();
+    crate::keyboard::resume(&mut io::stdout()).ok();
 
     match status {
         Ok(s) if !s.success() => {
