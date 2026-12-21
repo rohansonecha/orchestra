@@ -2215,6 +2215,10 @@ impl App {
     }
 
     pub(crate) fn finish_classifications(&mut self) {
+        // The bottom input holds a name being edited: wait until it is free.
+        if matches!(self.input_mode, InputMode::Rename | InputMode::NewProject) {
+            return;
+        }
         while let Ok(done) = self.classify_rx.try_recv() {
             match done.result {
                 Ok(c) => {
@@ -6446,6 +6450,27 @@ mod tests {
             app.status_message
         );
         assert_eq!(app.db.load_tasks().len(), 3);
+    }
+
+    #[test]
+    fn a_refused_prompt_waits_while_a_name_is_edited() {
+        let (mut app, _) = board_app();
+        app.input_mode = InputMode::Rename;
+        app.input = "name".into();
+        app.classify_tx
+            .send(ClassifyDone {
+                prompt: "fix the login page".into(),
+                result: Err("down".into()),
+                fallback_phase: "plan".into(),
+                project: None,
+            })
+            .unwrap();
+        app.finish_classifications();
+        assert_eq!(app.input, "name");
+        app.input_mode = InputMode::Dispatch;
+        app.clear_input();
+        app.finish_classifications();
+        assert_eq!(app.input, "/task fix the login page");
     }
 
     #[test]

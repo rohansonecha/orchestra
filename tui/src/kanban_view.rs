@@ -653,6 +653,20 @@ fn note_lines(note: &str, w: usize) -> Vec<String> {
     lines
 }
 
+/// A session's prompt on a card, wrapped to the column (`w` wide) in at
+/// most 4 lines.
+fn ask_lines(ask: &str, w: usize) -> Vec<String> {
+    let aw = w.saturating_sub(3).max(1);
+    let mut lines = wrap_text(&format!("⚠ {ask}"), aw);
+    if lines.len() > 4 {
+        lines.truncate(4);
+        if let Some(last) = lines.last_mut() {
+            *last = fit(&format!("{last}…"), aw);
+        }
+    }
+    lines
+}
+
 fn render_column(
     buf: &mut Buffer,
     area: Rect,
@@ -753,7 +767,7 @@ fn render_column(
                 }
             }
             // title lines + optional parent line + meta line (or note
-            // lines) + one line per prompt + 1 blank separator
+            // lines) + the prompts' lines + 1 blank separator
             let meta_h = card
                 .note
                 .as_ref()
@@ -763,7 +777,11 @@ fn render_column(
                 + 1
                 + meta_h
                 + u16::from(card.parent.is_some())
-                + card.asks.len() as u16;
+                + card
+                    .asks
+                    .iter()
+                    .map(|a| ask_lines(a, w).len())
+                    .sum::<usize>() as u16;
             (tlines, h)
         })
         .collect();
@@ -905,12 +923,12 @@ fn render_column(
             y += 1;
         }
 
-        for ask in &card.asks {
+        for al in card.asks.iter().flat_map(|a| ask_lines(a, w)) {
             if y >= area.bottom() {
                 break;
             }
             let line = Line::from(Span::styled(
-                fit(&format!("   ⚠ {ask}"), w),
+                fit(&format!("   {al}"), w),
                 Style::default().fg(title_color()).bg(bg),
             ))
             .style(Style::default().bg(bg));
@@ -3242,6 +3260,23 @@ mod tests {
             text.contains("⚠ implementer asks: Trust this folder? /root"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_narrow_card_wraps_the_prompt() {
+        let lines = ask_lines("orchestrator asks: Trust this folder? /root", 23);
+        assert!((2..=4).contains(&lines.len()), "{lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 20), "{lines:?}");
+        assert_eq!(
+            lines.join(" "),
+            "⚠ orchestrator asks: Trust this folder? /root"
+        );
+        for long in ["x".repeat(300), "word ".repeat(60)] {
+            let lines = ask_lines(&long, 23);
+            assert_eq!(lines.len(), 4);
+            assert!(lines[3].ends_with('…'), "{lines:?}");
+            assert!(lines.iter().all(|l| l.chars().count() <= 20), "{lines:?}");
+        }
     }
 
     #[test]
