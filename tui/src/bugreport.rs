@@ -118,7 +118,7 @@ impl FrameRing {
         }
     }
 
-    /// The last drawn frame.
+    /// The last drawn frame, as the terminal shows it (not masked).
     pub(crate) fn current(&self) -> Option<&Buffer> {
         self.last.as_ref()
     }

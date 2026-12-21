@@ -57,8 +57,8 @@ class Screen:
         return "\n".join("".join(r).rstrip() for r in self.cells)
 
 
-def seed(home):
-    """A board with 24 tasks; the first one's agent is mid-turn."""
+def seed(home, title="Make widget {} faster"):
+    """A board with 24 tasks titled `title`; the first one's agent is mid-turn."""
     root = f"{home}/.orchestra"
     os.makedirs(f"{root}/logs", exist_ok=True)
     now = int(time.time())
@@ -67,7 +67,7 @@ def seed(home):
     for i, sid in enumerate(ids):
         os.makedirs(f"{root}/sessions/orch-{i}")
         with open(f"{root}/sessions/orch-{i}/state.json", "w") as f:
-            json.dump(dict(name=f"orch-{i}", prompt=f"Make widget {i} faster", worktree_path=home,
+            json.dump(dict(name=f"orch-{i}", prompt=title.format(i), worktree_path=home,
                            created_at=now - i, last_activity=now - i, state="Working", id=sid,
                            backend="claude"), f)
     subprocess.run([BIN, "task", "list"], stdout=subprocess.DEVNULL, check=True)
