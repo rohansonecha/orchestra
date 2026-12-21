@@ -86,11 +86,21 @@ fn clamp(region: Rect, col: u16, row: u16) -> (u16, u16) {
 /// document text, conversation, rest of the side panel, one Kanban
 /// column, rest of the board, else the whole `screen`.
 pub(crate) fn region_at(lay: &KanbanLayout, col: u16, row: u16, screen: Rect) -> Rect {
+    let hit = |r: &Rect| r.contains(Position::new(col, row));
+    let last = lay.columns.len().saturating_sub(1);
+    // The line between two columns belongs to the one on its left.
+    let column = lay.columns.iter().enumerate().find(|&(i, r)| {
+        let line = u16::from(i < last);
+        hit(&Rect {
+            width: r.width + line,
+            ..*r
+        })
+    });
     [lay.doc_area, lay.convo_area, lay.rhs_area]
         .into_iter()
-        .chain(lay.columns.iter().copied())
-        .chain([lay.board_area])
-        .find(|r| r.width > 0 && r.height > 0 && r.contains(Position::new(col, row)))
+        .find(hit)
+        .or(column.map(|(_, r)| *r))
+        .or(Some(lay.board_area).filter(hit))
         .unwrap_or(screen)
 }
 
@@ -403,8 +413,10 @@ mod tests {
         let screen = Rect::new(0, 0, 80, 24);
         assert_eq!(region_at(&lay, 10, 5, screen), lay.columns[0]);
         assert_eq!(region_at(&lay, 20, 5, screen), lay.columns[1]);
-        // The line between two columns.
-        assert_eq!(region_at(&lay, 19, 5, screen), lay.board_area);
+        // The line between two columns goes to the one on its left.
+        assert_eq!(region_at(&lay, 19, 5, screen), lay.columns[0]);
+        // Right of the last column there is no such line.
+        assert_eq!(region_at(&lay, 40, 5, screen), screen);
         assert_eq!(region_at(&lay, 50, 4, screen), lay.convo_area);
         assert_eq!(region_at(&lay, 50, 15, screen), lay.rhs_area);
         assert_eq!(region_at(&lay, 10, 22, screen), screen);

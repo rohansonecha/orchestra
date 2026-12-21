@@ -8401,8 +8401,8 @@ mod tests {
         assert_eq!(app.clipboard_out.as_deref(), Some("first card title"));
     }
 
-    #[test]
-    fn drag_over_two_rows_stays_in_its_column() {
+    /// A board app with three columns drawn, a line between each two.
+    fn three_columns_app() -> App {
         use ratatui::layout::Rect;
         let mut app = drag_app();
         let buf = ratatui::buffer::Buffer::with_lines([
@@ -8415,8 +8415,25 @@ mod tests {
             Rect::new(11, 0, 10, 2),
             Rect::new(22, 0, 10, 2),
         ];
+        app
+    }
+
+    #[test]
+    fn drag_over_two_rows_stays_in_its_column() {
+        let mut app = three_columns_app();
         drag(&mut app, (11, 0), (19, 1));
         assert_eq!(app.clipboard_out.as_deref(), Some("Card2\n   alpha2"));
+    }
+
+    #[test]
+    fn drag_from_the_line_between_columns_stays_in_the_left_one() {
+        let mut app = three_columns_app();
+        // From the line right of Card2: up to the start of its title, and
+        // down over the next row.
+        drag(&mut app, (21, 1), (11, 0));
+        assert_eq!(app.clipboard_out.as_deref(), Some("Card2\n   alpha2"));
+        drag(&mut app, (21, 0), (19, 1));
+        assert_eq!(app.clipboard_out.as_deref(), Some("\n   alpha2"));
     }
 
     #[test]
