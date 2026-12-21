@@ -308,12 +308,19 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
 
     // Each session's status, grouped by task, for the cards' dots.
     let mut by_task: std::collections::HashMap<&str, Vec<&'static str>> = Default::default();
+    // The prompts a task's sessions are stopped at.
+    let mut asks: std::collections::HashMap<&str, Vec<String>> = Default::default();
     for s in &sessions {
         if let Some(m) = members.get(&s.id) {
-            by_task
-                .entry(m.task_id.as_str())
-                .or_default()
-                .push(live_status(s, &live));
+            let status = live_status(s, &live);
+            by_task.entry(m.task_id.as_str()).or_default().push(status);
+            if status == "waiting" {
+                asks.entry(m.task_id.as_str()).or_default().push(format!(
+                    "{} asks: {}",
+                    m.role.as_str(),
+                    crate::app::pane_prompt(&s.name)
+                ));
+            }
         }
     }
     // One card per task: its orchestrator session.
@@ -341,6 +348,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "status": status,
             "age": ago(s.last_activity.max(s.created_at)),
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
+            "asks": asks.get(t.id.as_str()).cloned().unwrap_or_default(),
         }));
     }
     let approvals = db.last_approvals();
@@ -375,7 +383,8 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 .filter(|t| t.project == l.project && !phases.is_last(&t.phase));
             let (mut need, mut running) = (0, 0);
             for t in open {
-                need += usize::from(needs_rohan.contains(&&t.id));
+                need +=
+                    usize::from(needs_rohan.contains(&&t.id) || asks.contains_key(t.id.as_str()));
                 running += usize::from(working.contains(t.id.as_str()));
             }
             Some(json!({

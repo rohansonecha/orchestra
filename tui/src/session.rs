@@ -1176,6 +1176,13 @@ fn wrapper_script(
 /// user can return to the orchestra TUI without killing the agent. Use
 /// Escape to interrupt agent operations.
 pub fn spawn(sess: &Session) -> std::io::Result<()> {
+    // tmux starts in another folder, without an error, when -c names a missing one.
+    if !Path::new(&sess.worktree_path).is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("the directory {} does not exist", sess.worktree_path),
+        ));
+    }
     // A tmux session whose agent exited (wrapper at its retry prompt, or a
     // dead pane) is not running: replace it.
     crate::commands::clear_stale(&sess.name);
@@ -1780,6 +1787,18 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_refuses_a_missing_directory() {
+        let s = Session::new(
+            "missing-dir".into(),
+            "p".into(),
+            "/nonexistent/x".into(),
+            Backend::Claude,
+        );
+        let e = spawn(&s).unwrap_err().to_string();
+        assert!(e.contains("/nonexistent/x does not exist"), "{e}");
+    }
 
     #[test]
     fn wrapper_retries_on_a_timer() {

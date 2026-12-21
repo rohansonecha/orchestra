@@ -1,0 +1,163 @@
+#!/bin/bash
+# tests/repo_and_prompt.sh — a task or worker starts in a git repo or is
+# refused, and a session stopped at a prompt shows as waiting for Rohan.
+# Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
+# on a private tmux socket and a temp HOME. Takes under a minute.
+set -euo pipefail
+TESTS="$(cd "$(dirname "$0")" && pwd)"
+BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
+BIN="$(realpath "$BIN")"
+source "$TESTS/lib/tmux-isolation.sh"
+SERVE=""; WATCH=""
+cleanup() {
+    [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true
+    [ -z "$WATCH" ] || kill "$WATCH" 2>/dev/null || true
+    orch_test_cleanup
+}
+trap cleanup EXIT
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
+# tmux replaces box characters with `_` outside a UTF-8 locale.
+export LC_ALL=C.UTF-8
+# This shell may itself be an agent's: the fake session must not be taken for it.
+unset CLAUDE_CODE_SESSION_ID
+# No classifier outside this machine, and no repo to fall back to.
+unset SUBQ_API_KEY ORCHESTRA_WORK_REPO
+
+DB="$HOME/.orchestra/orchestra.db"
+REPO="$HOME/repo"
+mkdir -p "$HOME/bin" "$REPO" "$HOME/.orchestra"
+cat > "$HOME/bin/claude" <<EOF
+#!/bin/bash
+exec -a claude python3 "$TESTS/lib/fake-claude.py" "\$@"
+EOF
+chmod +x "$HOME/bin/claude"
+export PATH="$HOME/bin:$PATH"
+printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
+echo '{"default_backend":"claude"}' > "$HOME/.orchestra/config.json"
+echo menu > "$HOME/fake-mode"
+git -C "$REPO" init -q
+git -C "$REPO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
+
+PASS=0; FAIL=0
+check() { # check <name> <got> <want>
+    if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  PASS: $1"
+    else FAIL=$((FAIL+1)); echo "  FAIL: $1: got '$2', want '$3'"; fi
+}
+has() { grep -qF -- "$1" <<<"$2" && echo yes || echo "no: $2"; }
+count() { grep -cF -- "$1" "$2" 2>/dev/null || true; }
+until_true() { # until_true <seconds> <command...>
+    local end=$(($(date +%s) + $1)); shift
+    until "$@"; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.5; done
+}
+sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
+# run_in <dir> <orchestra arguments...>: sets RC and OUT.
+run_in() { local dir="$1"; shift; RC=0; OUT="$(cd "$dir" && "$BIN" "$@" 2>&1)" || RC=$?; }
+# Each prompt differs: a session is named after it and the current second.
+N=0
+spawn_in() { local dir="$1"; shift; N=$((N+1)); run_in "$dir" spawn --from lead-default --title t "$@" "number$N"; }
+# The session orchestra said it started, its task, and one of its fields.
+started() { sed -n 's/^Started .* "t" (\([^)]*\)).*/\1/p' <<<"$OUT"; }
+field() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]))' "$HOME/.orchestra/sessions/$1/state.json" "$2"; }
+task_of() { sql "select task_id from task_sessions where session_id = '$(field "$1" id)'"; }
+session() { # session <name> <id> <dir>
+    mkdir -p "$HOME/.orchestra/sessions/$1"
+    cat > "$HOME/.orchestra/sessions/$1/state.json" <<EOF
+{"name":"$1","prompt":"old","worktree_path":"$3","created_at":1,"last_activity":1,"state":"Completed","id":"$2","external_id":"$2","backend":"claude"}
+EOF
+}
+
+LEAD=aaaaaaaa-1111-2222-3333-444444444444
+session lead-default "$LEAD" "$HOME"
+"$BIN" project create web > /dev/null
+sql "insert or replace into project_leads (project, session_id, repo, created_at) values ('default', '$LEAD', '$HOME', 1);"
+
+echo "--- a task needs a repo ---"
+spawn_in "$HOME" --project web
+check "no repo: exit 2" "$RC" 2
+check "no repo: says why" "$(has "no git repository for this task" "$OUT")" yes
+check "no repo: names --no-repo" "$(has "--no-repo" "$OUT")" yes
+check "no repo: no task" "$(sql "select count(*) from tasks")" 0
+check "no repo: no tmux session" "$(tmux list-sessions 2>/dev/null | wc -l)" 0
+
+spawn_in "$HOME" --project web --repo "$HOME"
+check "--repo outside a repo: exit 2" "$RC" 2
+check "--repo outside a repo: says why" "$(has "is not inside a git repository" "$OUT")" yes
+
+# 2026-12-21: started for another project, from inside that project's repo.
+spawn_in "$REPO" --project web
+check "started inside the repo: exit 0" "$RC" 0
+check "started inside the repo: has a branch" "$(has "branch worktree-" "$OUT")" yes
+ASKER="$(started)"; TASK="$(task_of "$ASKER")"
+case "$(field "$ASKER" worktree_path)" in "$REPO/.orchestra/worktrees/"*) in=yes ;; *) in=no ;; esac
+check "started inside the repo: runs in a worktree" "$in" yes
+
+run_in "$HOME" project repo "$REPO" --project web
+spawn_in "$HOME" --project web
+check "the project's repo: exit 0" "$RC" 0
+check "the project's repo: has a branch" "$(has "branch worktree-" "$OUT")" yes
+
+# On autopilot, so only the missing repo can keep the card in Plan below.
+spawn_in "$HOME" --project default --no-repo --autopilot
+check "--no-repo: exit 0" "$RC" 0
+check "--no-repo: says where it runs" "$(has "no worktree, runs in $HOME" "$OUT")" yes
+PLAIN="$(started)"; PLAIN_TASK="$(task_of "$PLAIN")"
+
+echo "--- a worker needs a repo ---"
+echo "do it" > "$HOME/brief.md"
+RC=0; OUT="$(CLAUDE_CODE_SESSION_ID="$(field "$PLAIN" id)" "$BIN" task worker start \
+    --task "$PLAIN_TASK" --role implementer --brief "$HOME/brief.md" 2>&1)" || RC=$?
+check "worker: exit 2" "$RC" 2
+check "worker: says why" "$(has "not in a git repository" "$OUT")" yes
+check "worker: the card stays" "$(sql "select phase from tasks where id = '$PLAIN_TASK'")" plan
+
+echo "--- a session at a prompt waits for Rohan ---"
+ASK="is stopped at a prompt: Trust this folder?"
+status_asks() { STATUS="$("$BIN" project status --project web)"; grep -F "$ASKER" <<<"$STATUS" | grep -qF "$ASK"; }
+until_true 20 status_asks || true
+check "project status: names the session and the prompt" \
+    "$(has "$ASK" "$(grep -F "$ASKER" <<<"$STATUS" || true)")" yes
+check "project status: waits for rohan" "$(has " rohan " "$(grep "^${TASK:0:13}" <<<"$STATUS")")" yes
+check "task status: needs Rohan" \
+    "$(has "needs Rohan: Trust this folder?" "$("$BIN" task status --task "$TASK")")" yes
+
+PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+"$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
+SERVE=$!
+until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
+board_asks() { BOARD="$(curl -s -m 20 "http://127.0.0.1:$PORT/api/board")"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
+until_true 20 board_asks || true
+check "phone board: names the prompt" "$(has "orchestrator asks: Trust this folder?" "$BOARD")" yes
+kill "$SERVE"; wait "$SERVE" 2>/dev/null || true; SERVE=""
+
+echo "--- the project's orchestrator is told once ---"
+# The commands above started a watcher: end it and free its lease.
+tmux kill-session -t =orchestra-watch 2>/dev/null || true
+sql "delete from watcher_lease;"
+WEB=bbbbbbbb-1111-2222-3333-444444444444
+session lead-web "$WEB" "$REPO"
+TRANSCRIPT="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$REPO")/$WEB.jsonl"
+mkdir -p "$(dirname "$TRANSCRIPT")"
+cat > "$TRANSCRIPT" <<EOF
+{"type":"user","uuid":"u0","timestamp":"2026-12-01T00:00:00.000Z","sessionId":"$WEB","cwd":"$REPO","message":{"role":"user","content":"old"}}
+EOF
+sql "insert or replace into project_leads (project, session_id, repo, created_at) values ('web', '$WEB', '$REPO', 1);"
+echo box > "$HOME/fake-mode"
+"$BIN" resume lead-web > /dev/null
+PROMPT="$(grep -F "$ASKER" <<<"$STATUS" | sed -n 's/.*is stopped at a prompt: //p')"
+ASKING="$HOME/.orchestra/tasks/$TASK/asking-$ASKER"
+mkdir -p "$(dirname "$ASKING")"
+printf '%s 0\n%s\n' "$(($(date +%s) - 200))" "$PROMPT" > "$ASKING"
+"$BIN" watch > "$HOME/watch.out" 2>&1 &
+WATCH=$!
+TOLD="has been stopped at a prompt for 2 minutes"
+told() { grep -qsF "$TOLD" "$HOME/fake-entered"; }
+until_true 18 told || true
+# Two more ticks of the watcher: it must not tell again.
+sleep 11
+kill "$WATCH"; wait "$WATCH" 2>/dev/null || true; WATCH=""
+check "told once" "$(count "$TOLD" "$HOME/fake-entered")" 1
+check "the notice names the session" "$(has "$ASKER" "$(grep -F "$TOLD" "$HOME/fake-entered" || true)")" yes
+check "recorded as told" "$(head -1 "$ASKING" | cut -d' ' -f2)" 1
+[ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
+
+echo "repo_and_prompt: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

@@ -311,6 +311,7 @@ pub fn tick(db: &Db, now: u64) {
         }
     }
     owed_replies(db, &phases, now);
+    stuck_prompts(db, &phases, now);
     for (s, pending) in sends {
         set_delivering(&s.name, true);
         std::thread::spawn(move || {
@@ -421,6 +422,114 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
             Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
             Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
         });
+    }
+}
+
+/// Seconds a session is stopped at a prompt before the project's
+/// orchestrator is told.
+const ASK_NOTICE_SECS: u64 = 120;
+
+/// A prompt a task's session is stopped at, kept in the task's directory
+/// (`asking-<session>`) so a restarted watcher does not tell of it twice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asking {
+    since: u64,
+    told: bool,
+    prompt: String,
+}
+
+/// The record to keep, and whether to tell the project's orchestrator now.
+/// A new prompt starts a new clock.
+fn asking_next(old: Option<Asking>, prompt: &str, now: u64) -> (Asking, bool) {
+    let mut a = old.filter(|a| a.prompt == prompt).unwrap_or(Asking {
+        since: now,
+        told: false,
+        prompt: prompt.to_string(),
+    });
+    let tell = !a.told && now.saturating_sub(a.since) >= ASK_NOTICE_SECS;
+    a.told |= tell;
+    (a, tell)
+}
+
+/// Read a record: `<since> <0|1>`, then the prompt on the second line.
+fn read_asking(path: &Path) -> Option<Asking> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let (since, told) = lines.next()?.split_once(' ')?;
+    Some(Asking {
+        since: since.parse().ok()?,
+        told: match told {
+            "0" => false,
+            "1" => true,
+            _ => return None,
+        },
+        prompt: lines.next()?.to_string(),
+    })
+}
+
+fn write_asking(path: &Path, a: &Asking) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(
+        path,
+        format!("{} {}\n{}\n", a.since, u8::from(a.told), a.prompt),
+    )
+}
+
+/// A task's session stopped at a prompt for `ASK_NOTICE_SECS`: tell the
+/// project's orchestrator, once per prompt. Only Rohan can answer it.
+fn stuck_prompts(db: &Db, phases: &crate::phases::Phases, now: u64) {
+    for t in db.load_tasks().values() {
+        if phases.is_last(&t.phase) {
+            continue;
+        }
+        for m in db.members_of(&t.id) {
+            let Some(s) = spawn::find_session(&m.session_id) else {
+                continue;
+            };
+            let path = paths::task_dir(&t.id).join(format!("asking-{}", s.name));
+            if agent(Some(&s)) != Agent::Asking {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let prompt = crate::app::pane_prompt(&s.name);
+            let (mut record, tell) = asking_next(read_asking(&path), &prompt, now);
+            let lead_s = if tell {
+                lead::session(db, &t.project)
+            } else {
+                None
+            };
+            // No orchestrator yet: told once there is one.
+            if tell && lead_s.is_none() {
+                record.told = false;
+            }
+            // Written before sending, so a slow send is never repeated.
+            if let Err(e) = write_asking(&path, &record) {
+                log(&format!("cannot write {}: {e}", path.display()));
+                continue;
+            }
+            let Some(lead_s) = lead_s else { continue };
+            let short = task::short_id(&t.id);
+            let text = format!(
+                "[orchestra] {} ({short}, {}): the {} session {} has been stopped at a \
+                 prompt for 2 minutes: \"{prompt}\". Rohan must answer it: open the task \
+                 on the board.",
+                lead::task_title(db, t),
+                phases.label(&t.phase),
+                m.role.as_str(),
+                s.name,
+            );
+            log(&format!(
+                "{short} {} stopped at a prompt; told {}",
+                s.name, lead_s.name
+            ));
+            std::thread::spawn(move || match outbox::notify_stored(&lead_s, &text) {
+                Told::Sent => {}
+                Told::Held => log(&format!("prompt notice held for {}", lead_s.name)),
+                Told::Failed(e) => log(&format!("prompt notice to {}: {e}", lead_s.name)),
+            });
+        }
     }
 }
 
@@ -545,6 +654,44 @@ mod tests {
         assert_eq!(owed(t, t + 61, Agent::Stopped), Owed::Forward);
         assert_eq!(owed(t, t + 61, Agent::Missing), Owed::Drop);
         assert_eq!(owed(t, t + OWED_MAX_SECS + 1, Agent::Working), Owed::Drop);
+    }
+
+    #[test]
+    fn a_prompt_is_told_once_after_two_minutes() {
+        let t = 1_000_000;
+        let asking = |since, told, prompt: &str| Asking {
+            since,
+            told,
+            prompt: prompt.into(),
+        };
+        let (a, tell) = asking_next(None, "Trust?", t);
+        assert_eq!((&a, tell), (&asking(t, false, "Trust?"), false));
+        let (a, tell) = asking_next(Some(a), "Trust?", t + 119);
+        assert_eq!((&a, tell), (&asking(t, false, "Trust?"), false));
+        let (a, tell) = asking_next(Some(a), "Trust?", t + 120);
+        assert_eq!((&a, tell), (&asking(t, true, "Trust?"), true));
+        let (a, tell) = asking_next(Some(a), "Trust?", t + 500);
+        assert_eq!((&a, tell), (&asking(t, true, "Trust?"), false));
+        let (a, tell) = asking_next(Some(a), "Bash command", t + 500);
+        assert_eq!((a, tell), (asking(t + 500, false, "Bash command"), false));
+    }
+
+    #[test]
+    fn asking_record_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("task/asking-x");
+        let a = Asking {
+            since: 1_000_000,
+            told: true,
+            prompt: "Trust this folder? /root".into(),
+        };
+        write_asking(&path, &a).unwrap();
+        assert_eq!(read_asking(&path), Some(a));
+        for bad in ["", "x 0\np\n", "5\np\n", "5 2\np\n", "5 1\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(read_asking(&path), None, "{bad:?}");
+        }
+        assert_eq!(read_asking(&dir.path().join("none")), None);
     }
 
     #[test]

@@ -2196,6 +2196,11 @@ impl App {
                 return;
             }
         }
+        self.keep_in_bar(message);
+    }
+
+    /// Put `message` back in the bottom input, before what is typed there.
+    fn keep_in_bar(&mut self, message: &Message) {
         if self.input.trim().is_empty() {
             self.pastes.clear();
         }
@@ -2213,26 +2218,30 @@ impl App {
         while let Ok(done) = self.classify_rx.try_recv() {
             match done.result {
                 Ok(c) => {
-                    self.route_ingested(
+                    if !self.route_ingested(
                         &done.prompt,
                         c.kind,
                         &c.phase,
                         &c.project,
                         Some(c.kind_confidence),
-                    );
+                    ) {
+                        self.keep_in_bar(&Message::typed(&format!("/task {}", done.prompt)));
+                    }
                 }
                 Err(_) => {
                     let proj = done
                         .project
                         .clone()
                         .unwrap_or_else(|| "default".to_string());
-                    self.route_ingested(
+                    if !self.route_ingested(
                         &done.prompt,
                         IngestKind::Feature,
                         &done.fallback_phase,
                         &proj,
                         None,
-                    );
+                    ) {
+                        self.keep_in_bar(&Message::typed(&format!("/task {}", done.prompt)));
+                    }
                     self.status_message =
                         format!("Classifier unavailable → {}", self.status_message);
                 }
@@ -2252,6 +2261,21 @@ impl App {
         confidence: Option<f64>,
     ) -> bool {
         let (prompt, autopilot) = autopilot_prefix(prompt);
+        // The board's repo, else the project's own; never the launch folder.
+        let known = match &self.repo {
+            Some(_) => None,
+            None => crate::lead::known_repo(&self.db, project),
+        };
+        let repo = self
+            .repo
+            .clone()
+            .or_else(|| known.as_deref().and_then(repo::detect));
+        if repo.is_none() && kind != IngestKind::Qq {
+            self.status_message = format!(
+                "Not started: no git repo for project {project}. Run orchestra project repo <dir> --project {project}, or start orchestra inside the repo"
+            );
+            return false;
+        }
         let target = self.phase_target(phase);
         let name = session::generate_name(prompt);
         let mut sess = Session::new(
@@ -2264,7 +2288,7 @@ impl App {
         let mut warnings = Vec::new();
         // QQs skip worktree creation so they start fast without branching git.
         let need_worktree = kind != IngestKind::Qq;
-        match (&self.repo, need_worktree) {
+        match (&repo, need_worktree) {
             (Some(repo), true) => match worktree::create_worktree(repo, &name) {
                 Ok(wt) => {
                     sess.worktree_path = wt.path.to_string_lossy().to_string();
@@ -3943,6 +3967,7 @@ impl App {
                     .or_else(|| self.kanban_project.clone())
                     .unwrap_or_else(|| "default".into());
                 let parent_task = origin_task.as_ref().map(|t| t.id.clone());
+                let origin_project = origin_task.as_ref().map(|t| t.project.clone());
                 let model = commands::side_model(self.config.model_for(Backend::Pi));
                 let tx = self.spawn_tx.clone();
                 let what = if sub { "sub-task" } else { "follow-up" };
@@ -3977,6 +4002,7 @@ impl App {
                         }
                         prompt.push_str(&spawn::origin_footer(&origin, sub));
                         let mut db = Db::open_default();
+                        let known = crate::lead::known_repo(&db, &project);
                         let sess = spawn::create(
                             &mut db,
                             &spawn::Request {
@@ -3986,7 +4012,14 @@ impl App {
                                 phase: phase.clone(),
                                 parent_id: if sub { parent_task.clone() } else { None },
                                 spawned_from: Some(origin.id.clone()),
-                                repo_dir: Some(spawn::origin_repo_dir(&origin)),
+                                repo_dirs: spawn::repo_candidates(
+                                    Some(&origin),
+                                    origin_project.as_deref(),
+                                    &project,
+                                    known,
+                                    None,
+                                ),
+                                no_repo: None,
                                 title: None,
                                 mode: None,
                                 said: None,
@@ -5587,6 +5620,41 @@ pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     (!menu.is_empty()).then_some(menu)
 }
 
+/// One line naming the prompt in `menu` (from `extract_menu`): its first
+/// line and its question, or for the folder trust prompt, the folder.
+pub(crate) fn prompt_name(menu: &[String]) -> String {
+    let lines: Vec<String> = menu
+        .iter()
+        .map(|l| strip_marks(l).trim().to_string())
+        // Not a form's tab row, art or rules.
+        .filter(|l| !l.starts_with('←') && l.chars().any(char::is_alphabetic))
+        .collect();
+    let name = if lines.iter().any(|l| l.contains("I trust this folder")) {
+        match lines.iter().find(|l| l.starts_with(['/', '~'])) {
+            Some(dir) => format!("Trust this folder? {dir}"),
+            None => "Trust this folder?".to_string(),
+        }
+    } else {
+        match (lines.first(), lines.iter().find(|l| l.ends_with('?'))) {
+            (Some(first), Some(q)) if first != q => format!("{first} · {q}"),
+            (Some(first), _) => first.clone(),
+            (None, _) => "a prompt".to_string(),
+        }
+    };
+    if name.chars().count() > 100 {
+        name.chars().take(99).chain(['…']).collect()
+    } else {
+        name
+    }
+}
+
+/// The prompt a waiting session is stopped at (see `prompt_name`).
+pub(crate) fn pane_prompt(name: &str) -> String {
+    pane_capture(name, 12)
+        .and_then(|t| extract_menu(&t))
+        .map_or_else(|| "a prompt".to_string(), |m| prompt_name(&m))
+}
+
 /// Messages queued for a busy pi or Codex agent, as drawn on its screen:
 /// pi lists `Steering: …` / `Follow-up: …` lines above its editor; Codex
 /// lists `↳ …` under "Queued follow-up inputs" or "Messages to be
@@ -6004,7 +6072,10 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         .take(3)
         .collect();
     if tail.iter().any(|l| {
-        l.to_lowercase().contains("esc to cancel")
+        let low = l.to_lowercase();
+        low.contains("esc to cancel")
+            || low.contains("enter to confirm")
+            || low.contains("enter to continue")
             || l.contains("Enter to select")
             || l.contains("Do you want to proceed?")
     }) {
@@ -6341,6 +6412,64 @@ mod tests {
         app.clear_input();
         app.poll_leads();
         assert_eq!(app.input, "later");
+    }
+
+    #[test]
+    fn a_task_without_a_repo_is_refused() {
+        let (mut app, _) = board_app();
+        assert!(!app.route_ingested("fix it", IngestKind::Feature, "plan", "default", None));
+        assert!(
+            app.status_message
+                .contains("no git repo for project default"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(app.db.load_tasks().len(), 3);
+    }
+
+    #[test]
+    fn a_refused_prompt_goes_back_to_the_bar() {
+        let (mut app, _) = board_app();
+        app.classify_tx
+            .send(ClassifyDone {
+                prompt: "fix the login page".into(),
+                result: Err("down".into()),
+                fallback_phase: "plan".into(),
+                project: None,
+            })
+            .unwrap();
+        app.finish_classifications();
+        assert_eq!(app.input, "/task fix the login page");
+        assert!(
+            app.status_message.contains("no git repo"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(app.db.load_tasks().len(), 3);
+    }
+
+    #[test]
+    fn a_task_stopped_at_a_prompt_counts_as_need_you() {
+        let (mut app, _) = board_app();
+        app.activity.insert(
+            "a".into(),
+            Activity {
+                waiting: true,
+                menu: Some(vec![
+                    "Trust this folder?".into(),
+                    " /root".into(),
+                    " ❯ No, exit".into(),
+                    "   Yes, I trust this folder".into(),
+                ]),
+                ..Default::default()
+            },
+        );
+        let text = draw_rows(&mut app, 600, 40).join("\n");
+        assert!(text.contains("1 need you"), "{text}");
+        assert!(
+            text.contains("orchestrator asks: Trust this folder?"),
+            "{text}"
+        );
     }
 
     /// A message to `project`'s orchestrator fails.
@@ -8958,7 +9087,56 @@ mod tests {
 
 #[cfg(test)]
 mod pane_state_tests {
-    use super::{classify_pane, PaneState};
+    use super::{classify_pane, extract_menu, prompt_name, PaneState};
+
+    #[test]
+    fn trust_prompt_is_waiting_and_named() {
+        let pane = "Trust this folder?
+ /root
+ This is your home folder, so Yes lasts for this session only.
+ Files here can run code without asking.
+ ❯ No, exit
+   Yes, I trust this folder
+ enter to confirm · esc to cancel
+";
+        assert_eq!(classify_pane(pane), PaneState::Waiting);
+        assert_eq!(
+            prompt_name(&extract_menu(pane).unwrap()),
+            "Trust this folder? /root"
+        );
+    }
+
+    #[test]
+    fn first_run_screen_is_waiting() {
+        let pane = " Choose the text style that looks best with your terminal
+ ❯ ✔ Auto (match terminal)
+     Dark mode
+
+ ↑/↓ to navigate · enter to continue · ctrl+t to disable highlighting
+";
+        assert_eq!(classify_pane(pane), PaneState::Waiting);
+    }
+
+    #[test]
+    fn prompts_are_named_by_title_and_question() {
+        let name =
+            |lines: &[&str]| prompt_name(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            name(&[
+                " Bash command",
+                "   rm -rf build",
+                " Do you want to proceed?",
+                " ❯ 1. Yes"
+            ]),
+            "Bash command · Do you want to proceed?"
+        );
+        assert_eq!(
+            name(&["←  ☒ A  ☐ B  →", "How should it work?", "❯ 1. X"]),
+            "How should it work?"
+        );
+        assert_eq!(name(&["────"]), "a prompt");
+        assert_eq!(name(&[&"x".repeat(200)]).chars().count(), 100);
+    }
 
     #[test]
     fn permission_prompt_with_lowercase_hint_is_waiting() {

@@ -38,6 +38,8 @@ pub struct TaskCard {
     pub autopilot: bool,
     /// Documents stuck waiting on a role, e.g. "review.md → reviewer".
     pub stuck: Option<String>,
+    /// Sessions stopped at a prompt, e.g. "implementer asks: Trust this folder? /root".
+    pub asks: Vec<String>,
     /// Drawn in grey in place of the project/model/age/workers line.
     pub note: Option<String>,
 }
@@ -751,13 +753,17 @@ fn render_column(
                 }
             }
             // title lines + optional parent line + meta line (or note
-            // lines) + 1 blank separator
+            // lines) + one line per prompt + 1 blank separator
             let meta_h = card
                 .note
                 .as_ref()
                 .map(|n| note_lines(n, w).len().max(1))
                 .unwrap_or(1) as u16;
-            let h = (tlines.len() as u16) + 1 + meta_h + u16::from(card.parent.is_some());
+            let h = (tlines.len() as u16)
+                + 1
+                + meta_h
+                + u16::from(card.parent.is_some())
+                + card.asks.len() as u16;
             (tlines, h)
         })
         .collect();
@@ -896,6 +902,19 @@ fn render_column(
             }
             let line2 = Line::from(spans).style(Style::default().bg(bg));
             Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
+            y += 1;
+        }
+
+        for ask in &card.asks {
+            if y >= area.bottom() {
+                break;
+            }
+            let line = Line::from(Span::styled(
+                fit(&format!("   ⚠ {ask}"), w),
+                Style::default().fg(title_color()).bg(bg),
+            ))
+            .style(Style::default().bg(bg));
+            Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
             y += 1;
         }
 
@@ -2711,6 +2730,7 @@ mod tests {
                             subtasks: 0,
                             autopilot: true,
                             stuck: None,
+                            asks: Vec::new(),
                             note: None,
                         }]
                     } else {
@@ -3202,6 +3222,26 @@ mod tests {
         render(&mut buf, area, &vm);
         let text = screen(&buf, area);
         assert!(text.contains("⚠ stuck: review.md → reviewer"), "{text}");
+    }
+
+    #[test]
+    fn card_shows_the_prompt_a_session_is_stopped_at() {
+        let mut vm = sample_vm();
+        vm.rhs_hidden = true;
+        vm.columns
+            .iter_mut()
+            .find(|c| c.key == "plan")
+            .unwrap()
+            .cards[0]
+            .asks = vec!["implementer asks: Trust this folder? /root".into()];
+        let area = Rect::new(0, 0, 900, 30);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        assert!(
+            text.contains("⚠ implementer asks: Trust this folder? /root"),
+            "{text}"
+        );
     }
 
     #[test]
