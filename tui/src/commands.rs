@@ -1740,6 +1740,8 @@ pub fn side_question(sess: &Session, question: &str, model: &str) -> Result<Stri
                 "-p",
                 "--model",
                 model,
+                // A question that starts with a dash is not an option.
+                "--",
                 question,
             ])
             .current_dir(if Path::new(&sess.worktree_path).is_dir() {

@@ -460,10 +460,12 @@ pub fn cargo_env_line(sess: &Session) -> String {
 }
 
 pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
+    // `--` ends the options, so a prompt that starts with a dash (a
+    // pasted checklist: "- [ ] ...") is the prompt, not an unknown option.
     let prompt_arg = if sess.prompt.trim().is_empty() || sess.origin != Origin::New {
         String::new()
     } else {
-        format!(" {}", sq(&sess.prompt))
+        format!(" -- {}", sq(&sess.prompt))
     };
     match sess.backend {
         Backend::Pi => {
@@ -1955,7 +1957,7 @@ mod tests {
         );
         assert!(l.first.starts_with("pi --session-dir '"), "{}", l.first);
         assert!(l.first.contains("/pi-sessions/ID'"));
-        assert!(l.first.ends_with(" 'fix it'\\''s bug'"), "{}", l.first);
+        assert!(l.first.ends_with(" -- 'fix it'\\''s bug'"), "{}", l.first);
         assert!(l.first.contains("--append-system-prompt '/sp.md'"));
         assert!(l.first.contains("ORCHESTRA_MODEL"));
         assert!(!l.first.contains("--continue"));
@@ -1989,7 +1991,7 @@ mod tests {
         let l = launch_commands(&sess(Backend::Claude, "do x"), Some(Path::new("/sp.md")));
         assert_eq!(
             l.first,
-            "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" 'do x'"
+            "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'"
         );
         assert!(l.restart.ends_with(" claude-open 'ID'"), "{}", l.restart);
 
@@ -2092,7 +2094,7 @@ mod tests {
         let mut s = sess(Backend::Codex, "do y");
         s.model = Some("gpt-6".into());
         let l = launch_commands(&s, None);
-        assert_eq!(l.first, "codex -m 'gpt-6' 'do y'");
+        assert_eq!(l.first, "codex -m 'gpt-6' -- 'do y'");
         assert!(
             l.restart.ends_with(" codex-open 'n' -m 'gpt-6'"),
             "{}",
@@ -2103,6 +2105,27 @@ mod tests {
         r.origin = Origin::Resumed;
         r.external_id = Some("019a".into());
         assert_eq!(launch_commands(&r, None).first, "codex resume '019a'");
+    }
+
+    #[test]
+    fn dash_leading_prompt_follows_end_of_options() {
+        // A checklist pasted from Notion starts with "-"; without `--` the
+        // agent's CLI reads it as an unknown option and exits.
+        let p = "- [ ] Open the repo";
+        let pi = launch_commands(&sess(Backend::Pi, p), None).first;
+        assert!(pi.ends_with(" -- '- [ ] Open the repo'"), "{pi}");
+        let claude = launch_commands(&sess(Backend::Claude, p), None).first;
+        assert_eq!(claude, "claude --session-id 'ID' -- '- [ ] Open the repo'");
+        let codex = launch_commands(&sess(Backend::Codex, p), None).first;
+        assert_eq!(codex, "codex -- '- [ ] Open the repo'");
+    }
+
+    #[test]
+    fn empty_prompt_adds_no_end_of_options() {
+        for b in [Backend::Pi, Backend::Claude, Backend::Codex] {
+            let l = launch_commands(&sess(b, "  "), None);
+            assert!(!l.first.split(' ').any(|w| w == "--"), "{}", l.first);
+        }
     }
 
     #[test]
