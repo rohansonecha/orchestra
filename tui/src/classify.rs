@@ -429,23 +429,56 @@ fn post(payload: &Value) -> Result<String, String> {
 /// The Haiku prompt for a Snap `payload`: its questions and the user prompt.
 fn haiku_prompt(payload: &Value) -> String {
     let questions = serde_json::to_string_pretty(&payload["questions"]).unwrap_or_default();
-    let prompt: String = payload["state"]
-        .as_str()
-        .unwrap_or("")
-        .chars()
-        .take(4000)
-        .collect();
+    let full = payload["state"].as_str().unwrap_or("");
+    let mut prompt: String = full.chars().take(4000).collect();
+    let cut = full.chars().count().saturating_sub(4000);
+    if cut > 0 {
+        prompt.push_str(&format!("\n[… {cut} more characters not shown]"));
+    }
     format!(
-        "You classify a software engineering prompt. For each question below, pick exactly one key from its \"criteria\" object, using its \"instructions\" and the criteria descriptions. Reply with ONLY a JSON object, no prose and no code fences, shaped like {{\"answers\": {{\"<question name>\": {{\"choice\": \"<criteria key>\", \"confidence\": <number from 0 to 1>}}}}}}. Answer every question.\n\nQuestions:\n{questions}\n\nPrompt:\n{prompt}"
+        "You classify a software engineering prompt. For each question below, pick exactly one key from its \"criteria\" object, using its \"instructions\" and the criteria descriptions. Give each answer a confidence from 0 to 1.\n\nQuestions:\n{questions}\n\nPrompt:\n{prompt}"
     )
 }
 
-/// The text from the first `{` to the last `}` of `raw`.
-fn extract_json(raw: &str) -> Result<String, String> {
-    match (raw.find('{'), raw.rfind('}')) {
-        (Some(a), Some(b)) if b > a => Ok(raw[a..=b].to_string()),
-        _ => Err("no JSON in Haiku reply".into()),
+/// The JSON Schema of the answers to `payload`'s questions: per question,
+/// one of its criteria keys and a confidence.
+fn answers_schema(payload: &Value) -> Value {
+    let object = |props: Map<String, Value>| {
+        let required: Vec<String> = props.keys().cloned().collect();
+        json!({"type": "object", "properties": props, "required": required,
+               "additionalProperties": false})
+    };
+    let mut answers = Map::new();
+    for (name, q) in payload["questions"].as_object().into_iter().flatten() {
+        let keys: Vec<&String> = q["criteria"]
+            .as_object()
+            .map(|c| c.keys().collect())
+            .unwrap_or_default();
+        let mut answer = Map::new();
+        answer.insert("choice".into(), json!({"type": "string", "enum": keys}));
+        answer.insert("confidence".into(), json!({"type": "number"}));
+        answers.insert(name.clone(), object(answer));
     }
+    let mut root = Map::new();
+    root.insert("answers".into(), object(answers));
+    object(root)
+}
+
+/// The `structured_output` of a `claude -p --output-format json` result.
+/// It is missing when the run ended without a valid answer (e.g. a refusal).
+fn structured_output(raw: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(raw).map_err(|e| format!("bad JSON from claude: {e}"))?;
+    if v.get("is_error").and_then(Value::as_bool) == Some(true) {
+        let why = v
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("no reason given");
+        return Err(format!("Haiku run failed: {why}"));
+    }
+    v.get("structured_output")
+        .filter(|o| o.is_object())
+        .map(Value::to_string)
+        .ok_or_else(|| "Haiku gave no valid answer".into())
 }
 
 /// Ask Claude Haiku the Snap `payload`'s questions; returns a Snap-shaped body.
@@ -459,6 +492,10 @@ fn ask_haiku(payload: &Value) -> Result<String, String> {
             "--no-session-persistence",
             "--tools",
             "",
+            "--output-format",
+            "json",
+            "--json-schema",
+            &answers_schema(payload).to_string(),
             "--",
             &haiku_prompt(payload),
         ])
@@ -490,7 +527,7 @@ fn ask_haiku(payload: &Value) -> Result<String, String> {
     if !out.status.success() {
         return Err(format!("Haiku exited with {}", out.status));
     }
-    extract_json(&String::from_utf8_lossy(&out.stdout))
+    structured_output(&String::from_utf8_lossy(&out.stdout))
 }
 
 fn log(line: &str) {
@@ -846,16 +883,32 @@ mod tests {
     }
 
     #[test]
-    fn extracts_json_from_haiku_reply() {
+    fn reads_structured_output() {
         assert_eq!(
-            extract_json("```json\n{\"a\": 1}\n```").unwrap(),
-            "{\"a\": 1}"
+            structured_output(r#"{"is_error": false, "structured_output": {"a": 1}}"#).unwrap(),
+            r#"{"a":1}"#
         );
-        assert_eq!(
-            extract_json("Sure: {\"a\": {\"b\": 2}} done").unwrap(),
-            "{\"a\": {\"b\": 2}}"
-        );
-        assert!(extract_json("nope").is_err());
+        assert!(structured_output(r#"{"is_error": false, "result": "no"}"#).is_err());
+        assert!(structured_output(r#"{"is_error": true, "structured_output": {}}"#).is_err());
+        assert!(structured_output("nope").is_err());
+    }
+
+    #[test]
+    fn schema_allows_only_the_criteria_keys() {
+        let schema = answers_schema(&build_project_request("x", &projects(), &[]));
+        let keys = schema
+            .pointer("/properties/answers/properties/project/properties/choice/enum")
+            .and_then(Value::as_array)
+            .unwrap();
+        assert_eq!(keys.len(), projects().len());
+    }
+
+    #[test]
+    fn haiku_prompt_says_how_much_is_cut() {
+        let p = haiku_prompt(&json!({"questions": {}, "state": "é".repeat(4010)}));
+        assert!(p.ends_with("é\n[… 10 more characters not shown]"), "{p}");
+        let p = haiku_prompt(&json!({"questions": {}, "state": "é".repeat(4000)}));
+        assert!(p.ends_with('é'), "{p}");
     }
 
     #[test]
