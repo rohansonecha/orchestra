@@ -223,6 +223,15 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
+/// The line on a card for `s`, which is stopped at a prompt.
+fn ask_text(role: Role, s: &Session) -> String {
+    format!(
+        "{} asks: {}",
+        role.as_str(),
+        crate::app::pane_prompt(&s.name)
+    )
+}
+
 /// A task card's status from its orchestrator's (`own`) and every session
 /// of the task: waiting if any asks, working if any works, else its own.
 fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
@@ -315,11 +324,9 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             let status = live_status(s, &live);
             by_task.entry(m.task_id.as_str()).or_default().push(status);
             if status == "waiting" {
-                asks.entry(m.task_id.as_str()).or_default().push(format!(
-                    "{} asks: {}",
-                    m.role.as_str(),
-                    crate::app::pane_prompt(&s.name)
-                ));
+                asks.entry(m.task_id.as_str())
+                    .or_default()
+                    .push(ask_text(m.role, s));
             }
         }
     }
@@ -387,11 +394,17 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                     usize::from(needs_rohan.contains(&&t.id) || asks.contains_key(t.id.as_str()));
                 running += usize::from(working.contains(t.id.as_str()));
             }
+            let status = live_status(s, &live);
+            let asks: Vec<String> = (status == "waiting")
+                .then(|| ask_text(Role::Orchestrator, s))
+                .into_iter()
+                .collect();
             Some(json!({
                 "project": l.project,
                 "id": s.id,
                 "title": s.display_title(),
-                "status": live_status(s, &live),
+                "status": status,
+                "asks": asks,
                 "note": crate::render::lead_card_note(need, running, true),
             }))
         })

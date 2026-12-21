@@ -654,9 +654,14 @@ fn note_lines(note: &str, w: usize) -> Vec<String> {
 }
 
 /// A session's prompt on a card, wrapped to the column (`w` wide) in at
-/// most 4 lines.
+/// most 4 lines. A very narrow card leaves out who asks, or that would use
+/// up the lines; the worker dots and the panel show it.
 fn ask_lines(ask: &str, w: usize) -> Vec<String> {
     let aw = w.saturating_sub(3).max(1);
+    let ask = match ask.split_once(" asks: ") {
+        Some((_, prompt)) if aw < 24 => prompt,
+        _ => ask,
+    };
     let mut lines = wrap_text(&format!("⚠ {ask}"), aw);
     if lines.len() > 4 {
         lines.truncate(4);
@@ -3264,13 +3269,26 @@ mod tests {
 
     #[test]
     fn a_narrow_card_wraps_the_prompt() {
-        let lines = ask_lines("orchestrator asks: Trust this folder? /root", 23);
-        assert!((2..=4).contains(&lines.len()), "{lines:?}");
-        assert!(lines.iter().all(|l| l.chars().count() <= 20), "{lines:?}");
-        assert_eq!(
-            lines.join(" "),
-            "⚠ orchestrator asks: Trust this folder? /root"
-        );
+        let ask = "orchestrator asks: Trust this folder? /root";
+        let whole = format!("⚠ {ask}");
+        // (column width, what the lines say)
+        for (w, want) in [
+            (27, whole.as_str()),
+            (26, "⚠ Trust this folder? /root"),
+            (23, "⚠ Trust this folder? /root"),
+        ] {
+            let lines = ask_lines(ask, w);
+            assert!((2..=4).contains(&lines.len()), "{lines:?}");
+            assert!(
+                lines.iter().all(|l| l.chars().count() <= w - 3),
+                "{lines:?}"
+            );
+            assert_eq!(lines.join(" "), want);
+        }
+        let joined = ask_lines(ask, 11).join(" ");
+        for word in ["Trust", "this", "folder?"] {
+            assert!(joined.contains(word), "{joined}");
+        }
         for long in ["x".repeat(300), "word ".repeat(60)] {
             let lines = ask_lines(&long, 23);
             assert_eq!(lines.len(), 4);

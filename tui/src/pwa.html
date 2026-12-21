@@ -413,7 +413,7 @@ function filteredTasks(phase) {
   if (phase === ORCHESTRATE.id) {
     return state.leads
       .filter(l => !state.project || l.project === state.project)
-      .map(l => ({ id: l.id, title: l.project, status: l.status, project: l.project, note: l.note, lead: true }));
+      .map(l => ({ id: l.id, title: l.project, status: l.status, project: l.project, note: l.note, asks: l.asks, lead: true }));
   }
   return state.tasks.filter(t => t.phase === phase && (!state.project || t.project === state.project));
 }
@@ -473,6 +473,7 @@ function renderBoard() {
         <div class="card-title">${esc(c.title)}</div>
         ${c.stuck ? `<div class="card-stuck">⚠ stuck: ${esc(c.stuck)}</div>` : ''}
       </div>
+      ${(c.asks || []).map(a => `<div class="card-asks">⚠ ${esc(a)}</div>`).join('')}
       <div class="card-meta"><span>${esc(c.note || 'project orchestrator')}</span></div>
     </div>
   ` : `

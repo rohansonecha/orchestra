@@ -410,7 +410,7 @@ pub(crate) fn task_state(sessions: &[(Role, &str)]) -> String {
         .unwrap_or_else(|| "stopped".into())
 }
 
-/// The line under a task whose session is stopped at a prompt.
+/// The line under a task, or the project, whose session is stopped at a prompt.
 pub(crate) fn ask_line(role: Role, session: &str, prompt: &str) -> String {
     format!(
         "⚠ {} {session} is stopped at a prompt: {prompt}",
@@ -455,6 +455,11 @@ pub fn status_text(db: &Db, project: &str) -> String {
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "none".into());
     let mut out = format!("Project {project} · default mode: {mode} · lead: {lead_name}\n");
+    if let Some(s) = lead_sess.as_ref().filter(|s| live_state(s) == "waiting") {
+        let prompt = crate::app::pane_prompt(&s.name);
+        out.push_str(&ask_line(Role::Orchestrator, &s.name, &prompt));
+        out.push('\n');
+    }
     let mut tasks: Vec<TaskRecord> = db
         .load_tasks()
         .into_values()

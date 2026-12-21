@@ -1951,7 +1951,9 @@ impl App {
                 };
                 let project = self.fallback_project();
                 let kind = self.phases.typed_kind(&phase);
-                let _ = self.route_ingested(&prompt, kind, &phase, &project, None);
+                if self.route_ingested(&prompt, kind, &phase, &project, None) {
+                    self.clear_input();
+                }
             }
             _ => self.ingest_prompt(text),
         }
@@ -2255,7 +2257,8 @@ impl App {
 
     /// Create an ingested prompt's task in `phase` on the Kanban board.
     /// Returns false when the task could not be started (the status line
-    /// says why), so a caller can keep the typed text.
+    /// says why), so a caller can keep the typed text. The bottom input is
+    /// left alone: it can hold another prompt that was refused.
     pub(crate) fn route_ingested(
         &mut self,
         prompt: &str,
@@ -2352,7 +2355,6 @@ impl App {
         });
         self.sessions.push(sess);
         let new_idx = self.sessions.len() - 1;
-        self.clear_input();
         self.activity_scanned = None;
 
         self.mode = ViewMode::Kanban;
@@ -5625,7 +5627,8 @@ pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
 }
 
 /// One line naming the prompt in `menu` (from `extract_menu`): its first
-/// line and its question, or for the folder trust prompt, the folder.
+/// line and its question; for a permission, its title and what it is for;
+/// for the folder trust prompt, the folder.
 pub(crate) fn prompt_name(menu: &[String]) -> String {
     let lines: Vec<String> = menu
         .iter()
@@ -5640,6 +5643,13 @@ pub(crate) fn prompt_name(menu: &[String]) -> String {
         }
     } else {
         match (lines.first(), lines.iter().find(|l| l.ends_with('?'))) {
+            // Only this question: the line after another title can be a
+            // secret, such as the key in the API key prompt.
+            (Some(title), Some(q))
+                if q == "Do you want to proceed?" && lines.get(1).is_some_and(|l| l != q) =>
+            {
+                format!("{title}: {}", lines[1])
+            }
             (Some(first), Some(q)) if first != q => format!("{first} · {q}"),
             (Some(first), _) => first.clone(),
             (None, _) => "a prompt".to_string(),
@@ -5652,11 +5662,30 @@ pub(crate) fn prompt_name(menu: &[String]) -> String {
     }
 }
 
+/// All of `menu` on one line, without marks and cursor, to tell two
+/// prompts with the same name apart. The name again when the menu shows an
+/// API key, which must not be stored.
+pub(crate) fn menu_text(menu: &[String]) -> String {
+    let text = strip_marks(&menu.join(" ")).replace('❯', " ");
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() || text.contains("API key") {
+        prompt_name(menu)
+    } else {
+        text
+    }
+}
+
 /// The prompt a waiting session is stopped at (see `prompt_name`).
 pub(crate) fn pane_prompt(name: &str) -> String {
-    pane_capture(name, 12)
+    pane_prompt_and_text(name).0
+}
+
+/// `pane_prompt` and the `menu_text` of the same screen.
+pub(crate) fn pane_prompt_and_text(name: &str) -> (String, String) {
+    let menu = pane_capture(name, 12)
         .and_then(|t| extract_menu(&t))
-        .map_or_else(|| "a prompt".to_string(), |m| prompt_name(&m))
+        .unwrap_or_default();
+    (prompt_name(&menu), menu_text(&menu))
 }
 
 /// Messages queued for a busy pi or Codex agent, as drawn on its screen:
@@ -6495,6 +6524,29 @@ mod tests {
             text.contains("orchestrator asks: Trust this folder?"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_project_orchestrator_at_a_prompt_is_shown() {
+        let (mut app, _) = board_app();
+        let lead = session("lead-default", SessionState::Idle);
+        app.leads.insert(lead.id.clone(), "default".into());
+        app.sessions.push(lead);
+        app.activity.insert(
+            "lead-default".into(),
+            Activity {
+                waiting: true,
+                menu: Some(vec![" /root".into(), " ❯ Yes, I trust this folder".into()]),
+                ..Default::default()
+            },
+        );
+        let text = draw_rows(&mut app, 600, 40).join("\n");
+        assert!(
+            text.contains("⚠ orchestrator asks: Trust this folder? /root"),
+            "{text}"
+        );
+        // That number is about tasks.
+        assert!(!text.contains("need you"), "{text}");
     }
 
     /// A message to `project`'s orchestrator fails.
@@ -9112,7 +9164,7 @@ mod tests {
 
 #[cfg(test)]
 mod pane_state_tests {
-    use super::{classify_pane, extract_menu, prompt_name, PaneState};
+    use super::{classify_pane, extract_menu, menu_text, prompt_name, PaneState};
 
     #[test]
     fn trust_prompt_is_waiting_and_named() {
@@ -9143,6 +9195,19 @@ mod pane_state_tests {
     }
 
     #[test]
+    fn menu_text_ignores_the_cursor() {
+        let text =
+            |lines: &[&str]| menu_text(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
+        let first = text(&["Bash command", "  ls  -l", " ❯ 1. Yes", "   2. No"]);
+        assert_eq!(first, "Bash command ls -l 1. Yes 2. No");
+        assert_eq!(
+            first,
+            text(&["Bash command", "  ls  -l", "   1. Yes", " ❯ 2. No"])
+        );
+        assert_eq!(menu_text(&[]), "a prompt");
+    }
+
+    #[test]
     fn prompts_are_named_by_title_and_question() {
         let name =
             |lines: &[&str]| prompt_name(&lines.iter().map(|l| l.to_string()).collect::<Vec<_>>());
@@ -9153,8 +9218,23 @@ mod pane_state_tests {
                 " Do you want to proceed?",
                 " ❯ 1. Yes"
             ]),
+            "Bash command: rm -rf build"
+        );
+        assert_eq!(
+            name(&["Bash command", "Do you want to proceed?", "❯ 1. Yes"]),
             "Bash command · Do you want to proceed?"
         );
+        // The key itself is not in the name, nor in the stored text.
+        let key = [
+            " Detected a custom API key in your environment",
+            " ANTHROPIC_API_KEY: sk-ant-...secret",
+            " Do you want to use this API key?",
+            " ❯ 2. No",
+        ];
+        let key_name =
+            "Detected a custom API key in your environment · Do you want to use this API key?";
+        assert_eq!(name(&key), key_name);
+        assert_eq!(menu_text(&key.map(String::from)), key_name);
         assert_eq!(
             name(&["←  ☒ A  ☐ B  →", "How should it work?", "❯ 1. X"]),
             "How should it work?"

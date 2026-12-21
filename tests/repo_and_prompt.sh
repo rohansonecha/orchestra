@@ -2,7 +2,7 @@
 # tests/repo_and_prompt.sh — a task or worker starts in a git repo or is
 # refused, and a session stopped at a prompt shows as waiting for Rohan.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
-# on a private tmux socket and a temp HOME. Takes under a minute.
+# on a private tmux socket and a temp HOME. Takes about half a minute.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -26,8 +26,21 @@ unset SUBQ_API_KEY ORCHESTRA_WORK_REPO
 DB="$HOME/.orchestra/orchestra.db"
 REPO="$HOME/repo"
 mkdir -p "$HOME/bin" "$REPO" "$HOME/.orchestra"
+# `claude -p` stands in for the classifier: it sends "first job" to a project
+# without a repo and "second job" to one with, each once its file exists.
 cat > "$HOME/bin/claude" <<EOF
 #!/bin/bash
+if [ "\$1" = -p ]; then
+    case "\${!#}" in
+        "You classify"*"first job"*) go=first; project=bare ;;
+        "You classify"*"second job"*) go=second; project=web ;;
+        *) exit 1 ;;
+    esac
+    until [ -e "\$HOME/go-\$go" ]; do sleep 0.1; done
+    pick() { printf '"%s":{"choice":"%s","confidence":1}' "\$1" "\$2"; }
+    echo "{\"answers\":{\$(pick kind feature),\$(pick phase plan),\$(pick project \$project)}}"
+    exit
+fi
 exec -a claude python3 "$TESTS/lib/fake-claude.py" "\$@"
 EOF
 chmod +x "$HOME/bin/claude"
@@ -120,19 +133,6 @@ check "project status: waits for rohan" "$(has " rohan " "$(grep "^${TASK:0:13}"
 check "task status: needs Rohan" \
     "$(has "needs Rohan: Trust this folder?" "$("$BIN" task status --task "$TASK")")" yes
 
-PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-"$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
-SERVE=$!
-until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
-board_asks() { BOARD="$(curl -s -m 20 "http://127.0.0.1:$PORT/api/board")"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
-until_true 20 board_asks || true
-check "phone board: names the prompt" "$(has "orchestrator asks: Trust this folder?" "$BOARD")" yes
-kill "$SERVE"; wait "$SERVE" 2>/dev/null || true; SERVE=""
-
-echo "--- the project's orchestrator is told once ---"
-# The commands above started a watcher: end it and free its lease.
-tmux kill-session -t =orchestra-watch 2>/dev/null || true
-sql "delete from watcher_lease;"
 WEB=bbbbbbbb-1111-2222-3333-444444444444
 session lead-web "$WEB" "$REPO"
 TRANSCRIPT="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$REPO")/$WEB.jsonl"
@@ -141,12 +141,40 @@ cat > "$TRANSCRIPT" <<EOF
 {"type":"user","uuid":"u0","timestamp":"2026-12-01T00:00:00.000Z","sessionId":"$WEB","cwd":"$REPO","message":{"role":"user","content":"old"}}
 EOF
 sql "insert or replace into project_leads (project, session_id, repo, created_at) values ('web', '$WEB', '$REPO', 1);"
+"$BIN" resume lead-web > /dev/null
+LEAD_ASK="orchestrator lead-web is stopped at a prompt: Trust this folder?"
+lead_asks() { LEAD_STATUS="$("$BIN" project status --project web)"; grep -qF "$LEAD_ASK" <<<"$LEAD_STATUS"; }
+until_true 20 lead_asks || true
+check "project status: names the project's orchestrator" "$(has "$LEAD_ASK" "$LEAD_STATUS")" yes
+
+PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+"$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
+SERVE=$!
+until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
+board_asks() { BOARD="$(curl -s -m 20 "http://127.0.0.1:$PORT/api/board")"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
+until_true 20 board_asks || true
+check "phone board: names the prompt" "$(has "orchestrator asks: Trust this folder?" "$BOARD")" yes
+phone_lead() { curl -s -m 20 "http://127.0.0.1:$PORT/api/board" | python3 -c '
+import json, sys
+print([l["asks"] for l in json.load(sys.stdin)["leads"] if l["project"] == "web"])'; }
+phone_lead_asks() { PHONE_LEAD="$(phone_lead)"; grep -qF "orchestrator asks: Trust this folder?" <<<"$PHONE_LEAD"; }
+until_true 20 phone_lead_asks || true
+check "phone board: the project's orchestrator too" "$(has "orchestrator asks: Trust this folder?" "$PHONE_LEAD")" yes
+kill "$SERVE"; wait "$SERVE" 2>/dev/null || true; SERVE=""
+
+echo "--- the project's orchestrator is told once ---"
+# The commands above started a watcher: end it and free its lease.
+tmux kill-session -t =orchestra-watch 2>/dev/null || true
+sql "delete from watcher_lease;"
+tmux kill-session -t =lead-web; rm -f "$HOME/.orchestra/sessions/lead-web.ready"
 echo box > "$HOME/fake-mode"
 "$BIN" resume lead-web > /dev/null
 PROMPT="$(grep -F "$ASKER" <<<"$STATUS" | sed -n 's/.*is stopped at a prompt: //p')"
 ASKING="$HOME/.orchestra/tasks/$TASK/asking-$ASKER"
 mkdir -p "$(dirname "$ASKING")"
-printf '%s 0\n%s\n' "$(($(date +%s) - 200))" "$PROMPT" > "$ASKING"
+# The fake's whole menu, without its cursor.
+MENU="Accessing workspace: /tmp/x No, exit Yes, I trust this folder enter to confirm · esc to cancel"
+printf '%s 0\n%s\n%s\n' "$(($(date +%s) - 200))" "$PROMPT" "$MENU" > "$ASKING"
 "$BIN" watch > "$HOME/watch.out" 2>&1 &
 WATCH=$!
 TOLD="has been stopped at a prompt for 2 minutes"
@@ -158,6 +186,32 @@ kill "$WATCH"; wait "$WATCH" 2>/dev/null || true; WATCH=""
 check "told once" "$(count "$TOLD" "$HOME/fake-entered")" 1
 check "the notice names the session" "$(has "$ASKER" "$(grep -F "$TOLD" "$HOME/fake-entered" || true)")" yes
 check "recorded as told" "$(head -1 "$ASKING" | cut -d' ' -f2)" 1
+echo "--- a refused prompt stays in the board's input ---"
+"$BIN" project create bare > /dev/null
+"$BIN" project repo "$REPO" --project default > /dev/null
+echo '{"mode":"kanban","phase":"plan"}' > "$HOME/.orchestra/view.json"
+board() { tmux capture-pane -p -t =board:; }
+board_shows() { board 2>/dev/null | grep -qF -- "$1"; }
+board_types() { tmux send-keys -t =board: -l "$1"; sleep 0.5; tmux send-keys -t =board: Enter; sleep 0.5; }
+tasks_are() { [ "$(sql "select count(*) from tasks where project = '$1'")" = "$2" ]; }
+tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
+until_true 20 board_shows "Tell an orchestrator" || true
+board_types "/task first job"
+board_types "/task second job"
+touch "$HOME/go-first"
+until_true 10 board_shows "❯ /task first job" || true
+check "refused: back in the input" "$(board_shows "❯ /task first job" && echo yes || board)" yes
+touch "$HOME/go-second"
+until_true 15 tasks_are web 3 || true
+sleep 1
+check "refused, then another task starts: started" "$(tasks_are web 3 && echo yes || board)" yes
+check "refused, then another task starts: still in the input" "$(board_shows "❯ /task first job" && echo yes || board)" yes
+tmux send-keys -t =board: Escape; sleep 1
+board_types "/task plan third job"
+until_true 15 tasks_are default 2 || true
+sleep 1
+check "started from the input: cleared" "$(tasks_are default 2 && ! board_shows "/task plan third job" && echo yes || board)" yes
+tmux kill-session -t =board
 [ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
 
 echo "repo_and_prompt: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

@@ -435,23 +435,27 @@ const ASK_NOTICE_SECS: u64 = 120;
 struct Asking {
     since: u64,
     told: bool,
+    /// Its name (`app::prompt_name`), which two prompts can share.
     prompt: String,
+    /// All it says (`app::menu_text`): another text is another prompt.
+    text: String,
 }
 
 /// The record to keep, and whether to tell the project's orchestrator now.
 /// A new prompt starts a new clock.
-fn asking_next(old: Option<Asking>, prompt: &str, now: u64) -> (Asking, bool) {
-    let mut a = old.filter(|a| a.prompt == prompt).unwrap_or(Asking {
+fn asking_next(old: Option<Asking>, prompt: &str, text: &str, now: u64) -> (Asking, bool) {
+    let mut a = old.filter(|a| a.text == text).unwrap_or(Asking {
         since: now,
         told: false,
         prompt: prompt.to_string(),
+        text: text.to_string(),
     });
     let tell = !a.told && now.saturating_sub(a.since) >= ASK_NOTICE_SECS;
     a.told |= tell;
     (a, tell)
 }
 
-/// Read a record: `<since> <0|1>`, then the prompt on the second line.
+/// Read a record: `<since> <0|1>`, the prompt's name, and its text, a line each.
 fn read_asking(path: &Path) -> Option<Asking> {
     let text = std::fs::read_to_string(path).ok()?;
     let mut lines = text.lines();
@@ -464,6 +468,7 @@ fn read_asking(path: &Path) -> Option<Asking> {
             _ => return None,
         },
         prompt: lines.next()?.to_string(),
+        text: lines.next()?.to_string(),
     })
 }
 
@@ -473,7 +478,13 @@ fn write_asking(path: &Path, a: &Asking) -> std::io::Result<()> {
     }
     std::fs::write(
         path,
-        format!("{} {}\n{}\n", a.since, u8::from(a.told), a.prompt),
+        format!(
+            "{} {}\n{}\n{}\n",
+            a.since,
+            u8::from(a.told),
+            a.prompt,
+            a.text
+        ),
     )
 }
 
@@ -493,8 +504,8 @@ fn stuck_prompts(db: &Db, phases: &crate::phases::Phases, now: u64) {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            let prompt = crate::app::pane_prompt(&s.name);
-            let (mut record, tell) = asking_next(read_asking(&path), &prompt, now);
+            let (prompt, menu) = crate::app::pane_prompt_and_text(&s.name);
+            let (mut record, tell) = asking_next(read_asking(&path), &prompt, &menu, now);
             let lead_s = if tell {
                 lead::session(db, &t.project)
             } else {
@@ -663,6 +674,10 @@ mod tests {
             since,
             told,
             prompt: prompt.into(),
+            text: format!("{prompt} 1. Yes"),
+        };
+        let asking_next = |old, prompt: &str, now| {
+            super::asking_next(old, prompt, &format!("{prompt} 1. Yes"), now)
         };
         let (a, tell) = asking_next(None, "Trust?", t);
         assert_eq!((&a, tell), (&asking(t, false, "Trust?"), false));
@@ -677,6 +692,19 @@ mod tests {
     }
 
     #[test]
+    fn two_prompts_with_one_name_are_told_apart() {
+        let t = 1_000_000;
+        let name = "Bash command: cat <<EOF";
+        let (a, _) = asking_next(None, name, "Bash command cat <<EOF one", t);
+        let (a, tell) = asking_next(Some(a), name, "Bash command cat <<EOF one", t + 120);
+        assert!(tell && a.told);
+        let (a, tell) = asking_next(Some(a), name, "Bash command cat <<EOF two", t + 125);
+        assert_eq!((a.since, a.told, tell), (t + 125, false, false));
+        let (_, tell) = asking_next(Some(a), name, "Bash command cat <<EOF two", t + 245);
+        assert!(tell);
+    }
+
+    #[test]
     fn asking_record_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("task/asking-x");
@@ -684,10 +712,18 @@ mod tests {
             since: 1_000_000,
             told: true,
             prompt: "Trust this folder? /root".into(),
+            text: "Trust this folder? /root No, exit".into(),
         };
         write_asking(&path, &a).unwrap();
         assert_eq!(read_asking(&path), Some(a));
-        for bad in ["", "x 0\np\n", "5\np\n", "5 2\np\n", "5 1\n"] {
+        for bad in [
+            "",
+            "x 0\np\nt\n",
+            "5\np\nt\n",
+            "5 2\np\nt\n",
+            "5 1\n",
+            "5 1\np\n",
+        ] {
             std::fs::write(&path, bad).unwrap();
             assert_eq!(read_asking(&path), None, "{bad:?}");
         }
