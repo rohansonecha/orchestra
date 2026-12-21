@@ -28,8 +28,17 @@ pub(crate) fn ui(f: &mut ratatui::Frame, app: &mut App) {
     }
 
     // Drag-to-copy highlight on top of everything (selection.rs).
+    // While dragging, the pane shows the frame of the press; after release,
+    // live content, highlighted only while it is still what was copied.
     if let Some(sel) = &app.selection {
-        crate::selection::highlight(f.buffer_mut(), sel);
+        let buf = f.buffer_mut();
+        if !sel.released {
+            crate::selection::draw_frozen(buf, sel);
+        } else if !crate::selection::still_matches(buf, sel) {
+            app.selection = None;
+            return;
+        }
+        crate::selection::highlight(buf, sel);
     }
 }
 
@@ -79,7 +88,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("/phase", "add, rename, move, set or delete a phase"),
                     ("tab", "switch to Sessions list"),
                     ("ctrl+c", "quit"),
-                    ("drag", "highlight text; on release copy it to the clipboard (OSC 52); click or a key clears"),
+                    ("drag", "copy text to the clipboard"),
                 ]
             } else {
                 &[
@@ -104,7 +113,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("tab", "complete / Kanban view"),
                     ("esc", "clear the prompt"),
                     ("ctrl+c", "quit"),
-                    ("drag", "highlight text; on release copy it to the clipboard (OSC 52); click or a key clears"),
+                    ("drag", "copy text to the clipboard"),
                 ]
             };
             Some(agent_view::Overlay::Help(

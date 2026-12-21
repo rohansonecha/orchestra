@@ -253,17 +253,21 @@ fn track_selection(app: &mut App, mouse: &MouseEvent) {
             if board && on_divider(&app.kanban_layout, col, row) {
                 return;
             }
-            let screen = app
-                .frames
-                .last_buffer()
-                .map(|b| b.area)
-                .unwrap_or(Rect::new(0, 0, u16::MAX, u16::MAX));
+            let screen =
+                app.frames
+                    .current()
+                    .map(|b| b.area)
+                    .unwrap_or(Rect::new(0, 0, u16::MAX, u16::MAX));
             let region = if board {
                 crate::selection::region_at(&app.kanban_layout, col, row, screen)
             } else {
                 screen
             };
-            app.selection = Some(crate::selection::Selection::new(col, row, region));
+            let mut sel = crate::selection::Selection::new(col, row, region);
+            // The press may redraw the screen (a click opens the panel or
+            // scrolls a column): the drag selects in the frame pressed on.
+            sel.frozen = app.frames.current().map(crate::selection::freeze);
+            app.selection = Some(sel);
         }
         MouseEventKind::Drag(MouseButton::Left) => {
             if let Some(s) = app.selection.as_mut().filter(|s| !s.released) {
@@ -279,9 +283,9 @@ fn track_selection(app: &mut App, mouse: &MouseEvent) {
                 return;
             }
             s.released = true;
-            if let Some(buf) = app.frames.last_buffer() {
+            if let Some(buf) = s.frozen.as_ref().or(app.frames.current()) {
                 let text = crate::selection::selected_text(buf, s);
-                if !text.is_empty() {
+                if !text.trim().is_empty() {
                     app.clipboard_out = Some(text);
                 }
             }

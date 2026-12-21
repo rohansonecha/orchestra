@@ -6,7 +6,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
-BIN="${BIN:-$DIR/../tui/target/release/orchestra}"
+export BIN="${BIN:-$DIR/../tui/target/release/orchestra}"
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 tmux new-session -d -s board -x 120 -y 40 \
     "HOME=$HOME ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET=$ORCHESTRA_TMUX_SOCKET $BIN"
@@ -33,4 +33,7 @@ got="$(tmux show-buffer 2>/dev/null || true)"
 tmux delete-buffer 2>/dev/null || true
 sgr 0 "$col" M; sgr 32 $((col + 1)) M; sgr 0 $((col + 1)) m; sleep 0.5
 [ -z "$(tmux show-buffer 2>/dev/null || true)" ] || { echo "FAIL: a tiny drag copied"; exit 1; }
+tmux kill-session -t board
+# Drags on the board itself, over card titles that wrap.
+python3 "$DIR/board_copy.py"
 echo "PASS board_copy"

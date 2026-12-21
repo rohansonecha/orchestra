@@ -8219,9 +8219,17 @@ mod tests {
 
     /// Draw the whole TUI and return each row of the screen as text.
     fn draw_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        rows_of(&draw_buffer(app, w, h))
+    }
+
+    fn draw_buffer(app: &mut App, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| crate::render::ui(f, app)).unwrap();
-        let buf = term.backend().buffer().clone();
+        term.backend().buffer().clone()
+    }
+
+    fn rows_of(buf: &ratatui::buffer::Buffer) -> Vec<String> {
+        let (w, h) = (buf.area.width, buf.area.height);
         (0..h)
             .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
             .collect()
@@ -8391,6 +8399,99 @@ mod tests {
         let mut app = drag_app();
         drag(&mut app, (2, 2), (60, 2));
         assert_eq!(app.clipboard_out.as_deref(), Some("first card title"));
+    }
+
+    #[test]
+    fn drag_over_two_rows_stays_in_its_column() {
+        use ratatui::layout::Rect;
+        let mut app = drag_app();
+        let buf = ratatui::buffer::Buffer::with_lines([
+            "Card1     │Card2     │Card3     ",
+            "   alpha1 │   alpha2 │   alpha3 ",
+        ]);
+        app.frames.record(&buf, 0, String::new(), String::new());
+        app.kanban_layout.columns = vec![
+            Rect::new(0, 0, 10, 2),
+            Rect::new(11, 0, 10, 2),
+            Rect::new(22, 0, 10, 2),
+        ];
+        drag(&mut app, (11, 0), (19, 1));
+        assert_eq!(app.clipboard_out.as_deref(), Some("Card2\n   alpha2"));
+    }
+
+    #[test]
+    fn drag_over_blank_rows_copies_nothing() {
+        let mut app = drag_app();
+        drag(&mut app, (2, 5), (20, 6));
+        assert_eq!(app.clipboard_out, None);
+    }
+
+    /// Draw the app and record the frame, as the main loop does.
+    fn draw_frame(app: &mut App) -> ratatui::buffer::Buffer {
+        let buf = draw_buffer(app, 180, 45);
+        app.frames.record(&buf, 0, String::new(), String::new());
+        buf
+    }
+
+    #[test]
+    fn drag_on_a_card_that_reopens_the_panel_copies_the_card() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _) = board_app();
+        app.mode = ViewMode::Kanban;
+        app.rhs_hidden = true;
+        // In the second column, which moves when the panel opens.
+        app.kanban_phase = "plan".into();
+        let before = draw_frame(&mut app);
+        assert_eq!(app.kanban_layout.rhs_area.width, 0);
+        assert!(app.kanban_layout.columns.len() > 1);
+        let (x, y) = find_text(&rows_of(&before), "Prompt for b").unwrap();
+        let end = x + 11;
+        crate::keys::handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), x, y),
+        );
+        draw_frame(&mut app);
+        assert!(
+            app.kanban_layout.rhs_area.width > 0,
+            "the press opens the panel"
+        );
+        crate::keys::handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Drag(MouseButton::Left), end, y),
+        );
+        let dragging = draw_frame(&mut app);
+        // Still where it was pressed (the panel's header shows it too).
+        let shown: String = (x..=end).map(|x| dragging[(x, y)].symbol()).collect();
+        assert_eq!(shown, "Prompt for b");
+        assert!(dragging[(x, y)]
+            .modifier
+            .contains(ratatui::style::Modifier::REVERSED));
+        crate::keys::handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Up(MouseButton::Left), end, y),
+        );
+        assert_eq!(app.clipboard_out.as_deref(), Some("Prompt for b"));
+    }
+
+    #[test]
+    fn drag_copies_the_text_pressed_on_when_the_screen_changes() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut app = drag_app();
+        crate::keys::handle_mouse(
+            &mut app,
+            mouse(MouseEventKind::Down(MouseButton::Left), 2, 2),
+        );
+        record_row(&mut app, 2, "  another card");
+        for kind in [
+            MouseEventKind::Drag(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            crate::keys::handle_mouse(&mut app, mouse(kind, 17, 2));
+        }
+        assert_eq!(app.clipboard_out.as_deref(), Some("first card title"));
+        // After release the live screen shows something else: no highlight.
+        draw_frame(&mut app);
+        assert_eq!(app.selection, None);
     }
 
     #[test]

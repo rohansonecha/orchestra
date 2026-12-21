@@ -24,6 +24,8 @@ pub(crate) struct Selection {
     pub(crate) region: Rect,
     /// The button was released and the text copied.
     pub(crate) released: bool,
+    /// The frame on screen at the press: what the drag shows and copies.
+    pub(crate) frozen: Option<Buffer>,
 }
 
 impl Selection {
@@ -34,6 +36,7 @@ impl Selection {
             head: at,
             region,
             released: false,
+            frozen: None,
         }
     }
 
@@ -80,13 +83,68 @@ fn clamp(region: Rect, col: u16, row: u16) -> (u16, u16) {
 }
 
 /// The pane a drag starting at (col, row) selects in, on the board:
-/// document text, conversation, rest of the side panel, board, else
-/// the whole `screen`.
+/// document text, conversation, rest of the side panel, one Kanban
+/// column, rest of the board, else the whole `screen`.
 pub(crate) fn region_at(lay: &KanbanLayout, col: u16, row: u16, screen: Rect) -> Rect {
-    [lay.doc_area, lay.convo_area, lay.rhs_area, lay.board_area]
+    [lay.doc_area, lay.convo_area, lay.rhs_area]
         .into_iter()
+        .chain(lay.columns.iter().copied())
+        .chain([lay.board_area])
         .find(|r| r.width > 0 && r.height > 0 && r.contains(Position::new(col, row)))
         .unwrap_or(screen)
+}
+
+/// `first`, or the cell before it when that one holds a wide character
+/// whose right half is `first`.
+fn first_cell(buf: &Buffer, y: u16, first: u16, region_x: u16) -> u16 {
+    if first > region_x
+        && buf
+            .cell(Position::new(first - 1, y))
+            .is_some_and(|c| c.symbol().width() == 2)
+    {
+        first - 1
+    } else {
+        first
+    }
+}
+
+/// A copy of `buf` to select in, without REVERSED: an earlier highlight
+/// may still be drawn there.
+pub(crate) fn freeze(buf: &Buffer) -> Buffer {
+    let mut out = buf.clone();
+    for cell in &mut out.content {
+        cell.modifier.remove(Modifier::REVERSED);
+    }
+    out
+}
+
+/// Put the frozen frame's cells back over the selection's pane. A drag
+/// that is still a click shows live content.
+pub(crate) fn draw_frozen(buf: &mut Buffer, sel: &Selection) {
+    let Some(frozen) = sel.frozen.as_ref().filter(|_| !sel.is_click()) else {
+        return;
+    };
+    for at in sel
+        .region
+        .intersection(buf.area)
+        .intersection(frozen.area)
+        .positions()
+    {
+        buf[at] = frozen[at].clone();
+    }
+}
+
+/// Whether the selected cells of `live` still show the frozen text.
+pub(crate) fn still_matches(live: &Buffer, sel: &Selection) -> bool {
+    let Some(frozen) = &sel.frozen else {
+        return true;
+    };
+    sel.rows(frozen.area).into_iter().all(|(y, first, last)| {
+        (first_cell(frozen, y, first, sel.region.x)..=last).all(|x| {
+            let at = Position::new(x, y);
+            live.cell(at).map(|c| c.symbol()) == frozen.cell(at).map(|c| c.symbol())
+        })
+    })
 }
 
 /// The selected text of `buf`: each row's cells, trailing spaces
@@ -95,6 +153,7 @@ pub(crate) fn region_at(lay: &KanbanLayout, col: u16, row: u16, screen: Rect) ->
 pub(crate) fn selected_text(buf: &Buffer, sel: &Selection) -> String {
     let mut lines = Vec::new();
     for (y, first, last) in sel.rows(buf.area) {
+        let first = first_cell(buf, y, first, sel.region.x);
         let mut line = String::new();
         let mut skip = 0;
         for x in first..=last {
@@ -120,7 +179,7 @@ pub(crate) fn highlight(buf: &mut Buffer, sel: &Selection) {
         return;
     }
     for (y, first, last) in sel.rows(buf.area) {
-        for x in first..=last {
+        for x in first_cell(buf, y, first, sel.region.x)..=last {
             if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
                 cell.modifier.toggle(Modifier::REVERSED);
             }
@@ -250,6 +309,56 @@ mod tests {
     }
 
     #[test]
+    fn right_half_of_a_wide_character_selects_all_of_it() {
+        assert_eq!(drag_text(&["日本 ok"], (1, 0), (6, 0)), "日本 ok");
+        // The same for a backwards drag that ends there.
+        assert_eq!(drag_text(&["日本 ok"], (6, 0), (1, 0)), "日本 ok");
+        let mut buf = Buffer::with_lines(["日本 ok"]);
+        let mut sel = Selection::new(1, 0, buf.area);
+        sel.drag_to(6, 0);
+        highlight(&mut buf, &sel);
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        // A character that starts outside the pane stays out.
+        let mut sel = Selection::new(1, 0, Rect::new(1, 0, 6, 1));
+        sel.drag_to(6, 0);
+        assert_eq!(selected_text(&buf, &sel), " 本 ok");
+    }
+
+    #[test]
+    fn still_matches_compares_only_the_selected_cells() {
+        let pressed = Buffer::with_lines(["abcdef", "ghijkl"]);
+        let mut sel = Selection::new(2, 0, pressed.area);
+        sel.drag_to(4, 0);
+        assert!(still_matches(&pressed, &sel), "nothing frozen");
+        sel.frozen = Some(freeze(&pressed));
+        assert!(still_matches(
+            &Buffer::with_lines(["XbcdeX", "XXXXXX"]),
+            &sel
+        ));
+        assert!(!still_matches(
+            &Buffer::with_lines(["abcXef", "ghijkl"]),
+            &sel
+        ));
+        assert!(!still_matches(&Buffer::with_lines(["abc"]), &sel));
+    }
+
+    #[test]
+    fn frozen_frame_drops_the_old_highlight_and_stays_in_its_pane() {
+        let mut old = Buffer::with_lines(["abcdef"]);
+        let mut sel = Selection::new(0, 0, old.area);
+        sel.drag_to(5, 0);
+        highlight(&mut old, &sel);
+        let mut sel = Selection::new(0, 0, Rect::new(0, 0, 3, 1));
+        sel.frozen = Some(freeze(&old));
+        let mut live = Buffer::with_lines(["uvwxyz"]);
+        draw_frozen(&mut live, &sel);
+        assert_eq!(live, Buffer::with_lines(["uvwxyz"]), "still a click");
+        sel.drag_to(2, 0);
+        draw_frozen(&mut live, &sel);
+        assert_eq!(live, Buffer::with_lines(["abcxyz"]));
+    }
+
+    #[test]
     fn tiny_drag_is_a_click() {
         let mut sel = Selection::new(5, 3, Rect::new(0, 0, 80, 24));
         sel.drag_to(6, 3);
@@ -285,13 +394,17 @@ mod tests {
     fn region_at_prefers_the_innermost_pane() {
         let lay = KanbanLayout {
             board_area: Rect::new(0, 0, 40, 20),
+            columns: vec![Rect::new(0, 0, 19, 20), Rect::new(20, 0, 20, 20)],
             rhs_area: Rect::new(41, 0, 39, 20),
             convo_area: Rect::new(42, 2, 37, 10),
             doc_area: Rect::default(),
             ..Default::default()
         };
         let screen = Rect::new(0, 0, 80, 24);
-        assert_eq!(region_at(&lay, 10, 5, screen), lay.board_area);
+        assert_eq!(region_at(&lay, 10, 5, screen), lay.columns[0]);
+        assert_eq!(region_at(&lay, 20, 5, screen), lay.columns[1]);
+        // The line between two columns.
+        assert_eq!(region_at(&lay, 19, 5, screen), lay.board_area);
         assert_eq!(region_at(&lay, 50, 4, screen), lay.convo_area);
         assert_eq!(region_at(&lay, 50, 15, screen), lay.rhs_area);
         assert_eq!(region_at(&lay, 10, 22, screen), screen);
