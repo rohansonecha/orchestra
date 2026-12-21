@@ -34,6 +34,8 @@
   List what you created and what you removed in your report.
 - Report only through the status line (line 1) of review.md:
   - finished a round: `> status: ready; waiting_for: orchestrator; round: <n>`
+  - cannot review (e.g. no PR, or no access to it): `> status: blocked; waiting_for: orchestrator; round: <n>`,
+    with the reason under "Overview"
 - Record feedback whenever the work fell short for Rohan in any way: a
   correction, a question caused by something unclear in a document or your
   reply, a repeated request, a rejected option, frustration, or anything he had

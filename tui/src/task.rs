@@ -483,7 +483,7 @@ pub fn worker_note(role: Role) -> &'static str {
 /// A worker's first prompt: its role note, then where its brief is.
 pub fn worker_prompt(role: Role, title: &str, task_id: &str, brief: &Path) -> String {
     format!(
-        "{}\n---\n\nYou are the {} of the orchestra task \"{title}\" (task id {task_id}).\nYour brief: {}\nTask documents: {}\nRead your brief in full before you start; it is your only context.\n",
+        "{}\n---\n\nYou are the {} of the orchestra task \"{title}\" (task id {task_id}).\nYour brief: {}\nTask documents: {}\nRead your brief in full before you start. You do not see the orchestrator's conversation.\n",
         worker_note(role),
         role.as_str(),
         brief.display(),
@@ -1829,6 +1829,7 @@ mod tests {
         assert!(p.starts_with(worker_note(Role::Implementer).lines().next().unwrap()));
         assert!(p.contains("You are the implementer of the orchestra task \"T\""));
         assert!(p.contains("/x/impl-plan.md"));
+        assert!(!p.contains("only context"), "{p}");
     }
 
     #[test]
