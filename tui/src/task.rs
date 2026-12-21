@@ -685,14 +685,15 @@ fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
 
 /// The start of `prompt` for the status: its first line, up to 100
 /// characters, and where to read the rest if anything is left out.
-fn goal_line(prompt: &str) -> Option<String> {
+fn goal_line(prompt: &str, task_id: &str) -> Option<String> {
     let prompt = prompt.trim();
     let first = prompt.lines().next().filter(|l| !l.is_empty())?.trim_end();
     let shown: String = first.chars().take(100).collect();
     Some(if shown.len() == prompt.len() {
         shown
     } else {
-        format!("{shown} [… cut; in full: orchestra task goal]")
+        let short = &task_id[..task_id.len().min(8)];
+        format!("{shown} [… cut; in full: orchestra task goal --task {short}]")
     })
 }
 
@@ -711,7 +712,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
         task.kind.label(),
         phases.label(phases.column_of(&task.phase))
     ));
-    if let Some(goal) = orch.as_ref().and_then(|s| goal_line(&s.prompt)) {
+    if let Some(goal) = orch.as_ref().and_then(|s| goal_line(&s.prompt, &task.id)) {
         out.push_str(&format!("Goal: {goal}\n"));
     }
     let mode = db.task_mode(&task.id);
@@ -1949,11 +1950,12 @@ mod tests {
 
     #[test]
     fn goal_line_says_when_it_is_cut() {
-        assert_eq!(goal_line("\n fix it \n"), Some("fix it".into()));
-        assert_eq!(goal_line(" \n"), None);
-        let marker = "[… cut; in full: orchestra task goal]";
-        assert_eq!(goal_line("a\nb"), Some(format!("a {marker}")));
-        let long = goal_line(&"é".repeat(101)).unwrap();
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        assert_eq!(goal_line("\n fix it \n", id), Some("fix it".into()));
+        assert_eq!(goal_line(" \n", id), None);
+        let marker = "[… cut; in full: orchestra task goal --task aaaaaaaa]";
+        assert_eq!(goal_line("a\nb", id), Some(format!("a {marker}")));
+        let long = goal_line(&"é".repeat(101), id).unwrap();
         assert_eq!(long, format!("{} {marker}", "é".repeat(100)));
     }
 

@@ -5,7 +5,8 @@
 // A status line that waits on a role reaches that role's session (resumed
 // when stopped). A session that starts a turn after the notice has it
 // (acked); one that stays idle gets one reminder after 10 minutes, and is
-// then marked stuck. db doc_waits holds one row per (task, document).
+// then marked stuck (the orchestrator is told, once, when that is a worker).
+// db doc_waits holds one row per (task, document).
 
 use std::path::Path;
 
