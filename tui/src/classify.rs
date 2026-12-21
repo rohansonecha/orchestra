@@ -464,16 +464,34 @@ fn answers_schema(payload: &Value) -> Value {
     object(root)
 }
 
+/// Why the run behind a `claude -p --output-format json` result failed; None
+/// when the result reports no error.
+fn run_error(v: &Value) -> Option<String> {
+    if v.get("is_error").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let why = v
+        .get("result")
+        .and_then(Value::as_str)
+        .unwrap_or("no reason given");
+    Some(format!("Haiku run failed: {why}"))
+}
+
+/// The error of a run that ended with `status`: the reason in its output
+/// `raw`, else the exit code.
+fn exit_error(raw: &str, status: std::process::ExitStatus) -> String {
+    serde_json::from_str(raw)
+        .ok()
+        .and_then(|v| run_error(&v))
+        .unwrap_or_else(|| format!("Haiku exited with {status}"))
+}
+
 /// The `structured_output` of a `claude -p --output-format json` result.
 /// It is missing when the run ended without a valid answer (e.g. a refusal).
 fn structured_output(raw: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(raw).map_err(|e| format!("bad JSON from claude: {e}"))?;
-    if v.get("is_error").and_then(Value::as_bool) == Some(true) {
-        let why = v
-            .get("result")
-            .and_then(Value::as_str)
-            .unwrap_or("no reason given");
-        return Err(format!("Haiku run failed: {why}"));
+    if let Some(why) = run_error(&v) {
+        return Err(why);
     }
     v.get("structured_output")
         .filter(|o| o.is_object())
@@ -524,10 +542,11 @@ fn ask_haiku(payload: &Value) -> Result<String, String> {
             return Err(format!("Haiku timed out after {HAIKU_TIMEOUT_SECS}s"));
         }
     };
+    let raw = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
-        return Err(format!("Haiku exited with {}", out.status));
+        return Err(exit_error(&raw, out.status));
     }
-    structured_output(&String::from_utf8_lossy(&out.stdout))
+    structured_output(&raw)
 }
 
 fn log(line: &str) {
@@ -891,6 +910,20 @@ mod tests {
         assert!(structured_output(r#"{"is_error": false, "result": "no"}"#).is_err());
         assert!(structured_output(r#"{"is_error": true, "structured_output": {}}"#).is_err());
         assert!(structured_output("nope").is_err());
+    }
+
+    #[test]
+    fn failed_run_gives_its_reason() {
+        use std::os::unix::process::ExitStatusExt;
+        let failed = std::process::ExitStatus::from_raw(1 << 8);
+        assert_eq!(
+            exit_error(r#"{"is_error": true, "result": "no such model"}"#, failed),
+            "Haiku run failed: no such model"
+        );
+        assert_eq!(
+            exit_error("nope", failed),
+            "Haiku exited with exit status: 1"
+        );
     }
 
     #[test]
