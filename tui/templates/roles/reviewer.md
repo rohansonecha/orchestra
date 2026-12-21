@@ -1,7 +1,7 @@
 # You are the reviewer of this Kanban task
 
 - You are read-only: do not edit code, commit or push.
-- Read only the task's original goal (`orchestra task status`), plan.md, and
+- Read only the task's original goal (`orchestra task goal`), plan.md, and
   the PR diff (`gh pr diff`). Do not read any conversation transcript.
 - Write your findings into review.md, the brief named in this message,
   following its template: issues R1, R2, … sorted by severity, each with where

@@ -655,6 +655,19 @@ fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
         .and_then(|id| spawn::find_session(&id))
 }
 
+/// The start of `prompt` for the status: its first line, up to 100
+/// characters, and where to read the rest if anything is left out.
+fn goal_line(prompt: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    let first = prompt.lines().next().filter(|l| !l.is_empty())?.trim_end();
+    let shown: String = first.chars().take(100).collect();
+    Some(if shown.len() == prompt.len() {
+        shown
+    } else {
+        format!("{shown} [… cut; in full: orchestra task goal]")
+    })
+}
+
 /// `orchestra task status`: phase, documents, sessions, approvals, phases.
 pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     let orch = orchestrator_session(db, &task.id);
@@ -670,17 +683,8 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
         task.kind.label(),
         phases.label(phases.column_of(&task.phase))
     ));
-    if let Some(goal) = orch.as_ref().and_then(|s| {
-        s.prompt
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_string)
-    }) {
-        out.push_str(&format!(
-            "Goal: {}\n",
-            goal.chars().take(100).collect::<String>()
-        ));
+    if let Some(goal) = orch.as_ref().and_then(|s| goal_line(&s.prompt)) {
+        out.push_str(&format!("Goal: {goal}\n"));
     }
     let mode = db.task_mode(&task.id);
     match mode.mode {
@@ -821,6 +825,7 @@ usage: orchestra task <command> [--task <id>]
 Drive the Kanban task this session belongs to (or --task).
 
   status                              phase, sessions and roles, documents, approvals
+  goal                                the task's original prompt, in full
   list                                every task, one line each
   move <phase> [--said <text>]        a phase key, label or alias (orchestra phase list);
                                       when Rohan asked for the move, --said quotes him and
@@ -850,6 +855,8 @@ Drive the Kanban task this session belongs to (or --task).
 #[derive(Debug)]
 pub enum Cmd {
     Status,
+    /// Print the prompt the task was created with.
+    Goal,
     List,
     /// Phase key, and Rohan's words when the project orchestrator moves the card.
     Move {
@@ -946,6 +953,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
     let cmd = match w.as_slice() {
         [] => return Err(USAGE.into()),
         ["status"] => Cmd::Status,
+        ["goal"] => Cmd::Goal,
         ["list"] => Cmd::List,
         ["move", p] => Cmd::Move {
             to: find(p)?,
@@ -1167,6 +1175,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let who = caller(&db, &task.id);
     match cmd {
         Cmd::Status => print!("{}", status_text(&db, &task)),
+        Cmd::Goal => {
+            let orch = orchestrator_session(&db, &task.id)
+                .ok_or("this task's orchestrator session was deleted, and its prompt with it")?;
+            println!("{}", orch.prompt.trim());
+        }
         Cmd::Move { to, said } => {
             let m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
             println!(
@@ -1873,6 +1886,16 @@ mod tests {
         std::fs::write(&empty, "").unwrap();
         let e = start_worker(&mut db, &id, Role::Implementer, &empty, None, false).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
+    }
+
+    #[test]
+    fn goal_line_says_when_it_is_cut() {
+        assert_eq!(goal_line("\n fix it \n"), Some("fix it".into()));
+        assert_eq!(goal_line(" \n"), None);
+        let marker = "[… cut; in full: orchestra task goal]";
+        assert_eq!(goal_line("a\nb"), Some(format!("a {marker}")));
+        let long = goal_line(&"é".repeat(101)).unwrap();
+        assert_eq!(long, format!("{} {marker}", "é".repeat(100)));
     }
 
     #[test]
