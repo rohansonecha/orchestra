@@ -738,6 +738,16 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                     s.name,
                     session_state(&s)
                 ));
+                if s.backend == session::Backend::Claude {
+                    if let Some(u) = crate::switch::native_transcript(&s)
+                        .and_then(|p| crate::history::claude_usage(&p).ok())
+                    {
+                        out.push_str(&format!(
+                            "                {} requests · tokens: {} input, {} cache write, {} cache read, {} output\n",
+                            u.requests, u.input, u.cache_write, u.cache_read, u.output
+                        ));
+                    }
+                }
             }
             None => out.push_str(&format!("  {:<14}{id}  deleted\n", role.as_str())),
         }
