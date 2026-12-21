@@ -123,6 +123,11 @@ impl FrameRing {
         self.last.as_ref()
     }
 
+    /// The last frame drawn, as the terminal shows it (not masked).
+    pub(crate) fn last_buffer(&self) -> Option<&Buffer> {
+        self.last.as_ref()
+    }
+
     /// The recorded frames, oldest first.
     pub(crate) fn frames(&self) -> impl Iterator<Item = &FrameRecord> {
         self.frames.iter()

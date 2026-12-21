@@ -8,9 +8,11 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, Clear, ClearType, EnterAlternateScreen,
 };
+use ratatui::layout::Rect;
 
 use crate::app::*;
 use crate::commands;
+use crate::kanban_view::KanbanLayout;
 use crate::line_edit;
 use crate::message::paste_token;
 use crate::session::{self, SessionState};
@@ -230,8 +232,72 @@ fn inside(r: ratatui::layout::Rect, col: u16, row: u16) -> bool {
     col >= r.x && col < r.right() && row >= r.y && row < r.bottom()
 }
 
+/// Whether (col, row) grabs the Kanban divider (drag to resize).
+fn on_divider(lay: &KanbanLayout, col: u16, row: u16) -> bool {
+    lay.divider_x.is_some_and(|dx| {
+        (col as i32 - dx as i32).abs() <= 1
+            && row >= lay.board_area.y
+            && row < lay.board_area.bottom()
+    })
+}
+
+/// Drag-to-copy (selection.rs). Runs before the click handling and never
+/// consumes the event: a press still clicks, a drag that barely moved
+/// stays a click, a real drag highlights and on release copies.
+fn track_selection(app: &mut App, mouse: &MouseEvent) {
+    let (col, row) = (mouse.column, mouse.row);
+    let board = app.mode == ViewMode::Kanban && app.overlay.is_none();
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            app.selection = None;
+            if board && on_divider(&app.kanban_layout, col, row) {
+                return;
+            }
+            let screen = app
+                .frames
+                .last_buffer()
+                .map(|b| b.area)
+                .unwrap_or(Rect::new(0, 0, u16::MAX, u16::MAX));
+            let region = if board {
+                crate::selection::region_at(&app.kanban_layout, col, row, screen)
+            } else {
+                screen
+            };
+            app.selection = Some(crate::selection::Selection::new(col, row, region));
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            if let Some(s) = app.selection.as_mut().filter(|s| !s.released) {
+                s.drag_to(col, row);
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            let Some(s) = app.selection.as_mut().filter(|s| !s.released) else {
+                return;
+            };
+            if s.is_click() {
+                app.selection = None;
+                return;
+            }
+            s.released = true;
+            if let Some(buf) = app.frames.last_buffer() {
+                let text = crate::selection::selected_text(buf, s);
+                if !text.is_empty() {
+                    app.clipboard_out = Some(text);
+                }
+            }
+        }
+        MouseEventKind::Down(_)
+        | MouseEventKind::ScrollUp
+        | MouseEventKind::ScrollDown
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight => app.selection = None,
+        _ => {}
+    }
+}
+
 /// Mouse handling (Kanban divider drag-to-resize, card/tab click, RHS focus & scroll).
 pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
+    track_selection(app, &mouse);
     if app.mode != ViewMode::Kanban || app.overlay.is_some() {
         app.dragging_divider = false;
         return;
@@ -304,14 +370,9 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
 
     match mouse.kind {
         MouseEventKind::Down(MouseButton::Left) => {
-            if let Some(dx) = lay.divider_x {
-                if (col as i32 - dx as i32).abs() <= 1
-                    && row >= lay.board_area.y
-                    && row < lay.board_area.bottom()
-                {
-                    app.dragging_divider = true;
-                    return;
-                }
+            if on_divider(&lay, col, row) {
+                app.dragging_divider = true;
+                return;
             }
             if lay
                 .hidden_chip

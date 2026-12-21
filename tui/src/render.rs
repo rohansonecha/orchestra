@@ -26,6 +26,11 @@ pub(crate) fn ui(f: &mut ratatui::Frame, app: &mut App) {
         ViewMode::Agent => ui_agent(f, app, area),
         ViewMode::Kanban => ui_kanban(f, app, area),
     }
+
+    // Drag-to-copy highlight on top of everything (selection.rs).
+    if let Some(sel) = &app.selection {
+        crate::selection::highlight(f.buffer_mut(), sel);
+    }
 }
 
 /// "3m" / "5h" / "2d" since a unix timestamp.
@@ -74,6 +79,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("/phase", "add, rename, move, set or delete a phase"),
                     ("tab", "switch to Sessions list"),
                     ("ctrl+c", "quit"),
+                    ("drag", "highlight text; on release copy it to the clipboard (OSC 52); click or a key clears"),
                 ]
             } else {
                 &[
@@ -98,6 +104,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("tab", "complete / Kanban view"),
                     ("esc", "clear the prompt"),
                     ("ctrl+c", "quit"),
+                    ("drag", "highlight text; on release copy it to the clipboard (OSC 52); click or a key clears"),
                 ]
             };
             Some(agent_view::Overlay::Help(
