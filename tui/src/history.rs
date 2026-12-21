@@ -1439,7 +1439,7 @@ pub fn append_claude(
             Role::Assistant => {
                 let calls = content.iter().any(|c| c["type"] == "tool_use");
                 json!({"parentUuid": parent, "isSidechain": false, "type": "assistant",
-                    "message": {"id": format!("msg_orchestra_{i}"), "type": "message", "role": "assistant",
+                    "message": {"id": format!("{IMPORTED_ID}{i}"), "type": "message", "role": "assistant",
                         "model": model, "content": content,
                         "stop_reason": if calls { "tool_use" } else { "end_turn" }, "stop_sequence": null,
                         "usage": {"input_tokens": 0, "output_tokens": 0}},
@@ -1500,6 +1500,10 @@ pub fn claude_last_model(file: &Path) -> Option<String> {
     })
 }
 
+/// Start of the message ids orchestra gives replies it writes into a Claude
+/// transcript.
+const IMPORTED_ID: &str = "msg_orchestra_";
+
 /// Tokens a Claude transcript was billed for, by billing class. Sub-agents
 /// write their own files, which are not counted.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1512,7 +1516,8 @@ pub struct Usage {
 }
 
 /// The `Usage` of the Claude transcript at `path`. One reply is written as
-/// several rows with the same message id: its last row counts.
+/// several rows with the same message id: its last row counts. Replies that
+/// `append_claude` imported from another agent were not billed: skipped.
 pub fn claude_usage(path: &Path) -> std::io::Result<Usage> {
     let mut replies: HashMap<String, Value> = HashMap::new();
     for line in BufReader::new(std::fs::File::open(path)?).lines() {
@@ -1530,7 +1535,9 @@ pub fn claude_usage(path: &Path) -> std::io::Result<Usage> {
             v.pointer("/message/id").and_then(Value::as_str),
             v.pointer("/message/usage"),
         ) {
-            replies.insert(id.to_string(), u.clone());
+            if !id.starts_with(IMPORTED_ID) {
+                replies.insert(id.to_string(), u.clone());
+            }
         }
     }
     let mut total = Usage::default();
@@ -1703,7 +1710,15 @@ mod tests {
             json!({"type": "assistant", "message": {"id": id, "usage": {"input_tokens": 1,
                 "cache_creation_input_tokens": 2, "cache_read_input_tokens": 3, "output_tokens": out}}})
         };
-        write_jsonl(&p, &[reply("a", 4), reply("a", 9), reply("b", 1)]);
+        write_jsonl(
+            &p,
+            &[
+                reply("msg_orchestra_0", 0),
+                reply("a", 4),
+                reply("a", 9),
+                reply("b", 1),
+            ],
+        );
         assert_eq!(
             claude_usage(&p).unwrap(),
             Usage {
