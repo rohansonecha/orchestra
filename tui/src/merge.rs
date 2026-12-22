@@ -68,36 +68,128 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Ids in the first table under "## Issues" that are not resolved or
-/// withdrawn. Whatever cannot be read counts as open, so a review in another
-/// format is refused rather than merged.
-fn open_issues(review: &str) -> Result<Vec<String>, String> {
-    let mut lines = review.lines();
-    if !lines.any(|l| l.trim_end() == "## Issues") {
-        return Err("review.md has no \"## Issues\" section".into());
+/// The lines of `text` outside code blocks. A block that is never closed is
+/// an error: it would hide the rest of the document.
+fn outside_code(text: &str) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    // The fence that opened the block being skipped, such as "```".
+    let mut open: Option<&str> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        let mark = l.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let rest = mark.map_or(l, |c| l.trim_start_matches(c));
+        let fence = &l[..l.len() - rest.len()];
+        match open {
+            Some(o) if rest.is_empty() && fence.starts_with(o) => open = None,
+            Some(_) => {}
+            // "```x```" on one line is text, not a fence.
+            None if fence.len() >= 3 && !rest.contains('`') => open = Some(fence),
+            None => out.push(line),
+        }
     }
-    let table: Vec<&str> = lines
-        .take_while(|l| !l.starts_with("## "))
-        .skip_while(|l| !l.starts_with('|'))
-        .take_while(|l| l.starts_with('|'))
-        .collect();
-    let is_separator =
-        |l: &&str| l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
-    // Without a separator row, no row is known to be a header: read them all.
-    let first = table.iter().position(is_separator).map_or(0, |i| i + 1);
-    Ok(table[first..]
+    match open {
+        Some(_) => Err("a code block that is never closed".into()),
+        None => Ok(out),
+    }
+}
+
+/// The lines between `heading` ("## ...") and the next "## " heading.
+fn section<'a>(lines: &[&'a str], heading: &str) -> Option<Vec<&'a str>> {
+    let start = lines.iter().position(|l| l.trim_end() == heading)? + 1;
+    let body = lines[start..].iter().copied();
+    Some(body.take_while(|l| !l.starts_with("## ")).collect())
+}
+
+/// A Markdown table: its header, empty when it has no separator row (then no
+/// row is known to be a header, and all are in `rows`), and its other rows.
+#[derive(Default)]
+struct Table {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+/// The first table in `lines`. It may be indented, and a blank line does not
+/// end it, so a row after one is not missed.
+fn first_table(lines: &[&str]) -> Table {
+    let mut rows: Vec<Vec<String>> = lines
         .iter()
-        .filter_map(|l| {
-            let cells: Vec<&str> = l.split('|').map(str::trim).collect();
-            let id = cells.get(1).copied().unwrap_or_default();
-            // How a review without issues fills the table.
-            if matches!(id.to_lowercase().as_str(), "" | "-" | "—" | "none") {
-                return None;
-            }
-            let status = cells.get(3).map(|s| s.to_lowercase()).unwrap_or_default();
-            (status != "resolved" && status != "withdrawn").then(|| id.to_string())
-        })
-        .collect())
+        .map(|l| l.trim())
+        .skip_while(|l| !l.starts_with('|'))
+        .take_while(|l| l.is_empty() || l.starts_with('|'))
+        .filter(|l| !l.is_empty())
+        .map(cells)
+        .collect();
+    let is_separator = |row: &Vec<String>| {
+        row.iter()
+            .all(|c| c.contains('-') && c.chars().all(|c| matches!(c, '-' | ':' | ' ')))
+    };
+    let Some(i) = rows.iter().position(is_separator) else {
+        return Table {
+            header: Vec::new(),
+            rows,
+        };
+    };
+    let below = rows.split_off(i + 1);
+    Table {
+        header: rows.into_iter().next().unwrap_or_default(),
+        rows: below,
+    }
+}
+
+/// The trimmed cells of a table row; `\|` is a bar inside a cell.
+fn cells(row: &str) -> Vec<String> {
+    const BAR: &str = "\u{0}";
+    let row = row.replace("\\|", BAR);
+    let row = row.strip_prefix('|').unwrap_or(&row);
+    row.strip_suffix('|')
+        .unwrap_or(row)
+        .split('|')
+        .map(|c| c.trim().replace(BAR, "|"))
+        .collect()
+}
+
+/// Issues under "## Issues" that are not resolved or withdrawn: rows of its
+/// table, "### " headings without a row, and "**Status:**" lines. Whatever
+/// cannot be read counts as open, so a review in another format is refused
+/// rather than merged.
+fn open_issues(review: &str) -> Result<Vec<String>, String> {
+    let lines = outside_code(review).map_err(|e| format!("review.md has {e}"))?;
+    let lines = section(&lines, "## Issues").ok_or("review.md has no \"## Issues\" section")?;
+    let settled = |status: &str| {
+        matches!(
+            status.trim().to_lowercase().as_str(),
+            "resolved" | "withdrawn"
+        )
+    };
+    let mut ids: Vec<String> = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    for row in first_table(&lines).rows {
+        let id = row[0].clone();
+        // How a review without issues fills the table.
+        if matches!(id.to_lowercase().as_str(), "" | "-" | "—" | "none") {
+            continue;
+        }
+        if !row.get(2).is_some_and(|s| settled(s)) {
+            open.push(id.clone());
+        }
+        ids.push(id);
+    }
+    let mut heading = "an issue without a heading";
+    for l in lines.iter().map(|l| l.trim()) {
+        let is_open = if let Some(title) = l.strip_prefix("### ") {
+            let word = title.split_whitespace().next().unwrap_or(l);
+            heading = word.trim_end_matches(':');
+            !ids.iter().any(|id| id == heading)
+        } else {
+            l.trim_start_matches(['-', '*', ' '])
+                .strip_prefix("Status:**")
+                .is_some_and(|status| !settled(status))
+        };
+        if is_open && !open.iter().any(|id| id == heading) {
+            open.push(heading.to_string());
+        }
+    }
+    Ok(open)
 }
 
 /// What `gh pr view --json PR_FIELDS` prints.
@@ -506,8 +598,56 @@ mod tests {
             open_issues("# Review\n\nAll good.\n").unwrap_err(),
             "review.md has no \"## Issues\" section"
         );
+        assert_eq!(
+            open_issues("## Issues\n\n```text\n### R1\n").unwrap_err(),
+            "review.md has a code block that is never closed"
+        );
         let template = docs::spec("review").unwrap().template;
         assert_eq!(open(template), ["R1"]);
+    }
+
+    #[test]
+    fn open_issues_finds_what_the_table_leaves_out() {
+        const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
+        let open = |body: &str| open_issues(&format!("## Issues\n\n{body}")).unwrap();
+        let resolved = format!("{HEAD}| R1 | low | resolved | a |\n");
+
+        // No table.
+        assert_eq!(open("### R1: a\n\n- **Status:** open\n"), ["R1"]);
+        // An indented table.
+        assert_eq!(
+            open("  | Id | Severity | Status |\n  |---|---|---|\n  | R1 | low | open |\n"),
+            ["R1"]
+        );
+        // A row after a blank line.
+        assert_eq!(
+            open(&format!("{resolved}\n| R2 | low | open | b |\n")),
+            ["R2"]
+        );
+        // A heading without a row, whatever its status says.
+        for status in ["open", "resolved"] {
+            assert_eq!(
+                open(&format!(
+                    "{resolved}\n### R2: b\n\n- **Status:** {status}\n"
+                )),
+                ["R2"]
+            );
+        }
+        // The row and the issue's own status line disagree.
+        assert_eq!(
+            open(&format!("{resolved}\n### R1: a\n\n- **Status:** open\n")),
+            ["R1"]
+        );
+        assert_eq!(
+            open(&format!("{resolved}\n**Status:** needs-you\n")),
+            ["an issue without a heading"]
+        );
+        // Settled, with headings and status lines quoted in code blocks, and
+        // a bar inside a cell.
+        assert!(open(&format!(
+            "{HEAD}| R1 | a \\| b | Resolved | a |\n\n### R1 a\n\n- **Status:** Resolved\n\n````text\n```\n### R7: x\n- **Status:** open\n````\n"
+        ))
+        .is_empty());
     }
 
     #[test]
