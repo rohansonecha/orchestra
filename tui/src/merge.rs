@@ -132,38 +132,45 @@ fn section<'a>(lines: &[&'a str], heading: &str) -> Option<Vec<&'a str>> {
 
 /// A Markdown table: its header, empty when it has no separator row (then no
 /// row is known to be a header, and all are in `rows`), and its other rows.
-#[derive(Default)]
 struct Table {
     header: Vec<String>,
     rows: Vec<Vec<String>>,
 }
 
-/// The first table in `lines`. It may be indented, and a blank line does not
-/// end it, so a row after one is not missed.
-fn first_table(lines: &[&str]) -> Table {
-    let mut rows: Vec<Vec<String>> = lines
-        .iter()
-        .map(|l| l.trim())
-        .skip_while(|l| !l.starts_with('|'))
-        .take_while(|l| l.is_empty() || l.starts_with('|'))
-        .filter(|l| !l.is_empty())
-        .map(cells)
-        .collect();
+/// The tables in `lines`, grouped: only blank lines separate the tables of
+/// one group. A table may be indented. Rows after a blank line that do not
+/// start a table with a header belong to the table before, so none is missed.
+fn tables(lines: &[&str]) -> Vec<Vec<Table>> {
     let is_separator = |row: &Vec<String>| {
         row.iter()
-            .all(|c| c.contains('-') && c.chars().all(|c| matches!(c, '-' | ':' | ' ')))
+            .all(|c| c.contains("--") && c.chars().all(|c| matches!(c, '-' | ':')))
     };
-    let Some(i) = rows.iter().position(is_separator) else {
-        return Table {
-            header: Vec::new(),
-            rows,
-        };
-    };
-    let below = rows.split_off(i + 1);
-    Table {
-        header: rows.into_iter().next().unwrap_or_default(),
-        rows: below,
+    let lines: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
+    let mut groups = Vec::new();
+    for group in lines.split(|l| !l.is_empty() && !l.starts_with('|')) {
+        let mut tables: Vec<Table> = Vec::new();
+        for block in group.split(|l| l.is_empty()).filter(|b| !b.is_empty()) {
+            let mut rows: Vec<Vec<String>> = block.iter().map(|l| cells(l)).collect();
+            if rows.get(1).is_some_and(is_separator) {
+                let below = rows.split_off(2);
+                tables.push(Table {
+                    header: rows.swap_remove(0),
+                    rows: below,
+                });
+            } else if let Some(table) = tables.last_mut() {
+                table.rows.extend(rows);
+            } else {
+                tables.push(Table {
+                    header: Vec::new(),
+                    rows,
+                });
+            }
+        }
+        if !tables.is_empty() {
+            groups.push(tables);
+        }
     }
+    groups
 }
 
 /// The trimmed cells of a table row; `\|` is a bar inside a cell.
@@ -193,7 +200,9 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
     };
     let mut ids: Vec<String> = Vec::new();
     let mut open: Vec<String> = Vec::new();
-    for row in first_table(&lines).rows {
+    // Tables further down belong to an issue's text.
+    let groups = tables(&lines);
+    for row in groups.iter().take(1).flatten().flat_map(|t| &t.rows) {
         let id = row[0].clone();
         // How a review without issues fills the table.
         if matches!(id.to_lowercase().as_str(), "" | "-" | "—" | "none") {
@@ -222,37 +231,40 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
     Ok(open)
 }
 
-/// Cases in the first table under "## Cases" whose status is not a pass. A
+/// Cases in the tables under "## Cases" whose status is not a pass. A
 /// "done" test plan only says that the tester finished.
 fn cases_not_passed(test_plan: &str) -> Result<Vec<String>, String> {
     let lines = outside_code(test_plan).map_err(|e| format!("test-plan.md has {e}"))?;
     let lines = section(&lines, "## Cases").ok_or("test-plan.md has no \"## Cases\" section")?;
-    let table = first_table(&lines);
-    let column = |name: &str| {
-        table
-            .header
-            .iter()
-            .position(|h| h.eq_ignore_ascii_case(name))
-    };
-    let status =
-        column("Status").ok_or("test-plan.md has no table of cases with a Status column")?;
-    if table.rows.is_empty() {
+    let tables: Vec<Table> = tables(&lines).into_iter().flatten().collect();
+    if tables.is_empty() {
+        return Err("test-plan.md has no table of cases".into());
+    }
+    if tables.iter().all(|t| t.rows.is_empty()) {
         return Err("test-plan.md has no cases".into());
     }
-    let name = column("Case").unwrap_or(0);
-    let passed = |row: &&Vec<String>| {
-        row.get(status)
-            .is_some_and(|s| matches!(s.to_lowercase().as_str(), "pass" | "passed"))
-    };
-    Ok(table
-        .rows
-        .iter()
-        .filter(|row| !passed(row))
-        .map(|row| match row.get(name) {
-            Some(case) if !case.is_empty() => case.clone(),
-            _ => "a case without a name".to_string(),
-        })
-        .collect())
+    let mut not_passed = Vec::new();
+    for table in &tables {
+        let column = |name: &str| {
+            table
+                .header
+                .iter()
+                .position(|h| h.eq_ignore_ascii_case(name))
+        };
+        let status =
+            column("Status").ok_or("test-plan.md has a table of cases without a Status column")?;
+        let name = column("Case").unwrap_or(0);
+        for row in &table.rows {
+            let status = row.get(status).map(|s| s.to_lowercase());
+            if !matches!(status.as_deref(), Some("pass" | "passed")) {
+                not_passed.push(match row.get(name) {
+                    Some(case) if !case.is_empty() => case.clone(),
+                    _ => "a case without a name".to_string(),
+                });
+            }
+        }
+    }
+    Ok(not_passed)
 }
 
 /// What `gh pr view --json PR_FIELDS` prints.
@@ -632,18 +644,39 @@ mod tests {
 
         let error = |text: &str| cases_not_passed(text).unwrap_err();
         assert!(error("# Test plan\n").contains("no \"## Cases\" section"));
+        assert_eq!(
+            error("## Cases\n\nAll passed.\n"),
+            "test-plan.md has no table of cases"
+        );
         for body in [
-            "All passed.\n",
             "| Area | Case |\n|---|---|\n| a | b |\n",
             "| a | b | c | pass | |\n",
         ] {
             let e = error(&format!("## Cases\n\n{body}"));
-            assert!(e.contains("no table of cases with a Status column"), "{e}");
+            assert!(
+                e.contains("a table of cases without a Status column"),
+                "{e}"
+            );
         }
         assert_eq!(
             error("## Cases\n\n| Case | Status |\n|---|---|\n"),
             "test-plan.md has no cases"
         );
+        // Every table is read, whether text or a blank line separates them.
+        for between in ["\n", "\n### Round 2\n\n"] {
+            let two = |table: &str| test_plan("pass") + between + table;
+            let second = |status: &str| {
+                two(&format!(
+                    "| Case | Status |\n|---|---|\n| again | {status} |\n"
+                ))
+            };
+            assert!(not_passed(&second("pass")).is_empty());
+            assert_eq!(not_passed(&second("fail")), ["again"]);
+            assert_eq!(
+                error(&two("| Case | Result |\n|---|---|\n| again | ok |\n")),
+                "test-plan.md has a table of cases without a Status column"
+            );
+        }
         let template = docs::spec("test-plan").unwrap().template;
         assert_eq!(not_passed(template), ["<one behaviour>"]);
     }
@@ -787,6 +820,15 @@ mod tests {
             open(&format!("{resolved}\n| R2 | low | open | b |\n")),
             ["R2"]
         );
+        // A second table directly below, and a separator row in the wrong place.
+        assert_eq!(
+            open(&format!("{resolved}\n{HEAD}| R2 | low | open | b |\n")),
+            ["R2"]
+        );
+        assert!(open(&format!(
+            "{resolved}\n| R2 | low | open | b |\n| R3 | low | open | c |\n|---|---|---|---|\n"
+        ))
+        .starts_with(&["R2".to_string(), "R3".to_string()]));
         // A heading without a row, whatever its status says.
         for status in ["open", "resolved"] {
             assert_eq!(
