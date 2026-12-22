@@ -972,6 +972,7 @@ impl App {
     pub(crate) fn apply_refresh(&mut self, r: crate::poller::RefreshScan) {
         // A failed read keeps the board as it is (see `Db::read_board`).
         if let Some(b) = r.board {
+            self.follow_tab(&b);
             self.apply_tasks(b.tasks, b.members, b.autopilot, b.leads);
             self.drop_lost_focus();
             self.apply_projects(b.projects);
@@ -1061,6 +1062,29 @@ impl App {
         if let Ok(projects) = self.db.try_list_projects() {
             self.apply_projects(projects);
         }
+    }
+
+    /// Before `b` is applied: when the open tab's project is gone, follow
+    /// its orchestrator to the project it leads now (a rename outside this
+    /// window), else show All.
+    fn follow_tab(&mut self, b: &crate::db::BoardRead) {
+        let Some(old) = self
+            .kanban_project
+            .clone()
+            .filter(|p| !b.projects.contains(p))
+        else {
+            return;
+        };
+        let new = b
+            .leads
+            .iter()
+            .find(|l| self.leads.get(&l.session_id) == Some(&old))
+            .map(|l| l.project.clone());
+        if new.is_some() && self.follow_pending.is_none() && self.rhs_hold.is_none() {
+            // The new tab shows no card until `b` is applied: keep this one.
+            self.follow_pending = self.kanban_selected().map(|i| self.sessions[i].id.clone());
+        }
+        self.kanban_project = new;
     }
 
     fn apply_projects(&mut self, projects: Vec<String>) {
@@ -4724,6 +4748,19 @@ impl App {
         )
     }
 
+    /// Put `switched` in the place of its session, under the name and title
+    /// the session has now: it may have been renamed during the switch.
+    /// `saved` is the session on disk, which knows a rename made outside
+    /// this window first.
+    fn take_switched(&mut self, mut switched: Session, saved: Option<Session>) -> Option<usize> {
+        let idx = self.sessions.iter().position(|s| s.id == switched.id)?;
+        let now = saved.as_ref().unwrap_or(&self.sessions[idx]);
+        switched.name = now.name.clone();
+        switched.title = now.title.clone();
+        self.sessions[idx] = switched;
+        Some(idx)
+    }
+
     /// Apply finished switches and forks (called every frame).
     pub(crate) fn finish_switches(&mut self) {
         while let Ok(done) = self.switch_rx.try_recv() {
@@ -4754,11 +4791,12 @@ impl App {
                     }
                 }
                 (Ok(summary), None) => {
-                    let Some(idx) = self.sessions.iter().position(|s| s.name == name) else {
+                    let saved = crate::spawn::find_session(&done.session.id);
+                    let Some(idx) = self.take_switched(done.session, saved) else {
                         continue;
                     };
-                    self.sessions[idx] = done.session;
                     let sess = &mut self.sessions[idx];
+                    let name = sess.name.clone();
                     session::kill_tmux(&name);
                     let _ =
                         std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
@@ -7410,6 +7448,80 @@ mod tests {
         assert!(!app.projects.contains(&"web".to_string()));
         assert_eq!(app.sessions[w].name, "lead-site");
         assert_eq!(app.orchestrate_slots(), vec![("site".to_string(), Some(w))]);
+    }
+
+    #[test]
+    fn a_reload_after_a_rename_elsewhere_follows_the_project() {
+        let (mut app, _) = board_app();
+        let w = add_lead(&mut app, "web");
+        app.kanban_project = Some("web".into());
+        app.select_on_board(w);
+        assert_eq!(app.kanban_selected(), Some(w));
+        app.status_message = "as before".into();
+        app.db
+            .rename_project("web", "site", false, || Ok(()))
+            .unwrap();
+        app.apply_refresh(refresh_scan(&app, vec![]));
+        assert_eq!(app.kanban_project.as_deref(), Some("site"));
+        assert_eq!(app.status_message, "as before");
+        assert!(app.rhs_hold.is_none());
+        assert_eq!(app.kanban_selected(), Some(w));
+    }
+
+    #[test]
+    fn a_reload_after_a_merge_elsewhere_keeps_the_selected_task() {
+        let (mut app, ids) = board_app();
+        add_lead(&mut app, "web");
+        app.db.move_project(&ids[0], "site").unwrap();
+        app.db.move_project(&ids[1], "web").unwrap();
+        app.reload_tasks();
+        app.reload_projects();
+        app.kanban_project = Some("web".into());
+        app.select_on_board(1);
+        assert_eq!(selected_name(&app), "b");
+        app.db
+            .rename_project("web", "site", true, || Ok(()))
+            .unwrap();
+        app.apply_refresh(refresh_scan(&app, vec![]));
+        assert_eq!(app.kanban_project.as_deref(), Some("site"));
+        assert_eq!(app.kanban_column_indices("plan").len(), 2);
+        assert_eq!(selected_name(&app), "b");
+    }
+
+    #[test]
+    fn a_reload_after_a_delete_elsewhere_shows_all() {
+        let (mut app, _) = board_app();
+        let w = add_lead(&mut app, "web");
+        app.kanban_project = Some("web".into());
+        app.select_on_board(w);
+        app.db.delete_project("web").unwrap();
+        app.apply_refresh(refresh_scan(&app, vec![]));
+        assert!(app.kanban_project.is_none());
+    }
+
+    #[test]
+    fn a_switch_keeps_a_rename_made_meanwhile() {
+        let (mut app, _) = board_app();
+        let w = add_lead(&mut app, "web");
+        let mut switched = app.sessions[w].clone_for_read();
+        switched.model = Some("new-model".into());
+        // Renamed on this board.
+        app.sessions[w].name = "lead-site".into();
+        app.sessions[w].title = Some("site orchestrator".into());
+        let copy = switched.clone_for_read();
+        assert_eq!(app.take_switched(copy, None), Some(w));
+        assert_eq!(app.sessions[w].name, "lead-site");
+        assert_eq!(app.sessions[w].title.as_deref(), Some("site orchestrator"));
+        assert_eq!(app.sessions[w].model.as_deref(), Some("new-model"));
+        // Renamed elsewhere, not yet read by this board.
+        let mut saved = app.sessions[w].clone_for_read();
+        saved.name = "lead-shop".into();
+        let copy = switched.clone_for_read();
+        assert_eq!(app.take_switched(copy, Some(saved)), Some(w));
+        assert_eq!(app.sessions[w].name, "lead-shop");
+        // Deleted meanwhile.
+        app.sessions.remove(w);
+        assert_eq!(app.take_switched(switched, None), None);
     }
 
     #[test]

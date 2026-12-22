@@ -756,7 +756,14 @@ pub fn send_to_session_as(
     send_checked(&sess.name, Some(sess), message, state)
 }
 
-/// Resume `sess` when it is stopped, then send it `message`. Orchestra does not
+/// `saved`, the session as it is on disk, when it was renamed since `sess`
+/// was read.
+fn renamed_since(sess: &Session, saved: Option<Session>) -> Option<Session> {
+    saved.filter(|s| s.name != sess.name)
+}
+
+/// Resume `sess` when it is stopped, then send it `message`. A session renamed
+/// since `sess` was read is followed to its new name. Orchestra does not
 /// stop the session in between; when something else did and nothing was
 /// typed, it does both once more.
 pub fn resume_and_send(
@@ -764,7 +771,13 @@ pub fn resume_and_send(
     message: &Message,
     state: &AtomicU8,
 ) -> Result<(), SendError> {
-    let _delivery = delivery_lock(&sess.name);
+    let mut _delivery = delivery_lock(&sess.name);
+    // A rename holds the lock too, so the name is settled once it is ours.
+    while let Some(s) = renamed_since(sess, crate::spawn::find_session(&sess.id)) {
+        sess.name = s.name;
+        sess.title = s.title;
+        _delivery = delivery_lock(&sess.name);
+    }
     resume_ready(sess).map_err(SendError::NotTyped)?;
     match send_to_session_as(sess, message, state) {
         Err(SendError::NotTyped(_)) if !agent_alive(&sess.name) => {
@@ -2313,6 +2326,21 @@ mod tests {
         assert!(!row_is(&rows_after(&moved, &m), "yes"));
         std::fs::write(&moved, new).unwrap();
         assert!(row_is(&rows_after(&moved, &m), "yes"));
+    }
+
+    #[test]
+    fn a_sender_follows_a_renamed_session() {
+        let sess = Session::new(
+            "lead-web".into(),
+            String::new(),
+            "/r".into(),
+            Backend::Claude,
+        );
+        assert!(renamed_since(&sess, None).is_none());
+        assert!(renamed_since(&sess, Some(sess.clone_for_read())).is_none());
+        let mut saved = sess.clone_for_read();
+        saved.name = "lead-site".into();
+        assert_eq!(renamed_since(&sess, Some(saved)).unwrap().name, "lead-site");
     }
 
     #[test]

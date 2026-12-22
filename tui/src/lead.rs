@@ -826,13 +826,20 @@ pub fn rename_project(db: &mut Db, old: &str, new: &str, merge: bool) -> Result<
     let new = check_project_name(new)?;
     let mut names = vec![tmux_name(old), tmux_name(&new)];
     names.dedup();
+    let busy = "a message is being sent to the project's orchestrator; try again in a few seconds";
     let mut locks = Vec::new();
     for n in &names {
-        locks.push(try_lock(n)?.ok_or(
-            "a message is being sent to the project's orchestrator; try again in a few seconds",
-        )?);
+        locks.push(try_lock(n)?.ok_or(busy)?);
     }
     let lead = session(db, old);
+    // Most messages hold only the delivery lock: a sender that missed the
+    // agent under its old name would start a second one.
+    let mut names = vec![tmux_name(&new)];
+    names.extend(lead.as_ref().map(|s| s.name.clone()));
+    names.dedup();
+    for n in &names {
+        locks.push(commands::try_stop_lock(n).ok_or(busy)?);
+    }
     let target_lead = session(db, &new);
     let ops = RenameOps {
         exists: &session::tmux_alive,

@@ -2,7 +2,7 @@
 # tests/project_rename.sh — `orchestra project rename`: the project's
 # orchestrator keeps running in the same conversation. Runs the real binary
 # against a fake Claude Code (tests/lib/fake-claude.py) on a private tmux
-# socket and a temp HOME. Takes about 15 seconds.
+# socket and a temp HOME. Takes about half a minute.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -141,5 +141,30 @@ exec 9>&-
 check "while a message is sent: exit 2" "$RC" 2
 check "while a message is sent: says why" "$(has "try again in a few seconds" "$OUT")" yes
 check "nothing changed" "$(alive lead-stand-in) $(sql "select count(*) from projects where name = 'stand-in'")" "yes 1"
+
+echo "--- during a delivery ---"
+# The agent is on a question, so the message waits.
+tmux kill-session -t =lead-stand-in
+rm -f "$SESSIONS/lead-stand-in.ready"
+echo menu > "$HOME/fake-mode"
+"$BIN" resume lead-stand-in > /dev/null
+asks() { tmux capture-pane -p -t "=$1:" 2>/dev/null | grep -qF "I trust this folder"; }
+until_true 20 asks lead-stand-in || true
+"$BIN" resume lead-stand-in "hello waiting" > "$HOME/sender.out" 2>&1 &
+SENDER=$!
+sleep 1
+run project rename stand-in shop
+check "delivery: exit 2" "$RC" 2
+check "delivery: says why" "$(has "try again in a few seconds" "$OUT")" yes
+tmux send-keys -t =lead-stand-in: Enter
+SENT=0; wait "$SENDER" || SENT=$?
+check "delivery: the sender ends well" "$SENT $(cat "$HOME/sender.out")" "0 lead-stand-in is already running."
+check "delivery: arrived once" "$(count "hello waiting" "$TRANSCRIPT")" 1
+one_agent() { echo "$(grep -lF "$WEB" "$SESSIONS"/*/state.json | wc -l) $(tmux list-sessions -F '#{session_name}' | grep -c '^lead-')"; }
+check "delivery: one directory, one agent" "$(one_agent)" "1 1"
+run project rename stand-in shop
+check "after it: exit 0" "$RC" 0
+check "after it: renamed" "$(alive lead-shop)" yes
+check "after it: one directory, one agent" "$(one_agent)" "1 1"
 
 echo "project_rename: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
