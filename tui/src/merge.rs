@@ -58,7 +58,7 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
         ));
     }
     let text = std::fs::read_to_string(&review).map_err(|e| format!("review.md: {e}"))?;
-    let open = open_issues(&text);
+    let open = open_issues(&text)?;
     if !open.is_empty() {
         return Err(format!(
             "review.md has issues that are not settled: {}",
@@ -68,25 +68,36 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Ids in the table under "## Issues" that are not resolved or withdrawn.
-fn open_issues(review: &str) -> Vec<String> {
-    review
-        .lines()
-        .skip_while(|l| l.trim_end() != "## Issues")
-        .skip(1)
+/// Ids in the first table under "## Issues" that are not resolved or
+/// withdrawn. Whatever cannot be read counts as open, so a review in another
+/// format is refused rather than merged.
+fn open_issues(review: &str) -> Result<Vec<String>, String> {
+    let mut lines = review.lines();
+    if !lines.any(|l| l.trim_end() == "## Issues") {
+        return Err("review.md has no \"## Issues\" section".into());
+    }
+    let table: Vec<&str> = lines
         .take_while(|l| !l.starts_with("## "))
-        .filter(|l| l.starts_with('|'))
+        .skip_while(|l| !l.starts_with('|'))
+        .take_while(|l| l.starts_with('|'))
+        .collect();
+    let is_separator =
+        |l: &&str| l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+    // Without a separator row, no row is known to be a header: read them all.
+    let first = table.iter().position(is_separator).map_or(0, |i| i + 1);
+    Ok(table[first..]
+        .iter()
         .filter_map(|l| {
             let cells: Vec<&str> = l.split('|').map(str::trim).collect();
-            let id = *cells.get(1)?;
-            let digits = id.strip_prefix('R')?;
-            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            let id = cells.get(1).copied().unwrap_or_default();
+            // How a review without issues fills the table.
+            if matches!(id.to_lowercase().as_str(), "" | "-" | "—" | "none") {
                 return None;
             }
             let status = cells.get(3).map(|s| s.to_lowercase()).unwrap_or_default();
             (status != "resolved" && status != "withdrawn").then(|| id.to_string())
         })
-        .collect()
+        .collect())
 }
 
 /// What `gh pr view --json PR_FIELDS` prints.
@@ -425,9 +436,11 @@ mod tests {
         }
         let table = |state: &str, r1: &str| {
             format!(
-                "> status: {state}; waiting_for: rohan; round: 1\n\n## Issues\n\n| R1 | low | {r1} | a |\n| R3 | low | {r1} | b |\n"
+                "> status: {state}; waiting_for: rohan; round: 1\n\n## Issues\n\n| Id | Severity | Status | Title |\n|---|---|---|---|\n| R1 | low | {r1} | a |\n| R3 | low | {r1} | b |\n"
             )
         };
+        write("review.md", "> status: done\n\nAll good.\n");
+        refused("review.md has no \"## Issues\" section");
         write("review.md", &table("done", "open"));
         refused("review.md has issues that are not settled: R1, R3");
         for state in ["ready", "done"] {
@@ -451,18 +464,30 @@ mod tests {
 | R2 | low | Withdrawn | b |
 | R3 | low | open | c |
 | R10 | low | needs-you | d |
-| Rx | low | open | not an id |
-| R | low | open | not an id |
+| Issue 1 | low | open | e |
+| none | | | |
+| — | | | |
+| | | | |
+| R11 | low |
 
 ### R3: c
+
+| R12 | low | open | in a later table |
 
 ## Decision summary
 
 | R9 | high | open | after |
 ";
-        assert_eq!(open_issues(review), ["R3", "R10"]);
+        let open = |text: &str| open_issues(text).unwrap();
+        assert_eq!(open(review), ["R3", "R10", "Issue 1", "R11"]);
+        assert!(open("## Issues\n\nNo issues found.\n\n## Decision summary\n").is_empty());
+        assert_eq!(open("## Issues\n| R1 | low | open | no header |\n"), ["R1"]);
+        assert_eq!(
+            open_issues("# Review\n\nAll good.\n").unwrap_err(),
+            "review.md has no \"## Issues\" section"
+        );
         let template = docs::spec("review").unwrap().template;
-        assert_eq!(open_issues(template), ["R1"]);
+        assert_eq!(open(template), ["R1"]);
     }
 
     #[test]
