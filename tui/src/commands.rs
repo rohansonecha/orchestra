@@ -762,6 +762,17 @@ fn renamed_since(sess: &Session, saved: Option<Session>) -> Option<Session> {
     saved.filter(|s| s.name != sess.name)
 }
 
+/// Take the name and title of `saved` when `sess` was renamed since it was
+/// read; true when it was.
+pub(crate) fn take_rename(sess: &mut Session, saved: Option<Session>) -> bool {
+    let Some(s) = renamed_since(sess, saved) else {
+        return false;
+    };
+    sess.name = s.name;
+    sess.title = s.title;
+    true
+}
+
 /// Resume `sess` when it is stopped, then send it `message`. A session renamed
 /// since `sess` was read is followed to its new name. Orchestra does not
 /// stop the session in between; when something else did and nothing was
@@ -773,9 +784,7 @@ pub fn resume_and_send(
 ) -> Result<(), SendError> {
     let mut _delivery = delivery_lock(&sess.name);
     // A rename holds the lock too, so the name is settled once it is ours.
-    while let Some(s) = renamed_since(sess, crate::spawn::find_session(&sess.id)) {
-        sess.name = s.name;
-        sess.title = s.title;
+    while take_rename(sess, crate::spawn::find_session(&sess.id)) {
         _delivery = delivery_lock(&sess.name);
     }
     resume_ready(sess).map_err(SendError::NotTyped)?;
@@ -2330,7 +2339,7 @@ mod tests {
 
     #[test]
     fn a_sender_follows_a_renamed_session() {
-        let sess = Session::new(
+        let mut sess = Session::new(
             "lead-web".into(),
             String::new(),
             "/r".into(),
@@ -2340,7 +2349,13 @@ mod tests {
         assert!(renamed_since(&sess, Some(sess.clone_for_read())).is_none());
         let mut saved = sess.clone_for_read();
         saved.name = "lead-site".into();
-        assert_eq!(renamed_since(&sess, Some(saved)).unwrap().name, "lead-site");
+        saved.title = Some("site orchestrator".into());
+        assert!(!take_rename(&mut sess, None));
+        assert_eq!(sess.name, "lead-web");
+        assert!(take_rename(&mut sess, Some(saved.clone_for_read())));
+        assert_eq!(sess.name, "lead-site");
+        assert_eq!(sess.title.as_deref(), Some("site orchestrator"));
+        assert!(!take_rename(&mut sess, Some(saved)), "once");
     }
 
     #[test]

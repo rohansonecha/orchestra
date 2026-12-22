@@ -1769,8 +1769,10 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
 
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
-/// same name, and save it.
+/// same name, and save it. A session renamed since `sess` was read is
+/// started under its new name.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
+    crate::commands::take_rename(sess, crate::spawn::find_session(&sess.id));
     if !Path::new(&sess.worktree_path).is_dir() {
         return Err(format!(
             "{} can't resume: its directory {} is gone",

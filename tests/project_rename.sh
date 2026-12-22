@@ -167,4 +167,28 @@ check "after it: exit 0" "$RC" 0
 check "after it: renamed" "$(alive lead-shop)" yes
 check "after it: one directory, one agent" "$(one_agent)" "1 1"
 
+echo "--- Enter on a board that still has the old name ---"
+echo box > "$HOME/fake-mode"
+echo "{\"mode\":\"kanban\",\"project\":\"shop\",\"phase\":\"orchestrate\",\"task\":\"$WEB\"}" > "$HOME/.orchestra/view.json"
+# Before the orchestrator is stopped: a new tmux server may show the errors of
+# ~/.tmux.conf over its first pane, which then takes the keys. Not with exec:
+# tmux wakes a stopped process it started itself.
+tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "$BIN; true"
+board_shows() { tmux capture-pane -p -t =board: 2>/dev/null | grep -qF "$1"; }
+until_true 20 board_shows "lead-shop" || true
+tmux kill-session -t =lead-shop
+rm -f "$SESSIONS/lead-shop.ready"
+until_true 20 board_shows "Enter restarts it" || true
+BOARD="$(pgrep -P "$(pane_pid board)" || true)"
+kill -STOP "$BOARD"
+run project rename shop store
+check "board: renamed meanwhile" "$RC" 0
+tmux send-keys -t =board: Enter
+kill -CONT "$BOARD"
+until_true 20 shows_box lead-store || true
+check "board: starts it under the new name" "$(alive lead-store)" yes
+check "board: not under the old one" "$(alive lead-shop) $(exists "$SESSIONS/lead-shop")" "no no"
+check "board: one directory, one agent" "$(one_agent)" "1 1"
+tmux kill-session -t =board
+
 echo "project_rename: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
