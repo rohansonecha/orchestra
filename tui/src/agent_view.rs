@@ -159,6 +159,8 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ViewModel {
     pub title: String,
+    /// Show `NEW_BUILD` in place of the title.
+    pub new_build: bool,
     pub subtitle: String,
     pub hint: String,
     pub groups: Vec<Group>,
@@ -340,6 +342,9 @@ pub(crate) fn rule(w: u16) -> Line<'static> {
     ))
 }
 
+/// The header's notice on a board older than the installed build.
+pub const NEW_BUILD: &str = "new version installed, restart orchestra";
+
 /// Draw the whole view. Returns the cursor position for the prompt.
 pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
     let w = area.width as usize;
@@ -359,7 +364,11 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &ViewModel) -> (u16, u16) {
                 " orchestra",
                 Style::default().fg(accent()).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(format!("  {}", vm.title), Style::default().fg(grey())),
+            if vm.new_build {
+                Span::styled(format!("  {NEW_BUILD}"), Style::default().fg(yellow()))
+            } else {
+                Span::styled(format!("  {}", vm.title), Style::default().fg(grey()))
+            },
         ]),
     );
     y += 1;
@@ -728,6 +737,7 @@ mod tests {
     fn vm(groups: Vec<Group>) -> ViewModel {
         ViewModel {
             title: "~/repo".into(),
+            new_build: false,
             subtitle: "1 working".into(),
             hint: "enter opens".into(),
             groups,

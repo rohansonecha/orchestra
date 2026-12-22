@@ -34,6 +34,10 @@ bash "$SCRIPT_DIR/typing.sh"
 bash "$SCRIPT_DIR/board_copy.sh"
 echo ""
 
+echo "--- New version notice ---"
+bash "$SCRIPT_DIR/new_version_notice.sh"
+echo ""
+
 echo "--- Word delete keys (kitty protocol) ---"
 bash "$SCRIPT_DIR/word_delete.sh"
 echo ""

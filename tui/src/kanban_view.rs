@@ -13,7 +13,7 @@ use ratatui::widgets::{Paragraph, Widget};
 
 use crate::agent_view::{
     accent, bright, dim, fit, grey, red, render_overlay, rule, selected_bg, text, title_color,
-    wrap_prompt, yellow, Overlay, Status,
+    wrap_prompt, yellow, Overlay, Status, NEW_BUILD,
 };
 use crate::commands::squash;
 use crate::message::Message;
@@ -268,6 +268,8 @@ pub struct TaskPreview {
 
 pub struct KanbanViewModel {
     pub repo_label: String,
+    /// Show `NEW_BUILD` in place of the repo.
+    pub new_build: bool,
     pub qq_count: usize,
     /// All known project names (always starts with "default").
     pub projects: Vec<String>,
@@ -373,8 +375,13 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     } else {
         " · kanban  "
     };
-    let left_title = format!(" orchestra{view_name}{}", vm.repo_label);
-    let pad_len = w.saturating_sub(left_title.chars().count() + tab_hint.chars().count());
+    let used = " orchestra".len() + view_name.chars().count() + tab_hint.chars().count();
+    let (label, label_color) = if vm.new_build {
+        (fit(NEW_BUILD, w.saturating_sub(used)), yellow())
+    } else {
+        (fit(&vm.repo_label, w.saturating_sub(used + 3)), grey())
+    };
+    let pad_len = w.saturating_sub(used + label.chars().count());
     let header_line = Line::from(vec![
         Span::styled(
             " orchestra",
@@ -386,13 +393,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
                 .fg(title_color())
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            fit(
-                &vm.repo_label,
-                w.saturating_sub(24 + tab_hint.chars().count()),
-            ),
-            Style::default().fg(grey()),
-        ),
+        Span::styled(label, Style::default().fg(label_color)),
         Span::raw(" ".repeat(pad_len)),
         Span::styled(tab_hint, Style::default().fg(grey())),
     ]);
@@ -2734,6 +2735,7 @@ mod tests {
         };
         KanbanViewModel {
             repo_label: "~/orchestra".into(),
+            new_build: false,
             qq_count: 2,
             projects: vec!["default".into(), "gpu-manager".into()],
             active_project: Some("default".into()),
