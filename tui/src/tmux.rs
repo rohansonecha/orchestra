@@ -82,14 +82,14 @@ where
         .map(|a| a.as_ref().to_os_string())
         .collect();
     let c = build(args, socket(), test_mode(), std::env::var("TMUX").ok());
-    without(c, crate::repo::loaded_names())
+    without(c, crate::repo::file_names())
 }
 
-/// `c` without the variables `names`, except `PATH`. A tmux server started by
+/// `c` without the variables `names`. A tmux server started by
 /// orchestra keeps the environment of the call that started it and gives it
 /// to every pane, so the secrets of ~/.orchestra/env must not be in it.
 fn without(mut c: Command, names: &[String]) -> Command {
-    for name in names.iter().filter(|n| *n != "PATH") {
+    for name in names {
         c.env_remove(name);
     }
     c
@@ -132,8 +132,8 @@ mod tests {
     }
 
     #[test]
-    fn env_file_names_are_removed_except_path() {
-        let c = without(Command::new("true"), &["PATH".into(), "A_KEY".into()]);
+    fn env_file_names_are_removed() {
+        let c = without(Command::new("true"), &["A_KEY".into()]);
         let envs: Vec<_> = c.get_envs().collect();
         assert_eq!(envs, [(OsStr::new("A_KEY"), None)]);
     }

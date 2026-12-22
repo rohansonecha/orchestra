@@ -173,14 +173,16 @@ CREATE TABLE IF NOT EXISTS project_modes (
 );
 -- What Rohan sent to a task's orchestrator: the only words an approval in the
 -- loop may quote. used_for: the approval points it was used for, separated by
--- spaces.
+-- spaces. outbox_id: the outbox row that carries it; empty when it was not
+-- sent through the outbox.
 CREATE TABLE IF NOT EXISTS rohan_messages (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     text       TEXT NOT NULL,
     via        TEXT NOT NULL,
     created_at INTEGER NOT NULL,
-    used_for   TEXT NOT NULL DEFAULT ''
+    used_for   TEXT NOT NULL DEFAULT '',
+    outbox_id  TEXT NOT NULL DEFAULT ''
 );
 ";
 
@@ -635,10 +637,19 @@ impl Db {
                 |row| row.get(0),
             )
             .optional()?;
-        match task {
-            Some(t) => self.add_rohan_message(&t, &r.message().plain(), "in the task's chat"),
-            None => Ok(()),
+        let Some(task) = task else {
+            return Ok(());
+        };
+        let text = r.message().plain();
+        // An id that was taken back and sent again is still one message.
+        let known = self.conn.execute(
+            "UPDATE rohan_messages SET text = ?2 WHERE outbox_id = ?1",
+            params![r.id, text],
+        )?;
+        if known == 0 {
+            self.add_rohan_message(&task, &text, "in the task's chat", &r.id)?;
         }
+        Ok(())
     }
 
     /// Move a message from state `from` to `to`, owned by this process; true
@@ -1426,23 +1437,45 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Record a message Rohan sent to the task; an empty one is ignored.
-    pub fn add_rohan_message(&self, task_id: &str, text: &str, via: &str) -> rusqlite::Result<()> {
+    /// Record a message Rohan sent to the task and return its id; an empty
+    /// one is ignored. `outbox_id`: the outbox row that carries it, or empty.
+    pub fn add_rohan_message(
+        &self,
+        task_id: &str,
+        text: &str,
+        via: &str,
+        outbox_id: &str,
+    ) -> rusqlite::Result<Option<i64>> {
         if text.trim().is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         self.conn.execute(
-            "INSERT INTO rohan_messages (task_id, text, via, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![task_id, text, via, session::unix_now() as i64],
+            "INSERT INTO rohan_messages (task_id, text, via, created_at, outbox_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![task_id, text, via, session::unix_now() as i64, outbox_id],
         )?;
+        Ok(Some(self.conn.last_insert_rowid()))
+    }
+
+    /// Forget a message that did not reach the task.
+    pub fn remove_rohan_message(&self, id: i64) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM rohan_messages WHERE id = ?1", params![id])?;
         Ok(())
     }
 
     /// Rohan's messages to the task that were not used for `point` yet,
-    /// newest first.
+    /// newest first. One sent through the outbox counts only while it is
+    /// being sent or once it is delivered, not when it failed or he took it
+    /// back. `outbox_done` forgets delivered ids after 7 days, so a chat
+    /// message can be quoted for 7 days.
     pub fn rohan_messages(&self, task_id: &str, point: &str) -> Vec<RohanMessage> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, text, via, used_for FROM rohan_messages WHERE task_id = ?1 ORDER BY id DESC",
+            "SELECT id, text, via, used_for FROM rohan_messages WHERE task_id = ?1
+             AND (outbox_id = ''
+                  OR outbox_id IN (SELECT id FROM outbox_done)
+                  OR outbox_id IN (SELECT id FROM outbox WHERE state = 'sending'))
+             ORDER BY id DESC",
         ) else {
             return Vec::new();
         };
@@ -1842,14 +1875,57 @@ mod tests {
     }
 
     #[test]
+    fn only_a_message_that_arrives_can_be_quoted() {
+        use crate::outbox::{FAILED, REPLY, SENDING};
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let send = |id: &str, text: &str| {
+            let row = OutRow::new(id.into(), "o1", REPLY, text, SENDING);
+            assert!(db.outbox_add(&row).unwrap());
+        };
+        let texts = || -> Vec<String> {
+            let m = db.rohan_messages(&t.id, "merge");
+            m.into_iter().map(|m| m.text).collect()
+        };
+        send("m1", "merge it");
+        assert_eq!(texts(), ["merge it"], "being sent");
+        db.outbox_fail("m1", "no pane").unwrap();
+        assert!(texts().is_empty(), "failed");
+        assert!(db.outbox_claim("m1", FAILED, SENDING, 5));
+        assert_eq!(texts(), ["merge it"], "sent again");
+        db.outbox_delivered("m1", 100).unwrap();
+        assert_eq!(texts(), ["merge it"], "delivered");
+        db.outbox_forget(101).unwrap();
+        assert!(texts().is_empty(), "delivered long ago");
+
+        send("m2", "ship it");
+        db.outbox_fail("m2", "no pane").unwrap();
+        assert!(db.outbox_discard("m2"));
+        assert!(texts().is_empty(), "discarded");
+        send("m3", "go");
+        let id = db.rohan_messages(&t.id, "merge")[0].id;
+        db.use_rohan_message(id, "merge").unwrap();
+        db.outbox_remove("m3").unwrap();
+        assert!(db.rohan_messages(&t.id, "plan").is_empty(), "taken back");
+        // Sent again under the same id: the new text, and still used.
+        send("m3", "wait");
+        assert!(texts().is_empty());
+        let m = db.rohan_messages(&t.id, "plan");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].text, "wait");
+    }
+
+    #[test]
     fn a_message_is_used_once_per_point() {
         let mut db = Db::open_in_memory().unwrap();
         let t = db
             .create_task("o1", "default", IngestKind::Feature, "plan", None)
             .unwrap();
-        db.add_rohan_message(&t.id, "  ", "x").unwrap();
-        db.add_rohan_message(&t.id, "older", "x").unwrap();
-        db.add_rohan_message(&t.id, "newer", "x").unwrap();
+        db.add_rohan_message(&t.id, "  ", "x", "").unwrap();
+        db.add_rohan_message(&t.id, "older", "x", "").unwrap();
+        db.add_rohan_message(&t.id, "newer", "x", "").unwrap();
         let texts = |point: &str| -> Vec<String> {
             let m = db.rohan_messages(&t.id, point);
             m.into_iter().map(|m| m.text).collect()

@@ -59,6 +59,8 @@ EOF2
 }
 pane_env() { tr '\0' '\n' < "/proc/$(tmux display-message -p -t "=fake-$1:" '#{pane_pid}')/environ"; }
 
+# As if the shell that starts the tmux server had sourced the file.
+export SAIL_API_KEY=fake-sail
 start claude aaaaaaaa-1111-2222-3333-444444444444
 start pi bbbbbbbb-1111-2222-3333-444444444444
 check "claude: orchestra's settings" "$(sets ORCHESTRA_MODEL < "$HOME/claude.env")" 1

@@ -94,13 +94,16 @@ const BUILTIN: &[&str] = &[
     "ant",
 ];
 
+/// Whether `name` is not secret and needed by any program.
+pub(crate) fn is_basic(name: &str) -> bool {
+    BASICS.contains(&name) || name.starts_with("LC_")
+}
+
 /// Whether an agent on `backend` gets the variable `name`. `provider_vars`
 /// says whether pi's provider in use reads it.
 fn wanted(name: &str, backend: Backend, provider_vars: &dyn Fn(&str) -> bool) -> bool {
     let starts = |prefixes: &[&str]| prefixes.iter().any(|p| name.starts_with(p));
-    let basic = BASICS.contains(&name)
-        || name.starts_with("LC_")
-        || PROXIES.iter().any(|p| name.eq_ignore_ascii_case(p));
+    let basic = is_basic(name) || PROXIES.iter().any(|p| name.eq_ignore_ascii_case(p));
     let setting =
         name.starts_with("ORCHESTRA_") && !name.split('_').any(|p| SECRET_PARTS.contains(&p));
     basic
@@ -186,27 +189,32 @@ fn last_provider(session_dir: &Path) -> Option<String> {
 }
 
 /// The providers a pi session uses: its model's and the one it was last
-/// switched to, else the default one. Empty: unknown.
+/// switched to, else the default one. Empty: unknown, also when a model is
+/// named without its provider, as any provider may serve it.
 fn pi_providers(
     session_dir: Option<&Path>,
     model: Option<&str>,
     file: &BTreeMap<String, String>,
 ) -> Vec<String> {
-    let mut out: Vec<String> = model.and_then(provider_of).into_iter().collect();
-    out.extend(session_dir.and_then(last_provider));
-    if out.is_empty() {
-        let set = |k: &str| file.get(k).filter(|v| !v.is_empty());
-        out.extend(
-            set("ORCHESTRA_PROVIDER")
-                .cloned()
-                .or_else(|| set("ORCHESTRA_MODEL").and_then(|m| provider_of(m)))
-                .or_else(|| {
-                    let settings = config::pi_settings()?;
-                    settings["defaultProvider"].as_str().map(str::to_string)
-                }),
-        );
+    let last = session_dir.and_then(last_provider);
+    if let Some(m) = model {
+        return match provider_of(m) {
+            Some(p) => [p].into_iter().chain(last).collect(),
+            None => Vec::new(),
+        };
     }
-    out
+    if last.is_some() {
+        return last.into_iter().collect();
+    }
+    let set = |k: &str| file.get(k).filter(|v| !v.is_empty());
+    let default = match (set("ORCHESTRA_PROVIDER"), set("ORCHESTRA_MODEL")) {
+        (Some(p), _) => Some(p.clone()),
+        (None, Some(m)) => provider_of(m),
+        (None, None) => {
+            config::pi_settings().and_then(|s| s["defaultProvider"].as_str().map(str::to_string))
+        }
+    };
+    default.into_iter().collect()
 }
 
 /// What bash makes of the env file: the variables it sets with their values,
@@ -422,7 +430,12 @@ mod tests {
         assert_eq!(pi_providers(d, None, &file), ["groq"]);
         assert_eq!(pi_providers(None, None, &file), ["xai"]);
         let file = map(&[("ORCHESTRA_MODEL", "a/b")]);
-        assert_eq!(pi_providers(None, Some("no-slash"), &file), ["a"]);
+        assert_eq!(pi_providers(None, None, &file), ["a"]);
+        // A model without its provider: unknown, whatever was used before.
+        assert!(pi_providers(None, Some("no-slash"), &file).is_empty());
+        assert!(pi_providers(d, Some("no-slash"), &file).is_empty());
+        let file = map(&[("ORCHESTRA_MODEL", "no-slash")]);
+        assert!(pi_providers(None, None, &file).is_empty());
     }
 
     #[test]

@@ -748,19 +748,36 @@ pub(crate) fn tell_via(db: &Db, session_id: Option<&str>) -> Result<Option<Strin
 }
 
 /// Record a told text as Rohan's words, which the task's orchestrator may
-/// quote as an approval. `via`: as `tell_via` returns it.
+/// quote as an approval; returns its id. `via`: as `tell_via` returns it.
 pub(crate) fn record_tell(
     db: &Db,
     task_id: &str,
     via: Option<&str>,
     text: &str,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     let via = match via {
         Some(p) => format!("through the {p} project orchestrator"),
         None => "from his shell".to_string(),
     };
-    db.add_rohan_message(task_id, text, &via)
+    db.add_rohan_message(task_id, text, &via, "")
         .map_err(|e| format!("task DB write failed: {e}"))
+}
+
+/// The result of a tell. After an error, also when it is not known whether
+/// the text arrived, its record `id` is removed: Rohan says it again.
+fn settle_tell<E: std::fmt::Display>(
+    db: &Db,
+    id: Option<i64>,
+    sent: Result<(), E>,
+) -> Result<(), String> {
+    let Err(e) = sent else {
+        return Ok(());
+    };
+    let mut why = format!("Not told: {e}");
+    if let Some(Err(e)) = id.map(|id| db.remove_rohan_message(id)) {
+        why.push_str(&format!(" (and its record was not removed: {e})"));
+    }
+    Err(why)
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
@@ -824,9 +841,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let sent_at = session::unix_now();
             let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
             let message = Message::pasted(&relay_text(via.as_deref(), &text));
-            record_tell(&db, &t.id, via.as_deref(), &text)?;
-            commands::resume_and_send(&mut orch, &message, &state)
-                .map_err(|e| format!("Not told: {e}"))?;
+            let id = record_tell(&db, &t.id, via.as_deref(), &text)?;
+            let sent = commands::resume_and_send(&mut orch, &message, &state);
+            settle_tell(&db, id, sent)?;
             if via.is_some() {
                 set_reply_owed(&t.id, sent_at);
             }
@@ -1036,6 +1053,21 @@ mod tests {
                 ("approve the plan", "through the gpu project orchestrator"),
             ]
         );
+    }
+
+    #[test]
+    fn a_failed_tell_cannot_be_quoted() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let tell = |text: &str| record_tell(&db, &t.id, None, text).unwrap();
+        settle_tell(&db, tell("go"), Ok::<(), String>(())).unwrap();
+        let e = settle_tell(&db, tell("merge it"), Err("agent exited")).unwrap_err();
+        assert_eq!(e, "Not told: agent exited");
+        let m = db.rohan_messages(&t.id, "merge");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].text, "go");
     }
 
     #[test]

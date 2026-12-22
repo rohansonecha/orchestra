@@ -150,7 +150,7 @@ pub(crate) fn env_file_entries(content: &str) -> Vec<(String, String)> {
 
 /// Load ~/.orchestra/env into this process, without overriding variables
 /// already set. Agents get only their part of the file (agent_env.rs), and
-/// tmux gets none of it (`loaded_names`); this gives the
+/// tmux gets none of it (`file_names`); this gives the
 /// TUI's own child processes (e.g. `pi --list-models` for the /model
 /// picker) the same provider settings, so pi lists the same models here as
 /// inside a session.
@@ -158,22 +158,33 @@ pub fn load_env_file() {
     let Ok(content) = std::fs::read_to_string(crate::paths::env_file()) else {
         return;
     };
-    let mut names = Vec::new();
-    for (k, v) in env_file_entries(&content) {
+    let entries = env_file_entries(&content);
+    let _ = FILE_NAMES.set(private_names(&entries));
+    for (k, v) in entries {
         if std::env::var_os(&k).is_none() {
-            std::env::set_var(&k, v);
-            names.push(k);
+            std::env::set_var(k, v);
         }
     }
-    let _ = LOADED.set(names);
 }
 
-/// The variables `load_env_file` set.
-static LOADED: OnceLock<Vec<String>> = OnceLock::new();
+/// What `file_names` returns.
+static FILE_NAMES: OnceLock<Vec<String>> = OnceLock::new();
 
-/// The variables this process has only because `load_env_file` set them.
-pub fn loaded_names() -> &'static [String] {
-    LOADED.get().map_or(&[], Vec::as_slice)
+/// The names in ~/.orchestra/env that tmux must not get, whether
+/// `load_env_file` set them or the shell that started orchestra had them
+/// already. Empty when the file was not loaded.
+pub fn file_names() -> &'static [String] {
+    FILE_NAMES.get().map_or(&[], Vec::as_slice)
+}
+
+/// The names of `entries` without the basics (PATH, locale, ...), which tmux
+/// itself needs.
+fn private_names(entries: &[(String, String)]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|(k, _)| k.clone())
+        .filter(|k| !crate::agent_env::is_basic(k))
+        .collect()
 }
 
 /// Parse `ref: refs/heads/main\tHEAD` from `git ls-remote --symref`.
@@ -257,6 +268,13 @@ pub(crate) mod tests {
             ]
         );
         assert_eq!(env_file_value(env, "A").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn private_names_leave_out_the_basics() {
+        // PATH is set in every process: names already set count too.
+        let e = env_file_entries("PATH=/x\nLC_ALL=C\nA_KEY=1\nORCHESTRA_MODEL=m\n");
+        assert_eq!(private_names(&e), ["A_KEY", "ORCHESTRA_MODEL"]);
     }
 
     #[test]

@@ -1551,9 +1551,9 @@ mod tests {
         assert_eq!(db.task(&id).unwrap().phase, "investigate");
         assert!(db.approvals_for(&id).is_empty());
         let chat = "in the task's chat";
-        db.add_rohan_message(&id, "Move this task to done.", chat)
+        db.add_rohan_message(&id, "Move this task to done.", chat, "")
             .unwrap();
-        db.add_rohan_message(&id, "skip to test", chat).unwrap();
+        db.add_rohan_message(&id, "skip to test", chat, "").unwrap();
         let m =
             move_task_said(&mut db, &id, "done", &orch, Some("move this task to done")).unwrap();
         assert_eq!(db.task(&id).unwrap().phase, "done");
@@ -1583,7 +1583,7 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");
         let orch = Caller::Member(Role::Orchestrator);
-        db.add_rohan_message(&id, "looks wrong to me", "in the task's chat")
+        db.add_rohan_message(&id, "looks wrong to me", "in the task's chat", "")
             .unwrap();
         let said = Some("looks good");
         let e = move_task_said(&mut db, &id, "implementation", &orch, said).unwrap_err();
@@ -1616,7 +1616,7 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "review");
         let orch = Caller::Member(Role::Orchestrator);
-        db.add_rohan_message(&id, "do not merge yet", "in the task's chat")
+        db.add_rohan_message(&id, "do not merge yet", "in the task's chat", "")
             .unwrap();
         let e = approve(&db, &id, ApprovalPoint::Merge, Some("merge"), &orch).unwrap_err();
         assert!(e.contains("quote a whole message, not a part"), "{e}");
@@ -1655,7 +1655,7 @@ mod tests {
             assert!(e.contains("only Rohan approves the plan"), "{e}");
         }
         assert!(db.approvals_for(&id).is_empty());
-        db.add_rohan_message(&id, "Looks good", "in the task's chat")
+        db.add_rohan_message(&id, "Looks good", "in the task's chat", "")
             .unwrap();
         let said = Some("looks good");
         approve(&db, &id, ApprovalPoint::Plan, said, &orch).unwrap();
@@ -1698,7 +1698,7 @@ mod tests {
     fn workers_and_leads_cannot_approve() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");
-        db.add_rohan_message(&id, "go", "in the task's chat")
+        db.add_rohan_message(&id, "go", "in the task's chat", "")
             .unwrap();
         for who in [
             Caller::Member(Role::Implementer),
