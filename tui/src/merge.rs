@@ -31,11 +31,15 @@ fn may_merge(caller: &Caller, mode: Mode) -> Result<(), String> {
     Ok(())
 }
 
+/// A small fix made straight from Investigate: it has no plan, test or review.
+fn is_small_fix(dir: &Path, phases: &Phases, phase: &str) -> bool {
+    phase == phases.first().key && !dir.join("plan.md").exists()
+}
+
 /// Whether the documents in `dir`, the task's document folder, say that
 /// testing and review are finished.
 fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
-    // A small fix made straight from Investigate has no plan, test or review.
-    if phase == phases.first().key && !dir.join("plan.md").exists() {
+    if is_small_fix(dir, phases, phase) {
         return Ok(());
     }
     if phases.next(phase).and_then(|p| p.approval) != Some(ApprovalPoint::Merge) {
@@ -75,6 +79,23 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Refuse a `head` that is not the commit review.md says was reviewed, such
+/// as one pushed after the last round. `check_pr` ties `head` to the PR.
+fn check_reviewed_commit(review: &str, head: &str) -> Result<(), String> {
+    let reviewed = review
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("**Reviewed commit:**"))
+        .map(|id| id.trim().trim_matches('`'))
+        .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    if reviewed.is_some_and(|id| id.starts_with(head)) {
+        return Ok(());
+    }
+    Err(format!(
+        "review.md says the reviewed commit is {}, not {head}; have the reviewer review the new commit",
+        reviewed.unwrap_or("missing")
+    ))
 }
 
 /// The lines of `text` outside code blocks. A block that is never closed is
@@ -465,7 +486,13 @@ pub fn run(
 ) -> Result<String, String> {
     let mode = db.task_mode(&task.id);
     may_merge(caller, mode.mode)?;
-    docs_ready(&paths::task_dir(&task.id), &db.phases(), &task.phase)?;
+    let (dir, phases) = (paths::task_dir(&task.id), db.phases());
+    docs_ready(&dir, &phases, &task.phase)?;
+    if !is_small_fix(&dir, &phases, &task.phase) {
+        let review = std::fs::read_to_string(dir.join("review.md"))
+            .map_err(|e| format!("review.md: {e}"))?;
+        check_reviewed_commit(&review, head)?;
+    }
     let url = merge_pr(&worktrees_of(db, &task.id), number, head, &run_gh)?;
     let point = ApprovalPoint::Merge.as_str();
     if db.unused_approval(&task.id, point).is_none() {
@@ -642,6 +669,28 @@ mod tests {
         for state in ["ready", "done"] {
             write("review.md", &table(state, "resolved"));
             assert_eq!(ready("review"), Ok(()));
+        }
+    }
+
+    #[test]
+    fn head_must_be_the_reviewed_commit() {
+        for line in [OID.to_string(), format!("`{OID}`")] {
+            let review = format!("# Review\n\n**Reviewed commit:** {line}\n");
+            assert_eq!(check_reviewed_commit(&review, "abc1234"), Ok(()));
+            assert_eq!(check_reviewed_commit(&review, OID), Ok(()));
+            assert_eq!(
+                check_reviewed_commit(&review, "fff1234").unwrap_err(),
+                format!("review.md says the reviewed commit is {OID}, not fff1234; have the reviewer review the new commit")
+            );
+        }
+        let template = docs::spec("review").unwrap().template;
+        assert!(template.contains("**Reviewed commit:**"));
+        for review in ["# Review\n", "**Reviewed commit:** abc1234\n", template] {
+            let e = check_reviewed_commit(review, "abc1234").unwrap_err();
+            assert!(
+                e.contains("the reviewed commit is missing, not abc1234"),
+                "{e}"
+            );
         }
     }
 

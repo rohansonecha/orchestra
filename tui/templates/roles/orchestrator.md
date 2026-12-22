@@ -119,7 +119,8 @@ Phases can change while you work; `orchestra phase list` shows the current table
    `orchestra task merge <pr> --head <reviewed commit>` as a command of its
    own, and go on. It checks the mode, test-plan.md, review.md and CI, and
    squash-merges. If it refuses, fix the reason it prints; do not merge
-   another way. In the loop it always refuses: merge with `gh pr merge` after
+   another way. A commit pushed after the last review round, a rebase
+   included, needs a short review round first. In the loop it always refuses: merge with `gh pr merge` after
    Rohan's approval.)
 7. After the merge, move the task into that phase with
    `orchestra task move <its key>` (it is refused without the merge approval)
