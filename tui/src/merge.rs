@@ -185,6 +185,11 @@ fn cells(row: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether a table cell says "nothing here".
+fn is_blank(cell: &str) -> bool {
+    matches!(cell.to_lowercase().as_str(), "" | "-" | "—" | "none")
+}
+
 /// Issues under "## Issues" that are not resolved or withdrawn: rows of its
 /// table, "### " headings without a row, and "**Status:**" lines. Whatever
 /// cannot be read counts as open, so a review in another format is refused
@@ -204,8 +209,11 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
     let groups = tables(&lines);
     for row in groups.iter().take(1).flatten().flat_map(|t| &t.rows) {
         let id = row[0].clone();
-        // How a review without issues fills the table.
-        if matches!(id.to_lowercase().as_str(), "" | "-" | "—" | "none") {
+        if is_blank(&id) {
+            // A review without issues fills the table with one blank row.
+            if row.get(2).is_some_and(|s| !is_blank(s)) {
+                open.push("an issue without an id".to_string());
+            }
             continue;
         }
         if !row.get(2).is_some_and(|s| settled(s)) {
@@ -829,6 +837,14 @@ mod tests {
             "{resolved}\n| R2 | low | open | b |\n| R3 | low | open | c |\n|---|---|---|---|\n"
         ))
         .starts_with(&["R2".to_string(), "R3".to_string()]));
+        // A row without an id, unless it has no status either.
+        for id in ["", "-", "—", "None"] {
+            assert_eq!(
+                open(&format!("{HEAD}| {id} | high | open | y |\n")),
+                ["an issue without an id"]
+            );
+            assert!(open(&format!("{HEAD}| {id} | - | {id} | |\n")).is_empty());
+        }
         // A heading without a row, whatever its status says.
         for status in ["open", "resolved"] {
             assert_eq!(
