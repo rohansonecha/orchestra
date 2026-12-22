@@ -9,14 +9,13 @@ tests/word_delete.sh, which gives it a private tmux server and a temp HOME; it
 refuses to run without one. Arguments name the cases to run (kitty, legacy,
 opted_out, session_visit); none runs them all.
 """
-import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time
+import json, os, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
-from vt import ROWS, COLS, Screen, replay
+from tui import ATTRS_QUERY, Tui
 
 PUSH, POP = b"\x1b[>1u", b"\x1b[<1u"
-KITTY_QUERY, ATTRS_QUERY, LEAVE = b"\x1b[?u", b"\x1b[c", b"\x1b[?1049l"
-ENTER, MOUSE_OFF = b"\x1b[?1049h", b"\x1b[?1000l"
+ENTER, LEAVE, MOUSE_OFF = b"\x1b[?1049h", b"\x1b[?1049l", b"\x1b[?1000l"
 TYPED = "fix the bug"
 failed = []
 
@@ -27,52 +26,8 @@ def check(case, ok, what, detail=""):
         failed.append(case)
 
 
-class Tui:
-    def __init__(self, kitty, env=None):
-        self.kitty = kitty
-        self.out, self.answered = b"", 0
-        self.screen, self.tail = Screen(), b""
-        self.closed = False
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            os.environ.pop("ORCHESTRA_NO_KITTY_KEYS", None)
-            os.environ.update(TERM="xterm-256color", COLORTERM="truecolor", **(env or {}))
-            os.execv(BIN, [BIN])
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
-
-    def answer(self):
-        """Reply to each query once, in the order they were written."""
-        while True:
-            found = [(self.out.find(q, self.answered), q) for q in (KITTY_QUERY, ATTRS_QUERY)]
-            found = [f for f in found if f[0] >= 0]
-            if not found:
-                return
-            at, query = min(found)
-            self.answered = at + len(query)
-            if query == ATTRS_QUERY:
-                os.write(self.fd, b"\x1b[?62;22c")
-            elif self.kitty:
-                os.write(self.fd, b"\x1b[?0u")
-
-    def pump(self, seconds, stop=None):
-        """Read output until stop() is true; False if it never was."""
-        end = time.monotonic() + seconds
-        while not (stop and stop()):
-            left = end - time.monotonic()
-            if left <= 0 or self.closed:
-                return False
-            if select.select([self.fd], [], [], min(left, 0.1))[0]:
-                try:
-                    data = os.read(self.fd, 65536)
-                except OSError:  # EIO: the process has exited
-                    data = b""
-                if not data:
-                    self.closed = True
-                    continue
-                self.out += data
-                self.answer()
-                self.tail = replay(self.screen, self.tail + data)
-        return True
+class PromptTui(Tui):
+    """A TUI whose prompt holds TYPED."""
 
     def row(self):
         """The prompt row: the one that starts with what was typed."""
@@ -112,15 +67,9 @@ class Tui:
             time.sleep(0.05)
         return False
 
-    def close(self):
-        if self.pid:
-            os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
-        os.close(self.fd)
-
 
 def kitty():
-    tui = Tui(kitty=True)
+    tui = PromptTui(BIN, kitty=True)
     try:
         tui.start()
         asked, pushed = tui.out.find(ATTRS_QUERY), tui.out.find(PUSH)
@@ -144,7 +93,7 @@ def kitty():
 
 
 def legacy():
-    tui = Tui(kitty=False)
+    tui = PromptTui(BIN, kitty=False)
     try:
         tui.start()
         check("E5", PUSH not in tui.out, "legacy: protocol never pushed", "push found")
@@ -160,7 +109,7 @@ def legacy():
 
 
 def opted_out():
-    tui = Tui(kitty=True, env={"ORCHESTRA_NO_KITTY_KEYS": "1"})
+    tui = PromptTui(BIN, kitty=True, env={"ORCHESTRA_NO_KITTY_KEYS": "1"})
     try:
         tui.start()
         check("E9", PUSH not in tui.out, "ORCHESTRA_NO_KITTY_KEYS=1: protocol never pushed", "push found")
@@ -185,7 +134,7 @@ def seed_session():
 def session_visit():
     """Open a session and detach: the protocol is off while tmux has the terminal."""
     seed_session()
-    tui = Tui(kitty=True)
+    tui = PromptTui(BIN, kitty=True)
     try:
         assert tui.pump(10, lambda: "Sessions (1)" in tui.screen.text()), "session not loaded:\n" + tui.screen.text()
         os.write(tui.fd, b"\t")  # from the board to the Sessions view

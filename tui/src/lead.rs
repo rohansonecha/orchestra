@@ -84,12 +84,23 @@ pub(crate) struct Ops<'a> {
     pub save: &'a dyn Fn(&Session),
 }
 
+/// An open lock file, unlocked on drop. Closing the file is not enough: a
+/// child being started by another thread has a copy of it until it execs, and
+/// the lock lasts while any copy is open.
+pub struct LockFile(pub(crate) std::fs::File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Hold `~/.orchestra/locks/<name>.lock` until the returned file is dropped.
 /// Serializes `ensure` for one tmux name across threads and processes (the
 /// TUI, `orchestra serve`, `orchestra project start`).
-pub(crate) fn lock(name: &str) -> Result<std::fs::File, String> {
+pub(crate) fn lock(name: &str) -> Result<LockFile, String> {
     let f = open_lock(&locks_dir(), name)?;
-    f.lock().map_err(|e| format!("cannot lock {name}: {e}"))?;
+    f.0.lock().map_err(|e| format!("cannot lock {name}: {e}"))?;
     Ok(f)
 }
 
@@ -98,7 +109,7 @@ pub(crate) fn locks_dir() -> PathBuf {
 }
 
 /// Open `<dir>/<name>.lock`, creating both, without locking it.
-pub(crate) fn open_lock(dir: &Path, name: &str) -> Result<std::fs::File, String> {
+pub(crate) fn open_lock(dir: &Path, name: &str) -> Result<LockFile, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let path = dir.join(format!("{name}.lock"));
     std::fs::OpenOptions::new()
@@ -106,6 +117,7 @@ pub(crate) fn open_lock(dir: &Path, name: &str) -> Result<std::fs::File, String>
         .truncate(false)
         .write(true)
         .open(&path)
+        .map(LockFile)
         .map_err(|e| format!("cannot open {}: {e}", path.display()))
 }
 
