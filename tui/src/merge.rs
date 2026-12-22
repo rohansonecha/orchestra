@@ -162,7 +162,8 @@ impl Check {
 }
 
 /// Whether `pr` can be merged at `head`, the commit that was reviewed.
-fn check_pr(pr: &Pr, head: &str) -> Result<(), String> {
+/// `has_ci`: the repo has CI workflows, so a PR without checks waits for them.
+fn check_pr(pr: &Pr, head: &str, has_ci: bool) -> Result<(), String> {
     let n = pr.number;
     if pr.state != "OPEN" {
         return Err(format!("PR #{n} is {}, not open", pr.state.to_lowercase()));
@@ -181,6 +182,12 @@ fn check_pr(pr: &Pr, head: &str) -> Result<(), String> {
     }
     if pr.mergeable == "CONFLICTING" {
         return Err(format!("PR #{n} conflicts with its base branch; rebase it"));
+    }
+    // Right after a push GitHub lists no checks yet.
+    if has_ci && pr.status_check_rollup.iter().flatten().next().is_none() {
+        return Err(format!(
+            "PR #{n} has no checks yet, and the repo has CI workflows; run the same command when they finish"
+        ));
     }
     let names = |result: CheckResult| -> Option<String> {
         let names: Vec<&str> = pr
@@ -201,6 +208,19 @@ fn check_pr(pr: &Pr, head: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether the repo checked out at `worktree` has GitHub Actions workflows.
+fn has_ci(worktree: &Path) -> bool {
+    let top = repo::git(worktree, &["rev-parse", "--show-toplevel"])
+        .map_or_else(|| worktree.to_path_buf(), PathBuf::from);
+    std::fs::read_dir(top.join(".github/workflows")).is_ok_and(|files| {
+        files.flatten().any(|f| {
+            f.path()
+                .extension()
+                .is_some_and(|e| e == "yml" || e == "yaml")
+        })
+    })
 }
 
 /// Runs `gh` in a folder; returns its stdout, or its trimmed stderr as the error.
@@ -256,7 +276,7 @@ fn merge_pr(
     gh: Gh,
 ) -> Result<String, String> {
     let (dir, pr) = find_pr(worktrees, number, gh)?;
-    check_pr(&pr, head)?;
+    check_pr(&pr, head, has_ci(&dir))?;
     gh(
         &dir,
         &[
@@ -492,9 +512,11 @@ mod tests {
 
     #[test]
     fn check_pr_refusals() {
-        let check = |changes: Value, head: &str| {
-            check_pr(&serde_json::from_value(pr_json(changes)).unwrap(), head)
+        let check_with = |changes: Value, head: &str, has_ci: bool| {
+            let pr: Pr = serde_json::from_value(pr_json(changes)).unwrap();
+            check_pr(&pr, head, has_ci)
         };
+        let check = |changes: Value, head: &str| check_with(changes, head, false);
         let run = |status: &str, conclusion: &str| json!({"statusCheckRollup": [{"name": "ci", "status": status, "conclusion": conclusion}]});
         let context =
             |state: &str| json!({"statusCheckRollup": [{"context": "ext", "state": state}]});
@@ -509,6 +531,13 @@ mod tests {
             assert_eq!(check(ok, "abc1234"), Ok(()));
         }
         assert_eq!(check(json!({}), OID), Ok(()));
+        assert_eq!(check_with(json!({}), OID, true), Ok(()));
+        for none in [json!([]), json!(null)] {
+            assert_eq!(
+                check_with(json!({"statusCheckRollup": none}), OID, true).unwrap_err(),
+                "PR #65 has no checks yet, and the repo has CI workflows; run the same command when they finish"
+            );
+        }
 
         let moved = format!("PR #65 is now at {OID}, not at the reviewed commit ");
         for (changes, head, want) in [
@@ -573,6 +602,21 @@ mod tests {
     }
 
     #[test]
+    fn has_ci_needs_a_workflow_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workflows = tmp.path().join(".github/workflows");
+        assert!(!has_ci(tmp.path()));
+        std::fs::create_dir_all(&workflows).unwrap();
+        assert!(!has_ci(tmp.path()));
+        for name in ["ci.yml", "ci.yaml"] {
+            let file = workflows.join(name);
+            std::fs::write(&file, "").unwrap();
+            assert!(has_ci(tmp.path()), "{name}");
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
     fn another_tasks_pr_is_refused() {
         for changes in [
             json!({"headRefName": "fix/other"}),
@@ -631,6 +675,19 @@ mod tests {
             merges[0].1,
             ["pr", "merge", "65", "--squash", "--match-head-commit", OID]
         );
+
+        // The repo has CI, and it has not reported any check yet.
+        let tmp = tempfile::tempdir().unwrap();
+        let workflows = tmp.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("ci.yml"), "").unwrap();
+        let gh = |_: &Path, args: &[&str]| {
+            assert_eq!(args[..2], ["pr", "view"]);
+            Ok(pr_json(json!({"statusCheckRollup": []})).to_string())
+        };
+        let worktrees = [(tmp.path().to_path_buf(), "fix/x".to_string())];
+        let e = merge_pr(&worktrees, 65, "abc1234", &gh).unwrap_err();
+        assert!(e.contains("has no checks yet"), "{e}");
     }
 
     #[test]
