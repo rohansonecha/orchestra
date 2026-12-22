@@ -9420,6 +9420,27 @@ mod reply_command_tests {
         assert_eq!(app.rhs_input, "see");
     }
 
+    // Under the kitty protocol Shift+Delete arrives as Backspace + SHIFT.
+    #[test]
+    fn shift_backspace_removes_a_whole_paste() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SHIFT);
+        let (mut app, _) = reply_app();
+        app.paste("see ");
+        app.paste("one\ntwo");
+        crate::keys::handle_key(&mut app, key);
+        assert_eq!(app.rhs_input, "see ");
+
+        let (mut app, _) = super::tests::board_app();
+        app.mode = ViewMode::Agent;
+        app.input_mode = InputMode::Dispatch;
+        app.paste("see ");
+        app.paste("one\ntwo");
+        assert_eq!(app.input, "see [Pasted text #1 +2 lines]");
+        crate::keys::handle_key(&mut app, key);
+        assert_eq!(app.input, "see ");
+    }
+
     #[test]
     fn reply_box_runs_phase_list_locally() {
         let (mut app, _) = reply_app();

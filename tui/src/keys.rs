@@ -17,7 +17,27 @@ use crate::line_edit;
 use crate::message::paste_token;
 use crate::session::{self, SessionState};
 
+/// Ctrl+[, Ctrl+I and Ctrl+M as Esc, Tab and Enter, which is what they are
+/// without the kitty protocol (keyboard.rs).
+fn legacy_ctrl(key: event::KeyEvent) -> event::KeyEvent {
+    let code = match key.code {
+        KeyCode::Char('[') => KeyCode::Esc,
+        KeyCode::Char('i') => KeyCode::Tab,
+        KeyCode::Char('m') => KeyCode::Enter,
+        _ => return key,
+    };
+    if key.modifiers != KeyModifiers::CONTROL {
+        return key;
+    }
+    event::KeyEvent {
+        code,
+        modifiers: KeyModifiers::NONE,
+        ..key
+    }
+}
+
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
+    let key = legacy_ctrl(key);
     app.sync_rhs_draft();
     // The user has moved on; a late outside-session scan must not jump the selection.
     app.pending_row = None;
@@ -188,7 +208,9 @@ pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool 
         }
         _ => {
             if key.code == KeyCode::Backspace
-                && key.modifiers.is_empty()
+                && !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 && delete_token(&mut app.rhs_input, &mut app.rhs_cursor, &app.rhs_pastes)
             {
                 return false;
@@ -782,7 +804,9 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
         return true;
     }
     if key.code == KeyCode::Backspace
-        && key.modifiers.is_empty()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         && delete_token(&mut app.input, &mut app.cursor_pos, &app.pastes)
     {
         return false;
@@ -824,6 +848,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
 }
 
 pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
+    crate::keyboard::suspend(&mut io::stdout()).ok();
     // Disable mouse capture while tmux owns the terminal; re-enable on return.
     execute!(io::stdout(), event::DisableMouseCapture).ok();
     disable_raw_mode().ok();
@@ -843,6 +868,7 @@ pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
         Clear(ClearType::All)
     )
     .ok();
+    crate::keyboard::resume(&mut io::stdout()).ok();
 
     match status {
         Ok(s) if !s.success() => {
@@ -852,5 +878,29 @@ pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
             *status_message = format!("tmux attach failed: {e}");
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    #[test]
+    fn legacy_ctrl_keys_keep_their_meaning() {
+        let ctrl = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        for (c, code) in [
+            ('[', KeyCode::Esc),
+            ('i', KeyCode::Tab),
+            ('m', KeyCode::Enter),
+        ] {
+            assert_eq!(
+                legacy_ctrl(ctrl(c)),
+                KeyEvent::new(code, KeyModifiers::NONE)
+            );
+        }
+        assert_eq!(legacy_ctrl(ctrl('w')), ctrl('w'));
+        let plain = KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert_eq!(legacy_ctrl(plain), plain);
     }
 }

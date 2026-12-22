@@ -34,6 +34,10 @@ bash "$SCRIPT_DIR/typing.sh"
 bash "$SCRIPT_DIR/board_copy.sh"
 echo ""
 
+echo "--- Word delete keys (kitty protocol) ---"
+bash "$SCRIPT_DIR/word_delete.sh"
+echo ""
+
 echo "--- orchestra task CLI ---"
 (cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
 echo ""

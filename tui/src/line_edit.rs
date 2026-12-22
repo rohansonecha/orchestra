@@ -3,8 +3,9 @@
 //
 // Terminals send many of these as control characters: VS Code / code-server
 // turn Option+Delete into Ctrl+W and Cmd+Delete into Ctrl+U, and macOS
-// terminals send Option+Delete as Alt+Backspace. A Ctrl or Alt combination
-// that isn't an editing key is ignored, never typed as its letter.
+// terminals send Option+Delete as Alt+Backspace (ESC DEL, or CSI 127;3u under
+// the kitty protocol orchestra requests; see keyboard.rs). A Ctrl or Alt
+// combination that isn't an editing key is ignored, never typed as its letter.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
