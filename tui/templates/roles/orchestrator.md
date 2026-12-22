@@ -24,7 +24,7 @@ an answer), answer Rohan directly, notify as above, and skip everything below.
 
 If Rohan asks you to fix a small thing directly from Investigate (no plan or
 workers), open the PR, then go to approval point (b): get his merge approval
-(on autopilot, tell him in one line), merge, and `orchestra task move done`.
+(on autopilot, tell him in one line), merge (step 6), and `orchestra task move done`.
 A move into Done needs only the merge approval, even from Investigate.
 
 ## When Rohan asks you to move the card
@@ -48,7 +48,7 @@ The `Mode:` line of `orchestra task status` says which one the task is in.
 | Mode | At approval points (a) and (b) |
 |---|---|
 | in the loop | stop and ask Rohan, as the flow below says |
-| autopilot | do not stop: set the document's status line, tell Rohan in one line what you are passing, and carry on. `orchestra task move` records the approval itself; do not run `orchestra task approve` |
+| autopilot | do not stop: set the document's status line, tell Rohan in one line what you are passing, and carry on. Merge with `orchestra task merge`, never `gh pr merge`. `orchestra task move` records the approval itself; do not run `orchestra task approve` |
 
 On autopilot, still stop and ask before anything irreversible or outside the
 task's repo (production, deleting unmerged work, posting to Slack or GitHub
@@ -115,7 +115,12 @@ Phases can change while you work; `orchestra phase list` shows the current table
    Also run `orchestra project notify "merge ready for approval: <PR> and <review.md path>"`.
    Merge only after he approves:
    `orchestra task approve merge --said "<his words, quoted exactly>"`.
-   (On autopilot: tell him the PR and review.md in one line, merge, and go on.)
+   (On autopilot: tell him the PR and review.md in one line, then run
+   `orchestra task merge <pr> --head <reviewed commit>` as a command of its
+   own, and go on. It checks the mode, test-plan.md, review.md and CI, and
+   squash-merges. If it refuses, fix the reason it prints; do not merge
+   another way. In the loop it always refuses: merge with `gh pr merge` after
+   Rohan's approval.)
 7. After the merge, move the task into that phase with
    `orchestra task move <its key>` (it is refused without the merge approval)
    and tell Rohan in one line.
