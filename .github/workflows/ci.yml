@@ -34,10 +34,12 @@ jobs:
         run: cargo test --release
       - name: phone page
         run: node ../tests/pwa_paste.mjs
-      - name: message delivery
+      - name: sessions and message delivery
         run: |
           sudo apt-get update
           sudo apt-get install -y tmux sqlite3
+          bash ../tests/basic.sh
+          bash ../tests/upgrade.sh
           cargo build
           bash ../tests/repo_and_prompt.sh
           bash ../tests/delivery.sh
