@@ -369,7 +369,7 @@ pub fn move_task_said(
 }
 
 /// The `said` of an approval the orchestrator gave itself on autopilot.
-fn autopilot_said(mode: &crate::db::ModeRow) -> String {
+pub(crate) fn autopilot_said(mode: &crate::db::ModeRow) -> String {
     let when = if mode.set_at > 0 {
         format!(" at {}", local_time(mode.set_at))
     } else {
@@ -896,6 +896,8 @@ Drive the Kanban task this session belongs to (or --task).
                                       counts as his approval for every gate it passes;
                                       the project orchestrator must pass --said
   approve <plan|merge> --said <text>  record Rohan's approval in his words
+  merge <pr> --head <commit>          on autopilot: squash-merge the task's PR at the
+                                      reviewed commit, once testing, review and CI passed
   mode [loop|autopilot] [--said <text>]
                                       show or set the task's mode; autopilot from
                                       the orchestrator needs --said quoting Rohan
@@ -930,6 +932,11 @@ pub enum Cmd {
     Approve {
         point: ApprovalPoint,
         said: String,
+    },
+    /// Merge the task's PR; autopilot only (merge.rs).
+    Merge {
+        pr: u64,
+        head: String,
     },
     /// Show (None) or set the task's mode.
     Mode {
@@ -982,6 +989,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             }
             "--task" => "--task",
             "--said" => "--said",
+            "--head" => "--head",
             "--role" => "--role",
             "--brief" => "--brief",
             "--model" => "--model",
@@ -1039,6 +1047,15 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             }
             Cmd::Approve { point, said }
         }
+        ["merge", n] => Cmd::Merge {
+            pr: n
+                .strip_prefix('#')
+                .unwrap_or(n)
+                .parse()
+                .map_err(|_| format!("merge needs a PR number, not {n}"))?,
+            head: need(&flags, "merge", "--head")?,
+        },
+        ["merge"] => return Err("merge needs a PR number".into()),
         ["mode"] => Cmd::Mode {
             mode: None,
             said: None,
@@ -1278,6 +1295,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if let Some(s) = autopilot_suggestion(&db, &task.project) {
                 println!("{s}");
             }
+        }
+        Cmd::Merge { pr, head } => {
+            println!("{}", crate::merge::run(&db, &task, &who, pr, &head)?)
         }
         Cmd::Mode { mode: None, .. } => {
             let m = db.task_mode(&task.id);
@@ -1649,6 +1669,27 @@ mod tests {
             "new tasks take the project's mode"
         );
         assert!(autopilot_suggestion(&db, "default").is_none());
+    }
+
+    #[test]
+    fn parses_merge() {
+        let parse = |words: &[&str]| {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            parse_cli(&args, &Phases::seed()).map(|(cmd, _)| cmd)
+        };
+        for n in ["65", "#65"] {
+            match parse(&["merge", n, "--head", "abc1234"]).unwrap() {
+                Cmd::Merge { pr, head } => assert_eq!((pr, head.as_str()), (65, "abc1234")),
+                other => panic!("{other:?}"),
+            }
+        }
+        let error = |words: &[&str]| parse(words).unwrap_err();
+        assert_eq!(error(&["merge"]), "merge needs a PR number");
+        assert_eq!(
+            error(&["merge", "x", "--head", "abc1234"]),
+            "merge needs a PR number, not x"
+        );
+        assert_eq!(error(&["merge", "65"]), "merge needs --head");
     }
 
     #[test]

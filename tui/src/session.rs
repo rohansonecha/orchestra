@@ -432,6 +432,20 @@ fn skill_entry(path: &Path, text: &str) -> String {
     format!("- **{title}** (`{}`): {what}{rules}", path.display())
 }
 
+/// The role note session `id` gets.
+fn prompt_role(db: &crate::db::Db, id: &str) -> PromptRole {
+    if let Some(p) = db.lead_of_session(id) {
+        PromptRole::Lead(p)
+    } else if db
+        .task_for_session(id)
+        .is_some_and(|(_, r)| r == crate::task::Role::Orchestrator)
+    {
+        PromptRole::TaskOrchestrator
+    } else {
+        PromptRole::Plain
+    }
+}
+
 /// Write the system prompt for session `id` into one file for
 /// --append-system-prompt. Returns its path.
 fn write_system_prompt(id: &str) -> Option<PathBuf> {
@@ -451,16 +465,7 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
         }
     }
     let db = crate::db::Db::open_default();
-    let role = if let Some(p) = db.lead_of_session(id) {
-        PromptRole::Lead(p)
-    } else if db
-        .task_for_session(id)
-        .is_some_and(|(_, r)| r == crate::task::Role::Orchestrator)
-    {
-        PromptRole::TaskOrchestrator
-    } else {
-        PromptRole::Plain
-    };
+    let role = prompt_role(&db, id);
     let content = system_prompt_text(role, &skills, &db.phases());
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
@@ -492,7 +497,13 @@ pub fn cargo_env_line(sess: &Session) -> String {
     }
 }
 
-pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
+/// The commands that start `sess`. `claude_settings` is settings JSON for
+/// Claude Code's --settings; Pi and Codex ignore it.
+pub fn launch_commands(
+    sess: &Session,
+    system_prompt: Option<&Path>,
+    claude_settings: Option<&str>,
+) -> Launch {
     // `--` ends the options, so a prompt that starts with a dash (a
     // pasted checklist: "- [ ] ...") is the prompt, not an unknown option.
     let prompt_arg = if sess.prompt.trim().is_empty() || sess.origin != Origin::New {
@@ -540,13 +551,21 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
                     )
                 })
                 .unwrap_or_default();
+            let st = claude_settings
+                .map(|s| format!(" --settings {}", sq(s)))
+                .unwrap_or_default();
             // Reopening goes through `orchestra claude-open`, which attaches
             // instead when the session is running as a Claude Code
             // background session (`claude --resume` refuses those).
             // The system prompt goes along: Claude Code keeps the recorded
             // one until it compacts, then uses what this launch passed.
-            let open =
-                |id: &str| format!("{} claude-open {}{model}{sp}", sq(&orchestra_bin()), sq(id));
+            let open = |id: &str| {
+                format!(
+                    "{} claude-open {}{model}{st}{sp}",
+                    sq(&orchestra_bin()),
+                    sq(id)
+                )
+            };
             match &sess.external_id {
                 Some(ext) => Launch {
                     first: open(ext),
@@ -554,7 +573,7 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
                 },
                 None => Launch {
                     first: format!(
-                        "claude --session-id {}{model}{sp}{prompt_arg}",
+                        "claude --session-id {}{model}{st}{sp}{prompt_arg}",
                         sq(&sess.id)
                     ),
                     restart: open(&sess.id),
@@ -1202,7 +1221,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi | Backend::Claude => write_system_prompt(&sess.id),
         Backend::Codex => None,
     };
-    let launch = launch_commands(sess, system_prompt.as_deref());
+    let claude_settings = (prompt_role(&crate::db::Db::open_default(), &sess.id)
+        == PromptRole::TaskOrchestrator)
+        .then_some(crate::merge::CLAUDE_SETTINGS);
+    let launch = launch_commands(sess, system_prompt.as_deref(), claude_settings);
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
     let env_file = sq(&paths::env_file().to_string_lossy());
@@ -1991,6 +2013,7 @@ mod tests {
         ));
         assert!(!with.contains("{{PHASES}}"));
         assert!(with.contains("orchestra project notify"));
+        assert!(with.contains("orchestra task merge <pr> --head"));
         let plain = system_prompt_text(PromptRole::Plain, &[], &seed);
         assert!(!plain.contains("You are the orchestrator"));
         assert!(!plain.contains("project orchestrator of"));
@@ -2032,6 +2055,7 @@ mod tests {
         let l = launch_commands(
             &sess(Backend::Pi, "fix it's bug"),
             Some(Path::new("/sp.md")),
+            None,
         );
         assert!(l.first.starts_with("pi --session-dir '"), "{}", l.first);
         assert!(l.first.contains("/pi-sessions/ID'"));
@@ -2050,7 +2074,7 @@ mod tests {
         s.origin = Origin::Forked {
             from: "claude:abc".into(),
         };
-        let l = launch_commands(&s, None);
+        let l = launch_commands(&s, None, None);
         assert!(
             l.first
                 .contains("--continue --model 'openrouter/qwen/qwen3'"),
@@ -2066,7 +2090,11 @@ mod tests {
 
     #[test]
     fn claude_new_and_resumed() {
-        let l = launch_commands(&sess(Backend::Claude, "do x"), Some(Path::new("/sp.md")));
+        let l = launch_commands(
+            &sess(Backend::Claude, "do x"),
+            Some(Path::new("/sp.md")),
+            None,
+        );
         assert_eq!(
             l.first,
             "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'"
@@ -2082,14 +2110,14 @@ mod tests {
         r.origin = Origin::Resumed;
         r.external_id = Some("abc".into());
         r.model = Some("opus".into());
-        let l = launch_commands(&r, None);
+        let l = launch_commands(&r, None, None);
         assert!(
             l.first.ends_with(" claude-open 'abc' --model 'opus'"),
             "{}",
             l.first
         );
         assert_eq!(l.first, l.restart);
-        let l = launch_commands(&r, Some(Path::new("/sp.md")));
+        let l = launch_commands(&r, Some(Path::new("/sp.md")), None);
         for cmd in [&l.first, &l.restart] {
             assert!(
                 cmd.ends_with(
@@ -2098,6 +2126,53 @@ mod tests {
                 "{cmd}"
             );
         }
+    }
+
+    #[test]
+    fn claude_orchestrator_gets_the_merge_rule() {
+        let settings = crate::merge::CLAUDE_SETTINGS;
+        let want = format!(" --settings '{settings}'");
+        let sp = Some(Path::new("/sp.md"));
+        let new = sess(Backend::Claude, "do x");
+        let mut resumed = sess(Backend::Claude, "");
+        resumed.origin = Origin::Resumed;
+        resumed.external_id = Some("abc".into());
+        for s in [&new, &resumed] {
+            let l = launch_commands(s, sp, Some(settings));
+            for cmd in [&l.first, &l.restart] {
+                assert!(cmd.contains(&want), "{cmd}");
+            }
+        }
+        let first = launch_commands(&new, sp, Some(settings)).first;
+        assert!(
+            first.find(&want).unwrap() < first.find(" -- ").unwrap(),
+            "{first}"
+        );
+        for backend in [Backend::Pi, Backend::Codex] {
+            let l = launch_commands(&sess(backend, "do x"), sp, Some(settings));
+            for cmd in [&l.first, &l.restart] {
+                assert!(!cmd.contains("--settings"), "{cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn prompt_role_by_membership() {
+        let mut db = crate::db::Db::open_in_memory().unwrap();
+        let task = db
+            .create_task(
+                "o1",
+                "default",
+                crate::classify::IngestKind::Feature,
+                "plan",
+                None,
+            )
+            .unwrap();
+        db.add_member(&task.id, "i1", crate::task::Role::Implementer)
+            .unwrap();
+        assert_eq!(prompt_role(&db, "o1"), PromptRole::TaskOrchestrator);
+        assert_eq!(prompt_role(&db, "i1"), PromptRole::Plain);
+        assert_eq!(prompt_role(&db, "unknown"), PromptRole::Plain);
     }
 
     #[test]
@@ -2185,7 +2260,7 @@ mod tests {
     fn codex_new_and_resumed() {
         let mut s = sess(Backend::Codex, "do y");
         s.model = Some("gpt-6".into());
-        let l = launch_commands(&s, None);
+        let l = launch_commands(&s, None, None);
         assert_eq!(l.first, "codex -m 'gpt-6' -- 'do y'");
         assert!(
             l.restart.ends_with(" codex-open 'n' -m 'gpt-6'"),
@@ -2196,7 +2271,7 @@ mod tests {
         let mut r = sess(Backend::Codex, "");
         r.origin = Origin::Resumed;
         r.external_id = Some("019a".into());
-        assert_eq!(launch_commands(&r, None).first, "codex resume '019a'");
+        assert_eq!(launch_commands(&r, None, None).first, "codex resume '019a'");
     }
 
     #[test]
@@ -2204,18 +2279,18 @@ mod tests {
         // A checklist pasted from Notion starts with "-"; without `--` the
         // agent's CLI reads it as an unknown option and exits.
         let p = "- [ ] Open the repo";
-        let pi = launch_commands(&sess(Backend::Pi, p), None).first;
+        let pi = launch_commands(&sess(Backend::Pi, p), None, None).first;
         assert!(pi.ends_with(" -- '- [ ] Open the repo'"), "{pi}");
-        let claude = launch_commands(&sess(Backend::Claude, p), None).first;
+        let claude = launch_commands(&sess(Backend::Claude, p), None, None).first;
         assert_eq!(claude, "claude --session-id 'ID' -- '- [ ] Open the repo'");
-        let codex = launch_commands(&sess(Backend::Codex, p), None).first;
+        let codex = launch_commands(&sess(Backend::Codex, p), None, None).first;
         assert_eq!(codex, "codex -- '- [ ] Open the repo'");
     }
 
     #[test]
     fn empty_prompt_adds_no_end_of_options() {
         for b in [Backend::Pi, Backend::Claude, Backend::Codex] {
-            let l = launch_commands(&sess(b, "  "), None);
+            let l = launch_commands(&sess(b, "  "), None, None);
             assert!(!l.first.split(' ').any(|w| w == "--"), "{}", l.first);
         }
     }

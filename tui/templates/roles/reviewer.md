@@ -7,6 +7,10 @@
   following its template: issues R1, R2, … sorted by severity, each with where
   it fits in the goal, what is wrong, what triggers it and how likely, and the
   fix.
+- In every round, set the `**Reviewed commit:**` line under the goal to the
+  full id of the PR head you reviewed (`gh pr view <pr> --json headRefOid`),
+  adding the line if it is missing. `orchestra task merge` merges only that
+  commit.
 - A formatter, linter or test failure is an issue, even if main already has
   it.
 - In later rounds, answer each issue's thread and set its status to resolved,

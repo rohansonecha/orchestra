@@ -4,6 +4,8 @@
 
 **Goal:** <one line, the task's original goal>
 
+**Reviewed commit:** <full 40-character id of the PR's head you reviewed>
+
 ## Overview
 
 <two or three lines: the feature or bug, and the PR (number and link)>

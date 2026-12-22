@@ -53,4 +53,22 @@ check "phase add" "$("$BIN" phase add qa QA --after testing)" "Added phase qa (Q
 check "phase move" "$("$BIN" phase move qa --before testing)" "implementation, qa, testing"
 check "delete refused with tasks" "$("$BIN" phase delete build 2>&1 || true)" "has 1 task"
 check "phase delete" "$("$BIN" phase delete qa)" "Deleted phase qa."
+# orchestra task merge: refused before it reaches gh.
+mkdir "$T/bin"
+cat > "$T/bin/gh" <<SH
+#!/bin/bash
+echo "\$*" >> "$T/gh.log"
+SH
+chmod +x "$T/bin/gh"; touch "$T/gh.log"
+export PATH="$T/bin:$PATH"
+check "merge refused from a shell" "$("$BIN" task merge 65 --head abc1234 $K 2>&1 || true)" "only the task's own orchestrator"
+check "merge refused in the loop" "$(CLAUDE_CODE_SESSION_ID=aaaaaaaa-1111-2222-3333-444444444444 "$BIN" task merge 65 --head abc1234 2>&1 || true)" "in the loop"
+# On autopilot with finished documents, a commit review.md does not name is refused.
+"$BIN" task move review $K >/dev/null
+"$BIN" task mode autopilot $K >/dev/null
+DOCS="$T/.orchestra/tasks/aaaaaaaa-1111-2222-3333-444444444444"
+printf '> status: done\n\n## Cases\n\n| Case | Status |\n|---|---|\n| a | pass |\n' > "$DOCS/test-plan.md"
+printf '> status: done\n\n**Reviewed commit:** %040d\n\n## Issues\n\nNone.\n' 1 > "$DOCS/review.md"
+check "merge refused at an unreviewed commit" "$(CLAUDE_CODE_SESSION_ID=aaaaaaaa-1111-2222-3333-444444444444 "$BIN" task merge 65 --head abc1234 2>&1 || true)" "not abc1234; have the reviewer review the new commit"
+check "merge never reached gh" "$(grep -c 'pr merge' "$T/gh.log" || true)" "0"
 echo "task_cli: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
