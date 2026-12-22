@@ -209,7 +209,7 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | Tab | Kanban board |
 | Ctrl+C | Quit |
 
-Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual editing keys: Option+Delete, Ctrl+W or Ctrl+Backspace delete a word; Cmd+Delete or Ctrl+U clear the whole text; Ctrl+K deletes to the end; Ctrl+A / Ctrl+E or Home / End jump; Option or Ctrl with ← / → move by word. In iTerm2 with Option set to Normal, Option+Delete deletes a word in orchestra's own inputs; inside an opened session it reaches the agent as Delete unless you map ⌥⌫ to Send Hex Codes `0x1b 0x7f` (Profiles → Keys → Key Mappings) or set Left Option to Esc+.
+Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual editing keys: Option+Delete, Ctrl+W or Ctrl+Backspace delete a word; Cmd+Delete or Ctrl+U clear the whole text; Ctrl+K deletes to the end; Ctrl+A / Ctrl+E or Home / End jump; Option or Ctrl with ← / → move by word. iTerm2 sends nothing for Cmd+Delete until you map ⌘⌫ to Send Hex Codes `0x15` (Profiles → Keys → Key Mappings). In iTerm2 with Option set to Normal, Option+Delete deletes a word in orchestra's own inputs; inside an opened session it reaches the agent as Delete unless you map ⌥⌫ to Send Hex Codes `0x1b 0x7f` (Profiles → Keys → Key Mappings) or set Left Option to Esc+.
 
 ### Commands
 
