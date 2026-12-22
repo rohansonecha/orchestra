@@ -425,6 +425,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     };
     agent_view::ViewModel {
         title,
+        new_build: app.new_build,
         subtitle: format!(
             "{n_working} working{} · {n_ready} ready{stopped} · {place}",
             if n_waiting > 0 {
@@ -990,6 +991,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
     let vm = kanban_view::KanbanViewModel {
         repo_label,
+        new_build: app.new_build,
         qq_count,
         projects: app.projects.clone(),
         active_project: app.kanban_project.clone(),

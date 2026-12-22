@@ -209,7 +209,7 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | Tab | Kanban board |
 | Ctrl+C | Quit |
 
-Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual editing keys: Option+Delete, Ctrl+W or Ctrl+Backspace delete a word; Cmd+Delete or Ctrl+U clear the whole text; Ctrl+K deletes to the end; Ctrl+A / Ctrl+E or Home / End jump; Option or Ctrl with ← / → move by word. In iTerm2 with Option set to Normal, Option+Delete deletes a word in orchestra's own inputs; inside an opened session it reaches the agent as Delete unless you map ⌥⌫ to Send Hex Codes `0x1b 0x7f` (Profiles → Keys → Key Mappings) or set Left Option to Esc+.
+Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual editing keys: Option+Delete, Ctrl+W or Ctrl+Backspace delete a word; Cmd+Delete or Ctrl+U clear the whole text; Ctrl+K deletes to the end; Ctrl+A / Ctrl+E or Home / End jump; Option or Ctrl with ← / → move by word. iTerm2 sends nothing for Cmd+Delete until you map ⌘⌫ to Send Hex Codes `0x15` (Profiles → Keys → Key Mappings). In iTerm2 with Option set to Normal, Option+Delete deletes a word in orchestra's own inputs; inside an opened session it reaches the agent as Delete unless you map ⌥⌫ to Send Hex Codes `0x1b 0x7f` (Profiles → Keys → Key Mappings) or set Left Option to Esc+.
 
 ### Commands
 
@@ -301,7 +301,7 @@ curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install
 
 This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. pi needs Node 22.19 or newer (24 recommended); the installer stops with a message if your Node is older. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` is never overwritten.
 
-`orchestra upgrade` restarts `orchestra serve` and `orchestra watch` on the new build when they run in their tmux sessions (`orchestra-serve`, `orchestra-watch`), with the command each was started with. Restart the TUI yourself; after an upgrade that changes the database, an older TUI still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`.
+`orchestra upgrade` restarts `orchestra serve` and `orchestra watch` on the new build when they run in their tmux sessions (`orchestra-serve`, `orchestra-watch`), with the command each was started with. An open board keeps running the old build and says so in its header (`new version installed, restart orchestra`): press Ctrl+C and run `orchestra` again. After an upgrade that changes the database, an older TUI still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`.
 
 ## Running on a devbox
 

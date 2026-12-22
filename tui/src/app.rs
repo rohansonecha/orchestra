@@ -402,6 +402,8 @@ pub(crate) struct App {
     pub(crate) pi_models_rx: Option<std::sync::mpsc::Receiver<Vec<(String, String, String)>>>,
     /// mtime of pi's models.json when `pi_models` was loaded.
     pub(crate) pi_models_mtime: Option<SystemTime>,
+    /// A newer build is installed: both views' headers say to restart.
+    pub(crate) new_build: bool,
     pub(crate) side_rx: Option<std::sync::mpsc::Receiver<SideAnswer>>,
     /// Finished /spawn and /subtask workers: a status line or an error.
     pub(crate) spawn_tx: std::sync::mpsc::Sender<SpawnDone>,
@@ -640,6 +642,7 @@ impl App {
             pi_models: None,
             pi_models_rx: None,
             pi_models_mtime: None,
+            new_build: false,
             side_rx: None,
             spawn_tx,
             spawn_rx,
@@ -978,6 +981,7 @@ impl App {
             sess.set_state(&r.live, ready);
         }
         self.note_models_mtime(r.models_mtime);
+        self.new_build = r.new_build;
     }
 
     /// Take what the poller's threads read: reloads, activity scans and
@@ -6653,6 +6657,7 @@ mod tests {
             ready: HashSet::new(),
             board: app.db.read_board().ok(),
             models_mtime: None,
+            new_build: false,
         }
     }
 
@@ -9075,6 +9080,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_new_build_shows_in_both_views() {
+        let (mut app, _) = super::tests::board_app();
+        for mode in [ViewMode::Kanban, ViewMode::Agent] {
+            app.mode = mode;
+            for new_build in [false, true] {
+                let mut r = failed_refresh_scan();
+                r.new_build = new_build;
+                app.apply_refresh(r);
+                // A status message must not hide it.
+                app.status_message = "saved".into();
+                let mut term =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+                term.draw(|f| crate::render::ui(f, &mut app)).unwrap();
+                let buf = term.backend().buffer();
+                let header: String = (0..80).map(|x| buf[(x, 0)].symbol()).collect();
+                assert_eq!(
+                    header.contains(crate::agent_view::NEW_BUILD),
+                    new_build,
+                    "{header}"
+                );
+            }
+        }
+    }
+
     /// A refresh as the poller sends it when its db read failed.
     fn failed_refresh_scan() -> crate::poller::RefreshScan {
         crate::poller::RefreshScan {
@@ -9083,6 +9113,7 @@ mod tests {
             ready: HashSet::new(),
             board: None,
             models_mtime: None,
+            new_build: false,
         }
     }
 

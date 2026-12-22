@@ -112,6 +112,33 @@ pub struct RefreshScan {
     pub board: Option<BoardRead>,
     /// pi's models.json, to reload the picker.
     pub models_mtime: Option<SystemTime>,
+    /// The installed binary is newer than the one running.
+    pub new_build: bool,
+}
+
+/// The binary the board was started from, to notice that `orchestra
+/// upgrade` replaced it: the open board keeps running the old build.
+pub struct RunningBuild {
+    exe: PathBuf,
+    built: SystemTime,
+}
+
+impl RunningBuild {
+    /// Call at startup: once the file is replaced, `current_exe` no longer
+    /// names it.
+    fn at_start() -> Option<Self> {
+        Self::of(std::env::current_exe().ok()?)
+    }
+
+    fn of(exe: PathBuf) -> Option<Self> {
+        let built = mtime(&exe)?;
+        Some(Self { exe, built })
+    }
+
+    /// False while the file is missing: a build is replacing it.
+    fn replaced(&self) -> bool {
+        mtime(&self.exe).is_some_and(|m| m != self.built)
+    }
 }
 
 /// The panel's files to follow.
@@ -153,12 +180,15 @@ pub fn start() -> Poller {
     let (watch_tx, watch_rx) = channel::<WatchTarget>();
     let (reply_tx, reply_rx) = channel::<Reply>();
     let tx = reply_tx.clone();
+    let build = RunningBuild::at_start();
     std::thread::spawn(move || {
         let db = Db::open_default();
         let mut summaries = HashMap::new();
         while let Ok(req) = req_rx.recv() {
             let reply = match req {
-                Request::Refresh(names) => Reply::Refresh(Box::new(refresh(&db, &names))),
+                Request::Refresh(names) => {
+                    Reply::Refresh(Box::new(refresh(&db, &names, build.as_ref())))
+                }
                 Request::Activity(r) => {
                     Reply::Activity(Box::new(activity(&db, *r, &mut summaries)))
                 }
@@ -181,7 +211,7 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
 }
 
 /// Sessions, tasks, projects and phases as stored now.
-pub fn refresh(db: &Db, names: &[String]) -> RefreshScan {
+pub fn refresh(db: &Db, names: &[String], build: Option<&RunningBuild>) -> RefreshScan {
     let live = session::tmux_sessions();
     let disk = session::load_sessions_with(&live);
     let mut all: HashSet<&str> = names.iter().map(String::as_str).collect();
@@ -212,6 +242,7 @@ pub fn refresh(db: &Db, names: &[String]) -> RefreshScan {
         ready,
         board: db.read_board().ok(),
         models_mtime: mtime(&crate::config::pi_agent_dir().join("models.json")),
+        new_build: build.is_some_and(RunningBuild::replaced),
     }
 }
 
@@ -500,5 +531,21 @@ pub(crate) mod tests {
         assert_eq!(w.docs.len(), 1, "only the changed document is sent");
         assert_eq!(w.docs[0].0, plan);
         assert_eq!(w.docs[0].2.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn a_replaced_binary_is_noticed_once_the_new_one_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("orchestra");
+        std::fs::write(&exe, "old").unwrap();
+        let build = RunningBuild::of(exe.clone()).unwrap();
+        assert!(!build.replaced());
+        std::fs::remove_file(&exe).unwrap();
+        assert!(!build.replaced(), "missing while a build replaces it");
+        std::fs::write(&exe, "new").unwrap();
+        let f = std::fs::File::options().write(true).open(&exe).unwrap();
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(build.replaced());
     }
 }
