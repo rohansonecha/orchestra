@@ -410,6 +410,23 @@ pub(crate) fn task_state(sessions: &[(Role, &str)]) -> String {
         .unwrap_or_else(|| "stopped".into())
 }
 
+/// The line under a task, or the project, whose session is stopped at a prompt.
+pub(crate) fn ask_line(role: Role, session: &str, prompt: &str) -> String {
+    format!(
+        "⚠ {} {session} is stopped at a prompt: {prompt}",
+        role.as_str()
+    )
+}
+
+/// The `waits for` column: Rohan while a session is stopped at a prompt,
+/// else whoever the task's document waits for.
+fn waits_for(asking: bool, doc: Option<DocStatus>) -> String {
+    if asking {
+        return "rohan".into();
+    }
+    doc.map(|s| s.waiting_for).unwrap_or_else(|| "-".into())
+}
+
 /// When a task entered its phase: `HH:MM` today, else `Mon DD`.
 fn since(at: u64, now: u64) -> String {
     use chrono::TimeZone;
@@ -438,6 +455,11 @@ pub fn status_text(db: &Db, project: &str) -> String {
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "none".into());
     let mut out = format!("Project {project} · default mode: {mode} · lead: {lead_name}\n");
+    if let Some(s) = lead_sess.as_ref().filter(|s| live_state(s) == "waiting") {
+        let prompt = crate::app::pane_prompt(&s.name);
+        out.push_str(&ask_line(Role::Orchestrator, &s.name, &prompt));
+        out.push('\n');
+    }
     let mut tasks: Vec<TaskRecord> = db
         .load_tasks()
         .into_values()
@@ -470,15 +492,23 @@ pub fn status_text(db: &Db, project: &str) -> String {
     for t in &open {
         // Every session of the task, so a worker at work shows while the
         // task's orchestrator sits idle.
-        let sessions: Vec<(Role, &'static str)> = db
+        let sessions: Vec<(Role, Session)> = db
             .members_of(&t.id)
             .into_iter()
-            .filter_map(|m| spawn::find_session(&m.session_id).map(|s| (m.role, live_state(&s))))
+            .filter_map(|m| spawn::find_session(&m.session_id).map(|s| (m.role, s)))
             .collect();
-        let state = task_state(&sessions);
-        let waiting = current_doc_status(&phases, t)
-            .map(|s| s.waiting_for)
-            .unwrap_or_else(|| "-".into());
+        let states: Vec<(Role, &'static str)> = sessions
+            .iter()
+            .map(|(role, s)| (*role, live_state(s)))
+            .collect();
+        let asks: Vec<String> = sessions
+            .iter()
+            .zip(&states)
+            .filter(|(_, (_, state))| *state == "waiting")
+            .map(|((role, s), _)| ask_line(*role, &s.name, &crate::app::pane_prompt(&s.name)))
+            .collect();
+        let state = task_state(&states);
+        let waiting = waits_for(!asks.is_empty(), current_doc_status(&phases, t));
         let star = if by_lead.contains(&t.id) { "*" } else { "" };
         let phase = match db.entered_at(&t.id, &t.phase) {
             Some(at) => format!("{} {}", phases.label(&t.phase), since(at, now)),
@@ -493,6 +523,9 @@ pub fn status_text(db: &Db, project: &str) -> String {
             waiting,
             task_title(db, t),
         ));
+        for ask in &asks {
+            out.push_str(&format!("{:15}{ask}\n", ""));
+        }
     }
     let week_ago = session::unix_now().saturating_sub(7 * 24 * 3600);
     let recent: Vec<&&TaskRecord> = done
@@ -981,6 +1014,24 @@ mod tests {
         assert!(long.ends_with("…\""));
         assert!(!long.contains(&"x".repeat(QUOTE_CHARS + 1)));
         assert_eq!(utc_time(0), "1970-01-01 00:00 UTC");
+    }
+
+    #[test]
+    fn a_session_at_a_prompt_waits_for_rohan() {
+        let doc = || {
+            Some(DocStatus {
+                state: "in_progress".into(),
+                waiting_for: "none".into(),
+                round: 1,
+            })
+        };
+        assert_eq!(waits_for(true, doc()), "rohan");
+        assert_eq!(waits_for(false, doc()), "none");
+        assert_eq!(waits_for(false, None), "-");
+        assert_eq!(
+            ask_line(Role::Implementer, "impl-1", "Trust this folder? /root"),
+            "⚠ implementer impl-1 is stopped at a prompt: Trust this folder? /root"
+        );
     }
 
     #[test]

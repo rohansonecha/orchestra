@@ -223,6 +223,15 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
+/// The line on a card for `s`, which is stopped at a prompt.
+fn ask_text(role: Role, s: &Session) -> String {
+    format!(
+        "{} asks: {}",
+        role.as_str(),
+        crate::app::pane_prompt(&s.name)
+    )
+}
+
 /// A task card's status from its orchestrator's (`own`) and every session
 /// of the task: waiting if any asks, working if any works, else its own.
 fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
@@ -308,12 +317,17 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
 
     // Each session's status, grouped by task, for the cards' dots.
     let mut by_task: std::collections::HashMap<&str, Vec<&'static str>> = Default::default();
+    // The prompts a task's sessions are stopped at.
+    let mut asks: std::collections::HashMap<&str, Vec<String>> = Default::default();
     for s in &sessions {
         if let Some(m) = members.get(&s.id) {
-            by_task
-                .entry(m.task_id.as_str())
-                .or_default()
-                .push(live_status(s, &live));
+            let status = live_status(s, &live);
+            by_task.entry(m.task_id.as_str()).or_default().push(status);
+            if status == "waiting" {
+                asks.entry(m.task_id.as_str())
+                    .or_default()
+                    .push(ask_text(m.role, s));
+            }
         }
     }
     // One card per task: its orchestrator session.
@@ -341,6 +355,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "status": status,
             "age": ago(s.last_activity.max(s.created_at)),
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
+            "asks": asks.get(t.id.as_str()).cloned().unwrap_or_default(),
         }));
     }
     let approvals = db.last_approvals();
@@ -375,14 +390,21 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 .filter(|t| t.project == l.project && !phases.is_last(&t.phase));
             let (mut need, mut running) = (0, 0);
             for t in open {
-                need += usize::from(needs_rohan.contains(&&t.id));
+                need +=
+                    usize::from(needs_rohan.contains(&&t.id) || asks.contains_key(t.id.as_str()));
                 running += usize::from(working.contains(t.id.as_str()));
             }
+            let status = live_status(s, &live);
+            let asks: Vec<String> = (status == "waiting")
+                .then(|| ask_text(Role::Orchestrator, s))
+                .into_iter()
+                .collect();
             Some(json!({
                 "project": l.project,
                 "id": s.id,
                 "title": s.display_title(),
-                "status": live_status(s, &live),
+                "status": status,
+                "asks": asks,
                 "note": crate::render::lead_card_note(need, running, true),
             }))
         })
