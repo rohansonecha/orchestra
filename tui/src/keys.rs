@@ -210,7 +210,7 @@ pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool 
             if key.code == KeyCode::Backspace
                 && !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
                 && delete_token(&mut app.rhs_input, &mut app.rhs_cursor, &app.rhs_pastes)
             {
                 return false;
@@ -806,7 +806,7 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
     if key.code == KeyCode::Backspace
         && !key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         && delete_token(&mut app.input, &mut app.cursor_pos, &app.pastes)
     {
         return false;

@@ -4,7 +4,8 @@
 // Terminals send many of these as control characters: VS Code / code-server
 // turn Option+Delete into Ctrl+W and Cmd+Delete into Ctrl+U, and macOS
 // terminals send Option+Delete as Alt+Backspace (ESC DEL, or CSI 127;3u under
-// the kitty protocol orchestra requests; see keyboard.rs). A Ctrl or Alt
+// the kitty protocol orchestra requests; see keyboard.rs). Under that protocol
+// Cmd+Delete can arrive as CSI 127;9u, Backspace + Super. A Ctrl or Alt
 // combination that isn't an editing key is ignored, never typed as its letter.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -59,6 +60,16 @@ pub fn apply(input: &mut String, cursor: &mut usize, key: KeyEvent) -> Edit {
         input.replace_range(a..b, "");
     };
     match key.code {
+        // Clear the whole text, wherever the cursor is: Cmd+Delete, which
+        // arrives as Backspace + Super or as Ctrl+U.
+        KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SUPER) => {
+            input.clear();
+            *cursor = 0;
+        }
+        KeyCode::Char('u') if ctrl => {
+            input.clear();
+            *cursor = 0;
+        }
         // Delete the previous word: Ctrl+W, Alt/Option+Backspace,
         // Ctrl+Backspace (some terminals send that one as Ctrl+H).
         KeyCode::Char('w') if ctrl => {
@@ -84,10 +95,6 @@ pub fn apply(input: &mut String, cursor: &mut usize, key: KeyEvent) -> Edit {
         KeyCode::Delete if ctrl || alt => {
             let n = next_word(&chars, *cursor);
             delete(input, *cursor, n);
-        }
-        KeyCode::Char('u') if ctrl => {
-            delete(input, 0, *cursor);
-            *cursor = 0;
         }
         KeyCode::Char('k') if ctrl => delete(input, *cursor, len),
         KeyCode::Char('a') if ctrl => *cursor = 0,
@@ -157,11 +164,20 @@ mod tests {
             run("fix the bug", 11, k(KeyCode::Backspace, C)).0,
             "fix the "
         );
-        // Cmd+Delete in VS Code arrives as Ctrl+U.
-        assert_eq!(
-            run("fix the bug", 7, k(KeyCode::Char('u'), C)),
-            (" bug".into(), 0, Edit::Changed)
-        );
+        // Cmd+Delete clears everything, also after the cursor. It arrives as
+        // Ctrl+U (VS Code) or Backspace + Super (kitty protocol).
+        for key in [
+            k(KeyCode::Char('u'), C),
+            k(KeyCode::Backspace, KeyModifiers::SUPER),
+        ] {
+            for cursor in [0, 7, 11] {
+                assert_eq!(
+                    run("fix the bug", cursor, key),
+                    (String::new(), 0, Edit::Changed),
+                    "{key:?} at {cursor}"
+                );
+            }
+        }
         assert_eq!(run("fix the bug", 3, k(KeyCode::Char('k'), C)).0, "fix");
         assert_eq!(run("fix the bug", 4, k(KeyCode::Delete, C)).0, "fix  bug");
     }

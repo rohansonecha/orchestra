@@ -127,6 +127,14 @@ def kitty():
         check("E1", 0 <= asked < pushed, "kitty: protocol pushed after the queries", f"query at {asked}, push at {pushed}")
         tui.press("E2", "kitty: CSI 127;3u deletes a word", b"\x1b[127;3u", "fix the ")
         tui.press("E3", "kitty: ESC DEL deletes a word", b"\x1b\x7f", "fix ")
+        # Cmd+Delete clears everything, also after the cursor (ESC b moves it back a
+        # word). The prompt is then empty, so only the retyped "fix " may show.
+        for name, what, key in (("E11", "CSI 127;9u", b"\x1b[127;9u"), ("E12", "Ctrl+U", b"\x15")):
+            os.write(tui.fd, b"the bug")
+            assert tui.pump(3, lambda: TYPED in tui.row()), "retyped text not shown: " + tui.row()
+            os.write(tui.fd, b"\x1bb")
+            tui.pump(0.5)
+            tui.press(name, f"kitty: {what} clears the whole text from mid-line", key + b"fix ", "fix ")
         ended = tui.quit(b"\x1b[99;5u")
         popped, left = tui.out.find(POP, max(pushed, 0)), tui.out.rfind(LEAVE)
         check("E4", ended and 0 <= popped < left, "kitty: Ctrl+C exits; popped before leaving the alt screen",
