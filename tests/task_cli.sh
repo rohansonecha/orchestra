@@ -32,7 +32,6 @@ check "goal prints the prompt" "$("$BIN" task goal $K)" "Make the widget faster"
 check "doc writes template" "$("$BIN" task doc plan $K)" "/.orchestra/tasks/aaaaaaaa-1111-2222-3333-444444444444/plan.md"
 check "template has goal" "$(cat "$T/.orchestra/tasks/aaaaaaaa-1111-2222-3333-444444444444/plan.md")" "**Goal:**"
 check "status shows missing doc" "$("$BIN" task status $K)" "impl-plan.md  missing (written in Plan)"
-check "approve needs --said" "$("$BIN" task approve plan $K 2>&1 || true)" "--said"
 check "human move" "$("$BIN" task move implementation $K)" "from Plan to Implementation"
 check "human move recorded as approval" "$("$BIN" task status $K)" "moved by Rohan in the shell"
 check "move accepts --said" "$("$BIN" task move testing $K --said "go on")" "from Implementation to Testing"
@@ -53,4 +52,17 @@ check "phase add" "$("$BIN" phase add qa QA --after testing)" "Added phase qa (Q
 check "phase move" "$("$BIN" phase move qa --before testing)" "implementation, qa, testing"
 check "delete refused with tasks" "$("$BIN" phase delete build 2>&1 || true)" "has 1 task"
 check "phase delete" "$("$BIN" phase delete qa)" "Deleted phase qa."
+# As the task's orchestrator: only Rohan's own words, or autopilot, approve.
+as_orch() { CLAUDE_CODE_SESSION_ID=aaaaaaaa-1111-2222-3333-444444444444 "$BIN" "$@"; }
+approvals() { sqlite3 "$DB" 'select count(*) from approvals'; }
+N=$(approvals)
+check "invented words are refused" "$(as_orch task approve plan $K --said "looks good" 2>&1 || true)" "only Rohan approves the plan"
+check "the refused approval is not recorded" "=$(approvals)=" "=$N="
+"$BIN" task mode autopilot $K >/dev/null
+check "autopilot approve" "$(as_orch task approve plan $K --said "looks good" 2>&1 || true)" "Recorded Rohan's approval for plan."
+SAID=$(sqlite3 "$DB" 'select said from approvals order by id desc limit 1')
+check "autopilot approval names autopilot" "^$SAID" "^autopilot"
+check "autopilot ignores --said" "$(grep -c "looks good" <<<"$SAID" || true)" "0"
+"$BIN" task mode loop $K >/dev/null
+check "human approve" "$("$BIN" task approve plan $K)" "Recorded Rohan's approval for plan."
 echo "task_cli: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

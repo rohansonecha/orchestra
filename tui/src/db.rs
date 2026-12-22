@@ -171,7 +171,27 @@ CREATE TABLE IF NOT EXISTS project_modes (
     mode       TEXT NOT NULL,
     set_at     INTEGER NOT NULL
 );
+-- What Rohan sent to a task's orchestrator: the only words an approval in the
+-- loop may quote. used_for: the approval points it was used for, separated by
+-- spaces.
+CREATE TABLE IF NOT EXISTS rohan_messages (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    text       TEXT NOT NULL,
+    via        TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    used_for   TEXT NOT NULL DEFAULT ''
+);
 ";
+
+/// A message Rohan sent to a task (`rohan_messages`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RohanMessage {
+    pub id: i64,
+    pub text: String,
+    /// How it reached the task, e.g. "in the task's chat".
+    pub via: String,
+}
 
 /// Whether a task's orchestrator stops at the approval points (Loop, the
 /// default) or approves them itself and tells Rohan (Autopilot).
@@ -596,7 +616,29 @@ impl Db {
                 r.owner
             ],
         )?;
+        // Only Rohan's board and phone messages are `REPLY` rows.
+        if n > 0 && r.kind == crate::outbox::REPLY {
+            if let Err(e) = self.record_reply(r) {
+                crate::watch::log(&format!("reply {} not recorded for approvals: {e}", r.id));
+            }
+        }
         Ok(n > 0)
+    }
+
+    /// Record a reply sent to a task's orchestrator as Rohan's words.
+    fn record_reply(&self, r: &OutRow) -> rusqlite::Result<()> {
+        let task: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT task_id FROM task_sessions WHERE session_id = ?1 AND role = 'orchestrator'",
+                params![r.session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match task {
+            Some(t) => self.add_rohan_message(&t, &r.message().plain(), "in the task's chat"),
+            None => Ok(()),
+        }
     }
 
     /// Move a message from state `from` to `to`, owned by this process; true
@@ -1384,6 +1426,52 @@ impl Db {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Record a message Rohan sent to the task; an empty one is ignored.
+    pub fn add_rohan_message(&self, task_id: &str, text: &str, via: &str) -> rusqlite::Result<()> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO rohan_messages (task_id, text, via, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, text, via, session::unix_now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Rohan's messages to the task that were not used for `point` yet,
+    /// newest first.
+    pub fn rohan_messages(&self, task_id: &str, point: &str) -> Vec<RohanMessage> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT id, text, via, used_for FROM rohan_messages WHERE task_id = ?1 ORDER BY id DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![task_id], |r| {
+            let m = RohanMessage {
+                id: r.get(0)?,
+                text: r.get(1)?,
+                via: r.get(2)?,
+            };
+            Ok((m, r.get::<_, String>(3)?))
+        });
+        rows.map(|rows| {
+            rows.flatten()
+                .filter(|(_, used)| !used.split_whitespace().any(|p| p == point))
+                .map(|(m, _)| m)
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Mark a message as used for the approval at `point`.
+    pub fn use_rohan_message(&self, id: i64, point: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE rohan_messages SET used_for = TRIM(used_for || ' ' || ?2) WHERE id = ?1",
+            params![id, point],
+        )?;
+        Ok(())
+    }
+
     fn approvals_where(&self, sql_tail: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<Approval> {
         let sql = format!(
             "SELECT id, task_id, point, said, created_at, used_at FROM approvals {sql_tail}"
@@ -1728,6 +1816,52 @@ mod tests {
         drop(conn);
         let row = Db::open(&path).unwrap().outbox_row("m1").unwrap();
         assert_eq!((row.text.as_str(), row.owner.as_str()), ("hello", ""));
+    }
+
+    #[test]
+    fn rohans_chat_messages_are_recorded() {
+        use crate::outbox::{NOTICE, REPLY, SENDING};
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        db.add_member(&t.id, "w1", Role::Implementer).unwrap();
+        let add = |id: &str, sid: &str, kind: &str, text: &str| {
+            db.outbox_add(&OutRow::new(id.into(), sid, kind, text, SENDING))
+                .unwrap()
+        };
+        assert!(add("m1", "o1", REPLY, "go ahead"));
+        assert!(!add("m1", "o1", REPLY, "go ahead"));
+        assert!(add("m2", "o1", NOTICE, "a notice"));
+        assert!(add("m3", "w1", REPLY, "to a worker"));
+        assert!(add("m4", "nobody", REPLY, "to no task"));
+        let m = db.rohan_messages(&t.id, "plan");
+        assert_eq!(m.len(), 1, "{m:?}");
+        assert_eq!(m[0].text, "go ahead");
+        assert_eq!(m[0].via, "in the task's chat");
+    }
+
+    #[test]
+    fn a_message_is_used_once_per_point() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        db.add_rohan_message(&t.id, "  ", "x").unwrap();
+        db.add_rohan_message(&t.id, "older", "x").unwrap();
+        db.add_rohan_message(&t.id, "newer", "x").unwrap();
+        let texts = |point: &str| -> Vec<String> {
+            let m = db.rohan_messages(&t.id, point);
+            m.into_iter().map(|m| m.text).collect()
+        };
+        assert_eq!(texts("plan"), ["newer", "older"]);
+        let id = db.rohan_messages(&t.id, "plan")[0].id;
+        db.use_rohan_message(id, "plan").unwrap();
+        assert_eq!(texts("plan"), ["older"]);
+        assert_eq!(texts("merge"), ["newer", "older"]);
+        db.use_rohan_message(id, "merge").unwrap();
+        assert_eq!(texts("plan"), ["older"]);
+        assert_eq!(texts("merge"), ["older"]);
     }
 
     #[test]

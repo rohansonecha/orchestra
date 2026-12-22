@@ -747,6 +747,22 @@ pub(crate) fn tell_via(db: &Db, session_id: Option<&str>) -> Result<Option<Strin
     }
 }
 
+/// Record a told text as Rohan's words, which the task's orchestrator may
+/// quote as an approval. `via`: as `tell_via` returns it.
+pub(crate) fn record_tell(
+    db: &Db,
+    task_id: &str,
+    via: Option<&str>,
+    text: &str,
+) -> Result<(), String> {
+    let via = match via {
+        Some(p) => format!("through the {p} project orchestrator"),
+        None => "from his shell".to_string(),
+    };
+    db.add_rohan_message(task_id, text, &via)
+        .map_err(|e| format!("task DB write failed: {e}"))
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = parse_cli(args)?;
     let mut db = Db::open_default();
@@ -808,6 +824,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let sent_at = session::unix_now();
             let state = std::sync::atomic::AtomicU8::new(commands::SEND_PENDING);
             let message = Message::pasted(&relay_text(via.as_deref(), &text));
+            record_tell(&db, &t.id, via.as_deref(), &text)?;
             commands::resume_and_send(&mut orch, &message, &state)
                 .map_err(|e| format!("Not told: {e}"))?;
             if via.is_some() {
@@ -1000,6 +1017,25 @@ mod tests {
         assert!(relay_text(Some("gpu"), "hi").starts_with(
             "[orchestra] Rohan, via the gpu project orchestrator: \"hi\" (Answer with"
         ));
+    }
+
+    #[test]
+    fn a_tell_is_recorded_as_rohans_words() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        record_tell(&db, &t.id, Some("gpu"), "approve the plan").unwrap();
+        record_tell(&db, &t.id, None, "merge it").unwrap();
+        let m = db.rohan_messages(&t.id, "plan");
+        let got: Vec<(&str, &str)> = m.iter().map(|m| (&*m.text, &*m.via)).collect();
+        assert_eq!(
+            got,
+            [
+                ("merge it", "from his shell"),
+                ("approve the plan", "through the gpu project orchestrator"),
+            ]
+        );
     }
 
     #[test]
