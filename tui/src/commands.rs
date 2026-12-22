@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::history;
+use crate::lead::LockFile;
 use crate::message::{without_tags, Message};
 use crate::paths;
 use crate::session::{sq, Backend, Session};
@@ -97,36 +98,36 @@ pub fn review_prompt(target: &str) -> String {
 /// One typist at a time per session, across every orchestra process (TUI,
 /// serve, watch), so two quick replies can't interleave or land in the same
 /// input box. Held only while typing, never while waiting for the agent.
-fn send_lock(name: &str) -> Option<std::fs::File> {
+fn send_lock(name: &str) -> Option<LockFile> {
     crate::lead::lock(&format!("send-{name}")).ok()
 }
 
-fn delivery_file(dir: &Path, name: &str) -> Option<std::fs::File> {
+fn delivery_file(dir: &Path, name: &str) -> Option<LockFile> {
     crate::lead::open_lock(dir, &format!("deliver-{name}")).ok()
 }
 
-fn delivery_lock_in(dir: &Path, name: &str) -> Option<std::fs::File> {
+fn delivery_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
     let f = delivery_file(dir, name)?;
-    f.lock_shared().ok()?;
+    f.0.lock_shared().ok()?;
     Some(f)
 }
 
-fn try_stop_lock_in(dir: &Path, name: &str) -> Option<std::fs::File> {
+fn try_stop_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
     let f = delivery_file(dir, name)?;
-    f.try_lock().ok()?;
+    f.0.try_lock().ok()?;
     Some(f)
 }
 
 /// Held (shared) while a message is on its way to session `name`: orchestra
 /// does not stop the session meanwhile (see `try_stop_lock`). Released on
 /// drop, so a crash frees it.
-pub fn delivery_lock(name: &str) -> Option<std::fs::File> {
+pub fn delivery_lock(name: &str) -> Option<LockFile> {
     delivery_lock_in(&crate::lead::locks_dir(), name)
 }
 
 /// The right to stop session `name`, held until dropped; None while any
 /// delivery to it runs. Never take it while holding `delivery_lock`.
-pub fn try_stop_lock(name: &str) -> Option<std::fs::File> {
+pub fn try_stop_lock(name: &str) -> Option<LockFile> {
     try_stop_lock_in(&crate::lead::locks_dir(), name)
 }
 
@@ -2323,15 +2324,10 @@ mod tests {
         drop(first);
         assert!(try_stop_lock_in(dir.path(), "s").is_none());
         assert!(try_stop_lock_in(dir.path(), "other").is_some());
+        // A child being started has a copy of the open file until it execs.
+        let _child = second.0.try_clone().unwrap();
         drop(second);
-        // A child another test forks holds a copy of the lock until it execs.
-        assert!((0..100).any(|_| {
-            let free = try_stop_lock_in(dir.path(), "s").is_some();
-            if !free {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            free
-        }));
+        assert!(try_stop_lock_in(dir.path(), "s").is_some());
     }
 
     use super::*;

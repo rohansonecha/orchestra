@@ -6,7 +6,7 @@
 #
 # Any failure is a regression — either fix the code or fix the test.
 
-set -e
+set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/lib/tmux-isolation.sh"
@@ -16,6 +16,9 @@ echo "============================================"
 echo "  Orchestra Test Suite"
 echo "============================================"
 echo ""
+
+# The suites use one build or the other.
+(cd "$SCRIPT_DIR/../tui" && cargo build --quiet && cargo build --release --quiet)
 
 echo "--- tmux isolation ---"
 bash "$SCRIPT_DIR/tmux_isolation.sh"
@@ -39,7 +42,7 @@ bash "$SCRIPT_DIR/word_delete.sh"
 echo ""
 
 echo "--- orchestra task CLI ---"
-(cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
+bash "$SCRIPT_DIR/task_cli.sh"
 echo ""
 
 echo "--- Repo and stuck prompts ---"

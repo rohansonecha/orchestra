@@ -5,6 +5,7 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
 
   box            an input box; Enter appends a `user` row and clears the box
   late [secs]    blank for 4 s, or text that changes for `secs`; then `box`
+  wait           blank until $HOME/agent-go exists; then `box`
   summary        the resume menu; typed text is dropped; Enter waits 3 s,
                  appends a `compact_boundary` row, then `box`
   summary-moved  the resume menu with its second line highlighted
@@ -209,6 +210,10 @@ def main():
     elif mode == "late":
         draw("")
         time.sleep(4)
+    elif mode == "wait":
+        draw("")
+        while not os.path.exists(f"{HOME}/agent-go"):
+            time.sleep(0.1)
     elif mode == "summary":
         resume_menu(1)
         wait_for_enter(typed)
