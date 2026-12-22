@@ -39,6 +39,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y tmux sqlite3
           cargo build
+          bash ../tests/repo_and_prompt.sh
           bash ../tests/delivery.sh
           bash ../tests/task_cli.sh
           bash ../tests/agent_env.sh

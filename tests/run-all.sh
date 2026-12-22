@@ -46,6 +46,10 @@ echo "--- Agent environment ---"
 bash "$SCRIPT_DIR/agent_env.sh"
 echo ""
 
+echo "--- Repo and stuck prompts ---"
+bash "$SCRIPT_DIR/repo_and_prompt.sh"
+echo ""
+
 echo "--- Message delivery (about 8 minutes) ---"
 bash "$SCRIPT_DIR/delivery.sh"
 echo ""

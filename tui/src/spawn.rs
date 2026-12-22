@@ -29,8 +29,10 @@ pub struct Request {
     pub parent_id: Option<String>,
     /// Session id this task was spawned from.
     pub spawned_from: Option<String>,
-    /// Where to look for the git repo to branch a worktree from. None = cwd.
-    pub repo_dir: Option<PathBuf>,
+    /// Folders to look in, in order, for the git repo to branch a worktree from.
+    pub repo_dirs: Vec<PathBuf>,
+    /// Run in this folder without a repo or worktree (--no-repo).
+    pub no_repo: Option<PathBuf>,
     /// Display title. None = generate one with Haiku in the background.
     pub title: Option<String>,
     /// The task's mode; None = the project's default mode.
@@ -156,6 +158,50 @@ pub fn origin_repo_dir(origin: &Session) -> PathBuf {
     )
 }
 
+/// Folders to look in for the repo of a task in `project`, best first. The
+/// origin's own repo comes first only for its own project (or when it has
+/// none): for another project it is the wrong repo.
+pub fn repo_candidates(
+    origin: Option<&Session>,
+    origin_project: Option<&str>,
+    project: &str,
+    known: Option<PathBuf>,
+    cwd: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let origin = origin.map(origin_repo_dir);
+    let order = if origin_project.is_none_or(|p| p == project) {
+        [origin, known, cwd]
+    } else {
+        [known, cwd, origin]
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for d in order.into_iter().flatten() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// Why a task of `project` is refused when none of `tried` is in a repo.
+pub fn no_repo_error(project: &str, tried: &[PathBuf]) -> String {
+    let tried = if tried.is_empty() {
+        "nothing".to_string()
+    } else {
+        tried
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "no git repository for this task (looked in {tried}), so it would have no worktree. \
+         Pass --repo <dir>, or record the project's repo with: \
+         orchestra project repo <dir> --project {project}. \
+         A task that needs no code can run in the current folder with --no-repo."
+    )
+}
+
 /// Create the session (worktree, tmux, agent) and its Kanban task.
 pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     let prompt = req.prompt.trim();
@@ -179,17 +225,14 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     sess.model = target.model.clone();
     sess.title = req.title.clone().filter(|t| !t.trim().is_empty());
 
-    let launch_dir = req
-        .repo_dir
-        .clone()
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(paths::home);
+    let repo = match &req.no_repo {
+        Some(_) => None,
+        None => repo::first_repo(&req.repo_dirs),
+    };
     // Quick questions skip the worktree so they start fast.
-    match (
-        repo::detect_for_launch(&launch_dir),
-        req.kind != IngestKind::Qq,
-    ) {
-        (Some(r), true) => {
+    let quick = req.kind == IngestKind::Qq;
+    match (repo, &req.no_repo) {
+        (Some(r), _) if !quick => {
             let wt = worktree::create_worktree(&r, &name)
                 .map_err(|e| format!("worktree failed: {e}"))?;
             sess.worktree_path = wt.path.to_string_lossy().to_string();
@@ -197,8 +240,19 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
             sess.base_ref = Some(r.base_ref);
             sess.branch = Some(wt.branch);
         }
-        (Some(r), false) => sess.worktree_path = r.root.to_string_lossy().to_string(),
-        (None, _) => sess.worktree_path = launch_dir.to_string_lossy().to_string(),
+        (Some(r), _) => sess.worktree_path = r.root.to_string_lossy().to_string(),
+        (None, Some(dir)) => sess.worktree_path = dir.to_string_lossy().to_string(),
+        // A quick question gets no worktree anyway; its folder is printed.
+        (None, None) if quick => {
+            let dir = req
+                .repo_dirs
+                .iter()
+                .find(|d| d.is_dir())
+                .cloned()
+                .unwrap_or_else(paths::home);
+            sess.worktree_path = dir.to_string_lossy().to_string();
+        }
+        (None, None) => return Err(no_repo_error(&req.project, &req.repo_dirs)),
     }
 
     // The task exists before the agent starts, so the session's role is
@@ -281,7 +335,11 @@ Start a Kanban task from the current orchestra session (or --from).
   --kind <kind>       feature | bug | review | qq (default: from the phase)
   --project <name>    Kanban project (default: the origin's project)
   --repo <dir>        git repo to branch the worktree from (default: the
-                      origin's repo, else the current directory)
+                      origin's repo, the project's repo, the current
+                      directory; for another project than the origin's,
+                      the origin's repo comes last)
+  --no-repo           run in the current directory without a repo or
+                      worktree; without it, a task with no repo is refused
   --title <title>     card title (default: generated)
   --autopilot         the orchestrator passes the approval points itself
   --loop              the orchestrator waits for Rohan at the approval points
@@ -298,6 +356,7 @@ pub struct CliArgs {
     pub kind: Option<IngestKind>,
     pub project: Option<String>,
     pub repo: Option<PathBuf>,
+    pub no_repo: bool,
     pub title: Option<String>,
     pub from: Option<String>,
     pub autopilot: bool,
@@ -333,6 +392,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
             "--sub" => a.sub = true,
             "--autopilot" => a.autopilot = true,
             "--loop" => a.r#loop = true,
+            "--no-repo" => a.no_repo = true,
             "--phase" => {
                 let v = val("--phase")?;
                 a.phase = Some(
@@ -365,6 +425,9 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
     }
     if a.said.is_some() && !a.autopilot && !a.r#loop {
         return Err("--said goes with --autopilot or --loop".into());
+    }
+    if a.no_repo && a.repo.is_some() {
+        return Err("pick one of --repo and --no-repo".into());
     }
     Ok(a)
 }
@@ -415,11 +478,36 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         None
     };
     let spawned_from = origin.as_ref().map(|o| o.id.clone());
-    let repo_dir = a
-        .repo
-        .clone()
-        .or_else(|| origin.as_ref().map(origin_repo_dir))
-        .map(|p| std::fs::canonicalize(&p).unwrap_or(p));
+    let cwd = std::env::current_dir().ok();
+    let repo_dirs = match &a.repo {
+        Some(given) => {
+            let dir = std::fs::canonicalize(given)
+                .ok()
+                .filter(|d| repo::is_inside_repo(d))
+                .ok_or_else(|| {
+                    format!("--repo {} is not inside a git repository", given.display())
+                })?;
+            vec![dir]
+        }
+        None => {
+            let origin_project = origin_task
+                .as_ref()
+                .map(|t| t.project.clone())
+                .or_else(|| origin.as_ref().and_then(|o| db.lead_of_session(&o.id)));
+            repo_candidates(
+                origin.as_ref(),
+                origin_project.as_deref(),
+                &project,
+                crate::lead::known_repo(&db, &project),
+                cwd.clone(),
+            )
+        }
+    };
+    let no_repo = a.no_repo.then(|| cwd.unwrap_or_else(paths::home));
+    // Checked before the title is generated, so a refusal is immediate.
+    if !a.no_repo && kind != IngestKind::Qq && repo::first_repo(&repo_dirs).is_none() {
+        return Err(no_repo_error(&project, &repo_dirs));
+    }
     let what = if a.sub { "sub-task" } else { "task" };
 
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
@@ -432,7 +520,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             phase: phase.clone(),
             parent_id,
             spawned_from,
-            repo_dir,
+            repo_dirs,
+            no_repo,
             title,
             mode: a.mode(),
             said: a.said.clone(),
@@ -452,7 +541,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         sess.branch
             .as_deref()
             .map(|b| format!(" · branch {b}"))
-            .unwrap_or_default(),
+            .unwrap_or_else(|| format!(" · no worktree, runs in {}", sess.worktree_path)),
     );
     Ok(())
 }
@@ -558,6 +647,77 @@ mod tests {
             parse_cli(&s(&["--loop", "--autopilot", "x"]), &Phases::seed()).unwrap_err(),
             "pick one of --loop and --autopilot"
         );
+    }
+
+    #[test]
+    fn parses_no_repo() {
+        let seed = Phases::seed();
+        assert!(parse_cli(&s(&["--no-repo", "x"]), &seed).unwrap().no_repo);
+        assert!(!parse_cli(&s(&["x"]), &seed).unwrap().no_repo);
+        assert_eq!(
+            parse_cli(&s(&["--no-repo", "--repo", "/r", "x"]), &seed).unwrap_err(),
+            "pick one of --repo and --no-repo"
+        );
+    }
+
+    #[test]
+    fn repo_candidates_order() {
+        let origin = Session::new(
+            "o".into(),
+            "p".into(),
+            "/origin".into(),
+            session::Backend::Claude,
+        );
+        let dirs = |from: Option<&str>, known: &str| {
+            repo_candidates(
+                Some(&origin),
+                from,
+                "web",
+                Some(known.into()),
+                Some("/cwd".into()),
+            )
+        };
+        let paths = |v: &[&str]| v.iter().map(PathBuf::from).collect::<Vec<_>>();
+        assert_eq!(
+            dirs(Some("web"), "/known"),
+            paths(&["/origin", "/known", "/cwd"])
+        );
+        assert_eq!(
+            dirs(Some("default"), "/known"),
+            paths(&["/known", "/cwd", "/origin"])
+        );
+        assert_eq!(dirs(None, "/known"), paths(&["/origin", "/known", "/cwd"]));
+        assert_eq!(dirs(None, "/origin"), paths(&["/origin", "/cwd"]));
+        assert!(repo_candidates(None, None, "web", None, None).is_empty());
+    }
+
+    #[test]
+    fn create_refuses_without_a_repo() {
+        if std::env::var_os("ORCHESTRA_WORK_REPO").is_some() {
+            return;
+        }
+        let mut db = Db::open_in_memory().unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        let e = create(
+            &mut db,
+            &Request {
+                prompt: "fix it".into(),
+                project: "web".into(),
+                kind: IngestKind::Feature,
+                phase: "plan".into(),
+                parent_id: None,
+                spawned_from: None,
+                repo_dirs: vec![plain.path().to_path_buf()],
+                no_repo: None,
+                title: Some("t".into()),
+                mode: None,
+                said: None,
+            },
+        )
+        .unwrap_err();
+        assert!(e.contains("--no-repo"), "{e}");
+        assert!(e.contains(&plain.path().display().to_string()), "{e}");
+        assert!(db.load_tasks().is_empty());
     }
 
     #[test]

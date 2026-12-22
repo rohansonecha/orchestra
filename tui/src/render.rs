@@ -506,6 +506,20 @@ pub(crate) fn lead_card_note(need: usize, running: usize, started: bool) -> Stri
     }
 }
 
+/// The line on a card for `s` when it is stopped at a prompt.
+fn ask_of(app: &App, s: &Session, role: Role) -> Option<String> {
+    let act = app.activity.get(&s.name).filter(|a| a.waiting)?;
+    if app.status_of(s) != agent_view::Status::Waiting {
+        return None;
+    }
+    let prompt = act
+        .menu
+        .as_deref()
+        .map(prompt_name)
+        .unwrap_or_else(|| "a prompt".into());
+    Some(format!("{} asks: {prompt}", role.as_str()))
+}
+
 pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     use agent_view::Status;
 
@@ -591,6 +605,17 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     stuck: t
                         .and_then(|r| app.stuck.get(&r.id))
                         .and_then(|v| crate::docwatch::stuck_text(v)),
+                    asks: t
+                        .map(|r| {
+                            app.task_sessions(&r.id)
+                                .into_iter()
+                                .filter_map(|j| {
+                                    let s = &app.sessions[j];
+                                    ask_of(app, s, app.role_of(s)?)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     note: None,
                 };
                 // The card's glyph is the whole task's: busy while any
@@ -640,7 +665,13 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     .count();
                 let need = open
                     .iter()
-                    .filter(|t| app.needs_rohan.contains(&t.id))
+                    .filter(|t| {
+                        app.needs_rohan.contains(&t.id)
+                            || app
+                                .task_sessions(&t.id)
+                                .iter()
+                                .any(|&j| status_for(&app.sessions[j]) == Status::Waiting)
+                    })
                     .count();
                 let Some(i) = slot else {
                     let note = lead_card_note(need, running, false);
@@ -655,6 +686,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         subtasks: 0,
                         autopilot: false,
                         stuck: None,
+                        asks: Vec::new(),
                         note: Some(note),
                     };
                 };
@@ -675,6 +707,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     subtasks: 0,
                     autopilot: false,
                     stuck: None,
+                    asks: ask_of(app, s, Role::Orchestrator).into_iter().collect(),
                     note: Some(lead_card_note(need, running, true)),
                 }
             })

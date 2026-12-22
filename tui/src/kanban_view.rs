@@ -38,6 +38,8 @@ pub struct TaskCard {
     pub autopilot: bool,
     /// Documents stuck waiting on a role, e.g. "review.md → reviewer".
     pub stuck: Option<String>,
+    /// Sessions stopped at a prompt, e.g. "implementer asks: Trust this folder? /root".
+    pub asks: Vec<String>,
     /// Drawn in grey in place of the project/model/age/workers line.
     pub note: Option<String>,
 }
@@ -651,6 +653,25 @@ fn note_lines(note: &str, w: usize) -> Vec<String> {
     lines
 }
 
+/// A session's prompt on a card, wrapped to the column (`w` wide) in at
+/// most 4 lines. A very narrow card leaves out who asks, or that would use
+/// up the lines; the worker dots and the panel show it.
+fn ask_lines(ask: &str, w: usize) -> Vec<String> {
+    let aw = w.saturating_sub(3).max(1);
+    let ask = match ask.split_once(" asks: ") {
+        Some((_, prompt)) if aw < 24 => prompt,
+        _ => ask,
+    };
+    let mut lines = wrap_text(&format!("⚠ {ask}"), aw);
+    if lines.len() > 4 {
+        lines.truncate(4);
+        if let Some(last) = lines.last_mut() {
+            *last = fit(&format!("{last}…"), aw);
+        }
+    }
+    lines
+}
+
 fn render_column(
     buf: &mut Buffer,
     area: Rect,
@@ -751,13 +772,21 @@ fn render_column(
                 }
             }
             // title lines + optional parent line + meta line (or note
-            // lines) + 1 blank separator
+            // lines) + the prompts' lines + 1 blank separator
             let meta_h = card
                 .note
                 .as_ref()
                 .map(|n| note_lines(n, w).len().max(1))
                 .unwrap_or(1) as u16;
-            let h = (tlines.len() as u16) + 1 + meta_h + u16::from(card.parent.is_some());
+            let h = (tlines.len() as u16)
+                + 1
+                + meta_h
+                + u16::from(card.parent.is_some())
+                + card
+                    .asks
+                    .iter()
+                    .map(|a| ask_lines(a, w).len())
+                    .sum::<usize>() as u16;
             (tlines, h)
         })
         .collect();
@@ -896,6 +925,19 @@ fn render_column(
             }
             let line2 = Line::from(spans).style(Style::default().bg(bg));
             Paragraph::new(line2).render(Rect::new(area.x, y, area.width, 1), buf);
+            y += 1;
+        }
+
+        for al in card.asks.iter().flat_map(|a| ask_lines(a, w)) {
+            if y >= area.bottom() {
+                break;
+            }
+            let line = Line::from(Span::styled(
+                fit(&format!("   {al}"), w),
+                Style::default().fg(title_color()).bg(bg),
+            ))
+            .style(Style::default().bg(bg));
+            Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
             y += 1;
         }
 
@@ -2711,6 +2753,7 @@ mod tests {
                             subtasks: 0,
                             autopilot: true,
                             stuck: None,
+                            asks: Vec::new(),
                             note: None,
                         }]
                     } else {
@@ -3202,6 +3245,56 @@ mod tests {
         render(&mut buf, area, &vm);
         let text = screen(&buf, area);
         assert!(text.contains("⚠ stuck: review.md → reviewer"), "{text}");
+    }
+
+    #[test]
+    fn card_shows_the_prompt_a_session_is_stopped_at() {
+        let mut vm = sample_vm();
+        vm.rhs_hidden = true;
+        vm.columns
+            .iter_mut()
+            .find(|c| c.key == "plan")
+            .unwrap()
+            .cards[0]
+            .asks = vec!["implementer asks: Trust this folder? /root".into()];
+        let area = Rect::new(0, 0, 900, 30);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        assert!(
+            text.contains("⚠ implementer asks: Trust this folder? /root"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_card_wraps_the_prompt() {
+        let ask = "orchestrator asks: Trust this folder? /root";
+        let whole = format!("⚠ {ask}");
+        // (column width, what the lines say)
+        for (w, want) in [
+            (27, whole.as_str()),
+            (26, "⚠ Trust this folder? /root"),
+            (23, "⚠ Trust this folder? /root"),
+        ] {
+            let lines = ask_lines(ask, w);
+            assert!((2..=4).contains(&lines.len()), "{lines:?}");
+            assert!(
+                lines.iter().all(|l| l.chars().count() <= w - 3),
+                "{lines:?}"
+            );
+            assert_eq!(lines.join(" "), want);
+        }
+        let joined = ask_lines(ask, 11).join(" ");
+        for word in ["Trust", "this", "folder?"] {
+            assert!(joined.contains(word), "{joined}");
+        }
+        for long in ["x".repeat(300), "word ".repeat(60)] {
+            let lines = ask_lines(&long, 23);
+            assert_eq!(lines.len(), 4);
+            assert!(lines[3].ends_with('…'), "{lines:?}");
+            assert!(lines.iter().all(|l| l.chars().count() <= 20), "{lines:?}");
+        }
     }
 
     #[test]

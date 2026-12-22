@@ -105,13 +105,29 @@ fn default_base_ref(root: &Path) -> String {
 /// fallback keeps worktree isolation on the main box, where orchestra is
 /// started from $HOME after `sky ssh`.
 pub fn detect_for_launch(launch_dir: &Path) -> Option<Repo> {
-    detect(launch_dir).or_else(|| {
-        let configured = std::env::var("ORCHESTRA_WORK_REPO").ok().or_else(|| {
-            let env = std::fs::read_to_string(crate::paths::env_file()).ok()?;
-            env_file_value(&env, "ORCHESTRA_WORK_REPO")
-        })?;
-        detect(Path::new(&configured))
-    })
+    detect(launch_dir).or_else(work_repo)
+}
+
+/// The repo named by `ORCHESTRA_WORK_REPO`, if any.
+fn work_repo() -> Option<Repo> {
+    let configured = std::env::var("ORCHESTRA_WORK_REPO").ok().or_else(|| {
+        let env = std::fs::read_to_string(crate::paths::env_file()).ok()?;
+        env_file_value(&env, "ORCHESTRA_WORK_REPO")
+    })?;
+    detect(Path::new(&configured))
+}
+
+/// Whether `dir` is inside a git work tree. Never touches the network.
+pub fn is_inside_repo(dir: &Path) -> bool {
+    dir.is_dir() && git(dir, &["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true")
+}
+
+/// The repo of the first of `dirs` that is in one, else `ORCHESTRA_WORK_REPO`'s.
+pub fn first_repo(dirs: &[PathBuf]) -> Option<Repo> {
+    dirs.iter()
+        .filter(|d| d.is_dir())
+        .find_map(|d| detect(d))
+        .or_else(work_repo)
 }
 
 /// `KEY=value` lookup in a shell env file (optional `export`, quotes).
@@ -303,6 +319,25 @@ pub(crate) mod tests {
     fn not_a_repo() {
         let tmp = tempfile::tempdir().unwrap();
         assert!(detect(tmp.path()).is_none());
+    }
+
+    #[test]
+    fn first_repo_skips_folders_outside_a_repo() {
+        let plain = tempfile::tempdir().unwrap();
+        let git = tempfile::tempdir().unwrap();
+        sh(git.path(), &["init", "-q"]);
+        let found = first_repo(&[
+            plain.path().join("missing"),
+            plain.path().to_path_buf(),
+            git.path().to_path_buf(),
+        ])
+        .unwrap();
+        assert_eq!(
+            found.root.canonicalize().unwrap(),
+            git.path().canonicalize().unwrap()
+        );
+        assert!(is_inside_repo(git.path()));
+        assert!(!is_inside_repo(plain.path()));
     }
 
     #[test]

@@ -13,6 +13,7 @@ use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
 use crate::phases::Phases;
+use crate::repo;
 use crate::session::{self, Session};
 use crate::spawn;
 use crate::switch::Target;
@@ -467,7 +468,7 @@ pub fn approve(
 }
 
 /// The `said` of an approval the orchestrator gave itself on autopilot.
-fn autopilot_said(mode: &crate::db::ModeRow) -> String {
+pub(crate) fn autopilot_said(mode: &crate::db::ModeRow) -> String {
     let when = if mode.set_at > 0 {
         format!(" at {}", local_time(mode.set_at))
     } else {
@@ -636,10 +637,33 @@ pub fn pick_worker(db: &Db, task_id: &str, role: Role) -> Option<Session> {
     Some(agents.swap_remove(i))
 }
 
+/// The folder a new worker runs in: the orchestrator's, which must exist
+/// and, unless `no_repo`, be in a git repo.
+fn worker_dir(orch: &Session, no_repo: bool) -> Result<String, String> {
+    let dir = Path::new(&orch.worktree_path);
+    if !dir.is_dir() {
+        return Err(format!(
+            "the orchestrator's directory {} is gone; start the task again with \
+             orchestra spawn --repo <dir>",
+            orch.worktree_path
+        ));
+    }
+    if !no_repo && !repo::is_inside_repo(dir) {
+        return Err(format!(
+            "the orchestrator {} runs in {}, which is not in a git repository, so the \
+             worker would have no worktree. Start the task again with \
+             orchestra spawn --repo <dir>, or pass --no-repo to run the worker there",
+            orch.name, orch.worktree_path
+        ));
+    }
+    Ok(orch.worktree_path.clone())
+}
+
 /// Give a worker of `role` the brief. Unless `parallel`, the role's newest
 /// running agent is sent it, or its newest stopped agent is resumed and sent
 /// it; otherwise (or when resuming fails) a new session starts in the
-/// orchestrator's worktree, briefed only by `brief`.
+/// orchestrator's worktree, briefed only by `brief`. `no_repo` allows that
+/// directory to be outside a git repo.
 pub fn start_worker(
     db: &mut Db,
     task_id: &str,
@@ -647,6 +671,7 @@ pub fn start_worker(
     brief: &Path,
     model: Option<&str>,
     parallel: bool,
+    no_repo: bool,
 ) -> Result<Started, String> {
     if role == Role::Orchestrator {
         return Err(
@@ -685,7 +710,7 @@ pub fn start_worker(
             }
         }
     }
-    new_worker(db, task_id, role, &brief, model, &orch).map(Started::New)
+    new_worker(db, task_id, role, &brief, model, &orch, no_repo).map(Started::New)
 }
 
 /// `brief`, a document in the task's directory `dir`, was handed to `role`
@@ -723,7 +748,9 @@ fn new_worker(
     brief: &Path,
     model: Option<&str>,
     orch: &Session,
+    no_repo: bool,
 ) -> Result<Session, String> {
+    let dir = worker_dir(orch, no_repo)?;
     let target = match model {
         Some(m) => Target::parse(m).ok_or_else(|| {
             format!("unknown model {m}; use forms like claude:opus or pi:<provider>/<model>")
@@ -744,7 +771,7 @@ fn new_worker(
     let name = session::generate_name(&format!("{} {title}", role.as_str()));
     let prompt = worker_prompt(role, &title, task_id, brief);
     // No repo_root or branch: deleting the worker never removes the shared worktree.
-    let mut sess = Session::new(name, prompt, orch.worktree_path.clone(), target.backend);
+    let mut sess = Session::new(name, prompt, dir, target.backend);
     sess.model = target.model.clone();
     sess.title = Some(format!("{title} · {}", role.as_str()));
     db.add_member(task_id, &sess.id, role)
@@ -864,12 +891,20 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                     model: s.model.clone(),
                 }
                 .label();
+                let state = session_state(&s);
                 out.push_str(&format!(
                     "  {:<14}{}  {}  {target}\n",
                     role.as_str(),
                     s.name,
-                    session_state(&s)
+                    state
                 ));
+                if state == "waiting" {
+                    out.push_str(&format!(
+                        "{:17}⚠ stopped at a prompt, needs Rohan: {}\n",
+                        "",
+                        crate::app::pane_prompt(&s.name)
+                    ));
+                }
                 if s.backend == session::Backend::Claude {
                     if let Some(u) = crate::switch::native_transcript(&s)
                         .and_then(|p| crate::history::claude_usage(&p).ok())
@@ -965,6 +1000,8 @@ Drive the Kanban task this session belongs to (or --task).
                                       record Rohan's approval; in the loop --said must
                                       equal a message he sent to this task; on autopilot
                                       orchestra records the words that set autopilot
+  merge <pr> --head <commit>          on autopilot: squash-merge the task's PR at the
+                                      reviewed commit, once testing, review and CI passed
   mode [loop|autopilot] [--said <text>]
                                       show or set the task's mode; autopilot from
                                       the orchestrator needs --said quoting Rohan
@@ -972,8 +1009,8 @@ Drive the Kanban task this session belongs to (or --task).
                                       the mode new tasks in the project start in
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
-  worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--parallel]
-    reuse the role's agent (message it, or resume it if stopped); --parallel starts another
+  worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--parallel] [--no-repo]
+    reuse the role's agent (message it, or resume it if stopped); --parallel starts another; --no-repo allows a worker outside a git repo
   feedback add --kind <ci|test|template|instruction|design|none>
                --said <text> --proposal <text> [--phase <phase>]
                                       record feedback and how to make it the default;
@@ -1000,6 +1037,11 @@ pub enum Cmd {
         point: ApprovalPoint,
         said: Option<String>,
     },
+    /// Merge the task's PR; autopilot only (merge.rs).
+    Merge {
+        pr: u64,
+        head: String,
+    },
     /// Show (None) or set the task's mode.
     Mode {
         mode: Option<Mode>,
@@ -1016,6 +1058,7 @@ pub enum Cmd {
         brief: PathBuf,
         model: Option<String>,
         parallel: bool,
+        no_repo: bool,
     },
     FeedbackAdd {
         phase: Option<String>,
@@ -1035,6 +1078,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
     let mut flags: std::collections::HashMap<&'static str, String> =
         std::collections::HashMap::new();
     let mut parallel = false;
+    let mut no_repo = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let flag: &'static str = match arg.as_str() {
@@ -1043,8 +1087,13 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 parallel = true;
                 continue;
             }
+            "--no-repo" => {
+                no_repo = true;
+                continue;
+            }
             "--task" => "--task",
             "--said" => "--said",
+            "--head" => "--head",
             "--role" => "--role",
             "--brief" => "--brief",
             "--model" => "--model",
@@ -1101,6 +1150,15 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 said: flags.get("--said").cloned(),
             }
         }
+        ["merge", n] => Cmd::Merge {
+            pr: n
+                .strip_prefix('#')
+                .unwrap_or(n)
+                .parse()
+                .map_err(|_| format!("merge needs a PR number, not {n}"))?,
+            head: need(&flags, "merge", "--head")?,
+        },
+        ["merge"] => return Err("merge needs a PR number".into()),
         ["mode"] => Cmd::Mode {
             mode: None,
             said: None,
@@ -1131,6 +1189,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 brief,
                 model: flags.get("--model").cloned(),
                 parallel,
+                no_repo,
             }
         }
         ["feedback", "add"] => {
@@ -1338,6 +1397,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("{s}");
             }
         }
+        Cmd::Merge { pr, head } => {
+            println!("{}", crate::merge::run(&db, &task, &who, pr, &head)?)
+        }
         Cmd::Mode { mode: None, .. } => {
             let m = db.task_mode(&task.id);
             println!("This task is {}.", m.mode.label());
@@ -1365,8 +1427,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             brief,
             model,
             parallel,
+            no_repo,
         } => {
             may_drive(&who, &task.id)?;
+            // Checked before the card moves: a refused start leaves it there.
+            if parallel || pick_worker(&db, &task.id, role).is_none() {
+                if let Some(orch) = orchestrator_session(&db, &task.id) {
+                    worker_dir(&orch, no_repo)?;
+                }
+            }
             if let Some(m) = follow_worker(&mut db, &task.id, &task.phase, role, &who)? {
                 println!(
                     "Moved the task from {} to {}: the {} has the work now.",
@@ -1375,8 +1444,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     role.as_str()
                 );
             }
-            let started =
-                start_worker(&mut db, &task.id, role, &brief, model.as_deref(), parallel)?;
+            let started = start_worker(
+                &mut db,
+                &task.id,
+                role,
+                &brief,
+                model.as_deref(),
+                parallel,
+                no_repo,
+            )?;
             let dir = paths::task_dir(&task.id);
             watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
@@ -1840,6 +1916,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_merge() {
+        let parse = |words: &[&str]| {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            parse_cli(&args, &Phases::seed()).map(|(cmd, _)| cmd)
+        };
+        for n in ["65", "#65"] {
+            match parse(&["merge", n, "--head", "abc1234"]).unwrap() {
+                Cmd::Merge { pr, head } => assert_eq!((pr, head.as_str()), (65, "abc1234")),
+                other => panic!("{other:?}"),
+            }
+        }
+        let error = |words: &[&str]| parse(words).unwrap_err();
+        assert_eq!(error(&["merge"]), "merge needs a PR number");
+        assert_eq!(
+            error(&["merge", "x", "--head", "abc1234"]),
+            "merge needs a PR number, not x"
+        );
+        assert_eq!(error(&["merge", "65"]), "merge needs --head");
+    }
+
+    #[test]
     fn parses_mode_commands() {
         let p = Phases::seed();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
@@ -2137,9 +2234,32 @@ mod tests {
             Role::Orchestrator,
             Path::new("/x"),
             None,
+            false,
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_worker_needs_a_repo() {
+        let plain = tempfile::tempdir().unwrap();
+        let git = tempfile::tempdir().unwrap();
+        crate::repo::tests::sh(git.path(), &["init", "-q"]);
+        let orch = |dir: &Path| {
+            Session::new(
+                "o".into(),
+                "p".into(),
+                dir.display().to_string(),
+                session::Backend::Claude,
+            )
+        };
+        let e = worker_dir(&orch(plain.path()), false).unwrap_err();
+        assert!(e.contains("not in a git repository"), "{e}");
+        let dir = |p: &Path| Ok(p.display().to_string());
+        assert_eq!(worker_dir(&orch(plain.path()), true), dir(plain.path()));
+        assert_eq!(worker_dir(&orch(git.path()), false), dir(git.path()));
+        let e = worker_dir(&orch(&plain.path().join("missing")), true).unwrap_err();
+        assert!(e.contains("is gone"), "{e}");
     }
 
     #[test]
@@ -2154,12 +2274,14 @@ mod tests {
             &dir.path().join("none.md"),
             None,
             false,
+            false,
         )
         .unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
         let empty = dir.path().join("empty.md");
         std::fs::write(&empty, "").unwrap();
-        let e = start_worker(&mut db, &id, Role::Implementer, &empty, None, false).unwrap_err();
+        let e =
+            start_worker(&mut db, &id, Role::Implementer, &empty, None, false, false).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
     }
 
@@ -2280,7 +2402,8 @@ mod tests {
                     "implementer",
                     "--brief",
                     "x",
-                    "--parallel"
+                    "--parallel",
+                    "--no-repo"
                 ]),
                 &seed()
             )
@@ -2289,6 +2412,7 @@ mod tests {
             Cmd::WorkerStart {
                 role: Role::Implementer,
                 parallel: true,
+                no_repo: true,
                 ..
             }
         ));

@@ -44,6 +44,7 @@ mod keys;
 mod lead;
 mod line_edit;
 mod lowprio;
+mod merge;
 mod message;
 mod outbox;
 mod paths;

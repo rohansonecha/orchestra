@@ -1,0 +1,1091 @@
+// merge.rs — `orchestra task merge`: merges the PR of a task on autopilot.
+// Claude Code orchestrators are started with an allow rule for this command
+// (`CLAUDE_SETTINGS`), so auto mode does not judge it: every check that keeps
+// a wrong merge out must be made in this file.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use serde::Deserialize;
+
+use crate::db::{Db, Mode, TaskRecord};
+use crate::docs;
+use crate::paths;
+use crate::phases::Phases;
+use crate::repo;
+use crate::spawn;
+use crate::task::{self, ApprovalPoint, Caller, Role};
+
+/// Passed with --settings to a task orchestrator on Claude Code.
+pub const CLAUDE_SETTINGS: &str = r#"{"permissions":{"allow":["Bash(orchestra task merge *)"]}}"#;
+
+/// Only the task's orchestrator, and only while the task is on autopilot.
+/// A recorded approval does not help a task in the loop: agents record those.
+fn may_merge(caller: &Caller, mode: Mode) -> Result<(), String> {
+    if *caller != Caller::Member(Role::Orchestrator) {
+        return Err("only the task's own orchestrator runs orchestra task merge".into());
+    }
+    if mode != Mode::Autopilot {
+        return Err("this task is in the loop: ask Rohan at approval point (b); after he approves, merge with gh pr merge".into());
+    }
+    Ok(())
+}
+
+/// A small fix made straight from Investigate: it has no plan, test or review.
+fn is_small_fix(dir: &Path, phases: &Phases, phase: &str) -> bool {
+    phase == phases.first().key && !dir.join("plan.md").exists()
+}
+
+/// Whether the documents in `dir`, the task's document folder, say that
+/// testing and review are finished.
+fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
+    if is_small_fix(dir, phases, phase) {
+        return Ok(());
+    }
+    if phases.next(phase).and_then(|p| p.approval) != Some(ApprovalPoint::Merge) {
+        return Err(format!(
+            "the task is in {}; it merges from the phase before the merge approval",
+            phases.label(phase)
+        ));
+    }
+    if !docs::read_status(&dir.join("test-plan.md")).is_some_and(|s| s.state == "done") {
+        return Err("test-plan.md is not done".into());
+    }
+    let text = std::fs::read_to_string(dir.join("test-plan.md"))
+        .map_err(|e| format!("test-plan.md: {e}"))?;
+    let not_passed = cases_not_passed(&text)?;
+    if !not_passed.is_empty() {
+        return Err(format!(
+            "test-plan.md has cases that did not pass: {}",
+            not_passed.join(", ")
+        ));
+    }
+    let review = dir.join("review.md");
+    let status = docs::read_status(&review)
+        .filter(|s| s.state == "ready" || s.state == "done")
+        .ok_or("review.md is not finished")?;
+    if status.waiting_for == "reviewer" || status.waiting_for == "implementer" {
+        return Err(format!(
+            "review.md still waits for the {}",
+            status.waiting_for
+        ));
+    }
+    let text = std::fs::read_to_string(&review).map_err(|e| format!("review.md: {e}"))?;
+    let open = open_issues(&text)?;
+    if !open.is_empty() {
+        return Err(format!(
+            "review.md has issues that are not settled: {}",
+            open.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+/// Refuse a `head` that is not the commit review.md says was reviewed, such
+/// as one pushed after the last round. `check_pr` ties `head` to the PR.
+fn check_reviewed_commit(review: &str, head: &str) -> Result<(), String> {
+    let reviewed = review
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("**Reviewed commit:**"))
+        .map(|id| id.trim().trim_matches('`'))
+        .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+    if reviewed.is_some_and(|id| id.starts_with(head)) {
+        return Ok(());
+    }
+    Err(format!(
+        "review.md says the reviewed commit is {}, not {head}; have the reviewer review the new commit",
+        reviewed.unwrap_or("missing")
+    ))
+}
+
+/// The lines of `text` outside code blocks. A block that is never closed is
+/// an error: it would hide the rest of the document.
+fn outside_code(text: &str) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    // The fence that opened the block being skipped, such as "```".
+    let mut open: Option<&str> = None;
+    for line in text.lines() {
+        let l = line.trim();
+        let mark = l.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let rest = mark.map_or(l, |c| l.trim_start_matches(c));
+        let fence = &l[..l.len() - rest.len()];
+        match open {
+            Some(o) if rest.is_empty() && fence.starts_with(o) => open = None,
+            Some(_) => {}
+            // "```x```" on one line is text, not a fence.
+            None if fence.len() >= 3 && !rest.contains('`') => open = Some(fence),
+            None => out.push(line),
+        }
+    }
+    match open {
+        Some(_) => Err("a code block that is never closed".into()),
+        None => Ok(out),
+    }
+}
+
+/// The lines between `heading` ("## ...") and the next "## " heading.
+fn section<'a>(lines: &[&'a str], heading: &str) -> Option<Vec<&'a str>> {
+    let start = lines.iter().position(|l| l.trim_end() == heading)? + 1;
+    let body = lines[start..].iter().copied();
+    Some(body.take_while(|l| !l.starts_with("## ")).collect())
+}
+
+/// A Markdown table: its header, empty when it has no separator row (then no
+/// row is known to be a header, and all are in `rows`), and its other rows.
+struct Table {
+    header: Vec<String>,
+    rows: Vec<Vec<String>>,
+}
+
+/// The tables in `lines`, grouped: only blank lines separate the tables of
+/// one group. A table may be indented. Rows after a blank line that do not
+/// start a table with a header belong to the table before, so none is missed.
+fn tables(lines: &[&str]) -> Vec<Vec<Table>> {
+    let is_separator = |row: &Vec<String>| {
+        row.iter()
+            .all(|c| c.contains("--") && c.chars().all(|c| matches!(c, '-' | ':')))
+    };
+    let lines: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
+    let mut groups = Vec::new();
+    for group in lines.split(|l| !l.is_empty() && !l.starts_with('|')) {
+        let mut tables: Vec<Table> = Vec::new();
+        for block in group.split(|l| l.is_empty()).filter(|b| !b.is_empty()) {
+            let mut rows: Vec<Vec<String>> = block.iter().map(|l| cells(l)).collect();
+            if rows.get(1).is_some_and(is_separator) {
+                let below = rows.split_off(2);
+                tables.push(Table {
+                    header: rows.swap_remove(0),
+                    rows: below,
+                });
+            } else if let Some(table) = tables.last_mut() {
+                table.rows.extend(rows);
+            } else {
+                tables.push(Table {
+                    header: Vec::new(),
+                    rows,
+                });
+            }
+        }
+        if !tables.is_empty() {
+            groups.push(tables);
+        }
+    }
+    groups
+}
+
+/// The trimmed cells of a table row; `\|` is a bar inside a cell.
+fn cells(row: &str) -> Vec<String> {
+    const BAR: &str = "\u{0}";
+    let row = row.replace("\\|", BAR);
+    let row = row.strip_prefix('|').unwrap_or(&row);
+    row.strip_suffix('|')
+        .unwrap_or(row)
+        .split('|')
+        .map(|c| c.trim().replace(BAR, "|"))
+        .collect()
+}
+
+/// Whether a table cell says "nothing here".
+fn is_blank(cell: &str) -> bool {
+    matches!(cell.to_lowercase().as_str(), "" | "-" | "—" | "none")
+}
+
+/// Issues under "## Issues" that are not resolved or withdrawn: rows of its
+/// table, "### " headings without a row, and "**Status:**" lines. Whatever
+/// cannot be read counts as open, so a review in another format is refused
+/// rather than merged.
+fn open_issues(review: &str) -> Result<Vec<String>, String> {
+    let lines = outside_code(review).map_err(|e| format!("review.md has {e}"))?;
+    let lines = section(&lines, "## Issues").ok_or("review.md has no \"## Issues\" section")?;
+    let settled = |status: &str| {
+        matches!(
+            status.trim().to_lowercase().as_str(),
+            "resolved" | "withdrawn"
+        )
+    };
+    let mut ids: Vec<String> = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    // Tables further down belong to an issue's text.
+    let groups = tables(&lines);
+    for row in groups.iter().take(1).flatten().flat_map(|t| &t.rows) {
+        let id = row[0].clone();
+        if is_blank(&id) {
+            // A review without issues fills the table with one blank row.
+            if row.get(2).is_some_and(|s| !is_blank(s)) {
+                open.push("an issue without an id".to_string());
+            }
+            continue;
+        }
+        if !row.get(2).is_some_and(|s| settled(s)) {
+            open.push(id.clone());
+        }
+        ids.push(id);
+    }
+    let mut heading = "an issue without a heading";
+    for l in lines.iter().map(|l| l.trim()) {
+        let is_open = if let Some(title) = l.strip_prefix("### ") {
+            let word = title.split_whitespace().next().unwrap_or(l);
+            heading = word.trim_end_matches(':');
+            !ids.iter().any(|id| id == heading)
+        } else {
+            l.trim_start_matches(['-', '*', ' '])
+                .strip_prefix("Status:**")
+                .is_some_and(|status| !settled(status))
+        };
+        if is_open && !open.iter().any(|id| id == heading) {
+            open.push(heading.to_string());
+        }
+    }
+    Ok(open)
+}
+
+/// Cases in the tables under "## Cases" whose status is not a pass. A
+/// "done" test plan only says that the tester finished.
+fn cases_not_passed(test_plan: &str) -> Result<Vec<String>, String> {
+    let lines = outside_code(test_plan).map_err(|e| format!("test-plan.md has {e}"))?;
+    let lines = section(&lines, "## Cases").ok_or("test-plan.md has no \"## Cases\" section")?;
+    let tables: Vec<Table> = tables(&lines).into_iter().flatten().collect();
+    if tables.is_empty() {
+        return Err("test-plan.md has no table of cases".into());
+    }
+    if tables.iter().all(|t| t.rows.is_empty()) {
+        return Err("test-plan.md has no cases".into());
+    }
+    let mut not_passed = Vec::new();
+    for table in &tables {
+        let column = |name: &str| {
+            table
+                .header
+                .iter()
+                .position(|h| h.eq_ignore_ascii_case(name))
+        };
+        let status =
+            column("Status").ok_or("test-plan.md has a table of cases without a Status column")?;
+        let name = column("Case").unwrap_or(0);
+        for row in &table.rows {
+            let status = row.get(status).map(|s| s.to_lowercase());
+            if !matches!(status.as_deref(), Some("pass" | "passed")) {
+                not_passed.push(match row.get(name) {
+                    Some(case) if !case.is_empty() => case.clone(),
+                    _ => "a case without a name".to_string(),
+                });
+            }
+        }
+    }
+    Ok(not_passed)
+}
+
+/// What `gh pr view --json PR_FIELDS` prints.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Pr {
+    number: u64,
+    url: String,
+    state: String,
+    is_draft: bool,
+    is_cross_repository: bool,
+    base_ref_name: String,
+    head_ref_name: String,
+    head_ref_oid: String,
+    review_decision: Option<String>,
+    mergeable: String,
+    status_check_rollup: Option<Vec<Check>>,
+}
+
+/// GitHub sends a `CheckRun` (name, status, conclusion) or a
+/// `StatusContext` (context, state).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Check {
+    name: Option<String>,
+    context: Option<String>,
+    status: Option<String>,
+    conclusion: Option<String>,
+    state: Option<String>,
+}
+
+const PR_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,mergeable,statusCheckRollup";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CheckResult {
+    Passed,
+    Running,
+    Failed,
+}
+
+impl Check {
+    fn label(&self) -> &str {
+        self.name
+            .as_deref()
+            .or(self.context.as_deref())
+            .unwrap_or("unnamed check")
+    }
+
+    fn result(&self) -> CheckResult {
+        match self.status.as_deref() {
+            Some("COMPLETED") => match self.conclusion.as_deref() {
+                Some("SUCCESS" | "NEUTRAL" | "SKIPPED") => CheckResult::Passed,
+                _ => CheckResult::Failed,
+            },
+            Some(_) => CheckResult::Running,
+            None => match self.state.as_deref() {
+                Some("SUCCESS") => CheckResult::Passed,
+                Some("PENDING" | "EXPECTED") => CheckResult::Running,
+                _ => CheckResult::Failed,
+            },
+        }
+    }
+}
+
+/// Whether `pr` can be merged at `head`, the commit that was reviewed.
+/// `has_ci`: the repo has CI workflows, so a PR without checks waits for them.
+fn check_pr(pr: &Pr, head: &str, has_ci: bool) -> Result<(), String> {
+    let n = pr.number;
+    if pr.state != "OPEN" {
+        return Err(format!("PR #{n} is {}, not open", pr.state.to_lowercase()));
+    }
+    if pr.is_draft {
+        return Err(format!("PR #{n} is a draft"));
+    }
+    if head.len() < 7 || !pr.head_ref_oid.starts_with(head) {
+        return Err(format!(
+            "PR #{n} is now at {}, not at the reviewed commit {head}",
+            pr.head_ref_oid
+        ));
+    }
+    if pr.review_decision.as_deref() == Some("CHANGES_REQUESTED") {
+        return Err(format!("changes were requested on PR #{n}"));
+    }
+    if pr.mergeable == "CONFLICTING" {
+        return Err(format!("PR #{n} conflicts with its base branch; rebase it"));
+    }
+    // Right after a push GitHub lists no checks yet.
+    if has_ci && pr.status_check_rollup.iter().flatten().next().is_none() {
+        return Err(format!(
+            "PR #{n} has no checks yet, and the repo has CI workflows; run the same command when they finish"
+        ));
+    }
+    let names = |result: CheckResult| -> Option<String> {
+        let names: Vec<&str> = pr
+            .status_check_rollup
+            .iter()
+            .flatten()
+            .filter(|c| c.result() == result)
+            .map(Check::label)
+            .collect();
+        (!names.is_empty()).then(|| names.join(", "))
+    };
+    if let Some(failed) = names(CheckResult::Failed) {
+        return Err(format!("PR #{n} has failed checks: {failed}"));
+    }
+    if let Some(running) = names(CheckResult::Running) {
+        return Err(format!(
+            "PR #{n} has checks still running: {running}; run the same command when they finish"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the repo checked out at `worktree` has GitHub Actions workflows.
+/// A check that has not been listed yet is noticed only when no other check
+/// is listed; required checks in branch protection close that gap.
+fn has_ci(worktree: &Path) -> bool {
+    let top = repo::git(worktree, &["rev-parse", "--show-toplevel"])
+        .map_or_else(|| worktree.to_path_buf(), PathBuf::from);
+    std::fs::read_dir(top.join(".github/workflows")).is_ok_and(|files| {
+        files.flatten().any(|f| {
+            f.path()
+                .extension()
+                .is_some_and(|e| e == "yml" || e == "yaml")
+        })
+    })
+}
+
+/// Runs `gh` in a folder; returns its stdout, or its trimmed stderr as the error.
+type Gh<'a> = &'a dyn Fn(&Path, &[&str]) -> Result<String, String>;
+
+/// The real `Gh`.
+fn run_gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let out = Command::new("gh")
+        .args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("gh: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+fn view_pr(dir: &Path, number: u64, gh: Gh) -> Result<Pr, String> {
+    let json = gh(
+        dir,
+        &["pr", "view", &number.to_string(), "--json", PR_FIELDS],
+    )?;
+    serde_json::from_str(&json).map_err(|e| format!("gh pr view: {e}"))
+}
+
+/// Refuse a PR into any branch but the repo's default one: its work would
+/// count as done without being there.
+fn check_base(dir: &Path, pr: &Pr, gh: Gh) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Repo {
+        default_branch_ref: Branch,
+    }
+    #[derive(Deserialize)]
+    struct Branch {
+        name: String,
+    }
+    let json = gh(dir, &["repo", "view", "--json", "defaultBranchRef"])
+        .map_err(|e| format!("gh repo view failed: {e}"))?;
+    let repo: Repo = serde_json::from_str(&json).map_err(|e| format!("gh repo view: {e}"))?;
+    let default = repo.default_branch_ref.name;
+    if pr.base_ref_name != default {
+        return Err(format!(
+            "PR #{} targets {}, not the default branch {default}",
+            pr.number, pr.base_ref_name
+        ));
+    }
+    Ok(())
+}
+
+/// The PR, if its head is the branch checked out in one of `worktrees`
+/// (folder, branch), and that folder. Keeps other tasks' PRs out.
+fn find_pr(worktrees: &[(PathBuf, String)], number: u64, gh: Gh) -> Result<(PathBuf, Pr), String> {
+    let mut last_error = None;
+    for (dir, branch) in worktrees {
+        match view_pr(dir, number, gh) {
+            Ok(pr) if pr.head_ref_name == *branch && !pr.is_cross_repository => {
+                return Ok((dir.clone(), pr));
+            }
+            Ok(_) => {}
+            Err(e) => last_error = Some(e),
+        }
+    }
+    let why = last_error.map(|e| format!(": {e}")).unwrap_or_default();
+    Err(format!(
+        "PR #{number} is not from a branch of this task's worktrees{why}"
+    ))
+}
+
+/// Check the PR and squash-merge exactly the commit checked. Returns its url.
+fn merge_pr(
+    worktrees: &[(PathBuf, String)],
+    number: u64,
+    head: &str,
+    gh: Gh,
+) -> Result<String, String> {
+    let (dir, pr) = find_pr(worktrees, number, gh)?;
+    check_pr(&pr, head, has_ci(&dir))?;
+    check_base(&dir, &pr, gh)?;
+    gh(
+        &dir,
+        &[
+            "pr",
+            "merge",
+            &number.to_string(),
+            "--squash",
+            "--match-head-commit",
+            &pr.head_ref_oid,
+        ],
+    )
+    .map_err(|e| format!("gh pr merge failed: {e}"))?;
+    // With a merge queue, gh succeeds before the PR is merged.
+    let after = view_pr(&dir, number, gh).map_err(|e| {
+        format!("GitHub accepted the merge of PR #{number}, but reading it back failed: {e}")
+    })?;
+    if after.state != "MERGED" {
+        return Err(format!(
+            "GitHub accepted the merge of PR #{number} but has not merged it yet; check it before moving the card"
+        ));
+    }
+    Ok(pr.url)
+}
+
+/// The worktree and checked-out branch of each session of the task.
+fn worktrees_of(db: &Db, task_id: &str) -> Vec<(PathBuf, String)> {
+    let mut out: Vec<(PathBuf, String)> = Vec::new();
+    for m in db.members_of(task_id) {
+        let Some(s) = spawn::find_session(&m.session_id) else {
+            continue;
+        };
+        let dir = PathBuf::from(&s.worktree_path);
+        if !dir.is_dir() || out.iter().any(|(d, _)| *d == dir) {
+            continue;
+        }
+        if let Some(branch) =
+            repo::git(&dir, &["branch", "--show-current"]).filter(|b| !b.is_empty())
+        {
+            out.push((dir, branch));
+        }
+    }
+    out
+}
+
+/// `orchestra task merge <number> --head <head>`; returns what to print.
+pub fn run(
+    db: &Db,
+    task: &TaskRecord,
+    caller: &Caller,
+    number: u64,
+    head: &str,
+) -> Result<String, String> {
+    let mode = db.task_mode(&task.id);
+    may_merge(caller, mode.mode)?;
+    let (dir, phases) = (paths::task_dir(&task.id), db.phases());
+    docs_ready(&dir, &phases, &task.phase)?;
+    if !is_small_fix(&dir, &phases, &task.phase) {
+        let review = std::fs::read_to_string(dir.join("review.md"))
+            .map_err(|e| format!("review.md: {e}"))?;
+        check_reviewed_commit(&review, head)?;
+    }
+    let url = merge_pr(&worktrees_of(db, &task.id), number, head, &run_gh)?;
+    let point = ApprovalPoint::Merge.as_str();
+    if db.unused_approval(&task.id, point).is_none() {
+        db.record_approval(&task.id, point, &task::autopilot_said(&mode), false)
+            .map_err(|e| format!("merged {url}, but the approval was not recorded: {e}"))?;
+    }
+    Ok(format!("Merged {url}."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::cell::RefCell;
+
+    use serde_json::{json, Value};
+
+    use crate::classify::IngestKind;
+
+    const OID: &str = "abc1234def5678abc1234def5678abc1234def56";
+
+    fn pr_json(changes: Value) -> Value {
+        let mut pr = json!({
+            "number": 65,
+            "url": "https://github.com/o/r/pull/65",
+            "state": "OPEN",
+            "isDraft": false,
+            "isCrossRepository": false,
+            "baseRefName": "main",
+            "headRefName": "fix/x",
+            "headRefOid": OID,
+            "reviewDecision": "",
+            "mergeable": "MERGEABLE",
+            "statusCheckRollup": [
+                {"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                {"__typename": "StatusContext", "context": "lint", "state": "SUCCESS"},
+            ],
+        });
+        for (k, v) in changes.as_object().unwrap() {
+            pr[k] = v.clone();
+        }
+        pr
+    }
+
+    fn worktrees() -> Vec<(PathBuf, String)> {
+        vec![(PathBuf::from("/w"), "fix/x".to_string())]
+    }
+
+    #[test]
+    fn claude_settings_is_one_narrow_rule() {
+        let v: Value = serde_json::from_str(CLAUDE_SETTINGS).unwrap();
+        assert_eq!(
+            v,
+            json!({"permissions": {"allow": ["Bash(orchestra task merge *)"]}})
+        );
+    }
+
+    #[test]
+    fn only_an_autopilot_orchestrator_may_merge() {
+        let orch = Caller::Member(Role::Orchestrator);
+        assert_eq!(may_merge(&orch, Mode::Autopilot), Ok(()));
+        let e = may_merge(&orch, Mode::Loop).unwrap_err();
+        assert!(e.contains("in the loop"), "{e}");
+        for caller in [
+            Caller::Member(Role::Implementer),
+            Caller::Human("shell"),
+            Caller::Lead("p".into()),
+            Caller::Outsider,
+        ] {
+            let e = may_merge(&caller, Mode::Autopilot).unwrap_err();
+            assert!(e.contains("only the task's own orchestrator"), "{e}");
+        }
+    }
+
+    #[test]
+    fn in_the_loop_is_refused_even_with_an_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let task = db
+            .create_task("o1", "default", IngestKind::Feature, "review", None)
+            .unwrap();
+        db.record_approval(&task.id, "merge", "merge it", false)
+            .unwrap();
+        let orch = Caller::Member(Role::Orchestrator);
+        let e = run(&db, &task, &orch, 65, "abc1234").unwrap_err();
+        assert!(e.contains("in the loop"), "{e}");
+        assert!(db.unused_approval(&task.id, "merge").is_some());
+    }
+
+    /// A finished test plan with one case.
+    fn test_plan(status: &str) -> String {
+        format!(
+            "> status: done\n\n## Cases\n\n| Area | Case | How it runs | Status | Result |\n|---|---|---|---|---|\n| a | it works | `x \\| y` | {status} | |\n"
+        )
+    }
+
+    #[test]
+    fn every_case_must_pass() {
+        let not_passed = |text: &str| cases_not_passed(text).unwrap();
+        for status in ["pass", "Passed"] {
+            assert!(not_passed(&test_plan(status)).is_empty(), "{status}");
+        }
+        for status in ["fail", "planned", "", "pass, but slow"] {
+            assert_eq!(not_passed(&test_plan(status)), ["it works"], "{status}");
+        }
+        // Every case is read, also after a blank line or with cells missing.
+        let more = test_plan("pass") + "| a | second | x | pass | |\n\n| a | third |\n| |\n";
+        assert_eq!(not_passed(&more), ["third", "a case without a name"]);
+
+        let error = |text: &str| cases_not_passed(text).unwrap_err();
+        assert!(error("# Test plan\n").contains("no \"## Cases\" section"));
+        assert_eq!(
+            error("## Cases\n\nAll passed.\n"),
+            "test-plan.md has no table of cases"
+        );
+        for body in [
+            "| Area | Case |\n|---|---|\n| a | b |\n",
+            "| a | b | c | pass | |\n",
+        ] {
+            let e = error(&format!("## Cases\n\n{body}"));
+            assert!(
+                e.contains("a table of cases without a Status column"),
+                "{e}"
+            );
+        }
+        assert_eq!(
+            error("## Cases\n\n| Case | Status |\n|---|---|\n"),
+            "test-plan.md has no cases"
+        );
+        // Every table is read, whether text or a blank line separates them.
+        for between in ["\n", "\n### Round 2\n\n"] {
+            let two = |table: &str| test_plan("pass") + between + table;
+            let second = |status: &str| {
+                two(&format!(
+                    "| Case | Status |\n|---|---|\n| again | {status} |\n"
+                ))
+            };
+            assert!(not_passed(&second("pass")).is_empty());
+            assert_eq!(not_passed(&second("fail")), ["again"]);
+            assert_eq!(
+                error(&two("| Case | Result |\n|---|---|\n| again | ok |\n")),
+                "test-plan.md has a table of cases without a Status column"
+            );
+        }
+        let template = docs::spec("test-plan").unwrap().template;
+        assert_eq!(not_passed(template), ["<one behaviour>"]);
+    }
+
+    #[test]
+    fn docs_must_be_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let phases = Phases::seed();
+        let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
+        let ready = |phase: &str| docs_ready(dir, &phases, phase);
+        let refused = |want: &str| {
+            let e = ready("review").unwrap_err();
+            assert!(e.contains(want), "{e}");
+        };
+
+        assert_eq!(ready("investigate"), Ok(()));
+        write("plan.md", "> status: done\n");
+        assert!(ready("investigate")
+            .unwrap_err()
+            .contains("the task is in Investigate"));
+        assert!(ready("testing")
+            .unwrap_err()
+            .contains("the task is in Testing"));
+
+        refused("test-plan.md is not done");
+        write("test-plan.md", "> status: in_progress\n");
+        refused("test-plan.md is not done");
+        write("test-plan.md", "> status: done\n");
+        refused("test-plan.md has no \"## Cases\" section");
+        write("test-plan.md", &test_plan("fail"));
+        refused("test-plan.md has cases that did not pass: it works");
+        write("test-plan.md", &test_plan("pass"));
+        refused("review.md is not finished");
+        write("review.md", "> status: draft; waiting_for: none\n");
+        refused("review.md is not finished");
+        for who in ["reviewer", "implementer"] {
+            write(
+                "review.md",
+                &format!("> status: done; waiting_for: {who}\n"),
+            );
+            refused(&format!("review.md still waits for the {who}"));
+        }
+        let table = |state: &str, r1: &str| {
+            format!(
+                "> status: {state}; waiting_for: rohan; round: 1\n\n## Issues\n\n| Id | Severity | Status | Title |\n|---|---|---|---|\n| R1 | low | {r1} | a |\n| R3 | low | {r1} | b |\n"
+            )
+        };
+        write("review.md", "> status: done\n\nAll good.\n");
+        refused("review.md has no \"## Issues\" section");
+        write("review.md", &table("done", "open"));
+        refused("review.md has issues that are not settled: R1, R3");
+        for state in ["ready", "done"] {
+            write("review.md", &table(state, "resolved"));
+            assert_eq!(ready("review"), Ok(()));
+        }
+    }
+
+    #[test]
+    fn head_must_be_the_reviewed_commit() {
+        for line in [OID.to_string(), format!("`{OID}`")] {
+            let review = format!("# Review\n\n**Reviewed commit:** {line}\n");
+            assert_eq!(check_reviewed_commit(&review, "abc1234"), Ok(()));
+            assert_eq!(check_reviewed_commit(&review, OID), Ok(()));
+            assert_eq!(
+                check_reviewed_commit(&review, "fff1234").unwrap_err(),
+                format!("review.md says the reviewed commit is {OID}, not fff1234; have the reviewer review the new commit")
+            );
+        }
+        let template = docs::spec("review").unwrap().template;
+        assert!(template.contains("**Reviewed commit:**"));
+        for review in ["# Review\n", "**Reviewed commit:** abc1234\n", template] {
+            let e = check_reviewed_commit(review, "abc1234").unwrap_err();
+            assert!(
+                e.contains("the reviewed commit is missing, not abc1234"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_issues_reads_only_the_issues_table() {
+        let review = "\
+## Overview
+
+| R9 | high | open | before |
+
+## Issues
+
+| Id | Severity | Status | Title |
+|---|---|---|---|
+| R1 | high | resolved | a |
+| R2 | low | Withdrawn | b |
+| R3 | low | open | c |
+| R10 | low | needs-you | d |
+| Issue 1 | low | open | e |
+| none | | | |
+| — | | | |
+| | | | |
+| R11 | low |
+
+### R3: c
+
+| R12 | low | open | in a later table |
+
+## Decision summary
+
+| R9 | high | open | after |
+";
+        let open = |text: &str| open_issues(text).unwrap();
+        assert_eq!(open(review), ["R3", "R10", "Issue 1", "R11"]);
+        assert!(open("## Issues\n\nNo issues found.\n\n## Decision summary\n").is_empty());
+        assert_eq!(open("## Issues\n| R1 | low | open | no header |\n"), ["R1"]);
+        assert_eq!(
+            open_issues("# Review\n\nAll good.\n").unwrap_err(),
+            "review.md has no \"## Issues\" section"
+        );
+        assert_eq!(
+            open_issues("## Issues\n\n```text\n### R1\n").unwrap_err(),
+            "review.md has a code block that is never closed"
+        );
+        let template = docs::spec("review").unwrap().template;
+        assert_eq!(open(template), ["R1"]);
+    }
+
+    #[test]
+    fn open_issues_finds_what_the_table_leaves_out() {
+        const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
+        let open = |body: &str| open_issues(&format!("## Issues\n\n{body}")).unwrap();
+        let resolved = format!("{HEAD}| R1 | low | resolved | a |\n");
+
+        // No table.
+        assert_eq!(open("### R1: a\n\n- **Status:** open\n"), ["R1"]);
+        // An indented table.
+        assert_eq!(
+            open("  | Id | Severity | Status |\n  |---|---|---|\n  | R1 | low | open |\n"),
+            ["R1"]
+        );
+        // A row after a blank line.
+        assert_eq!(
+            open(&format!("{resolved}\n| R2 | low | open | b |\n")),
+            ["R2"]
+        );
+        // A second table directly below, and a separator row in the wrong place.
+        assert_eq!(
+            open(&format!("{resolved}\n{HEAD}| R2 | low | open | b |\n")),
+            ["R2"]
+        );
+        assert!(open(&format!(
+            "{resolved}\n| R2 | low | open | b |\n| R3 | low | open | c |\n|---|---|---|---|\n"
+        ))
+        .starts_with(&["R2".to_string(), "R3".to_string()]));
+        // A row without an id, unless it has no status either.
+        for id in ["", "-", "—", "None"] {
+            assert_eq!(
+                open(&format!("{HEAD}| {id} | high | open | y |\n")),
+                ["an issue without an id"]
+            );
+            assert!(open(&format!("{HEAD}| {id} | - | {id} | |\n")).is_empty());
+        }
+        // A heading without a row, whatever its status says.
+        for status in ["open", "resolved"] {
+            assert_eq!(
+                open(&format!(
+                    "{resolved}\n### R2: b\n\n- **Status:** {status}\n"
+                )),
+                ["R2"]
+            );
+        }
+        // The row and the issue's own status line disagree.
+        assert_eq!(
+            open(&format!("{resolved}\n### R1: a\n\n- **Status:** open\n")),
+            ["R1"]
+        );
+        assert_eq!(
+            open(&format!("{resolved}\n**Status:** needs-you\n")),
+            ["an issue without a heading"]
+        );
+        // Settled, with headings and status lines quoted in code blocks, and
+        // a bar inside a cell.
+        assert!(open(&format!(
+            "{HEAD}| R1 | a \\| b | Resolved | a |\n\n### R1 a\n\n- **Status:** Resolved\n\n````text\n```\n### R7: x\n- **Status:** open\n````\n"
+        ))
+        .is_empty());
+    }
+
+    #[test]
+    fn check_pr_refusals() {
+        let check_with = |changes: Value, head: &str, has_ci: bool| {
+            let pr: Pr = serde_json::from_value(pr_json(changes)).unwrap();
+            check_pr(&pr, head, has_ci)
+        };
+        let check = |changes: Value, head: &str| check_with(changes, head, false);
+        let run = |status: &str, conclusion: &str| json!({"statusCheckRollup": [{"name": "ci", "status": status, "conclusion": conclusion}]});
+        let context =
+            |state: &str| json!({"statusCheckRollup": [{"context": "ext", "state": state}]});
+
+        for ok in [
+            json!({}),
+            json!({"statusCheckRollup": []}),
+            json!({"statusCheckRollup": null, "reviewDecision": null}),
+            run("COMPLETED", "NEUTRAL"),
+            run("COMPLETED", "SKIPPED"),
+        ] {
+            assert_eq!(check(ok, "abc1234"), Ok(()));
+        }
+        assert_eq!(check(json!({}), OID), Ok(()));
+        assert_eq!(check_with(json!({}), OID, true), Ok(()));
+        for none in [json!([]), json!(null)] {
+            assert_eq!(
+                check_with(json!({"statusCheckRollup": none}), OID, true).unwrap_err(),
+                "PR #65 has no checks yet, and the repo has CI workflows; run the same command when they finish"
+            );
+        }
+
+        let moved = format!("PR #65 is now at {OID}, not at the reviewed commit ");
+        for (changes, head, want) in [
+            (
+                json!({"state": "MERGED"}),
+                "abc1234",
+                "PR #65 is merged, not open".to_string(),
+            ),
+            (
+                json!({"isDraft": true}),
+                "abc1234",
+                "PR #65 is a draft".into(),
+            ),
+            (json!({}), "abc123", format!("{moved}abc123")),
+            (json!({}), "", moved.clone()),
+            (json!({}), "fff1234", format!("{moved}fff1234")),
+            (
+                json!({"reviewDecision": "CHANGES_REQUESTED"}),
+                "abc1234",
+                "changes were requested on PR #65".into(),
+            ),
+            (
+                json!({"mergeable": "CONFLICTING"}),
+                "abc1234",
+                "PR #65 conflicts with its base branch; rebase it".into(),
+            ),
+            (
+                run("COMPLETED", "FAILURE"),
+                "abc1234",
+                "PR #65 has failed checks: ci".into(),
+            ),
+            (
+                run("COMPLETED", "CANCELLED"),
+                "abc1234",
+                "PR #65 has failed checks: ci".into(),
+            ),
+            (
+                context("ERROR"),
+                "abc1234",
+                "PR #65 has failed checks: ext".into(),
+            ),
+            (
+                run("IN_PROGRESS", ""),
+                "abc1234",
+                "PR #65 has checks still running: ci; run the same command when they finish".into(),
+            ),
+            (
+                context("PENDING"),
+                "abc1234",
+                "PR #65 has checks still running: ext; run the same command when they finish"
+                    .into(),
+            ),
+            (
+                context("EXPECTED"),
+                "abc1234",
+                "PR #65 has checks still running: ext; run the same command when they finish"
+                    .into(),
+            ),
+        ] {
+            assert_eq!(check(changes, head), Err(want));
+        }
+    }
+
+    #[test]
+    fn has_ci_needs_a_workflow_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workflows = tmp.path().join(".github/workflows");
+        assert!(!has_ci(tmp.path()));
+        std::fs::create_dir_all(&workflows).unwrap();
+        assert!(!has_ci(tmp.path()));
+        for name in ["ci.yml", "ci.yaml"] {
+            let file = workflows.join(name);
+            std::fs::write(&file, "").unwrap();
+            assert!(has_ci(tmp.path()), "{name}");
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
+    fn another_tasks_pr_is_refused() {
+        for changes in [
+            json!({"headRefName": "fix/other"}),
+            json!({"isCrossRepository": true}),
+        ] {
+            let gh = |_: &Path, args: &[&str]| {
+                assert_eq!(args[..2], ["pr", "view"]);
+                Ok(pr_json(changes.clone()).to_string())
+            };
+            assert_eq!(
+                merge_pr(&worktrees(), 65, "abc1234", &gh).unwrap_err(),
+                "PR #65 is not from a branch of this task's worktrees"
+            );
+        }
+        let gh = |_: &Path, _: &[&str]| Err("no such PR".to_string());
+        assert_eq!(
+            merge_pr(&worktrees(), 65, "abc1234", &gh).unwrap_err(),
+            "PR #65 is not from a branch of this task's worktrees: no such PR"
+        );
+    }
+
+    /// What `gh repo view --json defaultBranchRef` prints.
+    const DEFAULT_BRANCH: &str = r#"{"defaultBranchRef":{"name":"main"}}"#;
+
+    #[test]
+    fn only_a_pr_into_the_default_branch() {
+        let merge = |base: &str, repo: Result<String, String>| {
+            let gh = |_: &Path, args: &[&str]| match args[..2] {
+                ["pr", "view"] => Ok(pr_json(json!({"baseRefName": base})).to_string()),
+                ["repo", "view"] => repo.clone(),
+                _ => panic!("{args:?}"),
+            };
+            merge_pr(&worktrees(), 65, "abc1234", &gh).unwrap_err()
+        };
+        assert_eq!(
+            merge("fix/base", Ok(DEFAULT_BRANCH.into())),
+            "PR #65 targets fix/base, not the default branch main"
+        );
+        assert_eq!(
+            merge("main", Err("no network".into())),
+            "gh repo view failed: no network"
+        );
+        let e = merge("main", Ok("{}".into()));
+        assert!(e.starts_with("gh repo view: "), "{e}");
+    }
+
+    /// A `gh` call: its folder and arguments.
+    type Call = (PathBuf, Vec<String>);
+
+    /// Merge PR 65 with a fake gh that says it is `after` once merged.
+    /// Returns the result and the merge calls made.
+    fn merge_with(after: &str) -> (Result<String, String>, Vec<Call>) {
+        let merges = RefCell::new(Vec::new());
+        let gh = |dir: &Path, args: &[&str]| {
+            if args[1] == "merge" {
+                merges.borrow_mut().push((
+                    dir.to_path_buf(),
+                    args.iter().map(|a| a.to_string()).collect(),
+                ));
+                return Ok(String::new());
+            }
+            if args[0] == "repo" {
+                return Ok(DEFAULT_BRANCH.to_string());
+            }
+            assert_eq!(args, ["pr", "view", "65", "--json", PR_FIELDS]);
+            let state = if merges.borrow().is_empty() {
+                "OPEN"
+            } else {
+                after
+            };
+            Ok(pr_json(json!({"state": state})).to_string())
+        };
+        let result = merge_pr(&worktrees(), 65, "abc1234", &gh);
+        (result, merges.into_inner())
+    }
+
+    #[test]
+    fn merges_the_commit_it_checked() {
+        let (result, merges) = merge_with("MERGED");
+        assert_eq!(result.unwrap(), "https://github.com/o/r/pull/65");
+        assert_eq!(merges.len(), 1);
+        assert_eq!(merges[0].0, Path::new("/w"));
+        assert_eq!(
+            merges[0].1,
+            ["pr", "merge", "65", "--squash", "--match-head-commit", OID]
+        );
+
+        // The repo has CI, and it has not reported any check yet.
+        let tmp = tempfile::tempdir().unwrap();
+        let workflows = tmp.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("ci.yml"), "").unwrap();
+        let gh = |_: &Path, args: &[&str]| {
+            assert_eq!(args[..2], ["pr", "view"]);
+            Ok(pr_json(json!({"statusCheckRollup": []})).to_string())
+        };
+        let worktrees = [(tmp.path().to_path_buf(), "fix/x".to_string())];
+        let e = merge_pr(&worktrees, 65, "abc1234", &gh).unwrap_err();
+        assert!(e.contains("has no checks yet"), "{e}");
+    }
+
+    #[test]
+    fn a_queued_merge_is_not_reported_as_merged() {
+        let (result, merges) = merge_with("OPEN");
+        assert_eq!(merges.len(), 1);
+        assert_eq!(
+            result.unwrap_err(),
+            "GitHub accepted the merge of PR #65 but has not merged it yet; check it before moving the card"
+        );
+    }
+}
