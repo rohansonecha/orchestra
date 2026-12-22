@@ -367,6 +367,8 @@ fn check_pr(pr: &Pr, head: &str, has_ci: bool) -> Result<(), String> {
 }
 
 /// Whether the repo checked out at `worktree` has GitHub Actions workflows.
+/// A check that has not been listed yet is noticed only when no other check
+/// is listed; required checks in branch protection close that gap.
 fn has_ci(worktree: &Path) -> bool {
     let top = repo::git(worktree, &["rev-parse", "--show-toplevel"])
         .map_or_else(|| worktree.to_path_buf(), PathBuf::from);
