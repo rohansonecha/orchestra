@@ -507,8 +507,8 @@ pub fn launch_commands(sess: &Session, system_prompt: Option<&Path>) -> Launch {
                 .map(|p| format!(" --append-system-prompt {}", sq(&p.to_string_lossy())))
                 .unwrap_or_default();
             // An explicit model wins; otherwise ORCHESTRA_PROVIDER /
-            // ORCHESTRA_MODEL from ~/.orchestra/env pin the initial model,
-            // and with neither pi uses its own default. Restarts pass no
+            // ORCHESTRA_MODEL from ~/.orchestra/env (set in the subshell the
+            // agent starts in) pin the initial model, and with neither pi uses its own default. Restarts pass no
             // model so a /model switch inside pi survives them.
             let model = match &sess.model {
                 Some(m) => format!(" --model {}", sq(m)),
@@ -1121,12 +1121,36 @@ pub fn tmux_left_should_detach(session: &str, pane: &str, x: usize, y: usize) ->
     at_input_start(&line, x)
 }
 
-/// The bash script tmux runs for a session: load the env file, write the
-/// ready marker once `ready_check` passes, run `first`, then `restart`
-/// whenever the agent exits. An agent that exits right after starting is
-/// retried on a timer (30 s doubling to 300 s), or at once on Enter.
+/// The command that prints the session's part of ~/.orchestra/env
+/// (agent_env.rs).
+fn agent_env_command(sess: &Session) -> String {
+    let mut out = format!(
+        "{} agent-env {}",
+        sq(&orchestra_bin()),
+        sess.backend.as_str()
+    );
+    if sess.backend == Backend::Pi {
+        out.push_str(&format!(
+            " {}",
+            sq(&sess.pi_session_dir().to_string_lossy())
+        ));
+        if let Some(m) = &sess.model {
+            out.push_str(&format!(" {}", sq(m)));
+        }
+    }
+    out
+}
+
+/// The bash script tmux runs for a session: write the ready marker once
+/// `ready_check` passes, run `first`, then `restart` whenever the agent
+/// exits. An agent that exits right after starting is retried on a timer
+/// (30 s doubling to 300 s), or at once on Enter.
+///
+/// Each start evaluates what `agent_env` prints in a subshell that becomes
+/// the agent: the pane's shell never holds a secret, and a key changed in
+/// ~/.orchestra/env is used when the agent restarts.
 fn wrapper_script(
-    env_file: &str,
+    agent_env: &str,
     ready_check: &str,
     ready_marker: &str,
     cargo_env: &str,
@@ -1134,8 +1158,7 @@ fn wrapper_script(
     restart: &str,
 ) -> String {
     format!(
-        "[ -f {env_file} ] && {{ set -a; . {env_file}; set +a; }}
-        export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
+        "export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
         {cargo_env}
         (
             for i in $(seq 1 30); do
@@ -1146,7 +1169,7 @@ fn wrapper_script(
         ) &
         started=$(date +%s)
         delay=30
-        {first}
+        ( eval \"$({agent_env})\"; exec {first} )
         while true; do
             # An agent that exits right after starting would otherwise be
             # relaunched every second, flooding the pane with its error. Retry
@@ -1160,7 +1183,7 @@ fn wrapper_script(
                 sleep 1
             fi
             started=$(date +%s)
-            {restart}
+            ( eval \"$({agent_env})\"; exec {restart} )
         done"
     )
 }
@@ -1198,14 +1221,13 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let launch = launch_commands(sess, system_prompt.as_deref());
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
-    let env_file = sq(&paths::env_file().to_string_lossy());
     // Runs inside the tmux server, so bare tmux reaches that same server.
     let ready_check = match sess.backend {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
     let cmd_str = wrapper_script(
-        &env_file,
+        &agent_env_command(sess),
         &ready_check,
         &ready_marker,
         &cargo_env_line(sess),
@@ -1790,6 +1812,34 @@ mod tests {
         assert!(s.contains("FIRST"), "{s}");
         assert!(s.contains("RESTART"), "{s}");
         assert!(s.contains("export CARGO_X=1"), "{s}");
+    }
+
+    #[test]
+    fn the_wrapper_never_sources_the_env_file() {
+        let s = wrapper_script("ENV_CMD", "true", "M", "", "FIRST", "RESTART");
+        assert!(!s.contains("set -a"), "{s}");
+        for start in ["FIRST", "RESTART"] {
+            let line = format!("( eval \"$(ENV_CMD)\"; exec {start} )");
+            assert_eq!(s.matches(&line).count(), 1, "{s}");
+            assert_eq!(s.matches(start).count(), 1, "{s}");
+        }
+    }
+
+    #[test]
+    fn agent_env_command_names_the_agent() {
+        let bin = sq(&orchestra_bin());
+        let mut claude = sess(Backend::Claude, "p");
+        claude.model = Some("opus".into());
+        assert_eq!(
+            agent_env_command(&claude),
+            format!("{bin} agent-env claude")
+        );
+        let mut pi = sess(Backend::Pi, "p");
+        let dir = sq(&pi.pi_session_dir().to_string_lossy());
+        let base = format!("{bin} agent-env pi {dir}");
+        assert_eq!(agent_env_command(&pi), base);
+        pi.model = Some("sail/it's".into());
+        assert_eq!(agent_env_command(&pi), format!("{base} 'sail/it'\\''s'"));
     }
 
     #[test]

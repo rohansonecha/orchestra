@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
@@ -148,7 +149,8 @@ pub(crate) fn env_file_entries(content: &str) -> Vec<(String, String)> {
 }
 
 /// Load ~/.orchestra/env into this process, without overriding variables
-/// already set. Session panes source the file themselves; this gives the
+/// already set. Agents get only their part of the file (agent_env.rs), and
+/// tmux gets none of it (`loaded_names`); this gives the
 /// TUI's own child processes (e.g. `pi --list-models` for the /model
 /// picker) the same provider settings, so pi lists the same models here as
 /// inside a session.
@@ -156,11 +158,22 @@ pub fn load_env_file() {
     let Ok(content) = std::fs::read_to_string(crate::paths::env_file()) else {
         return;
     };
+    let mut names = Vec::new();
     for (k, v) in env_file_entries(&content) {
         if std::env::var_os(&k).is_none() {
-            std::env::set_var(k, v);
+            std::env::set_var(&k, v);
+            names.push(k);
         }
     }
+    let _ = LOADED.set(names);
+}
+
+/// The variables `load_env_file` set.
+static LOADED: OnceLock<Vec<String>> = OnceLock::new();
+
+/// The variables this process has only because `load_env_file` set them.
+pub fn loaded_names() -> &'static [String] {
+    LOADED.get().map_or(&[], Vec::as_slice)
 }
 
 /// Parse `ref: refs/heads/main\tHEAD` from `git ls-remote --symref`.

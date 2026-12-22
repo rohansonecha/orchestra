@@ -22,6 +22,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 
+mod agent_env;
 mod agent_view;
 mod app;
 mod bugreport;
@@ -186,13 +187,22 @@ fn relink_pi_themes(themes_dir: &std::path::Path, checkout: &std::path::Path) {
 }
 
 fn main() -> anyhow::Result<()> {
-    repo::load_env_file();
+    let subcommand = std::env::args().nth(1);
+    // These become an agent, or print for one: with the whole env file loaded
+    // they would hand it every credential.
+    let for_agent = ["agent-env", "claude-open", "codex-open"];
+    if !subcommand
+        .as_deref()
+        .is_some_and(|c| for_agent.contains(&c))
+    {
+        repo::load_env_file();
+    }
     relink_pi_themes(
         &paths::home().join(".pi/agent/themes"),
         &paths::orchestra_checkout(),
     );
     // Subcommands
-    if let Some(cmd) = std::env::args().nth(1) {
+    if let Some(cmd) = subcommand {
         match cmd.as_str() {
             "upgrade" => return upgrade(),
             "serve" => {
@@ -216,6 +226,11 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             "rename" => return rename_cli(),
+            // Used by the session wrapper (session::wrapper_script).
+            "agent-env" => {
+                agent_env::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
+                return Ok(());
+            }
             "claude-open" => return claude_open_cli(),
             "codex-open" => return codex_open_cli(),
             "roi" => {

@@ -53,14 +53,14 @@ impl Target {
     }
 }
 
-fn newest(files: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
+pub(crate) fn newest(files: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
     files
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p)))
         .max_by_key(|(t, _)| *t)
         .map(|(_, p)| p)
 }
 
-fn jsonl_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
+pub(crate) fn jsonl_in(dir: &Path) -> impl Iterator<Item = PathBuf> {
     std::fs::read_dir(dir)
         .into_iter()
         .flatten()

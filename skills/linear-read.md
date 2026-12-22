@@ -9,9 +9,9 @@ project / team / person / priority level.
 
 ## Prerequisites
 
-- `LINEAR_TOKEN` env var (Linear personal API key). In orchestra sessions this
-  is already loaded from `~/.orchestra/env`; otherwise `source ~/.orchestra/env`
-  or `export LINEAR_TOKEN=lin_api_...`.
+- `LINEAR_TOKEN` (Linear personal API key), kept in `~/.orchestra/env`. It is not
+  in the session's environment: run `set -a; source ~/.orchestra/env; set +a` in
+  the same command that uses it, every time.
 - `python3` (stdlib only — uses `urllib`).
 - `curl` (optional, for one-shot exploration).
 
@@ -70,7 +70,7 @@ so fetch all and match client-side. **Fetch `teams` too** — a name may be a
 team (key `SKY` / SkyPilot), not a project ("GPU manager" is a project):
 
 ```bash
-source ~/.orchestra/env
+set -a; source ~/.orchestra/env; set +a
 curl -s https://api.linear.app/graphql \
   -H "Authorization: $LINEAR_TOKEN" -H "Content-Type: application/json" \
   -X POST -d '{ "query": "{ projects { nodes { id name } } teams { nodes { id name key } } users { nodes { id name email } } }" }' \
@@ -99,6 +99,7 @@ team whose key is `SKY`.
 Save as `linear-issues.py` and run:
 
 ```
+set -a; source ~/.orchestra/env; set +a
 python3 linear-issues.py --project "GPU manager" --email rohan@assemblesys.com --priority high
 ```
 
@@ -241,7 +242,7 @@ def main():
 
     token = os.environ.get("LINEAR_TOKEN")
     if not token:
-        sys.exit("LINEAR_TOKEN not set (run: source ~/.orchestra/env)")
+        sys.exit("LINEAR_TOKEN not set (run: set -a; source ~/.orchestra/env; set +a)")
 
     kind, sid, sname, uid = resolve(token, args.project, args.email)
     levels = PRIORITY_LEVELS[args.priority]
@@ -311,7 +312,7 @@ Terminal states to treat as "done": `Done`, `Canceled`. Everything else
 | Only 50 results returned | Default page size, no paging loop | Loop on `pageInfo.hasNextPage`/`endCursor` (script already does) |
 | `Cannot query field "totalCount"` | Field doesn't exist on `IssueConnection` | Count `nodes` in code |
 | Project name not found under `projects` | It may be a **team**, not a project | The script checks `teams` too (by name or key); pass the team name/key, e.g. `--project SKY`. Exact matches are tried before substring, so `SKY` resolves to the team (key `SKY`), not the project "SkyServe v2" |
-| `Linear API HTTP 401: Unauthorized` | Token missing/invalid | `source ~/.orchestra/env`; rotate key in Linear → Settings → API |
+| `Linear API HTTP 401: Unauthorized` | Token missing/invalid | `set -a; source ~/.orchestra/env; set +a` in the same command; rotate key in Linear → Settings → API |
 | `Network error talking to Linear API: ...` | Timeout / connectivity (30s) | Retry; check VPN/proxy; the script aborts cleanly instead of hanging |
 
 ## Example (the query this skill was built from)
@@ -320,7 +321,7 @@ List all high-priority (Urgent + High) Linear tickets assigned to
 `rohan@assemblesys.com` in the **GPU manager** project:
 
 ```bash
-source ~/.orchestra/env
+set -a; source ~/.orchestra/env; set +a
 python3 linear-issues.py --project "GPU manager" \
   --email rohan@assemblesys.com --priority high --all
 ```
@@ -336,6 +337,7 @@ dmesg), SKY-4682 (show workloads per node). Run the script for the live list.
 Scope to a **team** by name or key (here the SkyPilot team, key `SKY`):
 
 ```bash
+set -a; source ~/.orchestra/env; set +a
 python3 linear-issues.py --project "SKY" --email rohan@assemblesys.com --priority urgent
 # -> Team: SkyPilot  (24 urgent, all done)
 ```
@@ -343,6 +345,7 @@ python3 linear-issues.py --project "SKY" --email rohan@assemblesys.com --priorit
 List **every** priority for an assignee in a project, sorted by due date:
 
 ```bash
+set -a; source ~/.orchestra/env; set +a
 python3 linear-issues.py --project "GPU manager" \
   --email rohan@assemblesys.com --priority all --sort due
 # -> TOTAL: 92  (open: 35, done: 57)  by priority: {'Urgent': 7, 'High': 55, 'Medium': 23, 'Low': 3, 'No priority': 4}

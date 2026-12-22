@@ -308,7 +308,19 @@ This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/
 orchestra runs on one machine and orchestrates many agents there. A typical setup is a remote devbox you SSH into:
 
 1. Install orchestra on the devbox with the command above.
-2. Put endpoints and tokens in `~/.orchestra/env` (for example `ORCHESTRA_WORK_REPO`, the repo new sessions get worktrees in when you start orchestra outside a git repo). (install.sh creates it from `env.example`.)
+2. Put endpoints and tokens in `~/.orchestra/env` (for example `ORCHESTRA_WORK_REPO`, the repo new sessions get worktrees in when you start orchestra outside a git repo). (install.sh creates it from `env.example`.) An agent gets only its part of the file:
+
+   | Agent | From `~/.orchestra/env` |
+   |---|---|
+   | every agent | `PATH`, `HOME`, locale, certificate and proxy variables, and `ORCHESTRA_*` settings that are not secret (no `KEY`, `TOKEN`, `SECRET`, … in the name) |
+   | Claude Code | `ANTHROPIC_*`, `CLAUDE_*` |
+   | Codex | `OPENAI_*`, `CODEX_*` |
+   | pi | `PI_*`, and the variables of the provider in use: those its entry in `models.json` names, or a built-in provider's own (e.g. `OPENROUTER_*`) |
+
+   - Everything else in the file is left out of the agent's environment. A skill that needs another token sources the file in the one command that uses it.
+   - A session that is already running changes at its next start.
+   - This is not a sandbox: agents run as root and can still read the file.
+   - Inside pi, `/model` to another provider lacks that provider's key when the key is only in this file. Switch with orchestra's `/model` instead, which restarts pi with it.
 3. SSH in, start or attach a tmux session, and run `orchestra`. Agent sessions keep running in their own tmux sessions when you disconnect; run `orchestra` again to pick them up.
 
 Remote agents (the OpenClaw gateway, SkyPilot sub-agent boxes and main box, and `/teleport`) were removed in the commit "Remove /teleport" and the three after it. The parent of "Remove /teleport" (`git log --grep="Remove /teleport"`) still has them.
