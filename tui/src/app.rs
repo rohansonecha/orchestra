@@ -9775,6 +9775,26 @@ mod reply_command_tests {
         assert_eq!(app.input, "see ");
     }
 
+    // Cmd+Delete under the kitty protocol: the whole text goes, not only the paste.
+    #[test]
+    fn cmd_backspace_clears_text_and_paste() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = KeyEvent::new(KeyCode::Backspace, KeyModifiers::SUPER);
+        let (mut app, _) = reply_app();
+        app.paste("see ");
+        app.paste("one\ntwo");
+        crate::keys::handle_key(&mut app, key);
+        assert_eq!(app.rhs_input, "");
+
+        let (mut app, _) = super::tests::board_app();
+        app.mode = ViewMode::Agent;
+        app.input_mode = InputMode::Dispatch;
+        app.paste("see ");
+        app.paste("one\ntwo");
+        crate::keys::handle_key(&mut app, key);
+        assert_eq!(app.input, "");
+    }
+
     #[test]
     fn reply_box_runs_phase_list_locally() {
         let (mut app, _) = reply_app();
