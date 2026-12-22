@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::app::{pane_state, PaneState};
 use crate::commands;
 use crate::config::Config;
-use crate::db::{Db, Mode, TaskRecord};
+use crate::db::{Db, Mode, RohanMessage, TaskRecord};
 use crate::docs::{self, DocSpec};
 use crate::docwatch::{Wait, WaitState};
 use crate::message::Message;
@@ -219,10 +219,12 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
 }
 
 /// `move_task` with Rohan's words (`said`). A project orchestrator may move
-/// any task only with them. When the task's orchestrator or a project
-/// orchestrator passes them, the move carries out Rohan's request: it records
-/// his words as the approval for every gate it passes, like a card he moves
-/// himself, so no separate `orchestra task approve` is needed.
+/// any task only with them, and is trusted to quote him. The task's
+/// orchestrator passes a gate with an unused approval, on autopilot, or in
+/// the loop when `said` equals a message Rohan sent to the task
+/// (`rohans_words`). His words are recorded as the approval for every gate
+/// passed with them, like a card he moves himself, so no separate
+/// `orchestra task approve` is needed. Every gate is checked before the move.
 pub fn move_task_said(
     db: &mut Db,
     task_id: &str,
@@ -250,24 +252,28 @@ pub fn move_task_said(
     }
     let gates = phases.gates(&task.phase, &to.key);
     let mut approvals = Vec::new();
-    if *caller == Caller::Member(Role::Orchestrator) && said.is_none() {
-        // On autopilot the orchestrator passes the approval points itself;
-        // the approval row records that, and the words that set autopilot.
+    let mut quoted: Vec<(ApprovalPoint, RohanMessage)> = Vec::new();
+    if *caller == Caller::Member(Role::Orchestrator) {
         let mode = db.task_mode(task_id);
-        if mode.mode == Mode::Autopilot {
-            for g in &gates {
-                if db.unused_approval(task_id, g.as_str()).is_none() {
-                    db.record_approval(task_id, g.as_str(), &autopilot_said(&mode), false)
-                        .map_err(|e| format!("task DB write failed: {e}"))?;
-                }
-            }
-        }
         for g in &gates {
-            let a = db.unused_approval(task_id, g.as_str()).ok_or_else(|| match g {
-                ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, quoted exactly>\"".to_string(),
-                ApprovalPoint::Merge => "Rohan has not approved the merge. Ask him at approval point (b), then run: orchestra task approve merge --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, quoted exactly>\"".to_string(),
-            })?;
-            approvals.push(a);
+            if let Some(a) = db.unused_approval(task_id, g.as_str()) {
+                approvals.push(a.id);
+            } else if mode.mode == Mode::Autopilot {
+                // On autopilot the orchestrator passes the approval points
+                // itself; the approval row records that, and the words that
+                // set autopilot.
+                let id = db
+                    .record_approval(task_id, g.as_str(), &autopilot_said(&mode), false)
+                    .map_err(|e| format!("task DB write failed: {e}"))?;
+                approvals.push(id);
+            } else if said.is_some() {
+                quoted.push((*g, rohans_words(db, task_id, *g, said)?));
+            } else {
+                return Err(match g {
+                    ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, a whole message quoted exactly>\"".to_string(),
+                    ApprovalPoint::Merge => "Rohan has not approved the merge. Ask him at approval point (b), then run: orchestra task approve merge --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, a whole message quoted exactly>\"".to_string(),
+                });
+            }
         }
     }
     let mut orch = db
@@ -286,8 +292,13 @@ pub fn move_task_said(
         .unwrap_or_else(|| task_id.to_string());
     db.move_phase(task_id, &task.phase, &to.key, label.as_deref())
         .map_err(|e| format!("phase move failed: {e}"))?;
-    for a in approvals {
-        let _ = db.use_approval(a.id);
+    for id in approvals {
+        let _ = db.use_approval(id);
+    }
+    for (g, m) in &quoted {
+        let said = format!("{} (moved by the orchestrator)", words_said(m));
+        let _ = db.record_approval(task_id, g.as_str(), &said, true);
+        let _ = db.use_rohan_message(m.id, g.as_str());
     }
     match caller {
         Caller::Human(src) => {
@@ -311,18 +322,6 @@ pub fn move_task_said(
                     ),
                     true,
                 );
-            }
-        }
-        Caller::Member(Role::Orchestrator) => {
-            if let Some(s) = said {
-                for g in &gates {
-                    let _ = db.record_approval(
-                        task_id,
-                        g.as_str(),
-                        &format!("\"{s}\" (moved by the orchestrator)"),
-                        true,
-                    );
-                }
             }
         }
         _ => {}
@@ -366,6 +365,106 @@ pub fn move_task_said(
         stopped,
         note,
     })
+}
+
+/// Whether two texts say the same, ignoring case, spacing, the kind of
+/// quotes, and quotes, `.` and `!` around the whole text. A part of a message
+/// is not the same: "merge" is in "do not merge yet".
+fn same_words(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s
+            .replace(['\u{201c}', '\u{201d}'], "\"")
+            .replace(['\u{2018}', '\u{2019}'], "'")
+            .to_lowercase();
+        let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        s.trim_matches([' ', '"', '\'', '.', '!']).to_string()
+    };
+    let a = norm(a);
+    !a.is_empty() && a == norm(b)
+}
+
+/// The newest message Rohan sent to the task that reads `said` and was not
+/// used for `point` yet; else why the approval is refused.
+fn rohans_words(
+    db: &Db,
+    task_id: &str,
+    point: ApprovalPoint,
+    said: Option<&str>,
+) -> Result<RohanMessage, String> {
+    let messages = db.rohan_messages(task_id, point.as_str());
+    said.and_then(|s| messages.iter().find(|m| same_words(&m.text, s)))
+        .cloned()
+        .ok_or_else(|| not_rohans_words(point, said, &messages))
+}
+
+/// Why `said` does not approve `point`, and which messages would.
+fn not_rohans_words(point: ApprovalPoint, said: Option<&str>, messages: &[RohanMessage]) -> String {
+    const SHOWN: usize = 3;
+    const MAX_CHARS: usize = 300;
+    let mut out = format!(
+        "This task is in the loop, so only Rohan approves the {}.",
+        point.as_str()
+    );
+    if let Some(s) = said {
+        out.push_str(&format!(
+            " He sent no message that reads \"{s}\" (quote a whole message, not a part)."
+        ));
+    }
+    out.push_str(" He can move the card on the board, answer in this task's chat on the board or phone, or answer the project orchestrator, which relays it. Text typed straight into the terminal is not recorded.");
+    if !messages.is_empty() {
+        out.push_str("\nMessages from him that you can quote, if one is his approval:");
+    }
+    for m in messages.iter().take(SHOWN) {
+        let line = m.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut text: String = line.chars().take(MAX_CHARS).collect();
+        if text.len() < line.len() {
+            text.push('…');
+        }
+        out.push_str(&format!("\n  \"{text}\" ({})", m.via));
+    }
+    out
+}
+
+/// A message as the `said` of an approval.
+fn words_said(m: &RohanMessage) -> String {
+    format!("\"{}\" ({})", m.text, m.via)
+}
+
+/// Record an approval at `point`, for a later move to use. Rohan needs no
+/// `said`. For the task's orchestrator it must equal a message Rohan sent to
+/// the task; on autopilot it is ignored, and the words that set autopilot are
+/// recorded instead.
+pub fn approve(
+    db: &Db,
+    task_id: &str,
+    point: ApprovalPoint,
+    said: Option<&str>,
+    caller: &Caller,
+) -> Result<(), String> {
+    may_drive(caller, task_id)?;
+    let said = said.map(str::trim).filter(|s| !s.is_empty());
+    let record = |text: &str| {
+        db.record_approval(task_id, point.as_str(), text, false)
+            .map(|_| ())
+            .map_err(|e| format!("task DB write failed: {e}"))
+    };
+    if let Caller::Human(src) = caller {
+        return match said {
+            Some(s) => record(s),
+            None => record(&format!("approved by Rohan in the {src}")),
+        };
+    }
+    let mode = db.task_mode(task_id);
+    if mode.mode == Mode::Autopilot {
+        if db.unused_approval(task_id, point.as_str()).is_some() {
+            return Ok(());
+        }
+        return record(&autopilot_said(&mode));
+    }
+    let m = rohans_words(db, task_id, point, said)?;
+    record(&words_said(&m))?;
+    db.use_rohan_message(m.id, point.as_str())
+        .map_err(|e| format!("task DB write failed: {e}"))
 }
 
 /// The `said` of an approval the orchestrator gave itself on autopilot.
@@ -894,8 +993,13 @@ Drive the Kanban task this session belongs to (or --task).
   move <phase> [--said <text>]        a phase key, label or alias (orchestra phase list);
                                       when Rohan asked for the move, --said quotes him and
                                       counts as his approval for every gate it passes;
+                                      from the task's orchestrator in the loop, --said must
+                                      equal a message Rohan sent to the task;
                                       the project orchestrator must pass --said
-  approve <plan|merge> --said <text>  record Rohan's approval in his words
+  approve <plan|merge> [--said <text>]
+                                      record Rohan's approval; in the loop --said must
+                                      equal a message he sent to this task; on autopilot
+                                      orchestra records the words that set autopilot
   merge <pr> --head <commit>          on autopilot: squash-merge the task's PR at the
                                       reviewed commit, once testing, review and CI passed
   mode [loop|autopilot] [--said <text>]
@@ -931,7 +1035,7 @@ pub enum Cmd {
     },
     Approve {
         point: ApprovalPoint,
-        said: String,
+        said: Option<String>,
     },
     /// Merge the task's PR; autopilot only (merge.rs).
     Merge {
@@ -1041,11 +1145,10 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
         ["approve", p] => {
             let point = ApprovalPoint::parse(p)
                 .ok_or_else(|| format!("unknown approval point: {p}; use plan or merge"))?;
-            let said = need(&flags, "approve", "--said")?;
-            if said.trim().is_empty() {
-                return Err("--said must quote Rohan".into());
+            Cmd::Approve {
+                point,
+                said: flags.get("--said").cloned(),
             }
-            Cmd::Approve { point, said }
         }
         ["merge", n] => Cmd::Merge {
             pr: n
@@ -1288,9 +1391,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             }
         }
         Cmd::Approve { point, said } => {
-            may_drive(&who, &task.id)?;
-            db.record_approval(&task.id, point.as_str(), &said, false)
-                .map_err(|e| format!("task DB write failed: {e}"))?;
+            approve(&db, &task.id, point, said.as_deref(), &who)?;
             println!("Recorded Rohan's approval for {}.", point.as_str());
             if let Some(s) = autopilot_suggestion(&db, &task.project) {
                 println!("{s}");
@@ -1519,8 +1620,16 @@ mod tests {
             assert!(e.contains("approval point (b)"), "{e}");
             assert!(e.contains("orchestra task move <phase> --said"), "{e}");
         }
+        // Words he never sent do not count.
+        let words = Some("move this task to done");
+        let e = move_task_said(&mut db, &id, "done", &orch, words).unwrap_err();
+        assert!(e.contains("only Rohan approves the merge"), "{e}");
         assert_eq!(db.task(&id).unwrap().phase, "investigate");
         assert!(db.approvals_for(&id).is_empty());
+        let chat = "in the task's chat";
+        db.add_rohan_message(&id, "Move this task to done.", chat, "")
+            .unwrap();
+        db.add_rohan_message(&id, "skip to test", chat, "").unwrap();
         let m =
             move_task_said(&mut db, &id, "done", &orch, Some("move this task to done")).unwrap();
         assert_eq!(db.task(&id).unwrap().phase, "done");
@@ -1530,7 +1639,7 @@ mod tests {
         assert_eq!(a[0].point, "merge");
         assert_eq!(
             a[0].said,
-            "\"move this task to done\" (moved by the orchestrator)"
+            "\"Move this task to done.\" (in the task's chat) (moved by the orchestrator)"
         );
         assert!(a[0].used_at.is_some());
         // The plan gate too.
@@ -1539,7 +1648,142 @@ mod tests {
         let a = db.approvals_for(&id);
         assert_eq!(a.len(), 2, "{a:?}");
         assert_eq!(a[1].point, "plan");
-        assert_eq!(a[1].said, "\"skip to test\" (moved by the orchestrator)");
+        assert_eq!(
+            a[1].said,
+            "\"skip to test\" (in the task's chat) (moved by the orchestrator)"
+        );
+    }
+
+    #[test]
+    fn orchestrator_move_with_invented_words_is_refused() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let orch = Caller::Member(Role::Orchestrator);
+        db.add_rohan_message(&id, "looks wrong to me", "in the task's chat", "")
+            .unwrap();
+        let said = Some("looks good");
+        let e = move_task_said(&mut db, &id, "implementation", &orch, said).unwrap_err();
+        assert!(e.contains("only Rohan approves the plan"), "{e}");
+        assert!(e.contains("reads \"looks good\""), "{e}");
+        assert!(
+            e.ends_with("\n  \"looks wrong to me\" (in the task's chat)"),
+            "{e}"
+        );
+        assert_eq!(db.task(&id).unwrap().phase, "plan");
+        assert!(db.approvals_for(&id).is_empty());
+        // The refused try used nothing up.
+        assert_eq!(db.rohan_messages(&id, "plan").len(), 1);
+        // A move that passes no gate needs no match.
+        move_task_said(&mut db, &id, "investigate", &orch, said).unwrap();
+    }
+
+    #[test]
+    fn same_words_ignores_case_quotes_and_spacing() {
+        assert!(same_words("Merge  it,\nplease!", " \"merge it, please\" "));
+        assert!(same_words("don\u{2019}t wait", "Don't wait."));
+        assert!(same_words("\u{201c}go\u{201d}", "go"));
+        assert!(!same_words("do not merge yet", "merge"));
+        assert!(!same_words("", ""));
+        assert!(!same_words("...", "!"));
+    }
+
+    #[test]
+    fn quoting_part_of_a_message_is_not_an_approval() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "review");
+        let orch = Caller::Member(Role::Orchestrator);
+        db.add_rohan_message(&id, "do not merge yet", "in the task's chat", "")
+            .unwrap();
+        let e = approve(&db, &id, ApprovalPoint::Merge, Some("merge"), &orch).unwrap_err();
+        assert!(e.contains("quote a whole message, not a part"), "{e}");
+        assert!(db.approvals_for(&id).is_empty());
+    }
+
+    #[test]
+    fn a_refusal_lists_three_short_messages() {
+        let m = |text: String| RohanMessage {
+            id: 1,
+            text,
+            via: "from his shell".into(),
+        };
+        let all = [
+            m("a\nb".into()),
+            m("é".repeat(301)),
+            m("c".into()),
+            m("d".into()),
+        ];
+        let e = not_rohans_words(ApprovalPoint::Plan, None, &all);
+        let lines: Vec<&str> = e.lines().collect();
+        assert_eq!(lines.len(), 5, "{e}");
+        assert!(!lines[0].contains("He sent no message"), "{e}");
+        assert_eq!(lines[2], "  \"a b\" (from his shell)");
+        let cut = format!("  \"{}…\" (from his shell)", "é".repeat(300));
+        assert_eq!(lines[3], cut);
+    }
+
+    #[test]
+    fn in_the_loop_an_agent_cannot_approve_with_its_own_words() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let orch = Caller::Member(Role::Orchestrator);
+        for said in [None, Some(" "), Some("looks good")] {
+            let e = approve(&db, &id, ApprovalPoint::Plan, said, &orch).unwrap_err();
+            assert!(e.contains("only Rohan approves the plan"), "{e}");
+        }
+        assert!(db.approvals_for(&id).is_empty());
+        db.add_rohan_message(&id, "Looks good", "in the task's chat", "")
+            .unwrap();
+        let said = Some("looks good");
+        approve(&db, &id, ApprovalPoint::Plan, said, &orch).unwrap();
+        let a = db.unused_approval(&id, "plan").unwrap();
+        assert_eq!(a.said, "\"Looks good\" (in the task's chat)");
+        assert!(approve(&db, &id, ApprovalPoint::Plan, said, &orch).is_err());
+        assert_eq!(db.approvals_for(&id).len(), 1);
+        approve(&db, &id, ApprovalPoint::Merge, said, &orch).unwrap();
+    }
+
+    #[test]
+    fn on_autopilot_approve_records_the_words_that_set_it() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let orch = Caller::Member(Role::Orchestrator);
+        set_mode(&db, &id, Mode::Autopilot, Some("run it on your own"), &orch).unwrap();
+        for _ in 0..2 {
+            approve(&db, &id, ApprovalPoint::Plan, Some("looks good"), &orch).unwrap();
+        }
+        let a = db.approvals_for(&id);
+        assert_eq!(a.len(), 1, "{a:?}");
+        assert!(a[0].said.starts_with("autopilot"), "{a:?}");
+        assert!(a[0].said.contains("run it on your own"), "{a:?}");
+        assert!(!a[0].said.contains("looks good"), "{a:?}");
+    }
+
+    #[test]
+    fn rohan_approves_without_said() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let rohan = Caller::Human("shell");
+        approve(&db, &id, ApprovalPoint::Plan, None, &rohan).unwrap();
+        approve(&db, &id, ApprovalPoint::Merge, Some("ship it"), &rohan).unwrap();
+        let said = |p: &str| db.unused_approval(&id, p).unwrap().said;
+        assert_eq!(said("plan"), "approved by Rohan in the shell");
+        assert_eq!(said("merge"), "ship it");
+    }
+
+    #[test]
+    fn workers_and_leads_cannot_approve() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        db.add_rohan_message(&id, "go", "in the task's chat", "")
+            .unwrap();
+        for who in [
+            Caller::Member(Role::Implementer),
+            Caller::Lead("default".into()),
+            Caller::Outsider,
+        ] {
+            assert!(approve(&db, &id, ApprovalPoint::Plan, Some("go"), &who).is_err());
+        }
+        assert!(db.approvals_for(&id).is_empty());
     }
 
     #[test]
@@ -2120,6 +2364,17 @@ mod tests {
             parse_cli(&args(&["move", "done", "--said", "close it"]), &seed()).unwrap().0,
             Cmd::Move { to, said: Some(s) } if to == "done" && s == "close it"
         ));
+        assert!(matches!(
+            parse_cli(&args(&["approve", "plan"]), &seed()).unwrap().0,
+            Cmd::Approve {
+                point: ApprovalPoint::Plan,
+                said: None
+            }
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["approve", "merge", "--said", "go"]), &seed()).unwrap().0,
+            Cmd::Approve { point: ApprovalPoint::Merge, said: Some(s) } if s == "go"
+        ));
         let (c, k) = parse_cli(&args(&["status", "--task", "abc12345"]), &seed()).unwrap();
         assert!(matches!(c, Cmd::Status));
         assert_eq!(k.as_deref(), Some("abc12345"));
@@ -2208,8 +2463,7 @@ mod tests {
     #[test]
     fn parse_cli_errors() {
         let err = |a: &[&str]| parse_cli(&args(a), &seed()).unwrap_err();
-        assert!(err(&["approve", "plan"]).contains("--said"));
-        assert!(err(&["approve", "plan", "--said", " "]).contains("must quote Rohan"));
+        assert!(err(&["approve", "both"]).contains("unknown approval point"));
         assert!(err(&["worker", "start", "--brief", "x"]).contains("--role"));
         assert!(err(&[
             "feedback",

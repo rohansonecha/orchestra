@@ -36,6 +36,12 @@ When Rohan asks you to move this task's card ("move this task to done",
 
 - The move carries out his request. It records his words as his approval
   for every gate it passes, like a card he drags himself.
+- In the loop, orchestra checks `--said` against the messages Rohan sent to
+  this task: typed in its chat on the board or phone, or relayed by a project
+  orchestrator. It must be the whole message, not a part of it, and a message
+  counts once per approval point.
+- If it is refused, ask Rohan to move the card or to answer in one of those
+  places. Never try other words.
 - Never run `orchestra task approve` on his behalf for a move he asked for.
 - Without `--said`, `orchestra task move` still needs a recorded approval
   for each gate (or autopilot).
@@ -89,6 +95,7 @@ Phases can change while you work; `orchestra phase list` shows the current table
        orchestra task move <key of the next phase>
        orchestra task worker start --role <worker> --brief "$(orchestra task doc <brief>)"
 
+   `orchestra task approve` checks `--said` in the same way as a move he asked for (see above).
    If he gives feedback instead, see "Feedback" below, revise, and go back to 2.
 4. From then on you do not edit code yourself. Check progress with
    `orchestra task status` (each document's status line shows its state).
@@ -114,7 +121,8 @@ Phases can change while you work; `orchestra phase list` shows the current table
    `status: ready; waiting_for: rohan`. Tell Rohan the PR and review.md, and stop.
    Also run `orchestra project notify "merge ready for approval: <PR> and <review.md path>"`.
    Merge only after he approves:
-   `orchestra task approve merge --said "<his words, quoted exactly>"`.
+   `orchestra task approve merge --said "<his words, quoted exactly>"`
+   (the same check of `--said` applies).
    (On autopilot: tell him the PR and review.md in one line, then run
    `orchestra task merge <pr> --head <reviewed commit>` as a command of its
    own, and go on. It checks the mode, test-plan.md, review.md and CI, and

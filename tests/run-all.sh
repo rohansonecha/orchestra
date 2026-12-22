@@ -42,6 +42,10 @@ echo "--- orchestra task CLI ---"
 (cd "$SCRIPT_DIR/../tui" && cargo build --quiet) && bash "$SCRIPT_DIR/task_cli.sh"
 echo ""
 
+echo "--- Agent environment ---"
+bash "$SCRIPT_DIR/agent_env.sh"
+echo ""
+
 echo "--- Repo and stuck prompts ---"
 bash "$SCRIPT_DIR/repo_and_prompt.sh"
 echo ""
