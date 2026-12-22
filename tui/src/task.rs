@@ -8,6 +8,7 @@ use crate::commands;
 use crate::config::Config;
 use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocSpec};
+use crate::docwatch::{Wait, WaitState};
 use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
@@ -483,7 +484,7 @@ pub fn worker_note(role: Role) -> &'static str {
 /// A worker's first prompt: its role note, then where its brief is.
 pub fn worker_prompt(role: Role, title: &str, task_id: &str, brief: &Path) -> String {
     format!(
-        "{}\n---\n\nYou are the {} of the orchestra task \"{title}\" (task id {task_id}).\nYour brief: {}\nTask documents: {}\nRead your brief in full before you start; it is your only context.\n",
+        "{}\n---\n\nYou are the {} of the orchestra task \"{title}\" (task id {task_id}).\nYour brief: {}\nTask documents: {}\nRead your brief in full before you start. You do not see the orchestrator's conversation.\n",
         worker_note(role),
         role.as_str(),
         brief.display(),
@@ -588,6 +589,33 @@ pub fn start_worker(
     new_worker(db, task_id, role, &brief, model, &orch).map(Started::New)
 }
 
+/// `brief`, a document in the task's directory `dir`, was handed to `role`
+/// again: if its wait was given up as stuck, watch it from `now` like after a
+/// first notice. The row is not deleted: an old document would be ignored.
+fn watch_again(db: &Db, task_id: &str, dir: &Path, role: Role, brief: &Path, now: u64) {
+    let Ok(brief) = std::fs::canonicalize(brief) else {
+        return;
+    };
+    let Some(spec) = docs::DOCS
+        .iter()
+        .find(|d| std::fs::canonicalize(dir.join(d.file)).is_ok_and(|p| p == brief))
+    else {
+        return;
+    };
+    if let Some(w) = db.doc_wait(task_id, spec.key) {
+        if w.role == role && w.state == WaitState::Stuck {
+            let told = Wait {
+                state: WaitState::Told,
+                at: now,
+                ..w
+            };
+            if let Err(e) = db.set_doc_wait(task_id, spec.key, &told) {
+                eprintln!("{} is not watched again: {e}", spec.file);
+            }
+        }
+    }
+}
+
 /// Start a new worker session in the orchestrator's worktree.
 fn new_worker(
     db: &mut Db,
@@ -655,6 +683,20 @@ fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
         .and_then(|id| spawn::find_session(&id))
 }
 
+/// The start of `prompt` for the status: its first line, up to 100
+/// characters, and where to read the rest if anything is left out.
+fn goal_line(prompt: &str, task_id: &str) -> Option<String> {
+    let prompt = prompt.trim();
+    let first = prompt.lines().next().filter(|l| !l.is_empty())?.trim_end();
+    let shown: String = first.chars().take(100).collect();
+    Some(if shown.len() == prompt.len() {
+        shown
+    } else {
+        let short = &task_id[..task_id.len().min(8)];
+        format!("{shown} [… cut; in full: orchestra task goal --task {short}]")
+    })
+}
+
 /// `orchestra task status`: phase, documents, sessions, approvals, phases.
 pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     let orch = orchestrator_session(db, &task.id);
@@ -670,17 +712,8 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
         task.kind.label(),
         phases.label(phases.column_of(&task.phase))
     ));
-    if let Some(goal) = orch.as_ref().and_then(|s| {
-        s.prompt
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(str::to_string)
-    }) {
-        out.push_str(&format!(
-            "Goal: {}\n",
-            goal.chars().take(100).collect::<String>()
-        ));
+    if let Some(goal) = orch.as_ref().and_then(|s| goal_line(&s.prompt, &task.id)) {
+        out.push_str(&format!("Goal: {goal}\n"));
     }
     let mode = db.task_mode(&task.id);
     match mode.mode {
@@ -738,6 +771,16 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                     s.name,
                     session_state(&s)
                 ));
+                if s.backend == session::Backend::Claude {
+                    if let Some(u) = crate::switch::native_transcript(&s)
+                        .and_then(|p| crate::history::claude_usage(&p).ok())
+                    {
+                        out.push_str(&format!(
+                            "                {} requests · tokens: {} input, {} cache write, {} cache read, {} output\n",
+                            u.requests, u.input, u.cache_write, u.cache_read, u.output
+                        ));
+                    }
+                }
             }
             None => out.push_str(&format!("  {:<14}{id}  deleted\n", role.as_str())),
         }
@@ -811,6 +854,7 @@ usage: orchestra task <command> [--task <id>]
 Drive the Kanban task this session belongs to (or --task).
 
   status                              phase, sessions and roles, documents, approvals
+  goal                                the task's original prompt, in full
   list                                every task, one line each
   move <phase> [--said <text>]        a phase key, label or alias (orchestra phase list);
                                       when Rohan asked for the move, --said quotes him and
@@ -840,6 +884,8 @@ Drive the Kanban task this session belongs to (or --task).
 #[derive(Debug)]
 pub enum Cmd {
     Status,
+    /// Print the prompt the task was created with.
+    Goal,
     List,
     /// Phase key, and Rohan's words when the project orchestrator moves the card.
     Move {
@@ -936,6 +982,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
     let cmd = match w.as_slice() {
         [] => return Err(USAGE.into()),
         ["status"] => Cmd::Status,
+        ["goal"] => Cmd::Goal,
         ["list"] => Cmd::List,
         ["move", p] => Cmd::Move {
             to: find(p)?,
@@ -1157,6 +1204,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let who = caller(&db, &task.id);
     match cmd {
         Cmd::Status => print!("{}", status_text(&db, &task)),
+        Cmd::Goal => {
+            let orch = orchestrator_session(&db, &task.id)
+                .ok_or("this task's orchestrator session was deleted, and its prompt with it")?;
+            println!("{}", orch.prompt.trim());
+        }
         Cmd::Move { to, said } => {
             let m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
             println!(
@@ -1224,6 +1276,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             }
             let started =
                 start_worker(&mut db, &task.id, role, &brief, model.as_deref(), parallel)?;
+            let dir = paths::task_dir(&task.id);
+            watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
             match &started {
                 Started::New(_) => {
@@ -1819,6 +1873,7 @@ mod tests {
         assert!(p.starts_with(worker_note(Role::Implementer).lines().next().unwrap()));
         assert!(p.contains("You are the implementer of the orchestra task \"T\""));
         assert!(p.contains("/x/impl-plan.md"));
+        assert!(!p.contains("only context"), "{p}");
     }
 
     #[test]
@@ -1862,6 +1917,46 @@ mod tests {
         std::fs::write(&empty, "").unwrap();
         let e = start_worker(&mut db, &id, Role::Implementer, &empty, None, false).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
+    }
+
+    #[test]
+    fn a_stuck_brief_handed_over_again_is_watched_again() {
+        let db = Db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let brief = dir.path().join("review.md");
+        std::fs::write(&brief, "x").unwrap();
+        let other = dir.path().join("notes.md");
+        std::fs::write(&other, "x").unwrap();
+        let wait = |state, at| Wait {
+            line: "ready; reviewer; 1".into(),
+            role: Role::Reviewer,
+            state,
+            at,
+        };
+        let again = |role, brief: &Path| {
+            watch_again(&db, "t", dir.path(), role, brief, 900);
+            db.doc_wait("t", "review").unwrap()
+        };
+        let stuck = wait(WaitState::Stuck, 5);
+        db.set_doc_wait("t", "review", &stuck).unwrap();
+        assert_eq!(again(Role::Tester, &brief), stuck);
+        assert_eq!(again(Role::Reviewer, &other), stuck);
+        assert_eq!(again(Role::Reviewer, &brief), wait(WaitState::Told, 900));
+        // Only a stuck row changes.
+        let acked = wait(WaitState::Acked, 5);
+        db.set_doc_wait("t", "review", &acked).unwrap();
+        assert_eq!(again(Role::Reviewer, &brief), acked);
+    }
+
+    #[test]
+    fn goal_line_says_when_it_is_cut() {
+        let id = "aaaaaaaa-1111-2222-3333-444444444444";
+        assert_eq!(goal_line("\n fix it \n", id), Some("fix it".into()));
+        assert_eq!(goal_line(" \n", id), None);
+        let marker = "[… cut; in full: orchestra task goal --task aaaaaaaa]";
+        assert_eq!(goal_line("a\nb", id), Some(format!("a {marker}")));
+        let long = goal_line(&"é".repeat(101), id).unwrap();
+        assert_eq!(long, format!("{} {marker}", "é".repeat(100)));
     }
 
     #[test]

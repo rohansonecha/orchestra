@@ -44,6 +44,10 @@ One-line description.
 - Env vars needed (e.g., LINEAR_TOKEN)
 - Tools that must be installed
 
+## Rules
+
+Optional. Safety rules that must hold even before the file is read.
+
 ## Steps
 
 Exact commands with explanations. Include:
@@ -56,6 +60,10 @@ Exact commands with explanations. Include:
 
 A worked example showing the skill in action.
 ```
+
+Every session's system prompt lists each skill's title, its path, the first
+paragraph of "What it does" and all of "Rules". Agents read the rest of the
+file when a task needs it, so say in "What it does" when to use the skill.
 
 ## Guidelines
 

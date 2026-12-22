@@ -2324,7 +2324,14 @@ mod tests {
         assert!(try_stop_lock_in(dir.path(), "s").is_none());
         assert!(try_stop_lock_in(dir.path(), "other").is_some());
         drop(second);
-        assert!(try_stop_lock_in(dir.path(), "s").is_some());
+        // A child another test forks holds a copy of the lock until it execs.
+        assert!((0..100).any(|_| {
+            let free = try_stop_lock_in(dir.path(), "s").is_some();
+            if !free {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            free
+        }));
     }
 
     use super::*;

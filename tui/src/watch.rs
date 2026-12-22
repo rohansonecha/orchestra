@@ -462,7 +462,8 @@ fn failed(pending: &[Pending], why: &str) {
         let Some(w) = db.doc_wait(&p.task_id, p.doc) else {
             continue;
         };
-        let state = if w.state == WaitState::Retry {
+        // Stuck: the notice about a stuck worker failed; it is not resent.
+        let state = if matches!(w.state, WaitState::Retry | WaitState::Stuck) {
             WaitState::Stuck
         } else {
             WaitState::Retry
