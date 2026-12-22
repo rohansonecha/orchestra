@@ -38,7 +38,7 @@ if [ "\$1" = -p ]; then
     esac
     until [ -e "\$HOME/go-\$go" ]; do sleep 0.1; done
     pick() { printf '"%s":{"choice":"%s","confidence":1}' "\$1" "\$2"; }
-    echo "{\"answers\":{\$(pick kind feature),\$(pick phase plan),\$(pick project \$project)}}"
+    echo "{\"structured_output\":{\"answers\":{\$(pick kind feature),\$(pick phase plan),\$(pick project \$project)}}}"
     exit
 fi
 exec -a claude python3 "$TESTS/lib/fake-claude.py" "\$@"
