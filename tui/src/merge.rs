@@ -47,6 +47,15 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
     if !docs::read_status(&dir.join("test-plan.md")).is_some_and(|s| s.state == "done") {
         return Err("test-plan.md is not done".into());
     }
+    let text = std::fs::read_to_string(dir.join("test-plan.md"))
+        .map_err(|e| format!("test-plan.md: {e}"))?;
+    let not_passed = cases_not_passed(&text)?;
+    if !not_passed.is_empty() {
+        return Err(format!(
+            "test-plan.md has cases that did not pass: {}",
+            not_passed.join(", ")
+        ));
+    }
     let review = dir.join("review.md");
     let status = docs::read_status(&review)
         .filter(|s| s.state == "ready" || s.state == "done")
@@ -190,6 +199,39 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
         }
     }
     Ok(open)
+}
+
+/// Cases in the first table under "## Cases" whose status is not a pass. A
+/// "done" test plan only says that the tester finished.
+fn cases_not_passed(test_plan: &str) -> Result<Vec<String>, String> {
+    let lines = outside_code(test_plan).map_err(|e| format!("test-plan.md has {e}"))?;
+    let lines = section(&lines, "## Cases").ok_or("test-plan.md has no \"## Cases\" section")?;
+    let table = first_table(&lines);
+    let column = |name: &str| {
+        table
+            .header
+            .iter()
+            .position(|h| h.eq_ignore_ascii_case(name))
+    };
+    let status =
+        column("Status").ok_or("test-plan.md has no table of cases with a Status column")?;
+    if table.rows.is_empty() {
+        return Err("test-plan.md has no cases".into());
+    }
+    let name = column("Case").unwrap_or(0);
+    let passed = |row: &&Vec<String>| {
+        row.get(status)
+            .is_some_and(|s| matches!(s.to_lowercase().as_str(), "pass" | "passed"))
+    };
+    Ok(table
+        .rows
+        .iter()
+        .filter(|row| !passed(row))
+        .map(|row| match row.get(name) {
+            Some(case) if !case.is_empty() => case.clone(),
+            _ => "a case without a name".to_string(),
+        })
+        .collect())
 }
 
 /// What `gh pr view --json PR_FIELDS` prints.
@@ -511,6 +553,44 @@ mod tests {
         assert!(db.unused_approval(&task.id, "merge").is_some());
     }
 
+    /// A finished test plan with one case.
+    fn test_plan(status: &str) -> String {
+        format!(
+            "> status: done\n\n## Cases\n\n| Area | Case | How it runs | Status | Result |\n|---|---|---|---|---|\n| a | it works | `x \\| y` | {status} | |\n"
+        )
+    }
+
+    #[test]
+    fn every_case_must_pass() {
+        let not_passed = |text: &str| cases_not_passed(text).unwrap();
+        for status in ["pass", "Passed"] {
+            assert!(not_passed(&test_plan(status)).is_empty(), "{status}");
+        }
+        for status in ["fail", "planned", "", "pass, but slow"] {
+            assert_eq!(not_passed(&test_plan(status)), ["it works"], "{status}");
+        }
+        // Every case is read, also after a blank line or with cells missing.
+        let more = test_plan("pass") + "| a | second | x | pass | |\n\n| a | third |\n| |\n";
+        assert_eq!(not_passed(&more), ["third", "a case without a name"]);
+
+        let error = |text: &str| cases_not_passed(text).unwrap_err();
+        assert!(error("# Test plan\n").contains("no \"## Cases\" section"));
+        for body in [
+            "All passed.\n",
+            "| Area | Case |\n|---|---|\n| a | b |\n",
+            "| a | b | c | pass | |\n",
+        ] {
+            let e = error(&format!("## Cases\n\n{body}"));
+            assert!(e.contains("no table of cases with a Status column"), "{e}");
+        }
+        assert_eq!(
+            error("## Cases\n\n| Case | Status |\n|---|---|\n"),
+            "test-plan.md has no cases"
+        );
+        let template = docs::spec("test-plan").unwrap().template;
+        assert_eq!(not_passed(template), ["<one behaviour>"]);
+    }
+
     #[test]
     fn docs_must_be_finished() {
         let tmp = tempfile::tempdir().unwrap();
@@ -536,6 +616,10 @@ mod tests {
         write("test-plan.md", "> status: in_progress\n");
         refused("test-plan.md is not done");
         write("test-plan.md", "> status: done\n");
+        refused("test-plan.md has no \"## Cases\" section");
+        write("test-plan.md", &test_plan("fail"));
+        refused("test-plan.md has cases that did not pass: it works");
+        write("test-plan.md", &test_plan("pass"));
         refused("review.md is not finished");
         write("review.md", "> status: draft; waiting_for: none\n");
         refused("review.md is not finished");

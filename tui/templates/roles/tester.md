@@ -5,7 +5,10 @@
 - Run every case in its table as its "How it runs" column says. Do not change
   production code.
 - Fill in Status (`pass` or `fail`) and Result (one line: what you saw; for a
-  failure, the command and the first error line) for each row.
+  failure, the command and the first error line) for each row. A passing
+  case's status is exactly `pass`: `orchestra task merge` refuses anything else.
+- A case that cannot be run goes under "Not covered, on purpose", with the
+  reason, instead of the table.
 - Test orchestra itself against a temporary HOME
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
