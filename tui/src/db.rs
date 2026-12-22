@@ -1028,7 +1028,6 @@ impl Db {
         Ok(())
     }
 
-    /// Move a task to another project (creating the project if needed).
     /// Delete project `name`: move its finished tasks (in the last phase) to
     /// `default`, then drop its lead row, mode and project row, in one
     /// transaction. Refuses `default` and a project with open tasks.
@@ -1093,6 +1092,70 @@ impl Db {
         Ok(moved)
     }
 
+    /// Rename project `old` to `new` in one transaction: its tasks, lead
+    /// row, default mode and project row. When `new` exists this is refused,
+    /// unless `merge`: then `new` keeps its tasks and gets `old`'s, and
+    /// `old`'s lead row and mode replace its own where `old` has them.
+    /// `move_session` runs before the commit; its error undoes everything.
+    /// Returns the number of tasks that changed project.
+    pub fn rename_project(
+        &mut self,
+        old: &str,
+        new: &str,
+        merge: bool,
+        move_session: impl FnOnce() -> Result<(), String>,
+    ) -> Result<usize, String> {
+        if old == "default" || new == "default" {
+            return Err("the default project cannot be renamed or replaced".into());
+        }
+        let db_err = |e: rusqlite::Error| format!("project DB write failed: {e}");
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let exists = |name: &str| -> Result<bool, String> {
+            tx.query_row(
+                "SELECT COUNT(*) FROM projects WHERE name = ?1",
+                params![name],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|n| n > 0)
+            .map_err(db_err)
+        };
+        if !exists(old)? {
+            return Err(format!("no project named {old}"));
+        }
+        if exists(new)? && !merge {
+            return Err(format!("project {new} already exists; to move {old}'s tasks and orchestrator into it, run: orchestra project rename \"{old}\" \"{new}\" --merge"));
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO projects (name, created_at)
+             SELECT ?2, created_at FROM projects WHERE name = ?1",
+            params![old, new],
+        )
+        .map_err(db_err)?;
+        let moved = tx
+            .execute(
+                "UPDATE tasks SET project = ?2 WHERE project = ?1",
+                params![old, new],
+            )
+            .map_err(db_err)?;
+        for table in ["project_leads", "project_modes"] {
+            // OR REPLACE: on a merge, `old`'s row replaces `new`'s.
+            tx.execute(
+                &format!("UPDATE OR REPLACE {table} SET project = ?2 WHERE project = ?1"),
+                params![old, new],
+            )
+            .map_err(db_err)?;
+        }
+        tx.execute("DELETE FROM projects WHERE name = ?1", params![old])
+            .map_err(db_err)?;
+        move_session()?;
+        tx.commit().map_err(db_err)?;
+        Ok(moved)
+    }
+
+    /// Move a task to another project (creating the project if needed).
     pub fn move_project(&self, task_id: &str, project: &str) -> rusqlite::Result<String> {
         let proj = self.ensure_project(project)?;
         let now = session::unix_now() as i64;
@@ -2477,5 +2540,106 @@ mod tests {
         };
         db.set_phase_target("plan", &t).unwrap();
         assert_eq!(db.phase_target("plan"), Some(t));
+    }
+
+    #[test]
+    fn rename_project_moves_everything() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut ids = Vec::new();
+        for s in ["o1", "o2"] {
+            let t = db
+                .create_task(s, "web", IngestKind::Feature, "plan", None)
+                .unwrap();
+            ids.push(t.id);
+        }
+        db.move_phase(&ids[1], "plan", "done", None).unwrap();
+        db.conn
+            .execute("UPDATE tasks SET updated_at = 7", [])
+            .unwrap();
+        db.set_lead("web", "s1", "/r").unwrap();
+        db.set_project_mode("web", Mode::Autopilot).unwrap();
+        assert_eq!(db.rename_project("web", "site", false, || Ok(())), Ok(2));
+        assert_eq!(db.list_projects(), ["default", "site"]);
+        let tasks = db.load_tasks();
+        for id in &ids {
+            assert_eq!(tasks[id].project, "site");
+            assert_eq!(tasks[id].updated_at, 7);
+        }
+        let lead = db.lead("site").unwrap();
+        assert_eq!((lead.session_id.as_str(), lead.repo.as_str()), ("s1", "/r"));
+        assert!(db.lead("web").is_none());
+        assert_eq!(db.lead_of_session("s1").as_deref(), Some("site"));
+        assert_eq!(db.project_mode("site"), Mode::Autopilot);
+    }
+
+    #[test]
+    fn rename_project_refusals() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_task("o1", "web", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        db.set_lead("web", "s1", "/r").unwrap();
+        db.set_project_mode("web", Mode::Autopilot).unwrap();
+        db.ensure_project("site").unwrap();
+        let mut refused = |old: &str, new: &str| {
+            db.rename_project(old, new, false, || panic!("the session must not move"))
+                .unwrap_err()
+        };
+        assert!(refused("nope", "x").contains("no project named"));
+        assert!(refused("default", "x").contains("cannot be renamed"));
+        assert!(refused("web", "default").contains("cannot be renamed"));
+        let err = refused("web", "site");
+        assert!(
+            err.contains("already exists") && err.contains("--merge"),
+            "{err}"
+        );
+        let err = db.rename_project("web", "new", false, || Err("boom".into()));
+        assert_eq!(err, Err("boom".into()));
+        assert_eq!(db.list_projects(), ["default", "site", "web"]);
+        assert_eq!(db.load_tasks()[&id].project, "web");
+        assert_eq!(db.lead("web").unwrap().session_id, "s1");
+        assert_eq!(db.project_mode("web"), Mode::Autopilot);
+    }
+
+    #[test]
+    fn rename_project_merges() {
+        let mut db = Db::open_in_memory().unwrap();
+        for (s, p) in [("o1", "web"), ("o2", "site")] {
+            db.create_task(s, p, IngestKind::Feature, "plan", None)
+                .unwrap();
+        }
+        db.set_lead("web", "s1", "/r").unwrap();
+        db.set_lead("site", "", "/other").unwrap();
+        db.set_project_mode("site", Mode::Autopilot).unwrap();
+        assert_eq!(db.rename_project("web", "site", true, || Ok(())), Ok(1));
+        assert_eq!(db.load_tasks().len(), 2);
+        assert!(db.load_tasks().values().all(|t| t.project == "site"));
+        let lead = db.lead("site").unwrap();
+        assert_eq!((lead.session_id.as_str(), lead.repo.as_str()), ("s1", "/r"));
+        assert_eq!(db.project_mode("site"), Mode::Autopilot);
+        assert_eq!(db.list_projects(), ["default", "site"]);
+    }
+
+    #[test]
+    fn tables_with_a_project_column() {
+        let db = Db::open_in_memory().unwrap();
+        let mut stmt = db
+            .conn
+            .prepare(
+                "SELECT m.name FROM sqlite_master m JOIN pragma_table_info(m.name) c
+                 WHERE m.type = 'table' AND c.name = 'project' ORDER BY m.name",
+            )
+            .unwrap();
+        let tables: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            tables,
+            ["project_leads", "project_modes", "tasks"],
+            "a new table names projects: handle it in rename_project and delete_project"
+        );
     }
 }

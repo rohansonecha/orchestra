@@ -37,6 +37,11 @@ pub fn tmux_name(project: &str) -> String {
     format!("lead-{body}").chars().take(40).collect()
 }
 
+/// The title a project's orchestrator starts with.
+fn lead_title(project: &str) -> String {
+    format!("{project} orchestrator")
+}
+
 /// The repo `project`'s orchestrator runs in, when one is known: the stored
 /// lead repo, else the repo of the session of the project's newest task
 /// that has one.
@@ -102,6 +107,16 @@ pub(crate) fn lock(name: &str) -> Result<LockFile, String> {
     let f = open_lock(&locks_dir(), name)?;
     f.0.lock().map_err(|e| format!("cannot lock {name}: {e}"))?;
     Ok(f)
+}
+
+/// `lock` without waiting: None when someone holds it.
+fn try_lock(name: &str) -> Result<Option<LockFile>, String> {
+    let f = open_lock(&locks_dir(), name)?;
+    match f.0.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(e) => Err(format!("cannot lock {name}: {e}")),
+    }
 }
 
 pub(crate) fn locks_dir() -> PathBuf {
@@ -177,8 +192,7 @@ pub(crate) fn ensure_with(
     if let Some(mut s) = (ops.saved)(&name) {
         let owner = db.lead_of_session(&s.id);
         let ours = owner.as_deref() == Some(project.as_str())
-            || (owner.is_none()
-                && s.title.as_deref() == Some(format!("{project} orchestrator").as_str()));
+            || (owner.is_none() && s.title.as_deref() == Some(lead_title(&project).as_str()));
         if ours {
             db.set_lead(&project, &s.id, &s.worktree_path)
                 .map_err(|e| format!("lead DB write failed: {e}"))?;
@@ -210,7 +224,7 @@ pub(crate) fn ensure_with(
     // deleting it never removes a worktree.
     let mut sess = Session::new(name, first_message.plain(), root.clone(), target.backend);
     sess.model = target.model.clone();
-    sess.title = Some(format!("{project} orchestrator"));
+    sess.title = Some(lead_title(&project));
     // The row exists before the agent starts, so its system prompt is the lead's.
     db.set_lead(&project, &sess.id, &root)
         .map_err(|e| format!("lead DB write failed: {e}"))?;
@@ -578,6 +592,11 @@ the board's Orchestrate column).
                                       on its first message, in <dir> if given)
   delete <name>                       delete a project with no open tasks; its
                                       finished tasks move to default
+  rename <old> <new> [--merge]        rename a project; its orchestrator keeps
+                                      running with its conversation. Quote a name
+                                      with spaces. --merge: <new> exists and has
+                                      no orchestrator; it keeps its tasks and gets
+                                      those of <old>
   forget [--project <p>]              stop the project's orchestrator and drop
                                       it; the next message creates a new one
                                       (its transcript stays in the sessions)
@@ -616,18 +635,25 @@ pub enum Cmd {
     Delete {
         name: String,
     },
+    Rename {
+        old: String,
+        new: String,
+        merge: bool,
+    },
 }
 
 pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     let mut words: Vec<String> = Vec::new();
     let mut project = None;
     let mut repo = None;
+    let mut merge = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-h" | "--help" => return Err(USAGE.into()),
             "--project" => project = Some(it.next().cloned().ok_or("--project needs a value")?),
             "--repo" => repo = Some(PathBuf::from(it.next().ok_or("--repo needs a value")?)),
+            "--merge" => merge = true,
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => words.push(s.to_string()),
         }
@@ -636,6 +662,9 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     let first = words.first().map(String::as_str);
     if repo.is_some() && first != Some("create") {
         return Err("--repo goes with create".into());
+    }
+    if merge && first != Some("rename") {
+        return Err("--merge goes with rename".into());
     }
     match first {
         None => Err(USAGE.into()),
@@ -685,6 +714,12 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
             }
             Ok(Cmd::Delete { name })
         }
+        Some("rename") if words.len() == 3 => Ok(Cmd::Rename {
+            old: words[1].trim().to_string(),
+            new: check_project_name(&words[2])?,
+            merge,
+        }),
+        Some("rename") => Err("rename needs two names: orchestra project rename <old> <new> (quote a name with spaces)".into()),
         _ => Err(format!("unknown command: {}\n\n{USAGE}", words.join(" "))),
     }
 }
@@ -707,14 +742,24 @@ fn kill_tmux(name: &str) {
 /// so a new orchestrator can take the name and this one is never adopted.
 /// Returns the new directory.
 pub(crate) fn move_aside_in(dir: &Path, s: &mut Session) -> Result<PathBuf, String> {
-    let old = dir.join(&s.name);
     let id8: String = s.id.chars().take(8).collect();
-    s.name = format!("{}-{id8}", s.name);
+    let name = format!("{}-{id8}", s.name);
+    move_to_in(dir, s, &name)
+}
+
+/// Move `s`'s files in `dir` to `<name>` and rename it. When its state
+/// cannot be written the directory gets its old name back. Returns the new
+/// directory.
+fn move_to_in(dir: &Path, s: &mut Session, name: &str) -> Result<PathBuf, String> {
+    let old = dir.join(&s.name);
+    s.name = name.to_string();
     let new = dir.join(&s.name);
-    std::fs::rename(&old, &new).map_err(|e| format!("cannot move {}: {e}", old.display()))?;
     let json = serde_json::to_string_pretty(&*s).map_err(|e| e.to_string())?;
-    std::fs::write(new.join("state.json"), json)
-        .map_err(|e| format!("cannot write {}: {e}", new.display()))?;
+    std::fs::rename(&old, &new).map_err(|e| format!("cannot move {}: {e}", old.display()))?;
+    if let Err(e) = std::fs::write(new.join("state.json"), json) {
+        let _ = std::fs::rename(&new, &old);
+        return Err(format!("cannot write {}: {e}", new.display()));
+    }
     Ok(new)
 }
 
@@ -723,7 +768,7 @@ pub(crate) fn move_aside_in(dir: &Path, s: &mut Session) -> Result<PathBuf, Stri
 pub(crate) fn check_project_name(name: &str) -> Result<String, String> {
     let n = name.trim();
     if n.is_empty() {
-        return Err("create needs a project name".into());
+        return Err("a project needs a name".into());
     }
     if n.chars().count() > 40 {
         return Err("a project name has at most 40 characters".into());
@@ -755,6 +800,142 @@ pub(crate) fn create_project(db: &Db, name: &str, repo: Option<&str>) -> Result<
             .map_err(|e| format!("lead DB write failed: {e}"))?;
     }
     Ok(())
+}
+
+/// What `rename_project` did.
+pub struct Renamed {
+    /// The new name, as stored.
+    pub name: String,
+    /// Tasks that changed project.
+    pub tasks: usize,
+    /// The project's orchestrator, under its new tmux name.
+    pub lead: Option<Session>,
+}
+
+/// The tmux calls a rename makes, so tests can run it without tmux.
+pub(crate) struct RenameOps<'a> {
+    pub exists: &'a dyn Fn(&str) -> bool,
+    pub rename: &'a dyn Fn(&str, &str) -> bool,
+}
+
+/// Rename project `old` to `new` (see `Db::rename_project`), and its
+/// orchestrator's session with it: the agent keeps running, in the same
+/// conversation. Never waits: refused while a message is being sent to either
+/// project's orchestrator.
+pub fn rename_project(db: &mut Db, old: &str, new: &str, merge: bool) -> Result<Renamed, String> {
+    let new = check_project_name(new)?;
+    let mut names = vec![tmux_name(old), tmux_name(&new)];
+    names.dedup();
+    let busy = "a message is being sent to the project's orchestrator; try again in a few seconds";
+    let mut locks = Vec::new();
+    for n in &names {
+        locks.push(try_lock(n)?.ok_or(busy)?);
+    }
+    let lead = session(db, old);
+    // Most messages hold only the delivery lock: a sender that missed the
+    // agent under its old name would start a second one.
+    let mut names = vec![tmux_name(&new)];
+    names.extend(lead.as_ref().map(|s| s.name.clone()));
+    names.dedup();
+    for n in &names {
+        locks.push(commands::try_stop_lock(n).ok_or(busy)?);
+    }
+    let target_lead = session(db, &new);
+    let ops = RenameOps {
+        exists: &session::tmux_alive,
+        rename: &session::rename_tmux,
+    };
+    let dir = crate::paths::sessions_dir();
+    rename_project_in(&dir, db, (old, &new, merge), (lead, target_lead), &ops)
+}
+
+/// `rename_project` with the sessions directory, both projects'
+/// orchestrators and tmux passed in; the caller holds the locks.
+pub(crate) fn rename_project_in(
+    dir: &Path,
+    db: &mut Db,
+    (old, new, merge): (&str, &str, bool),
+    (mut lead, target_lead): (Option<Session>, Option<Session>),
+    ops: &RenameOps,
+) -> Result<Renamed, String> {
+    if old == new {
+        return Err(format!("project {old} already has that name"));
+    }
+    if merge && target_lead.is_some() {
+        return Err(format!("project {new} has its own orchestrator; stop it first: orchestra project forget --project \"{new}\""));
+    }
+    let tasks = db.rename_project(old, new, merge, || match &mut lead {
+        Some(s) => rename_lead(dir, s, old, new, ops),
+        None => Ok(()),
+    })?;
+    Ok(Renamed {
+        name: new.to_string(),
+        tasks,
+        lead,
+    })
+}
+
+/// Give `s`, the orchestrator of `old`, the tmux name, files and title of
+/// `new`'s. On an error everything is as it was.
+fn rename_lead(
+    dir: &Path,
+    s: &mut Session,
+    old: &str,
+    new: &str,
+    ops: &RenameOps,
+) -> Result<(), String> {
+    let from = s.name.clone();
+    let to = tmux_name(new);
+    // A title Rohan typed stays.
+    if s.title.as_deref() == Some(lead_title(old).as_str()) {
+        s.title = Some(lead_title(new));
+    }
+    if from == to {
+        // `gpu` to `GPU`: only the title changes.
+        let json = serde_json::to_string_pretty(&*s).map_err(|e| e.to_string())?;
+        let path = dir.join(&from).join("state.json");
+        return std::fs::write(&path, json)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()));
+    }
+    if (ops.exists)(&to) {
+        return Err(in_use(&to));
+    }
+    if dir.join(&to).exists() {
+        return Err(format!(
+            "{} belongs to another session; delete that session first",
+            dir.join(&to).display()
+        ));
+    }
+    let running = (ops.exists)(&from);
+    if running && !(ops.rename)(&from, &to) {
+        return Err(format!("tmux could not rename session {from} to {to}"));
+    }
+    if let Err(e) = move_to_in(dir, s, &to) {
+        if running {
+            (ops.rename)(&to, &from);
+        }
+        return Err(e);
+    }
+    let ready = |n: &str| dir.join(format!("{n}.ready"));
+    let _ = std::fs::rename(ready(&from), ready(&to));
+    Ok(())
+}
+
+/// What a running orchestrator is told: its system prompt has the old name
+/// until it is next resumed.
+pub fn renamed_text(old: &str, new: &str) -> String {
+    format!(
+        "[orchestra] Project {old} is now named {new}. You are still its orchestrator; \
+         your tmux session is {}. Use {new} in commands: {old} no longer exists.",
+        tmux_name(new)
+    )
+}
+
+/// The notice for the renamed project's orchestrator, when it runs. A
+/// stopped one reads the new name in its system prompt when it is resumed.
+pub fn rename_notice(old: &str, r: &Renamed) -> Option<(Session, String)> {
+    let s = r.lead.as_ref()?;
+    commands::agent_alive(&s.name).then(|| (s.clone_for_read(), renamed_text(old, &r.name)))
 }
 
 /// Only Rohan's shell and project orchestrators manage projects.
@@ -955,6 +1136,28 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
             }
             println!("Deleted project {name}; moved {moved} finished task(s) to default");
+        }
+        Cmd::Rename { old, new, merge } => {
+            // Unlike delete, a project's own orchestrator may do it: nothing
+            // is stopped, so it is not cut off halfway.
+            may_manage_projects(&db, current.as_ref())?;
+            let r = rename_project(&mut db, &old, &new, merge)?;
+            println!("Renamed project {old} to {} ({} task(s)).", r.name, r.tasks);
+            let own = current
+                .as_ref()
+                .is_some_and(|c| r.lead.as_ref().is_some_and(|l| l.id == c.id));
+            if own {
+                println!("{}", renamed_text(&old, &r.name));
+            } else if let Some((s, text)) = rename_notice(&old, &r) {
+                match outbox::notify(&db, &s, &text) {
+                    Told::Sent => println!("Told its orchestrator ({}).", s.name),
+                    Told::Held => println!(
+                        "Its orchestrator ({}) hears of it once it can take a message.",
+                        s.name
+                    ),
+                    Told::Failed(e) => println!("Its orchestrator ({}) was not told: {e}", s.name),
+                }
+            }
         }
         Cmd::Forget { project } => {
             let p = this_project(&db, project, current.as_ref());
@@ -1343,6 +1546,23 @@ mod tests {
                 project: Some("gpu".into())
             }
         );
+        let rename = |old: &str, new: &str, merge| Cmd::Rename {
+            old: old.into(),
+            new: new.into(),
+            merge,
+        };
+        assert_eq!(
+            parse_cli(&args(&["rename", "a", "b"])).unwrap(),
+            rename("a", "b", false)
+        );
+        assert_eq!(
+            parse_cli(&args(&["rename", "web site", "site", "--merge"])).unwrap(),
+            rename("web site", "site", true)
+        );
+        assert!(e(&["rename", "a"]).contains("two names"));
+        assert!(e(&["rename", "a", "b", "c"]).contains("two names"));
+        assert!(e(&["rename", "a", "a/b"]).contains("project names use letters"));
+        assert!(e(&["status", "--merge"]).contains("--merge goes with rename"));
         assert!(e(&["bogus"]).contains("unknown command"));
         assert!(e(&["--help"]).starts_with("usage: orchestra project"));
         assert!(e(&["status", "--x"]).contains("unknown option"));
@@ -1619,5 +1839,203 @@ mod tests {
         assert!(new, "a new session, not the deleted project's");
         assert_ne!(s.id, saved_id);
         assert_eq!(s.name, "lead-web");
+    }
+
+    /// `rename_project_in` with the live tmux names in `live`.
+    fn rename_with(
+        dir: &Path,
+        db: &mut Db,
+        (old, new, merge): (&str, &str, bool),
+        lead: Option<Session>,
+        target_lead: Option<Session>,
+        live: &std::cell::RefCell<Vec<String>>,
+    ) -> Result<Renamed, String> {
+        let ops = RenameOps {
+            exists: &|n| live.borrow().iter().any(|l| l == n),
+            rename: &|from, to| {
+                for l in live.borrow_mut().iter_mut().filter(|l| *l == from) {
+                    *l = to.to_string();
+                }
+                true
+            },
+        };
+        rename_project_in(dir, db, (old, new, merge), (lead, target_lead), &ops)
+    }
+
+    fn live(names: &[&str]) -> std::cell::RefCell<Vec<String>> {
+        std::cell::RefCell::new(names.iter().map(|n| n.to_string()).collect())
+    }
+
+    fn write_state(dir: &Path, s: &Session) {
+        std::fs::create_dir_all(dir.join(&s.name)).unwrap();
+        let json = serde_json::to_string(s).unwrap();
+        std::fs::write(dir.join(&s.name).join("state.json"), json).unwrap();
+        std::fs::write(dir.join(format!("{}.ready", s.name)), "").unwrap();
+    }
+
+    fn read_state(dir: &Path, name: &str) -> Session {
+        let json = std::fs::read_to_string(dir.join(name).join("state.json")).unwrap();
+        serde_json::from_str(&json).unwrap()
+    }
+
+    /// Project `project` with an orchestrator titled `title`, its files in
+    /// a temp dir.
+    fn led(project: &str, title: &str) -> (tempfile::TempDir, Db, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let lead = sess(&tmux_name(project), title);
+        write_state(dir.path(), &lead);
+        db.set_lead(project, &lead.id, "/r").unwrap();
+        (dir, db, lead)
+    }
+
+    #[test]
+    fn rename_keeps_the_orchestrator() {
+        let (tmp, mut db, lead) = led("web", "web orchestrator");
+        let dir = tmp.path();
+        let id = lead.id.clone();
+        let live = live(&["lead-web"]);
+        let names = ("web", "web site", false);
+        let r = rename_with(dir, &mut db, names, Some(lead), None, &live).unwrap();
+        assert_eq!(*live.borrow(), ["lead-web-site"]);
+        let lead = r.lead.unwrap();
+        for s in [&lead, &read_state(dir, "lead-web-site")] {
+            assert_eq!(s.id, id);
+            assert_eq!(s.name, "lead-web-site");
+            assert_eq!(s.title.as_deref(), Some("web site orchestrator"));
+        }
+        assert!(!dir.join("lead-web").exists());
+        assert!(!dir.join("lead-web.ready").exists());
+        assert!(dir.join("lead-web-site.ready").exists());
+        assert_eq!(db.lead("web site").unwrap().session_id, id);
+        // The next message goes to it, not to a new one.
+        let f = Fake::new(vec![lead], &["lead-web-site"]);
+        let (s, new) = f.run(&mut db, "web site").unwrap();
+        assert!(!new);
+        assert_eq!(s.id, id);
+    }
+
+    #[test]
+    fn rename_a_stopped_orchestrator() {
+        let (tmp, mut db, lead) = led("web", "web orchestrator");
+        let ops = RenameOps {
+            exists: &|_| false,
+            rename: &|_, _| panic!("no tmux session to rename"),
+        };
+        let names = ("web", "site", false);
+        rename_project_in(tmp.path(), &mut db, names, (Some(lead), None), &ops).unwrap();
+        assert_eq!(read_state(tmp.path(), "lead-site").name, "lead-site");
+        assert!(!tmp.path().join("lead-web").exists());
+    }
+
+    #[test]
+    fn rename_keeps_a_typed_title_and_a_same_tmux_name() {
+        for (title, want) in [
+            ("My GPUs", "My GPUs"),
+            ("gpu orchestrator", "GPU orchestrator"),
+        ] {
+            let (tmp, mut db, lead) = led("gpu", title);
+            let live = live(&["lead-gpu"]);
+            let names = ("gpu", "GPU", false);
+            let r = rename_with(tmp.path(), &mut db, names, Some(lead), None, &live).unwrap();
+            assert_eq!(*live.borrow(), ["lead-gpu"]);
+            for s in [&r.lead.unwrap(), &read_state(tmp.path(), "lead-gpu")] {
+                assert_eq!(s.name, "lead-gpu");
+                assert_eq!(s.title.as_deref(), Some(want));
+            }
+        }
+    }
+
+    #[test]
+    fn rename_refuses_a_taken_name() {
+        let (tmp, mut db, lead) = led("web", "web orchestrator");
+        let dir = tmp.path();
+        let names = ("web", "site", false);
+        let unchanged = |db: &Db| {
+            assert_eq!(db.lead("web").unwrap().session_id, lead.id);
+            let s = read_state(dir, "lead-web");
+            assert_eq!(s.name, "lead-web");
+            assert_eq!(s.title.as_deref(), Some("web orchestrator"));
+        };
+        let err = |r: Result<Renamed, String>| r.err().unwrap();
+
+        let taken = live(&["lead-web", "lead-site"]);
+        let e = err(rename_with(
+            dir,
+            &mut db,
+            names,
+            Some(dup(&lead)),
+            None,
+            &taken,
+        ));
+        assert!(e.contains("in use"), "{e}");
+        unchanged(&db);
+
+        std::fs::create_dir(dir.join("lead-site")).unwrap();
+        let free = live(&["lead-web"]);
+        let e = err(rename_with(
+            dir,
+            &mut db,
+            names,
+            Some(dup(&lead)),
+            None,
+            &free,
+        ));
+        assert!(e.contains("belongs to another session"), "{e}");
+        unchanged(&db);
+        std::fs::remove_dir(dir.join("lead-site")).unwrap();
+
+        let ops = RenameOps {
+            exists: &|n| n == "lead-web",
+            rename: &|_, _| false,
+        };
+        let leads = (Some(dup(&lead)), None);
+        let e = err(rename_project_in(dir, &mut db, names, leads, &ops));
+        assert!(e.contains("tmux could not rename"), "{e}");
+        unchanged(&db);
+    }
+
+    #[test]
+    fn rename_undoes_tmux_when_the_files_cannot_move() {
+        let (tmp, mut db, lead) = led("web", "web orchestrator");
+        std::fs::remove_dir_all(tmp.path().join("lead-web")).unwrap();
+        let live = live(&["lead-web"]);
+        let names = ("web", "site", false);
+        assert!(rename_with(tmp.path(), &mut db, names, Some(lead), None, &live).is_err());
+        assert_eq!(*live.borrow(), ["lead-web"]);
+        assert!(db.lead("web").is_some());
+    }
+
+    #[test]
+    fn rename_merge_needs_a_target_without_an_orchestrator() {
+        let (tmp, mut db, lead) = led("web", "web orchestrator");
+        for (s, p) in [("o1", "web"), ("o2", "site")] {
+            db.create_task(s, p, IngestKind::Feature, "plan", None)
+                .unwrap();
+        }
+        let live = live(&["lead-web"]);
+        let names = ("web", "site", true);
+        let target = Some(sess("lead-site", "site orchestrator"));
+        let e = rename_with(tmp.path(), &mut db, names, Some(dup(&lead)), target, &live)
+            .err()
+            .unwrap();
+        assert!(e.contains("orchestra project forget"), "{e}");
+        let r = rename_with(tmp.path(), &mut db, names, Some(lead), None, &live).unwrap();
+        assert_eq!(r.tasks, 1);
+        assert_eq!(db.load_tasks().len(), 2);
+        assert!(db.load_tasks().values().all(|t| t.project == "site"));
+    }
+
+    #[test]
+    fn who_may_manage_projects() {
+        let mut db = Db::open_in_memory().unwrap();
+        let lead = sess("lead-web", "web orchestrator");
+        db.set_lead("web", &lead.id, "/r").unwrap();
+        let orch = sess("fix-it", "Fix it");
+        db.create_task(&orch.id, "web", IngestKind::Feature, "plan", None)
+            .unwrap();
+        assert!(may_manage_projects(&db, None).is_ok());
+        assert!(may_manage_projects(&db, Some(&lead)).is_ok());
+        assert!(may_manage_projects(&db, Some(&orch)).is_err());
     }
 }

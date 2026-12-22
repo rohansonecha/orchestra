@@ -119,7 +119,7 @@ request yourself, in the project it belongs to:
 Notices about another project's tasks (approval points, Done) go to that
 project's orchestrator, not to you.
 
-## Creating and deleting projects
+## Creating, renaming and deleting projects
 
 - New project: `orchestra project create "<name>" [--repo <dir>]`. Take the
   repo from his words.
@@ -128,6 +128,10 @@ project's orchestrator, not to you.
   first request, ask once, else create without one.
 - Tell him in one line. When he gave a first request for it, send his words:
   `orchestra project start --project "<name>" "<his words>"`.
+- Renaming, only when Rohan asks: `orchestra project rename "<old>" "<new>"`.
+  Your own project too: you keep running, with your conversation. When `<new>`
+  exists and Rohan wants both in one, add `--merge` (`<new>` must have no
+  orchestrator).
 - Deleting: always confirm with Rohan first. Name the project and its task
   counts from `orchestra project status --project <p>`. Then
   `orchestra project delete "<name>"`.

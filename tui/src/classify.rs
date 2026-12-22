@@ -80,7 +80,7 @@ fn project_question(projects: &[String], repo_hints: &[(String, String)]) -> Val
     let mut crit = Map::new();
     for p in projects {
         if p == "default" {
-            crit.insert(p.clone(), json!("General, about orchestra's projects themselves (creating or deleting a project), or does not clearly match another named project"));
+            crit.insert(p.clone(), json!("General, about orchestra's projects themselves (creating, renaming or deleting a project), or does not clearly match another named project"));
         } else if let Some((_, dir)) = repo_hints.iter().find(|(hp, _)| hp == p) {
             crit.insert(
                 p.clone(),
@@ -776,7 +776,10 @@ mod tests {
         let c = v["questions"]["project"]["criteria"]["default"]
             .as_str()
             .unwrap();
-        assert!(c.contains("creating or deleting a project"), "{c}");
+        assert!(
+            c.contains("creating, renaming or deleting a project"),
+            "{c}"
+        );
     }
 
     #[test]

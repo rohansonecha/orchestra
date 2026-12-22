@@ -81,7 +81,8 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("1–9 / click tab", "filter by project (1 = All)"),
                     ("[ ] / drag │", "resize conversation pane"),
                     ("PgUp / PgDn", "scroll conversation preview"),
-                    ("ctrl+r / ctrl+x×2", "rename / delete task"),
+                    ("ctrl+r", "rename task; on an Orchestrate card, its project"),
+                    ("ctrl+x×2", "delete task"),
                     ("/feature /review /qq", "force work type (otherwise auto-classified)"),
                     ("/report <what went wrong>", "save the screen and logs and send them to the project's orchestrator"),
                     ("/spawn /subtask", "start a follow-up or sub-task from the selected task"),
@@ -920,6 +921,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         .filter(|s| !app.is_task(s) && !app.is_lead(s))
         .count();
     let placeholder = match app.input_mode {
+        InputMode::Rename if app.rename_project.is_some() => "new project name".into(),
         InputMode::Rename => "new task title".into(),
         InputMode::NewProject => "new project name".into(),
         InputMode::Dispatch | InputMode::RhsReply | InputMode::DocFocus => {
