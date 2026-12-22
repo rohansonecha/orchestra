@@ -247,7 +247,7 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 <repo>/.orchestra/worktrees/<name>/    branch worktree-<name>
 ```
 
-- The repo is the git repo containing the directory you run `orchestra` from; from inside a worktree, it is the main checkout. Outside a git repo, orchestra uses `ORCHESTRA_WORK_REPO` from the environment or `~/.orchestra/env`. With neither, sessions run in the launch directory without a worktree.
+- The repo is the git repo containing the directory you run `orchestra` from; from inside a worktree, it is the main checkout. Outside a git repo, orchestra uses `ORCHESTRA_WORK_REPO` from the environment or `~/.orchestra/env`. With neither, plain sessions and quick questions run in the launch directory without a worktree; a task uses its project's repo, and is refused when there is none.
 - New worktrees branch from `origin/<default-branch>` (detected from the remote, not assumed) after a `git fetch`. Your main checkout is never pulled or switched, so it can be dirty or on a feature branch.
 - `.orchestra/` is added to the repo's `.git/info/exclude`, so worktrees never show up in `git status`.
 - Gitignored files listed in a `.worktreeinclude` file at the repo root (for example `.env`) are copied into each new worktree. The format is the same as Claude Code's.
