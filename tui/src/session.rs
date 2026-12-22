@@ -1623,6 +1623,15 @@ pub fn kill_tmux(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Rename a tmux session; what runs in it and who is attached stay.
+pub fn rename_tmux(old: &str, new: &str) -> bool {
+    crate::tmux::cmd(["rename-session", "-t", &format!("={old}"), new])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 /// Check if a tmux session is alive.
 pub fn tmux_alive(name: &str) -> bool {
     crate::tmux::cmd([

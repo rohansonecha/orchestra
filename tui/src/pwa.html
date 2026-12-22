@@ -398,6 +398,7 @@ async function fetchBoard() {
     const r = await fetch('api/board');
     const d = await r.json();
     state.projects = d.projects || ['default'];
+    if (state.project && !state.projects.includes(state.project)) state.project = null; // renamed or deleted
     state.tasks = d.tasks || [];
     state.leads = d.leads || [];
     state.needsRohan = d.needs_rohan || [];

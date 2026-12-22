@@ -624,7 +624,7 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 return false;
             }
             KeyCode::Char('r') => {
-                app.start_session_rename();
+                app.start_board_rename();
                 return false;
             }
             KeyCode::Char('x') => {

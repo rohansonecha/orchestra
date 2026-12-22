@@ -57,6 +57,10 @@ echo "--- Repo and stuck prompts ---"
 bash "$SCRIPT_DIR/repo_and_prompt.sh"
 echo ""
 
+echo "--- Rename a project ---"
+bash "$SCRIPT_DIR/project_rename.sh"
+echo ""
+
 echo "--- Message delivery (about 8 minutes) ---"
 bash "$SCRIPT_DIR/delivery.sh"
 echo ""

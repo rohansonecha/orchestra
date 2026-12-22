@@ -89,7 +89,7 @@ Every project has a card in Orchestrate, even before its orchestrator starts. Su
 | Check progress | `what's waiting on me?` → it runs `orchestra project status` and answers |
 | Ask about one task's work | `how's the TPU serving work going?` → it relays your words to that task; the task's orchestrator answers |
 | Approve without opening the card | `approve the dark theme plan` → it passes your words to that task's orchestrator |
-| Create or delete a project | `create a project for the website in ~/src/web` → the default project's orchestrator runs `orchestra project create`; deleting asks you to confirm first and needs the project's tasks finished or moved |
+| Create, rename or delete a project | `create a project for the website in ~/src/web` → the default project's orchestrator runs `orchestra project create`; deleting asks you to confirm first and needs the project's tasks finished or moved; "rename web to site" runs `orchestra project rename`, and the project's orchestrator keeps its conversation |
 | Skip the orchestrator | `/task plan <prompt>` |
 
 - The status line says where the text went: `classified · sent to the orchestra orchestrator`.
@@ -165,7 +165,7 @@ Pick one (number keys work, and typing filters the list). The row shows **Switch
 - `/branch` forks a session into a new one: a copy of its conversation, and a new worktree with its uncommitted work, so you can try another approach.
 - `/loop 10m check CI and fix failures` resends a prompt whenever the session is idle; `/loop stop` ends it.
 - Ctrl+P pins a session, yours or one from outside orchestra, to a Pinned group at the top of the list; Ctrl+P again unpins it. An outside session stays pinned after you adopt it.
-- Ctrl+R renames a session. Ctrl+X twice deletes it along with its worktree and branch; you are told first if it has uncommitted work.
+- Ctrl+R renames a session. Ctrl+X twice deletes it along with its worktree and branch; you are told first if it has uncommitted work. On an Orchestrate card, Ctrl+R renames the project.
 - Sessions you haven't used for 30 minutes are stopped to free memory and CPU. They stay in the list as **Stopped**, and Enter resumes them where they left off.
 
 ## How cross-harness interoperability works
@@ -198,7 +198,7 @@ Each session runs one agent through that agent's own CLI (`pi`, `claude` or `cod
 | Ctrl+S | Switch the selected session to another agent or model |
 | Ctrl+F | Fork the selected session to another agent or model (yours or one not in orchestra) |
 | Ctrl+P | Pin the selected session to the Pinned group at the top, or unpin it |
-| Ctrl+R | Rename the selected session |
+| Ctrl+R | Rename the selected session; on an Orchestrate card, its project |
 | Ctrl+X twice | Delete the selected session |
 | Ctrl+O on the board, or a click on the `Done 12 ▸` chip | Show or hide hidden columns (Done) |
 | Enter with text in the bottom bar | Send it to the project orchestrator the classifier picks |
@@ -237,7 +237,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/report <what went wrong>` | Save the screen (with styles), the last frames, sessions and logs to `~/.orchestra/bugs/<time>/` and send it to the project's orchestrator |
 | `/issue <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
 
-On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] [--no-repo] [--autopilot|--loop [--said TEXT]] <prompt>` (start a task from the session it runs in; `--loop` and `--autopilot` set its mode instead of the project default, `--said` records your words that asked for it; see `orchestra spawn --help`; a task with no git repo is refused unless `--no-repo` is given), `orchestra project status|start|notify|tell|repo|forget|create|delete` (talk to a project's orchestrator; `create <name> [--repo DIR]` and `delete <name>` add and remove projects; see `orchestra project --help`), `orchestra task status|goal|list|move|approve|merge|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; `orchestra phase set <phase> hidden yes|no` hides a column; see `orchestra phase --help`), `orchestra models [refresh [--dry-run]]` (show or run the sync of Sail's model list), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
+On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] [--no-repo] [--autopilot|--loop [--said TEXT]] <prompt>` (start a task from the session it runs in; `--loop` and `--autopilot` set its mode instead of the project default, `--said` records your words that asked for it; see `orchestra spawn --help`; a task with no git repo is refused unless `--no-repo` is given), `orchestra project status|start|notify|tell|repo|forget|create|rename|delete` (talk to a project's orchestrator; `create <name> [--repo DIR]`, `rename <old> <new> [--merge]` and `delete <name>` add, rename and remove projects; see `orchestra project --help`), `orchestra task status|goal|list|move|approve|merge|doc|worker start|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; `orchestra phase set <phase> hidden yes|no` hides a column; see `orchestra phase --help`), `orchestra models [refresh [--dry-run]]` (show or run the sync of Sail's model list), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
 ### Worktrees
 
