@@ -264,6 +264,7 @@ struct Pr {
     state: String,
     is_draft: bool,
     is_cross_repository: bool,
+    base_ref_name: String,
     head_ref_name: String,
     head_ref_oid: String,
     review_decision: Option<String>,
@@ -283,7 +284,7 @@ struct Check {
     state: Option<String>,
 }
 
-const PR_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,headRefName,headRefOid,reviewDecision,mergeable,statusCheckRollup";
+const PR_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,mergeable,statusCheckRollup";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CheckResult {
@@ -404,6 +405,31 @@ fn view_pr(dir: &Path, number: u64, gh: Gh) -> Result<Pr, String> {
     serde_json::from_str(&json).map_err(|e| format!("gh pr view: {e}"))
 }
 
+/// Refuse a PR into any branch but the repo's default one: its work would
+/// count as done without being there.
+fn check_base(dir: &Path, pr: &Pr, gh: Gh) -> Result<(), String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Repo {
+        default_branch_ref: Branch,
+    }
+    #[derive(Deserialize)]
+    struct Branch {
+        name: String,
+    }
+    let json = gh(dir, &["repo", "view", "--json", "defaultBranchRef"])
+        .map_err(|e| format!("gh repo view failed: {e}"))?;
+    let repo: Repo = serde_json::from_str(&json).map_err(|e| format!("gh repo view: {e}"))?;
+    let default = repo.default_branch_ref.name;
+    if pr.base_ref_name != default {
+        return Err(format!(
+            "PR #{} targets {}, not the default branch {default}",
+            pr.number, pr.base_ref_name
+        ));
+    }
+    Ok(())
+}
+
 /// The PR, if its head is the branch checked out in one of `worktrees`
 /// (folder, branch), and that folder. Keeps other tasks' PRs out.
 fn find_pr(worktrees: &[(PathBuf, String)], number: u64, gh: Gh) -> Result<(PathBuf, Pr), String> {
@@ -432,6 +458,7 @@ fn merge_pr(
 ) -> Result<String, String> {
     let (dir, pr) = find_pr(worktrees, number, gh)?;
     check_pr(&pr, head, has_ci(&dir))?;
+    check_base(&dir, &pr, gh)?;
     gh(
         &dir,
         &[
@@ -521,6 +548,7 @@ mod tests {
             "state": "OPEN",
             "isDraft": false,
             "isCrossRepository": false,
+            "baseRefName": "main",
             "headRefName": "fix/x",
             "headRefOid": OID,
             "reviewDecision": "",
@@ -911,6 +939,31 @@ mod tests {
         );
     }
 
+    /// What `gh repo view --json defaultBranchRef` prints.
+    const DEFAULT_BRANCH: &str = r#"{"defaultBranchRef":{"name":"main"}}"#;
+
+    #[test]
+    fn only_a_pr_into_the_default_branch() {
+        let merge = |base: &str, repo: Result<String, String>| {
+            let gh = |_: &Path, args: &[&str]| match args[..2] {
+                ["pr", "view"] => Ok(pr_json(json!({"baseRefName": base})).to_string()),
+                ["repo", "view"] => repo.clone(),
+                _ => panic!("{args:?}"),
+            };
+            merge_pr(&worktrees(), 65, "abc1234", &gh).unwrap_err()
+        };
+        assert_eq!(
+            merge("fix/base", Ok(DEFAULT_BRANCH.into())),
+            "PR #65 targets fix/base, not the default branch main"
+        );
+        assert_eq!(
+            merge("main", Err("no network".into())),
+            "gh repo view failed: no network"
+        );
+        let e = merge("main", Ok("{}".into()));
+        assert!(e.starts_with("gh repo view: "), "{e}");
+    }
+
     /// A `gh` call: its folder and arguments.
     type Call = (PathBuf, Vec<String>);
 
@@ -925,6 +978,9 @@ mod tests {
                     args.iter().map(|a| a.to_string()).collect(),
                 ));
                 return Ok(String::new());
+            }
+            if args[0] == "repo" {
+                return Ok(DEFAULT_BRANCH.to_string());
             }
             assert_eq!(args, ["pr", "view", "65", "--json", PR_FIELDS]);
             let state = if merges.borrow().is_empty() {
