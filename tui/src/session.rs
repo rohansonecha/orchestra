@@ -1528,7 +1528,7 @@ fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
         " C-u BSpace".repeat(CLEAR_ROWS)
     );
     let in_orchestra = "#{@orchestra}";
-    let commands: [&[&str]; 9] = [
+    let commands: [&[&str]; 13] = [
         &["set-option", "-s", "user-keys[927]", "\x1b[27u"],
         &["bind-key", "-T", "root", "User927", "send-keys", "Escape"],
         &[
@@ -1603,6 +1603,51 @@ fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
             &clear,
             "send-keys C-u",
         ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "S-Tab",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys BTab",
+            "send-keys S-Tab",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "C-S--",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys -H 1f",
+            "send-keys C-S--",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "C-_",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys -H 1f",
+            "send-keys C-_",
+        ],
+        // Ctrl+J adds a line in Claude Code, pi and codex.
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "S-Enter",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys C-j",
+            "send-keys S-Enter",
+        ],
     ];
     commands
         .iter()
@@ -1611,9 +1656,9 @@ fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
 }
 
 /// Bind the keys a terminal sends differently while the kitty protocol is on
-/// (Esc, and Delete or Space with a modifier), plus Cmd+Delete (Ctrl+U), for
-/// an attached session. tmux 3.3 does not decode `CSI 27u`, so Esc needs a
-/// user key. True if tmux took them all.
+/// (Esc; Delete, Space, Tab or Enter with a modifier; Ctrl+_), plus Cmd+Delete
+/// (Ctrl+U), for an attached session. tmux 3.3 does not decode `CSI 27u`, so
+/// Esc needs a user key. True if tmux took them all.
 pub fn bind_attach_keys() -> bool {
     let box_check = format!(
         "{} tmux-box '#{{session_name}}' '#{{pane_id}}'",
@@ -1968,7 +2013,7 @@ mod tests {
     #[test]
     fn attach_keys_keep_escape_and_delete_words() {
         let args = attach_key_args("check");
-        assert_eq!(args.len(), 9);
+        assert_eq!(args.len(), 13);
         assert_eq!(args[0], ["set-option", "-s", "user-keys[927]", "\x1b[27u"]);
         assert_eq!(
             args[1],

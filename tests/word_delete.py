@@ -9,7 +9,7 @@ tests/word_delete.sh, which gives it a private tmux server and a temp HOME; it
 refuses to run without one. Arguments name the cases to run (kitty, legacy,
 opted_out, session_visit, session_keys); none runs them all.
 """
-import fcntl, json, os, pty, struct, subprocess, sys, termios, time
+import fcntl, json, os, pty, re, struct, subprocess, sys, termios, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
 from tui import ATTRS_QUERY, Tui
@@ -187,7 +187,7 @@ def session_visit():
 
 def received(session):
     """What the session's pane received: the text after its input box."""
-    return tmux("capture-pane", "-p", "-J", "-t", session).rpartition("─\n")[2].replace("\n", "").rstrip()
+    return tmux("capture-pane", "-p", "-J", "-t", session).rpartition("─\n")[2].rstrip()
 
 
 def key_case(case, what, session, fd, key, ok, wait):
@@ -216,6 +216,8 @@ def session_keys():
             ("E15", "Ctrl+Delete without kitty (0x08) deletes a word", b"\x08", "^[^?"),
             ("E16", "Esc (CSI 27u) arrives as Esc", b"\x1b[27u", "^["),
             ("E17", "Shift+Delete (CSI 127;2u) arrives as Delete", b"\x1b[127;2u", "^?"),
+            ("E22", "Shift+Tab (CSI 9;2u) arrives as Shift+Tab", b"\x1b[9;2u", "^[[Z"),
+            ("E23", "Ctrl+_ (CSI 45;6u) arrives as Ctrl+_", b"\x1b[45;6u", "^_"),
         ):
             key_case(case, f"session: {what}", "orch-0", tui.fd, key, lambda got: got == want, tui.pump)
         key_case("E18", "session: Cmd+Delete (0x15) clears the input before the next key", "orch-0", tui.fd,
@@ -226,6 +228,9 @@ def session_keys():
         key_case("E21", "session: a pasted text arrives; the client stays attached", "orch-0", tui.fd,
                  b"\x1b[200~one two\nthree\x1b[201~",
                  lambda got: "one two" in got and "three" in got and tmux("list-clients", "-t", "orch-0"), tui.pump)
+        # cat -v prints Ctrl+J as a line break; the raw terminal then indents "cd".
+        key_case("E24", "session: Shift+Enter (CSI 13;2u) arrives as Ctrl+J", "orch-0", tui.fd,
+                 b"ab\x1b[13;2ucd", lambda got: re.fullmatch(r"ab\n *cd", got), tui.pump)
     finally:
         tui.close()
 
