@@ -848,7 +848,11 @@ pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
 }
 
 pub(crate) fn attach_to_session(name: &str, status_message: &mut String) {
-    crate::keyboard::suspend(&mut io::stdout()).ok();
+    // The kitty protocol stays on, so Option+Delete keeps its modifier.
+    // Without tmux's bindings for it Esc would be lost: turn it off then.
+    if !session::bind_attach_keys() {
+        crate::keyboard::suspend(&mut io::stdout()).ok();
+    }
     // Disable mouse capture while tmux owns the terminal; re-enable on return.
     execute!(io::stdout(), event::DisableMouseCapture).ok();
     disable_raw_mode().ok();

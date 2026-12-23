@@ -4,7 +4,9 @@
 // the same byte as Delete. With the kitty protocol's first flag
 // ("disambiguate escape codes") it sends CSI 127;3u, which crossterm reads
 // as Backspace + Alt, so Option+Delete deletes a word (line_edit.rs).
-// The flag is popped while tmux owns the terminal and when orchestra exits.
+// The flag stays on while tmux has the terminal, where
+// session::bind_attach_keys handles the keys, and is popped when orchestra
+// exits.
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +29,8 @@ pub fn enable(out: &mut impl Write, supported: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Before handing the terminal to another program (tmux attach).
+/// Before handing the terminal to tmux when tmux cannot take the protocol's
+/// keys (session::bind_attach_keys failed).
 pub fn suspend(out: &mut impl Write) -> io::Result<()> {
     if ON.load(Ordering::SeqCst) {
         out.write_all(POP)?;
@@ -37,8 +40,11 @@ pub fn suspend(out: &mut impl Write) -> io::Result<()> {
 }
 
 /// After getting the terminal back (and after re-entering the alternate screen).
+/// Pops first, so the stack holds exactly one entry whether or not `suspend`
+/// ran before; popping an empty stack is harmless.
 pub fn resume(out: &mut impl Write) -> io::Result<()> {
     if ON.load(Ordering::SeqCst) {
+        out.write_all(POP)?;
         out.write_all(PUSH)?;
         out.flush()?;
     }
@@ -72,8 +78,9 @@ mod tests {
         assert_eq!(written(|o| enable(o, false)), b"", "unsupported");
         assert_eq!(written(resume), b"", "resume while off");
         assert_eq!(written(|o| enable(o, true)), PUSH);
+        assert_eq!(written(resume), [POP, PUSH].concat(), "not suspended");
         assert_eq!(written(suspend), POP);
-        assert_eq!(written(resume), PUSH);
+        assert_eq!(written(resume), [POP, PUSH].concat(), "suspended");
         assert_eq!(written(disable), POP);
         assert_eq!(written(disable), b"", "disable twice");
         assert_eq!(written(resume), b"", "resume after disable");
