@@ -383,6 +383,12 @@ fn main() -> anyhow::Result<()> {
                     a.len() == 4 && session::tmux_left_should_detach(&a[0], &a[1], num(2), num(3));
                 std::process::exit(if detach { 0 } else { 1 });
             }
+            "tmux-box" => {
+                // Called by the tmux Ctrl+U binding; exit 0 means clear the input box.
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                let clear = a.len() == 2 && commands::shows_input_box(&a[0], &a[1]);
+                std::process::exit(if clear { 0 } else { 1 });
+            }
             _ => {}
         }
     }

@@ -484,6 +484,26 @@ pub fn read_screen(screen_e: &str, backend: Backend) -> Screen {
     }
 }
 
+/// `orchestra tmux-box <session> <pane>`: whether an orchestra session shows
+/// its agent's input box, so Cmd+Delete (Ctrl+U) may clear it. False in
+/// menus, transcript views and tmux sessions that are not orchestra's.
+pub fn shows_input_box(session: &str, pane: &str) -> bool {
+    let state = paths::sessions_dir().join(session).join("state.json");
+    let Some(sess) = std::fs::read_to_string(state)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Session>(&s).ok())
+    else {
+        return false;
+    };
+    crate::tmux::cmd(["capture-pane", "-p", "-e", "-t", pane])
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && read_screen(&String::from_utf8_lossy(&o.stdout), sess.backend) == Screen::Box
+        })
+}
+
 /// Stop what a session's agent is doing: Esc, the interrupt key of both
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {

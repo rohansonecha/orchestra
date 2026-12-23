@@ -1510,6 +1510,121 @@ pub fn apply_tmux_setup(left_check: &str) {
         .stderr(Stdio::null())
         .status();
     }
+    let _ = bind_attach_keys();
+}
+
+/// How many screen rows Cmd+Delete clears on each side of the cursor.
+const CLEAR_ROWS: usize = 40;
+
+/// The tmux commands of `bind_attach_keys`, one entry each. `box_check` is
+/// the shell command that tells whether the input box may be cleared.
+fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
+    // Forward to the end first, then back to the start. Ctrl+U alone removes
+    // one screen row in Claude Code; Backspace and Delete join the rows and
+    // remove pasted blocks.
+    let clear = format!(
+        "send-keys{}{}",
+        " C-k DC".repeat(CLEAR_ROWS),
+        " C-u BSpace".repeat(CLEAR_ROWS)
+    );
+    let in_orchestra = "#{@orchestra}";
+    let commands: [&[&str]; 9] = [
+        &["set-option", "-s", "user-keys[927]", "\x1b[27u"],
+        &["bind-key", "-T", "root", "User927", "send-keys", "Escape"],
+        &[
+            "bind-key",
+            "-T",
+            "copy-mode",
+            "User927",
+            "send-keys",
+            "-X",
+            "cancel",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "copy-mode-vi",
+            "User927",
+            "send-keys",
+            "-X",
+            "clear-selection",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "C-BSpace",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys M-BSpace",
+            "send-keys C-BSpace",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "C-h",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys M-BSpace",
+            "send-keys C-h",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "S-BSpace",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys BSpace",
+            "send-keys S-BSpace",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "S-Space",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys Space",
+            "send-keys S-Space",
+        ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "C-u",
+            "if-shell",
+            box_check,
+            &clear,
+            "send-keys C-u",
+        ],
+    ];
+    commands
+        .iter()
+        .map(|c| c.iter().map(|a| a.to_string()).collect())
+        .collect()
+}
+
+/// Bind the keys a terminal sends differently while the kitty protocol is on
+/// (Esc, and Delete or Space with a modifier), plus Cmd+Delete (Ctrl+U), for
+/// an attached session. tmux 3.3 does not decode `CSI 27u`, so Esc needs a
+/// user key. True if tmux took them all.
+pub fn bind_attach_keys() -> bool {
+    let box_check = format!(
+        "{} tmux-box '#{{session_name}}' '#{{pane_id}}'",
+        sq(&orchestra_bin())
+    );
+    let args = attach_key_args(&box_check).join(&";".to_string());
+    crate::tmux::cmd(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// The running tmux server's version as (major, minor), e.g. "3.7c" → (3, 7).
@@ -1842,6 +1957,49 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_keys_keep_escape_and_delete_words() {
+        let args = attach_key_args("check");
+        assert_eq!(args.len(), 9);
+        assert_eq!(args[0], ["set-option", "-s", "user-keys[927]", "\x1b[27u"]);
+        assert_eq!(
+            args[1],
+            ["bind-key", "-T", "root", "User927", "send-keys", "Escape"]
+        );
+        assert_eq!(
+            args[4],
+            [
+                "bind-key",
+                "-T",
+                "root",
+                "C-BSpace",
+                "if-shell",
+                "-F",
+                "#{@orchestra}",
+                "send-keys M-BSpace",
+                "send-keys C-BSpace"
+            ]
+        );
+        let clear = format!(
+            "send-keys{}{}",
+            " C-k DC".repeat(40),
+            " C-u BSpace".repeat(40)
+        );
+        assert_eq!(
+            args[8],
+            [
+                "bind-key",
+                "-T",
+                "root",
+                "C-u",
+                "if-shell",
+                "check",
+                &clear,
+                "send-keys C-u"
+            ]
+        );
+    }
 
     #[test]
     fn spawn_refuses_a_missing_directory() {
