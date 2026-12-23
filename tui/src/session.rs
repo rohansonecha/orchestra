@@ -1528,7 +1528,7 @@ fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
         " C-u BSpace".repeat(CLEAR_ROWS)
     );
     let in_orchestra = "#{@orchestra}";
-    let commands: [&[&str]; 13] = [
+    let commands: [&[&str]; 14] = [
         &["set-option", "-s", "user-keys[927]", "\x1b[27u"],
         &["bind-key", "-T", "root", "User927", "send-keys", "Escape"],
         &[
@@ -1636,6 +1636,17 @@ fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
             "send-keys -H 1f",
             "send-keys C-_",
         ],
+        &[
+            "bind-key",
+            "-T",
+            "root",
+            "C-/",
+            "if-shell",
+            "-F",
+            in_orchestra,
+            "send-keys -H 1f",
+            "send-keys C-/",
+        ],
         // Ctrl+J adds a line in Claude Code, pi and codex.
         &[
             "bind-key",
@@ -1649,16 +1660,45 @@ fn attach_key_args(box_check: &str) -> Vec<Vec<String>> {
             "send-keys S-Enter",
         ],
     ];
-    commands
+    let mut args: Vec<Vec<String>> = commands
         .iter()
         .map(|c| c.iter().map(|a| a.to_string()).collect())
-        .collect()
+        .collect();
+    // Typing after scrolling up goes to the agent, as in typing_bind_args.
+    for table in ["copy-mode", "copy-mode-vi"] {
+        for (key, to) in [
+            ("M-BSpace", "M-BSpace"),
+            ("C-BSpace", "M-BSpace"),
+            ("C-h", "M-BSpace"),
+            ("S-BSpace", "BSpace"),
+            ("S-Space", "Space"),
+            ("S-Enter", "C-j"),
+        ] {
+            args.push(
+                [
+                    "bind-key",
+                    "-T",
+                    table,
+                    key,
+                    "send-keys",
+                    "-X",
+                    "cancel",
+                    "\\;",
+                    "send-keys",
+                    to,
+                ]
+                .map(String::from)
+                .to_vec(),
+            );
+        }
+    }
+    args
 }
 
 /// Bind the keys a terminal sends differently while the kitty protocol is on
-/// (Esc; Delete, Space, Tab or Enter with a modifier; Ctrl+_), plus Cmd+Delete
-/// (Ctrl+U), for an attached session. tmux 3.3 does not decode `CSI 27u`, so
-/// Esc needs a user key. True if tmux took them all.
+/// (Esc; Delete, Space, Tab or Enter with a modifier; Ctrl+_ and Ctrl+/), plus
+/// Cmd+Delete (Ctrl+U), for an attached session. tmux 3.3 does not decode
+/// `CSI 27u`, so Esc needs a user key. True if tmux took them all.
 pub fn bind_attach_keys() -> bool {
     let box_check = format!(
         "{} tmux-box '#{{session_name}}' '#{{pane_id}}'",
@@ -2013,7 +2053,7 @@ mod tests {
     #[test]
     fn attach_keys_keep_escape_and_delete_words() {
         let args = attach_key_args("check");
-        assert_eq!(args.len(), 13);
+        assert_eq!(args.len(), 26);
         assert_eq!(args[0], ["set-option", "-s", "user-keys[927]", "\x1b[27u"]);
         assert_eq!(
             args[1],

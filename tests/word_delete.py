@@ -218,6 +218,7 @@ def session_keys():
             ("E17", "Shift+Delete (CSI 127;2u) arrives as Delete", b"\x1b[127;2u", "^?"),
             ("E22", "Shift+Tab (CSI 9;2u) arrives as Shift+Tab", b"\x1b[9;2u", "^[[Z"),
             ("E23", "Ctrl+_ (CSI 45;6u) arrives as Ctrl+_", b"\x1b[45;6u", "^_"),
+            ("E28", "Ctrl+/ (CSI 47;5u) arrives as Ctrl+_", b"\x1b[47;5u", "^_"),
         ):
             key_case(case, f"session: {what}", "orch-0", tui.fd, key, lambda got: got == want, tui.pump)
         key_case("E18", "session: Cmd+Delete (0x15) clears the input before the next key", "orch-0", tui.fd,
@@ -231,6 +232,19 @@ def session_keys():
         # cat -v prints Ctrl+J as a line break; the raw terminal then indents "cd".
         key_case("E24", "session: Shift+Enter (CSI 13;2u) arrives as Ctrl+J", "orch-0", tui.fd,
                  b"ab\x1b[13;2ucd", lambda got: re.fullmatch(r"ab\n *cd", got), tui.pump)
+
+        def scrolled_up():
+            return tmux("display-message", "-p", "-t", "orch-0", "#{pane_in_mode}").strip() != "0"
+
+        for case, what, key, want in (
+            ("E25", "Option+Delete (CSI 127;3u) deletes a word", b"\x1b[127;3u", r"\^\[\^\?"),
+            ("E26", "Ctrl+Delete (CSI 127;5u) deletes a word", b"\x1b[127;5u", r"\^\[\^\?"),
+            ("E27", "Shift+Enter (CSI 13;2u) arrives as Ctrl+J", b"\x1b[13;2ucd", r"\n *cd"),
+        ):
+            tmux("copy-mode", "-t", "orch-0")
+            assert scrolled_up(), "not in copy mode"
+            key_case(case, f"scrolled up: {what}", "orch-0", tui.fd, key,
+                     lambda got: re.fullmatch(want, got) and not scrolled_up(), tui.pump)
     finally:
         tui.close()
 
