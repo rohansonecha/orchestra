@@ -220,6 +220,12 @@ def session_keys():
             key_case(case, f"session: {what}", "orch-0", tui.fd, key, lambda got: got == want, tui.pump)
         key_case("E18", "session: Cmd+Delete (0x15) clears the input before the next key", "orch-0", tui.fd,
                  b"\x15z", lambda got: got.startswith("^K") and got.endswith("^U^?z"), tui.pump)
+        # Keys in one burst, as after ssh lag: tmux must not take them for a paste.
+        key_case("E20", "session: Esc and Ctrl+Delete keep working in a burst of keys", "orch-0", tui.fd,
+                 b"abc\x1b[27ude\x1b[127;5ufg", lambda got: got == "abc^[de^[^?fg", tui.pump)
+        key_case("E21", "session: a pasted text arrives; the client stays attached", "orch-0", tui.fd,
+                 b"\x1b[200~one two\nthree\x1b[201~",
+                 lambda got: "one two" in got and "three" in got and tmux("list-clients", "-t", "orch-0"), tui.pump)
     finally:
         tui.close()
 

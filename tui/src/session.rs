@@ -1661,9 +1661,16 @@ pub fn tmux_setup_now() {
 }
 
 /// Per-session tmux options for an orchestra session: tagged @orchestra
-/// (mouse rules above apply only to these), no status bar, mouse on.
+/// (mouse rules above apply only to these), no status bar, mouse on, and
+/// key bindings also apply to keys that arrive in one burst (ssh lag);
+/// otherwise Esc, bound for the kitty protocol, would be lost.
 pub fn session_look(name: &str) {
-    for (opt, val) in [("@orchestra", "1"), ("status", "off"), ("mouse", "on")] {
+    for (opt, val) in [
+        ("@orchestra", "1"),
+        ("status", "off"),
+        ("mouse", "on"),
+        ("assume-paste-time", "0"),
+    ] {
         let _ = crate::tmux::cmd(["set-option", "-t", name, opt, val])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
