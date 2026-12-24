@@ -126,6 +126,16 @@ fn pi_enabled_models() -> Option<Vec<String>> {
     (!list.is_empty()).then_some(list)
 }
 
+/// pi's thinking levels: `:<level>` may follow a model pattern.
+const PI_THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// A pi model pattern without its `:<thinking>` suffix, and the level.
+pub fn split_thinking(pattern: &str) -> Option<(&str, &str)> {
+    pattern
+        .rsplit_once(':')
+        .filter(|(_, level)| PI_THINKING_LEVELS.contains(level))
+}
+
 /// Whether `provider/id` matches one of pi's `enabledModels` patterns.
 /// Same rules as pi: case-insensitive; a pattern matches the full
 /// `provider/id` or the bare id; `*` and `?` stay within one path segment,
@@ -136,14 +146,7 @@ pub fn pi_model_enabled(patterns: &[String], provider: &str, id: &str) -> bool {
     let id = id.to_lowercase();
     patterns.iter().any(|p| {
         let p = p.trim().to_lowercase();
-        let p = match p.rsplit_once(':') {
-            Some((head, lvl))
-                if ["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&lvl) =>
-            {
-                head.to_string()
-            }
-            _ => p,
-        };
+        let p = split_thinking(&p).map_or(p.as_str(), |(head, _)| head);
         glob_match(p.as_bytes(), full.as_bytes()) || glob_match(p.as_bytes(), id.as_bytes())
     })
 }

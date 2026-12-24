@@ -554,8 +554,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     title: s.display_title(),
                     status: status_for(s),
                     model: match t.and_then(|r| app.task_models.get(&r.id)) {
-                        Some(m) => m.tag(),
-                        None => s.tag(),
+                        // What it runs on, and the task's model when that differs.
+                        Some(m) if (m.backend, &m.model) != (s.backend, &s.model) => {
+                            format!("{} · task {}", s.tag(), m.tag())
+                        }
+                        _ => s.tag(),
                     },
                     // One entry per role, in phase order: "implementer" or "tester ×2".
                     workers: t

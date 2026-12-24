@@ -1953,8 +1953,7 @@ impl App {
         self.clear_input();
         self.status_message = "Classifying…".into();
         std::thread::spawn(move || {
-            let (text, _) = autopilot_prefix(&prompt_owned);
-            let (_, text) = model_prefix(text);
+            let (_, _, text) = board_options(&prompt_owned);
             let result = classify::classify_prompt(
                 text,
                 &projects,
@@ -1975,11 +1974,8 @@ impl App {
     /// first word that names a phase puts it there; otherwise the classifier
     /// (or the focused column) picks, as a plain prompt did before.
     pub(crate) fn start_task_command(&mut self, text: &str) {
-        let (bang, body) = match text.trim_start().strip_prefix('!') {
-            Some(rest) => (true, rest.trim_start()),
-            None => (false, text.trim()),
-        };
-        let (model, body) = model_prefix(body);
+        let (bang, model, body) = board_options(text);
+        let body = body.trim();
         let (first, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
         let rest = rest.trim();
         match self.phases.find_word(first).map(|p| p.key.clone()) {
@@ -2306,8 +2302,11 @@ impl App {
         project: &str,
         confidence: Option<f64>,
     ) -> bool {
-        let (prompt, autopilot) = autopilot_prefix(prompt);
-        let (model, prompt) = model_prefix(prompt);
+        let (autopilot, model, prompt) = board_options(prompt);
+        if lone_model(prompt) {
+            self.status_message = LONE_MODEL.into();
+            return false;
+        }
         let model = match model.map(switch::resolve_target).transpose() {
             Ok(m) => m,
             Err(e) => {
@@ -4015,6 +4014,13 @@ impl App {
                 let sub = name == "subtask";
                 let (task_model, args) = model_prefix(args);
                 let (phase, text) = split_phase(args, &self.phases);
+                // The model may come after the phase word too.
+                let (later_model, text) = model_prefix(&text);
+                let (task_model, text) = (later_model.or(task_model), text.to_string());
+                if lone_model(&text) {
+                    self.status_message = LONE_MODEL.into();
+                    return false;
+                }
                 if text.is_empty() {
                     self.status_message =
                         format!("usage: /{name} [--model M] [phase] <what the new task should do>");
@@ -6345,6 +6351,30 @@ pub(crate) fn model_prefix(prompt: &str) -> (Option<&str>, &str) {
     }
 }
 
+/// The options in front of a board prompt, `!` and `--model <target>` in any
+/// order: whether it had a `!`, its last target, and the rest.
+pub(crate) fn board_options(prompt: &str) -> (bool, Option<&str>, &str) {
+    let (mut autopilot, mut model, mut rest) = (false, None, prompt);
+    loop {
+        let (after, bang) = autopilot_prefix(rest);
+        let (target, after) = model_prefix(after);
+        if !bang && target.is_none() {
+            return (autopilot, model, rest);
+        }
+        autopilot |= bang;
+        model = target.or(model);
+        rest = after;
+    }
+}
+
+const LONE_MODEL: &str = "--model needs a target and a prompt";
+
+/// Whether a prompt still starts with `--model` after its options were taken
+/// off: the target or the prompt is missing.
+fn lone_model(prompt: &str) -> bool {
+    prompt.split_whitespace().next() == Some("--model")
+}
+
 pub(crate) fn tilde(p: &std::path::Path) -> String {
     let home = paths::home();
     match p.strip_prefix(&home) {
@@ -6625,13 +6655,37 @@ mod tests {
             app.status_message
         );
         assert_eq!(app.db.load_tasks().len(), 3);
-        // The same through `/task`, with autopilot and a phase word.
-        app.start_task_command("! --model gpt:x plan fix it");
-        assert!(
-            app.status_message.contains("unknown model gpt:x"),
-            "{}",
-            app.status_message
-        );
+        // The same through `/task` and `/spawn`, in any order.
+        for text in [
+            "! --model gpt:x plan fix",
+            "plan --model gpt:x fix",
+            "--model gpt:x plan fix",
+            "--model gpt:x ! plan fix",
+        ] {
+            app.status_message.clear();
+            app.start_task_command(text);
+            assert!(
+                app.status_message.contains("unknown model gpt:x"),
+                "{text}: {}",
+                app.status_message
+            );
+        }
+        select_in_plan(&mut app, 0);
+        for text in ["plan --model gpt:x fix", "--model gpt:x plan fix"] {
+            app.status_message.clear();
+            assert!(!app.run_command("spawn", text));
+            assert!(
+                app.status_message.contains("unknown model gpt:x"),
+                "{text}: {}",
+                app.status_message
+            );
+        }
+        // No prompt after the model.
+        assert!(!app.run_command("spawn", "plan --model x"));
+        assert_eq!(app.status_message, LONE_MODEL);
+        app.status_message.clear();
+        app.start_task_command("plan --model x");
+        assert_eq!(app.status_message, LONE_MODEL);
         assert_eq!(app.db.load_tasks().len(), 3);
     }
 
@@ -8763,6 +8817,38 @@ mod tests {
         );
         for none in ["--model", "--model x", "--model x ", "--modelx y", "fix it"] {
             assert_eq!(model_prefix(none), (None, none));
+        }
+    }
+
+    #[test]
+    fn board_options_come_in_any_order() {
+        assert_eq!(board_options("! --model M x"), (true, Some("M"), "x"));
+        assert_eq!(board_options("--model M ! x"), (true, Some("M"), "x"));
+        assert_eq!(board_options("x"), (false, None, "x"));
+        assert_eq!(
+            board_options("--model A --model B x y"),
+            (false, Some("B"), "x y")
+        );
+    }
+
+    #[test]
+    fn a_card_shows_both_models_when_they_differ() {
+        let (mut app, ids) = board_app();
+        let i = app.sessions.iter().position(|s| s.name == "a").unwrap();
+        app.sessions[i].model = Some("sail/x".into());
+        for (spec, shown) in [
+            ("claude:opus", "pi:x · task cc:opus"),
+            ("pi:other/x", "pi:x · task pi:x"),
+            ("pi:sail/x", "pi:x · "),
+        ] {
+            app.db
+                .set_task_target(&ids[0], switch::Target::parse(spec).as_ref())
+                .unwrap();
+            app.reload_tasks();
+            let text = draw_rows(&mut app, 600, 40).join("\n");
+            assert!(text.contains(&format!("◆ default · {shown}")), "{text}");
+            let differs = usize::from(shown.contains("task"));
+            assert_eq!(text.matches(" · task ").count(), differs, "{text}");
         }
     }
 

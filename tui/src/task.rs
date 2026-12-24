@@ -552,6 +552,15 @@ fn set_model(
         "Sessions of this task started from now on use {}.",
         target.label()
     );
+    if let Some(line) = keep_line(db, task_id, &target) {
+        out.push_str(&format!("\n{line}"));
+    }
+    Ok(out)
+}
+
+/// The sessions of the task that run on another model than `target`, as one
+/// line to print; None when there are none.
+fn keep_line(db: &Db, task_id: &str, target: &Target) -> Option<String> {
     let keep: Vec<String> = db
         .members_of(task_id)
         .iter()
@@ -561,16 +570,15 @@ fn set_model(
                 backend: s.backend,
                 model: s.model.clone(),
             };
-            (has != target).then(|| format!("{} {} ({})", m.role.as_str(), s.name, has.label()))
+            (has != *target).then(|| format!("{} {} ({})", m.role.as_str(), s.name, has.label()))
         })
         .collect();
-    if !keep.is_empty() {
-        out.push_str(&format!(
-            "\nThese keep their model: {}. A worker keeps it when it gets another brief; start a new one with --parallel, or change a session with /switch on the board.",
+    (!keep.is_empty()).then(|| {
+        format!(
+            "These keep their model: {}. A worker keeps it when it gets another brief; start a new one with --parallel, or change a session with /switch on the board.",
             keep.join(", ")
-        ));
-    }
-    Ok(out)
+        )
+    })
 }
 
 /// After a plan approval: when Rohan has approved several plans in a row
@@ -895,7 +903,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     }
     if let Some(t) = db.task_target(&task.id) {
         out.push_str(&format!(
-            "Model: {} (the whole task; workers too)\n",
+            "Model: {} (new sessions of the task, workers too)\n",
             t.label()
         ));
     }
@@ -1475,7 +1483,12 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             }
         }
         Cmd::Model { set: None } => match db.task_target(&task.id) {
-            Some(t) => println!("This task runs on {}.", t.label()),
+            Some(t) => {
+                println!("New sessions of this task start on {}.", t.label());
+                if let Some(line) = keep_line(&db, &task.id, &t) {
+                    println!("{line}");
+                }
+            }
             None => {
                 println!("This task has no model of its own: each phase's model is used.")
             }
@@ -2419,7 +2432,7 @@ mod tests {
             .unwrap();
         let out = status_text(&db, &task);
         assert!(
-            out.contains("\nModel: Claude Code (opus) (the whole task; workers too)\n"),
+            out.contains("\nModel: Claude Code (opus) (new sessions of the task, workers too)\n"),
             "{out}"
         );
         // Use an id with no documents on disk.

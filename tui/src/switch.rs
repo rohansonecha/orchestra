@@ -67,20 +67,35 @@ impl Target {
     }
 }
 
-/// A pi model pattern → its exact `provider/id` (must match one model).
+/// A pi model pattern → its exact `provider/id` (must match one model),
+/// with the pattern's `:<thinking>` suffix if it has one.
 pub fn resolve_pi_model(pattern: &str) -> Result<String, String> {
-    match config::pi_models_matching(pattern) {
-        Ok(found) if found.len() == 1 => Ok(found[0].clone()),
-        Ok(found) if found.iter().any(|f| f == pattern) => Ok(pattern.to_string()),
-        Ok(found) if found.is_empty() => Err(format!(
+    resolve_pi_model_with(pattern, &config::pi_models_matching)
+}
+
+/// `resolve_pi_model` with pi's model lookup passed in.
+fn resolve_pi_model_with(
+    pattern: &str,
+    lookup: &dyn Fn(&str) -> Result<Vec<String>, String>,
+) -> Result<String, String> {
+    let mut found = lookup(pattern)?;
+    let (mut name, mut suffix) = (pattern, String::new());
+    // pi lists nothing for a pattern with a thinking level.
+    if let Some((head, level)) = config::split_thinking(pattern).filter(|_| found.is_empty()) {
+        found = lookup(head)?;
+        (name, suffix) = (head, format!(":{level}"));
+    }
+    match found.as_slice() {
+        [] => Err(format!(
             "pi knows no model matching '{pattern}' (see pi --list-models)"
         )),
-        Ok(found) => Err(format!(
+        [one] => Ok(format!("{one}{suffix}")),
+        many if many.iter().any(|f| f == name) => Ok(format!("{name}{suffix}")),
+        many => Err(format!(
             "'{pattern}' matches {} pi models: {}",
-            found.len(),
-            found.join(", ")
+            many.len(),
+            many.join(", ")
         )),
-        Err(e) => Err(e),
     }
 }
 
@@ -610,6 +625,31 @@ mod tests {
         assert!(resolve(" ").unwrap_err().contains("no model given"));
         let e = resolve("gpt:x").unwrap_err();
         assert!(e.contains("unknown model gpt:x"), "{e}");
+    }
+
+    #[test]
+    fn a_pi_model_keeps_its_thinking_level() {
+        // Like pi: a pattern matches the models whose name contains it.
+        let resolve = |pattern: &str| {
+            resolve_pi_model_with(pattern, &|p| {
+                Ok(["sail/x", "sail/y", "sail/y-2"]
+                    .into_iter()
+                    .filter(|m| m.contains(p))
+                    .map(str::to_string)
+                    .collect())
+            })
+        };
+        assert_eq!(resolve("x"), Ok("sail/x".into()));
+        assert_eq!(resolve("x:high"), Ok("sail/x:high".into()));
+        assert_eq!(resolve("sail/y:high"), Ok("sail/y:high".into()));
+        for (pattern, why) in [
+            ("x:loud", "matching 'x:loud'"),
+            ("nope:high", "matching 'nope:high'"),
+            ("y:high", "matches 2 pi models"),
+        ] {
+            let e = resolve(pattern).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
     }
 
     #[test]
