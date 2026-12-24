@@ -54,7 +54,7 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
     "status": "working|waiting|ready|starting|stopped", "switching": "<label>"|null,
     "last_activity", "cwd",
-    "remote": {"box": "sb_…", "state": "starting|running|sleeping|lost|ended",
+    "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",
                "cost_usd": 0.12|null} | null            // the agent runs on a Sailbox
   }],
   "artifacts": [Artifact]
