@@ -2,11 +2,17 @@
 # tests/delivery.sh — a message to an agent arrives exactly once, or orchestra
 # says why not. Runs the real binary against a fake Claude Code
 # (tests/lib/fake-claude.py) on a private tmux socket and a temp HOME.
-# Takes about 8 minutes, most of it waiting for the idle suspender.
+# Takes about 8 minutes; tests/e2e.sh runs the parts at the same time, in
+# about 2.
 #   bash tests/delivery.sh            every part
-#   bash tests/delivery.sh send phone only these (send, phone, images, first,
-#                                     board, notices, marks, suspend)
+#   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
+#                                     phone, images, first, board, notices,
+#                                     marks, suspend)
+#   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
+# Every part; each can run alone, and at the same time as the others.
+PARTS="send refused unconfirmed phone images first board notices marks suspend"
+[ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
 BIN="$(realpath "$BIN")"
@@ -131,7 +137,11 @@ test_send() {
     check "summary: accepted once, then the text" \
         "$(tail -n +2 "$TRANSCRIPT" | grep -o 'compact_boundary\|after the summary' | paste -sd' ')" \
         "compact_boundary after the summary"
+}
 
+test_refused() {
+    echo "--- a menu or a prompt gets no text ---"
+    local mode
     for mode in summary-moved menu; do
         reset "$mode"; send "not an answer"
         check "$mode: exit 1" "$RC" 1
@@ -146,7 +156,10 @@ test_send() {
     sleep 4
     check "asks: exit 0" "$RC $OUT" "0 Resumed fake."
     check "asks: the permission prompt gets no Enter" "$(count Enter "$HOME/fake-approved")" ""
+}
 
+test_unconfirmed() {
+    echo "--- a message that leaves no trace ---"
     reset drop; send "dropped text"
     check "drop: exit 1" "$RC" 1
     check "drop: says why" "$(has "not in its conversation" "$OUT")" yes
@@ -488,6 +501,8 @@ print(json.dumps([["".join(f"{i:05d} words\n" for i in range(1500)).strip(), Fal
 
 # Two windows and the phone: a window whose idle clock is old must not stop a
 # session that the phone resumed just now.
+# The idle limit is 30 s here (ORCHESTRA_TEST_SUSPEND_SECS), above the 12 s the
+# agent takes to load.
 test_suspend() {
     echo "--- idle suspend ---"
     reset box; start_serve
@@ -496,17 +511,18 @@ test_suspend() {
     "$BIN" resume fake > /dev/null
     local i
     for i in 1 2; do
-        tmux new-session -d -s "tui$i" -x 160 -y 45 "$BIN; sleep 999"
+        tmux new-session -d -s "tui$i" -x 160 -y 45 "ORCHESTRA_TEST_SUSPEND_SECS=30 $BIN; sleep 999"
         sleep 5
     done
     until_true 120 test -s "$LOG" || true
     check "idle: suspended once" "$(count session=fake "$LOG")" 1
     # Slow to load: with a fast agent the old clock does not matter.
     echo "late 12" > "$HOME/fake-mode"
-    sleep 80
+    # Both windows' clocks are now past the limit.
+    sleep 35
     reply "after the suspend" phone-msg-3 > /dev/null
     until_true 60 arrived "after the suspend" || true
-    sleep 20
+    sleep 10
     check "resumed by the phone: told once" "$(count "after the suspend" "$TRANSCRIPT")" 1
     check "resumed by the phone: not suspended again" "$(count session=fake "$LOG")" 1
     until_true 100 suspends 2 || true
@@ -515,6 +531,6 @@ test_suspend() {
     rm "$HOME/.orchestra/config.json"
 }
 
-[ $# -gt 0 ] || set -- send phone images first board notices marks suspend
+[ $# -gt 0 ] || set -- $PARTS
 for part in "$@"; do "test_$part"; done
 echo "delivery: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

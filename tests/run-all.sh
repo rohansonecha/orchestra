@@ -24,12 +24,8 @@ echo "--- tmux isolation ---"
 bash "$SCRIPT_DIR/tmux_isolation.sh"
 echo ""
 
-echo "--- Basic Functionality ---"
-bash "$SCRIPT_DIR/basic.sh"
-echo ""
-
-echo "--- Upgrade Safety ---"
-bash "$SCRIPT_DIR/upgrade.sh"
+echo "--- Sessions and message delivery (about 2 minutes) ---"
+bash "$SCRIPT_DIR/e2e.sh"
 echo ""
 
 echo "--- Typing: cursor and echo ---"
@@ -43,26 +39,6 @@ echo ""
 
 echo "--- Word delete keys (kitty protocol) ---"
 bash "$SCRIPT_DIR/word_delete.sh"
-echo ""
-
-echo "--- orchestra task CLI ---"
-bash "$SCRIPT_DIR/task_cli.sh"
-echo ""
-
-echo "--- Agent environment ---"
-bash "$SCRIPT_DIR/agent_env.sh"
-echo ""
-
-echo "--- Repo and stuck prompts ---"
-bash "$SCRIPT_DIR/repo_and_prompt.sh"
-echo ""
-
-echo "--- Rename a project ---"
-bash "$SCRIPT_DIR/project_rename.sh"
-echo ""
-
-echo "--- Message delivery (about 8 minutes) ---"
-bash "$SCRIPT_DIR/delivery.sh"
 echo ""
 
 echo "--- Sail model sync ---"

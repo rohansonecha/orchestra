@@ -11,10 +11,14 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
+# Two jobs without `needs`: `orchestra task merge` must see both checks from
+# the start of the run.
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: tui
@@ -31,18 +35,24 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
-        run: cargo test --release
+        run: cargo test
       - name: phone page
-        run: node ../tests/pwa_paste.mjs && node ../tests/pwa_images.mjs && node ../tests/pwa_send.mjs
+        run: for t in ../tests/pwa_*.mjs; do node "$t"; done
+
+  sessions:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tui
+      - name: tmux and sqlite3
+        # The runner image has both; install them if it ever does not.
+        run: command -v tmux && command -v sqlite3 || { sudo apt-get update && sudo apt-get install -y tmux sqlite3; }
+      - name: build
+        run: cargo build
+        working-directory: tui
       - name: sessions and message delivery
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y tmux sqlite3
-          bash ../tests/basic.sh
-          bash ../tests/upgrade.sh
-          cargo build
-          bash ../tests/repo_and_prompt.sh
-          bash ../tests/project_rename.sh
-          bash ../tests/delivery.sh
-          bash ../tests/task_cli.sh
-          bash ../tests/agent_env.sh
+        run: bash tests/e2e.sh

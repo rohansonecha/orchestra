@@ -3,7 +3,7 @@
 # Uses a temporary HOME and a private tmux socket; starts no agent.
 set -euo pipefail
 BIN="${BIN:-$(cd "$(dirname "$0")/.." && pwd)/tui/target/debug/orchestra}"
-T=$(mktemp -d); trap 'rm -rf "$T"; orch_test_cleanup' EXIT
+T=$(mktemp -d); trap 'orch_test_cleanup; rm -rf "$T"' EXIT
 source "$(cd "$(dirname "$0")" && pwd)/lib/tmux-isolation.sh"; export HOME="$T"
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 mkdir -p "$T/.orchestra/sessions/orch-1"

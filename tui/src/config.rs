@@ -55,6 +55,10 @@ impl Config {
     }
 
     pub fn suspend_after(&self) -> Option<std::time::Duration> {
+        let test = std::env::var(TEST_SUSPEND_ENV).ok();
+        if let Some(s) = test_suspend_secs(test.as_deref(), crate::tmux::test_mode()) {
+            return Some(std::time::Duration::from_secs(s));
+        }
         match self.suspend_after_minutes {
             Some(0) => None,
             Some(m) => Some(std::time::Duration::from_secs(m * 60)),
@@ -80,6 +84,14 @@ impl Config {
     pub fn kanban_rhs_pct(&self) -> u16 {
         self.kanban_rhs_pct.unwrap_or(42).clamp(20, 75)
     }
+}
+
+/// tests/delivery.sh sets it: the idle limit in seconds, for a test that
+/// cannot wait a minute. Ignored outside test mode.
+const TEST_SUSPEND_ENV: &str = "ORCHESTRA_TEST_SUSPEND_SECS";
+
+fn test_suspend_secs(value: Option<&str>, test_mode: bool) -> Option<u64> {
+    value.filter(|_| test_mode)?.parse().ok().filter(|&s| s > 0)
 }
 
 /// Check a pi model pattern against `pi --list-models` so a typo fails at
@@ -219,6 +231,15 @@ fn parse_list_models(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_idle_limit_only_in_test_mode() {
+        assert_eq!(test_suspend_secs(Some("30"), true), Some(30));
+        assert_eq!(test_suspend_secs(Some("30"), false), None);
+        assert_eq!(test_suspend_secs(Some("0"), true), None);
+        assert_eq!(test_suspend_secs(Some("x"), true), None);
+        assert_eq!(test_suspend_secs(None, true), None);
+    }
 
     #[test]
     fn enabled_model_patterns() {
