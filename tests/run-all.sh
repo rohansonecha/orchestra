@@ -76,6 +76,7 @@ echo ""
 echo "--- Phone page ---"
 node "$SCRIPT_DIR/pwa_paste.mjs"
 node "$SCRIPT_DIR/pwa_images.mjs"
+node "$SCRIPT_DIR/pwa_send.mjs"
 echo ""
 
 echo "--- Rust unit tests ---"

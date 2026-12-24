@@ -33,7 +33,7 @@ jobs:
       - name: test
         run: cargo test --release
       - name: phone page
-        run: node ../tests/pwa_paste.mjs && node ../tests/pwa_images.mjs
+        run: node ../tests/pwa_paste.mjs && node ../tests/pwa_images.mjs && node ../tests/pwa_send.mjs
       - name: sessions and message delivery
         run: |
           sudo apt-get update

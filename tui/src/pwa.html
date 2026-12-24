@@ -867,16 +867,33 @@ function addImages(box, files) {
   }
   drawImages(box);
 }
-// The images of `box` once all are uploaded; failed ones are tried again.
-// Null when one still is not.
-async function uploadedImages(box) {
-  await Promise.all(images[box].map(img => img.uploaded));
-  const all = images[box].filter(img => img.blob);
-  await Promise.all(all.filter(img => !img.id).map(img => uploadImage(box, img)));
+// send-box:start
+// What `box` holds now. Read when Send is pressed, before any wait: all chats
+// share one text box, so later it can hold a text for another agent.
+function takeBox(box) {
+  const value = document.getElementById(box).value;
+  return {
+    value, text: value.trim(), parts: messageParts(value, boxes[box].ranges),
+    picked: [...images[box]],
+  };
+}
+// Those of `picked` not removed meanwhile, once all are uploaded; failed ones
+// are tried again. Null when one still is not uploaded.
+async function uploadedImages(box, picked) {
+  const kept = () => picked.filter(img => img.blob && images[box].includes(img));
+  await Promise.all(picked.map(img => img.uploaded));
+  await Promise.all(kept().filter(img => !img.id).map(img => uploadImage(box, img)));
+  const all = kept();
   if (all.every(img => img.id)) return all;
   toast('Image not uploaded. Your message is kept; press send again.');
   return null;
 }
+// Empty `box` of the sent `msg` and its images; what was added since stays.
+function clearSent(box, msg, sent) {
+  removeImages(box, sent);
+  if (document.getElementById(box).value === msg.value) clearBox(box);
+}
+// send-box:end
 
 const picker = document.getElementById('imagePicker');
 let pickingFor = null;
@@ -943,27 +960,25 @@ const NO_ANSWER = 'No answer from orchestra. Your text is kept; press send again
 
 document.getElementById('ingestForm').onsubmit = async (e) => {
   e.preventDefault();
-  const inp = document.getElementById('ingestInput');
   const btn = document.getElementById('ingestBtn');
-  if (!inp.value.trim() && !images.ingestInput.length) return;
+  const msg = takeBox('ingestInput');
+  if (!msg.text && !msg.picked.length) return;
+  const project = state.project;
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Sending…';
   try {
-    const imgs = await uploadedImages('ingestInput');
+    const imgs = await uploadedImages('ingestInput', msg.picked);
     if (!imgs) return;
-    // Read after the wait: he may have typed on meanwhile.
-    const text = inp.value.trim();
-    const parts = messageParts(inp.value, boxes.ingestInput.ranges);
+    const { text, parts } = msg;
     const ids = imgs.map(img => img.id);
     if (!text && !ids.length) return;
     toast('Classifying…');
-    const r = await postJson('api/lead', { text, parts, images: ids, project: state.project, msg_id: messageId('lead', text, ids) });
+    const r = await postJson('api/lead', { text, parts, images: ids, project, msg_id: messageId('lead', text, ids) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed'); return; }
     delete unsent.lead;
-    clearBox('ingestInput');
-    removeImages('ingestInput', imgs);
+    clearSent('ingestInput', msg, imgs);
     state.phase = ORCHESTRATE.id;
     toast(d.message || 'Sent');
     await fetchBoard();
@@ -979,28 +994,25 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
 document.getElementById('replyForm').onsubmit = async (e) => {
   e.preventDefault();
   if (!state.openId) return;
-  const inp = document.getElementById('replyInput');
   const btn = document.getElementById('replyBtn');
-  if (!inp.value.trim() && !images.replyInput.length) return;
+  const msg = takeBox('replyInput');
+  if (!msg.text && !msg.picked.length) return;
   const to = state.openId;
   const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'Sending…';
   try {
-    const imgs = await uploadedImages('replyInput');
+    const imgs = await uploadedImages('replyInput', msg.picked);
     if (!imgs) return;
-    // Read after the wait: he may have typed on meanwhile.
-    const text = inp.value.trim();
-    const parts = messageParts(inp.value, boxes.replyInput.ranges);
+    const { text, parts } = msg;
     const ids = imgs.map(img => img.id);
     if (!text && !ids.length) return;
     const r = await postJson(`api/tasks/${encodeURIComponent(to)}/reply`, { text, parts, images: ids, msg_id: messageId(to, text, ids) });
     if (r.ok) {
       delete unsent[to];
-      clearBox('replyInput');
-      removeImages('replyInput', imgs);
+      clearSent('replyInput', msg, imgs);
       toast('Sending…');
-      setTimeout(() => loadMessages(state.openId, true), 600);
+      setTimeout(() => { if (state.openId) loadMessages(state.openId, true); }, 600);
     } else {
       const d = await r.json();
       toast(d.error || 'Send failed');
