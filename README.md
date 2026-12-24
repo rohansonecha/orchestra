@@ -98,6 +98,7 @@ Every project has a card in Orchestrate, even before its orchestrator starts. Su
 - Talking to one task is unchanged: click its card and type in the reply box on the right.
 - On the phone page, the composer does the same; its `Task` toggle starts a task directly.
 - A message from the phone stays in the chat, as `Sending…`, until the agent has it. One that did not get through stays there in red as `Not delivered: <reason>`, on the phone and in the board's chat.
+- The image button left of the phone page's text box adds photos (up to 10) to the next message. The page turns them into JPEGs of at most 2000 px; they are stored in `~/.orchestra/uploads` for 30 days, and the message names each file for the agent to read. A model without image input gets only the text.
 - **Resend** sends it again and **Discard** drops it; on the board, ↑ in the reply box takes it back for editing. A reason that says to check the chat first means the agent may have it already.
 
 #### Project orchestrator vs task orchestrator
@@ -370,6 +371,7 @@ orchestra/
 │   ├── config.rs        # ~/.orchestra/config.json
 │   ├── sail.rs          # daily sync of Sail's models into pi's models.json; orchestra models
 │   ├── selection.rs     # drag-to-copy in the TUI: highlight, OSC 52
+│   ├── uploads.rs       # images sent from the phone page
 │   ├── view_state.rs    # ~/.orchestra/view.json: the view, board project, selection, focus and panel tab, restored on start
 │   └── …                # rename, paths, cleanup, serve
 ├── tui/templates/       # task document templates and role notes (built into the binary)

@@ -62,6 +62,7 @@ mod switch;
 mod task;
 mod term_frame;
 mod tmux;
+mod uploads;
 mod view_state;
 mod watch;
 mod worktree;

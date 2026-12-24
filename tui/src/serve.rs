@@ -8,6 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
@@ -24,8 +25,18 @@ use crate::render::ago;
 use crate::session::{self, Session, SessionState};
 use crate::switch;
 use crate::task::{self, Caller, Role};
+use crate::uploads;
 
 const PWA_HTML: &str = include_str!("pwa.html");
+
+/// The largest JSON body taken.
+const MAX_BODY: usize = 2 * 1024 * 1024;
+/// More than this of a refused body is not read.
+const MAX_DRAIN: u64 = 16 * 1024 * 1024;
+const UPLOAD_PATH: &str = "/api/uploads";
+/// The page sends this header with an upload. A browser asks a server first
+/// before it lets another website send it, and orchestra never says yes.
+const PAGE_HEADER: &str = "x-orchestra-page";
 
 const MANIFEST_JSON: &str = r##"{
   "name": "Orchestra",
@@ -60,6 +71,7 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
         eprintln!("outbox: {e}");
     }
     outbox::settle_dead(&db);
+    uploads::forget_old(&crate::paths::uploads_dir(), SystemTime::now());
     for stream in listener.incoming().flatten() {
         std::thread::spawn(move || {
             let _ = handle_conn(stream);
@@ -85,6 +97,7 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     let path = parts[1].split('?').next().unwrap_or(parts[1]);
 
     let mut content_len = 0usize;
+    let mut from_page = false;
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
@@ -92,16 +105,34 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         }
         if let Some((k, v)) = h.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0).min(2 * 1024 * 1024);
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case(PAGE_HEADER) {
+                from_page = true;
             }
         }
+    }
+    let max = if path == UPLOAD_PATH {
+        uploads::MAX_BYTES
+    } else {
+        MAX_BODY
+    };
+    if content_len > max {
+        // Read on, so the browser gets the answer and not a closed connection.
+        let mut refused = reader.by_ref().take(MAX_DRAIN.min(content_len as u64));
+        let _ = std::io::copy(&mut refused, &mut std::io::sink());
+        let (status, ct, payload) = json_err(413, "too large");
+        return write_resp(&mut stream, status, ct, &payload);
     }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader.read_exact(&mut body)?;
     }
 
-    let (status, ct, payload) = route(method, path, &body);
+    let (status, ct, payload) = if path == UPLOAD_PATH {
+        api_upload(&crate::paths::uploads_dir(), method, from_page, &body)
+    } else {
+        route(method, path, &body)
+    };
     write_resp(&mut stream, status, ct, &payload)
 }
 
@@ -114,8 +145,10 @@ fn write_resp(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Content Too Large",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -456,13 +489,58 @@ fn posted_message(v: &Value) -> Message {
     .trimmed()
 }
 
-/// `POST /api/lead {text, parts, project}`: classify the text to a project and send
+/// `message` with the uploaded images named in a posted `{images: [id]}`.
+fn with_images(dir: &Path, message: Message, v: &Value) -> Result<Message, String> {
+    let Some(images) = v.get("images") else {
+        return Ok(message);
+    };
+    let ids: Vec<&str> = images
+        .as_array()
+        .and_then(|ids| ids.iter().map(Value::as_str).collect())
+        .ok_or("malformed images")?;
+    if ids.len() > uploads::MAX_PER_MESSAGE {
+        return Err(format!(
+            "at most {} images in a message",
+            uploads::MAX_PER_MESSAGE
+        ));
+    }
+    let files = ids
+        .iter()
+        .map(|id| uploads::file(dir, id))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("an image is no longer there; remove it and add it again")?;
+    if files.is_empty() {
+        return Ok(message);
+    }
+    Ok(uploads::attach(&message, &files))
+}
+
+/// `POST /api/uploads` with a JPEG as the body: stores it and answers its id,
+/// which the page sends with the message (`images`).
+fn api_upload(dir: &Path, method: &str, from_page: bool, jpeg: &[u8]) -> Response {
+    if method != "POST" {
+        return json_err(404, "not found");
+    }
+    if !from_page {
+        return json_err(403, "not sent by the orchestra page");
+    }
+    uploads::forget_old(dir, SystemTime::now());
+    match uploads::save(dir, jpeg) {
+        Ok(id) => json_ok(json!({ "ok": true, "id": id })),
+        Err(e) => json_err(400, &e),
+    }
+}
+
+/// `POST /api/lead {text, parts, images, project}`: classify the text to a project and send
 /// it to that project's orchestrator, starting it if needed.
 fn api_lead(body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let message = posted_message(&v);
+    let message = match with_images(&crate::paths::uploads_dir(), posted_message(&v), &v) {
+        Ok(message) => message,
+        Err(e) => return json_err(400, &e),
+    };
     if message.is_empty() {
         return json_err(400, "empty text");
     }
@@ -476,12 +554,17 @@ fn api_lead(body: &[u8]) -> Response {
 /// it through the outbox; one that does not is started with it.
 fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     let mut db = Db::open_default();
-    let classified = classify::classify_project(
-        &message.plain(),
-        &db.list_projects(),
-        &classify::repo_hints(&db),
-    );
-    let (project, note) = pick_lead_project(classified, v.get("project").and_then(Value::as_str));
+    let text = uploads::without_images(&message.plain());
+    let classified = if text.is_empty() {
+        Err("no text".to_string())
+    } else {
+        classify::classify_project(&text, &db.list_projects(), &classify::repo_hints(&db))
+    };
+    let (project, mut note) =
+        pick_lead_project(classified, v.get("project").and_then(Value::as_str));
+    if text.is_empty() {
+        note = "no text to classify".into();
+    }
     // Read before the row below: the first request stores its row, then its
     // orchestrator, so a repeat that finds the one also finds the other.
     let orchestrator = lead::session(&db, &project);
@@ -716,13 +799,16 @@ fn deliver_on_thread(id: &str) {
     std::thread::spawn(move || outbox::deliver(&id));
 }
 
-/// `POST /api/tasks/<session id>/reply {text, parts, msg_id}`: answers at once; the
+/// `POST /api/tasks/<session id>/reply {text, parts, images, msg_id}`: answers at once; the
 /// chat shows the message as sending until the agent has it.
 fn api_reply(session_id: &str, body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let message = posted_message(&v);
+    let message = match with_images(&crate::paths::uploads_dir(), posted_message(&v), &v) {
+        Ok(message) => message,
+        Err(e) => return json_err(400, &e),
+    };
     if message.is_empty() {
         return json_err(400, "empty reply");
     }
@@ -864,6 +950,81 @@ mod tests {
             Message::pasted("hi")
         );
         assert!(posted_message(&json!({"text": " "})).is_empty());
+    }
+
+    #[test]
+    fn upload_needs_the_page_and_a_jpeg() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("uploads");
+        let jpeg = [0xFF, 0xD8, 0xFF, 0x00];
+        assert_eq!(api_upload(&dir, "GET", true, &jpeg).0, 404);
+        assert_eq!(api_upload(&dir, "POST", false, &jpeg).0, 403);
+        assert_eq!(api_upload(&dir, "POST", true, b"<svg/>").0, 400);
+        assert!(!dir.exists());
+        let (status, _, body) = api_upload(&dir, "POST", true, &jpeg);
+        assert_eq!(status, 200);
+        let answer: Value = serde_json::from_slice(&body).unwrap();
+        assert!(uploads::file(&dir, answer["id"].as_str().unwrap()).is_some());
+    }
+
+    #[test]
+    fn posted_images_are_attached_by_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let id = uploads::save(dir, &[0xFF, 0xD8, 0xFF]).unwrap();
+        let line = format!("[Attached image: {}/{id}.jpg]", dir.display());
+        let posted = |v: Value| with_images(dir, Message::typed("look"), &v);
+        assert_eq!(
+            posted(json!({"images": [id]})).unwrap(),
+            Message::typed(&format!("look\n{line}"))
+        );
+        let alone = with_images(dir, Message::default(), &json!({"images": [id]})).unwrap();
+        assert!(!alone.is_empty());
+        assert_eq!(alone, Message::typed(&line));
+        for v in [json!({}), json!({"images": []})] {
+            assert_eq!(posted(v).unwrap(), Message::typed("look"));
+        }
+        let gone = "an image is no longer there; remove it and add it again";
+        for (images, error) in [
+            (json!("x"), "malformed images"),
+            (json!([1]), "malformed images"),
+            (json!(vec![&id; 11]), "at most 10 images in a message"),
+            (json!(["../../etc/passwd"]), gone),
+            (json!([uuid::Uuid::new_v4().to_string()]), gone),
+        ] {
+            assert_eq!(posted(json!({ "images": images })).unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn large_bodies_are_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let server = std::thread::spawn(move || handle_conn(stream));
+        let len = uploads::MAX_BYTES + 1;
+        let head = format!(
+            "POST {UPLOAD_PATH} HTTP/1.1\r\nX-Orchestra-Page: 1\r\nContent-Length: {len}\r\n\r\n"
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        client.write_all(&vec![0u8; len]).unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 413"), "{answer}");
+        server.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn page_has_an_image_button_left_of_each_text_box() {
+        let (_, _, body) = route("GET", "/", b"");
+        let page = String::from_utf8_lossy(&body);
+        for id in ["ingestInput", "replyInput"] {
+            let button = page.find(&format!("data-box=\"{id}\"")).unwrap();
+            let text_box = page.find(&format!("<textarea id=\"{id}\"")).unwrap();
+            assert!(button < text_box, "{id}");
+        }
+        assert!(page.contains("accept=\"image/*\" multiple"));
+        assert!(!page.contains("capture="));
     }
 
     #[test]

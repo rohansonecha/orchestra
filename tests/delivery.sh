@@ -4,8 +4,8 @@
 # (tests/lib/fake-claude.py) on a private tmux socket and a temp HOME.
 # Takes about 8 minutes, most of it waiting for the idle suspender.
 #   bash tests/delivery.sh            every part
-#   bash tests/delivery.sh send phone only these (send, phone, first, board,
-#                                     notices, marks, suspend)
+#   bash tests/delivery.sh send phone only these (send, phone, images, first,
+#                                     board, notices, marks, suspend)
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -189,6 +189,33 @@ test_phone() {
     check "same msg_id after a restart: accepted" "$(has '"ok":true' "$(reply "only one copy" phone-msg-2)")" yes
     sleep 5
     check "same msg_id after a restart: one copy" "$(count "only one copy" "$TRANSCRIPT")" 1
+}
+
+test_images() {
+    echo "--- images from the phone ---"
+    reset box; start_serve
+    local url="http://127.0.0.1:$PORT/api/uploads" dir="$HOME/.orchestra/uploads" answer id line
+    printf '\xff\xd8\xff\xe0image' > "$HOME/a.jpg"
+    check "upload without the page's header: refused" \
+        "$(has "not sent by the orchestra page" "$(curl -s -X POST --data-binary @"$HOME/a.jpg" "$url")")" yes
+    check "upload without the page's header: nothing stored" "$(ls "$dir" 2>/dev/null | wc -l)" 0
+    answer="$(curl -s -X POST -H 'X-Orchestra-Page: 1' --data-binary @"$HOME/a.jpg" "$url")"
+    id="$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$answer")"
+    check "upload: stored as sent" "$(cmp "$HOME/a.jpg" "$dir/$id.jpg" 2>&1 && echo same)" same
+    head -c 6000000 /dev/zero > "$HOME/big.jpg"
+    check "upload over 5 MB: 413" \
+        "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Orchestra-Page: 1' --data-binary @"$HOME/big.jpg" "$url")" 413
+
+    line="[Attached image: $dir/$id.jpg]"
+    post "tasks/$ID/reply" "{\"text\":\"see this\",\"images\":[\"$id\"],\"msg_id\":\"image-msg-1\"}" > /dev/null
+    until_true 60 outbox_is "1=1" 0 || true
+    check "text and image: the file is named once" "$(count "$line" "$TRANSCRIPT")" 1
+    post "tasks/$ID/reply" "{\"text\":\"\",\"images\":[\"$id\"],\"msg_id\":\"image-msg-2\"}" > /dev/null
+    until_true 60 outbox_is "1=1" 0 || true
+    check "image only: arrives too" "$(count "$line" "$TRANSCRIPT")" 2
+    check "an id that is a path: refused" \
+        "$(has "no longer there" "$(post "tasks/$ID/reply" '{"text":"x","images":["../../etc/passwd"],"msg_id":"image-msg-3"}')")" yes
+    check "an id that is a path: not sent" "$(count passwd "$TRANSCRIPT")" 0
 }
 
 # The default project's orchestrator and its sessions, removed.
@@ -488,6 +515,6 @@ test_suspend() {
     rm "$HOME/.orchestra/config.json"
 }
 
-[ $# -gt 0 ] || set -- send phone first board notices marks suspend
+[ $# -gt 0 ] || set -- send phone images first board notices marks suspend
 for part in "$@"; do "test_$part"; done
 echo "delivery: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
