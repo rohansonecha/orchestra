@@ -55,6 +55,7 @@ mod rename;
 mod render;
 mod repo;
 mod sail;
+mod sailbox;
 mod selection;
 mod serve;
 mod session;
