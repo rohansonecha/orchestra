@@ -1,0 +1,318 @@
+// store.js — what the page knows: the last state and chat from the server,
+// the connection to it, and the route.
+import { useState, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
+import { get as apiGet, path } from './api.js';
+
+// ---- values ----
+
+const values = {
+  state: null,        // the last GET /state
+  chat: null,         // the last GET /chats/<id> of the open chat
+  chatError: null,    // why the open chat could not be read
+  connected: false,
+  route: null,
+};
+const listeners = new Set();
+
+/** Join `next` to `prev`, keeping every part that did not change, so that
+ *  only what changed is drawn again. Lists of things with an id are matched
+ *  by id. */
+export function reuse(prev, next) {
+  if (prev === next || prev === null || next === null) return next;
+  if (typeof prev !== 'object' || typeof next !== 'object') return next;
+  if (Array.isArray(prev) !== Array.isArray(next)) return next;
+  if (Array.isArray(next)) {
+    let byId = null;
+    let same = prev.length === next.length;
+    const out = next.map((v, i) => {
+      let old = prev[i];
+      if (v && typeof v === 'object' && v.id !== undefined && !(old && old.id === v.id)) {
+        byId = byId || new Map(prev.map(p => [p && p.id, p]));
+        old = byId.get(v.id);
+      }
+      const kept = old === undefined ? v : reuse(old, v);
+      if (kept !== prev[i]) same = false;
+      return kept;
+    });
+    return same ? prev : out;
+  }
+  const keys = Object.keys(next);
+  let same = keys.length === Object.keys(prev).length;
+  const out = {};
+  for (const k of keys) {
+    out[k] = k in prev ? reuse(prev[k], next[k]) : next[k];
+    if (out[k] !== prev[k] || !(k in prev)) same = false;
+  }
+  return same ? prev : out;
+}
+
+function shallowEqual(a, b) {
+  if (Object.is(a, b)) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every(k => Object.is(a[k], b[k]));
+}
+
+export const store = {
+  get: () => values,
+  set(patch) {
+    let changed = false;
+    for (const [k, v] of Object.entries(patch)) {
+      if (!Object.is(values[k], v)) { values[k] = v; changed = true; }
+    }
+    if (changed) [...listeners].forEach(f => f());
+  },
+  subscribe(f) {
+    listeners.add(f);
+    return () => listeners.delete(f);
+  },
+};
+
+/** The selected part of the store; draws again when it changed (compared one
+ *  level deep, so a selector may build a list or an object). */
+export function useStore(selector) {
+  const [, redraw] = useState(0);
+  const ref = useRef({});
+  const value = selector(values);
+  if (!('value' in ref.current) || !shallowEqual(ref.current.value, value)) ref.current.value = value;
+  ref.current.selector = selector;
+  useLayoutEffect(() => {
+    const check = () => {
+      if (!shallowEqual(ref.current.value, ref.current.selector(values))) redraw(n => n + 1);
+    };
+    check(); // it can have changed between drawing and now
+    return store.subscribe(check);
+  }, []);
+  return ref.current.value;
+}
+
+// ---- selectors: each takes the state (GET /state), which may be null ----
+
+export const chatById = (state, id) => (state && state.chats.find(c => c.id === id)) || null;
+export const taskById = (state, id) => (state && state.tasks.find(t => t.id === id)) || null;
+export const projectTasks = (state, project) =>
+  state ? state.tasks.filter(t => t.project === project) : [];
+export const artifactById = (state, id) =>
+  (state && state.artifacts.find(a => a.id === id)) || null;
+export const phaseOf = (state, key) => (state && state.phases.find(p => p.key === key)) || null;
+/** A task in a hidden phase (Done) is finished. */
+export const isDone = (state, task) => { const p = phaseOf(state, task.phase); return !!(p && p.hidden); };
+
+/** What waits for Rohan, one entry per task or chat:
+ *  {id, title, why, href, task, chat, kind: "approve"|"answer"|"stuck"}. */
+export function needsRohan(state) {
+  if (!state) return [];
+  const out = [];
+  const seen = new Set();
+  for (const task of state.tasks) {
+    if (isDone(state, task)) continue;
+    const chats = task.chats.map(id => chatById(state, id)).filter(Boolean);
+    const menu = chats.find(c => c.status === 'waiting');
+    const first = chats[0] || null;
+    const add = (why, kind, chat) => out.push({
+      id: task.id, title: task.title, why, kind, task, chat,
+      href: chat ? `#/chat/${chat.id}` : `#/board/${encodeURIComponent(task.project)}`,
+    });
+    const n = task.needs_rohan;
+    if (n) {
+      add(n.gate === 'merge' ? 'Approve the merge' : n.gate ? `Approve the ${n.doc || n.gate}`
+        : n.doc ? `Read the ${n.doc}` : 'Waiting for you', 'approve', first);
+    } else if (menu) add('Asks a question', 'answer', menu);
+    else if (task.asks && task.asks.length) add(task.asks[0], 'answer', first);
+    else if (task.stuck) add(`Stuck: ${task.stuck}`, 'stuck', first);
+    else continue;
+    chats.forEach(c => seen.add(c.id));
+  }
+  for (const chat of state.chats) {
+    if (chat.status !== 'waiting' || seen.has(chat.id) || chat.task_id) continue;
+    out.push({ id: chat.id, title: chat.title || chat.name, why: 'Asks a question', kind: 'answer',
+      task: null, chat, href: `#/chat/${chat.id}` });
+  }
+  return out;
+}
+
+// ---- routes ----
+
+/** `#/doc/x/plan?a=b` as {name: "doc", args: ["x", "plan"], query: {a: "b"}}. */
+export function parseRoute(hash) {
+  const [p, q = ''] = hash.replace(/^#\/?/, '').split('?');
+  const parts = p.split('/').filter(Boolean).map(s => { try { return decodeURIComponent(s); } catch (e) { return s; } });
+  return { name: parts[0] || 'home', args: parts.slice(1), query: Object.fromEntries(new URLSearchParams(q)), hash: hash || '#/' };
+}
+
+/** Go to a route: "#/board" or "/board". With `replace`, Back skips the present one. */
+export function navigate(route, { replace = false } = {}) {
+  const hash = route.startsWith('#') ? route : '#' + route;
+  if (hash === location.hash) return;
+  if (replace) {
+    history.replaceState(history.state, '', hash);
+    onRoute();
+  } else {
+    location.hash = hash;
+  }
+}
+
+export const useRoute = () => useStore(s => s.route);
+
+/** The chat whose events the page wants: that of the last chat route. */
+let openChat = null;
+
+function onRoute() {
+  const route = parseRoute(location.hash);
+  const patch = { route };
+  if (route.name === 'chat' || route.name === 'terminal') Object.assign(patch, select(route.args[0]));
+  store.set(patch);
+}
+
+// ---- the open chat ----
+
+// Chats seen before, so that going back to one shows it at once.
+const seenChats = new Map();
+const KEPT_CHATS = 12;
+
+function select(id) {
+  if (openChat === id) return {};
+  openChat = id;
+  connect();
+  return { chat: seenChats.get(id) || null, chatError: null };
+}
+
+/** Follow `id` without changing the route (an artifact opened by its link). */
+export function followChat(id) { store.set(select(id)); }
+
+/** Join a chat from the server to what is shown: items that fell out of the
+ *  server's window stay on the page. */
+export function joinChat(prev, next) {
+  if (!prev || prev.chat.id !== next.chat.id) return next;
+  let { items, earlier } = next;
+  const first = items[0];
+  const at = first ? prev.items.findIndex(i => i.id === first.id) : -1;
+  if (at > 0) {
+    items = prev.items.slice(0, at).concat(items);
+    earlier = Math.max(0, earlier - at);
+  }
+  return reuse(prev, { ...next, items, earlier });
+}
+
+function gotChat(chat) {
+  const id = chat.chat.id;
+  const joined = joinChat(seenChats.get(id), chat);
+  seenChats.delete(id);
+  seenChats.set(id, joined);
+  if (seenChats.size > KEPT_CHATS) seenChats.delete(seenChats.keys().next().value);
+  if (id === openChat) store.set({ chat: joined, chatError: null });
+}
+
+/** Load `more` items before the first one shown. */
+export async function loadEarlier(id, more = 200) {
+  const now = seenChats.get(id);
+  const limit = (now ? now.items.length : 150) + more;
+  const older = await apiGet(`${path('chats', id)}?limit=${limit}`);
+  const cur = seenChats.get(id);
+  // The longer list becomes the base; what is shown joins its end.
+  if (cur && cur.items.length) {
+    const at = older.items.findIndex(i => i.id === cur.items[0].id);
+    if (at < 0) { seenChats.delete(id); gotChat(older); return; }
+    const joined = { ...cur, items: older.items.slice(0, at).concat(cur.items), earlier: older.earlier };
+    seenChats.set(id, joined);
+    if (id === openChat) store.set({ chat: joined });
+  } else gotChat(older);
+}
+
+// ---- live events ----
+
+let source = null;
+let sourceUrl = '';
+let lastEvent = 0;
+let retry = null;
+let retryMs = 1000;
+
+function gotState(state) {
+  store.set({ state: reuse(values.state, state) });
+}
+
+function up() {
+  lastEvent = Date.now();
+  retryMs = 1000;
+  store.set({ connected: true });
+}
+
+function connect() {
+  clearTimeout(retry);
+  if (source) source.close();
+  sourceUrl = 'api/v2/events' + (openChat ? `?chat=${encodeURIComponent(openChat)}` : '');
+  const es = new EventSource(sourceUrl);
+  source = es;
+  const on = (name, f) => es.addEventListener(name, e => {
+    if (source !== es) return;
+    up();
+    let data;
+    try { data = JSON.parse(e.data); } catch (err) { return; }
+    f(data);
+  });
+  on('state', gotState);
+  on('chat', d => { if (d && d.chat) gotChat(d); });
+  es.onopen = () => { if (source === es) up(); };
+  es.onerror = () => {
+    if (source !== es) return;
+    // The browser's own retry gives up on an HTTP error and can hang after
+    // sleep, so the page connects again itself, and asks once meanwhile.
+    es.close();
+    source = null;
+    retry = setTimeout(connect, retryMs);
+    retryMs = Math.min(retryMs * 1.7, 10000);
+    refresh();
+  };
+}
+
+/** Ask for the state and the open chat now, without the event stream. */
+export async function refresh() {
+  const id = openChat;
+  const jobs = [apiGet('state').then(s => { gotState(s); return true; })];
+  if (id) {
+    jobs.push(apiGet(path('chats', id)).then(gotChat, e => {
+      if (e.status && id === openChat && !values.chat) store.set({ chatError: e.message });
+    }));
+  }
+  try {
+    await jobs[0];
+    store.set({ connected: true });
+    if (source) lastEvent = Date.now();
+  } catch (e) {
+    store.set({ connected: false });
+  }
+  await Promise.allSettled(jobs);
+}
+
+/** Back from the background or from sleep: the stream can be dead without an
+ *  error, so start a new one. */
+function wake() {
+  if (document.visibilityState === 'hidden') return;
+  if (source && Date.now() - lastEvent < 5000) return;
+  retryMs = 1000;
+  connect();
+  refresh();
+}
+
+/** Called once by main.js. */
+export function start() {
+  window.addEventListener('hashchange', onRoute);
+  document.addEventListener('visibilitychange', wake);
+  window.addEventListener('pageshow', e => { if (e.persisted) wake(); });
+  window.addEventListener('online', wake);
+  onRoute();
+  if (!source && !retry) connect();
+  refresh();
+  // A quiet stream is normal (nothing changed), so ask now and then: a dead
+  // stream shows as a state that this answer changes.
+  setInterval(() => {
+    if (document.visibilityState === 'hidden') return;
+    if (!source) return;
+    if (Date.now() - lastEvent < 25000) return;
+    const before = [values.state, values.chat];
+    refresh().then(() => {
+      if (before[0] !== values.state || before[1] !== values.chat) connect();
+    });
+  }, 10000);
+}
