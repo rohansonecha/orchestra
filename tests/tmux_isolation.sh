@@ -37,17 +37,19 @@ else
     fail "outer session survived"
 fi
 
-# Cleanup ends the processes of this test, and no others.
-sleep 300 & mine=$!
-ORCHESTRA_TMUX_SOCKET="${ORCHESTRA_TMUX_SOCKET}9" sleep 300 & other=$!
-sleep 0.2
-orch_test_kill_env "ORCHESTRA_TMUX_SOCKET=$ORCHESTRA_TMUX_SOCKET"
-if ! kill -0 "$mine" 2>/dev/null && kill -0 "$other" 2>/dev/null; then
-    pass "cleanup ends only this test's processes"
-else
-    fail "cleanup ends only this test's processes"
+# Cleanup ends the processes of this test, and no others. It needs /proc.
+if [ -d /proc/self ]; then
+    sleep 300 & mine=$!
+    ORCHESTRA_TMUX_SOCKET="${ORCHESTRA_TMUX_SOCKET}9" sleep 300 & other=$!
+    sleep 0.2
+    orch_test_kill_env "ORCHESTRA_TMUX_SOCKET=$ORCHESTRA_TMUX_SOCKET"
+    if ! kill -0 "$mine" 2>/dev/null && kill -0 "$other" 2>/dev/null; then
+        pass "cleanup ends only this test's processes"
+    else
+        fail "cleanup ends only this test's processes"
+    fi
+    kill "$other" 2>/dev/null || true
 fi
-kill "$other" 2>/dev/null || true
 
 # Source check. e2e.sh runs neither tmux nor orchestra itself, only the other
 # scripts, each with its own isolation.
