@@ -26,6 +26,7 @@ use crate::session::{self, Session, SessionState};
 use crate::switch;
 use crate::task::{self, Caller, Role};
 use crate::uploads;
+use crate::web::{self, Req, Resp};
 
 const PWA_HTML: &str = include_str!("pwa.html");
 
@@ -91,60 +92,83 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return write_resp(&mut stream, 400, "text/plain", b"Bad Request");
+        return write_resp(&mut stream, &Resp::new(400, "text/plain", "Bad Request"));
     }
-    let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
-
-    let mut content_len = 0usize;
-    let mut from_page = false;
+    let (path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
+    let mut req = Req {
+        method: parts[0].to_string(),
+        path: path.to_string(),
+        query: query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+            .collect(),
+        headers: Default::default(),
+        body: Vec::new(),
+        peer: stream.peer_addr()?.ip(),
+    };
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            } else if k.trim().eq_ignore_ascii_case(PAGE_HEADER) {
-                from_page = true;
-            }
+            req.headers
+                .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    let content_len: usize = req
+        .header("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let refused = web::auth::refuse(&req);
     let max = if path == UPLOAD_PATH {
         uploads::MAX_BYTES
     } else {
         MAX_BODY
     };
-    if content_len > max {
+    if refused.is_some() || content_len > max {
         // Read on, so the browser gets the answer and not a closed connection.
-        let mut refused = reader.by_ref().take(MAX_DRAIN.min(content_len as u64));
-        let _ = std::io::copy(&mut refused, &mut std::io::sink());
-        let (status, ct, payload) = json_err(413, "too large");
-        return write_resp(&mut stream, status, ct, &payload);
+        let mut rest = reader.by_ref().take(MAX_DRAIN.min(content_len as u64));
+        let _ = std::io::copy(&mut rest, &mut std::io::sink());
+        let answer = refused.unwrap_or_else(|| json_err(413, "too large").into());
+        return write_resp(&mut stream, &answer);
     }
-    let mut body = vec![0u8; content_len];
+    req.body = vec![0u8; content_len];
     if content_len > 0 {
-        reader.read_exact(&mut body)?;
+        reader.read_exact(&mut req.body)?;
     }
-
-    let (status, ct, payload) = if path == UPLOAD_PATH {
-        api_upload(&crate::paths::uploads_dir(), method, from_page, &body)
-    } else {
-        route(method, path, &body)
-    };
-    write_resp(&mut stream, status, ct, &payload)
+    if (req.method.as_str(), path) == ("GET", "/api/v2/events") {
+        return web::events::stream(&req, stream);
+    }
+    write_resp(&mut stream, &answer(&req))
 }
 
-fn write_resp(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let reason = match status {
+/// The answer to a request that may be answered.
+fn answer(req: &Req) -> Resp {
+    if let Some(rest) = req.path.strip_prefix("/api/v2/") {
+        return web::route(req, rest);
+    }
+    let name = req.path.trim_start_matches('/');
+    let name = if name.is_empty() { "index.html" } else { name };
+    if let Some(file) = web::file(name).filter(|_| req.method == "GET") {
+        return file;
+    }
+    if req.path == UPLOAD_PATH {
+        let from_page = req.header(PAGE_HEADER).is_some();
+        let dir = crate::paths::uploads_dir();
+        return api_upload(&dir, &req.method, from_page, &req.body).into();
+    }
+    route(&req.method, &req.path, &req.body).into()
+}
+
+fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
+    let reason = match resp.status {
         200 => "OK",
+        302 => "Found",
+        304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
@@ -152,13 +176,28 @@ fn write_resp(
         500 => "Internal Server Error",
         _ => "OK",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        resp.status,
+        resp.content_type,
+        resp.body.len()
     );
+    if !resp.headers.iter().any(|(k, _)| k == "Cache-Control") {
+        head.push_str("Cache-Control: no-store\r\n");
+    }
+    for (k, v) in &resp.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&resp.body)?;
     stream.flush()
+}
+
+impl From<Response> for Resp {
+    fn from((status, content_type, body): Response) -> Self {
+        Resp::new(status, content_type, body)
+    }
 }
 
 fn json_ok(v: Value) -> (u16, &'static str, Vec<u8>) {
@@ -179,7 +218,7 @@ fn json_err(status: u16, msg: &str) -> (u16, &'static str, Vec<u8>) {
 
 fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => (
+        ("GET", "/classic") => (
             200,
             "text/html; charset=utf-8",
             PWA_HTML.as_bytes().to_vec(),
@@ -224,7 +263,7 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
@@ -915,7 +954,7 @@ mod tests {
     #[test]
     fn board_composer_only_tells_an_orchestrator() {
         assert_eq!(route("POST", "/api/ingest", b"{\"prompt\": \"x\"}").0, 404);
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         assert!(!page.contains("taskToggle"));
         assert!(!page.contains("api/ingest"));
@@ -1016,7 +1055,7 @@ mod tests {
 
     #[test]
     fn page_has_an_image_button_left_of_each_text_box() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         for id in ["ingestInput", "replyInput"] {
             let button = page.find(&format!("data-box=\"{id}\"")).unwrap();
@@ -1046,7 +1085,7 @@ mod tests {
 
     #[test]
     fn page_drops_the_id_of_an_edited_message() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         let (_, listener) = page.split_once("el.addEventListener('input'").unwrap();
         let (listener, _) = listener.split_once("});").unwrap();
@@ -1055,7 +1094,7 @@ mod tests {
 
     #[test]
     fn page_shows_undelivered_messages() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         for needle in ["data-outbox", "Not delivered:", "msg_id", "AbortController"] {
             assert!(page.contains(needle), "{needle}");
@@ -1148,7 +1187,7 @@ mod tests {
 
     #[test]
     fn page_opens_task_documents() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         for needle in [
             "fetch(`api/docs/",
@@ -1192,14 +1231,14 @@ mod tests {
             .map(|p| p["id"].as_str().unwrap())
             .collect();
         assert_eq!(hidden, vec!["done"]);
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         assert!(String::from_utf8_lossy(&body).contains("let PHASES = [];"));
     }
 
     #[test]
     fn page_fetches_use_relative_paths() {
         // The page is served behind path prefixes (code-server's /proxy/<port>/).
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         assert!(
             !page.contains("fetch('/") && !page.contains("fetch(`/") && !page.contains("fetch(\"/")
@@ -1223,7 +1262,7 @@ mod tests {
 
     #[test]
     fn phone_page_hides_model_name() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         // Split so the no-model-name grep over user-facing strings stays clean.
         for name in [concat!("Sub", "Q"), concat!("Sn", "ap"), "Haiku"] {
@@ -1234,7 +1273,7 @@ mod tests {
 
     #[test]
     fn serves_pwa_and_manifest() {
-        let (st, ct, body) = route("GET", "/", b"");
+        let (st, ct, body) = route("GET", "/classic", b"");
         assert_eq!(st, 200);
         assert!(ct.contains("text/html"));
         assert!(String::from_utf8_lossy(&body).contains("orchestra"));
@@ -1246,7 +1285,7 @@ mod tests {
 
     #[test]
     fn pwa_keeps_composer_above_ios_keyboard() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains("visualViewport"));
         assert!(html.contains("var(--app-h, 100dvh)"));

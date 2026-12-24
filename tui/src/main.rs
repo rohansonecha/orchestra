@@ -25,6 +25,7 @@ use ratatui::Terminal;
 mod agent_env;
 mod agent_view;
 mod app;
+mod artifact;
 mod bugreport;
 mod classify;
 mod cleanup;
@@ -65,6 +66,7 @@ mod tmux;
 mod uploads;
 mod view_state;
 mod watch;
+mod web;
 mod worktree;
 
 use app::{pane_working, App, InputMode};

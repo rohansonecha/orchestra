@@ -1,0 +1,154 @@
+# The web GUI
+
+`orchestra serve` serves the GUI at `/`, the old phone page at `/classic`, the
+old API at `/api/` and the GUI's API at `/api/v2/`.
+
+## Code
+
+| Path | What |
+|---|---|
+| `tui/src/serve.rs` | the HTTP server and the old API |
+| `tui/src/web/mod.rs` | routes of `/api/v2`, the embedded files |
+| `tui/src/web/auth.rs` | who may use the server |
+| `tui/src/web/state.rs` | `GET state`: projects, tasks, chats |
+| `tui/src/web/chat.rs` | one chat: items, terminal, keys |
+| `tui/src/web/events.rs` | the event stream |
+| `tui/src/web/actions.rs` | everything that changes something |
+| `tui/src/artifact.rs` | artifacts on Sailboxes, `orchestra artifact` |
+| `tui/web/` | the page: Preact + htm modules, no build step |
+
+A file added to `tui/web/` must be added to `FILES` in `web/mod.rs`. With
+`ORCHESTRA_WEB_DIR=<dir>` (test mode only) files are read from disk instead.
+
+## API
+
+All paths below are under `/api/v2`. Bodies and answers are JSON. An error is
+`{"error": "<text for Rohan>"}` with status 4xx or 5xx. Writes need the page's
+own `Origin`. Times are unix seconds. Unknown fields are ignored.
+
+### `GET /state`
+
+```jsonc
+{
+  "user": "rohan@…",
+  "host": "life",
+  "default_model": "claude:opus",       // what "Default" means, a spec
+  "phases": [{"key", "label", "hidden", "gate": "plan"|"merge"|null,   // approval needed to enter
+              "worker": "implementer"|null, "model": "claude:opus"|null}],
+  "projects": [{"name", "repo": "/path"|null, "mode": "loop"|"autopilot",
+                "lead": "<chat id>"|null}],            // default is always there, first
+  "tasks": [{
+    "id", "project", "kind": "feature|bug|review|qq", "title", "phase",
+    "parent_id": null, "mode": "loop"|"autopilot", "model": "<spec>"|null,
+    "status": "working|waiting|ready|starting|stopped",   // over all its sessions
+    "chats": ["<chat id>"],                                // its orchestrator first
+    "needs_rohan": {"doc": "plan", "gate": "plan"|"merge"|null} | null,
+    "asks": ["implementer asks: …"], "stuck": "…"|null,
+    "docs": [{"key", "label", "exists", "status": {"state","waiting_for","round"}|null}],
+    "created_at", "updated_at"
+  }],
+  "chats": [{
+    "id", "name", "title",
+    "role": "lead|orchestrator|implementer|tester|reviewer|session",  // session: in no task
+    "task_id": null, "project": "default"|null,
+    "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
+    "status": "working|waiting|ready|starting|stopped", "switching": "<label>"|null,
+    "last_activity", "cwd",
+    "remote": {"box": "sb_…", "state": "starting|running|sleeping|lost|ended",
+               "cost_usd": 0.12|null} | null            // the agent runs on a Sailbox
+  }],
+  "artifacts": [Artifact]
+}
+```
+
+A model spec is `claude`, `claude:opus`, `codex`, `codex:<model>`, `pi:<provider>/<model>`.
+
+`Artifact`: `{"id", "title", "kind": "page"|"app", "task_id": null, "chat_id",
+"project", "status": "publishing|live|error", "error": null, "version": 1,
+"created_at", "updated_at"}`. Artifacts that ended are not listed.
+
+### `GET /events?chat=<chat id>` (server-sent events)
+
+`event: state` with the `GET /state` body, and with `chat` also `event: chat`
+with the `GET /chats/<id>` body. Each is sent once at the start and then when it
+changed. A comment line every 15 s keeps the connection open.
+
+### Chats
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /chats/<id>?limit=150` | | `Chat`, see below |
+| `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply` |
+| `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
+| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","BTab","Space","BSpace","C-c", …]}` or `{text}` | `{ok}` for questions and the terminal |
+| `GET /chats/<id>/screen` | | `{text: "<pane with ANSI colours>", cols, rows, cursor: [x,y]|null, status}` |
+| `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
+| `POST /chats/<id>/rename` | `{title}` | `{ok}` |
+| `POST /chats/<id>/stop`, `/resume` | | `{ok}` |
+| `DELETE /chats/<id>` | | `{ok, message}`; an orchestrator deletes its task and workers, a lead is forgotten |
+
+```jsonc
+// Chat
+{
+  "chat": { …one of state.chats… },
+  "task": { …its state.tasks entry… } | null,
+  "earlier": 0,                      // items left out before the first
+  "items": [
+    {"id": "<stable>", "type": "user", "text", "at": 0|null},
+    {"id", "type": "assistant", "text", "at"},             // markdown
+    {"id", "type": "tools", "calls": [{"id", "tool": "shell|read|write|edit|other",
+        "title": "cargo test", "input": "<text>", "output": "<text>"|null,   // null: still running
+        "is_error": false}]},
+    {"id", "type": "question", "questions": [{"question", "options": [{"label","description"}]}],
+        "answer": "<text>"|null},
+    {"id", "type": "note", "text"}                          // e.g. conversation compacted
+  ],
+  "live": "text the agent is writing now, not yet in items"|null,
+  "activity": "cargo test · 4 steps"|null,
+  "prompt": {"text", "options": [{"key": "1", "label"}]} | null,   // status waiting: a menu is open
+  "queued": ["text"],                                     // the agent takes these at its next step
+  "outbox": [{"id","kind","text","state":"sending|failed|held","error"}]
+}
+```
+
+`tools` items hold consecutive calls. `input` and `output` are cut at 4000
+characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:
+`POST /api/uploads` (JPEG body, header `X-Orchestra-Page: 1`) answers `{id}`.
+
+### Models
+
+`GET /models` answers `{"groups": [{"backend", "label", "models": [{"spec",
+"label", "note"}]}]}`. `PUT /default-model {model}` sets what new work starts on
+when nothing else is set. `PUT /phases/<key>/model {model|null}`.
+
+### Tasks and projects
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /tasks` | `{project, phase, text, parts, images, title?, model?, mode?, repo?}` | `{ok, task_id, chat_id}`; `phase` null: `plan` |
+| `POST /tasks/<id>/move` | `{phase}` | `{ok, message}` |
+| `POST /tasks/<id>/approve` | `{gate:"plan"|"merge"}` | `{ok}` sends "Approved: go ahead with the plan." or "Approved: merge it." to its orchestrator as Rohan |
+| `POST /tasks/<id>/mode` | `{mode}` | `{ok, message}` |
+| `POST /tasks/<id>/model` | `{model|null}` | `{ok, message}`; for its later sessions |
+| `POST /tasks/<id>/project` | `{project}` | `{ok}` |
+| `DELETE /tasks/<id>` | | `{ok, message}` |
+| `GET /docs/<task id>/<key>` | | as the old `/api/docs/…` |
+| `POST /lead` | `{project, text, parts, images, msg_id}` | `{ok, chat_id, started}` to that project's orchestrator, started if needed; nothing is classified |
+| `POST /projects` | `{name, repo?}` | `{ok, name}` |
+| `PATCH /projects/<name>` | `{name?, repo?, mode?}` | `{ok, name}` |
+| `DELETE /projects/<name>` | | `{ok, message}` |
+
+### Artifacts
+
+| Request | Answer |
+|---|---|
+| `POST /artifacts/<id>/open` | `{url, status}`: the address to put in a frame, with its secret; starts the Sailbox again if Sail ended it |
+| `DELETE /artifacts/<id>` | `{ok}` |
+
+`GET /a/<id>` (not under `/api`) redirects to that address: agents put
+`<GUI address>/a/<id>` in their replies, and the GUI opens such links in its viewer.
+
+### Signing in
+
+Any path without permission answers 401; a page request gets `login.html`.
+`POST /api/v2/login {token}` sets the cookie.
