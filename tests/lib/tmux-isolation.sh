@@ -24,4 +24,11 @@ orch_test_tmux_reset() {
     command tmux -L "$ORCHESTRA_TMUX_SOCKET" kill-server 2>/dev/null || true
     rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$ORCHESTRA_TMUX_SOCKET"
 }
-orch_test_cleanup() { orch_test_tmux_reset; rm -rf "$ORCH_TEST_HOME"; }
+source "$(dirname "${BASH_SOURCE[0]}")/kill-env.sh"
+# Whatever still runs could write to HOME while it is removed, or start the
+# tmux server again.
+orch_test_cleanup() {
+    orch_test_kill_env "ORCHESTRA_TMUX_SOCKET=$ORCHESTRA_TMUX_SOCKET"
+    orch_test_tmux_reset
+    rm -rf "$ORCH_TEST_HOME" || true
+}

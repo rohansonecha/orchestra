@@ -10,18 +10,29 @@ if [ -z "${BIN:-}" ]; then
     BIN="$DIR/../tui/target/debug/orchestra"
 fi
 export BIN
+# Marks every process of this run, for the trap below.
+export ORCH_E2E_RUN="$$"
+source "$DIR/lib/kill-env.sh"
 
 TESTS=(basic upgrade repo_and_prompt project_rename task_cli agent_env)
 for part in $(bash "$DIR/delivery.sh" --list); do TESTS+=("delivery $part"); done
 
 LOGS="$(mktemp -d)"
-trap 'rm -rf "$LOGS"' EXIT
-# Each test cleans up its own tmux server when it is told to end.
-trap 'kill $(jobs -p) 2>/dev/null; wait; exit 130' INT TERM
+mkdir "$LOGS/tmp" # the tests' temp dirs
+trap 'rm -rf "$LOGS" || true' EXIT
+# Each test cleans up when it is told to end; then end what is left.
+interrupted() {
+    trap '' INT TERM
+    kill $(jobs -p) 2>/dev/null || true
+    sleep 1
+    orch_test_kill_env "ORCH_E2E_RUN=$ORCH_E2E_RUN"
+    exit 130
+}
+trap interrupted INT TERM
 
 run() { # run <script> [part]: its output and exit status go to $LOGS
     local log="$LOGS/$*" start=$SECONDS rc=0
-    bash "$DIR/$1.sh" "${@:2}" < /dev/null > "$log" 2>&1 &
+    TMPDIR="$LOGS/tmp" bash "$DIR/$1.sh" "${@:2}" < /dev/null > "$log" 2>&1 &
     trap "kill $! 2>/dev/null; wait $!; exit 143" TERM
     wait $! || rc=$?
     echo "$rc" > "$log.rc"
