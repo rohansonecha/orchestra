@@ -36,6 +36,8 @@ pub struct TaskCard {
     pub subtasks: usize,
     /// The task is on autopilot: its orchestrator passes the approval points.
     pub autopilot: bool,
+    /// The task has a model of its own: `◆` before the card's line.
+    pub own_model: bool,
     /// Documents stuck waiting on a role, e.g. "review.md → reviewer".
     pub stuck: Option<String>,
     /// Sessions stopped at a prompt, e.g. "implementer asks: Trust this folder? /root".
@@ -900,11 +902,16 @@ fn render_column(
                 n => format!(" · {n} sub-tasks"),
             };
             let sub = format!("{proj_part}{} · {}{kids}", card.model, card.age);
-            let lead = if card.autopilot { " ⏵⏵ " } else { "   " };
+            let lead = match (card.autopilot, card.own_model) {
+                (true, true) => " ⏵⏵ ◆ ",
+                (true, false) => " ⏵⏵ ",
+                (false, true) => " ◆ ",
+                (false, false) => "   ",
+            };
             let mut spans = vec![
                 Span::styled(lead, Style::default().fg(accent()).bg(bg)),
                 Span::styled(
-                    fit(&sub, w.saturating_sub(4)),
+                    fit(&sub, w.saturating_sub(lead.chars().count().max(4))),
                     Style::default().fg(grey()).bg(bg),
                 ),
             ];
@@ -2754,6 +2761,7 @@ mod tests {
                             parent: Some("Open tickets".into()),
                             subtasks: 0,
                             autopilot: true,
+                            own_model: false,
                             stuck: None,
                             asks: Vec::new(),
                             note: None,

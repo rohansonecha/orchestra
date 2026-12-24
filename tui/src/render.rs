@@ -554,7 +554,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     title: s.display_title(),
                     status: status_for(s),
                     model: match t.and_then(|r| app.task_models.get(&r.id)) {
-                        Some(m) => format!("◆ {}", m.tag()),
+                        Some(m) => m.tag(),
                         None => s.tag(),
                     },
                     // One entry per role, in phase order: "implementer" or "tester ×2".
@@ -607,6 +607,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         })
                         .unwrap_or(0),
                     autopilot: t.is_some_and(|r| app.autopilot.contains(&r.id)),
+                    own_model: t.is_some_and(|r| app.task_models.contains_key(&r.id)),
                     stuck: t
                         .and_then(|r| app.stuck.get(&r.id))
                         .and_then(|v| crate::docwatch::stuck_text(v)),
@@ -690,6 +691,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         parent: None,
                         subtasks: 0,
                         autopilot: false,
+                        own_model: false,
                         stuck: None,
                         asks: Vec::new(),
                         note: Some(note),
@@ -711,6 +713,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     parent: None,
                     subtasks: 0,
                     autopilot: false,
+                    own_model: false,
                     stuck: None,
                     asks: ask_of(app, s, Role::Orchestrator).into_iter().collect(),
                     note: Some(lead_card_note(need, running, true)),
