@@ -73,7 +73,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("ctrl+o / click Done chip", "show or hide hidden columns (Done)"),
                     ("Orchestrate column", "one project orchestrator per project; enter or click to talk to it"),
                     ("prompt", "classified to a project and sent to its orchestrator, on any tab"),
-                    ("/task [!] [--model M] [phase] <prompt>", "start a task directly; ! = autopilot; --model runs the whole task on M"),
+                    ("/task [!] [--model M] [phase] <prompt>", "start a task directly; ! = autopilot; --model runs the whole task on M (◆ on its card)"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("click claude · opus", "under a column name: pick that column's default agent and model"),
                     ("ctrl+p", "move task to another project"),
@@ -554,7 +554,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     title: s.display_title(),
                     status: status_for(s),
                     model: match t.and_then(|r| app.task_models.get(&r.id)) {
-                        Some(m) => format!("{} (whole task)", m.tag()),
+                        Some(m) => format!("◆ {}", m.tag()),
                         None => s.tag(),
                     },
                     // One entry per role, in phase order: "implementer" or "tester ×2".

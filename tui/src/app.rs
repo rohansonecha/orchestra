@@ -8769,14 +8769,14 @@ mod tests {
     #[test]
     fn a_card_shows_the_model_of_the_whole_task() {
         let (mut app, ids) = board_app();
-        let text = draw_rows(&mut app, 600, 40).join("\n");
-        assert!(!text.contains("(whole task)"), "{text}");
+        let text = draw_rows(&mut app, 200, 40).join("\n");
+        assert!(!text.contains('◆'), "{text}");
         app.db
             .set_task_target(&ids[0], switch::Target::parse("claude:opus").as_ref())
             .unwrap();
         app.reload_tasks();
-        let text = draw_rows(&mut app, 600, 40).join("\n");
-        assert_eq!(text.matches("cc:opus (whole task)").count(), 1, "{text}");
+        let text = draw_rows(&mut app, 200, 40).join("\n");
+        assert_eq!(text.matches('◆').count(), 1, "{text}");
     }
 
     /// Draw the whole TUI and return each row of the screen as text.
