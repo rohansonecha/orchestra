@@ -942,6 +942,55 @@ pub fn rename_notice(old: &str, r: &Renamed) -> Option<(Session, String)> {
     commands::agent_alive(&s.name).then(|| (s.clone_for_read(), renamed_text(old, &r.name)))
 }
 
+/// `dir` as a project's repo is stored: an existing directory, in full.
+pub(crate) fn repo_dir(dir: &Path) -> Result<String, String> {
+    let d = std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !d.is_dir() {
+        return Err(format!("{} is not a directory", d.display()));
+    }
+    Ok(d.to_string_lossy().to_string())
+}
+
+/// Set the directory (from `repo_dir`) `project`'s orchestrator starts in.
+pub(crate) fn set_repo(db: &Db, project: &str, dir: &str) -> Result<(), String> {
+    let res = if db.lead(project).is_some() {
+        db.set_lead_repo(project, dir)
+    } else {
+        // No orchestrator yet: an empty session id names none, and
+        // `ensure` replaces the row when it starts one.
+        db.set_lead(project, "", dir)
+    };
+    res.map_err(|e| format!("lead DB write failed: {e}"))
+}
+
+/// Stop and drop `project`'s orchestrator; the next message starts a new
+/// one. Returns where its files are now, None when it has none.
+pub(crate) fn forget(db: &Db, project: &str) -> Result<Option<PathBuf>, String> {
+    let Some(mut s) = session(db, project) else {
+        return Ok(None);
+    };
+    kill_tmux(&s.name);
+    let moved_to = move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
+    // Keep the repo for the next one.
+    let repo = db.lead(project).map(|r| r.repo).unwrap_or_default();
+    db.set_lead(project, "", &repo)
+        .map_err(|e| format!("lead DB write failed: {e}"))?;
+    Ok(Some(moved_to))
+}
+
+/// Delete project `name` (see `Db::delete_project`) and stop its
+/// orchestrator. Returns how many finished tasks moved to `default`.
+pub(crate) fn delete_project(db: &mut Db, name: &str) -> Result<usize, String> {
+    let lead = session(db, name);
+    let moved = db.delete_project(name)?;
+    if let Some(mut s) = lead {
+        kill_tmux(&s.name);
+        // A project created later with this name must not adopt it.
+        move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
+    }
+    Ok(moved)
+}
+
 /// Only Rohan's shell and project orchestrators manage projects.
 fn may_manage_projects(db: &Db, current: Option<&Session>) -> Result<(), String> {
     match current {
@@ -1081,20 +1130,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Repo { dir, project } => {
             let p = this_project(&db, project, current.as_ref());
-            let dir = std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            if !dir.is_dir() {
-                return Err(format!("{} is not a directory", dir.display()));
-            }
-            let d = dir.to_string_lossy().to_string();
+            let d = repo_dir(&dir)?;
             let running = session(&db, &p);
-            let res = if db.lead(&p).is_some() {
-                db.set_lead_repo(&p, &d)
-            } else {
-                // No orchestrator yet: an empty session id names none, and
-                // `ensure` replaces the row when it starts one.
-                db.set_lead(&p, "", &d)
-            };
-            res.map_err(|e| format!("lead DB write failed: {e}"))?;
+            set_repo(&db, &p, &d)?;
             match running {
                 Some(s) if s.worktree_path != d => println!(
                     "The {p} orchestrator already runs in {}; run orchestra project forget to restart it in {d}.",
@@ -1105,17 +1143,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Create { name, repo } => {
             may_manage_projects(&db, current.as_ref())?;
-            let repo = match repo {
-                Some(dir) => {
-                    let d = std::fs::canonicalize(&dir)
-                        .map_err(|e| format!("{}: {e}", dir.display()))?;
-                    if !d.is_dir() {
-                        return Err(format!("{} is not a directory", d.display()));
-                    }
-                    Some(d.to_string_lossy().to_string())
-                }
-                None => None,
-            };
+            let repo = repo.as_deref().map(repo_dir).transpose()?;
             create_project(&db, &name, repo.as_deref())?;
             match repo {
                 Some(d) => println!("Created project {name} with repo {d}"),
@@ -1132,13 +1160,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             {
                 return Err("ask another project's orchestrator, or run it from a shell".into());
             }
-            let lead = session(&db, &name);
-            let moved = db.delete_project(&name)?;
-            if let Some(mut s) = lead {
-                kill_tmux(&s.name);
-                // A project created later with this name must not adopt it.
-                move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
-            }
+            let moved = delete_project(&mut db, &name)?;
             println!("Deleted project {name}; moved {moved} finished task(s) to default");
         }
         Cmd::Rename { old, new, merge } => {
@@ -1165,21 +1187,16 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
         Cmd::Forget { project } => {
             let p = this_project(&db, project, current.as_ref());
-            let Some(mut s) = session(&db, &p) else {
-                println!("The {p} project has no orchestrator.");
-                return Ok(());
-            };
-            if current.as_ref().is_some_and(|c| c.id == s.id) {
+            let own = |s: Session| current.as_ref().is_some_and(|c| c.id == s.id);
+            if session(&db, &p).is_some_and(own) {
                 return Err(
                     "an orchestrator cannot forget itself; Rohan runs this in his own shell".into(),
                 );
             }
-            kill_tmux(&s.name);
-            let moved_to = move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
-            // Keep the repo for the next one.
-            let repo = db.lead(&p).map(|r| r.repo).unwrap_or_default();
-            db.set_lead(&p, "", &repo)
-                .map_err(|e| format!("lead DB write failed: {e}"))?;
+            let Some(moved_to) = forget(&db, &p)? else {
+                println!("The {p} project has no orchestrator.");
+                return Ok(());
+            };
             println!("Stopped and dropped the {p} orchestrator; its files are in {}. The next message starts a new one.", moved_to.display());
         }
     }

@@ -34,6 +34,7 @@ mod commands;
 mod config;
 mod coverage;
 mod db;
+mod delete;
 mod docs;
 mod docwatch;
 mod health;

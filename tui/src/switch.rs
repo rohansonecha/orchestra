@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use crate::config::{self, Config};
 use crate::history::{self, Msg, Reader};
 use crate::paths;
-use crate::session::{Backend, Origin, Segment, Session};
+use crate::session::{self, Backend, Origin, Segment, Session};
 
 /// What the user asked to switch to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -407,6 +407,23 @@ pub fn branch_from_path(
             Ok(n)
         }
     }
+}
+
+/// Give `switched` the name and title its session has now (`now`): it may
+/// have been renamed during the switch.
+pub fn keep_name(switched: &mut Session, now: &Session) {
+    switched.name = now.name.clone();
+    switched.title = now.title.clone();
+}
+
+/// Restart a switched session on its new agent, and save it.
+pub fn restart(sess: &mut Session) -> Result<(), String> {
+    session::kill_tmux(&sess.name);
+    let _ = std::fs::remove_file(session::ready_marker(&sess.name));
+    sess.state = session::SessionState::Initializing;
+    let started = session::spawn(sess).map_err(|e| e.to_string());
+    session::save_session(sess);
+    started
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
