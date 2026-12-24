@@ -121,6 +121,28 @@
     font-weight: 600; font-size: 14px; padding: 9px 15px; cursor: pointer; flex-shrink: 0;
   }
   .send-btn:disabled { opacity: 0.45; }
+  .img-btn {
+    border: none; background: transparent; color: var(--muted); flex-shrink: 0;
+    width: 36px; height: 40px; margin-left: -6px; padding: 0; cursor: pointer;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .attached {
+    display: flex; gap: 10px; overflow-x: auto; flex-shrink: 0;
+    padding: 10px 12px 2px; background: var(--surface); border-top: 1px solid var(--border);
+  }
+  .attached:empty { display: none; }
+  .attached:not(:empty) + .composer { border-top: none; }
+  .thumb {
+    position: relative; flex-shrink: 0; width: 64px; height: 64px;
+    border: 1px solid var(--border); border-radius: 10px; background: var(--surface2);
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 9px; display: block; }
+  .thumb.busy img { opacity: 0.45; }
+  .thumb.failed { border: 2px solid var(--red); }
+  .thumb button {
+    position: absolute; top: -6px; right: -6px; width: 26px; height: 26px; padding: 0;
+    border: none; border-radius: 50%; background: var(--text); color: var(--bg); font-size: 13px; cursor: pointer;
+  }
   .toast {
     position: fixed; left: 50%;
     top: calc(var(--app-top, 0px) + var(--app-h, 100dvh) - 68px - env(safe-area-inset-bottom));
@@ -228,7 +250,11 @@
   </header>
   <div class="phase-tabs" id="phaseTabs"></div>
   <main id="cardList"></main>
+  <div class="attached" id="ingestImages"></div>
   <form class="composer" id="ingestForm">
+    <button class="img-btn" type="button" data-box="ingestInput" aria-label="Add images">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg>
+    </button>
     <textarea id="ingestInput" rows="1" placeholder="Tell an orchestrator…"></textarea>
     <button class="send-btn" type="submit" id="ingestBtn">Send</button>
   </form>
@@ -248,7 +274,11 @@
     <div class="doc-chips" id="detailDocs"></div>
   </div>
   <div class="chat-scroll" id="chatScroll"></div>
+  <div class="attached" id="replyImages"></div>
   <form class="composer" id="replyForm">
+    <button class="img-btn" type="button" data-box="replyInput" aria-label="Add images">
+      <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg>
+    </button>
     <textarea id="replyInput" rows="1" placeholder="Reply to assistant…"></textarea>
     <button class="send-btn" type="submit" id="replyBtn">Send</button>
   </form>
@@ -265,6 +295,7 @@
   <div class="doc-body msg-asst" id="docBody"></div>
 </div>
 
+<input type="file" id="imagePicker" accept="image/*" multiple hidden>
 <div class="toast" id="toast"></div>
 
 <script>
@@ -309,6 +340,7 @@ function linkDocs(html) {
   return html.replace(DOC_PATH, (m, task, key) =>
     `<a href="#" class="doc-link" data-task="${task}" data-doc="${key}">${m}</a>`);
 }
+const userHtml = text => labelImages(linkDocs(esc(text)));
 
 function renderMd(md) {
   const lines = String(md || '').split('\n');
@@ -529,13 +561,13 @@ function outboxHtml(rows) {
   const pinned = (state, label) => {
     const of = rows.filter(m => m.state === state);
     return of.length ? `<div class="queued-label">${label}</div>` +
-      of.map(m => `<div class="msg-user queued">${linkDocs(esc(m.text))}</div>`).join('') : '';
+      of.map(m => `<div class="msg-user queued">${userHtml(m.text)}</div>`).join('') : '';
   };
   const button = (m, act, label) =>
     `<button type="button" class="mini-btn" data-outbox="${esc(m.id)}" data-act="${act}">${label}</button>`;
   return pinned('held', 'Waiting for this agent to take it') +
     rows.filter(m => m.state === 'failed').map(m =>
-      `<div class="msg-user failed">${linkDocs(esc(m.text))}</div>` +
+      `<div class="msg-user failed">${userHtml(m.text)}</div>` +
       `<div class="not-delivered">Not delivered: ${esc(m.error)}</div>` +
       `<div class="outbox-actions">${button(m, 'resend', 'Resend')}${button(m, 'discard', 'Discard')}</div>`
     ).join('') +
@@ -581,7 +613,7 @@ async function loadMessages(id, scrollToBottom) {
   const msgs = d.messages || [];
   let html = msgs.filter(m => m.role !== 'queued').map(m =>
     m.role === 'user'
-      ? `<div class="msg-user">${linkDocs(esc(m.text))}</div>`
+      ? `<div class="msg-user">${userHtml(m.text)}</div>`
       : `<div class="msg-asst">${renderMd(m.text)}</div>`
   ).join('');
   if (d.status === 'working' || d.status === 'starting') {
@@ -594,7 +626,7 @@ async function loadMessages(id, scrollToBottom) {
   const queued = msgs.filter(m => m.role === 'queued');
   if (queued.length) {
     html += `<div class="queued-label">Queued · taken in at the agent's next step</div>` +
-      queued.map(m => `<div class="msg-user queued">${linkDocs(esc(m.text))}</div>`).join('');
+      queued.map(m => `<div class="msg-user queued">${userHtml(m.text)}</div>`).join('');
   }
   html += outboxHtml(d.outbox || []);
   const changed = setHtml(sc, html || '<div class="empty">No messages yet.</div>');
@@ -713,6 +745,17 @@ function messageParts(text, ranges) {
   return parts;
 }
 // paste-ranges:end
+// images:start
+// `w` x `h` scaled down so that neither side is longer than `max`.
+function fitWithin(w, h, max) {
+  const k = Math.min(1, max / Math.max(w, h));
+  return [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
+}
+// The lines that name attached images, in escaped text, as a short label.
+function labelImages(html) {
+  return html.replace(/\[Attached image: [^\]\n]*\/\.orchestra\/uploads\/[\w-]+\.jpg\]/g, '🖼 image');
+}
+// images:end
 
 // What each text box holds and which ranges of it were pasted.
 const boxes = {};
@@ -748,6 +791,108 @@ function clearBox(id) {
   });
 });
 
+// Images for the next message of each text box: {blob, thumb, id, failed, uploaded}.
+// `id` is set once the server has it; `uploaded` settles when the first try ended.
+const MAX_IMAGES = 10;
+const images = { ingestInput: [], replyInput: [] };
+const IMAGE_ROWS = { ingestInput: 'ingestImages', replyInput: 'replyImages' };
+
+function drawImages(box) {
+  const row = document.getElementById(IMAGE_ROWS[box]);
+  setHtml(row, images[box].map((img, i) =>
+    `<div class="thumb ${img.failed ? 'failed' : img.id ? '' : 'busy'}">` +
+    (img.thumb ? `<img src="${img.thumb}" alt="">` : '') +
+    `<button type="button" data-remove="${i}" aria-label="Remove image">✕</button></div>`
+  ).join(''));
+}
+function removeImages(box, gone) {
+  images[box] = images[box].filter(img => !gone.includes(img));
+  gone.forEach(img => { if (img.thumb) URL.revokeObjectURL(img.thumb); });
+  drawImages(box);
+}
+// A picked file as a JPEG of at most 2000 px a side. Phones store HEIC, which
+// agents cannot read, and photos carry the place they were taken.
+async function toJpeg(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const canvas = document.createElement('canvas');
+    [canvas.width, canvas.height] = fitWithin(img.naturalWidth, img.naturalHeight, 2000);
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#fff'; // JPEG has no transparency
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise(done => canvas.toBlob(done, 'image/jpeg', 0.9));
+    canvas.width = canvas.height = 0; // Safari frees the memory
+    if (!blob) throw new Error('no JPEG');
+    return blob;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+async function uploadImage(box, img) {
+  img.failed = false;
+  drawImages(box);
+  try {
+    const r = await post('api/uploads', img.blob, { 'Content-Type': 'image/jpeg', 'X-Orchestra-Page': '1' }, 60000);
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error);
+    img.id = d.id;
+  } catch (e) {
+    img.failed = true;
+  }
+  drawImages(box);
+}
+// One at a time: decoded photos need a lot of memory.
+let lastDecode = Promise.resolve();
+function addImages(box, files) {
+  const room = MAX_IMAGES - images[box].length;
+  if (files.length > room) toast(`At most ${MAX_IMAGES} images in a message`);
+  for (const file of files.slice(0, room)) {
+    const img = {};
+    images[box].push(img);
+    const decoded = lastDecode.then(() => toJpeg(file));
+    lastDecode = decoded.catch(() => {});
+    img.uploaded = decoded.then(blob => {
+      if (!images[box].includes(img)) return; // removed meanwhile
+      img.blob = blob;
+      img.thumb = URL.createObjectURL(blob);
+      return uploadImage(box, img);
+    }, () => {
+      removeImages(box, [img]);
+      toast('This phone cannot read that image. Choose a JPEG or PNG.');
+    });
+  }
+  drawImages(box);
+}
+// The images of `box` once all are uploaded; failed ones are tried again.
+// Null when one still is not.
+async function uploadedImages(box) {
+  await Promise.all(images[box].map(img => img.uploaded));
+  const all = images[box].filter(img => img.blob);
+  await Promise.all(all.filter(img => !img.id).map(img => uploadImage(box, img)));
+  if (all.every(img => img.id)) return all;
+  toast('Image not uploaded. Your message is kept; press send again.');
+  return null;
+}
+
+const picker = document.getElementById('imagePicker');
+let pickingFor = null;
+document.querySelectorAll('.img-btn').forEach(b => b.onclick = () => {
+  pickingFor = b.dataset.box;
+  picker.value = ''; // the same photo can be picked again
+  picker.click();
+});
+picker.onchange = () => addImages(pickingFor, [...picker.files]);
+Object.entries(IMAGE_ROWS).forEach(([box, row]) => {
+  document.getElementById(row).addEventListener('click', e => {
+    const b = e.target.closest('[data-remove]');
+    if (b) removeImages(box, [images[box][Number(b.dataset.remove)]]);
+  });
+});
+
 // Resend and Discard on messages that were not delivered.
 document.getElementById('chatScroll').addEventListener('click', async e => {
   const b = e.target.closest && e.target.closest('[data-outbox]');
@@ -766,15 +911,12 @@ document.getElementById('chatScroll').addEventListener('click', async e => {
   }
 });
 
-// POST `body` as JSON; gives up after 15 s, so a lost connection shows.
-async function postJson(url, body) {
+// POST `body`; gives up after `ms`, so a lost connection shows.
+async function post(url, body, headers, ms) {
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), 15000);
+  const timer = setTimeout(() => ctl.abort(), ms);
   try {
-    const r = await fetch(url, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify(body), signal: ctl.signal
-    });
+    const r = await fetch(url, { method: 'POST', headers, body, signal: ctl.signal });
     // Read the body under the same limit; callers read it as from `fetch`.
     const text = await r.text();
     return { ok: r.ok, status: r.status, json: async () => JSON.parse(text) };
@@ -782,16 +924,19 @@ async function postJson(url, body) {
     clearTimeout(timer);
   }
 }
+const postJson = (url, body) =>
+  post(url, JSON.stringify(body), { 'Content-Type': 'application/json' }, 15000);
 
-// Each message has an id, so orchestra takes it once. A text sent again to
-// the same place after a failed request keeps its id; a sent one drops it.
+// Each message has an id, so orchestra takes it once. A text sent again with
+// the same images to the same place after a failed request keeps its id; a
+// sent one drops it.
 const unsent = {};
-function messageId(where, text) {
+function messageId(where, text, ids) {
   const u = unsent[where];
-  if (u && u.text === text) return u.id;
+  if (u && u.text === text && u.images === ids.join()) return u.id;
   const id = window.crypto && crypto.randomUUID ? crypto.randomUUID()
     : Date.now() + '-' + Math.random().toString(36).slice(2, 12);
-  unsent[where] = { text, id };
+  unsent[where] = { text, images: ids.join(), id };
   return id;
 }
 const NO_ANSWER = 'No answer from orchestra. Your text is kept; press send again.';
@@ -800,19 +945,25 @@ document.getElementById('ingestForm').onsubmit = async (e) => {
   e.preventDefault();
   const inp = document.getElementById('ingestInput');
   const btn = document.getElementById('ingestBtn');
-  const text = inp.value.trim();
-  if (!text) return;
+  if (!inp.value.trim() && !images.ingestInput.length) return;
   const label = btn.textContent;
-  const parts = messageParts(inp.value, boxes.ingestInput.ranges);
   btn.disabled = true;
   btn.textContent = 'Sending…';
-  toast('Classifying…');
   try {
-    const r = await postJson('api/lead', { text, parts, project: state.project, msg_id: messageId('lead', text) });
+    const imgs = await uploadedImages('ingestInput');
+    if (!imgs) return;
+    // Read after the wait: he may have typed on meanwhile.
+    const text = inp.value.trim();
+    const parts = messageParts(inp.value, boxes.ingestInput.ranges);
+    const ids = imgs.map(img => img.id);
+    if (!text && !ids.length) return;
+    toast('Classifying…');
+    const r = await postJson('api/lead', { text, parts, images: ids, project: state.project, msg_id: messageId('lead', text, ids) });
     const d = await r.json();
     if (!r.ok) { toast(d.error || 'Failed'); return; }
     delete unsent.lead;
     clearBox('ingestInput');
+    removeImages('ingestInput', imgs);
     state.phase = ORCHESTRATE.id;
     toast(d.message || 'Sent');
     await fetchBoard();
@@ -830,18 +981,24 @@ document.getElementById('replyForm').onsubmit = async (e) => {
   if (!state.openId) return;
   const inp = document.getElementById('replyInput');
   const btn = document.getElementById('replyBtn');
-  const text = inp.value.trim();
-  if (!text) return;
+  if (!inp.value.trim() && !images.replyInput.length) return;
   const to = state.openId;
   const label = btn.textContent;
-  const parts = messageParts(inp.value, boxes.replyInput.ranges);
   btn.disabled = true;
   btn.textContent = 'Sending…';
   try {
-    const r = await postJson(`api/tasks/${encodeURIComponent(to)}/reply`, { text, parts, msg_id: messageId(to, text) });
+    const imgs = await uploadedImages('replyInput');
+    if (!imgs) return;
+    // Read after the wait: he may have typed on meanwhile.
+    const text = inp.value.trim();
+    const parts = messageParts(inp.value, boxes.replyInput.ranges);
+    const ids = imgs.map(img => img.id);
+    if (!text && !ids.length) return;
+    const r = await postJson(`api/tasks/${encodeURIComponent(to)}/reply`, { text, parts, images: ids, msg_id: messageId(to, text, ids) });
     if (r.ok) {
       delete unsent[to];
       clearBox('replyInput');
+      removeImages('replyInput', imgs);
       toast('Sending…');
       setTimeout(() => loadMessages(state.openId, true), 600);
     } else {

@@ -369,10 +369,11 @@ pub fn move_task_said(
 
 /// Whether two texts say the same, ignoring case, spacing, the kind of
 /// quotes, and quotes, `.` and `!` around the whole text. A part of a message
-/// is not the same: "merge" is in "do not merge yet".
+/// is not the same: "merge" is in "do not merge yet". Images attached to a
+/// message do not count.
 fn same_words(a: &str, b: &str) -> bool {
     let norm = |s: &str| {
-        let s = s
+        let s = crate::uploads::without_images(s)
             .replace(['\u{201c}', '\u{201d}'], "\"")
             .replace(['\u{2018}', '\u{2019}'], "'")
             .to_lowercase();
@@ -1685,6 +1686,16 @@ mod tests {
         assert!(!same_words("do not merge yet", "merge"));
         assert!(!same_words("", ""));
         assert!(!same_words("...", "!"));
+    }
+
+    #[test]
+    fn same_words_ignores_attached_images() {
+        let image = "[Attached image: /root/.orchestra/uploads/a.jpg]";
+        let with_image = format!("approve\n{image}");
+        assert!(same_words(&with_image, "approve"));
+        assert!(same_words("approve", &with_image));
+        assert!(same_words(&with_image, &with_image));
+        assert!(!same_words(image, image));
     }
 
     #[test]
