@@ -13,7 +13,7 @@ use crate::paths;
 use crate::phases::Phases;
 use crate::repo;
 use crate::session::{self, Session};
-use crate::switch;
+use crate::switch::{self, Target};
 use crate::worktree;
 
 /// Everything needed to start one task.
@@ -39,6 +39,8 @@ pub struct Request {
     pub mode: Option<crate::db::Mode>,
     /// Rohan's words that asked for `mode` (recorded with it).
     pub said: Option<String>,
+    /// The whole task's model; None = each phase's.
+    pub model: Option<Target>,
 }
 
 /// Footer appended to a spawned task's prompt so the new agent knows where
@@ -209,12 +211,12 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         return Err("empty prompt".into());
     }
     let config = Config::load();
-    let target = db
-        .phase_target(&req.phase)
-        .unwrap_or_else(|| switch::Target {
-            backend: config.default_backend,
-            model: config.model_for(config.default_backend),
-        });
+    let target = switch::start_target(
+        None,
+        req.model.as_ref(),
+        db.phase_target(&req.phase).as_ref(),
+        &config,
+    );
     let name = session::generate_name(prompt);
     let mut sess = Session::new(
         name.clone(),
@@ -273,6 +275,12 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
             .filter(|s| !s.is_empty())
             .unwrap_or(flag);
         if let Err(e) = db.set_task_mode(&rec.id, mode, said) {
+            let _ = db.delete_task(&rec.id);
+            return Err(format!("task DB write failed: {e}"));
+        }
+    }
+    if req.model.is_some() {
+        if let Err(e) = db.set_task_target(&rec.id, req.model.as_ref()) {
             let _ = db.delete_task(&rec.id);
             return Err(format!("task DB write failed: {e}"));
         }
@@ -344,6 +352,9 @@ Start a Kanban task from the current orchestra session (or --from).
   --autopilot         the orchestrator passes the approval points itself
   --loop              the orchestrator waits for Rohan at the approval points
                       (default for both: the project's mode; orchestra task mode)
+  --model <target>    run the whole task on this model, its workers too:
+                      claude:opus, pi:<provider>/<model> (default: each
+                      phase's model; pi --list-models)
   --said <text>       Rohan's words that asked for the mode (recorded with
                       --autopilot or --loop)
   --from <session>    origin session name or id (default: this tmux session)";
@@ -362,6 +373,8 @@ pub struct CliArgs {
     pub autopilot: bool,
     pub r#loop: bool,
     pub said: Option<String>,
+    /// The whole task's model, as typed.
+    pub model: Option<String>,
     pub prompt: String,
 }
 
@@ -411,6 +424,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
             "--title" => a.title = Some(val("--title")?),
             "--from" => a.from = Some(val("--from")?),
             "--said" => a.said = Some(val("--said")?),
+            "--model" => a.model = Some(val("--model")?),
             "-h" | "--help" => return Err(USAGE.into()),
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => words.push(s.to_string()),
@@ -436,6 +450,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut db = Db::open_default();
     let phases = db.phases();
     let a = parse_cli(args, &phases)?;
+    let model = a.model.as_deref().map(switch::resolve_target).transpose()?;
     let origin = match &a.from {
         Some(k) => Some(find_session(k).ok_or_else(|| format!("no orchestra session named {k}"))?),
         None => current_session(),
@@ -525,6 +540,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             title,
             mode: a.mode(),
             said: a.said.clone(),
+            model,
         },
     )?;
     let mode = db
@@ -537,7 +553,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         sess.name,
         phases.label(&phase),
         mode.label(),
-        sess.backend.as_str(),
+        Target {
+            backend: sess.backend,
+            model: sess.model.clone(),
+        }
+        .label(),
         sess.branch
             .as_deref()
             .map(|b| format!(" · branch {b}"))
@@ -650,6 +670,19 @@ mod tests {
     }
 
     #[test]
+    fn parses_model() {
+        let seed = Phases::seed();
+        let a = parse_cli(&s(&["--model", "pi:sail/x", "fix", "it"]), &seed).unwrap();
+        assert_eq!(a.model.as_deref(), Some("pi:sail/x"));
+        assert_eq!(a.prompt, "fix it");
+        assert_eq!(parse_cli(&s(&["x"]), &seed).unwrap().model, None);
+        assert_eq!(
+            parse_cli(&s(&["x", "--model"]), &seed).unwrap_err(),
+            "--model needs a value"
+        );
+    }
+
+    #[test]
     fn parses_no_repo() {
         let seed = Phases::seed();
         assert!(parse_cli(&s(&["--no-repo", "x"]), &seed).unwrap().no_repo);
@@ -712,6 +745,7 @@ mod tests {
                 title: Some("t".into()),
                 mode: None,
                 said: None,
+                model: None,
             },
         )
         .unwrap_err();

@@ -16,7 +16,7 @@ use crate::phases::Phases;
 use crate::repo;
 use crate::session::{self, Session};
 use crate::spawn;
-use crate::switch::Target;
+use crate::switch::{self, Target};
 
 /// The part a session plays in a Kanban task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -523,6 +523,65 @@ pub fn set_mode(
     Ok((format!("This task is now {}.", mode.label()), notice))
 }
 
+/// Rohan, the task's orchestrator and a project orchestrator may set the
+/// task's model.
+fn may_set_model(caller: &Caller, task_id: &str) -> Result<(), String> {
+    match caller {
+        Caller::Human(_) | Caller::Lead(_) | Caller::Member(Role::Orchestrator) => Ok(()),
+        other => may_drive(other, task_id),
+    }
+}
+
+/// Set the model sessions of the task start on from now on (None: each
+/// phase's model). Sessions already started keep theirs; the text to print
+/// names them.
+fn set_model(
+    db: &Db,
+    task_id: &str,
+    target: Option<Target>,
+    who: &Caller,
+) -> Result<String, String> {
+    may_set_model(who, task_id)?;
+    db.set_task_target(task_id, target.as_ref())
+        .map_err(|e| format!("task DB write failed: {e}"))?;
+    let Some(target) = target else {
+        return Ok(
+            "Sessions of this task started from now on use their phase's model.".to_string(),
+        );
+    };
+    let mut out = format!(
+        "Sessions of this task started from now on use {}.",
+        target.label()
+    );
+    if let Some(line) = keep_line(db, task_id, &target) {
+        out.push_str(&format!("\n{line}"));
+    }
+    Ok(out)
+}
+
+/// The sessions of the task that run on another model than `target`, as one
+/// line to print; None when there are none.
+fn keep_line(db: &Db, task_id: &str, target: &Target) -> Option<String> {
+    let keep: Vec<String> = db
+        .members_of(task_id)
+        .iter()
+        .filter_map(|m| {
+            let s = spawn::find_session(&m.session_id)?;
+            let has = Target {
+                backend: s.backend,
+                model: s.model.clone(),
+            };
+            (has != *target).then(|| format!("{} {} ({})", m.role.as_str(), s.name, has.label()))
+        })
+        .collect();
+    (!keep.is_empty()).then(|| {
+        format!(
+            "These keep their model: {}. A worker keeps it when it gets another brief; start a new one with --parallel, or change a session with /switch on the board.",
+            keep.join(", ")
+        )
+    })
+}
+
 /// After a plan approval: when Rohan has approved several plans in a row
 /// in `project` as they were, suggest making autopilot its default.
 pub fn autopilot_suggestion(db: &Db, project: &str) -> Option<String> {
@@ -670,7 +729,7 @@ pub fn start_worker(
     task_id: &str,
     role: Role,
     brief: &Path,
-    model: Option<&str>,
+    model: Option<&Target>,
     parallel: bool,
     no_repo: bool,
 ) -> Result<Started, String> {
@@ -747,27 +806,18 @@ fn new_worker(
     task_id: &str,
     role: Role,
     brief: &Path,
-    model: Option<&str>,
+    model: Option<&Target>,
     orch: &Session,
     no_repo: bool,
 ) -> Result<Session, String> {
     let dir = worker_dir(orch, no_repo)?;
-    let target = match model {
-        Some(m) => Target::parse(m).ok_or_else(|| {
-            format!("unknown model {m}; use forms like claude:opus or pi:<provider>/<model>")
-        })?,
-        None => db
-            .phases()
-            .for_worker(role)
-            .and_then(|p| p.model.clone())
-            .unwrap_or_else(|| {
-                let config = Config::load();
-                Target {
-                    backend: config.default_backend,
-                    model: config.model_for(config.default_backend),
-                }
-            }),
-    };
+    let phases = db.phases();
+    let target = switch::start_target(
+        model,
+        db.task_target(task_id).as_ref(),
+        phases.for_worker(role).and_then(|p| p.model.as_ref()),
+        &Config::load(),
+    );
     let title = orch.display_title();
     let name = session::generate_name(&format!("{} {title}", role.as_str()));
     let prompt = worker_prompt(role, &title, task_id, brief);
@@ -851,6 +901,12 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
             "Mode: autopilot (pass the approval points yourself and tell Rohan) · {}\n",
             mode.said
         )),
+    }
+    if let Some(t) = db.task_target(&task.id) {
+        out.push_str(&format!(
+            "Model: {} (new sessions of the task, workers too)\n",
+            t.label()
+        ));
     }
     for (key, role) in db.stuck_docs().remove(&task.id).unwrap_or_default() {
         let file = docs::spec(&key).map_or(key.clone(), |d| d.file.to_string());
@@ -1008,6 +1064,10 @@ Drive the Kanban task this session belongs to (or --task).
                                       the orchestrator needs --said quoting Rohan
   mode --project <name> <loop|autopilot>
                                       the mode new tasks in the project start in
+  model [<target>|none]               show or set the model of the whole task
+                                      (claude:opus, pi:<provider>/<model>); sessions
+                                      started later use it, running ones keep theirs;
+                                      none = each phase's model
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
   worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--parallel] [--no-repo]
@@ -1052,6 +1112,10 @@ pub enum Cmd {
     ProjectMode {
         project: String,
         mode: Mode,
+    },
+    /// Show (None) or set the whole task's model; `none` clears it.
+    Model {
+        set: Option<String>,
     },
     Doc(&'static DocSpec),
     WorkerStart {
@@ -1178,6 +1242,10 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 },
             }
         }
+        ["model"] => Cmd::Model { set: None },
+        ["model", v] => Cmd::Model {
+            set: Some(v.to_string()),
+        },
         ["doc", d] => Cmd::Doc(docs::spec(d).ok_or_else(|| {
             format!("unknown document: {d}; use plan, impl-plan, test-plan or review")
         })?),
@@ -1415,6 +1483,27 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("{}", tell_orchestrator(&db, &n));
             }
         }
+        Cmd::Model { set: None } => match db.task_target(&task.id) {
+            Some(t) => {
+                println!("New sessions of this task start on {}.", t.label());
+                if let Some(line) = keep_line(&db, &task.id, &t) {
+                    println!("{line}");
+                }
+            }
+            None => {
+                println!("This task has no model of its own: each phase's model is used.")
+            }
+        },
+        Cmd::Model { set: Some(spec) } => {
+            // Before the model is looked up: a refusal needs no pi.
+            may_set_model(&who, &task.id)?;
+            let target = if spec.trim().eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(switch::resolve_target(&spec)?)
+            };
+            println!("{}", set_model(&db, &task.id, target, &who)?);
+        }
         Cmd::Doc(spec) => {
             let title = orchestrator_session(&db, &task.id)
                 .map(|s| s.display_title())
@@ -1431,6 +1520,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             no_repo,
         } => {
             may_drive(&who, &task.id)?;
+            let model = model.as_deref().map(switch::resolve_target).transpose()?;
             // Checked before the card moves: a refused start leaves it there.
             if parallel || pick_worker(&db, &task.id, role).is_none() {
                 if let Some(orch) = orchestrator_session(&db, &task.id) {
@@ -1450,7 +1540,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 &task.id,
                 role,
                 &brief,
-                model.as_deref(),
+                model.as_ref(),
                 parallel,
                 no_repo,
             )?;
@@ -2348,6 +2438,14 @@ mod tests {
                 None,
             )
             .unwrap();
+        assert!(!status_text(&db, &task).contains("Model:"));
+        db.set_task_target(&task.id, Target::parse("claude:opus").as_ref())
+            .unwrap();
+        let out = status_text(&db, &task);
+        assert!(
+            out.contains("\nModel: Claude Code (opus) (new sessions of the task, workers too)\n"),
+            "{out}"
+        );
         // Use an id with no documents on disk.
         task.id = format!("test-{}", uuid::Uuid::now_v7());
         let out = status_text(&db, &task);
@@ -2356,6 +2454,45 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("Sessions\n  none"), "{out}");
+    }
+
+    #[test]
+    fn task_model_setting() {
+        assert!(matches!(
+            parse_cli(&args(&["model"]), &seed()).unwrap().0,
+            Cmd::Model { set: None }
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["model", "claude:opus"]), &seed()).unwrap().0,
+            Cmd::Model { set: Some(s) } if s == "claude:opus"
+        ));
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let opus = Target::parse("claude:opus");
+        for who in [
+            Caller::Human("shell"),
+            Caller::Lead("default".into()),
+            Caller::Member(Role::Orchestrator),
+        ] {
+            assert_eq!(may_set_model(&who, &id), Ok(()), "{who:?}");
+            assert_eq!(
+                set_model(&db, &id, opus.clone(), &who).unwrap(),
+                "Sessions of this task started from now on use Claude Code (opus)."
+            );
+            assert_eq!(db.task_target(&id), opus);
+            assert_eq!(
+                set_model(&db, &id, None, &who).unwrap(),
+                "Sessions of this task started from now on use their phase's model."
+            );
+            assert_eq!(db.task_target(&id), None);
+        }
+        for who in [Caller::Member(Role::Implementer), Caller::Outsider] {
+            let refused = may_drive(&who, &id);
+            assert!(refused.is_err());
+            assert_eq!(may_set_model(&who, &id), refused);
+            assert!(set_model(&db, &id, opus.clone(), &who).is_err());
+        }
+        assert_eq!(db.task_target(&id), None);
     }
 
     fn seed() -> Phases {

@@ -202,15 +202,11 @@ impl Session {
 
     /// Short tag for the session list.
     pub fn tag(&self) -> String {
-        let b = match self.backend {
-            Backend::Pi => "pi",
-            Backend::Claude => "cc",
-            Backend::Codex => "cx",
-        };
-        match &self.model {
-            Some(m) => format!("{b}:{}", m.rsplit('/').next().unwrap_or(m)),
-            None => b.to_string(),
+        crate::switch::Target {
+            backend: self.backend,
+            model: self.model.clone(),
         }
+        .tag()
     }
 
     /// Whether deleting this session should remove its worktree + branch.

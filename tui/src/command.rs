@@ -43,8 +43,8 @@ pub enum DispatchCommand {
     /// A session command (/code-review, /simplify, /loop, /btw, ...): see
     /// commands.rs. `args` is everything after the command word.
     Session { name: String, args: String },
-    /// `/task [!] [phase] <prompt>` — start a task directly instead of
-    /// telling a project orchestrator.
+    /// `/task [!] [--model M] [phase] <prompt>` — start a task directly
+    /// instead of telling a project orchestrator.
     Task { text: String },
     /// A `/`-prefixed command we don't recognize. The raw text is kept so
     /// the caller can surface "unknown command: /foo".

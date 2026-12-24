@@ -15,6 +15,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::config::{self, Config};
 use crate::history::{self, Msg, Reader};
 use crate::paths;
 use crate::session::{Backend, Origin, Segment, Session};
@@ -51,6 +52,104 @@ impl Target {
             None => name.to_string(),
         }
     }
+
+    /// Short tag for lists and cards.
+    pub fn tag(&self) -> String {
+        let b = match self.backend {
+            Backend::Pi => "pi",
+            Backend::Claude => "cc",
+            Backend::Codex => "cx",
+        };
+        match &self.model {
+            Some(m) => format!("{b}:{}", m.rsplit('/').next().unwrap_or(m)),
+            None => b.to_string(),
+        }
+    }
+}
+
+/// A pi model pattern → its exact `provider/id` (must match one model),
+/// with the pattern's `:<thinking>` suffix if it has one.
+pub fn resolve_pi_model(pattern: &str) -> Result<String, String> {
+    resolve_pi_model_with(pattern, &config::pi_models_matching)
+}
+
+/// `resolve_pi_model` with pi's model lookup passed in.
+fn resolve_pi_model_with(
+    pattern: &str,
+    lookup: &dyn Fn(&str) -> Result<Vec<String>, String>,
+) -> Result<String, String> {
+    let mut found = lookup(pattern)?;
+    let (mut name, mut suffix) = (pattern, String::new());
+    // pi lists nothing for a pattern with a thinking level.
+    if let Some((head, level)) = config::split_thinking(pattern).filter(|_| found.is_empty()) {
+        found = lookup(head)?;
+        (name, suffix) = (head, format!(":{level}"));
+    }
+    match found.as_slice() {
+        [] => Err(format!(
+            "pi knows no model matching '{pattern}' (see pi --list-models)"
+        )),
+        [one] => Ok(format!("{one}{suffix}")),
+        many if many.iter().any(|f| f == name) => Ok(format!("{name}{suffix}")),
+        many => Err(format!(
+            "'{pattern}' matches {} pi models: {}",
+            many.len(),
+            many.join(", ")
+        )),
+    }
+}
+
+/// Text Rohan or an agent gave for a model → target. `claude`,
+/// `codex:gpt-6` and `pi:provider/id` are explicit; anything else is looked
+/// up as a pi model (fuzzy, like /model).
+pub fn resolve_target(spec: &str) -> Result<Target, String> {
+    resolve_target_with(spec, &resolve_pi_model)
+}
+
+/// `resolve_target` with the pi model lookup passed in.
+fn resolve_target_with(
+    spec: &str,
+    pi_model: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<Target, String> {
+    const FORMS: &str = "use forms like claude:opus or pi:<provider>/<model>";
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return Err(format!("no model given; {FORMS}"));
+    }
+    if let Some(mut t) = Target::parse(spec) {
+        if t.backend == Backend::Pi {
+            if let Some(m) = &t.model {
+                t.model = Some(pi_model(m)?);
+            }
+        }
+        return Ok(t);
+    }
+    // A pi model id can hold a `:` too, but only after its provider.
+    if spec.split_once(':').is_some_and(|(b, _)| !b.contains('/')) {
+        return Err(format!("unknown model {spec}; {FORMS}"));
+    }
+    Ok(Target {
+        backend: Backend::Pi,
+        model: Some(pi_model(spec)?),
+    })
+}
+
+/// The model a session of a task starts on: worker --model, then the task's
+/// model, then the phase's, then the default.
+pub fn start_target(
+    explicit: Option<&Target>,
+    task: Option<&Target>,
+    phase: Option<&Target>,
+    config: &Config,
+) -> Target {
+    explicit
+        .or(task)
+        .or(phase)
+        .cloned()
+        .unwrap_or_else(|| Target {
+            backend: config.default_backend,
+            model: config.model_for(config.default_backend),
+        })
 }
 
 pub(crate) fn newest(files: impl Iterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -498,6 +597,75 @@ mod tests {
             Some("gpt-6")
         );
         assert_eq!(Target::parse("vim"), None);
+    }
+
+    #[test]
+    fn resolves_targets() {
+        let known = "sail/deepseek-ai/X";
+        let resolve = |spec: &str| {
+            resolve_target_with(spec, &|m| {
+                if m == known {
+                    Ok(m.to_string())
+                } else {
+                    Err(format!("pi knows no model matching '{m}'"))
+                }
+            })
+        };
+        for spec in ["claude:opus", "codex", "pi"] {
+            assert_eq!(resolve(spec).ok(), Target::parse(spec), "{spec}");
+        }
+        assert_eq!(resolve("pi").unwrap().model, None);
+        let pi = Target {
+            backend: Backend::Pi,
+            model: Some(known.into()),
+        };
+        assert_eq!(resolve(&format!("pi:{known}")), Ok(pi.clone()));
+        assert_eq!(resolve(known), Ok(pi));
+        assert!(resolve("pi:sail/nope").is_err());
+        assert!(resolve(" ").unwrap_err().contains("no model given"));
+        let e = resolve("gpt:x").unwrap_err();
+        assert!(e.contains("unknown model gpt:x"), "{e}");
+    }
+
+    #[test]
+    fn a_pi_model_keeps_its_thinking_level() {
+        // Like pi: a pattern matches the models whose name contains it.
+        let resolve = |pattern: &str| {
+            resolve_pi_model_with(pattern, &|p| {
+                Ok(["sail/x", "sail/y", "sail/y-2"]
+                    .into_iter()
+                    .filter(|m| m.contains(p))
+                    .map(str::to_string)
+                    .collect())
+            })
+        };
+        assert_eq!(resolve("x"), Ok("sail/x".into()));
+        assert_eq!(resolve("x:high"), Ok("sail/x:high".into()));
+        assert_eq!(resolve("sail/y:high"), Ok("sail/y:high".into()));
+        for (pattern, why) in [
+            ("x:loud", "matching 'x:loud'"),
+            ("nope:high", "matching 'nope:high'"),
+            ("y:high", "matches 2 pi models"),
+        ] {
+            let e = resolve(pattern).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+    }
+
+    #[test]
+    fn start_target_precedence() {
+        let t = |spec: &str| Target::parse(spec).unwrap();
+        let (explicit, task, phase) = (t("claude:opus"), t("pi:sail/x"), t("claude:haiku"));
+        let mut config = Config {
+            default_backend: Backend::Codex,
+            ..Default::default()
+        };
+        config.set_model(Backend::Codex, Some("gpt-6".into()));
+        let start = |e, t, p| start_target(e, t, p, &config);
+        assert_eq!(start(Some(&explicit), Some(&task), Some(&phase)), explicit);
+        assert_eq!(start(None, Some(&task), Some(&phase)), task);
+        assert_eq!(start(None, None, Some(&phase)), phase);
+        assert_eq!(start(None, None, None), t("codex:gpt-6"));
     }
 
     #[test]

@@ -439,6 +439,9 @@ pub(crate) struct App {
     pub(crate) tasks: HashMap<String, TaskRecord>,
     /// Ids of the tasks on autopilot (db task_modes), reloaded with `tasks`.
     pub(crate) autopilot: std::collections::HashSet<String>,
+    /// The tasks with a model of their own (db task_models), by task id,
+    /// reloaded with `tasks`.
+    pub(crate) task_models: HashMap<String, switch::Target>,
     /// Which task and role each session has, by session id.
     pub(crate) members: HashMap<String, Member>,
     pub(crate) projects: Vec<String>,
@@ -699,6 +702,7 @@ impl App {
             tasks_dir: crate::paths::tasks_dir(),
             rhs_hidden: false,
             autopilot: Default::default(),
+            task_models: Default::default(),
             tidied: None,
             docs_watched: None,
             stuck: HashMap::new(),
@@ -973,7 +977,7 @@ impl App {
         // A failed read keeps the board as it is (see `Db::read_board`).
         if let Some(b) = r.board {
             self.follow_tab(&b);
-            self.apply_tasks(b.tasks, b.members, b.autopilot, b.leads);
+            self.apply_tasks(b.tasks, b.members, b.autopilot, b.models, b.leads);
             self.drop_lost_focus();
             self.apply_projects(b.projects);
             self.phases = b.phases;
@@ -1395,16 +1399,17 @@ impl App {
         self.reloaded_here = Some(Instant::now());
         // A failed read keeps the board as it is (see `Db::read_board`).
         let Ok(b) = self.db.read_board() else { return };
-        self.apply_tasks(b.tasks, b.members, b.autopilot, b.leads);
+        self.apply_tasks(b.tasks, b.members, b.autopilot, b.models, b.leads);
     }
 
-    /// Take tasks, members, autopilot tasks and leads as read from the db
+    /// Take tasks, members, autopilot tasks, task models and leads as read from the db
     /// (see `reload_tasks`).
     pub(crate) fn apply_tasks(
         &mut self,
         tasks: HashMap<String, TaskRecord>,
         members: HashMap<String, Member>,
         autopilot: HashSet<String>,
+        models: HashMap<String, switch::Target>,
         leads: Vec<crate::db::LeadRow>,
     ) {
         let selected = self
@@ -1415,6 +1420,7 @@ impl App {
         self.tasks = tasks;
         self.members = members;
         self.autopilot = autopilot;
+        self.task_models = models;
         self.leads = leads
             .into_iter()
             .map(|l| (l.session_id, l.project))
@@ -1947,8 +1953,9 @@ impl App {
         self.clear_input();
         self.status_message = "Classifying…".into();
         std::thread::spawn(move || {
+            let (_, _, text) = board_options(&prompt_owned);
             let result = classify::classify_prompt(
-                &prompt_owned,
+                text,
                 &projects,
                 active_proj.as_deref(),
                 &fallback_phase,
@@ -1963,23 +1970,20 @@ impl App {
         });
     }
 
-    /// `/task [!] [phase] <prompt>`: start a task directly. A first word
-    /// that names a phase puts it there; otherwise the classifier (or the
-    /// focused column) picks, as a plain prompt did before.
+    /// `/task [!] [--model M] [phase] <prompt>`: start a task directly. A
+    /// first word that names a phase puts it there; otherwise the classifier
+    /// (or the focused column) picks, as a plain prompt did before.
     pub(crate) fn start_task_command(&mut self, text: &str) {
-        let (bang, body) = match text.trim_start().strip_prefix('!') {
-            Some(rest) => (true, rest.trim_start()),
-            None => (false, text.trim()),
-        };
+        let (bang, model, body) = board_options(text);
+        let body = body.trim();
         let (first, rest) = body.split_once(char::is_whitespace).unwrap_or((body, ""));
         let rest = rest.trim();
         match self.phases.find_word(first).map(|p| p.key.clone()) {
             Some(phase) if !rest.is_empty() => {
-                let prompt = if bang {
-                    format!("!{rest}")
-                } else {
-                    rest.to_string()
-                };
+                // `route_ingested` takes both prefixes off again.
+                let bang = if bang { "!" } else { "" };
+                let model = model.map(|m| format!("--model {m} ")).unwrap_or_default();
+                let prompt = format!("{bang}{model}{rest}");
                 let project = self.fallback_project();
                 let kind = self.phases.typed_kind(&phase);
                 if self.route_ingested(&prompt, kind, &phase, &project, None) {
@@ -2298,7 +2302,18 @@ impl App {
         project: &str,
         confidence: Option<f64>,
     ) -> bool {
-        let (prompt, autopilot) = autopilot_prefix(prompt);
+        let (autopilot, model, prompt) = board_options(prompt);
+        if lone_model(prompt) {
+            self.status_message = LONE_MODEL.into();
+            return false;
+        }
+        let model = match model.map(switch::resolve_target).transpose() {
+            Ok(m) => m,
+            Err(e) => {
+                self.status_message = format!("Not started: {e}");
+                return false;
+            }
+        };
         // The board's repo, else the project's own; never the launch folder.
         let known = match &self.repo {
             Some(_) => None,
@@ -2314,7 +2329,12 @@ impl App {
             );
             return false;
         }
-        let target = self.phase_target(phase);
+        let target = switch::start_target(
+            None,
+            model.as_ref(),
+            Some(&self.phase_target(phase)),
+            &self.config,
+        );
         let name = session::generate_name(prompt);
         let mut sess = Session::new(
             name.clone(),
@@ -2361,6 +2381,13 @@ impl App {
                 return false;
             }
         };
+        if model.is_some() {
+            if let Err(e) = self.db.set_task_target(&rec.id, model.as_ref()) {
+                let _ = self.db.delete_task(&rec.id);
+                self.status_message = format!("Task DB write failed: {e}");
+                return false;
+            }
+        }
         if autopilot {
             let _ = self.db.set_task_mode(
                 &rec.id,
@@ -3806,7 +3833,7 @@ impl App {
                 self.clear_input();
                 self.end_hold();
                 self.status_message = match self.selected() {
-                    Some(idx) => match self.resolve_target(&target) {
+                    Some(idx) => match switch::resolve_target(&target) {
                         Ok(t) => self.switch_session(idx, &t),
                         Err(e) => e,
                     },
@@ -3985,12 +4012,27 @@ impl App {
                 let reply_origin = origin;
                 let Some(i) = need(self) else { return false };
                 let sub = name == "subtask";
+                let (task_model, args) = model_prefix(args);
                 let (phase, text) = split_phase(args, &self.phases);
-                if text.is_empty() {
-                    self.status_message =
-                        format!("usage: /{name} [phase] <what the new task should do>");
+                // The model may come after the phase word too.
+                let (later_model, text) = model_prefix(&text);
+                let (task_model, text) = (later_model.or(task_model), text.to_string());
+                if lone_model(&text) {
+                    self.status_message = LONE_MODEL.into();
                     return false;
                 }
+                if text.is_empty() {
+                    self.status_message =
+                        format!("usage: /{name} [--model M] [phase] <what the new task should do>");
+                    return false;
+                }
+                let task_model = match task_model.map(switch::resolve_target).transpose() {
+                    Ok(m) => m,
+                    Err(e) => {
+                        self.status_message = e;
+                        return false;
+                    }
+                };
                 let phases = self.phases.clone();
                 let origin = self.sessions[i].clone_for_read();
                 let origin_task = self.task_of(&origin).cloned();
@@ -4060,6 +4102,7 @@ impl App {
                                 title: None,
                                 mode: None,
                                 said: None,
+                                model: task_model,
                             },
                         )?;
                         Ok(format!(
@@ -4469,24 +4512,6 @@ impl App {
                 self.status_message = format!("New sessions will use {}", opt.target.label());
             }
         }
-    }
-
-    /// `/switch` argument → target. `claude`, `codex:gpt-6` and
-    /// `pi:provider/id` are explicit; anything else is looked up as a pi
-    /// model (fuzzy, like /model).
-    pub(crate) fn resolve_target(&self, spec: &str) -> Result<switch::Target, String> {
-        if let Some(mut t) = switch::Target::parse(spec) {
-            if t.backend == Backend::Pi {
-                if let Some(m) = &t.model {
-                    t.model = Some(resolve_pi_model(m)?);
-                }
-            }
-            return Ok(t);
-        }
-        Ok(switch::Target {
-            backend: Backend::Pi,
-            model: Some(resolve_pi_model(spec)?),
-        })
     }
 
     /// Move session `idx` to `target`, keeping its conversation, and
@@ -5728,7 +5753,11 @@ fn is_agent_row(l: &str) -> bool {
 pub(crate) fn extract_menu(text: &str) -> Option<Vec<String>> {
     let lines: Vec<&str> = text.lines().collect();
     let plain: Vec<String> = lines.iter().map(|l| strip_marks(l)).collect();
-    let cur = plain.iter().rposition(|l| is_menu_cursor(l))?;
+    // pi's cursor is `→ `.
+    let cur = plain
+        .iter()
+        .rposition(|l| is_menu_cursor(l))
+        .or_else(|| plain.iter().rposition(|l| l.trim().starts_with("→ ")))?;
     let start = plain[..cur]
         .iter()
         .rposition(|l| is_rule(l))
@@ -6231,6 +6260,8 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         low.contains("esc to cancel")
             || low.contains("enter to confirm")
             || low.contains("enter to continue")
+            // pi's selection screens.
+            || (low.contains("enter select") && low.contains("cancel"))
             || l.contains("Enter to select")
             || l.contains("Do you want to proceed?")
     }) {
@@ -6300,6 +6331,48 @@ pub(crate) fn autopilot_prefix(prompt: &str) -> (&str, bool) {
         Some(rest) if !rest.trim().is_empty() => (rest.trim_start(), true),
         _ => (prompt, false),
     }
+}
+
+/// `--model <target> <prompt>` → the target and the prompt after it;
+/// anything else is a prompt with no target.
+pub(crate) fn model_prefix(prompt: &str) -> (Option<&str>, &str) {
+    let parse = || {
+        let rest = prompt.trim_start().strip_prefix("--model")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (target, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+        let rest = rest.trim();
+        (!rest.is_empty()).then_some((target, rest))
+    };
+    match parse() {
+        Some((target, rest)) => (Some(target), rest),
+        None => (None, prompt),
+    }
+}
+
+/// The options in front of a board prompt, `!` and `--model <target>` in any
+/// order: whether it had a `!`, its last target, and the rest.
+pub(crate) fn board_options(prompt: &str) -> (bool, Option<&str>, &str) {
+    let (mut autopilot, mut model, mut rest) = (false, None, prompt);
+    loop {
+        let (after, bang) = autopilot_prefix(rest);
+        let (target, after) = model_prefix(after);
+        if !bang && target.is_none() {
+            return (autopilot, model, rest);
+        }
+        autopilot |= bang;
+        model = target.or(model);
+        rest = after;
+    }
+}
+
+const LONE_MODEL: &str = "--model needs a target and a prompt";
+
+/// Whether a prompt still starts with `--model` after its options were taken
+/// off: the target or the prompt is missing.
+fn lone_model(prompt: &str) -> bool {
+    prompt.split_whitespace().next() == Some("--model")
 }
 
 pub(crate) fn tilde(p: &std::path::Path) -> String {
@@ -6376,11 +6449,11 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/spawn",
-        "[phase] <prompt> — start a follow-up task from the selected session",
+        "[--model M] [phase] <prompt> — start a follow-up task from the selected session",
     ),
     (
         "/subtask",
-        "[phase] <prompt> — start a sub-task of the selected Kanban task",
+        "[--model M] [phase] <prompt> — start a sub-task of the selected Kanban task",
     ),
     ("/qq", "<prompt> — ask a Quick Question (no worktree)"),
     (
@@ -6401,23 +6474,6 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
     ),
     ("/rename", "<name> — rename the selected session"),
 ];
-
-/// A pi model pattern → its exact `provider/id` (must match one model).
-pub(crate) fn resolve_pi_model(pattern: &str) -> Result<String, String> {
-    match config::pi_models_matching(pattern) {
-        Ok(found) if found.len() == 1 => Ok(found[0].clone()),
-        Ok(found) if found.iter().any(|f| f == pattern) => Ok(pattern.to_string()),
-        Ok(found) if found.is_empty() => Err(format!(
-            "pi knows no model matching '{pattern}' (see pi --list-models)"
-        )),
-        Ok(found) => Err(format!(
-            "'{pattern}' matches {} pi models: {}",
-            found.len(),
-            found.join(", ")
-        )),
-        Err(e) => Err(e),
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -6579,6 +6635,57 @@ mod tests {
             "{}",
             app.status_message
         );
+        assert_eq!(app.db.load_tasks().len(), 3);
+    }
+
+    #[test]
+    fn a_task_on_an_unknown_model_is_refused() {
+        let (mut app, _) = board_app();
+        assert!(!app.route_ingested(
+            "--model gpt:x fix it",
+            IngestKind::Feature,
+            "plan",
+            "default",
+            None
+        ));
+        assert!(
+            app.status_message
+                .contains("Not started: unknown model gpt:x"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(app.db.load_tasks().len(), 3);
+        // The same through `/task` and `/spawn`, in any order.
+        for text in [
+            "! --model gpt:x plan fix",
+            "plan --model gpt:x fix",
+            "--model gpt:x plan fix",
+            "--model gpt:x ! plan fix",
+        ] {
+            app.status_message.clear();
+            app.start_task_command(text);
+            assert!(
+                app.status_message.contains("unknown model gpt:x"),
+                "{text}: {}",
+                app.status_message
+            );
+        }
+        select_in_plan(&mut app, 0);
+        for text in ["plan --model gpt:x fix", "--model gpt:x plan fix"] {
+            app.status_message.clear();
+            assert!(!app.run_command("spawn", text));
+            assert!(
+                app.status_message.contains("unknown model gpt:x"),
+                "{text}: {}",
+                app.status_message
+            );
+        }
+        // No prompt after the model.
+        assert!(!app.run_command("spawn", "plan --model x"));
+        assert_eq!(app.status_message, LONE_MODEL);
+        app.status_message.clear();
+        app.start_task_command("plan --model x");
+        assert_eq!(app.status_message, LONE_MODEL);
         assert_eq!(app.db.load_tasks().len(), 3);
     }
 
@@ -8698,6 +8805,76 @@ mod tests {
         assert_eq!(autopilot_prefix("!"), ("!", false));
     }
 
+    #[test]
+    fn model_prefix_parses() {
+        assert_eq!(
+            model_prefix("--model pi:sail/x plan fix the label"),
+            (Some("pi:sail/x"), "plan fix the label")
+        );
+        assert_eq!(
+            model_prefix("  --model  claude:opus  fix it "),
+            (Some("claude:opus"), "fix it")
+        );
+        for none in ["--model", "--model x", "--model x ", "--modelx y", "fix it"] {
+            assert_eq!(model_prefix(none), (None, none));
+        }
+    }
+
+    #[test]
+    fn board_options_come_in_any_order() {
+        assert_eq!(board_options("! --model M x"), (true, Some("M"), "x"));
+        assert_eq!(board_options("--model M ! x"), (true, Some("M"), "x"));
+        assert_eq!(board_options("x"), (false, None, "x"));
+        assert_eq!(
+            board_options("--model A --model B x y"),
+            (false, Some("B"), "x y")
+        );
+    }
+
+    #[test]
+    fn a_card_shows_both_models_when_they_differ() {
+        let (mut app, ids) = board_app();
+        let i = app.sessions.iter().position(|s| s.name == "a").unwrap();
+        app.sessions[i].model = Some("sail/x".into());
+        for (spec, shown) in [
+            ("claude:opus", "pi:x · task cc:opus"),
+            ("pi:other/x", "pi:x · task pi:x"),
+            ("pi:sail/x", "pi:x · "),
+        ] {
+            app.db
+                .set_task_target(&ids[0], switch::Target::parse(spec).as_ref())
+                .unwrap();
+            app.reload_tasks();
+            let text = draw_rows(&mut app, 600, 40).join("\n");
+            assert!(text.contains(&format!("◆ default · {shown}")), "{text}");
+            let differs = usize::from(shown.contains("task"));
+            assert_eq!(text.matches(" · task ").count(), differs, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_card_shows_the_model_of_the_whole_task() {
+        for w in [200, 120] {
+            let (mut app, ids) = board_app();
+            let text = draw_rows(&mut app, w, 40).join("\n");
+            assert!(!text.contains('◆'), "{text}");
+            app.db
+                .set_task_target(&ids[0], switch::Target::parse("claude:opus").as_ref())
+                .unwrap();
+            app.reload_tasks();
+            let text = draw_rows(&mut app, w, 40).join("\n");
+            assert_eq!(text.matches('◆').count(), 1, "{text}");
+            if w == 120 {
+                app.db
+                    .set_task_mode(&ids[0], crate::db::Mode::Autopilot, "go")
+                    .unwrap();
+                app.reload_tasks();
+                let text = draw_rows(&mut app, w, 40).join("\n");
+                assert_eq!(text.matches("⏵⏵ ◆").count(), 1, "{text}");
+            }
+        }
+    }
+
     /// Draw the whole TUI and return each row of the screen as text.
     fn draw_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
         rows_of(&draw_buffer(app, w, h))
@@ -9473,6 +9650,27 @@ mod pane_state_tests {
         assert_eq!(
             prompt_name(&extract_menu(pane).unwrap()),
             "Trust this folder? /root"
+        );
+    }
+
+    #[test]
+    fn pi_trust_prompt_is_waiting_and_named() {
+        let pane = "────────────────────────────────────────
+ Trust project folder?
+ /tmp/x/repo
+ This allows pi to load .pi settings and resources, install missing project packages, and execute project extensions.
+ → Trust
+   Trust parent folder (/tmp/x)
+   Trust (this session only)
+   Do not trust
+   Do not trust (this session only)
+ ↑↓ navigate  enter select  escape/ctrl+c cancel
+────────────────────────────────────────
+";
+        assert_eq!(classify_pane(pane), PaneState::Waiting);
+        assert_eq!(
+            prompt_name(&extract_menu(pane).unwrap()),
+            "Trust project folder?"
         );
     }
 

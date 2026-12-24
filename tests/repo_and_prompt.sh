@@ -212,6 +212,31 @@ until_true 15 tasks_are default 2 || true
 sleep 1
 check "started from the input: cleared" "$(tasks_are default 2 && ! board_shows "/task plan third job" && echo yes || board)" yes
 tmux kill-session -t =board
+
+echo "--- a model for a whole task ---"
+"$BIN" phase set implementation model claude:haiku > /dev/null
+spawn_in "$REPO" --project web --model claude:opus
+check "task model: exit 0" "$RC" 0
+MODEL_ORCH="$(started)"; MODEL_TASK="$(task_of "$MODEL_ORCH")"
+check "task model: the orchestrator uses it" "$(field "$MODEL_ORCH" model)" opus
+# worker_model <arguments...>: the model of the implementer it starts.
+# The workers share a title and are named after the current second: one a second.
+worker_model() {
+    sleep 1.1
+    run_in "$HOME" task worker start --task "$MODEL_TASK" --role implementer --brief "$HOME/brief.md" "$@"
+    local name; name="$(sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT")"
+    if [ -n "$name" ]; then field "$name" model; else echo "not started: $OUT"; fi
+}
+check "task model: a worker uses it" "$(worker_model)" opus
+check "worker --model wins" "$(worker_model --parallel --model claude:sonnet)" sonnet
+"$BIN" task model none --task "$MODEL_TASK" > /dev/null
+check "no task model: the phase's" "$(worker_model --parallel)" haiku
+TASKS="$(sql "select count(*) from tasks")"
+spawn_in "$REPO" --project web --model gpt:x
+check "unknown model: exit 2" "$RC" 2
+check "unknown model: says so" "$(has "unknown model gpt:x" "$OUT")" yes
+check "unknown model: no task" "$(sql "select count(*) from tasks")" "$TASKS"
+"$BIN" phase set implementation model none > /dev/null
 [ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
 
 echo "repo_and_prompt: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

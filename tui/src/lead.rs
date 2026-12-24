@@ -540,8 +540,12 @@ pub fn status_text(db: &Db, project: &str) -> String {
             Some(at) => format!("{} {}", phases.label(&t.phase), since(at, now)),
             None => phases.label(&t.phase).to_string(),
         };
+        let model = db
+            .task_target(&t.id)
+            .map(|m| format!(" [{}]", m.tag()))
+            .unwrap_or_default();
         out.push_str(&format!(
-            "{}  {:<18} {:<11} {:<24} {:<14} {star}{}\n",
+            "{}  {:<18} {:<11} {:<24} {:<14} {star}{}{model}\n",
             short(&t.id),
             phase,
             db.task_mode(&t.id).mode.label(),
@@ -1515,6 +1519,14 @@ mod tests {
         assert_eq!(lines[3], "Done in the last 7 days:");
         assert_eq!(lines[4], format!("{}  {}", &b[..13], &b[..13]));
         assert!(status_text(&db, "empty").contains("No open tasks."));
+        db.set_task_target(&a, crate::switch::Target::parse("claude:opus").as_ref())
+            .unwrap();
+        let out = status_text(&db, "orchestra");
+        let open = out.lines().nth(2).unwrap();
+        assert!(
+            open.ends_with(&format!("*{} [cc:opus]", &a[..13])),
+            "{open}"
+        );
     }
 
     #[test]
