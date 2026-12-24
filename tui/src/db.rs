@@ -166,6 +166,11 @@ CREATE TABLE IF NOT EXISTS task_modes (
     said       TEXT NOT NULL,
     set_at     INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS task_models (
+    task_id    TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    spec       TEXT NOT NULL,
+    set_at     INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS project_modes (
     project    TEXT PRIMARY KEY,
     mode       TEXT NOT NULL,
@@ -460,6 +465,8 @@ pub struct BoardRead {
     pub tasks: HashMap<String, TaskRecord>,
     pub members: HashMap<String, Member>,
     pub autopilot: std::collections::HashSet<String>,
+    /// The tasks with a model of their own, by task id.
+    pub models: HashMap<String, Target>,
     pub leads: Vec<LeadRow>,
     pub projects: Vec<String>,
     pub phases: Phases,
@@ -1438,6 +1445,46 @@ impl Db {
         Ok(())
     }
 
+    /// The model of the whole task, if it has one of its own.
+    pub fn task_target(&self, task_id: &str) -> Option<Target> {
+        let spec: String = self
+            .conn
+            .query_row(
+                "SELECT spec FROM task_models WHERE task_id = ?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .ok()?;
+        Target::parse(&spec)
+    }
+
+    /// Set the model of the whole task; None = each phase's model again.
+    pub fn set_task_target(&self, task_id: &str, target: Option<&Target>) -> rusqlite::Result<()> {
+        match target {
+            Some(t) => self.conn.execute(
+                "INSERT OR REPLACE INTO task_models (task_id, spec, set_at) VALUES (?1, ?2, ?3)",
+                params![task_id, target_spec(t), session::unix_now() as i64],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM task_models WHERE task_id = ?1",
+                params![task_id],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every task with a model of its own.
+    pub fn try_task_targets(&self) -> rusqlite::Result<HashMap<String, Target>> {
+        let mut stmt = self.conn.prepare("SELECT task_id, spec FROM task_models")?;
+        let rows = collect_rows(
+            stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?,
+        )?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, spec)| Some((id, Target::parse(&spec)?)))
+            .collect())
+    }
+
     /// The mode new tasks in `project` start in.
     pub fn project_mode(&self, project: &str) -> Mode {
         self.conn
@@ -1771,6 +1818,7 @@ impl Db {
             tasks: self.try_load_tasks()?,
             members: self.try_load_members()?,
             autopilot: self.try_autopilot_tasks()?,
+            models: self.try_task_targets()?,
             leads: self.try_leads()?,
             projects: self.try_list_projects()?,
             phases: self.try_phases()?,
@@ -2540,6 +2588,31 @@ mod tests {
         };
         db.set_phase_target("plan", &t).unwrap();
         assert_eq!(db.phase_target("plan"), Some(t));
+    }
+
+    #[test]
+    fn task_target_roundtrip() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_task("s1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        assert_eq!(db.task_target(&id), None);
+        for spec in ["pi:sail/deepseek-ai/X", "claude:opus"] {
+            let t = Target::parse(spec).unwrap();
+            db.set_task_target(&id, Some(&t)).unwrap();
+            assert_eq!(db.task_target(&id), Some(t.clone()));
+            assert_eq!(
+                db.read_board().unwrap().models,
+                HashMap::from([(id.clone(), t)])
+            );
+        }
+        db.set_task_target(&id, None).unwrap();
+        assert_eq!(db.task_target(&id), None);
+        db.set_task_target(&id, Target::parse("claude").as_ref())
+            .unwrap();
+        db.delete_task(&id).unwrap();
+        assert_eq!(db.task_target(&id), None);
     }
 
     #[test]

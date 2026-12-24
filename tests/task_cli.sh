@@ -65,6 +65,14 @@ check "autopilot approval names autopilot" "^$SAID" "^autopilot"
 check "autopilot ignores --said" "$(grep -c "looks good" <<<"$SAID" || true)" "0"
 "$BIN" task mode loop $K >/dev/null
 check "human approve" "$("$BIN" task approve plan $K)" "Recorded Rohan's approval for plan."
+# The model of the whole task.
+check "no model by default" "$("$BIN" task model $K)" "no model of its own"
+OUT="$("$BIN" task model claude:opus $K)"
+check "model set" "$OUT" "started from now on use Claude Code (opus)"
+check "model set: names who keeps theirs" "$OUT" "These keep their model: orchestrator orch-1"
+check "status shows the model" "$("$BIN" task status $K)" "Model: Claude Code (opus)"
+check "unknown model" "$("$BIN" task model gpt:x $K 2>&1 || true)" "unknown model gpt:x"
+check "model cleared" "$("$BIN" task model none $K)" "their phase's model"
 # orchestra task merge: refused before it reaches gh.
 mkdir "$T/bin"
 cat > "$T/bin/gh" <<SH

@@ -43,6 +43,14 @@ Rohan asks.
 
 Later changes: `orchestra task mode <loop|autopilot> --task <id> --said "<his words>"`.
 
+## Model of a task
+
+- Rohan names a model for a task ("run it on DeepSeek"): add `--model <target>`
+  to `orchestra spawn`, e.g. `pi:<provider>/<model>` from `pi --list-models`, or
+  `claude:opus`. Without his asking, no flag.
+- Later changes: `orchestra task model <target|none> --task <id>`. Sessions
+  already started keep their model.
+
 ## Tracking
 
 Run `orchestra project status` whenever you are resumed, on any `[orchestra]`

@@ -73,7 +73,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("ctrl+o / click Done chip", "show or hide hidden columns (Done)"),
                     ("Orchestrate column", "one project orchestrator per project; enter or click to talk to it"),
                     ("prompt", "classified to a project and sent to its orchestrator, on any tab"),
-                    ("/task [!] [phase] <prompt>", "start a task directly; ! = autopilot"),
+                    ("/task [!] [--model M] [phase] <prompt>", "start a task directly; ! = autopilot; --model runs the whole task on M"),
                     ("ctrl+s", "switch the task's orchestrator to another model"),
                     ("click claude · opus", "under a column name: pick that column's default agent and model"),
                     ("ctrl+p", "move task to another project"),
@@ -85,7 +85,7 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     ("ctrl+x×2", "delete task"),
                     ("/feature /review /qq", "force work type (otherwise auto-classified)"),
                     ("/report <what went wrong>", "save the screen and logs and send them to the project's orchestrator"),
-                    ("/spawn /subtask", "start a follow-up or sub-task from the selected task"),
+                    ("/spawn /subtask [--model M] [phase] <prompt>", "start a follow-up or sub-task from the selected task"),
                     ("/phase", "add, rename, move, set or delete a phase"),
                     ("tab", "switch to Sessions list"),
                     ("ctrl+c", "quit"),
@@ -553,7 +553,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                 let mut card = kanban_view::TaskCard {
                     title: s.display_title(),
                     status: status_for(s),
-                    model: s.tag(),
+                    model: match t.and_then(|r| app.task_models.get(&r.id)) {
+                        Some(m) => format!("{} (whole task)", m.tag()),
+                        None => s.tag(),
+                    },
                     // One entry per role, in phase order: "implementer" or "tester ×2".
                     workers: t
                         .map(|r| {
