@@ -19,7 +19,7 @@ pub fn socket() -> Option<String> {
     env
 }
 
-fn test_mode() -> bool {
+pub fn test_mode() -> bool {
     cfg!(test) || std::env::var(TEST_ENV).is_ok_and(|v| v == "1")
 }
 
