@@ -74,11 +74,18 @@ function Box({ draftKey, placeholder, autofocus, sendLabel, disabled, tools, onS
     if (box.value !== d.text) box.value = d.text; // sent, or changed in another tab
     grow(box);
   }, [d.text]);
-  // The width decides how many lines there are.
+  // The width decides how many lines there are, the page's height (the
+  // keyboard) how many of them fit.
   useEffect(() => {
-    let w = 0;
-    const seen = new ResizeObserver(() => { if (el.current && el.current.clientWidth !== w) { w = el.current.clientWidth; grow(el.current); } });
+    let was = '';
+    const app = document.getElementById('app');
+    const seen = new ResizeObserver(() => {
+      if (!el.current) return;
+      const now = `${el.current.clientWidth} ${app.clientHeight}`;
+      if (now !== was) { was = now; grow(el.current); }
+    });
     seen.observe(el.current);
+    seen.observe(app);
     return () => seen.disconnect();
   }, []);
 

@@ -143,7 +143,7 @@
   .head-title h1 { font-size: 16px; } .title-input { font-size: 16px; }
   .model-btn { max-width: 112px; min-height: 34px; margin: 0; }
   .head-tabs { padding: 0 12px 8px; gap: 10px; } .tabs + .chips:not(:empty) { padding-left: 10px; } .tabs a { min-height: 34px; } .chip { min-height: 32px; }
-  .model-choice { width: auto; } .model-task { padding: 14px 6px 10px; margin: 4px 10px 0; }
+  .model-choice { width: auto; display: flex; flex-direction: column; min-height: 0; } .model-task { flex: none; } .model-task { padding: 14px 6px 10px; margin: 4px 10px 0; }
   .thread { scrollbar-gutter: auto; } .thread-in { padding: 18px 16px 10px; } .bubble { max-width: 88%; }
   .dock { padding: 0 10px max(10px, var(--safe-b)); } .kb .dock { padding-bottom: 8px; }
   .ask-options button { min-height: 46px; }
