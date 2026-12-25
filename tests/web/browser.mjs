@@ -23,10 +23,10 @@ const { defaultBrowserType, ...iphone } = playwright.devices['iPhone 14'];
 const context = await browser.newContext(phone ? iphone : { viewport: { width: 1280, height: 800 } });
 const page = await context.newPage();
 page.setDefaultTimeout(15000);
-// A route that matches nothing, for the whole run. Without any route left,
-// Playwright turns interception off, and in Chromium a request the page sends
+// In Chromium, a route that matches nothing, for the whole run. Without any
+// route left, Playwright turns interception off, and a request the page sends
 // at that moment can hang until the page gives up on it.
-await page.route('**/no-such-address', r => r.abort());
+if (engine === 'chromium') await page.route('**/no-such-address', r => r.abort());
 let crashed = false;
 page.on('crash', () => { crashed = true; });
 const errors = [];
