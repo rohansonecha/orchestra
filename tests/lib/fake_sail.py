@@ -131,6 +131,7 @@ class Box:
     def sleep(self):
         with LOCK:
             if self.status == "running":
+                LOG.append(f"{time.time():.1f} {self.id} sleeps")
                 self.signal(signal.SIGSTOP)
                 self.status = "sleeping"
 
@@ -138,7 +139,7 @@ class Box:
         with LOCK:
             if self.status == "sleeping":
                 self.wakes += 1
-                LOG.append(f"{self.id} woken by {why}")
+                LOG.append(f"{time.time():.1f} {self.id} woken by {why}")
                 self.signal(signal.SIGCONT)
                 self.status = "running"
 

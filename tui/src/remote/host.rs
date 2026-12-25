@@ -807,7 +807,8 @@ impl Host {
         };
         if known.as_ref() != Some(&status) {
             self.send(&Frame::Status(status.clone()));
-            if let Some(l) = &mut self.link {
+            // Nothing goes to a link before its hello.
+            if let Some(l) = self.link.as_mut().filter(|l| l.greeted) {
                 l.status = Some(status);
             }
         }
@@ -1241,6 +1242,27 @@ mod tests {
         assert_eq!(h.run.as_deref(), Some("b"));
         p.shows("second");
         assert!(!output(&p.got).contains("first"));
+    }
+
+    #[test]
+    fn a_status_measured_before_the_hello_is_sent_after_it() {
+        let mut p = Pair::new();
+        let s = TcpStream::connect(p.host.listener.local_addr().unwrap()).unwrap();
+        s.set_nonblocking(true).unwrap();
+        p.link = Some((s, Decoder::new(From::Host)));
+        while p.host.link.is_none() {
+            p.step();
+        }
+        p.host.measure();
+        let started = Instant::now();
+        p.send(Frame::LinkHello(LinkHello::default()));
+        p.until(|got| {
+            got.iter()
+                .any(|f| matches!(f, Frame::Status(_)))
+                .then_some(())
+        });
+        // With the hello, not once something changes.
+        assert!(started.elapsed() < STATUS_EVERY / 2);
     }
 
     #[test]

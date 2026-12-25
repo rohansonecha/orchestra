@@ -43,6 +43,7 @@ stuck() { # the time of `timeout` is up: say where it was
     ps -eo pid,ppid,etimes,stat,args | grep -F -e "$HOME" -e "$ORCHESTRA_TMUX_SOCKET" | grep -v "grep -F" | cut -c1-200
     [ -z "$SAIL_PID" ] || { kill -USR1 "$SAIL_PID" && sleep 1; tail -n 60 "$HOME/sail.err"; }
     tail -n 20 "$HOME/.orchestra/logs/remote.log"
+    trouble
     exit 1
 }
 BOXES="$(mktemp -d)"
@@ -96,10 +97,10 @@ trouble() {
 import os, socket, sys
 os.chdir('$O/remote/$ID') # a socket's whole path may be too long
 s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('link.sock')
-s.sendall(sys.stdin.buffer.read()); print(s.recv(4096).decode().strip())" 2>&1 | tail -1)"
+s.sendall(sys.stdin.buffer.read()); print(s.makefile().readline().strip())" 2>&1 | tail -1)"
     echo "  --- outbox"; sql "select kind, state, error, tried_at, substr(text, 1, 60) from outbox"; tail -4 "$O/logs/watch.log" 2>/dev/null || true
     echo "  --- remote.log"; tail -15 "$O/logs/remote.log" 2>/dev/null || true
-    echo "  --- sail"; tail -5 "$HOME/sail.err"; sail log | tail -5
+    echo "  --- sail"; tail -5 "$HOME/sail.err"; sail log | tail -8
 }
 until_true() { # until_true <seconds> <command...>
     local end=$(($(date +%s) + $1)); shift
