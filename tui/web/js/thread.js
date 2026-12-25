@@ -1,9 +1,10 @@
 // thread.js — The messages of a chat. Every item is drawn again only when it
 // changed: store.js keeps unchanged items the same object.
-import { html, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useState } from '../vendor/preact-htm.js';
 import { Markdown, docLink } from './md.js';
 import { Icon, IconButton, Spinner, copyText, cx, memo, toast } from './ui.js';
-import { outbox as outboxAct } from './api.js';
+import { outbox as outboxAct, path, post } from './api.js';
+import { navigate } from './store.js';
 import { run } from './actions.js';
 
 // ---- user messages ----
@@ -145,13 +146,29 @@ export const Item = memo(function Item({ item, end }) {
   }
 });
 
+/** The agent runs but takes no message: often a panel is open on its screen,
+ *  like that of /cost, which Esc closes. */
+function Held({ id }) {
+  const [late, setLate] = useState(false);
+  useEffect(() => { const t = setTimeout(() => setLate(true), 8000); return () => clearTimeout(t); }, []);
+  if (!late) return null;
+  return html`<div class="failed-line held-line"><span>Not taken yet. Something may be open on the agent’s screen.</span>
+    <button type="button" onClick=${() => run(() => post(path('chats', id, 'keys'), { keys: ['Escape'] }), 'Pressed Esc')}>Press Esc</button>
+    <button type="button" onClick=${() => navigate(`#/terminal/${encodeURIComponent(id)}`)}>Open terminal</button></div>`;
+}
+
 /** Messages the agent has not taken yet: queued in it, or in orchestra's outbox. */
-export const Pending = memo(function Pending({ queued, outbox }) {
+export const Pending = memo(function Pending({ id, ready, queued, outbox }) {
   const by = state => outbox.filter(m => m.state === state);
   const act = (m, what) => run(() => outboxAct(m.id, what), what === 'resend' ? 'Sending…' : 'Discarded');
   const group = (label, rows, cls) => rows.length > 0 && html`<div class=${`pending ${cls}`}>
     ${rows.map((m, i) => html`<div class="msg user" key=${m.id || i}><div class="bubble"><${UserText} text=${m.text === undefined ? m : m.text} /></div>
       ${m.state === 'failed' && html`<div class="failed-line"><span>Not delivered: ${m.error}</span>
+        ${/with Esc/.test(m.error) && html`<button type="button" onClick=${() => run(async () => {
+          await post(path('chats', id, 'keys'), { keys: ['Escape'] });
+          await new Promise(done => setTimeout(done, 600)); // it closes
+          await outboxAct(m.id, 'resend');
+        }, 'Sending…')}>Press Esc and resend</button>`}
         <button type="button" onClick=${() => act(m, 'resend')}>Resend</button>
         <button type="button" onClick=${() => act(m, 'discard')}>Discard</button></div>`}</div>`)}
     ${label && html`<div class="pending-label">${label}</div>`}</div>`;
@@ -160,5 +177,6 @@ export const Pending = memo(function Pending({ queued, outbox }) {
     ${group('Waiting until the agent runs again', by('held'), 'held')}
     ${group('', by('failed'), 'failed')}
     ${group('Sending…', by('sending'), 'sending')}
+    ${ready && by('sending').length > 0 && html`<${Held} key=${by('sending')[0].id} id=${id} />`}
   </div>`;
 });

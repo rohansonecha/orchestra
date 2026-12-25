@@ -152,3 +152,4 @@
   .bar:not(.slim):not(.column) { flex-wrap: wrap; padding: 11px 12px 11px 14px; } .bar:not(.slim):not(.column) .bar-text { flex-basis: 100%; }
   .bar:not(.slim):not(.column) .bar-buttons { flex: 1; } .bar:not(.slim):not(.column) .bar-buttons .btn { flex: 1; padding: 3px 8px; }
 }
+.held-line { color: var(--muted); }

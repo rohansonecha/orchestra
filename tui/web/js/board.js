@@ -2,9 +2,9 @@
 import { html, useState, useEffect, useRef, useMemo, useCallback } from '../vendor/preact-htm.js';
 import { path, post } from './api.js';
 import { navigate, useStore } from './store.js';
-import { Button, Icon, IconButton, Menu, StatusDot, local, timeAgo, usePhone } from './ui.js';
+import { Button, Icon, IconButton, Menu, StatusDot, local, openMenuAt, timeAgo, usePhone } from './ui.js';
 import { LEADS, boxLabel, cardFacts, columns, count, kindLabel } from './boardlogic.js';
-import { deleteChat, deleteTask, moveTask, run } from './actions.js';
+import { deleteChat, deleteTask, renameChat, moveTask, run } from './actions.js';
 import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, modelLabel } from './widgets.js';
 
 const FOLDED = 'board.folded';
@@ -89,6 +89,7 @@ function Card({ state, task, showProject, move, drag }) {
   const doc = task.docs.filter(d => d.exists);
   const items = [
     chat && { label: 'Open chat', icon: 'chat', onClick: () => navigate(href) },
+    chat && { label: 'Rename', icon: 'edit', onClick: () => renameChat(chat) },
     ...doc.map(d => ({ label: d.label, icon: 'doc', onClick: () => navigate(`#/doc/${enc(task.id)}/${enc(d.key)}`) })),
     { divider: true },
     { label: 'Move to…', icon: 'board', onClick: () => setDialog('move') },
@@ -105,7 +106,8 @@ function Card({ state, task, showProject, move, drag }) {
   const child = parent && parent.phase === task.phase && parent.project === task.project;
 
   return html`<article class=${`bd-card ${child ? 'child' : ''} ${drag.id === task.id ? 'dragged' : ''} ${task.needs_rohan ? 'needs' : ''}`}
-    draggable=${drag.on} onDragStart=${e => drag.start(e, task)} onDragEnd=${drag.end}>
+    draggable=${drag.on} onDragStart=${e => drag.start(e, task)} onDragEnd=${drag.end}
+    onContextMenu=${e => { if (e.target.closest('a:not(.bd-title)')) return; e.preventDefault(); openMenuAt(e.clientX, e.clientY, items, task.title); }}>
     <div class="bd-card-top">
       <${StatusDot} status=${task.status} />
       <a class="bd-title" href=${href} draggable=${false}>${task.title}</a>

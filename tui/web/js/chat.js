@@ -214,7 +214,7 @@ function Thread({ data, onSentRef }) {
         ${list}
         ${live && html`<div class="msg agent live"><${Markdown} text=${live} /></div>`}
         <div class="activity" aria-live="polite">${busy && html`<span class="working-mark" /><span class="ellipsis">${chat.status === 'starting' ? 'Starting…' : activity || 'Working…'}</span>`}</div>
-        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} queued=${queued} outbox=${outbox} />`}
+        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${chat.status === 'ready' && !chat.switching} queued=${queued} outbox=${outbox} />`}
       </div>
     </div>
     ${away && html`<button type="button" class=${cx('to-end', fresh && 'fresh')} onClick=${() => toEnd(true)}>
@@ -359,7 +359,13 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
       <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
         placeholder=${`Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}
-        onSend=${msg => post(path('chats', id, 'messages'), msg)}
+        onSend=${async msg => {
+          const r = await post(path('chats', id, 'messages'), msg);
+          // The agent draws a command's answer on its screen only.
+          const command = /^\/[a-z][\w:-]*/.exec(msg.text.trim());
+          if (command) toast(`Sent ${command[0]}. Its answer shows in the terminal.`, { action: { label: 'Open terminal', onClick: () => navigate(`#/terminal/${enc(id)}`) } });
+          return r;
+        }}
         onSent=${() => { if (onSentRef.current) onSentRef.current(); refresh(); }} />
     </div></div>
   </div>`;
