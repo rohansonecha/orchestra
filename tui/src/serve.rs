@@ -482,10 +482,17 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     let mut asks: std::collections::HashMap<&str, Vec<String>> = Default::default();
     // The API errors their last turns ended on.
     let mut errors: std::collections::HashMap<&str, Vec<String>> = Default::default();
+    let mut agents: std::collections::HashMap<&str, Vec<Value>> = Default::default();
     for s in &sessions {
         if let Some(m) = members.get(&s.id) {
             let status = live_status(s, &live, &procs);
             by_task.entry(m.task_id.as_str()).or_default().push(status);
+            agents.entry(m.task_id.as_str()).or_default().push(json!({
+                "id": s.id,
+                "role": m.role.as_str(),
+                "status": status,
+                "remote": crate::remote::json_for(&db, s),
+            }));
             if status == "waiting" {
                 asks.entry(m.task_id.as_str())
                     .or_default()
@@ -522,6 +529,8 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "phase": phases.column_of(&t.phase),
             "model": s.tag(),
             "status": status,
+            "remote": crate::remote::json_for(&db, s),
+            "agents": agents.get(t.id.as_str()).cloned().unwrap_or_default(),
             "age": ago(s.last_activity.max(s.created_at)),
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
             "asks": asks.get(t.id.as_str()).cloned().unwrap_or_default(),
@@ -892,6 +901,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "status": status,
         "error": (status == "failing").then(|| switch::turn_error(s, &procs)).flatten(),
         "folder_note": s.folder_note,
+        "remote": crate::remote::json_for(&db, s),
         "lead": db.lead_of_session(&s.id),
         "task_id": t.map(|r| r.id.as_str()),
         "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),

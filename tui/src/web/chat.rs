@@ -133,6 +133,17 @@ fn not_running() -> Resp {
     Resp::err(409, "The agent is not running.")
 }
 
+/// Why nothing went to the terminal of `sess`: its Sailbox may not wake.
+fn not_sent(sess: &Session, why: &str) -> Resp {
+    if !sess.remote {
+        return not_running();
+    }
+    let mut rest = why.trim_end_matches('.').chars();
+    let first = rest.next().map(|c| c.to_uppercase().to_string());
+    let text = format!("{}{}.", first.unwrap_or_default(), rest.as_str());
+    Resp::err(409, &text)
+}
+
 /// One item, written once and sent to everyone who follows the chat.
 #[derive(Debug, PartialEq)]
 pub struct Item {
@@ -644,7 +655,7 @@ pub fn keys(req: &Req, id: &str) -> Resp {
     match sent {
         Ok(true) => Resp::json(&json!({ "ok": true })),
         Ok(false) => Resp::err(409, "The agent no longer asks this. Nothing was sent."),
-        Err(_) => not_running(),
+        Err(e) => not_sent(&sess, &e),
     }
 }
 
@@ -745,7 +756,7 @@ pub fn interrupt(id: &str) -> Resp {
     };
     match stopped {
         Ok(()) => Resp::json(&json!({ "ok": true })),
-        Err(_) => not_running(),
+        Err(e) => not_sent(&sess, &e),
     }
 }
 
@@ -896,6 +907,24 @@ mod tests {
         assert_eq!((&d["after"], &d["items"]), (&json!("c"), &json!([])));
         assert!(body(&[("x", "1")], 0).since(&old).is_none());
         assert!(body(&[("a", "changed")], 0).since(&old).is_none());
+    }
+
+    #[test]
+    fn a_page_learns_why_a_sailbox_got_nothing() {
+        let mut sess = Session::new("s".into(), "p".into(), "/w".into(), Backend::Claude);
+        let said = |sess: &Session, why: &str| {
+            let r = not_sent(sess, why);
+            (r.status, String::from_utf8(r.body).unwrap())
+        };
+        let why = "not sent: the Sailbox did not wake: out of credits.";
+        assert!(said(&sess, why).1.contains("The agent is not running."));
+        sess.remote = true;
+        let (status, text) = said(&sess, why);
+        assert_eq!(status, 409);
+        assert!(
+            text.contains("\"Not sent: the Sailbox did not wake: out of credits.\""),
+            "{text}"
+        );
     }
 
     #[test]

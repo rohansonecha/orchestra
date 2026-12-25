@@ -78,7 +78,7 @@ pub fn pass(db: &Db, sessions: &[Session], live: &HashMap<String, bool>, procs: 
         return;
     };
     forget_old(&open_dir());
-    let running = || sessions.iter().filter(|s| live.contains_key(&s.name));
+    let running = || sessions.iter().filter(|s| looked_after(s, live));
     clock.retain(|id, _| running().any(|s| &s.id == id));
     for s in running() {
         let now = session::unix_now();
@@ -93,6 +93,12 @@ pub fn pass(db: &Db, sessions: &[Session], live: &HashMap<String, bool>, procs: 
             clock.remove(&s.id);
         }
     }
+}
+
+/// Whether `s` runs and is stopped here when nobody uses it. A session on a
+/// Sailbox is not: its box sleeps by itself.
+fn looked_after(s: &Session, live: &HashMap<String, bool>) -> bool {
+    live.contains_key(&s.name) && !s.remote
 }
 
 fn look(
@@ -245,6 +251,17 @@ mod tests {
         assert_eq!(idle(with(|l| l.stop.waited_on = true)), None);
         assert_eq!(idle(with(|l| l.failing = true)), None);
         assert_eq!(idle(with(|l| l.tmux_use = None)), None);
+    }
+
+    #[test]
+    fn a_session_on_a_sailbox_is_left_alone() {
+        let live = HashMap::from([("a".to_string(), false)]);
+        let backend = session::Backend::Claude;
+        let mut s = Session::new("a".into(), String::new(), "/w".into(), backend);
+        assert!(looked_after(&s, &live));
+        assert!(!looked_after(&s, &HashMap::new()));
+        s.remote = true;
+        assert!(!looked_after(&s, &live));
     }
 
     #[test]

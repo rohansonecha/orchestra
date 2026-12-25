@@ -16,6 +16,7 @@ use crate::docs::{self, DocStatus};
 use crate::docwatch;
 use crate::paths;
 use crate::phases::Phases;
+use crate::remote::{self, Saved};
 use crate::session::{self, Session, StopReason};
 use crate::spawn;
 use crate::task::Role;
@@ -157,6 +158,8 @@ pub struct DoneMember {
     pub background: bool,
     /// Seconds the cleanup has waited for it so far (`note_waits`).
     pub waited: u64,
+    /// It has no pane, but its Sailbox is awake: its agent may be at work.
+    pub box_only: bool,
 }
 
 impl DoneMember {
@@ -168,12 +171,32 @@ impl DoneMember {
             stop,
             background,
             waited: 0,
+            box_only: false,
+        }
+    }
+
+    /// A session without a pane whose Sailbox is awake.
+    fn on_box(m: &Member, s: &Session) -> Self {
+        let stop = StopFacts {
+            pane: PaneState::Idle,
+            attached: false,
+            looping: false,
+            waited_on: false,
+        };
+        DoneMember {
+            box_only: true,
+            ..DoneMember::new(m, s, (stop, false))
         }
     }
 
     /// Why it should not be stopped now; None when it may be. Background work
     /// counts only for workers: an orchestrator may leave a server running.
+    /// Without a pane there is nothing to stop: after the wait the cleanup
+    /// itself ends the box.
     fn busy(&self) -> Option<&'static str> {
+        if self.box_only {
+            return (self.waited < BUSY_WORKER_SECS).then_some("its Sailbox still works");
+        }
         let background = self.background && self.role != Role::Orchestrator;
         if session_may_stop(self.stop) && !background {
             return None;
@@ -210,8 +233,8 @@ pub fn stop_member(sess: &mut Session, why: &str) -> bool {
 /// or every worker when it moved to Done. Only running agents that are not at
 /// work are stopped (`session_may_stop`; for Done also `DoneMember::busy`).
 /// The orchestrator is left alone: a Done task is cleaned up later by
-/// `orchestra watch` (`tidy`), once the orchestrator has had its notice and
-/// gone idle. Returns the names stopped.
+/// `orchestra watch` (`tidy`), its Sailboxes too, once the orchestrator has had
+/// its notice and gone idle and no worker is at work. Returns the names stopped.
 pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let mut stopped = Vec::new();
     let Some(task) = db.task(task_id) else {
@@ -447,7 +470,7 @@ pub fn stuck(now: u64) -> bool {
     overdue(STARTED.load(Ordering::SeqCst), now)
 }
 
-fn overdue(started: u64, now: u64) -> bool {
+pub(crate) fn overdue(started: u64, now: u64) -> bool {
     started != 0 && now.saturating_sub(started) > STUCK_SECS
 }
 
@@ -569,7 +592,8 @@ fn may_clean_with(
 }
 
 /// What `plan_tidy` decides on: the open tasks with their running workers,
-/// and the Done tasks that need cleaning with all their running sessions.
+/// and the Done tasks that need cleaning with all their running sessions, and
+/// those without a pane whose Sailbox is awake.
 fn tidy_input(
     db: &Db,
     tasks_dir: &Path,
@@ -580,6 +604,7 @@ fn tidy_input(
     last_write: impl Fn(&Session) -> Option<u64>,
 ) -> Vec<TidyTask> {
     let phases = db.phases();
+    let boxes = db.remote_live();
     let running = |m: &Member| {
         sessions
             .iter()
@@ -602,9 +627,23 @@ fn tidy_input(
                 continue;
             }
             tidy.done_at = db.transitions_for(&t.id).last().map(|t| t.created_at);
+            // Unread, a box at work would look like none.
+            let Ok(boxes) = &boxes else { continue };
+            let awake = |m: &Member| {
+                boxes.iter().any(|b| {
+                    b.session_id == m.session_id && b.ready_at > 0 && b.state != remote::SLEEPING
+                })
+            };
+            let on_box = |m: &Member| {
+                let s = sessions.iter().find(|s| s.id == m.session_id)?;
+                awake(m).then(|| DoneMember::on_box(m, s))
+            };
             tidy.running = members
                 .iter()
-                .filter_map(|m| running(m).map(|s| DoneMember::new(m, s, look(s))))
+                .filter_map(|m| match running(m) {
+                    Some(s) => Some(DoneMember::new(m, s, look(s))),
+                    None => on_box(m),
+                })
                 .collect();
         } else {
             let briefs = db.worker_briefs(&t.id);
@@ -661,6 +700,80 @@ pub(crate) fn last_write(s: &Session) -> Option<u64> {
     at.duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+/// The box of a chat taken up again after its task's cleanup ends after it has
+/// slept this long.
+const TAKEN_UP_SECS: u64 = 3600;
+
+/// A Sailbox of a session of a Done task, as `box_may_end` sees it.
+#[derive(Debug, Clone)]
+struct DoneBox {
+    /// Its task's cleanup.
+    cleanup: Option<CleanupRow>,
+    /// Since when it sleeps; None while it does not.
+    asleep_since: Option<u64>,
+    /// Its running agent; None when that is stopped.
+    stop: Option<StopFacts>,
+    /// A message for the session is on its way.
+    message: bool,
+    /// When ending it last failed.
+    failed_at: Option<u64>,
+}
+
+fn box_may_end(b: &DoneBox, now: u64) -> bool {
+    let since = |at: u64| now.saturating_sub(at);
+    // Until then `cleanup_done` ends it. Afterwards that waits for the running
+    // agent, which nothing stops for being idle, so also when it kept something.
+    b.cleanup.is_some()
+        && b.asleep_since.is_some_and(|a| since(a) >= TAKEN_UP_SECS)
+        && !b.message
+        && b.stop.is_none_or(session_may_stop)
+        && b.failed_at.is_none_or(|at| since(at) > RETRY_KEPT_SECS)
+}
+
+/// End the Sailboxes of chats that were taken up again after the cleanup of
+/// their Done task, their work saved first. Nothing of the task runs then, and
+/// the next cleanup removes the worktree. All other boxes of Done tasks are
+/// `cleanup_done`'s. `failed`: external id of a box to
+/// when ending it failed.
+pub fn end_done_boxes(db: &Db, failed: &mut HashMap<String, u64>, now: u64) -> Result<(), String> {
+    let phases = db.phases();
+    let live = session::tmux_sessions();
+    // As in `tidy`: tmux could not be read.
+    if live.is_empty() {
+        return Ok(());
+    }
+    for row in db.remote_live()? {
+        let Some((task, _)) = db.task_for_session(&row.session_id) else {
+            continue;
+        };
+        if !phases.is_last(&task.phase) {
+            continue;
+        }
+        let Some(mut sess) = spawn::find_session(&row.session_id) else {
+            continue;
+        };
+        let runs = live.contains_key(&sess.name);
+        let facts = DoneBox {
+            cleanup: db.cleanup_row(&task.id),
+            asleep_since: (row.state == remote::SLEEPING).then(|| row.ran_at.max(row.saved_at)),
+            stop: runs.then(|| stop_facts(&sess, &live, now)),
+            message: db.outbox_waits(&sess.id),
+            failed_at: failed.get(&row.external_id).copied(),
+        };
+        if !box_may_end(&facts, now)
+            || (runs && !stop_member(&mut sess, &format!("task {} is done", short(&task.id))))
+        {
+            continue;
+        }
+        if let Err(e) = remote::upkeep::end(db, &sess) {
+            remote::log(&format!("{} not ended: {e}", row.box_id));
+            let _ = db.remote_set_note(&row.external_id, &format!("not ended: {e}"));
+            failed.insert(row.external_id.clone(), now);
+        }
+    }
+    Ok(())
 }
 
 /// What `cleanup_done` did.
@@ -731,11 +844,20 @@ fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf
 /// A task that is moved out of Done meanwhile keeps what is not removed yet,
 /// and gets no row. The caller holds `folder::lock_task`.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
-    cleanup_with(db, task_id, spawn::find_session)
+    cleanup_with(db, task_id, spawn::find_session, |s| {
+        crate::remote::upkeep::end(db, s)
+    })
 }
 
 /// `cleanup_done` with the session lookup passed in (tests).
-fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) -> Report {
+/// `end` as `remote::upkeep::end`; what it returns beside `Saved` is kept
+/// until the worktrees are gone.
+fn cleanup_with<L>(
+    db: &Db,
+    task_id: &str,
+    find: impl Fn(&str) -> Option<Session>,
+    end: impl Fn(&Session) -> Result<(Saved, L), String>,
+) -> Report {
     let mut r = Report::default();
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
@@ -744,8 +866,17 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         db.task(task_id)
             .is_some_and(|t| db.try_phases().is_ok_and(|p| p.is_last(&t.phase)))
     };
+    // Several sessions can share a worktree: all of them stop, and all work on
+    // Sailboxes comes back, before one is removed.
+    let mut stopped: Vec<Session> = Vec::new();
+    let mut in_use: Vec<String> = Vec::new();
+    // Else a message that waits starts a session again just before its worktree
+    // goes, in a new box that nothing ends.
+    let mut quiet: Vec<L> = Vec::new();
     for m in db.members_of(task_id) {
         if !still_done() {
+            // Those not looked at yet may work in the same worktrees.
+            stopped.clear();
             break;
         }
         let Some(mut sess) = find(&m.session_id) else {
@@ -758,9 +889,40 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
                     "{} ({}): a message is on its way to it, or another orchestra process is changing it",
                     sess.worktree_path, sess.name
                 ));
+                in_use.push(sess.worktree_path);
                 continue;
             }
             r.stopped.push(sess.name.clone());
+        }
+        if sess.remote {
+            match end(&sess) {
+                Ok((saved, lock)) => {
+                    quiet.push(lock);
+                    if saved == Saved::Aside {
+                        r.branches_kept.push(format!(
+                            "{}/wip: work of {} that is not in its worktree",
+                            crate::remote::namespace(&sess.id),
+                            sess.name
+                        ));
+                    }
+                }
+                Err(e) => {
+                    r.kept.push(format!(
+                        "{} ({}): its Sailbox did not end: {e}",
+                        sess.worktree_path, sess.name
+                    ));
+                    in_use.push(sess.worktree_path);
+                    continue;
+                }
+            }
+        }
+        stopped.push(sess);
+    }
+    // Work from any box may be in a worktree the task shares.
+    let received = stopped.iter().any(|s| s.remote);
+    for mut sess in stopped {
+        if in_use.contains(&sess.worktree_path) {
+            continue;
         }
         let Some((repo_root, wt, branch)) = sess.owned_worktree() else {
             continue;
@@ -801,7 +963,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             None if worktree::is_clean(&wt) && worktree::head_is_on(&wt, &branch) => branch.clone(),
             None => {
                 let saved = worktree::free_branch(&repo_root, &branch)
-                    .and_then(|b| worktree::save_detached(&wt, &b).map(|()| b));
+                    .and_then(|b| worktree::save_detached(&wt, &b, received).map(|()| b));
                 match saved {
                     Ok(b) => b,
                     Err(e) => {
@@ -815,7 +977,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             }
         };
         if !worktree::is_clean(&wt) {
-            if let Err(e) = worktree::commit_wip(&wt, short_id) {
+            if let Err(e) = worktree::commit_wip(&wt, short_id, received) {
                 r.kept.push(format!(
                     "{} ({work}): uncommitted changes, WIP commit failed: {e}",
                     wt.display()
@@ -878,6 +1040,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             }
         }
     }
+    drop(quiet);
     for root in roots.iter().filter(|_| still_done()) {
         for (dir, size) in remove_build_dirs(root, SHARED_BUILD_CAP, cargo_running()) {
             log(&format!(
@@ -1098,6 +1261,132 @@ mod tests {
 
     const NOW: u64 = 1_000_000;
 
+    #[test]
+    fn a_box_of_a_chat_taken_up_after_the_cleanup_ends_when_it_slept() {
+        let row = |kept: &str| {
+            Some(CleanupRow {
+                checked_at: NOW - 2 * RETRY_KEPT_SECS,
+                kept: kept.into(),
+            })
+        };
+        let good = || DoneBox {
+            cleanup: row(""),
+            asleep_since: Some(NOW - TAKEN_UP_SECS),
+            stop: Some(idle()),
+            message: false,
+            failed_at: None,
+        };
+        assert!(box_may_end(&good(), NOW));
+        type Change = fn(&mut DoneBox);
+        let cases: [(&str, bool, Change); 9] = [
+            ("its agent is stopped", true, |b| b.stop = None),
+            ("not cleaned up yet", false, |b| b.cleanup = None),
+            ("its worktree was made again", true, |b| {
+                b.cleanup.as_mut().unwrap().kept = "wt: made again for a chat".into()
+            }),
+            ("awake", false, |b| b.asleep_since = None),
+            ("asleep for less", false, |b| {
+                b.asleep_since = Some(NOW - TAKEN_UP_SECS + 1)
+            }),
+            ("on a question", false, |b| {
+                b.stop = Some(pane(PaneState::Waiting))
+            }),
+            ("a message comes", false, |b| b.message = true),
+            ("failed lately", false, |b| {
+                b.failed_at = Some(NOW - RETRY_KEPT_SECS)
+            }),
+            ("failed long ago", true, |b| {
+                b.failed_at = Some(NOW - RETRY_KEPT_SECS - 1)
+            }),
+        ];
+        for (what, want, change) in cases {
+            let mut b = good();
+            change(&mut b);
+            assert_eq!(box_may_end(&b, NOW), want, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_done_task_waits_for_a_box_at_work_without_a_pane() {
+        for role in [Role::Orchestrator, Role::Implementer] {
+            let t = || TidyTask {
+                running: vec![DoneMember {
+                    box_only: true,
+                    ..running("b", role, idle())
+                }],
+                ..done_task("t", 600)
+            };
+            let mut waits = HashMap::new();
+            // As in `tidy`, the tasks are read anew in each pass.
+            let mut pass = |now| {
+                let mut tasks = [t()];
+                let lines = note_waits(&mut waits, &mut tasks, now);
+                (lines, plan_tidy(&tasks, now))
+            };
+            let (lines, plan) = pass(NOW);
+            assert_eq!(
+                lines,
+                ["task t is done; cleanup waits for b (its Sailbox still works)"]
+            );
+            assert_eq!(plan, TidyPlan::default());
+            assert_eq!(pass(NOW + BUSY_WORKER_SECS - 1).1, TidyPlan::default());
+            // Nothing to stop: the cleanup ends the box, also when it is tried again.
+            for later in [0, 15] {
+                let (_, plan) = pass(NOW + BUSY_WORKER_SECS + later);
+                assert_eq!(plan.clean.as_deref(), Some("t"), "{role:?}");
+                assert!(plan.stop.is_empty(), "{plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_awake_without_a_pane_counts_as_running() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("orch", "default", IngestKind::Feature, "review", None)
+            .unwrap();
+        db.add_member(&t.id, "impl", Role::Implementer).unwrap();
+        db.move_phase(&t.id, "review", "done", None).unwrap();
+        let session = |id: &str| {
+            let mut s = Session::new(
+                format!("tmux-{id}"),
+                String::new(),
+                "/nowhere".into(),
+                crate::session::Backend::Claude,
+            );
+            s.id = id.into();
+            s
+        };
+        let sessions = [session("orch"), session("impl")];
+        let boxes = |db: &Db, live: &HashMap<String, bool>| {
+            let look = |_: &Session| (idle(), false);
+            let got = tidy_input(db, Path::new("/none"), &sessions, live, NOW, look, |_| None);
+            let of = |m: &DoneMember| (m.session_id.clone(), m.box_only);
+            got[0].running.iter().map(of).collect::<Vec<_>>()
+        };
+        let none = HashMap::new();
+        db.remote_add(&remote::RemoteBox {
+            external_id: "x".into(),
+            session_id: "impl".into(),
+            box_id: "sb".into(),
+            state: remote::STARTING.into(),
+            created_at: NOW,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(boxes(&db, &none), [], "never filled");
+        db.remote_set_ready("x", NOW).unwrap();
+        assert_eq!(boxes(&db, &none), [("impl".to_string(), true)]);
+        let pane = HashMap::from([("tmux-impl".to_string(), false)]);
+        assert_eq!(boxes(&db, &pane), [("impl".to_string(), false)]);
+        // `plan_tidy` decided on it: it does not hold up the cleanup again.
+        let orch = HashMap::from([("tmux-orch".to_string(), false)]);
+        let find = |id: &str| Some(session(id));
+        assert!(may_clean_with(&db, &t.id, &orch, find, |_| (idle(), false)));
+        db.remote_set_state("x", remote::SLEEPING, "").unwrap();
+        assert_eq!(boxes(&db, &none), []);
+    }
+
     fn worker(id: &str) -> TidyMember {
         TidyMember {
             session_id: id.into(),
@@ -1134,6 +1423,7 @@ mod tests {
             stop,
             background: false,
             waited: 0,
+            box_only: false,
         }
     }
 
@@ -1463,7 +1753,10 @@ mod tests {
         db.add_member(&t.id, "cleanup-test-impl-x1", Role::Implementer)
             .unwrap();
         assert_eq!(db.cleanup_row(&t.id), None);
-        assert_eq!(cleanup_with(&db, &t.id, |_| None), Report::default());
+        assert_eq!(
+            cleanup_with(&db, &t.id, |_| None, |_| Ok((Saved::Same, ()))),
+            Report::default()
+        );
         assert_eq!(db.cleanup_row(&t.id).unwrap().kept, "");
     }
 
@@ -1648,14 +1941,27 @@ mod tests {
         clone: &std::path::Path,
         wts: &[(&str, PathBuf)],
     ) -> (String, Report) {
-        run_cleanup_in("done", db, clone, wts)
+        run_cleanup_ending(db, clone, wts, false, |_| Ok((Saved::Same, ())))
     }
 
-    fn run_cleanup_in(
+    /// The same for sessions that are `remote`, whose boxes end by `end`.
+    fn run_cleanup_ending<L>(
+        db: &mut Db,
+        clone: &std::path::Path,
+        wts: &[(&str, PathBuf)],
+        remote: bool,
+        end: impl Fn(&Session) -> Result<(Saved, L), String>,
+    ) -> (String, Report) {
+        run_cleanup_in("done", db, clone, wts, remote, end)
+    }
+
+    fn run_cleanup_in<L>(
         phase: &str,
         db: &mut Db,
         clone: &std::path::Path,
         wts: &[(&str, PathBuf)],
+        remote: bool,
+        end: impl Fn(&Session) -> Result<(Saved, L), String>,
     ) -> (String, Report) {
         let t = db
             .create_task(
@@ -1674,22 +1980,28 @@ mod tests {
             )
             .unwrap();
         }
-        let r = cleanup_with(db, &t.id, |id| {
-            let (name, path) = wts
-                .iter()
-                .find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
-            let mut s = Session::new(
-                id.into(),
-                String::new(),
-                path.to_string_lossy().into(),
-                crate::session::Backend::Pi,
-            );
-            s.id = id.into();
-            s.repo_root = Some(clone.to_string_lossy().into());
-            s.branch = Some(format!("b-{name}"));
-            s.base_ref = Some("origin/trunk".into());
-            Some(s)
-        });
+        let r = cleanup_with(
+            db,
+            &t.id,
+            |id| {
+                let (name, path) = wts
+                    .iter()
+                    .find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
+                let mut s = Session::new(
+                    id.into(),
+                    String::new(),
+                    path.to_string_lossy().into(),
+                    crate::session::Backend::Pi,
+                );
+                s.id = id.into();
+                s.remote = remote;
+                s.repo_root = Some(clone.to_string_lossy().into());
+                s.branch = Some(format!("b-{name}"));
+                s.base_ref = Some("origin/trunk".into());
+                Some(s)
+            },
+            end,
+        );
         (t.id, r)
     }
 
@@ -1816,11 +2128,49 @@ mod tests {
         std::fs::write(wt.join("unsaved"), "x").unwrap();
         let mut db = Db::open_in_memory().unwrap();
         let wts = [("back", wt.clone())];
-        let (id, r) = run_cleanup_in("review", &mut db, &clone, &wts);
+        let end = |_: &Session| panic!("its box must not end");
+        let (id, r) = run_cleanup_in::<()>("review", &mut db, &clone, &wts, true, end);
         assert_eq!(r, Report::default());
         assert!(wt.join("unsaved").exists());
         assert!(!worktree::is_clean(&wt), "nothing is committed");
         assert_eq!(db.cleanup_row(&id), None);
+    }
+
+    #[test]
+    fn cleanup_ends_the_box_before_the_worktree() {
+        use crate::repo::tests::clone_fixture;
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let wt = worktree_fixture(tmp.path(), &clone, "box");
+        let wts = [("box", wt.clone())];
+        // Its work cannot come back now: nothing is removed.
+        let mut db = Db::open_in_memory().unwrap();
+        let no_end = |_: &Session| Err::<(Saved, ()), String>("no Sail".into());
+        let (id, r) = run_cleanup_ending(&mut db, &clone, &wts, true, no_end);
+        assert!(wt.exists());
+        assert!(r.kept[0].contains("no Sail"), "{:?}", r.kept);
+        assert!(db.cleanup_row(&id).unwrap().kept.contains("no Sail"));
+        // The lock that `end` returns: whether the worktree was there when it went.
+        struct Lock<'a>(&'a Path, &'a std::cell::Cell<Option<bool>>);
+        impl Drop for Lock<'_> {
+            fn drop(&mut self) {
+                self.1.set(Some(self.0.exists()));
+            }
+        }
+        let freed = std::cell::Cell::new(None);
+        // What the end brings back is on the branch, and no hook of it ran.
+        let mut db = Db::open_in_memory().unwrap();
+        let (_, r) = run_cleanup_ending(&mut db, &clone, &wts, true, |s| {
+            std::fs::write(PathBuf::from(&s.worktree_path).join("late"), "work").unwrap();
+            Ok((Saved::Done, Lock(&wt, &freed)))
+        });
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        assert!(!wt.exists());
+        assert_eq!(freed.get(), Some(false), "no message until it is gone");
+        assert_eq!(
+            crate::repo::git(&clone, &["show", "b-box:late"]).as_deref(),
+            Some("work")
+        );
     }
 
     #[test]

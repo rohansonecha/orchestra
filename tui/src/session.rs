@@ -141,6 +141,19 @@ pub struct Session {
     /// cleared when it is stopped (folder.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folder_note: Option<String>,
+    /// Its agent runs on its own Sailbox (remote/).
+    #[serde(
+        default,
+        deserialize_with = "is_true",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub remote: bool,
+}
+
+/// True only for `true`: sessions from before /teleport was removed carry an
+/// object under "remote".
+fn is_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde_json::Value::deserialize(d).map(|v| v == true)
 }
 
 /// One stretch of a conversation in one agent's own transcript.
@@ -181,6 +194,7 @@ impl Session {
             stopped: None,
             left_branch: None,
             folder_note: None,
+            remote: false,
         }
     }
 
@@ -426,6 +440,9 @@ option.
 Sessions that belong to a Kanban task can see it with `orchestra task status`.
 ";
 
+/// Instead of `ORCHESTRA_NOTE` for a session on a Sailbox.
+const REMOTE_NOTE: &str = include_str!("../templates/roles/remote.md");
+
 /// The system prompt of a project's orchestrator ("lead").
 const LEAD_NOTE: &str = include_str!("../templates/roles/project-orchestrator.md");
 
@@ -444,8 +461,10 @@ pub(crate) fn system_prompt_text(
     role: PromptRole,
     skills: &[String],
     phases: &crate::phases::Phases,
+    remote: bool,
 ) -> String {
-    let mut parts: Vec<String> = vec![ORCHESTRA_NOTE.to_string()];
+    let note = if remote { REMOTE_NOTE } else { ORCHESTRA_NOTE };
+    let mut parts: Vec<String> = vec![note.to_string()];
     match role {
         PromptRole::Plain => {}
         PromptRole::TaskOrchestrator => parts.push(crate::task::orchestrator_note(phases)),
@@ -502,13 +521,14 @@ fn prompt_role(db: &crate::db::Db, id: &str) -> PromptRole {
     }
 }
 
-/// Write the system prompt for session `id` into one file for
+/// Write the system prompt of `sess` into one file for
 /// --append-system-prompt. Returns its path.
 fn write_system_prompt(
-    id: &str,
+    sess: &Session,
     role: PromptRole,
     phases: &crate::phases::Phases,
 ) -> Option<PathBuf> {
+    let id = &sess.id;
     let mut skills = Vec::new();
     if let Ok(rd) = std::fs::read_dir(paths::skills_dir()) {
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -524,7 +544,7 @@ fn write_system_prompt(
             }
         }
     }
-    let content = system_prompt_text(role, &skills, phases);
+    let content = system_prompt_text(role, &skills, phases, sess.remote);
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -869,6 +889,11 @@ pub fn orchestra_bin() -> String {
             .unwrap_or_else(|| "orchestra".into());
     }
     let dst = paths::state_dir().join("bin").join("orchestra");
+    // Its file was replaced while it runs: what is installed now is newer.
+    let replaced = |e: &PathBuf| e.to_string_lossy().ends_with(" (deleted)");
+    if exe.as_ref().is_some_and(replaced) && dst.exists() {
+        return dst.to_string_lossy().to_string();
+    }
     if let Some(exe) = &exe {
         let bin = if install_copy(exe, &dst).is_ok() {
             &dst
@@ -950,9 +975,9 @@ fn find_running(json: &str, session_id: &str) -> Option<RunningClaude> {
 
 /// One `~/.claude/sessions/<pid>.json` record.
 pub(crate) struct ClaudeProc {
-    pid: u32,
-    proc_start: String,
-    session_id: String,
+    pub(crate) pid: u32,
+    pub(crate) proc_start: String,
+    pub(crate) session_id: String,
     tmux: String,
     former: Vec<String>,
     updated: u64,
@@ -1132,7 +1157,8 @@ pub(crate) fn followed(sess: &Session, procs: &[ClaudeProc]) -> Session {
 }
 
 fn follow_claude_rotation_in(procs: &[ClaudeProc], sess: &mut Session) -> bool {
-    if sess.backend != Backend::Claude {
+    // The link follows a remote session (remote/link.rs).
+    if sess.backend != Backend::Claude || sess.remote {
         return false;
     }
     let current = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
@@ -1349,6 +1375,7 @@ fn agent_env_command(sess: &Session) -> String {
 }
 
 /// The shell pieces `wrapper_script` puts together.
+#[derive(Clone, Copy)]
 struct Wrapper<'a> {
     agent_env: &'a str,
     ready_check: &'a str,
@@ -1470,12 +1497,61 @@ fn new_tmux_session(name: &str, dir: &str, script: &str) -> std::io::Result<()> 
 /// Left arrow (at column 0) and Ctrl+C are bound to detach-client so the
 /// user can return to the orchestra TUI without killing the agent. Use
 /// Escape to interrupt agent operations.
+///
+/// A new session on a Sailbox that does not start leaves nothing: its link
+/// needed its files before the start.
 pub fn spawn(sess: &Session) -> std::io::Result<()> {
+    let dir = paths::sessions_dir().join(&sess.name);
+    let new = sess.remote && !dir.join("state.json").exists();
+    let started = spawn_agent(sess);
+    if started.is_err() && new {
+        let ours = std::fs::read_to_string(dir.join("state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Session>(&t).ok())
+            .is_some_and(|s| s.id == sess.id);
+        if ours {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = std::fs::remove_dir_all(crate::remote::dir(&sess.id));
+        if let Ok(db) = crate::db::Db::open_default() {
+            let _ = db.remote_want_end(&sess.id);
+        }
+    }
+    started
+}
+
+/// Start only the pane of `sess`, to fetch what its agent on a Sailbox left
+/// there: the agent gets no message, and the saved session stays as it is. The
+/// worktree may be gone and is not made again: a cleanup may be removing it. So
+/// this never goes through `resume`.
+pub fn attach(sess: &Session) -> std::io::Result<()> {
+    let mut resumed = sess.clone_for_read();
+    // Never with its first prompt, also when no transcript came here.
+    resumed.origin = Origin::Resumed;
+    if resumed.backend == Backend::Claude {
+        resumed.external_id.get_or_insert_with(|| sess.id.clone());
+    }
+    let there = |p: &&str| Path::new(p).is_dir();
+    let repo = sess.repo_root.as_deref().unwrap_or_default();
+    let dir = [sess.worktree_path.as_str(), repo].into_iter().find(there);
+    let Some(dir) = dir else {
+        return Err(std::io::Error::other("its repository is gone"));
+    };
+    spawn_in(&resumed, dir, Some(sess))
+}
+
+fn spawn_agent(sess: &Session) -> std::io::Result<()> {
+    spawn_in(sess, &sess.worktree_path, None)
+}
+
+/// `spawn_agent` with the pane in `dir`. `fetch`: as `attach`, for this session
+/// as it is saved.
+fn spawn_in(sess: &Session, dir: &str, fetch: Option<&Session>) -> std::io::Result<()> {
     // tmux starts in another folder, without an error, when -c names a missing one.
-    if !Path::new(&sess.worktree_path).is_dir() {
+    if !Path::new(dir).is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("the directory {} does not exist", sess.worktree_path),
+            format!("the directory {dir} does not exist"),
         ));
     }
     let prompt = first_prompt(sess);
@@ -1505,7 +1581,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let _ = std::fs::remove_file(sess.ready_path());
     let settings = claude_settings(&sess.id, &role);
     let system_prompt = match sess.backend {
-        Backend::Pi | Backend::Claude => write_system_prompt(&sess.id, role, &db.phases()),
+        Backend::Pi | Backend::Claude => write_system_prompt(sess, role, &db.phases()),
         Backend::Codex => None,
     };
     let launch = launch_commands(sess, system_prompt.as_deref(), Some(&settings));
@@ -1516,19 +1592,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
-    // Without its files PATH would name a folder that is missing.
-    let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
-        Some((repo, _)) => match crate::cargo_share::write_setup(&repo) {
-            Ok(()) => cargo_env_line(sess),
-            Err(e) => {
-                eprintln!("cargo setup for {}: {e}", repo.display());
-                String::new()
-            }
-        },
-        None => String::new(),
-    };
-    // `*`: a rename moves the folder while the wrapper runs.
+    // `*`: a rename moves the folder while the wrapper runs. A box does not
+    // have this machine's file: its script brings the prompt.
     let read_prompt = match prompt {
+        Some(text) if sess.remote => format!("orchestra_prompt={};", sq(text)),
         Some(_) => format!(
             "orchestra_prompt=\"$(cat {}/*/{})\" || exit 1;",
             sq(&paths::sessions_dir().to_string_lossy()),
@@ -1537,20 +1604,62 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         None => String::new(),
     };
     let forget_prompt = match prompt {
-        Some(_) => format!("{} forget-prompt {}", sq(&orchestra_bin()), sq(&sess.id)),
-        None => "true".to_string(),
+        Some(_) if !sess.remote => {
+            format!("{} forget-prompt {}", sq(&orchestra_bin()), sq(&sess.id))
+        }
+        _ => "true".to_string(),
     };
-    let cmd_str = wrapper_script(&Wrapper {
+    let wrapper = Wrapper {
         agent_env: &agent_env_command(sess),
         ready_check: &ready_check,
         ready_marker: &ready_marker,
-        cargo_env: &cargo_env,
+        cargo_env: "",
         unstarted: &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
         read_prompt: &read_prompt,
         forget_prompt: &forget_prompt,
         first: &launch.first,
         restart: &launch.restart,
-    });
+    };
+    let cmd_str = if sess.remote {
+        // The script runs in the box, which shares no cargo folder; the link
+        // here touches the marker.
+        let there = Wrapper {
+            ready_check: "true",
+            ready_marker: "/tmp/orchestra-ready",
+            ..wrapper
+        };
+        // A conversation that has begun needs no prompt.
+        let again = Wrapper {
+            read_prompt: "",
+            first: &launch.restart,
+            ..there
+        };
+        let spec = crate::remote::StartSpec {
+            run: crate::remote::run_name(sess),
+            script: wrapper_script(&there),
+            again: wrapper_script(&again),
+            cwd: sess.worktree_path.clone(),
+            env: crate::remote::link::agent_vars(),
+            fetch: fetch.is_some(),
+        };
+        crate::remote::link::prepare(fetch.unwrap_or(sess), &spec)?
+    } else {
+        // Without its files PATH would name a folder that is missing.
+        let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
+            Some((repo, _)) => match crate::cargo_share::write_setup(&repo) {
+                Ok(()) => cargo_env_line(sess),
+                Err(e) => {
+                    eprintln!("cargo setup for {}: {e}", repo.display());
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        wrapper_script(&Wrapper {
+            cargo_env: &cargo_env,
+            ..wrapper
+        })
+    };
 
     // Write ~/.tmux.conf if it doesn't exist. The tmux server reads this
     // file on startup (before creating any sessions), so settings like
@@ -1582,7 +1691,7 @@ bind-key -n C-c detach-client
     let prompt_file = paths::sessions_dir()
         .join(name)
         .join(prompt_file_name(&sess.id));
-    match prompt {
+    match prompt.filter(|_| !sess.remote) {
         Some(text) => {
             if let Err(e) = write_prompt(&prompt_file, text) {
                 discard_prompt(&prompt_file);
@@ -1601,7 +1710,7 @@ bind-key -n C-c detach-client
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    if let Err(e) = new_tmux_session(name, &sess.worktree_path, &cmd_str) {
+    if let Err(e) = new_tmux_session(name, dir, &cmd_str) {
         discard_prompt(&prompt_file);
         return Err(e);
     }
@@ -2378,6 +2487,13 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
             }
         }
     }
+    if sess.remote && tmux_alive(&sess.name) {
+        // Its work comes here first. One that fails is saved at the box's end.
+        let slept = crate::remote::ask(sess, "sleep", std::time::Duration::from_secs(30));
+        if let Err(e) = slept {
+            crate::remote::log(&format!("{}: stopped without sleep: {e}", sess.name));
+        }
+    }
     // Another board may have stopped it just before this one got the lock.
     if !kill_tmux(&sess.name) && reason != StopReason::Command {
         return false;
@@ -3088,7 +3204,7 @@ mod tests {
     #[test]
     fn system_prompt_role_notes() {
         let seed = crate::phases::Phases::seed();
-        let with = system_prompt_text(PromptRole::TaskOrchestrator, &["S".into()], &seed);
+        let with = system_prompt_text(PromptRole::TaskOrchestrator, &["S".into()], &seed, false);
         let note = with
             .find("# You are the orchestrator of this Kanban task")
             .unwrap();
@@ -3100,10 +3216,10 @@ mod tests {
         assert!(!with.contains("{{PHASES}}"));
         assert!(with.contains("orchestra project notify"));
         assert!(with.contains("orchestra task merge <pr> --head"));
-        let plain = system_prompt_text(PromptRole::Plain, &[], &seed);
+        let plain = system_prompt_text(PromptRole::Plain, &[], &seed, false);
         assert!(!plain.contains("You are the orchestrator"));
         assert!(!plain.contains("project orchestrator of"));
-        let lead = system_prompt_text(PromptRole::Lead("orchestra".into()), &[], &seed);
+        let lead = system_prompt_text(PromptRole::Lead("orchestra".into()), &[], &seed, false);
         assert!(lead.contains("# You are the project orchestrator of orchestra"));
         assert!(lead.contains("any task of any project"));
         assert!(!lead.contains("never spawn tasks in another project"));
@@ -3134,6 +3250,15 @@ mod tests {
             "state":"Working","remote":{"cluster":"orch-a","infra":"k8s","endpoint":null}}"#;
         let s: Session = serde_json::from_str(old).unwrap();
         assert_eq!(s.name, "a");
+        assert!(!s.remote);
+    }
+
+    #[test]
+    fn remote_is_saved_only_when_set() {
+        let mut s = sess(Backend::Claude, "p");
+        assert!(!serde_json::to_string(&s).unwrap().contains("remote"));
+        s.remote = true;
+        assert!(s.clone_for_read().remote);
     }
 
     #[test]

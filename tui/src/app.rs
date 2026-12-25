@@ -212,6 +212,8 @@ pub(crate) struct Activity {
     /// Claude Code: background work left running after its turn, from its
     /// status bar, e.g. "2 shells, 1 monitor".
     pub(crate) background: Option<String>,
+    /// On a Sailbox: "☁ asleep · $0.12".
+    pub(crate) remote: Option<String>,
 }
 
 /// The last finished turn read from the panel session's tmux pane, for a
@@ -2658,6 +2660,15 @@ impl App {
             classify::result_label(kind, confidence),
             self.phases.label(phase)
         );
+        // Without a repo or on Codex it stays here.
+        let target = switch::start_target(
+            None,
+            model.as_ref(),
+            Some(&self.phase_target(phase)),
+            &self.config,
+        );
+        let remote =
+            in_repo && target.backend != Backend::Codex && crate::remote::by_default(project);
         let request = spawn::Request {
             prompt: prompt.to_string(),
             project: project.to_string(),
@@ -2674,7 +2685,7 @@ impl App {
         };
         self.start_on_thread(start, move || {
             let (session, warnings) = Db::open_default()
-                .and_then(|mut db| spawn::create(&mut db, &request))
+                .and_then(|mut db| spawn::create_on(&mut db, &request, remote))
                 .map_err(|e| format!("Not started: {e}"))?;
             let label = switch::Target {
                 backend: session.backend,
@@ -2854,6 +2865,21 @@ impl App {
             return true;
         }
         #[cfg_attr(test, allow(unreachable_code))]
+        if self.sessions[idx].remote {
+            // Its box may have to wake first.
+            let (sess, key) = (self.sessions[idx].clone_for_read(), key.to_string());
+            std::thread::spawn(move || {
+                if let Err(e) = crate::remote::wake(&sess) {
+                    crate::remote::log(&format!("{}: key not sent: {e}", sess.name));
+                    return;
+                }
+                let _ = crate::tmux::cmd(["send-keys", "-t", &exact_pane(&sess.name), &key])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+            return true;
+        }
         let ok = crate::tmux::cmd(["send-keys", "-t", &exact_pane(&name), key])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -3919,7 +3945,7 @@ impl App {
                     id: s.id.clone(),
                     name: s.name.clone(),
                     backend: s.backend,
-                    session: (!stopped || known_path.is_none() || find_codex_id)
+                    session: (!stopped || known_path.is_none() || find_codex_id || s.remote)
                         .then(|| s.clone_for_read()),
                     known_path,
                     find_codex_id,
@@ -4045,6 +4071,7 @@ impl App {
                     error: s.error,
                     last_active,
                     background: s.background,
+                    remote: s.remote,
                 },
             );
         }
@@ -4409,7 +4436,8 @@ impl App {
                         prompt.push_str(&spawn::origin_footer(&origin, sub));
                         let mut db = Db::open_default()?;
                         let known = crate::lead::known_repo(&db, &project);
-                        let (sess, warnings) = spawn::create(
+                        let remote = origin.remote || crate::remote::by_default(&project);
+                        let (sess, warnings) = spawn::create_on(
                             &mut db,
                             &spawn::Request {
                                 prompt,
@@ -4431,6 +4459,7 @@ impl App {
                                 said: None,
                                 model: task_model,
                             },
+                            remote,
                         )?;
                         let said = format!(
                             "Started {what} {} in {project} · {}",
@@ -4545,6 +4574,7 @@ impl App {
             src.backend,
         );
         dst.model = src.model.clone();
+        dst.remote = src.remote;
         dst.title = Some(if name.is_empty() {
             format!("{} (branch)", src.display_title())
         } else {
@@ -4558,13 +4588,20 @@ impl App {
         };
         self.start_on_thread(start, move || {
             let carried =
-                Self::branch_worktree(&src, &mut dst).map_err(|e| format!("Branch failed: {e}"))?;
-            switch::branch_conversation(&src, &mut dst)
-                .map_err(|e| dst.discard_new_worktree(format!("Branch failed: {e}")))?;
+                Self::copy_session(&src, &mut dst).map_err(|e| format!("Branch failed: {e}"))?;
             starts::launch(&dst)?;
             let said = format!("Branched {} into {}{carried}", src.name, dst.name);
             Ok(Started { session: dst, said })
         })
+    }
+
+    /// Give `dst` the work and the conversation of `src`, whose Sailbox brings
+    /// its work here first. Returns a note about the work for the status line.
+    fn copy_session(src: &Session, dst: &mut Session) -> Result<String, String> {
+        let note = crate::remote::save_for_copy(src);
+        let carried = Self::branch_worktree(src, dst)?;
+        switch::branch_conversation(src, dst).map_err(|e| dst.discard_new_worktree(e))?;
+        Ok(format!("{carried}{note}"))
     }
 
     /// Give `dst` its own worktree at `src`'s HEAD with `src`'s uncommitted
@@ -4631,8 +4668,16 @@ impl App {
         };
         let mut dst = Session::new(name.clone(), src.prompt.clone(), String::new(), src.backend);
         dst.model = src.model.clone();
+        dst.remote = src.remote;
         dst.title = Some(format!("{} ({prefix})", src.display_title()));
         dst.segments = src.segments.clone();
+        let refused = dst
+            .remote
+            .then(|| crate::remote::setup::refusal_for(target.backend));
+        if let Some(e) = refused.flatten() {
+            self.status_message = format!("Fork failed: {e}");
+            return;
+        }
         let target = target.clone();
         let label = target.label();
         let start = Start {
@@ -4645,8 +4690,7 @@ impl App {
             let failed =
                 |dst: &Session, e: String| dst.discard_new_worktree(format!("Fork failed: {e}"));
             let carried =
-                Self::branch_worktree(&src, &mut dst).map_err(|e| format!("Fork failed: {e}"))?;
-            switch::branch_conversation(&src, &mut dst).map_err(|e| failed(&dst, e))?;
+                Self::copy_session(&src, &mut dst).map_err(|e| format!("Fork failed: {e}"))?;
             let summary = switch::switch(&mut dst, &target).map_err(|e| failed(&dst, e))?;
             // The task exists before the agent starts, so the session's role
             // is known when its system prompt is written.
@@ -4816,7 +4860,15 @@ impl App {
         reason: session::StopReason,
         idle_minutes: u64,
     ) -> bool {
-        let stopped = self.change_session(idx, |s| session::stop(s, reason, idle_minutes));
+        let s = &self.sessions[idx];
+        let stopped = if s.remote && !cfg!(test) {
+            // Its box saves the work first: not on the main loop.
+            let mut copy = s.clone_for_read();
+            std::thread::spawn(move || session::stop(&mut copy, reason, idle_minutes));
+            true
+        } else {
+            self.change_session(idx, |s| session::stop(s, reason, idle_minutes))
+        };
         if stopped {
             self.reloaded_here = Some(Instant::now());
         }
@@ -6818,6 +6870,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_copy_of_a_session_on_a_sailbox_is_on_one_too() {
+        let (mut app, clone, _tmp) = repo_app();
+        app.sessions[0].worktree_path = clone.to_string_lossy().into();
+        app.sessions[0].remote = true;
+        // It has no conversation yet.
+        assert!(app.branch_session(0, "copy", None));
+        settle(&mut app);
+        let said = &app.status_message;
+        assert!(said.starts_with("Branch failed: "), "{said}");
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        // Codex cannot run there: refused before anything is made.
+        let codex = switch::Target {
+            backend: Backend::Codex,
+            model: None,
+        };
+        app.fork_session(0, &codex);
+        assert!(app.starting.is_empty());
+        let said = &app.status_message;
+        assert!(said.contains("Codex cannot run on a Sailbox"), "{said}");
+        let mut copy = app.sessions[0].clone_for_read();
+        assert!(switch::switch(&mut copy, &codex).is_err());
+    }
+
+    #[test]
     fn a_branch_that_does_not_start_says_so_and_leaves_no_worktree() {
         let (mut app, clone, _tmp) = repo_app();
         let transcript = pi_conversation(&mut app, 0, &clone);
@@ -7451,6 +7527,7 @@ pub(crate) mod tests {
                 codex_id: None,
                 claude_id: None,
                 pane_reply: None,
+                remote: None,
             }],
             panel: None,
             needs_rohan: HashSet::new(),
@@ -7513,6 +7590,7 @@ pub(crate) mod tests {
                 codex_id: None,
                 claude_id: Some("NEW".into()),
                 pane_reply: None,
+                remote: None,
             }],
             panel: None,
             needs_rohan: HashSet::new(),

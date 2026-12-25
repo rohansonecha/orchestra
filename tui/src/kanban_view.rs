@@ -32,6 +32,8 @@ pub struct TaskCard {
     pub workers: Vec<(String, Status)>,
     pub project: String,
     pub age: String,
+    /// The task has an agent on a Sailbox: `☁` before the age.
+    pub remote: bool,
     /// Title of the parent task, for sub-tasks.
     pub parent: Option<String>,
     /// Number of sub-tasks under this task.
@@ -1009,7 +1011,8 @@ fn render_column(
                 1 => " · 1 sub-task".to_string(),
                 n => format!(" · {n} sub-tasks"),
             };
-            let sub = format!("{proj_part}{} · {}{kids}", card.model, card.age);
+            let cloud = if card.remote { "☁ " } else { "" };
+            let sub = format!("{proj_part}{} · {cloud}{}{kids}", card.model, card.age);
             let lead = match (card.autopilot, card.own_model) {
                 (true, true) => " ⏵⏵ ◆ ",
                 (true, false) => " ⏵⏵ ",
@@ -2879,6 +2882,7 @@ mod tests {
                             workers: vec![("implementer".into(), Status::Working)],
                             project: "default".into(),
                             age: "2m".into(),
+                            remote: false,
                             parent: Some("Open tickets".into()),
                             subtasks: 0,
                             autopilot: true,
@@ -3090,6 +3094,20 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("· ● implementer"), "{text}");
+    }
+
+    #[test]
+    fn a_card_with_a_remote_agent_has_a_cloud() {
+        let area = Rect::new(0, 0, 400, 30);
+        let text = |vm: &KanbanViewModel| {
+            let mut buf = Buffer::empty(area);
+            render(&mut buf, area, vm);
+            screen(&buf, area)
+        };
+        let mut vm = sample_vm();
+        assert!(!text(&vm).contains('☁'));
+        vm.columns[1].cards[0].remote = true;
+        assert!(text(&vm).contains("☁ 2m"), "{}", text(&vm));
     }
 
     #[test]

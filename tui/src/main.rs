@@ -60,6 +60,7 @@ mod phases;
 mod poller;
 mod proc;
 mod promote;
+mod remote;
 mod rename;
 mod render;
 mod repo;
@@ -269,6 +270,9 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     }
     let subcommand = std::env::args().nth(1);
+    if remote::host::must_forward(subcommand.as_deref()) {
+        std::process::exit(remote::host::forward(std::env::args().skip(1).collect()));
+    }
     // These become an agent, or print for one: with the whole env file loaded
     // they would hand it every credential.
     let for_agent = [
@@ -278,6 +282,7 @@ fn main() -> anyhow::Result<()> {
         "claude-new",
         "claude-open",
         "codex-open",
+        "remote-host",
     ];
     if !subcommand
         .as_deref()
@@ -318,6 +323,34 @@ fn main() -> anyhow::Result<()> {
                     env!("CARGO_PKG_VERSION"),
                     env!("ORCHESTRA_GIT_COMMIT")
                 );
+                return Ok(());
+            }
+            // The box's side of a remote session (remote/host.rs).
+            "remote-host" => {
+                return remote::host::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
+            }
+            "remote" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = remote::upkeep::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            "remote-link" => {
+                return remote::link::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
+            }
+            "remote-snapshot" | "remote-apply" | "remote-status" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                let done = match cmd.as_str() {
+                    "remote-apply" => remote::host::apply_cli(&a),
+                    "remote-snapshot" => remote::host::snapshot_cli(&a),
+                    _ => remote::host::status_cli(),
+                };
+                if let Err(e) = done {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             "rename" => return rename_cli(),
@@ -490,7 +523,11 @@ fn main() -> anyhow::Result<()> {
                     std::process::exit(2);
                 }
                 let message = spawn::cli_message(spawn::current_session().as_ref(), &a[1]);
-                if let Err(e) = commands::send_to_session(&a[0], &message) {
+                let sent = match spawn::find_session(&a[0]) {
+                    Some(mut s) if s.remote => commands::send_or_resume(&mut s, &message),
+                    _ => commands::send_to_session(&a[0], &message),
+                };
+                if let Err(e) = sent {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }

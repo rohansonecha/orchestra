@@ -455,6 +455,12 @@ fn check_session(db: &Db, parent: &TaskRecord, sess: &Session) -> Result<Role, S
             "{name} runs on Codex, which promote does not support; start the part with orchestra spawn --sub"
         ));
     }
+    // Its box has the folder and the repo of now.
+    if sess.remote {
+        return Err(format!(
+            "{name} runs on a Sailbox, which promote does not support; start the part with orchestra spawn --sub --remote"
+        ));
+    }
     Ok(role)
 }
 
@@ -807,6 +813,10 @@ mod tests {
         worker.backend = Backend::Codex;
         let e = check_session(&db, &task, &worker).unwrap_err();
         assert!(e.starts_with("w runs on Codex"), "{e}");
+        worker.backend = Backend::Claude;
+        worker.remote = true;
+        let e = check_session(&db, &task, &worker).unwrap_err();
+        assert!(e.starts_with("w runs on a Sailbox"), "{e}");
     }
 
     #[test]

@@ -23,6 +23,8 @@ struct Owned {
     base: String,
     /// The cleanup removed it (`Session::left_branch`).
     left: bool,
+    /// A session that works in it runs on a Sailbox.
+    received: bool,
 }
 
 /// The name of the lock of `sess`'s folder: one per task, whose sessions share
@@ -68,6 +70,7 @@ pub fn ensure(sess: &mut Session) -> Result<(), String> {
         &owned.branches,
         &owned.branch,
         &owned.base,
+        owned.received,
     )
     .map_err(|e| format!("{gone} and could not be made again: {e}"))?;
     let db = Db::open_default();
@@ -111,6 +114,7 @@ pub fn ensure(sess: &mut Session) -> Result<(), String> {
 /// `all` with the same folder, or the orchestra worktree around it.
 fn owner(sess: &Session, all: &[Session]) -> Option<Owned> {
     let same = all.iter().filter(|s| s.worktree_path == sess.worktree_path);
+    let received = sess.remote || same.clone().any(|s| s.remote);
     let recorded = std::iter::once(sess)
         .chain(same)
         .find_map(|s| Some((s, s.owned_worktree()?)));
@@ -120,6 +124,7 @@ fn owner(sess: &Session, all: &[Session]) -> Option<Owned> {
         return Some(Owned {
             id: s.id.clone(),
             left: s.left_branch.is_some(),
+            received,
             root,
             path,
             branches,
@@ -132,6 +137,7 @@ fn owner(sess: &Session, all: &[Session]) -> Option<Owned> {
     Some(Owned {
         id: sess.id.clone(),
         left: false,
+        received,
         base: crate::repo::detect(&root)?.base_ref,
         root,
         path,
@@ -211,6 +217,7 @@ mod tests {
             branch: "worktree-w".into(),
             base: "origin/trunk".into(),
             left: true,
+            received: false,
         };
         assert_eq!(owner(&orch, &[]).as_ref(), Some(&want));
         let worker = sess("worker", folder);
@@ -221,6 +228,11 @@ mod tests {
         assert_eq!(plain.branches, ["worktree-w-saved", "worktree-w"]);
         assert_eq!(plain.base, "origin/main");
         assert!(!plain.left);
+        // Its files are the same as those of the worker on a Sailbox.
+        let mut remote = sess("remote", folder);
+        remote.remote = true;
+        assert!(owner(&remote, &all).unwrap().received);
+        assert!(owner(&all[2], &[remote]).unwrap().received);
     }
 
     #[test]
@@ -237,6 +249,7 @@ mod tests {
             branch: "worktree-w".into(),
             base: "origin/trunk".into(),
             left: false,
+            received: false,
         };
         assert_eq!(owner(&s, &[]), Some(want));
         assert_eq!(owner(&sess("s", "/nowhere"), &[]), None);

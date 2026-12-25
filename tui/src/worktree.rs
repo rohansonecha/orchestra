@@ -282,14 +282,16 @@ pub fn free_branch(root: &Path, base: &str) -> Result<String, String> {
 /// Make the removed worktree `path` of `root` again: on the branch git still
 /// lists for it, else on the first of `branches` that exists, else on a new
 /// `branch` from `base`. Commits it had on no branch get one first. Never
-/// deletes a branch. Also returns warnings. Runs git, without the network: not
-/// on the UI thread.
+/// deletes a branch. Also returns warnings. `received`: a branch may hold files
+/// from a Sailbox, so none may run as a hook. Runs git, without the network:
+/// not on the UI thread.
 pub fn make_again(
     root: &Path,
     path: &Path,
     branches: &[String],
     branch: &str,
     base: &str,
+    received: bool,
 ) -> Result<(Made, Vec<String>), String> {
     if path.exists() {
         return Err(format!("{} exists", path.display()));
@@ -323,6 +325,12 @@ pub fn make_again(
         // Git refuses to add a folder it still lists.
         let _ = run(root, &["worktree", "remove", "--force", &path_s]);
     }
+    let add = |args: &[&str]| {
+        run(
+            root,
+            &[hooks(received), &["worktree", "add", "--quiet"], args].concat(),
+        )
+    };
     let (made, added) = if let Some(b) = kept {
         let line = format!("branch refs/heads/{b}");
         let elsewhere = run(root, &["worktree", "list", "--porcelain"])?
@@ -330,31 +338,19 @@ pub fn make_again(
             .any(|l| l == line);
         if elsewhere {
             let at = format!("refs/heads/{b}");
-            let args = ["worktree", "add", "--quiet", "--detach", &path_s, &at];
-            (Made::Detached(b.clone()), run(root, &args))
+            (Made::Detached(b.clone()), add(&["--detach", &path_s, &at]))
         } else {
-            let args = ["worktree", "add", "--quiet", &path_s, b];
-            (Made::On(b.clone()), run(root, &args))
+            (Made::On(b.clone()), add(&[&path_s, b]))
         }
     } else {
         let commit = format!("{base}^{{commit}}");
         let found = git(root, &["rev-parse", "--verify", "--quiet", &commit]);
         let base = found.map_or("HEAD", |_| base);
-        let args = [
-            "worktree",
-            "add",
-            "--quiet",
-            "--no-track",
-            "-b",
-            branch,
-            &path_s,
-            base,
-        ];
         let made = Made::New {
             branch: branch.to_string(),
             base: base.to_string(),
         };
-        (made, run(root, &args))
+        (made, add(&["--no-track", "-b", branch, &path_s, base]))
     };
     if let Err(e) = added {
         let _ = remove_worktree_keep_branch(root, path);
@@ -607,20 +603,35 @@ pub fn head_is_on(worktree: &Path, branch: &str) -> bool {
     run_inside(worktree, &["merge-base", "--is-ancestor", "HEAD", &at]).is_ok()
 }
 
+/// git options that keep the repo's own hooks from running, for `received`
+/// files.
+fn hooks(received: bool) -> &'static [&'static str] {
+    if received {
+        &["-c", "core.hooksPath=/dev/null"]
+    } else {
+        &[]
+    }
+}
+
 /// Put a detached worktree on a new `branch` at its HEAD (`git switch -c`),
 /// keeping uncommitted changes, so a later commit lands on that branch.
 /// Fails when `branch` already exists.
-pub fn save_detached(worktree: &Path, branch: &str) -> Result<(), String> {
-    run_inside(worktree, &["switch", "--quiet", "-c", branch]).map(|_| ())
+/// `received` as for `commit_wip`.
+pub fn save_detached(worktree: &Path, branch: &str, received: bool) -> Result<(), String> {
+    let mut args = hooks(received).to_vec();
+    args.extend(["switch", "--quiet", "-c", branch]);
+    run_inside(worktree, &args).map(|_| ())
 }
 
 /// Commit every change in the worktree, untracked files included. Uses the
 /// configured identity; falls back to an orchestra one when none is set.
-pub fn commit_wip(worktree: &Path, task_short: &str) -> Result<(), String> {
+/// `received`: the files came from a Sailbox, so none may run as a hook.
+pub fn commit_wip(worktree: &Path, task_short: &str, received: bool) -> Result<(), String> {
     run_inside(worktree, &["add", "-A"])?;
     let msg = format!("orchestra: WIP saved when task {task_short} moved to Done");
     // A WIP save must not fail on a signing setup with no agent reachable.
-    let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
+    let mut args: Vec<&str> = hooks(received).to_vec();
+    args.extend(["-c", "commit.gpgsign=false"]);
     if run_inside(worktree, &["config", "user.email"]).is_err() {
         args.extend([
             "-c",
@@ -956,7 +967,14 @@ mod tests {
 
     fn again(repo: &Repo, wt: &Worktree) -> Result<(Made, Vec<String>), String> {
         let branches = ["no-such-branch".to_string(), wt.branch.clone()];
-        make_again(&repo.root, &wt.path, &branches, &wt.branch, "origin/trunk")
+        make_again(
+            &repo.root,
+            &wt.path,
+            &branches,
+            &wt.branch,
+            "origin/trunk",
+            false,
+        )
     }
 
     #[test]
@@ -978,7 +996,8 @@ mod tests {
         for (base, want) in [("origin/trunk", "origin/trunk"), ("no-such-ref", "HEAD")] {
             remove_worktree(&repo.root, &wt.path, &wt.branch).unwrap();
             let branches = std::slice::from_ref(&wt.branch);
-            let (made, _) = make_again(&repo.root, &wt.path, branches, &wt.branch, base).unwrap();
+            let (made, _) =
+                make_again(&repo.root, &wt.path, branches, &wt.branch, base, false).unwrap();
             let new = Made::New {
                 branch: wt.branch.clone(),
                 base: want.into(),
@@ -1043,11 +1062,11 @@ mod tests {
     }
 
     /// Make every checkout fail, after git made the folder.
-    fn failing_hook(clone: &Path) {
+    fn post_checkout(clone: &Path, does: &str) {
         use std::os::unix::fs::PermissionsExt;
         let hook = clone.join(".git/hooks/post-checkout");
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::write(&hook, format!("#!/bin/sh\n{does}\n")).unwrap();
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -1058,10 +1077,10 @@ mod tests {
         let (repo, wt, tip) = committed(&clone);
         remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
         // It exists, but is not among the branches to look for.
-        let e = make_again(&repo.root, &wt.path, &[], &wt.branch, "HEAD").unwrap_err();
+        let e = make_again(&repo.root, &wt.path, &[], &wt.branch, "HEAD", false).unwrap_err();
         assert!(e.contains("already exists"), "{e}");
         assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip.clone())));
-        failing_hook(&clone);
+        post_checkout(&clone, "exit 1");
         assert!(again(&repo, &wt).is_err());
         assert!(!wt.path.exists());
         assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip)));
@@ -1075,10 +1094,32 @@ mod tests {
         // No program can be given a NUL byte.
         let branches = ["no\0name".to_string(), wt.branch.clone()];
         assert!(branch_tip(&repo.root, &branches[0]).is_err());
-        let made = make_again(&repo.root, &wt.path, &branches, &wt.branch, "HEAD");
+        let made = make_again(&repo.root, &wt.path, &branches, &wt.branch, "HEAD", false);
         assert!(made.is_err(), "{made:?}");
         assert!(!wt.path.exists());
         assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip)));
+    }
+
+    #[test]
+    fn no_hook_runs_in_a_worktree_with_received_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        post_checkout(&clone, "touch hooked");
+        let path = clone.join(".orchestra/worktrees/w");
+        // On a new branch, and on one that is there.
+        for branches in [vec![], vec!["w".to_string()]] {
+            for received in [true, false] {
+                let made = make_again(&clone, &path, &branches, "w", &repo.base_ref, received);
+                assert!(made.is_ok(), "{made:?}");
+                assert_eq!(path.join("hooked").exists(), !received);
+                remove_worktree_keep_branch(&clone, &path).unwrap();
+                if branches.is_empty() {
+                    delete_branch(&clone, "w").unwrap();
+                }
+            }
+            crate::repo::tests::sh(&clone, &["branch", "-f", "w"]);
+        }
     }
 
     #[test]
@@ -1158,7 +1199,7 @@ mod tests {
         crate::repo::tests::sh(&clone, &["config", "gpg.program", "false"]);
         std::fs::write(wt.path.join("untracked"), "x").unwrap();
         assert!(!is_clean(&wt.path));
-        commit_wip(&wt.path, "abcd1234").unwrap();
+        commit_wip(&wt.path, "abcd1234", false).unwrap();
         assert!(is_clean(&wt.path));
         let subject = git(&wt.path, &["log", "-1", "--format=%s"]).unwrap();
         assert!(subject.starts_with("orchestra: WIP saved"), "{subject}");
@@ -1181,8 +1222,8 @@ mod tests {
         assert!(before[1].contains("README") && before[1].contains("new"));
         assert_eq!(current_branch(&wt), None);
         assert!(!is_clean(&wt));
-        assert!(commit_wip(&wt, "abcd1234").is_err());
-        assert!(save_detached(&wt, "saved").is_err());
+        assert!(commit_wip(&wt, "abcd1234", false).is_err());
+        assert!(save_detached(&wt, "saved", false).is_err());
         assert_eq!(main(), before);
     }
 
