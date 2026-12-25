@@ -3,6 +3,10 @@
 # stand-in tests and its own lock file: it finds every test, reports a failing
 # one, removes each test's temp dir when the test ends, and runs one at a time.
 set -euo pipefail
+if ! command -v flock >/dev/null || ! command -v timeout >/dev/null; then
+    echo "SKIP: needs flock and timeout"
+    exit 0
+fi
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 source "$TESTS/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
@@ -51,9 +55,19 @@ check "the second says that it waits" "$(cat "$HOME"/run[12] | grep -c '^waiting
 RC=0; timeout 30 flock "$ORCHESTRA_E2E_LOCK" bash "$T/e2e.sh" > "$HOME/run3" 2>&1 || RC=$?
 check "runs under a flock taken by hand" "$RC" 0
 
+# No outer flock process stays here: only e2e.sh can hold the lock.
+rm "$EVENTS"
+timeout 30 flock --no-fork "$ORCHESTRA_E2E_LOCK" bash "$T/e2e.sh" > "$HOME/run4" 2>&1 & a=$!
+for _ in $(seq 100); do [ -s "$EVENTS" ] && break; sleep 0.1; done
+got="$(flock -n "$ORCHESTRA_E2E_LOCK" echo free || echo held)"
+check "holds the lock itself while a test runs" "$got $(paste -sd' ' "$EVENTS")" "held start"
+RC=0; wait "$a" || RC=$?
+check "that run passes" "$RC" 0
+check "and frees the lock" "$(flock -n "$ORCHESTRA_E2E_LOCK" echo free || echo held)" free
+
 echo 'exit 1' > "$T/new.sh"
 RC=0; OUT="$(timeout 30 bash "$T/e2e.sh" 2>&1)" || RC=$?
 check "a failing test fails the run" "$RC $(grep -c '^=== FAILED: new ===' <<<"$OUT" || true)" "1 1"
 
-if [ "$FAIL" -gt 0 ]; then tail -n 20 "$HOME"/run[123]; echo "$OUT"; fi
+if [ "$FAIL" -gt 0 ]; then tail -n 20 "$HOME"/run[1234]; echo "$OUT"; fi
 echo "e2e_runner: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
