@@ -148,7 +148,7 @@ export function parseRoute(hash) {
 /** Go to a route: "#/board" or "/board". With `replace`, Back skips the present one. */
 export function navigate(route, { replace = false } = {}) {
   const hash = route.startsWith('#') ? route : '#' + route;
-  if (hash === location.hash) return;
+  if (hash === location.hash) { onRoute(); return; } // a visit all the same: the phone's menu closes
   if (replace) {
     history.replaceState(history.state, '', hash);
     trail.pop();

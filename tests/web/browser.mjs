@@ -474,6 +474,59 @@ try {
     await gone(row('Gamma part'));
   });
 
+  await step('a tap on the open page closes the menu', async () => {
+    if (!phone) return;
+    const top = name => page.locator('.side .top-row', { hasText: name });
+    const gamma = (await tasks('Gamma part'))[0].chats[0];
+    const pages = [
+      ['#/board', top('Board'), page.locator('.top-row.active', { hasText: 'Board' })],
+      ['#/artifacts', top('Artifacts'), page.locator('.top-row.active', { hasText: 'Artifacts' })],
+      ['#/settings', top('Settings'), page.locator('.top-row.active', { hasText: 'Settings' })],
+      ['#/new', top('New task'), page.locator('.top-row.active', { hasText: 'New task' })],
+      [`#/chat/${gamma}`, page.locator('.want', { hasText: 'Gamma part' }), page.locator('.want.active', { hasText: 'Gamma part' })],
+      [`#/chat/${gamma}`, page.locator('.side-list .project .row a', { hasText: 'Gamma part' }), page.locator('.project .row.active', { hasText: 'Gamma part' })],
+    ];
+    const closes = async (hash, tap) => {
+      await openMenu();
+      await tap();
+      await gone(page.locator('.drawer-open'));
+      assert.equal(await page.evaluate(() => location.hash), hash);
+    };
+    for (const [hash, link, active] of pages) {
+      await go(hash);
+      await active.waitFor({ state: 'attached' });
+      await closes(hash, () => link.tap());
+    }
+    // The buttons that open a page; what is typed there stays.
+    await go('#/new?project=web');
+    await page.locator('.top-row.active', { hasText: 'New task' }).waitFor({ state: 'attached' });
+    await newBox().fill('half a thought');
+    // The page follows the tap again after another choice on it.
+    const project = page.locator('.new-chips .pn-chip[title="Project"]');
+    await project.tap();
+    await page.getByRole('menuitemradio', { name: /^default/ }).tap();
+    await show(project.filter({ hasText: 'default' }));
+    await closes('#/new?project=web', () => button('New task in web').tap());
+    await show(project.filter({ hasText: 'web' }));
+    await boxIs(newBox(), 'half a thought');
+    const to = name => page.getByRole('radio', { name, exact: true });
+    const lead = '#/new?project=web&to=lead';
+    await go(lead);
+    await show(to('Orchestrator').and(page.locator('[aria-checked="true"]')));
+    await to('New task').tap();
+    await show(to('New task').and(page.locator('[aria-checked="true"]')));
+    await closes(lead, () => page.locator(`.side a[href="${lead}"]`).tap());
+    await show(to('Orchestrator').and(page.locator('[aria-checked="true"]')));
+    await boxIs(newBox(), 'half a thought');
+    await newBox().fill('');
+    await go('#/board/web');
+    await page.locator('.top-row.active', { hasText: 'Board' }).waitFor({ state: 'attached' });
+    await closes('#/board/web', async () => {
+      await button('More for web').tap();
+      await page.getByRole('menuitem', { name: 'Board', exact: true }).tap();
+    });
+  });
+
   await step('the server restarts', async () => {
     await openChat('Beta task');
     process.kill(Number(process.env.SERVE));
