@@ -907,7 +907,7 @@ mod tests {
         db.remote_set_state(&x, STARTING, said).unwrap();
         db.remote_set_note(&x, said).unwrap();
         let b = db.remote_of(&s.id).unwrap().unwrap();
-        assert!(!(b.error + &b.note).contains(|c: char| c == '\x1b' || c == '\u{9b}'));
+        assert!(!(b.error + &b.note).contains(['\x1b', '\u{9b}']));
     }
 
     #[test]
