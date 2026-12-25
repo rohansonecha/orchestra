@@ -445,6 +445,8 @@ pub(crate) struct App {
     /// a second or two) so the picker opens instantly.
     pub(crate) pi_models: Option<Vec<(String, String, String)>>,
     pub(crate) pi_models_rx: Option<std::sync::mpsc::Receiver<Vec<(String, String, String)>>>,
+    /// The last finished load listed no pi models.
+    pub(crate) pi_models_empty: bool,
     /// mtime of pi's models.json when `pi_models` was loaded.
     pub(crate) pi_models_mtime: Option<SystemTime>,
     /// A newer build is installed: both views' headers say to restart.
@@ -703,6 +705,7 @@ impl App {
             overlay: None,
             pi_models: None,
             pi_models_rx: None,
+            pi_models_empty: false,
             pi_models_mtime: None,
             new_build: false,
             side_rx: None,
@@ -1014,6 +1017,7 @@ impl App {
 
     /// Take a loaded list of pi models, and say what a reload changed.
     fn take_pi_models(&mut self, new: Vec<(String, String, String)>) {
+        self.pi_models_empty = new.is_empty();
         if new.is_empty() {
             return; // pi failed: the next one to need them tries again
         }
@@ -4361,8 +4365,12 @@ impl App {
                     self.config.model_for(Backend::Pi),
                     self.pi_models.as_deref().unwrap_or_default(),
                 ) else {
-                    self.status_message =
-                        "pi's models are still loading; try again in a moment".into();
+                    self.status_message = if self.pi_models_empty {
+                        "/btw needs a pi model, and pi listed none (add one to ~/.pi/agent/models.json)"
+                    } else {
+                        "pi's models are still loading; try again in a moment"
+                    }
+                    .into();
                     return false;
                 };
                 let sess = self.sessions[i].clone_for_read();
@@ -10567,6 +10575,18 @@ mod tests {
             app.status_message,
             "pi's models are still loading; try again in a moment"
         );
+    }
+
+    #[test]
+    fn btw_says_when_pi_lists_no_models() {
+        let (mut app, _) = board_app();
+        app.take_pi_models(vec![]);
+        assert!(!app.run_command("btw", "why?"));
+        assert_eq!(
+            app.status_message,
+            "/btw needs a pi model, and pi listed none (add one to ~/.pi/agent/models.json)"
+        );
+        assert!(app.pi_models_rx.is_some(), "a new load starts");
     }
 
     #[test]
