@@ -430,7 +430,7 @@ pub fn restart(sess: &mut Session) -> Result<(), String> {
     sess.state = session::SessionState::Initializing;
     sess.stopped = None;
     let started = session::spawn(sess).map_err(|e| e.to_string());
-    session::save_session(sess);
+    session::save_agent(sess);
     started
 }
 

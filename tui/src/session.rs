@@ -1922,6 +1922,28 @@ fn update_in(
     found
 }
 
+/// Save what starting its agent decided about `sess`: the agent, its
+/// conversation and that it runs. Its name, title and folder stay as saved,
+/// since it may have been renamed meanwhile, and a session deleted meanwhile
+/// is not written back.
+pub fn save_agent(sess: &mut Session) {
+    save_agent_in(&paths::sessions_dir(), &crate::lead::locks_dir(), sess);
+}
+
+fn save_agent_in(sessions: &Path, locks: &Path, sess: &mut Session) {
+    let started = sess.clone_for_read();
+    update_in(sessions, locks, sess, |s| {
+        s.backend = started.backend;
+        s.model = started.model;
+        s.origin = started.origin;
+        s.external_id = started.external_id;
+        s.former_ids = started.former_ids;
+        s.segments = started.segments;
+        s.state = started.state;
+        s.stopped = started.stopped;
+    });
+}
+
 /// Replace `sess` with `saved`, except its `state`, which comes from tmux.
 fn take_saved(sess: &mut Session, saved: Session) {
     let state = sess.state;
@@ -2081,13 +2103,13 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
     crate::commands::clear_stale(&sess.name);
     if tmux_sessions().contains_key(&sess.name) {
         // Already resumed by someone else: keep its agent and its marker.
-        save_session(sess);
+        save_agent(sess);
         return Ok(());
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Initializing;
     spawn(sess).map_err(|e| format!("Resume failed: {e}"))?;
-    save_session(sess);
+    save_agent(sess);
     Ok(())
 }
 
@@ -2188,6 +2210,39 @@ mod tests {
             assert_eq!(s.state, SessionState::Working);
         }
         assert!(!sessions.join("a").exists());
+    }
+
+    #[test]
+    fn saving_a_started_agent_keeps_a_rename_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, locks) = (dir.path().join("sessions"), dir.path().join("locks"));
+        let mut mine = Session::new("a".into(), "p".into(), "/w/a".into(), Backend::Claude);
+        let mut renamed = mine.clone_for_read();
+        renamed.name = "a2".into();
+        renamed.title = Some("new".into());
+        renamed.worktree_path = "/w/a2".into();
+        renamed.branch = Some("worktree-a2".into());
+        std::fs::create_dir_all(sessions.join("a2")).unwrap();
+        write_state(&sessions, &renamed);
+
+        mine.backend = Backend::Codex;
+        mine.model = Some("gpt-6".into());
+        mine.state = SessionState::Initializing;
+        save_agent_in(&sessions, &locks, &mut mine);
+        let saved = crate::spawn::find_session_in(&sessions, "a2").unwrap();
+        for s in [&mine, &saved] {
+            assert_eq!(s.name, "a2");
+            assert_eq!(s.title.as_deref(), Some("new"));
+            assert_eq!(s.worktree_path, "/w/a2");
+            assert_eq!(s.branch.as_deref(), Some("worktree-a2"));
+            assert_eq!(s.backend, Backend::Codex);
+            assert_eq!(s.model.as_deref(), Some("gpt-6"));
+            assert_eq!(s.state, SessionState::Initializing);
+        }
+
+        std::fs::remove_dir_all(sessions.join("a2")).unwrap();
+        save_agent_in(&sessions, &locks, &mut mine);
+        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
     }
 
     #[test]
