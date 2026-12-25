@@ -241,6 +241,14 @@ try {
     await show(answer('Approved: go ahead with the plan.'));
   });
 
+  await step('a view that does not load has a way out', async () => {
+    await page.route('**/js/artifacts.js', route => route.abort(), { times: 1 });
+    await go('#/artifacts');
+    await show(page.getByText('This page did not load'));
+    await button('Reload').click();
+    await show(page.getByText('No artifacts yet'));
+  });
+
   await step('the board asks before a move that approves', async () => {
     await go('#/board/web');
     const phase = async () => (await tasks('Alpha task'))[0].phase;

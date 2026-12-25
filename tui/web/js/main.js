@@ -5,7 +5,7 @@ import { artifactById, chatById, followChat, navigate, needsRohan, previousRoute
 import { chatHref } from './actions.js';
 import { ChatView, chatTitle } from './chat.js';
 import { Search, Sidebar, keyName } from './sidebar.js';
-import { EmptyState, IconButton, Spinner, cx, layerOpen, local, useMedia, usePhone } from './ui.js';
+import { Button, EmptyState, IconButton, Spinner, cx, layerOpen, local, useMedia, usePhone } from './ui.js';
 
 const enc = encodeURIComponent;
 
@@ -156,7 +156,8 @@ function View({ view, onClose }) {
   if (file === 'project.js') { props.name = props.project; delete props.project; }
   if (onClose) props.onClose = onClose;
   if (m.value && m.value[name]) return html`<${m.value[name]} ...${props} />`;
-  if (m.error) return html`<${EmptyState} icon="warning" title="This page did not load" text="Reload to try again." />`;
+  if (m.error) return html`<${EmptyState} icon="warning" title="This page did not load" text="The connection was lost, or orchestra has a new version. Your drafts are kept."
+    action=${html`<${Button} kind="primary" onClick=${() => location.reload()}>Reload<//>`} />`;
   return html`<div class="wait"><${Spinner} size=${20} /></div>`;
 }
 
