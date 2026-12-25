@@ -206,7 +206,7 @@ is "all are there" "$(python3 -c "import json; print(sum(c['status']=='ready' fo
 is "state in $SECS s" "$(python3 -c "print($SECS < 1)")" True
 
 echo "--- while another process writes ---"
-sqlite3 "$DB" 'begin immediate;' ".shell touch $HOME/locked; sleep 4" 'rollback;' &
+sqlite3 -cmd '.timeout 5000' "$DB" 'begin immediate;' ".shell touch $HOME/locked; sleep 4" 'rollback;' &
 until_true 5 [ -e "$HOME/locked" ]
 sleep 1.1
 SECS="$(curl -s -o "$HOME/state.json" -w '%{time_total}' -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/v2/state")"

@@ -174,7 +174,7 @@ mkdir "$HOME/copy"; cp -a "$O" "$HOME/copy/"; CO="$HOME/copy/.orchestra"
 # Of the original, one the copy has a row of and one it does not know.
 fake "add?id=sb_shared&name=$MACHINE-artifact-$SITE&age=5000" >/dev/null
 fake "add?id=sb_later&name=$MACHINE-artifact-later&age=5000" >/dev/null
-sqlite3 "$CO/orchestra.db" "delete from watcher_lease; update artifacts set status = 'live', task_id = null, session_id = 'one-id', box_id = 'sb_shared' where id = '$SITE'"
+sqlite3 -cmd '.timeout 5000' "$CO/orchestra.db" "delete from watcher_lease; update artifacts set status = 'live', task_id = null, session_id = 'one-id', box_id = 'sb_shared' where id = '$SITE'"
 # The original's watcher rests, or it would end sb_later as its own leftover.
 tmux kill-session -t =orchestra-watch
 asked() { grep -c 'GET /sailboxes?' "$S/requests" || true; }; N=$(asked)
