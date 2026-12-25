@@ -2,6 +2,7 @@
 // persisted to ~/.orchestra/config.json.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -37,37 +38,70 @@ pub struct Config {
     /// Width of the Kanban RHS conversation pane in percent (20..=75).
     #[serde(default)]
     pub kanban_rhs_pct: Option<u16>,
+    /// Tailscale logins that may use the web GUI. Unset: the owner of this
+    /// Tailscale node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_users: Option<Vec<String>>,
+    /// The web GUI's address, when `tailscale serve` does not tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
 }
 
 impl Config {
     pub fn load() -> Self {
-        Self::read(&paths::config_file()).unwrap_or_default()
+        Self::load_strict().unwrap_or_default()
+    }
+
+    /// The defaults when there is no file; an error when there is one that
+    /// cannot be read. Who may use the web GUI must not fall back to defaults.
+    pub fn load_strict() -> Result<Self, String> {
+        Self::load_strict_at(&paths::config_file())
+    }
+
+    fn load_strict_at(path: &Path) -> Result<Self, String> {
+        let failed = |e: String| format!("{}: {e}", path.display());
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| failed(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(failed(e.to_string())),
+        }
     }
 
     /// The settings in `path`; None when it is missing or not valid.
-    pub fn read(path: &std::path::Path) -> Option<Self> {
+    pub fn read(path: &Path) -> Option<Self> {
         serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
-    /// Make `change` to the settings on disk, and take the rest from there:
-    /// another process may have changed them since this copy was read.
+    /// `try_update` for a caller that has nobody to tell: `self` changes even
+    /// when nothing was saved.
     pub fn update(&mut self, change: impl FnOnce(&mut Config)) {
-        self.update_at(&paths::state_dir(), change);
+        let _ = self.try_update(change);
     }
 
-    fn update_at(&mut self, dir: &std::path::Path, change: impl FnOnce(&mut Config)) {
+    /// Make `change` to the settings on disk, and take the rest from there:
+    /// another process may have changed them since this copy was read. A file
+    /// that cannot be read is left alone: writing over it would lose who may
+    /// use the web GUI.
+    pub fn try_update(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+        self.update_at(&paths::state_dir(), change)
+    }
+
+    fn update_at(&mut self, dir: &Path, change: impl FnOnce(&mut Config)) -> Result<(), String> {
         let lock = crate::lead::open_lock(&dir.join("locks"), "config").ok();
         if let Some(l) = &lock {
             let _ = l.0.lock();
         }
         let path = dir.join("config.json");
+        let readable = Self::load_strict_at(&path);
         if let Some(saved) = Self::read(&path) {
             *self = saved;
         }
         change(self);
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = paths::write_atomic(&path, &s);
-        }
+        readable?;
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // Through a link to the file itself.
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        paths::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn suspend_after(&self) -> Option<std::time::Duration> {
@@ -255,28 +289,15 @@ mod tests {
         a.update_at(dir.path(), |c| {
             c.default_backend = Backend::Codex;
             c.set_model(Backend::Codex, Some("gpt-6".into()));
-        });
-        b.update_at(dir.path(), |c| c.pinned.push("session:x".into()));
+        })
+        .unwrap();
+        b.update_at(dir.path(), |c| c.pinned.push("session:x".into()))
+            .unwrap();
         let saved = Config::read(&dir.path().join("config.json")).unwrap();
         assert_eq!(saved.default_backend, Backend::Codex);
         assert_eq!(saved.model_for(Backend::Codex).as_deref(), Some("gpt-6"));
         assert_eq!(saved.pinned, ["session:x"]);
         assert_eq!(b, saved);
-    }
-
-    #[test]
-    fn a_broken_file_does_not_reset_the_settings() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("config.json");
-        std::fs::write(&file, "{not json").unwrap();
-        let mut c = Config {
-            theme: Some("light".into()),
-            ..Config::default()
-        };
-        c.update_at(dir.path(), |c| c.kanban_rhs_pct = Some(50));
-        let saved = Config::read(&file).unwrap();
-        assert_eq!(saved.theme.as_deref(), Some("light"));
-        assert_eq!(saved.kanban_rhs_pct, Some(50));
     }
 
     #[test]
@@ -321,6 +342,52 @@ mod tests {
             "google-vertex",
             "gemini-4-neon"
         ));
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert_eq!(Config::load_strict_at(&path), Ok(Config::default()));
+        for broken in [
+            "",
+            r#"{"web_users": ["#,
+            r#"{"web_users": ["a@b.c"], "kanban_rhs_pct": "x"}"#,
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(Config::load_strict_at(&path).is_err(), "{broken}");
+            let mut c = Config {
+                theme: Some("light".into()),
+                ..Config::default()
+            };
+            let saved = c.update_at(dir.path(), |c| c.kanban_rhs_pct = Some(50));
+            assert!(saved.is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+            // An open board goes on with its own settings.
+            assert_eq!(c.theme.as_deref(), Some("light"));
+            assert_eq!(c.kanban_rhs_pct, Some(50));
+        }
+    }
+
+    #[test]
+    fn an_update_keeps_who_may_use_the_web_gui() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"web_users": [], "web_url": "https://x"}"#).unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(&path, private).unwrap();
+        let mut old = Config::default();
+        old.update_at(dir.path(), |c| c.theme = Some("light".into()))
+            .unwrap();
+        let now = Config::read(&path).unwrap();
+        assert_eq!(now.web_users, Some(vec![]));
+        assert_eq!(now.web_url.as_deref(), Some("https://x"));
+        assert_eq!(now.theme.as_deref(), Some("light"));
+        let mode = std::fs::metadata(&path).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
     }
 
     #[test]
