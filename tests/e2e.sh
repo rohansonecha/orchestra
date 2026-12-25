@@ -10,6 +10,24 @@ if [ -z "${BIN:-}" ]; then
     BIN="$DIR/../tui/target/debug/orchestra"
 fi
 export BIN
+
+# One full run at a time on this machine: a run holds up to about 1 GB in
+# temp dirs. Before a run under `flock <this path> bash tests/e2e.sh`, flock
+# already holds the lock and passes its descriptor on; taking the lock again
+# would then wait forever. Tests must not inherit a descriptor: a process one
+# leaves behind would keep the lock.
+LOCK="${ORCHESTRA_E2E_LOCK:-/tmp/orchestra-e2e.lock}"
+held=""
+for fd in /proc/$$/fd/*; do
+    [ "$fd" -ef "$LOCK" ] || continue
+    fd="${fd##*/}"; held=yes
+    exec {fd}>&-
+done
+if [ -z "$held" ] && command -v flock >/dev/null; then
+    exec 9>>"$LOCK"
+    flock -n 9 || { echo "waiting for another run of the tests ($LOCK)"; flock 9; }
+fi
+
 # Marks every process of this run, for the trap below.
 export ORCH_E2E_RUN="$$"
 source "$DIR/lib/kill-env.sh"
@@ -40,9 +58,11 @@ trap interrupted INT TERM
 
 run() { # run <script> [part]: its output and exit status go to $LOGS
     local log="$LOGS/$*" start=$SECONDS rc=0
-    TMPDIR="$LOGS/tmp" bash "$DIR/$1.sh" "${@:2}" < /dev/null > "$log" 2>&1 &
+    local tmp; tmp="$(mktemp -d "$LOGS/tmp/XXXXXX")"
+    TMPDIR="$tmp" bash "$DIR/$1.sh" "${@:2}" < /dev/null > "$log" 2>&1 9>&- &
     trap "kill $! 2>/dev/null; wait $!; exit 143" TERM
     wait $! || rc=$?
+    rm -rf "$tmp" || true # now, not at the end: the disk may be small
     echo "$rc" > "$log.rc"
     echo "$([ "$rc" = 0 ] && echo ok || echo FAILED)  $*  $((SECONDS - start)) s"
 }
