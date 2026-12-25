@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use crate::app::{background_work, classify_pane, pane_capture, PaneState};
+use crate::app::{classify_pane, has_background_work, pane_capture, PaneState};
 use crate::db::{CleanupRow, Db, Member, TaskRecord, WorkerBrief};
 use crate::docs::{self, DocStatus};
 use crate::docwatch;
@@ -633,7 +633,7 @@ pub(crate) fn stop_facts(s: &Session, live: &HashMap<String, bool>, now: u64) ->
 
 /// `stop_facts`, and whether background work of the session runs.
 fn look(s: &Session, live: &HashMap<String, bool>, now: u64) -> (StopFacts, bool) {
-    let background = pane_capture(&s.name, 12).is_some_and(|t| background_work(&t).is_some());
+    let background = has_background_work(&s.name);
     (stop_facts(s, live, now), background)
 }
 

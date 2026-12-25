@@ -38,6 +38,7 @@ mod config;
 mod coverage;
 mod db;
 mod delete;
+mod delivery_log;
 mod docs;
 mod docwatch;
 mod env_backup;

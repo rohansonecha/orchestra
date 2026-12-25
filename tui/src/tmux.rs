@@ -2,12 +2,19 @@
 //! reach the real tmux server. Shell tests use tests/lib/tmux-isolation.sh.
 
 use std::ffi::{OsStr, OsString};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use crate::{delivery_log, proc};
 
 /// Names a private tmux socket (`tmux -L <name>`).
 pub const SOCKET_ENV: &str = "ORCHESTRA_TMUX_SOCKET";
 /// Set to 1 by test scripts; with no ORCHESTRA_TMUX_SOCKET, every tmux call is refused.
 pub const TEST_ENV: &str = "ORCHESTRA_TEST";
+/// How long `output` waits for tmux.
+const LIMIT: Duration = Duration::from_secs(20);
+/// `LIMIT` in whole seconds, for tests only.
+const LIMIT_ENV: &str = "ORCHESTRA_TEST_TMUX_SECS";
 
 /// The socket orchestra uses; None means tmux's default (or `$TMUX`'s).
 /// Unit tests always get a private one.
@@ -85,6 +92,57 @@ where
     without(c, crate::repo::file_names())
 }
 
+/// Run `tmux <args>` and collect its whole output; `ErrorKind::TimedOut` when
+/// tmux does not answer within `limit()`. tmux may still run a command whose
+/// caller was killed at the limit, so a timed-out call that types may have
+/// typed.
+pub fn output<I, S>(args: I) -> std::io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    timed(args, |c| proc::whole_output_within(c, None, limit()))
+}
+
+/// `output` for a command that reads `input` on its stdin.
+pub fn output_with_input<I, S>(args: I, input: &[u8]) -> std::io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    timed(args, |c| proc::whole_output_within(c, Some(input), limit()))
+}
+
+/// `run` on `tmux <args>`, with its duration in the delivery log.
+fn timed<I, S>(
+    args: I,
+    run: impl FnOnce(&mut Command) -> std::io::Result<Output>,
+) -> std::io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let args: Vec<OsString> = args
+        .into_iter()
+        .map(|a| a.as_ref().to_os_string())
+        .collect();
+    let start = Instant::now();
+    let out = run(&mut cmd(&args));
+    let first = args.first().map(|a| a.to_string_lossy());
+    delivery_log::tmux(first.as_deref().unwrap_or_default(), start.elapsed());
+    out
+}
+
+fn limit() -> Duration {
+    limit_from(std::env::var(LIMIT_ENV).ok().as_deref(), test_mode())
+}
+
+fn limit_from(secs: Option<&str>, test_mode: bool) -> Duration {
+    secs.filter(|_| test_mode)
+        .and_then(|s| s.parse().ok())
+        .map_or(LIMIT, Duration::from_secs)
+}
+
 /// `c` without the variables `names`. A tmux server started by
 /// orchestra keeps the environment of the call that started it and gives it
 /// to every pane, so the secrets of ~/.orchestra/env must not be in it.
@@ -136,6 +194,14 @@ mod tests {
         let c = without(Command::new("true"), &["A_KEY".into()]);
         let envs: Vec<_> = c.get_envs().collect();
         assert_eq!(envs, [(OsStr::new("A_KEY"), None)]);
+    }
+
+    #[test]
+    fn only_tests_shorten_the_limit() {
+        assert_eq!(limit_from(Some("2"), true), Duration::from_secs(2));
+        assert_eq!(limit_from(Some("2"), false), LIMIT);
+        assert_eq!(limit_from(Some("soon"), true), LIMIT);
+        assert_eq!(limit_from(None, true), LIMIT);
     }
 
     #[test]
