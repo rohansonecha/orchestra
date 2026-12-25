@@ -104,12 +104,19 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
     }
     let sail = Sail::open().map_err(said)?;
     if let Some(row) = db.remote_of(&sess.id)?.filter(|r| !r.box_id.is_empty()) {
-        let known = match sail.get(&row.box_id) {
-            Ok(b) => !b.ended(),
-            Err(e) if e.not_found() => false,
+        let (known, status) = match sail.get(&row.box_id) {
+            Ok(b) => (!b.ended(), b.status),
+            Err(e) if e.not_found() => (false, String::new()),
             Err(e) => return Err(said(e)),
         };
         if known && row.ready_at > 0 {
+            let row = if row.worktree == sess.worktree_path {
+                row
+            } else {
+                let sleeping = matches!(status.as_str(), "sleeping" | "paused" | "pausing");
+                move_box(&sail, db, sess, &row, sleeping, say)?;
+                db.remote_of(&sess.id)?.ok_or("the Sailbox was ended")?
+            };
             let replaced = lost_before(db, &row)?.map(|r| r.saved_at);
             let new = false;
             return Ok(Ready { row, new, replaced });
@@ -120,7 +127,12 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
     }
     let before = db.remote_all_of(&sess.id)?;
     let row = match db.remote_of(&sess.id)? {
-        Some(row) => row, // one whose making was cut short
+        // One whose making was cut short; `make` fills it at the folder of now.
+        Some(row) if row.worktree != sess.worktree_path => {
+            set_place(db, sess, &row)?;
+            db.remote_of(&sess.id)?.ok_or("the Sailbox was ended")?
+        }
+        Some(row) => row,
         None => {
             let recent = session::unix_now().saturating_sub(3600);
             let lost = before
@@ -186,6 +198,110 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             Err(e)
         }
     }
+}
+
+fn set_place(db: &Db, sess: &Session, row: &RemoteBox) -> Result<(), String> {
+    let branch = sess.branch.as_deref().unwrap_or_default();
+    db.remote_set_place(&row.external_id, &sess.worktree_path, branch)
+        .map_err(|e| format!("DB write failed: {e}"))
+}
+
+/// Bring a box to the folder, branch and task its session has now
+/// (`worker promote`). Every step may run twice.
+fn move_box(
+    sail: &Sail,
+    db: &Db,
+    sess: &Session,
+    row: &RemoteBox,
+    sleeping: bool,
+    say: &dyn Fn(&str),
+) -> Result<(), String> {
+    say("Moving its repo to a worktree of its own …");
+    let id = &row.box_id;
+    if sleeping {
+        sail.resume(id).map_err(said)?;
+    }
+    stop_host(sail, id)?;
+    let log = |dir: &str| {
+        let dir = history::claude_project_dir(dir);
+        dir.to_string_lossy().into_owned()
+    };
+    let task = db.task_for_session(&sess.id).map(|(t, _)| t.id);
+    let script = move_script(&Move {
+        old: &row.worktree,
+        new: &sess.worktree_path,
+        branch: sess.branch.as_deref().unwrap_or_default(),
+        old_log: &log(&row.worktree),
+        new_log: &log(&sess.worktree_path),
+        tasks: &paths::tasks_dir().to_string_lossy(),
+        former: &paths::state_dir().join("former-tasks").to_string_lossy(),
+        own_task: &task.unwrap_or_default(),
+    });
+    run(sail, id, &script, 180)?;
+    put_binary(sail, id)?;
+    start_host(sail, id)?;
+    db.remote_set_state(&row.external_id, super::RUNNING, "")
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    set_place(db, sess, row)
+}
+
+/// What `move_script` moves: paths in the box.
+struct Move<'a> {
+    old: &'a str,
+    new: &'a str,
+    branch: &'a str,
+    /// The folders of Claude Code's transcripts for `old` and `new`.
+    old_log: &'a str,
+    new_log: &'a str,
+    tasks: &'a str,
+    /// Where the documents of other tasks go.
+    former: &'a str,
+    own_task: &'a str,
+}
+
+/// Deletes nothing, and goes on where an earlier run was cut short. The repo
+/// goes through `$old.moving`: the new folder can be inside the old one.
+const MOVE: &str = r#"
+if [ ! -e "$new/.git" ]; then
+  [ -e "$old.moving/.git" ] || mv -T "$old" "$old.moving"
+  mkdir -p "$(dirname "$new")"
+  mv -T "$old.moving" "$new"
+fi
+[ -e "$old" ] || ln -s "$new" "$old"
+cd "$new"
+if [ "$(git symbolic-ref -q --short HEAD || true)" != "$branch" ]; then
+  if git symbolic-ref -q HEAD > /dev/null; then
+    git branch -M "$branch"
+    git branch --unset-upstream 2> /dev/null || true
+  else
+    git checkout -q -b "$branch"
+  fi
+fi
+if [ -d "$old_log" ] && [ ! -e "$new_log" ]; then mv -T "$old_log" "$new_log"; fi
+mkdir -p "$former"
+for d in "$tasks"/*/; do
+  [ -d "$d" ] || continue
+  n="$(basename "$d")"
+  [ "$n" = "$own_task" ] || mv -T "$tasks/$n" "$former/$n.$(date +%s%N)"
+done
+"#;
+
+fn move_script(m: &Move) -> String {
+    let values = [
+        ("old", m.old),
+        ("new", m.new),
+        ("branch", m.branch),
+        ("old_log", m.old_log),
+        ("new_log", m.new_log),
+        ("tasks", m.tasks),
+        ("former", m.former),
+        ("own_task", m.own_task),
+    ];
+    let set: String = values
+        .iter()
+        .map(|(name, v)| format!("{name}={}\n", sq(v)))
+        .collect();
+    set + MOVE
 }
 
 /// The box that `row` replaces: the last one an agent ran in, if it was lost.
@@ -717,6 +833,9 @@ fn stage_session(s: &Stage, sess: &Session) -> std::io::Result<()> {
         for (_, path, _) in host::documents(&paths::task_dir(&t.id)) {
             s.copy(&path)?;
         }
+    }
+    for (_, path) in super::briefs(&db, sess) {
+        s.copy(&path)?;
     }
     let Some(log) = switch::native_transcript(sess) else {
         return Ok(());
@@ -1268,6 +1387,100 @@ mod tests {
         // Ended by us: the next one replaces nothing.
         db.remote_ended(&three.external_id, 400).unwrap();
         assert_eq!(lost_before(&db, &add(4)).unwrap(), None);
+    }
+
+    /// Runs `move_script` twice in `tmp`, from its folder `old` to `new`.
+    fn moves(tmp: &Path, old: &str, new: &str, detached: bool) {
+        use crate::repo::tests::sh;
+        let at = |p: &str| tmp.join(p).to_string_lossy().into_owned();
+        let (from, to) = (tmp.join(old), tmp.join(new));
+        std::fs::create_dir_all(&from).unwrap();
+        sh(&from, &["init", "-q", "-b", "shared"]);
+        std::fs::write(from.join(".gitignore"), "ignored\n").unwrap();
+        sh(&from, &["add", "."]);
+        sh(&from, &["commit", "-q", "-m", "one"]);
+        if detached {
+            sh(&from, &["checkout", "-q", "--detach"]);
+        }
+        for f in ["loose", "ignored"] {
+            std::fs::write(from.join(f), f).unwrap();
+        }
+        for (dir, file) in [
+            ("log-a", "x.jsonl"),
+            ("tasks/p", "a.md"),
+            ("tasks/s", "b.md"),
+        ] {
+            std::fs::create_dir_all(tmp.join(dir)).unwrap();
+            std::fs::write(tmp.join(dir).join(file), "x").unwrap();
+        }
+        let head = work::git(&from, &["rev-parse", "HEAD"]).unwrap();
+        let script = move_script(&Move {
+            old: &at(old),
+            new: &at(new),
+            branch: "mine",
+            old_log: &at("log-a"),
+            new_log: &at("log-b"),
+            tasks: &at("tasks"),
+            former: &at("former"),
+            own_task: "s",
+        });
+        for _ in 0..2 {
+            let out = Command::new("sh")
+                .args(["-e", "-c", &script])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        }
+        let git = |args: &[&str]| work::git(&to, args).unwrap();
+        assert_eq!(git(&["branch", "--show-current"]), "mine");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["status", "--short"]), "?? loose");
+        assert!(to.join("ignored").exists() && !tmp.join(format!("{old}.moving")).exists());
+        assert!(tmp.join("log-b/x.jsonl").exists() && !tmp.join("log-a").exists());
+        assert!(tmp.join("tasks/s/b.md").exists() && !tmp.join("tasks/p").exists());
+        let former: Vec<_> = std::fs::read_dir(tmp.join("former"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(former.len(), 1);
+        assert!(former[0].join("a.md").exists());
+    }
+
+    #[test]
+    fn a_box_moves_to_the_new_folder() {
+        for detached in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            moves(tmp.path(), "it's a", "trees/b", detached);
+            let old = tmp.path().join("it's a");
+            assert_eq!(std::fs::read_link(old).unwrap(), tmp.path().join("trees/b"));
+        }
+        // Its orchestrator worked in the main checkout.
+        let tmp = tempfile::tempdir().unwrap();
+        moves(tmp.path(), "a", "a/.orchestra/worktrees/b", false);
+        assert!(!tmp.path().join("a/.git").exists());
+    }
+
+    #[test]
+    fn a_box_goes_on_moving_after_a_crash() {
+        let tmp = tempfile::tempdir().unwrap();
+        moves(tmp.path(), "a", "b", false);
+        // As if it had stopped after the first step.
+        std::fs::remove_file(tmp.path().join("a")).unwrap();
+        std::fs::rename(tmp.path().join("b"), tmp.path().join("a.moving")).unwrap();
+        let at = |p: &str| tmp.path().join(p).to_string_lossy().into_owned();
+        let script = move_script(&Move {
+            old: &at("a"),
+            new: &at("b"),
+            branch: "mine",
+            old_log: &at("log-a"),
+            new_log: &at("log-b"),
+            tasks: &at("tasks"),
+            former: &at("former"),
+            own_task: "s",
+        });
+        let done = Command::new("sh").args(["-e", "-c", &script]).status();
+        assert!(done.unwrap().success() && tmp.path().join("b/loose").exists());
+        assert!(tmp.path().join("a").is_symlink());
     }
 
     #[test]

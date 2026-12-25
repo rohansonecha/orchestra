@@ -33,7 +33,7 @@ LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
 CALLS = []  # method and path of every request but the tests' own
 STOPPING = False
-REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "secrets": 0, "wake": 0}  # how many of the next ones fail
+REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "secrets": 0, "wake": 0, "fetch": 0}  # how many of the next ones fail
 
 
 def unshare_command():
@@ -349,6 +349,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = x.run(["sh", "-c", script, "sh", q["path"], oct(int(q["mode"]))[2:], "file"], stdin=data)
                 return self.answer(200) if r.returncode == 0 else self.fail(500, r.stderr.decode())
             case ("GET", "files"):
+                if refused("fetch"):
+                    return self.fail(400, "no file today")
                 r = x.run(["cat", q["path"]])
                 return self.answer(200, raw=r.stdout) if r.returncode == 0 else self.fail(404, "no such file")
             case ("GET", "tunnel"):

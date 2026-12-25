@@ -311,18 +311,19 @@ pub fn mtime_ms(m: &std::fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Whether `key` may name a file: `doc/<name>`, `push/<name>`, or `log/` and
-/// at most four parts.
+/// Whether `key` may name a file: `doc/<name>`, `push/<name>`,
+/// `brief/<task>/<name>`, or `log/` and at most four parts.
 pub fn safe_key(key: &str) -> bool {
     let mut parts = key.split('/');
     let kind = parts.next();
     let names: Vec<&str> = parts.collect();
-    let most = match kind {
-        Some("doc" | "push") => 1,
-        Some("log") => 4,
+    let count = match kind {
+        Some("doc" | "push") => 1..=1,
+        Some("brief") => 2..=2,
+        Some("log") => 1..=4,
         _ => return false,
     };
-    key.len() <= 200 && (1..=most).contains(&names.len()) && names.iter().all(|n| safe_name(n))
+    key.len() <= 200 && count.contains(&names.len()) && names.iter().all(|n| safe_name(n))
 }
 
 /// One part of a key.
@@ -446,6 +447,7 @@ mod tests {
             "push/a-b_c.jpg",
             "log/x.jsonl",
             "log/id/subagents/w/agent.jsonl",
+            "brief/t-1/impl-plan.md",
         ] {
             assert!(safe_key(good), "{good}");
         }
@@ -465,6 +467,10 @@ mod tests {
             "log/a/b/c/d/e",
             "log/a/../b",
             "other/x",
+            "brief/x",
+            "brief/a/b/c",
+            "brief/../x",
+            "brief/t/.hidden",
             &long,
         ] {
             assert!(!safe_key(bad), "{bad}");

@@ -1294,6 +1294,20 @@ impl Db {
         Ok(())
     }
 
+    /// The folder and branch of the session in the box.
+    pub fn remote_set_place(
+        &self,
+        external_id: &str,
+        worktree: &str,
+        branch: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET worktree = ?2, branch = ?3 WHERE external_id = ?1",
+            params![external_id, worktree, branch],
+        )?;
+        Ok(())
+    }
+
     /// Both sides have this work now.
     pub fn remote_set_saved(
         &self,

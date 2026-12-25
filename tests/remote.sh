@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="done reopened web life unlinked aside heads pair ignored quiet link lost upgrade calls waking busy fetch undone tries cleaned unfilled branch" # the longest first
+PARTS="done reopened web life promote promote2 card unlinked aside heads pair ignored quiet link lost upgrade calls waking busy fetch undone tries cleaned unfilled branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -903,6 +903,141 @@ assert r['box'] == 'sb_1' and r['state'] == 'sleeping' and 'cost_usd' in r\" 2>/
     ok "by the same conversation" answers "[4] you said: back again" 30
     kill "$SERVE_PID"
     no_secrets
+}
+
+last_box() { sql "select box_id from remote_boxes where session_id='$ID' order by rowid desc limit 1"; }
+brief() { # brief <name>: a brief of the task, with a status line
+    mkdir -p "$O/tasks/$T"
+    printf '> status: in_progress; waiting_for: none; round: 1\n\n# %s\n' "$1" > "$O/tasks/$T/$1"
+}
+worker() { # worker <brief> [options]: starts an implementer, and uses it
+    sleep 1.1 # workers are named after the current second
+    "$BIN" task worker start --task "$T" --role implementer --brief "$O/tasks/$T/$1" --remote "${@:2}" > "$HOME/worker" 2>&1 || cat "$HOME/worker"
+    use "$(sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' "$HOME/worker")"
+}
+tasks() { sql "select count(*) from tasks"; }
+sessions() { ls -d "$O"/sessions/*/ | wc -l; }
+short() { git -C "$1" status --short | paste -sd,; }
+top() { git -C "$1" log -1 --format=%s; }
+
+test_card() {
+    echo "--- an extra worker on a Sailbox gets its own card ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    local parent="$T" pwt="$WT" docs="$O/tasks/$T" there="~/.orchestra/tasks/$T"
+    brief impl-plan.md; brief part.md
+    worker impl-plan.md
+    check "the first implementer is on the task's card" "$(tasks) $T" "1 $parent"
+    worker part.md --parallel
+    check "the second one has its own" "$(tasks) $(sql "select parent_id from tasks where id='$T'")" "2 $parent"
+    ok "it says so" grep -q "^It has its own card" "$HOME/worker"
+    ok "and what its box gets" grep -q "^Its Sailbox gets only the brief" "$HOME/worker"
+    check "its own worktree and branch" "$WT $(field branch)" "$REPO/.orchestra/worktrees/$S worktree-$S"
+    ok "it starts" answers "Your brief: $docs/part.md" 40
+    check "in a box of its own" "$(sql "select count(distinct box_id) from remote_boxes")" 3
+    send "run: ls $there"
+    ok "of the parent's documents it has only its brief" answers "[2] exit 0: part.md\"" 30
+    # In one turn: the work must be here before the word that it is done.
+    send "run: echo part > part.txt; git add .; git commit -qm part; sed -i '1s/in_progress; waiting_for: none/done; waiting_for: orchestrator/' $there/part.md; echo x > $there/plan.md; echo x > $there/evil.md"
+    ok "its brief says done here" until_true 30 grep -q '^> status: done; waiting_for: orchestrator' "$docs/part.md"
+    check "and its commit is on its branch by then" "$(git -C "$REPO" show "worktree-$S:part.txt" 2>&1)" part
+    send "run: echo and after"
+    answers "exit 0: and after" || true
+    sleep 2
+    check "it makes no document in the parent's directory" "$(ls "$docs" | paste -sd' ')" "impl-plan.md part.md"
+    echo more > "$pwt/parent.txt"; git -C "$pwt" add parent.txt; git -C "$pwt" commit -qm "of the parent"
+    send "run: git merge -q -m merged \"\$(orchestra task parent-commit)\" && ls parent.txt part.txt"
+    ok "it can merge the parent's last commit" answers "exit 0: parent.txt\\npart.txt" 30
+    T="$parent"
+    local before; before="$(tasks) $(sessions)"
+    echo "do it" > "$HOME/elsewhere.md"
+    "$BIN" task worker start --task "$T" --role implementer --brief "$HOME/elsewhere.md" --parallel --remote > "$HOME/worker" 2>&1 && check "a brief elsewhere is refused" no yes
+    ok "a brief elsewhere is refused, with the reason" grep -q "must be a file in $docs: its box gets no other files" "$HOME/worker"
+    check "and leaves nothing" "$(tasks) $(sessions)" "$before"
+    no_secrets
+}
+
+test_promote() {
+    echo "--- a worker on a Sailbox becomes a sub-task ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    local parent="$T" pwt="$WT" docs="$O/tasks/$T" there="~/.orchestra/tasks/$T"
+    brief part.md
+    worker part.md
+    local id="$ID"
+    check "a worker shares the card and the folder" "$T $WT" "$parent $pwt"
+    answers "Your brief: $docs/part.md" 40 || true
+    send "run: echo c > c.txt; git add .; git commit -qm c; echo loose > loose.txt; echo kept > ignored; echo added >> $there/part.md; echo ready"
+    answers "exit 0: ready" || true
+    "$BIN" task worker promote "$S" --task "$T" --title Part > "$HOME/promoted" 2>&1 && check "promote works" 0 0 || check "promote works" "$(cat "$HOME/promoted")" 0
+    use "$S"
+    check "it has a card under its task" "$(tasks) $(sql "select parent_id from tasks where id='$T'")" "2 $parent"
+    check "the same session" "$ID" "$id"
+    check "in its own worktree and branch" "$WT $(field branch)" "$REPO/.orchestra/worktrees/$S worktree-$S"
+    check "with its commit" "$(top "$WT")" c
+    check "and its uncommitted file" "$(short "$WT")" "?? loose.txt"
+    ok "the agent is told" answers "You are now a sub-task with your own card" 40
+    ok "it goes on with its conversation" sh -c "tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -t '=$S:' | grep -q 'resumed after 2 messages'"
+    check "in the same box" "$(sql "select count(*) from remote_boxes where session_id='$ID'")" 1
+    send "run: pwd; cat loose.txt ignored; git branch --show-current; ls $there; tail -1 $there/part.md"
+    ok "which has moved, with all its files" answers "[4] exit 0: $WT\\nloose\\nkept\\nworktree-$S\\npart.md\\nadded" 30
+    check "what it added to its brief is here" "$(tail -1 "$docs/part.md")" added
+    local was; was="$(git -C "$pwt" rev-parse HEAD) $(short "$pwt")"
+    send "run: echo d > d.txt; git add d.txt; git commit -qm d"
+    ok "its next commit is on its branch" until_true 30 sh -c "git -C '$REPO' log -1 --format=%s 'worktree-$S' | grep -qx d"
+    check "and changes nothing in the parent's folder" "$(git -C "$pwt" rev-parse HEAD) $(short "$pwt")" "$was"
+    no_secrets
+    local n; n="$(last_box)"
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    sql "update phase_transitions set created_at = created_at - 130 where task_id='$T'"
+    ok "Done ends its box" until_true 40 is "$n" terminated
+    ok "and removes its worktree" until_true 30 test ! -e "$WT"
+    check "its branch stays" "$(git -C "$REPO" show "worktree-$S:d.txt" 2>&1)" d
+    check "the parent's box runs on" "$(box sb_1 | sed 's/sleeping/running/')" running
+}
+
+test_promote2() {
+    echo "--- both sides changed a file, and the worker is promoted ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    local parent="$T" pwt="$WT" orch="$S" out
+    brief part.md; brief other.md
+    worker part.md
+    local one="$S"
+    answers "Your brief: " 40 || true
+    send "run: sleep 2; echo theirs > both.txt; echo written"
+    echo ours > "$pwt/both.txt"
+    ok "its work is kept aside" until_true 40 sh -c "'$BIN' remote list | grep -q 'not in the worktree'"
+    "$BIN" task worker promote "$S" --task "$T" > "$HOME/promoted" 2>&1 || cat "$HOME/promoted"
+    use "$S"
+    check "the new worktree has the box's version" "$(cat "$WT/both.txt" 2>&1)" theirs
+    check "the old folder keeps its own" "$(cat "$pwt/both.txt")" ours
+    ok "nothing is left aside" sh -c "! '$BIN' remote list | grep -q 'not in the worktree'"
+    echo "--- a promote whose save fails ---"
+    T="$parent"
+    worker other.md
+    answers "Your brief: " 40 || true
+    sail_do refuse/fetch/1000
+    send "run: echo last > last.txt; echo saved"
+    answers "exit 0: saved" || true
+    local before; before="$(tasks) $T $WT"
+    "$BIN" task worker promote "$S" --task "$T" > "$HOME/promoted" 2>&1 && check "it is refused" no yes
+    ok "it says why" grep -q "the work in its Sailbox could not be saved" "$HOME/promoted"
+    use "$S"
+    check "card and folder are as before" "$(tasks) $T $WT" "$before"
+    ok "and the agent runs" send "still there?"
+    ok "and answers" answers "you said: still there?" 30
+    sail_do refuse/fetch/0
+    echo "--- a worker is promoted from the parent's box ---"
+    local two="$S"
+    use "$orch"
+    send "run: orchestra task worker promote $one"
+    ok "not one that is no worker of the task" answers "$one is not a worker of this task" 30
+    send "run: orchestra task worker promote $two"
+    ok "its own worker, on the second try" answers "Promoted $two to sub-task" 60
+    use "$two"
+    check "which has a card" "$(tasks) $(sql "select parent_id from tasks where id='$T'")" "3 $parent"
+    check "and its work" "$(cat "$WT/last.txt" 2>&1)" last
 }
 
 no_secrets() {

@@ -184,6 +184,57 @@ pub fn kept_note(row: &RemoteBox) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// The documents
+// ---------------------------------------------------------------------------
+
+/// `file` as a document of the task whose directory is `dir`: a file, not a
+/// link, right in it.
+pub fn document_in(dir: &Path, file: &Path) -> Option<PathBuf> {
+    let name = file.file_name()?.to_str()?;
+    let there = file.parent()?.canonicalize().ok()?;
+    let path = dir.join(name);
+    // `asking-<session>` is the watcher's own record.
+    let ours = there == dir.canonicalize().ok()?
+        && proto::safe_name(name)
+        && !name.starts_with("asking-")
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+    ours.then_some(path)
+}
+
+/// The documents of its parent task that a session was handed as its brief:
+/// key and path. Its box gets these besides its own task's documents.
+pub fn briefs(db: &Db, sess: &Session) -> Vec<(String, PathBuf)> {
+    let task = db.task_for_session(&sess.id).map(|(t, _)| t);
+    let Some(parent) = task.and_then(|t| t.parent_id) else {
+        return Vec::new();
+    };
+    let mut handed: Vec<PathBuf> = db
+        .worker_briefs(&parent)
+        .into_iter()
+        .filter(|b| b.session_id == sess.id)
+        .map(|b| b.path.into())
+        .collect();
+    // The row is written only once the session has started.
+    handed.extend(crate::promote::brief_in_prompt(&sess.prompt));
+    briefs_in(&paths::task_dir(&parent), &parent, &handed)
+}
+
+/// Those of `candidates` that are documents in `dir`, that of the task `parent`.
+fn briefs_in(dir: &Path, parent: &str, candidates: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<_> = candidates
+        .iter()
+        .filter_map(|c| document_in(dir, c))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            Some((format!("brief/{parent}/{name}"), p.clone()))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+// ---------------------------------------------------------------------------
 // The work
 // ---------------------------------------------------------------------------
 
@@ -572,6 +623,101 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
         .map_err(|e| format!("DB write failed: {e}"))
 }
 
+/// Where the parent task's last commit is kept in the box's repo.
+const PARENT: &str = "refs/orchestra/parent";
+
+/// Make `commit` of the repo here known in the box of `sess`.
+pub fn send_commit(db: &Db, sess: &Session, commit: &str) -> Result<(), String> {
+    let row = db
+        .remote_of(&sess.id)?
+        .filter(|r| r.ready_at > 0)
+        .ok_or("its Sailbox is not ready")?;
+    let wt = Path::new(&sess.worktree_path);
+    let refs = work::Refs::default();
+    let have = known(wt, &row, &refs);
+    let snap = work::Snap {
+        branch: None,
+        head: commit.into(),
+        wip: commit.into(),
+        tree: work::git(wt, &["rev-parse", &format!("{commit}^{{tree}}")])?,
+    };
+    let file = work::Temp::new("bundle");
+    let new = {
+        let _lock = crate::lead::lock("remote-bundle")?;
+        work::bundle(wt, &snap, &refs, &have, &[], &file.0)?
+    };
+    let sail = Sail::open().map_err(setup::said)?;
+    let mut script = format!("cd {}\n", sq(&row.worktree));
+    if new {
+        let there = paths::state_dir().join("parent.bundle");
+        let there = there.to_string_lossy();
+        sail.put_file(&row.box_id, &file.0, &there, 0o600)
+            .map_err(setup::said)?;
+        script += &format!(
+            "git fetch --quiet --no-tags --no-write-fetch-head {} refs/orchestra/out/head\n",
+            sq(&there)
+        );
+    }
+    script += &format!("git update-ref {PARENT} {}", sq(commit));
+    setup::run(&sail, &row.box_id, &script, 150).map(|_| ())
+}
+
+/// What the box of `sess` holds, saved here first: for a new worktree.
+pub fn work_here(db: &Db, sess: &Session) -> Result<work::Snap, String> {
+    if let Some(row) = db.remote_of(&sess.id)? {
+        // Not `save`: that would also send the box a version to merge.
+        save_box(db, &row, true)
+            .map_err(|e| format!("the work in its Sailbox could not be saved: {e}"))?;
+    }
+    let ns = namespace(&sess.id);
+    let find = |name: &str| {
+        let rev = format!("{ns}/{name}");
+        work::git(
+            Path::new(&sess.worktree_path),
+            &["rev-parse", "--verify", "--quiet", &rev],
+        )
+        .map_err(|_| "no work of its Sailbox is here".to_string())
+    };
+    let snap = work::Snap {
+        branch: None,
+        head: find("head")?,
+        wip: find("wip")?,
+        tree: find("wip^{tree}")?,
+    };
+    // One that was never filled replaces a lost one, whose work this is.
+    let stale = db.remote_of(&sess.id)?.is_some_and(|r| {
+        r.ready_at > 0 && !kept_aside(&sess.id) && !snap.same_work(&r.last_head, &r.last_tree)
+    });
+    if stale {
+        return Err(
+            "the newest work of its Sailbox is not here; try again after its next turn".into(),
+        );
+    }
+    Ok(snap)
+}
+
+/// The new worktree of `sess` holds `snap`: nothing is kept aside any more.
+pub fn moved_out(db: &Db, sess: &Session, snap: &work::Snap) {
+    match db.remote_of(&sess.id) {
+        Ok(Some(row)) => {
+            let _ = db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, row.saved_at);
+            settle_aside(db, &row);
+        }
+        _ => {
+            for file in [aside_marker(&sess.id), told_blocked(&sess.id)] {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
+}
+
+/// Forget what both sides had: the session gets another task and folder.
+pub fn forget_sync(session_id: &str) {
+    for name in ["docs.json", "started", "push-refused"] {
+        let _ = std::fs::remove_file(dir(session_id).join(name));
+    }
+}
+
 /// Whether new work came from the box since it refused ours: it may have
 /// merged it.
 fn merged_since(row: &RemoteBox) -> bool {
@@ -865,7 +1011,9 @@ mod tests {
         assert!(b.ran_at > 100 && !b.all_saved());
         db.remote_set_saved(&x, "h2", "t2", 200).unwrap();
         db.remote_slept(&x).unwrap();
+        db.remote_set_place(&x, "/w2", "b2").unwrap();
         let b = db.remote_of(&s.id).unwrap().unwrap();
+        assert_eq!((b.worktree.as_str(), b.branch.as_str()), ("/w2", "b2"));
         assert_eq!((b.last_tree.as_str(), b.ran_at), ("t2", 200));
         assert!(b.all_saved());
         db.remote_want_end(&s.id).unwrap();
@@ -875,6 +1023,33 @@ mod tests {
         // Nothing revives it.
         db.remote_set_state(&x, RUNNING, "").unwrap();
         assert_eq!(db.remote_all_of(&s.id).unwrap()[0].state, ENDED);
+    }
+
+    #[test]
+    fn only_a_brief_in_the_parents_directory_travels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, other) = (tmp.path().join("t"), tmp.path().join("o"));
+        for d in [&dir, &other] {
+            std::fs::create_dir(d).unwrap();
+        }
+        for f in ["a.md", ".hidden", "asking-x"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        std::fs::write(other.join("b.md"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("link.md")).unwrap();
+        let all = [
+            dir.join("a.md"),
+            dir.join("../t/a.md"),
+            other.join("b.md"),
+            dir.join("link.md"),
+            dir.join("none.md"),
+            dir.join(".hidden"),
+            dir.join("asking-x"),
+        ];
+        assert_eq!(
+            briefs_in(&dir, "t", &all),
+            [("brief/t/a.md".to_string(), dir.join("a.md"))]
+        );
     }
 
     #[test]

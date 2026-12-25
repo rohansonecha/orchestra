@@ -803,9 +803,25 @@ impl Host {
     }
 
     fn send_docs(&mut self) {
-        let Some(dir) = self.docs_dir() else { return };
-        for (name, path, seen) in documents(&dir) {
-            let key = format!("doc/{name}");
+        let Some(own) = self.docs_dir() else { return };
+        let mut all: Vec<_> = documents(&own)
+            .into_iter()
+            .map(|(name, path, seen)| (format!("doc/{name}"), path, seen))
+            .collect();
+        // The main machine takes only what is a brief of this session.
+        for e in std::fs::read_dir(paths::tasks_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let task = e.file_name().to_string_lossy().into_owned();
+            let real = e.file_type().is_ok_and(|t| t.is_dir());
+            if real && proto::safe_name(&task) && e.path() != own {
+                let docs = documents(&e.path()).into_iter();
+                all.extend(docs.map(|(n, path, seen)| (format!("brief/{task}/{n}"), path, seen)));
+            }
+        }
+        for (key, path, seen) in all {
             if self.docs.get(&key) == Some(&seen) {
                 continue;
             }
@@ -831,8 +847,12 @@ impl Host {
             "push" => {
                 let _ = write_whole(&paths::uploads_dir().join(name), &whole);
             }
-            "doc" => {
-                let Some(path) = self.docs_dir().map(|d| d.join(name)) else {
+            "doc" | "brief" => {
+                let own = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.session.task.as_deref());
+                let Some(path) = own.and_then(|own| doc_path_in(own, &h.key)) else {
                     return;
                 };
                 let now = std::fs::symlink_metadata(&path)
@@ -1052,6 +1072,17 @@ fn jsonl_under(dir: &Path, key: &str, depth: u32, out: &mut Vec<(String, PathBuf
             out.push((key, path));
         }
     }
+}
+
+/// Where the document `key` belongs in the box of a session of the task `own`.
+fn doc_path_in(own: &str, key: &str) -> Option<PathBuf> {
+    let parts: Vec<&str> = key.split('/').collect();
+    let (task, name) = match parts.as_slice() {
+        ["doc", name] => (own, *name),
+        ["brief", task, name] if *task != own => (*task, *name),
+        _ => return None,
+    };
+    (proto::safe_name(task) && proto::safe_name(name)).then(|| paths::task_dir(task).join(name))
 }
 
 /// The documents in a task's directory: name, path, (mtime, size).
@@ -1443,6 +1474,25 @@ mod tests {
         assert_eq!(r.read(u64::MAX, 9), (r.end(), vec![]));
         r.clear();
         assert_eq!(r.start, r.end());
+    }
+
+    #[test]
+    fn documents_have_their_place() {
+        let at = |key: &str| doc_path_in("own", key);
+        let file = |task: &str| Some(paths::task_dir(task).join("a.md"));
+        assert_eq!(at("doc/a.md"), file("own"));
+        assert_eq!(at("brief/parent/a.md"), file("parent"));
+        for bad in [
+            "brief/own/a.md",
+            "doc/.a",
+            "brief/../a.md",
+            "brief/parent/..",
+            "brief/a.md",
+            "push/a.md",
+        ] {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+        assert_eq!(doc_path_in("..", "doc/a.md"), None);
     }
 
     #[test]

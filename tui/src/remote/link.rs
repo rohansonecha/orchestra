@@ -144,6 +144,16 @@ fn keep(base: Option<u64>, ours: Option<(u64, u64)>, theirs: (u64, u64)) -> Keep
     }
 }
 
+/// The key a document travels under. Its id is its name, or for a brief of the
+/// parent task the whole key.
+fn doc_key(id: &str) -> String {
+    if id.contains('/') {
+        id.to_string()
+    } else {
+        format!("doc/{id}")
+    }
+}
+
 /// Input on its way to the agent, by absolute offset.
 #[derive(Default)]
 struct Input {
@@ -1604,14 +1614,19 @@ impl Link {
                     self.refuse(&format!("{}: {e}", h.key));
                 }
             }
-            Some(("doc", name)) => {
+            Some((kind @ ("doc" | "brief"), name)) => {
+                let id = if kind == "brief" { &h.key } else { name };
+                // The box also sends documents that are no brief.
+                if kind == "brief" && self.doc_path(id).is_none() {
+                    return;
+                }
                 if let Some(whole) = self.parts.add(h, bytes, host::MAX_DOC as usize) {
                     let doc = Doc {
                         bytes: whole,
                         mtime: h.mtime,
                         came: Instant::now(),
                     };
-                    self.doc_came(name, doc);
+                    self.doc_came(id, doc);
                 }
             }
             _ => {}
@@ -1714,9 +1729,19 @@ impl Link {
 
     // --- documents ---
 
-    /// The document `name` as it is here: (hash, mtime).
-    fn our_doc(&self, name: &str) -> Option<(PathBuf, Vec<u8>, u64)> {
-        let path = self.docs_dir()?.join(name);
+    /// Where the document `id` is here. None for what is no brief of this
+    /// session: that is decided anew each time.
+    fn doc_path(&self, id: &str) -> Option<PathBuf> {
+        if !id.contains('/') {
+            return self.docs_dir().map(|d| d.join(id));
+        }
+        let briefs = super::briefs(&self.db, &self.sess);
+        briefs.into_iter().find(|(k, _)| k == id).map(|(_, p)| p)
+    }
+
+    /// The document `id` as it is here: path, content, mtime.
+    fn our_doc(&self, id: &str) -> Option<(PathBuf, Vec<u8>, u64)> {
+        let path = self.doc_path(id)?;
         let meta = std::fs::symlink_metadata(&path).ok()?;
         let bytes = (meta.is_file() && meta.len() <= host::MAX_DOC)
             .then(|| std::fs::read(&path).ok())
@@ -1752,16 +1777,16 @@ impl Link {
     }
 
     fn settle_doc(&mut self, name: &str, d: Doc) {
-        let Some(dir) = self.docs_dir() else { return };
+        let Some(path) = self.doc_path(name) else {
+            return;
+        };
         let theirs = hash(&d.bytes);
         let ours = self.our_doc(name);
         let known = ours.as_ref().map(|(_, b, m)| (hash(b), *m));
         let aside = |bytes: &[u8]| {
             let at = chrono::Local::now().format("%Y%m%d-%H%M%S");
-            let _ = write_whole(
-                &self.dir.join("conflicts").join(format!("{at}-{name}")),
-                bytes,
-            );
+            let file = format!("{at}-{}", name.replace('/', "-"));
+            let _ = write_whole(&self.dir.join("conflicts").join(file), bytes);
             super::log(&format!("{}: {name} changed on both sides", self.sess.name));
         };
         match keep(self.doc_base.get(name).copied(), known, (theirs, d.mtime)) {
@@ -1778,10 +1803,11 @@ impl Link {
                 if let (true, Some((_, bytes, _))) = (clash, &ours) {
                     aside(bytes);
                 }
-                let path = dir.join(name);
                 let free = match std::fs::symlink_metadata(&path) {
                     Ok(m) => m.is_file(),
-                    Err(_) => documents(&dir).len() < 200,
+                    // A box makes no file in its parent's directory.
+                    Err(_) if name.contains('/') => return,
+                    Err(_) => path.parent().is_some_and(|d| documents(d).len() < 200),
                 };
                 if free && write_whole(&path, &d.bytes).is_ok() {
                     self.set_base(name, theirs);
@@ -1794,7 +1820,7 @@ impl Link {
 
     fn send_doc(&mut self, name: &str, bytes: &[u8], mtime: u64, reset: bool) {
         self.doc_sent.insert(name.to_string(), hash(bytes));
-        for f in file_frames(&format!("doc/{name}"), bytes, mtime, reset) {
+        for f in file_frames(&doc_key(name), bytes, mtime, reset) {
             self.send(&f);
         }
     }
@@ -1802,7 +1828,12 @@ impl Link {
     /// Send the documents that changed here since the box had them.
     fn send_docs(&mut self) {
         let Some(dir) = self.docs_dir() else { return };
-        for (name, path, seen) in documents(&dir) {
+        let briefs = super::briefs(&self.db, &self.sess).into_iter();
+        let briefs = briefs.filter_map(|(key, path)| {
+            let m = std::fs::symlink_metadata(&path).ok()?;
+            (m.len() <= host::MAX_DOC).then(|| (key, path, (mtime_ms(&m), m.len())))
+        });
+        for (name, path, seen) in documents(&dir).into_iter().chain(briefs) {
             if self.docs.contains_key(&name) || self.doc_seen.get(&name) == Some(&seen) {
                 continue;
             }
@@ -2029,6 +2060,12 @@ mod tests {
     fn answers_to_a_replayed_screen_are_dropped() {
         assert_eq!(after_answer(b"\x1b[?1;2c"), None);
         assert_eq!(after_answer(b"\x1b[?1;2c\x1b[0nabc"), Some(&b"abc"[..]));
+    }
+
+    #[test]
+    fn a_brief_travels_under_its_whole_key() {
+        assert_eq!(doc_key("plan.md"), "doc/plan.md");
+        assert_eq!(doc_key("brief/t/a.md"), "brief/t/a.md");
     }
 
     #[test]
