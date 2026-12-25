@@ -122,6 +122,7 @@ Type `/task <prompt>` and press Enter (a plain prompt goes to the project orches
 - `/claude <prompt>` or `/codex <prompt>` starts that agent for one task; `/backend codex` makes it the default.
 - `/model` opens a picker for the default agent and model of new sessions.
 - A multi-line paste stays in the prompt as a `[Pasted text #1 +12 lines]` token and is sent in full. The reply box does the same. Claude Code gets your typed words as typed and your pastes as pasted; text sent with the CLI (`orchestra send`, `resume`, `project tell`) counts as pasted.
+- Claude Code's plugin recommendations are off in the sessions orchestra starts, and orchestra answers "Not now" if one still appears; your own Claude Code sessions keep them. To use a plugin from the official marketplace, install it from a normal terminal: sessions started or restarted after that load it.
 
 ### 4. Watch and steer a session
 
@@ -258,6 +259,7 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - `<repo>/.orchestra/bin/cargo`, first on the PATH of those sessions, keeps them apart. In a worktree, cargo run without it is refused: your own shell, a session started before the update, or a login shell (`bash -l`), which can drop it from PATH (Codex may run commands that way). Use `<repo>/.orchestra/bin/cargo` there.
 - Also refused: a path dependency or a workspace member outside the workspace's folder. Build with `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
 - A program started by cargo that runs the real cargo by its full path (`$CARGO`, `~/.cargo/bin/cargo`) on another workspace can get the first one's output: it must run `cargo` from PATH.
+- A cargo alias of your own that builds another workspace, or `cargo -Zscript` on another worktree's manifest, can get the wrong worktree's output: the launcher does not see what an alias stands for. Ordinary aliases such as `t = "test"` are fine.
 - A `rustc-wrapper` from a cargo config file is not used in worktrees: set `RUSTC_WRAPPER` in `~/.orchestra/env` to keep it.
 - `CARGO_TARGET_TMPDIR` is one folder for all worktrees: integration tests that write fixed file names there can clash.
 - Done cleanup deletes the shared folder when it passes 4 GiB and no cargo is running.

@@ -1,7 +1,7 @@
 #!/bin/bash
-# tests/e2e.sh — the tests that start sessions, all at the same time. They
-# mostly wait, and each has its own temp HOME and tmux server
-# (tests/lib/tmux-isolation.sh). Uses the debug build, or BIN.
+# tests/e2e.sh — every shell test, all at the same time. They mostly wait, and
+# each has its own temp HOME and tmux server (tests/lib/tmux-isolation.sh).
+# Uses the debug build, or BIN.
 #   bash tests/e2e.sh
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -10,12 +10,37 @@ if [ -z "${BIN:-}" ]; then
     BIN="$DIR/../tui/target/debug/orchestra"
 fi
 export BIN
+
+# One full run at a time on this machine: a run holds up to about 1 GB in
+# temp dirs. Before a run under `flock <this path> bash tests/e2e.sh`, flock
+# already holds the lock and passes its descriptor on; taking the lock again
+# would then wait forever. Keep that descriptor open: it holds the lock if the
+# outer flock is gone. Tests must not inherit it: a process one leaves behind
+# would keep the lock.
+LOCK="${ORCHESTRA_E2E_LOCK:-/tmp/orchestra-e2e.lock}"
+held=""
+for fd in /proc/$$/fd/*; do
+    [ "$fd" -ef "$LOCK" ] || continue
+    held="${fd##*/}"; break
+done
+if [ -z "$held" ] && command -v flock >/dev/null; then
+    exec 9>>"$LOCK"
+    flock -n 9 || { echo "waiting for another run of the tests ($LOCK)"; flock 9; }
+fi
+held="${held:-9}"
+
 # Marks every process of this run, for the trap below.
 export ORCH_E2E_RUN="$$"
 source "$DIR/lib/kill-env.sh"
 source "$DIR/lib/tmp.sh"
 
-TESTS=(basic first_session upgrade repo_and_prompt project_rename rename_conversation task_cli agent_env env_protect db_unavailable two_windows cargo_shared)
+# Every tests/*.sh, so that a new test also runs in CI. delivery.sh runs as
+# its parts, below.
+TESTS=()
+for f in "$DIR"/*.sh; do
+    name="$(basename "$f" .sh)"
+    case "$name" in e2e|run-all|delivery) ;; *) TESTS+=("$name") ;; esac
+done
 parts="$(bash "$DIR/delivery.sh" --list)"
 [ -n "$parts" ] || { echo "delivery.sh lists no parts"; exit 1; }
 for part in $parts; do TESTS+=("delivery $part"); done
@@ -35,9 +60,11 @@ trap interrupted INT TERM
 
 run() { # run <script> [part]: its output and exit status go to $LOGS
     local log="$LOGS/$*" start=$SECONDS rc=0
-    TMPDIR="$LOGS/tmp" bash "$DIR/$1.sh" "${@:2}" < /dev/null > "$log" 2>&1 &
+    local tmp; tmp="$(mktemp -d "$LOGS/tmp/XXXXXX")"
+    TMPDIR="$tmp" bash "$DIR/$1.sh" "${@:2}" < /dev/null > "$log" 2>&1 {held}>&- &
     trap "kill $! 2>/dev/null; wait $!; exit 143" TERM
     wait $! || rc=$?
+    rm -rf "$tmp" || true # now, not at the end: the disk may be small
     echo "$rc" > "$log.rc"
     echo "$([ "$rc" = 0 ] && echo ok || echo FAILED)  $*  $((SECONDS - start)) s"
 }
