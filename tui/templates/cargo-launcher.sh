@@ -16,6 +16,7 @@ IFS="$old_ifs"
 
 # What an outer cargo may have left, for another workspace.
 unset CARGO_PROFILE_DEV_CODEGEN_UNITS CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS CARGO_PROFILE_RELEASE_CODEGEN_UNITS CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS
+case "${OUT_DIR:-}" in */.orchestra/cargo-cache/*) unset OUT_DIR ;; esac
 case "${RUSTC_WORKSPACE_WRAPPER:-}" in */.orchestra/*/rustc-wrapper) unset RUSTC_WORKSPACE_WRAPPER ;; esac
 case "${RUSTC_WRAPPER:-}" in
 */.orchestra/rustc-wrapper)
@@ -74,6 +75,8 @@ case "$root/" in "$me"/worktrees/*) ;; *) exec "$real" "$@" ;; esac
 up=""; d="$root"
 while [ "$d" != "$me" ]; do up="$up/.."; d="$(dirname "$d")"; done
 key=$((1000000000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 1000000000))
+# Who has this key, and when it last built (cargo_trim.rs).
+{ mkdir -p "$me/cargo-cache/worktrees" && printf '%s\n' "$root" > "$me/cargo-cache/worktrees/$key"; } 2>/dev/null || :
 [ -z "${RUSTC_WRAPPER:-}" ] || export ORCHESTRA_RUSTC_WRAPPER="$RUSTC_WRAPPER"
 # Two keys: clippy puts its own wrapper in place of RUSTC_WORKSPACE_WRAPPER.
 export ORCHESTRA_CARGO_WORKSPACE="$root" RUSTC_WRAPPER="$me/rustc-wrapper" \

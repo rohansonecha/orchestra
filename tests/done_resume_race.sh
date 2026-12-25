@@ -37,12 +37,12 @@ slow() { # slow <name>: the lines that wait
 cat > "$HOME/bin/git" <<EOT2
 #!/bin/bash
 [[ " \$* " != *" fetch "* ]] || { $(slow fetch); }
+if [[ " \$* " == *" worktree remove "* ]]; then
+    "$(command -v git)" "\$@" || exit
+    $(slow remove)
+    exit 0
+fi
 exec "$(command -v git)" "\$@"
-EOT2
-cat > "$HOME/bin/pgrep" <<EOT2
-#!/bin/bash
-[ "\$*" != "-x cargo" ] || { $(slow pgrep); }
-exec "$(command -v pgrep)" "\$@"
 EOT2
 cat > "$HOME/bin/smudge" <<EOT2
 #!/bin/bash
@@ -173,17 +173,17 @@ check "model: with its work" "$(cd "$WT5" && ls | xargs)" "$ALL"
 check "model: it is the new one" "$(field "$ORCH5" model)" haiku
 
 echo "--- a message after the folder is removed, before the row ---"
-slowly pgrep 8
+slowly remove 8
 finish "$TASK2"
-check "pgrep: the folder is removed" "$(yes_if until_true 40 gone "$WT2")" yes
-check "pgrep: the row is not written yet" "$(yes_if has_row "$TASK2")" no
+check "removed: the folder is removed" "$(yes_if until_true 40 gone "$WT2")" yes
+check "removed: the row is not written yet" "$(yes_if has_row "$TASK2")" no
 say "$ORCH2" "before the row"
-check "pgrep: the message is answered" "$(yes_if until_true 50 answered "$ORCH2" "before the row")" yes
-quick pgrep
-check "pgrep: the row names the folder" "$(kept "$TASK2")" "$WT2: made again for a chat"
+check "removed: the message is answered" "$(yes_if until_true 50 answered "$ORCH2" "before the row")" yes
+quick remove
+check "removed: the row names the folder" "$(kept "$TASK2")" "$WT2: made again for a chat"
 api "$(field "$ORCH2" id)/stop" -X POST >/dev/null
 sql "update cleanups set checked_at = checked_at - 3700 where task_id = '$TASK2'"
-check "pgrep: once stopped, the folder is removed" "$(yes_if until_true 40 gone "$WT2")" yes
+check "removed: once stopped, the folder is removed" "$(yes_if until_true 40 gone "$WT2")" yes
 
 echo "--- a message while another resume starts the agent ---"
 until_true 10 has_row "$TASK2" || true
