@@ -21,14 +21,24 @@ pub enum Edit {
     Ignored,
 }
 
+/// The byte index of a char. Keys can come thousands at once, so typing must
+/// not walk the text char by char: `count` is fast, also in a debug build.
 fn byte_at(s: &str, char_idx: usize) -> usize {
+    let chars = s.chars().count();
+    if char_idx >= chars {
+        return s.len();
+    }
+    if chars == s.len() {
+        return char_idx; // all ASCII
+    }
     s.char_indices()
         .nth(char_idx)
         .map(|(i, _)| i)
         .unwrap_or(s.len())
 }
 
-fn prev_word(chars: &[char], mut pos: usize) -> usize {
+fn prev_word(s: &str, mut pos: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
     while pos > 0 && chars[pos - 1].is_whitespace() {
         pos -= 1;
     }
@@ -38,7 +48,8 @@ fn prev_word(chars: &[char], mut pos: usize) -> usize {
     pos
 }
 
-fn next_word(chars: &[char], mut pos: usize) -> usize {
+fn next_word(s: &str, mut pos: usize) -> usize {
+    let chars: Vec<char> = s.chars().collect();
     while pos < chars.len() && chars[pos].is_whitespace() {
         pos += 1;
     }
@@ -52,8 +63,7 @@ fn next_word(chars: &[char], mut pos: usize) -> usize {
 pub fn apply(input: &mut String, cursor: &mut usize, key: KeyEvent) -> Edit {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
-    let chars: Vec<char> = input.chars().collect();
-    let len = chars.len();
+    let len = input.chars().count();
     *cursor = (*cursor).min(len);
     let delete = |input: &mut String, from: usize, to: usize| {
         let (a, b) = (byte_at(input, from), byte_at(input, to));
@@ -73,27 +83,27 @@ pub fn apply(input: &mut String, cursor: &mut usize, key: KeyEvent) -> Edit {
         // Delete the previous word: Ctrl+W, Alt/Option+Backspace,
         // Ctrl+Backspace (some terminals send that one as Ctrl+H).
         KeyCode::Char('w') if ctrl => {
-            let p = prev_word(&chars, *cursor);
+            let p = prev_word(input, *cursor);
             delete(input, p, *cursor);
             *cursor = p;
         }
         KeyCode::Backspace | KeyCode::Char('\u{7f}') | KeyCode::Char('\u{8}') if ctrl || alt => {
-            let p = prev_word(&chars, *cursor);
+            let p = prev_word(input, *cursor);
             delete(input, p, *cursor);
             *cursor = p;
         }
         KeyCode::Char('h') if ctrl => {
-            let p = prev_word(&chars, *cursor);
+            let p = prev_word(input, *cursor);
             delete(input, p, *cursor);
             *cursor = p;
         }
         // Alt+D / Ctrl+Delete: delete the next word.
         KeyCode::Char('d') if alt => {
-            let n = next_word(&chars, *cursor);
+            let n = next_word(input, *cursor);
             delete(input, *cursor, n);
         }
         KeyCode::Delete if ctrl || alt => {
-            let n = next_word(&chars, *cursor);
+            let n = next_word(input, *cursor);
             delete(input, *cursor, n);
         }
         KeyCode::Char('k') if ctrl => delete(input, *cursor, len),
@@ -101,10 +111,10 @@ pub fn apply(input: &mut String, cursor: &mut usize, key: KeyEvent) -> Edit {
         KeyCode::Char('e') if ctrl => *cursor = len,
         KeyCode::Home => *cursor = 0,
         KeyCode::End => *cursor = len,
-        KeyCode::Left if ctrl || alt => *cursor = prev_word(&chars, *cursor),
-        KeyCode::Right if ctrl || alt => *cursor = next_word(&chars, *cursor),
-        KeyCode::Char('b') if alt => *cursor = prev_word(&chars, *cursor),
-        KeyCode::Char('f') if alt => *cursor = next_word(&chars, *cursor),
+        KeyCode::Left if ctrl || alt => *cursor = prev_word(input, *cursor),
+        KeyCode::Right if ctrl || alt => *cursor = next_word(input, *cursor),
+        KeyCode::Char('b') if alt => *cursor = prev_word(input, *cursor),
+        KeyCode::Char('f') if alt => *cursor = next_word(input, *cursor),
         KeyCode::Char('b') if ctrl => *cursor = cursor.saturating_sub(1),
         KeyCode::Char('f') if ctrl => *cursor = (*cursor + 1).min(len),
         KeyCode::Backspace => {
@@ -180,6 +190,25 @@ mod tests {
         }
         assert_eq!(run("fix the bug", 3, k(KeyCode::Char('k'), C)).0, "fix");
         assert_eq!(run("fix the bug", 4, k(KeyCode::Delete, C)).0, "fix  bug");
+    }
+
+    #[test]
+    fn typing_goes_to_the_cursor() {
+        for (start, cursor, want) in [
+            ("fix", 3, "fixx"),
+            ("fix", 1, "fxix"),
+            ("é→b", 3, "é→bx"),
+            ("é→b", 2, "é→xb"),
+            ("é→b", 0, "xé→b"),
+            ("ab", 9, "abx"),
+        ] {
+            let at = cursor.min(start.chars().count()) + 1;
+            assert_eq!(
+                run(start, cursor, k(KeyCode::Char('x'), N)),
+                (want.into(), at, Edit::Changed),
+                "{start} at {cursor}"
+            );
+        }
     }
 
     #[test]
