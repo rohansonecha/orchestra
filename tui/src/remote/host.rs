@@ -476,7 +476,7 @@ impl Host {
                 _ => {
                     let ended = a.child.try_wait().ok().flatten();
                     if let Some(status) = ended {
-                        self.agent = None;
+                        self.forget_agent();
                         let text = format!("the agent's shell ended ({status})");
                         self.send(&Frame::Exit(Exit { text }));
                         self.measure();
@@ -505,11 +505,18 @@ impl Host {
         }
     }
 
+    /// The agent goes, and what was typed for it: the link counted that too.
+    fn forget_agent(&mut self) -> Option<Agent> {
+        let a = self.agent.take()?;
+        self.in_from += a.typed.len() as u64;
+        Some(a)
+    }
+
     fn start(&mut self, s: Start) {
         if self.agent.as_ref().is_some_and(|a| a.start.run == s.run) {
             return self.resize(s.cols, s.rows);
         }
-        if let Some(a) = self.agent.take() {
+        if let Some(a) = self.forget_agent() {
             end_group(a.child);
         }
         self.ring.clear();
@@ -581,12 +588,16 @@ impl Host {
             _ if !self.greeted() => self.link = None,
             Frame::Start(s) => self.start(s),
             Frame::Input(offset, bytes) => {
-                if let Some(a) = &mut self.agent {
-                    let next = self.in_from + a.typed.len() as u64;
-                    // Sent again after a new connection: take what is new.
-                    let skip = next.saturating_sub(offset);
-                    if offset <= next && skip < bytes.len() as u64 {
-                        a.typed.extend(&bytes[skip as usize..]);
+                let next = self.in_next();
+                // Sent again after a new connection: take what is new.
+                let skip = next.saturating_sub(offset);
+                if offset <= next && skip < bytes.len() as u64 {
+                    let new = &bytes[skip as usize..];
+                    match &mut self.agent {
+                        Some(a) => a.typed.extend(new),
+                        // Nobody reads it, but the next agent's input
+                        // follows it.
+                        None => self.in_from += new.len() as u64,
                     }
                 }
                 self.write_terminal();
@@ -599,6 +610,11 @@ impl Host {
         }
     }
 
+    /// The offset of the next byte of input.
+    fn in_next(&self) -> u64 {
+        self.in_from + self.agent.as_ref().map_or(0, |a| a.typed.len() as u64)
+    }
+
     fn greet(&mut self, h: LinkHello) {
         self.resize(h.cols, h.rows);
         let (out_from, _) = self.ring.read(h.out_from, 0);
@@ -607,7 +623,7 @@ impl Host {
             run: self.agent.as_ref().map(|a| a.start.run.clone()),
             out_from,
             out_to: self.ring.end(),
-            in_from: self.in_from + self.agent.as_ref().map_or(0, |a| a.typed.len() as u64),
+            in_from: self.in_next(),
             claude_id: self.claude_id.clone(),
         };
         if let Some(l) = &mut self.link {
@@ -1269,6 +1285,42 @@ mod tests {
         p.send(Frame::Input(4, b"more\n".to_vec()));
         p.shows("more");
         assert!(!output(&p.got).contains("one"));
+    }
+
+    #[test]
+    fn input_goes_on_after_an_agent_that_did_not_read() {
+        let mut p = Pair::new();
+        p.connect(0);
+        p.start("a", "stty raw -echo; echo ready; exec sleep 60");
+        p.shows("ready");
+        // More than its terminal holds.
+        let much = vec![b'x'; 300_000];
+        for (n, part) in much.chunks(CHUNK).enumerate() {
+            p.send(Frame::Input((n * CHUNK) as u64, part.to_vec()));
+        }
+        let all = much.len() as u64;
+        for _ in 0..500 {
+            p.step();
+            if p.host.in_next() == all {
+                break;
+            }
+        }
+        assert!(p.host.in_from < all && p.host.in_next() == all);
+        p.start("b", "stty -echo; echo other; read -r x; echo \"got $x\"");
+        p.shows("other");
+        p.send(Frame::Input(all, b"hi\n".to_vec()));
+        p.shows("got hi");
+        // Typed while there is no agent, and then to another.
+        p.until(|got| {
+            got.iter()
+                .any(|f| matches!(f, Frame::Exit(_)))
+                .then_some(())
+        });
+        p.send(Frame::Input(all + 3, b"lost\n".to_vec()));
+        p.start("c", "stty -echo; echo third; read -r x; echo \"has $x\"");
+        p.shows("third");
+        p.send(Frame::Input(all + 8, b"it\n".to_vec()));
+        p.shows("has it");
     }
 
     #[test]
