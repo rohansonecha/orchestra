@@ -317,8 +317,14 @@ pub fn tick(now: u64) {
         return;
     }
     std::thread::spawn(move || {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                BUSY.store(0, Ordering::SeqCst);
+            }
+        }
+        let _done = Done;
         pass(now);
-        BUSY.store(0, Ordering::SeqCst);
     });
 }
 
