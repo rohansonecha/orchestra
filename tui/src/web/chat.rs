@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
-use super::pane::{self, Pane};
+use super::pane::{self, Pane, Writing};
 use super::transcript::Transcript;
 use super::{state, tools, Req, Resp};
 use crate::app::PaneState;
@@ -156,6 +156,8 @@ struct Kept {
     version: u64,
     thread: Option<(ThreadKey, Arc<Thread>)>,
     body: Option<(Instant, usize, Arc<Body>)>,
+    /// What the screen last showed of the text being written.
+    writing: Option<Writing>,
 }
 
 /// What a `Thread` depends on: version, limit, whether the agent is stopped.
@@ -233,7 +235,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     let head = json!({
         "chat": chat,
         "task": task,
-        "live": pane.and_then(|p| live(&p, sess.backend, state, &thread)),
+        "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.writing)),
         "activity": thread.activity.as_ref().filter(|_| working),
         "prompt": menu.map(|m| m.json()),
         "queued": queued,
@@ -247,12 +249,18 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
 }
 
 /// The text the agent is writing, when the transcript does not have it yet.
-fn live(pane: &Pane, backend: Backend, state: PaneState, thread: &Thread) -> Option<String> {
+fn live(
+    pane: &Pane,
+    backend: Backend,
+    state: PaneState,
+    thread: &Thread,
+    before: &mut Option<Writing>,
+) -> Option<String> {
     // Between turns only a reply still on its way to the transcript counts.
     if state == PaneState::Idle && thread.ends_with_reply {
         return None;
     }
-    pane.reply(backend, state)
+    pane.reply(backend, state, before)
         .filter(|r| !thread.replies.iter().any(|said| pane::is_said(r, said)))
 }
 
@@ -628,12 +636,23 @@ fn is_key(k: &str) -> bool {
         || k.strip_prefix("C-").is_some_and(ctrl)
 }
 
-/// `POST chats/<id>/interrupt`: Esc, which stops the turn.
+/// `POST chats/<id>/interrupt`: Esc, which stops the turn. pi and Codex then
+/// put the messages queued for them back into their input box, where nobody
+/// sees them and the next message would be added to them: those go in now, as
+/// Claude Code does by itself.
 pub fn interrupt(id: &str) -> Resp {
     let Some(sess) = find(id) else {
         return no_chat();
     };
-    match commands::interrupt(&sess.name) {
+    let has_queue = sess.backend != Backend::Claude
+        && Pane::read(&sess.name).is_some_and(|p| !p.queued().is_empty());
+    let _stay = commands::delivery_lock(&sess.name);
+    let stopped = if has_queue {
+        commands::interrupt_and_send_queued(&sess.name, sess.backend)
+    } else {
+        commands::interrupt(&sess.name)
+    };
+    match stopped {
         Ok(()) => Resp::json(&json!({ "ok": true })),
         Err(_) => not_running(),
     }

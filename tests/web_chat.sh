@@ -84,6 +84,33 @@ COOKIE="$(curl -si -d "{\"token\":\"$TOKEN\"}" "$URL/api/v2/login" | tr -d '\r' 
 check "the cookie of the right one" "$(code -H "Cookie: $COOKIE" "$URL/api/v2/chats/$ID")" 200
 check "the old page" "$(code -H "$ME" "$URL/classic")" 200
 
+check "no other site can frame it" "$(for p in / /classic /a/x /api/board /api/v2/state; do curl -s -D - -o /dev/null -H "$ME" "$URL$p" | grep -ci '^x-frame-options: DENY'; done | xargs)" "1 1 1 1 1"
+CONFIG="$(cat "$S/config.json" 2>/dev/null || echo '{}')"
+echo '{"web_users": [' > "$S/config.json"
+check "a broken config: no login, but the token" "$(code -H "$ME" "$URL/api/board") $(code -H "Authorization: Bearer $TOKEN" "$URL/api/board") $(grep -c 'nobody may sign in through Tailscale' "$HOME/serve.log")" "401 200 1"
+echo "$CONFIG" > "$S/config.json"
+check "a repaired config" "$(code -H "$ME" "$URL/api/board")" 200
+# Without a sign-in, a request that never ends its headers takes no memory.
+rss() { awk '/VmRSS/ {print int($2 / 1024)}' "/proc/$SERVE/status"; }
+BEFORE="$(rss)"
+check "endless headers" "$(python3 - "$PORT" <<'E'
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 10)
+got = b""
+try:
+    s.sendall(b"GET / HTTP/1.1\r\nX: ")
+    for _ in range(100):
+        s.sendall(b"a" * (1 << 20))
+except OSError:
+    pass
+try:
+    got = s.recv(100)
+except OSError:
+    pass
+print(got[9:12].decode())
+E
+) $([ $(($(rss) - BEFORE)) -lt 30 ] && echo small)" "431 small"
+
 echo "--- the chat ---"
 chat() { api "$URL/api/v2/chats/$ID" | python3 -c "
 import json, sys
@@ -170,11 +197,49 @@ E
 )" "['chat', 'chat_delta', 'state'] 1
 All passed. ok"
 
+echo "--- pi: stop with a message queued ---"
+mkdir -p "$S/sessions/fakepi" "$HOME/pi"
+cat > "$S/sessions/fakepi/state.json" <<E
+{"name":"fakepi","prompt":"old","worktree_path":"$WORK","created_at":1,"last_activity":1,"state":"Working","id":"pi-1","external_id":"pi-1","backend":"pi"}
+E
+touch "$S/sessions/fakepi.ready"
+pi_screen() { # pi_screen <text above> <rule above the box> <in the box>
+    printf '%s\n%s\n%s\n%s\n /w\n 1.9%%/100k (auto)\n' "$1" "$2" "$3" "$RULE" > "$HOME/pi/screen.new"
+    mv "$HOME/pi/screen.new" "$HOME/pi/screen"
+}
+pi_screen $' I am writing a long answer\n\n Steering: and say BANANA\n ↳ Alt+Up to edit all queued messages' '── ⠧ Working ─────────────' ''
+tmux new-session -d -s fakepi -x 80 -y 24 "HOME=$HOME/pi python3 $TESTS/lib/fake-screen.py"
+queued() { api "$URL/api/v2/chats/pi-1" | python3 -c "import json, sys; c = json.load(sys.stdin); print(c['queued'], c['live'])"; }
+is_queued() { [ "$(queued)" = "['and say BANANA'] …
+
+I am writing a long answer" ]; }
+until_true 4 is_queued || true
+check "pi's queue and its text without a start" "$(queued)" "['and say BANANA'] …
+
+I am writing a long answer"
+api -X POST "$URL/api/v2/chats/pi-1/interrupt" > "$HOME/stopped" &
+STOP=$!
+until_true 4 test -s "$HOME/pi/typed" || true
+pi_screen ' I am writing a long answer' "$RULE" 'and say BANANA'
+wait "$STOP"
+sleep 0.2
+check "the queued message goes in" "$(cat -v "$HOME/pi/typed")" "^[^M"
+tmux kill-session -t =fakepi
+
 echo "--- stopped ---"
 tmux kill-session -t =fake
 soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 6)"
 check "no keys" "$(code -H "Authorization: Bearer $TOKEN" -d '{"keys":["1"]}' "$KEYS") $(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID/screen")" "409 409"
+# A stream that always has something to send ends too, within about 15 s.
+timeout 30 curl -sN -H "Authorization: Bearer $TOKEN" "$URL/api/v2/events?chat=$ID&delta=1" > "$HOME/busy" &
+STREAM=$!
+sleep 1
 "$BIN" web token --new >/dev/null
+START=$SECONDS
+while kill -0 "$STREAM" 2>/dev/null && [ $((SECONDS - START)) -lt 25 ]; do row user '"more"'; sleep 0.5; done
+RC=0; wait "$STREAM" || RC=$?
+check "the old token's stream ends" "$RC $([ $((SECONDS - START)) -lt 20 ] && echo soon)" "0 soon"
+check "it was busy until then" "$([ "$(grep -c '^event: chat' "$HOME/busy")" -gt 15 ] && echo yes)" yes
 check "the old token stops working" "$(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID")" 401
 
 echo "$PASS passed, $FAIL failed"

@@ -117,7 +117,13 @@ impl Pane {
 
     /// The text the agent wrote last, as far as the screen shows it. None
     /// when its last step is not text, or it is not clear what is.
-    pub fn reply(&self, backend: Backend, state: PaneState) -> Option<String> {
+    /// `before` is what it showed of the text last time.
+    pub fn reply(
+        &self,
+        backend: Backend,
+        state: PaneState,
+        before: &mut Option<Writing>,
+    ) -> Option<String> {
         let text = self.plain.join("\n");
         // A menu takes the place of the input box.
         let menu = (state == PaneState::Waiting).then(|| self.menu());
@@ -135,7 +141,12 @@ impl Pane {
                 self.codex_reply(end)
             }
             // Between turns its errors look like text.
-            (Backend::Pi, _) if state == PaneState::Working => self.pi_reply(),
+            (Backend::Pi, _) if state == PaneState::Working => {
+                let now = self.pi_reply()?.after(before.take());
+                let text = now.text();
+                *before = Some(now);
+                Some(text)
+            }
             (Backend::Pi, _) => None,
         }?;
         (!reply.trim().is_empty()).then_some(reply)
@@ -146,29 +157,31 @@ impl Pane {
     }
 
     /// pi draws its text one column in and tool output further in, and fills
-    /// the background of the user's messages.
-    fn pi_reply(&self) -> Option<String> {
+    /// the background of the user's messages. It has no scrollback: without a
+    /// step on the screen, the text began above it.
+    fn pi_reply(&self) -> Option<Writing> {
         let styles = styles(&self.ansi);
         let is_edge = |l: &String| l.starts_with("──");
         let bottom = self.plain.iter().rposition(is_edge)?;
         let top = self.plain[..bottom].iter().rposition(is_edge)?;
-        let asked = styles[..top].iter().rposition(|s| s.filled)?;
         let is_step = |i: &usize| {
             let l = &self.plain[*i];
             l.starts_with('●') || l.starts_with("  ⎿") || styles[*i].italic || styles[*i].filled
         };
-        let step = (asked..top).rfind(is_step)?;
+        let after = (0..top).rfind(is_step).map(|i| i + 1);
         let is_text = |l: &String| l.starts_with(' ') && !l[1..].starts_with(' ') && l.len() > 1;
-        let from = step + 1 + self.plain[step + 1..top].iter().position(is_text)?;
-        let mut text: Vec<&str> = self.plain[from..top]
+        let start = after.unwrap_or(0);
+        let from = start + self.plain[start..top].iter().position(is_text)?;
+        let mut lines: Vec<String> = self.plain[from..top]
             .iter()
-            .map(|l| l.strip_prefix(' ').unwrap_or(l).trim_end())
+            .map(|l| l.strip_prefix(' ').unwrap_or(l).trim_end().to_string())
             .take_while(|l| !l.starts_with("Steering: ") && !l.starts_with("Follow-up: "))
             .collect();
-        while text.last().is_some_and(|l| l.is_empty()) {
-            text.pop();
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
         }
-        Some(app::unwrap_pane_text(&text))
+        let is_cut = after.is_none();
+        (!lines.is_empty()).then_some(Writing { lines, is_cut })
     }
 
     /// Codex starts each step with `•`, and its input box with `›`.
@@ -315,6 +328,62 @@ fn claude_reply(lines: &[&str]) -> Option<String> {
         return None;
     }
     app::last_text_block(&turn[..end])
+}
+
+// ---------------------------------------------------------------------------
+// A text longer than the screen
+// ---------------------------------------------------------------------------
+
+/// The lines of a text being written, as the screen wraps them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Writing {
+    lines: Vec<String>,
+    /// Its start is not known.
+    is_cut: bool,
+}
+
+impl Writing {
+    /// With the lines of `before` that have left the screen since.
+    fn after(self, before: Option<Writing>) -> Writing {
+        let Some(before) = before.filter(|_| self.is_cut) else {
+            return self;
+        };
+        let Some(at) = before.goes_on_in(&self.lines) else {
+            return self;
+        };
+        let mut lines = before.lines[..at].to_vec();
+        lines.extend(self.lines);
+        Writing {
+            lines,
+            is_cut: before.is_cut,
+        }
+    }
+
+    /// The line of this text that is the first of `now`. Its own last line
+    /// may have grown; one common line can be chance, unless it is long.
+    fn goes_on_in(&self, now: &[String]) -> Option<usize> {
+        (0..self.lines.len()).find(|&at| {
+            let old = &self.lines[at..];
+            let Some((last, full)) = old.split_last() else {
+                return false;
+            };
+            let known: usize = full.iter().map(|l| l.len()).sum();
+            old.len() <= now.len()
+                && known >= 20
+                && full == &now[..full.len()]
+                && now[full.len()].starts_with(last.as_str())
+        })
+    }
+
+    fn text(&self) -> String {
+        let lines: Vec<&str> = self.lines.iter().map(String::as_str).collect();
+        let text = app::unwrap_pane_text(&lines);
+        if self.is_cut {
+            format!("…\n\n{text}")
+        } else {
+            text
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -881,7 +950,7 @@ RULE
     fn claude_writes_a_reply() {
         let live = |turn: &str| {
             let p = claude(turn);
-            p.reply(Backend::Claude, p.state())
+            p.reply(Backend::Claude, p.state(), &mut None)
         };
         let writing = "● Rivers are among the oldest\n  features.\n\n  - one\n\n· Seasoning… (3s · ↓ 336 tokens)\n  ⎿  Tip: Run /x";
         assert_eq!(
@@ -900,7 +969,8 @@ RULE
         // The words before a question are not in the transcript either.
         let asks = pane("❯ go\n\n● Some thoughts first.\n\nRULE\n  Ask · Continue\n\n  Continue?\n  ❯ 1. Yes\n    2. No\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n");
         assert_eq!(
-            asks.reply(Backend::Claude, asks.state()).as_deref(),
+            asks.reply(Backend::Claude, asks.state(), &mut None)
+                .as_deref(),
             Some("Some thoughts first.")
         );
         assert_eq!(asks.menu().unwrap().text, "Continue?");
@@ -912,7 +982,7 @@ RULE
             let p = pane(&format!(
                 "› do it\n\n{turn}\n\n• Working (7s • esc to interrupt)\n\n\n› Ask Codex to do anything\n\n  gpt · /w\n"
             ));
-            p.reply(Backend::Codex, p.state())
+            p.reply(Backend::Codex, p.state(), &mut None)
         };
         assert_eq!(
             live("• Ran ls\n  └ a\n\n• All is\n  well.").as_deref(),
@@ -924,12 +994,44 @@ RULE
     }
 
     #[test]
+    fn pi_writes_more_than_fits() {
+        // pi on a screen of `rows` lines, which has no scrollback.
+        let show = |written: &[String], before: &mut Option<Writing>| {
+            let all = written.join("\n");
+            let rows: Vec<&str> = all.lines().collect();
+            let seen = rows[rows.len().saturating_sub(8)..].join("\n");
+            let p = pane(&format!(
+                "{seen}\n\n── ⠧ Working ─────────────\n\u{1b}[7m \u{1b}[0m\nRULE\n /w\n 1.9%/100k (auto)\n"
+            ));
+            p.reply(Backend::Pi, p.state(), before)
+        };
+        let asked = "\u{1b}[48;2;240;240;240m tell me about tar\u{1b}[49m\n".to_string();
+        let mut written = vec![asked];
+        let mut before = None;
+        for i in 0..30 {
+            written.push(format!(" - item {i} of the history of tar"));
+            let live = show(&written, &mut before).unwrap();
+            assert!(live.starts_with("- item 0 of"), "{live}");
+            assert!(live.ends_with(&format!("- item {i} of the history of tar")));
+            assert_eq!(live.matches("- item").count(), i + 1, "{live}");
+        }
+        // A page opened late, or a jump by more than a screen.
+        let late = show(&written, &mut None).unwrap();
+        assert!(late.starts_with("…\n\n- item 22 of"), "{late}");
+        for i in 30..50 {
+            written.push(format!(" - item {i} of the history of tar"));
+        }
+        let live = show(&written, &mut before).unwrap();
+        assert!(live.starts_with("…\n\n- item 42 of"), "{live}");
+    }
+
+    #[test]
     fn pi_writes_a_reply() {
         let live = |turn: &str| {
             let p = pane(&format!(
                 " Warning: old tmux\n\n\u{1b}[48;2;240;240;240m\n tell me about rivers\n\n\u{1b}[49m \u{1b}[3mThinking...\u{1b}[0m\n\n{turn}\n\n── ⠧ Working ─────────────\n\u{1b}[7m \u{1b}[0m\nRULE\n /w\n 1.9%/100k (auto)\n"
             ));
-            p.reply(Backend::Pi, p.state())
+            p.reply(Backend::Pi, p.state(), &mut None)
         };
         assert_eq!(live(""), None);
         assert_eq!(live(" I will list the").as_deref(), Some("I will list the"));
@@ -991,7 +1093,7 @@ RULE
                     _ => None,
                 })
                 .collect();
-            let reply = p.reply(Backend::Claude, p.state());
+            let reply = p.reply(Backend::Claude, p.state(), &mut None);
             let known = reply
                 .as_ref()
                 .map(|r| said.iter().rev().take(8).any(|s| is_said(r, s)));
