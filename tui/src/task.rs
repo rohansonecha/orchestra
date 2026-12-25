@@ -368,14 +368,11 @@ pub fn move_task_said(
         // Reopened: clean it again when it next reaches Done, and wake the
         // orchestrator the cleanup stopped so the notice reaches it.
         let _ = db.clear_cleanup(task_id);
-        // None: its box is just being ended, and its worktree may go.
+        // None: the cleanup is at work on it.
         let free = |o: &Session| commands::try_delivery_lock(&o.name);
         let lock = orch.as_ref().filter(|o| o.remote).map(free);
-        if let (Some(None), Some(o)) = (&lock, &orch) {
-            note = Some(format!(
-                "the orchestrator is just being stopped; start it with orchestra resume {}",
-                o.name
-            ));
+        if matches!(lock, Some(None)) {
+            note = Some("the orchestrator is stopped and its worktree is being removed; start a new session to continue".to_string());
         } else if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
             if !Path::new(&o.worktree_path).is_dir() {
                 note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());

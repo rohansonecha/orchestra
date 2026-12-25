@@ -1046,12 +1046,13 @@ fn resume_and_send_now(
 /// one may end just then, when it ran only to fetch the last files of a box
 /// (`remote::upkeep`): the message then starts the session again.
 pub fn send_or_resume(sess: &mut Session, message: &Message) -> Result<(), SendError> {
-    match send_to_session(&sess.name, message) {
-        Err(SendError::NotTyped(_)) if sess.remote && !crate::session::tmux_alive(&sess.name) => {
+    let name = sess.name.clone();
+    logged(&name, || match send_to_session(&name, message) {
+        Err(SendError::NotTyped(_)) if sess.remote && !crate::session::tmux_alive(&name) => {
             resume_and_send(sess, message, &AtomicU8::new(SEND_PENDING))
         }
         sent => sent,
-    }
+    })
 }
 
 /// What `wait_for_box` saw.

@@ -701,7 +701,18 @@ test_waking() {
     ok "the message is answered at once" answers "exit 0: at once" 15
     wait "$sending" || true
     ok "and the box sleeps after it" until_true 30 asleep sb_1
+    echo "--- a sleeping box and a frozen agent get a message once ---"
+    ok "one to the sleeping box is sent" send "to the sleeper"
+    check "it is there once" "$(asked "to the sleeper")" 1
+    ok "the log has the wake as a step" sh -c "tail -1 '$O/logs/deliver.log' | grep -q 'wake'"
+    send "run: (sleep 2; kill -STOP \$PPID; sleep 8; kill -CONT \$PPID) > /dev/null 2>&1 &"
+    sleep 3
+    ok "one to the frozen agent is sent" send "to the frozen one"
+    ok "and answered" answers "you said: to the frozen one"
+    check "it is there once too" "$(asked "to the frozen one")" 1
+    tail -3 "$O/logs/deliver.log"
 }
+asked() { grep '"type": "user"' "$LOG" | grep -c -- "$1"; }
 
 test_quiet() {
     echo "--- Sail does not let the access go: it is not asked again and again ---"
