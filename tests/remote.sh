@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch tries cleaned unfilled branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch undone tries cleaned unfilled branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -661,6 +661,30 @@ test_unfilled() {
 }
 tried() { [ "$(sail "log.count(' sb_1 sleeps')")" -ge "$1" ]; }
 
+test_undone() {
+    echo "--- Done, while its box cannot be filled ---"
+    sail_do refuse/file/100000
+    start "hello"
+    ok "the box sleeps after a failed try" until_true 30 asleep sb_1
+    sleep 1 # the link has noted the failure
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    # Not tried again during the test: it stays held.
+    sql "update outbox set tried_at = strftime('%s', 'now') + 1000"
+    sql "update phase_transitions set created_at = created_at - 130"
+    # As a message on its way to it does.
+    exec 8>> "$O/locks/deliver-$S.lock"; flock -s 8
+    # A session without an agent counts as starting for its first minute.
+    ok "the cleanup waits for a message on its way" until_true 110 grep -qs "cleanup waits for $S (a message is on its way to it)" "$O/logs/cleanup.log"
+    sleep 16 # one more pass
+    ok "the worktree is there" test -e "$WT"
+    check "nothing was given up for an hour" "$(grep -c "kept " "$O/logs/cleanup.log")" 0
+    exec 8>&-
+    ok "the box ends" until_true 40 is sb_1 terminated
+    ok "and the worktree goes" until_true 20 test ! -e "$WT"
+    check "no pane is left" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
+    check "the notice is still held" "$(sql "select state from outbox where session_id='$ID'")" held
+}
+
 test_tries() {
     echo "--- the last files cannot be fetched ---"
     export ORCHESTRA_TEST_SLEEP_SECS=10 # as in test_busy
@@ -701,6 +725,21 @@ test_waking() {
     ok "the message is answered at once" answers "exit 0: at once" 15
     wait "$sending" || true
     ok "and the box sleeps after it" until_true 30 asleep sb_1
+    echo "--- a wake during that save, its message still to come ---"
+    send "run: echo more > more.txt; echo more"
+    ok "the next turn is saved" until_true 20 test -f "$WT/more.txt"
+    sleep 1
+    exec 8>> "$O/locks/remote-save-$ID.lock"; flock 8
+    ok "the save before the sleep has begun again" until_true 20 saving
+    local slept; slept="$(sail "log.count(' sb_1 sleeps')")"
+    "$BIN" remote wake "$S" > /dev/null 8>&- &
+    local waking=$!
+    sleep 2
+    exec 8>&-
+    ok "the wake is answered" wait "$waking"
+    sleep 3
+    check "and the box did not sleep since" "$(sail "log.count(' sb_1 sleeps')")" "$slept"
+    ok "it sleeps later" until_true 30 asleep sb_1
     echo "--- a sleeping box and a frozen agent get a message once ---"
     ok "one to the sleeping box is sent" send "to the sleeper"
     check "it is there once" "$(asked "to the sleeper")" 1
