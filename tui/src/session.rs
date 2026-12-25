@@ -2130,19 +2130,14 @@ pub fn rename_tmux(old: &str, new: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Check if a tmux session is alive.
+/// Check if a tmux session is alive. A tmux that does not answer in time
+/// counts as yes: only positive evidence makes a session gone.
 pub fn tmux_alive(name: &str) -> bool {
-    crate::tmux::cmd([
-        "has-session",
-        "-t",
-        // `=`: exact name; without it tmux falls back to a prefix match.
-        &format!("={name}"),
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status()
-    .map(|s| s.success())
-    .unwrap_or(false)
+    // `=`: exact name; without it tmux falls back to a prefix match.
+    match crate::tmux::output(["has-session", "-t", &format!("={name}")]) {
+        Ok(out) => out.status.success(),
+        Err(e) => e.kind() == std::io::ErrorKind::TimedOut,
+    }
 }
 
 /// Save a single session's state to disk. Called immediately after
@@ -2267,7 +2262,8 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
     )
 }
 
-/// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored.
+/// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored. In
+/// one write, so that the lines of two writers never mix.
 pub fn append_log(logs_dir: &Path, file: &str, text: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(logs_dir);
@@ -2276,7 +2272,7 @@ pub fn append_log(logs_dir: &Path, file: &str, text: &str) {
         .append(true)
         .open(logs_dir.join(file))
     {
-        let _ = writeln!(f, "{text}");
+        let _ = f.write_all(format!("{text}\n").as_bytes());
     }
 }
 
@@ -2293,7 +2289,7 @@ const RESUME_LOG_MAX: usize = 1_000_000;
 
 /// Keep only the last `max / 2` bytes of `path`, from the start of a line,
 /// when it is larger than `max`. Errors are ignored.
-fn trim_log(path: &Path, max: usize) {
+pub(crate) fn trim_log(path: &Path, max: usize) {
     if !std::fs::metadata(path).is_ok_and(|m| m.len() > max as u64) {
         return;
     }

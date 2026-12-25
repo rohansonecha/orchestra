@@ -5683,20 +5683,34 @@ pub(crate) enum PaneState {
 }
 
 pub(crate) fn pane_state(name: &str) -> PaneState {
-    pane_capture(name, 12)
-        .map(|t| classify_pane(&t))
-        .unwrap_or(PaneState::Idle)
+    try_pane_state(name).unwrap_or(PaneState::Idle)
+}
+
+/// `pane_state`, with an error when tmux did not answer or could not be run.
+pub(crate) fn try_pane_state(name: &str) -> std::io::Result<PaneState> {
+    Ok(try_pane_capture(name, 12)?.map_or(PaneState::Idle, |t| classify_pane(&t)))
 }
 
 /// The visible pane plus `back` lines of scrollback; None when tmux fails.
 pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
-    let out = crate::tmux::cmd(["capture-pane", "-p", "-t", name, "-S", &format!("-{back}")])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    try_pane_capture(name, back).ok().flatten()
+}
+
+/// `pane_capture`, with an error when tmux did not answer or could not be run.
+fn try_pane_capture(name: &str, back: u32) -> std::io::Result<Option<String>> {
+    let args = ["capture-pane", "-p", "-t", name, "-S", &format!("-{back}")];
+    let out = crate::tmux::output(args)?;
+    let text = || String::from_utf8_lossy(&out.stdout).into_owned();
+    Ok(out.status.success().then(text))
+}
+
+/// Whether background work of the agent in `name` runs. A tmux that does not
+/// answer counts as yes: the caller stops an agent that has none.
+pub(crate) fn has_background_work(name: &str) -> bool {
+    match try_pane_capture(name, 12) {
+        Ok(text) => text.is_some_and(|t| background_work(&t).is_some()),
+        Err(e) => e.kind() == std::io::ErrorKind::TimedOut,
+    }
 }
 
 /// The visible pane plus `back` lines of scrollback, wrapped lines joined.

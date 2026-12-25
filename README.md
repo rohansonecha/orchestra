@@ -97,7 +97,7 @@ Every project has a card in Orchestrate, even before its orchestrator starts. Su
 - Wrong project: tell that orchestrator "this is for gpu-manager"; it acts on it in gpu-manager itself (`orchestra spawn --project gpu-manager …`, or `orchestra project tell <task>` for an existing task).
 - Talking to one task is unchanged: click its card and type in the reply box on the right.
 - In the web GUI, **New task** starts a task and **Orchestrator** beside it messages the project's orchestrator.
-- A message from the web GUI stays in the chat, as `Sending…`, until the agent has it. One that did not get through stays there in red as `Not delivered: <reason>`, there and in the board's chat.
+- A message from the web GUI stays in the chat, as `Sending…`, until the agent has it. One that did not get through stays there in red as `Not delivered: <reason>`, there and in the board's chat. `~/.orchestra/logs/deliver.log` says how long each step of a delivery took, without the message's text.
 - The image button in the web GUI's message box adds photos (up to 10) to the next message. The page turns them into JPEGs of at most 2000 px; they are stored in `~/.orchestra/uploads` for 30 days, and the message names each file for the agent to read. A model without image input gets only the text.
 - **Resend** sends it again and **Discard** drops it; on the board, ↑ in the reply box takes it back for editing. A reason that says to check the chat first means the agent may have it already.
 

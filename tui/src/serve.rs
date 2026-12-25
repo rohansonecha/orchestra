@@ -8,7 +8,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -965,6 +965,7 @@ pub(crate) fn send_from_outbox(
     session_id: &str,
     message: &Message,
 ) -> Result<(), String> {
+    let asked = Instant::now();
     let added = Db::open_default().and_then(|db| {
         db.outbox_add(&OutRow::new(
             id.into(),
@@ -976,14 +977,15 @@ pub(crate) fn send_from_outbox(
         .map_err(|e| e.to_string())
     });
     if added.map_err(|e| format!("not sent: {e}"))? {
-        deliver_on_thread(id);
+        deliver_on_thread(id, asked, Instant::now());
     }
     Ok(())
 }
 
-fn deliver_on_thread(id: &str) {
+/// `asked` and `stored`: see `outbox::deliver`.
+fn deliver_on_thread(id: &str, asked: Instant, stored: Instant) {
     let id = id.to_string();
-    std::thread::spawn(move || outbox::deliver(&id));
+    std::thread::spawn(move || outbox::deliver(&id, asked, stored));
 }
 
 /// `POST /api/tasks/<session id>/reply {text, parts, images, msg_id}`: answers at once; the
@@ -1019,7 +1021,8 @@ fn api_outbox(db: &Db, id: &str, action: &str) -> Response {
         "resend" => {
             let claimed = db.outbox_claim(id, outbox::FAILED, outbox::SENDING, session::unix_now());
             if claimed {
-                deliver_on_thread(id);
+                let now = Instant::now();
+                deliver_on_thread(id, now, now);
             }
             claimed
         }
