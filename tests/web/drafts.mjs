@@ -242,6 +242,39 @@ const fail = async () => { throw new Error('No answer'); };
   p.removeImages('A', [...p.get('A').images]);
   assert.deepEqual(now(), ['', '']);
 }
+// The message is unchanged when an image came and went: it keeps its id, or it
+// would arrive twice if the first request did arrive.
+{
+  const cases = {
+    'added and removed': async p => { p.addImages('A', ['photo']); p.removeImages('A', [...p.get('A').images]); return p; },
+    'cannot be read': async p => { p.addImages('A', ['bad']); await p.get('A').images[0].uploaded; return p; },
+    'added, page reloaded': async p => { p.addImages('A', ['photo']); return page({ disk: p.disk }); },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    let p = page({ toJpeg: async f => { if (f === 'bad') throw new Error('?'); return f; } });
+    const ids = [];
+    p.edit('A', 'go');
+    await assert.rejects(p.send('A', async msg => { ids.push(msg.msg_id); await fail(); }));
+    p = await change(p);
+    assert.equal(p.get('A').images.length, 0, name);
+    assert.equal(p.notSent('A'), '', name);
+    assert.equal(await p.send('A', async msg => { ids.push(msg.msg_id); }), true);
+    assert.equal(ids[0], ids[1], name);
+  }
+}
+// The same while the request still runs and the page is closed: also marked.
+{
+  const p = page();
+  const ids = [];
+  p.edit('A', 'go');
+  p.send('A', msg => { ids.push(msg.msg_id); return new Promise(() => {}); });
+  await new Promise(r => setTimeout(r, 0));
+  p.addImages('A', ['photo']);
+  const again = page({ disk: p.disk });
+  assert.equal(again.notSent('A'), 'No answer came');
+  await again.send('A', async msg => { ids.push(msg.msg_id); });
+  assert.equal(ids[0], ids[1]);
+}
 // A message of one image: the next image is not marked with its failure.
 {
   const p = page();

@@ -77,7 +77,8 @@ function read(raw, now) {
  *  address to show, `freeThumb` its end. */
 export function createDrafts({ storage, toJpeg, upload, thumb = () => null, freeThumb = () => {}, now = Date.now }) {
   // owner: {text, ranges, unsent, failed, at, images, sending}. `failed` is why
-  // its last send failed, or ''.
+  // its last send failed, or ''. `unsent` is the message that was sent without a
+  // good answer: {text, images, id, ended}; `ended` is false while its request runs.
   const drafts = new Map();
   const listeners = new Map();
   const quiet = f => { try { return f(); } catch (e) { return null; } }; // storage is off or full: until a reload
@@ -88,7 +89,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
       const saved = quiet(() => read(storage().getItem(PREFIX + owner), now()));
       d = { text: '', ranges: [], unsent: null, failed: '', at: 0, ...saved, images: [], sending: false };
       // The page was closed while it was sent.
-      if (d.unsent && d.text && !d.failed) d.failed = 'No answer came';
+      if (d.unsent && !d.unsent.ended && d.text && !d.failed) d.failed = 'No answer came';
       drafts.set(owner, d);
     }
     return d;
@@ -113,11 +114,10 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
   // ---- images: {file, blob, thumb, id, failed, uploaded}. `id` is set once the
   // server has it; `uploaded` settles when the first try ended.
   let lastDecode = Promise.resolve(); // one at a time: photos need a lot of memory
-  // With other images it is another message, as after an edit of the text.
+  // The mark goes, as after an edit of the text. `unsent` stays: the image can go
+  // again, and the same message must keep its id. messageId() compares the images.
   function imagesChanged(owner) {
-    const d = draft(owner);
-    d.failed = '';
-    d.unsent = null; // or a reload would take it for one that was being sent
+    draft(owner).failed = '';
     save(owner);
   }
   function removeImages(owner, gone) {
@@ -171,8 +171,9 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
     const images = ids.join();
     if (!d.unsent || d.unsent.text !== text || d.unsent.images !== images) {
       d.unsent = { text, images, id: newId() };
-      save(owner); // before the request: the page can be closed while it runs
     }
+    d.unsent.ended = false;
+    save(owner); // before the request: the page can be closed while it runs
     return d.unsent.id;
   }
 
@@ -205,6 +206,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
       return true;
     } catch (e) {
       d.failed = e.message;
+      if (d.unsent) d.unsent.ended = true;
       save(owner);
       throw e;
     } finally {
