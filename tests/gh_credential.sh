@@ -7,7 +7,8 @@ set -euo pipefail
 SETUP="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/setup/gh.sh"
 KEY="credential.https://github.com.helper"
 
-T="$(mktemp -d)"
+source "$(dirname "${BASH_SOURCE[0]}")/lib/tmp.sh"
+T="$(orch_test_mktemp)"
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home"
 unset GH_TOKEN GITHUB_TOKEN GH_PATH GIT_CONFIG_GLOBAL XDG_CONFIG_HOME

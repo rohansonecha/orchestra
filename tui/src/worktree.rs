@@ -30,6 +30,18 @@ pub fn branch_name(name: &str) -> String {
     format!("worktree-{name}")
 }
 
+/// The orchestra worktree `dir` is in: (`<repo>`, `<repo>/.orchestra/worktrees/<name>`).
+pub fn enclosing(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    dir.ancestors().find_map(|wt| {
+        let parent = wt.parent()?;
+        if !parent.ends_with(".orchestra/worktrees") {
+            return None;
+        }
+        let repo = parent.parent()?.parent()?;
+        Some((repo.to_path_buf(), wt.to_path_buf()))
+    })
+}
+
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
         .args(args)
@@ -571,6 +583,17 @@ mod tests {
         assert!(create_worktree(&repo, "a").is_err());
         assert!(first.path.join("README").exists());
         assert_eq!(orchestra_worktrees(&clone), ["worktree-a", "a"]);
+    }
+
+    #[test]
+    fn enclosing_worktree_paths() {
+        let want = Some(("/r".into(), "/r/.orchestra/worktrees/n".into()));
+        for dir in ["/r/.orchestra/worktrees/n", "/r/.orchestra/worktrees/n/tui"] {
+            assert_eq!(enclosing(Path::new(dir)), want, "{dir}");
+        }
+        for dir in ["/r", "/r/.orchestra/worktrees", "/r/worktrees/n"] {
+            assert_eq!(enclosing(Path::new(dir)), None, "{dir}");
+        }
     }
 
     #[test]

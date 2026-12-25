@@ -27,6 +27,7 @@ mod agent_view;
 mod app;
 mod artifact;
 mod bugreport;
+mod cargo_share;
 mod classify;
 mod claude_policy;
 mod cleanup;

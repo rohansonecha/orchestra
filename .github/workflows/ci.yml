@@ -35,7 +35,12 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
-        run: cargo test
+        # With its own temp dir: a test that leaves a folder behind fails.
+        run: |
+          export TMPDIR="$RUNNER_TEMP/tests"; mkdir "$TMPDIR"
+          cargo test
+          left="$(ls -A "$TMPDIR")"
+          [ -z "$left" ] || { echo "tests left in the temp dir:"; echo "$left"; exit 1; }
       - name: phone page
         run: for t in ../tests/pwa_*.mjs ../tests/web/*.mjs; do case "${t##*/}" in mock.mjs|browser.mjs) ;; *) node "$t" || exit 1 ;; esac; done
       - name: artifact gate
@@ -47,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tui
@@ -57,7 +64,12 @@ jobs:
         run: cargo build
         working-directory: tui
       - name: shell tests
-        run: bash tests/e2e.sh
+        # With its own temp dir: a test that leaves a folder behind fails.
+        run: |
+          export TMPDIR="$RUNNER_TEMP/tests"; mkdir "$TMPDIR"
+          bash tests/e2e.sh
+          left="$(ls -A "$TMPDIR")"
+          [ -z "$left" ] || { echo "tests left in the temp dir:"; echo "$left"; exit 1; }
 
   browser:
     # The newest one that Playwright 1.49.1 has WebKit for.
