@@ -60,6 +60,8 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
             let items: &[(&str, &str)] = if app.mode == ViewMode::Kanban {
                 &[
                     ("← → ↑ ↓", "select phase / task (updates preview)"),
+                    ("shift+↑ / shift+↓", "select a task one screenful up / down"),
+                    ("wheel over a column", "scroll its cards; ↑ 3 more / ↓ 4 more count the hidden ones, ▸ marks the side the selected card is on"),
                     ("enter", "open selected task full-screen"),
                     ("click RHS", "reply to selected task inline, or answer its question (↑↓ Enter, 1–9, esc goes to the agent)"),
                     ("ctrl+g in reply", "leave the reply box, back to the board (esc goes to the agent while it shows a question)"),
@@ -1011,6 +1013,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         show_hidden: app.show_hidden,
         selected_phase: app.kanban_phase.clone(),
         selected_index: app.col_sel(),
+        col_scroll: app.kanban_col_scroll.clone(),
+        follow_selection: app.kanban_scrolled_off.as_ref() != Some(&app.selection_key()),
         rhs_pct: app.config.kanban_rhs_pct(),
         dragging_divider: app.dragging_divider,
         preview,
@@ -1035,6 +1039,13 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     crate::health::profile("render", t0);
     f.set_cursor_position(layout.cursor);
     app.doc_scroll = app.doc_scroll.min(layout.doc_max_scroll);
+    for v in &layout.column_views {
+        app.kanban_col_scroll.insert(v.key.clone(), v.first);
+        if v.key == app.kanban_phase && v.selected_visible {
+            app.kanban_scrolled_off = None;
+        }
+    }
+    app.kanban_drawn_selection = Some(app.selection_key());
     app.kanban_layout = layout;
 }
 
