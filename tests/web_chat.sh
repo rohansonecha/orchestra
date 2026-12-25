@@ -176,6 +176,11 @@ $RULE
 
  esc to cancel"
 soon "a panel without options" "'Total cost' in c['prompt']['text'], c['prompt']['options']" "(True, [])"
+OLD="$PROMPT"
+PROMPT="$(chat "c['prompt']['id']")"
+: > "$HOME/typed"
+check "a typed answer to an older question" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"1\",\"enter\":true,\"prompt\":\"$OLD\"}" "$KEYS") $(cat -v "$HOME/typed")" "409 "
+check "a typed answer" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"abc\",\"enter\":true,\"prompt\":\"$PROMPT\"}" "$KEYS") $(sleep 0.3; cat -v "$HOME/typed")" "200 abc^M"
 
 echo "--- events ---"
 screen $'❯ and now?\n\n● I am writing a long answer that is done.' 'ready'

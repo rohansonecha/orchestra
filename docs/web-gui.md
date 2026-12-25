@@ -99,7 +99,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | `GET /chats/<id>?limit=150` | | `Chat`, see below |
 | `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply` |
 | `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
-| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","Space"]}`, also any single letter or digit, or `{text}` | `{ok}` for questions |
+| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","Space"]}`, also any single letter or digit, or `{text}`, with `enter: true` to press Enter after it | `{ok}` for questions |
 | `GET /chats/<id>/images/<image>` | | the JPEG; 404 when no message of this chat carries it, or it was deleted (after 30 days) |
 | `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
 | `POST /chats/<id>/rename` | `{title}` | `{ok}` |
@@ -142,7 +142,8 @@ approval: its state is not `ready`, or the task has passed that point. A task
 with no session left is not listed.
 
 `options` is empty when the page cannot read the prompt; `text` is then what the
-screen shows.
+screen shows, and `id` stands for its title only. Answer it with
+`{"text", "enter": true, "prompt": id}`: the prompt is checked once, before the text.
 
 A `prompt` option's `key` is what `POST keys` takes to pick it: `{"keys": [key],
 "prompt": id}`. It can hold several keys ("Down Down Enter"). With `prompt`, a

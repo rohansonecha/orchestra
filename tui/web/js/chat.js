@@ -248,16 +248,16 @@ const KEYS = [['Esc', 'Escape'], ['↑', 'Up', 'Up'], ['↓', 'Down', 'Down'], [
 /** A prompt that could not be read as options: its text, a field and keys. */
 function ScreenPrompt({ id, prompt }) {
   const [busy, setBusy] = useState(false);
-  const send = (...bodies) => run(async () => { for (const body of bodies) await post(path('chats', id, 'keys'), body); }, '');
-  // Enter must not answer a newer question than the one shown.
-  const press = key => send(key === 'Enter' && prompt ? { keys: [key], prompt: prompt.id } : { keys: [key] });
+  // Nothing but Esc may reach a newer question than the one shown.
+  const send = body => run(() => post(path('chats', id, 'keys'), prompt ? { ...body, prompt: prompt.id } : body), '');
+  const press = key => (key === 'Escape' ? run(() => post(path('chats', id, 'keys'), { keys: [key] }), '') : send({ keys: [key] }));
   const answer = async e => {
     e.preventDefault();
     const field = e.currentTarget.querySelector('input');
     const text = field.value.trim();
     if (!text || busy) return;
     setBusy(true);
-    if (await send({ text }, { keys: ['Enter'] })) field.value = '';
+    if (await send({ text, enter: true })) field.value = '';
     setBusy(false);
   };
   return html`<div class="bar ask column" role="region" aria-label="Question">

@@ -103,8 +103,24 @@ impl Pane {
     /// no options, when none can be read there.
     pub fn asks(&self) -> Menu {
         self.menu()
-            .filter(|m| !m.options.is_empty())
+            .filter(|m| !m.options.is_empty() && !self.has_panel())
             .unwrap_or_else(|| self.unread())
+    }
+
+    /// Whether the screen ends with a panel that has no cursor: a `❯` above
+    /// its rule is then not a menu's. A menu can draw a rule too, but only
+    /// options and hints stand under it.
+    fn has_panel(&self) -> bool {
+        let lines = self.screen(&self.plain, 0);
+        let Some(rule) = lines.iter().rposition(|l| app::is_rule(l)) else {
+            return false;
+        };
+        let below = &lines[rule + 1..];
+        let is_text =
+            |l: &&String| !l.trim().is_empty() && !is_hint(l) && numbered(l.trim()).is_none();
+        below.iter().any(|l| is_hint(l))
+            && !below.iter().any(|l| at_cursor(l).is_some())
+            && below.iter().filter(is_text).count() >= 2
     }
 
     /// The screen as a menu without options: what stands under its last
@@ -117,8 +133,19 @@ impl Pane {
                 lines = below;
             }
         }
+        // A key must not leave the terminal. It can wrap to the next line, so
+        // only what stands above it names the prompt.
+        let names_key = |l: &String| {
+            let low = l.to_lowercase();
+            low.contains("api key") || low.contains("api_key")
+        };
+        let key = lines.iter().position(names_key);
+        let mut text = menu_text(lines);
+        if text.is_empty() || key.is_some() {
+            text = app::prompt_name(&lines[..key.unwrap_or(lines.len())]);
+        }
         Menu {
-            text: safe_text(lines, lines),
+            text,
             options: Vec::new(),
             start: 0,
         }
@@ -637,17 +664,29 @@ impl Menu {
                 }
             })
             .collect();
+        let mut text = menu_text(&lines[start..first]);
+        // As in app::menu_text: a key must not leave the terminal.
+        if text.is_empty() || text.contains("API key") || text.contains("API_KEY") {
+            text = app::prompt_name(&lines[start..end]);
+        }
         Some(Menu {
-            text: safe_text(&lines[start..first], &lines[start..end]),
+            text,
             options,
             start,
         })
     }
 
     /// Names the question, the same while its boxes are ticked and while it
-    /// counts down.
+    /// counts down. Without options, when the text holds what the keys change
+    /// and running times, only the letters of its title count.
     pub fn id(&self) -> String {
         let mut h = DefaultHasher::new();
+        if self.options.is_empty() {
+            let title = self.text.lines().find(|l| !l.trim().is_empty());
+            let letters = title.unwrap_or("").chars().filter(|c| c.is_alphabetic());
+            ("unread", letters.collect::<String>()).hash(&mut h);
+            return format!("{:016x}", h.finish());
+        }
         without_countdown(&self.text).hash(&mut h);
         for o in &self.options {
             let label = o.label.strip_prefix('[').and_then(|l| l.split_once("] "));
@@ -831,16 +870,6 @@ fn menu_start(lines: &[String], first: usize) -> usize {
     }
 }
 
-/// `lines` as text. Only the name of the prompt `all` when there is none or it
-/// shows an API key: as in app::menu_text, a key must not leave the terminal.
-fn safe_text(lines: &[String], all: &[String]) -> String {
-    let text = menu_text(lines);
-    if text.is_empty() || text.contains("API key") || text.contains("API_KEY") {
-        return app::prompt_name(all);
-    }
-    text
-}
-
 /// The lines over the options as text, without tabs, rules and their margin.
 fn menu_text(lines: &[String]) -> String {
     let lines: Vec<&str> = lines
@@ -890,7 +919,9 @@ mod tests {
     fn menu(screen: &str) -> Menu {
         let p = pane(screen);
         assert_eq!(p.state(), PaneState::Waiting);
-        p.menu().unwrap()
+        let menu = p.menu().unwrap();
+        assert_eq!(p.asks(), menu);
+        menu
     }
 
     // Screens of Claude Code 2.1.358.
@@ -1060,10 +1091,46 @@ RULE
 
     #[test]
     fn an_unread_api_key_stays_in_the_terminal() {
-        let p = pane("❯ /config\n\nRULE\n  Settings\n  API key: sk-secret\n  esc to cancel\n");
-        let asks = p.asks();
-        assert!(asks.options.is_empty(), "{asks:?}");
-        assert!(!asks.text.contains("sk-secret"), "{asks:?}");
+        let asks = |panel: &str| {
+            let asks = pane(&format!("❯ /config\n\nRULE\n{panel}\n  esc to cancel\n")).asks();
+            assert!(asks.options.is_empty(), "{asks:?}");
+            asks.text
+        };
+        assert_eq!(asks("  Settings\n  API key: sk-secret"), "Settings");
+        for first in ["API key", "Api key", "ANTHROPIC_API_KEY", "api_key"] {
+            assert_eq!(asks(&format!("  {first}: sk-secret\n  More")), "a prompt");
+            assert_eq!(asks(&format!("  {first}:\n  sk-secret")), "a prompt");
+        }
+    }
+
+    #[test]
+    fn a_line_above_a_panel_is_not_its_option() {
+        for above in [
+            "❯ 1. fix the bug\n  2. add a test",
+            "● Try:\n\n  ❯ npm test",
+        ] {
+            let p = pane(&format!(
+                "{above}\n\nRULE\n  Paste the code\n  Code:\n  esc to cancel\n"
+            ));
+            assert_eq!(p.state(), PaneState::Waiting);
+            let asks = p.asks();
+            assert!(asks.options.is_empty(), "{asks:?}");
+            assert!(asks.text.contains("Paste the code"), "{asks:?}");
+        }
+    }
+
+    #[test]
+    fn an_unread_prompt_keeps_its_id_while_it_changes() {
+        let id = |panel: &str| {
+            let asks = pane(&format!("RULE\n{panel}\n  esc to cancel\n")).asks();
+            assert!(asks.options.is_empty(), "{asks:?}");
+            asks.id()
+        };
+        let first = id("  Signing in (3s)\n  * one\n    two");
+        assert_eq!(id("  Signing in (3s)\n    one\n  * two"), first);
+        assert_eq!(id("  Signing in (4s)\n  * one\n    two"), first);
+        assert_eq!(id("  Signing in (4s)\n  * one\n    two\n  abc"), first);
+        assert_ne!(id("  Signing out (3s)\n  * one\n    two"), first);
     }
 
     /// Claude Code's screen after a prompt, `turn` being what it drew.

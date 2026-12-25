@@ -598,7 +598,8 @@ fn answer(output: &str) -> String {
 const MAX_KEYS: usize = 60;
 const MAX_TEXT: usize = 20_000;
 
-/// `POST chats/<id>/keys {keys: [...]}` or `{text}`. With `prompt`, the id of
+/// `POST chats/<id>/keys {keys: [...]}` or `{text}`, with `enter: true` to press
+/// Enter after it. With `prompt`, the id of
 /// the menu they answer, nothing is sent once the agent shows another one.
 pub fn keys(req: &Req, id: &str) -> Resp {
     let body = match req.json() {
@@ -628,6 +629,7 @@ pub fn keys(req: &Req, id: &str) -> Resp {
             commands::send_keys(&sess.name, Keys::Named(&names), still)
         }
         Asked::Text(text) => commands::send_keys(&sess.name, Keys::Text(text), still),
+        Asked::Answer(text) => commands::send_keys(&sess.name, Keys::Answer(text), still),
     };
     match sent {
         Ok(true) => Resp::json(&json!({ "ok": true })),
@@ -640,9 +642,15 @@ pub fn keys(req: &Req, id: &str) -> Resp {
 enum Asked {
     Named(Vec<String>),
     Text(String),
+    Answer(String),
 }
 
 fn asked_keys(body: &Value) -> Result<Asked, String> {
+    let enter = match body.get("enter") {
+        None => false,
+        Some(_) if body.get("keys").is_some() => return Err("enter goes with text only".into()),
+        Some(e) => e.as_bool().ok_or("enter must be true or false")?,
+    };
     match (body.get("keys"), body.get("text")) {
         (Some(keys), None) => {
             let list = keys.as_array().ok_or("keys must be a list")?;
@@ -666,7 +674,10 @@ fn asked_keys(body: &Value) -> Result<Asked, String> {
             if text.is_empty() || text.chars().count() > MAX_TEXT {
                 return Err(format!("send 1 to {MAX_TEXT} characters"));
             }
-            Ok(Asked::Text(text))
+            Ok(match enter {
+                true => Asked::Answer(text),
+                false => Asked::Text(text),
+            })
         }
         _ => Err("send either keys or text".to_string()),
     }
@@ -922,9 +933,20 @@ mod tests {
             json!({"text": ""}),
             json!({"text": "\u{1b}"}),
             json!({"text": "a", "keys": ["Up"]}),
+            json!({"keys": ["Up"], "enter": true}),
+            json!({"text": "a", "enter": "yes"}),
+            json!({"enter": true}),
         ] {
             assert!(ask(bad.clone()).is_err(), "{bad}");
         }
+        assert_eq!(
+            ask(json!({"text": "a", "enter": true})),
+            Ok(Asked::Answer("a".into()))
+        );
+        assert_eq!(
+            ask(json!({"text": "a", "enter": false})),
+            Ok(Asked::Text("a".into()))
+        );
         // The escape character goes, so nothing in a text is a key.
         assert_eq!(
             ask(json!({"text": "-a\u{1b}[A;\nb"})),
