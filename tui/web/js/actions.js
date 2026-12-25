@@ -3,7 +3,7 @@
 import { del, path, post, sendApproval } from './api.js';
 import { gatesPassed } from './boardlogic.js';
 import { useState } from '../vendor/preact-htm.js';
-import { chatById, isDone, navigate, store, useStore } from './store.js';
+import { chatById, isDone, navigate, refresh, store, useStore } from './store.js';
 import { confirmDialog, openMenuAt, promptDialog, toast } from './ui.js';
 
 const enc = encodeURIComponent;
@@ -18,6 +18,7 @@ export async function run(job, done) {
     const r = await job();
     const text = done === undefined ? r && r.message : done;
     if (text) toast(text);
+    refresh(); // the events tell it up to a second later
     return true;
   } catch (e) {
     toast(e.message, { ms: 5000 });
