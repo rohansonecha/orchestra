@@ -1858,7 +1858,7 @@ pub fn save_session(sess: &Session) {
     let dir = paths::sessions_dir().join(&sess.name);
     std::fs::create_dir_all(&dir).ok();
     if let Ok(json) = serde_json::to_string_pretty(sess) {
-        std::fs::write(dir.join("state.json"), json).ok();
+        paths::write_atomic(&dir.join("state.json"), &json).ok();
     }
 }
 

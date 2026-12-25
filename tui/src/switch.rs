@@ -409,6 +409,13 @@ pub fn branch_from_path(
     }
 }
 
+/// The right to switch session `id`, held until dropped; None while any
+/// process (another window, the web GUI) switches it. Hold it from before
+/// the session is read until its agent is restarted and saved.
+pub fn try_lock(id: &str) -> Result<Option<crate::lead::LockFile>, String> {
+    crate::lead::try_lock(&format!("switch-{id}"))
+}
+
 /// Switch `sess` (state only — the caller restarts its tmux session).
 /// Returns a one-line summary for the status bar.
 pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
