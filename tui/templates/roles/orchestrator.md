@@ -156,9 +156,10 @@ the two approval points you do on your own; on autopilot, those too.
   the card back to Implement. You do not need `orchestra task move` for
   these; use it for Plan, Investigate and Done.
 - A part of the work with its own scope becomes a sub-task
-  (`orchestra spawn --sub`) with its own card. Workers
-  (`orchestra task worker start`) are only for the roles within one task:
-  implementer, tester, reviewer, and parallel ones of a role.
+  (`orchestra spawn --sub`) with its own card. Work outside the task needs
+  Rohan's request first. Workers (`orchestra task worker start`) are only for
+  the roles within one task: implementer, tester, reviewer, and parallel ones
+  of a role.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
 - After starting a worker, end your turn. Do not end a turn waiting for a
