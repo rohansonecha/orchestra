@@ -158,17 +158,6 @@ export async function deleteAsking(where, { title, text, confirm = 'Delete' }) {
   }
 }
 
-export const deleteTask = task => deleteAsking(path('tasks', task.id), {
-  title: `Delete “${task.title}”?`,
-  text: 'Its agents stop, and their chats, worktrees, documents and artifacts are removed.',
-});
-
-export const forgetLead = project => deleteAsking(path('chats', project.lead), {
-  title: `Forget the ${project.name} orchestrator?`,
-  text: 'It stops, and its artifacts end. The project’s tasks go on. Your next message to it starts a new one with an empty memory.',
-  confirm: 'Forget',
-});
-
 const GATE = {
   plan: 'This passes the plan approval: moving it counts as your approval of the plan.',
   merge: 'This passes the merge approval: moving it counts as your approval to merge.',

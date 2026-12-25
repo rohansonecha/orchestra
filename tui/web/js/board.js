@@ -4,7 +4,8 @@ import { path, post } from './api.js';
 import { navigate, useStore } from './store.js';
 import { Button, Icon, IconButton, Menu, StatusDot, local, timeAgo, usePhone } from './ui.js';
 import { LEADS, boxLabel, cardFacts, columns, count, kindLabel } from './boardlogic.js';
-import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, deleteTask, forgetLead, modelLabel, moveTask, run } from './widgets.js';
+import { deleteChat, deleteTask } from './actions.js';
+import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, modelLabel, moveTask, run } from './widgets.js';
 
 const FOLDED = 'board.folded';
 const enc = encodeURIComponent;
@@ -135,7 +136,7 @@ function LeadCard({ project, chat }) {
   const items = [
     { label: 'Open chat', icon: 'chat', onClick: () => navigate(chatHref(chat.id)) },
     { label: 'Project settings', icon: 'settings', onClick: () => navigate(`#/project/${enc(project.name)}`) },
-    { label: 'Forget', icon: 'trash', danger: true, onClick: () => forgetLead(project) },
+    { label: 'Forget', icon: 'trash', danger: true, onClick: () => deleteChat(chat) },
   ];
   return html`<article class="bd-card lead">
     <div class="bd-card-top">

@@ -2,7 +2,7 @@
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
 import { get, path, post } from './api.js';
 import { navigate, taskById, useStore } from './store.js';
-import { Badge, Button, EmptyState, IconButton } from './ui.js';
+import { Badge, Button, EmptyState, Icon, IconButton, usePhone } from './ui.js';
 import { Markdown } from './md.js';
 import { docChips } from './boardlogic.js';
 import { ChatBack, PageHead, Skeleton, run } from './widgets.js';
@@ -101,6 +101,7 @@ export function DocView({ task: taskId, doc: key, onClose }) {
   const entry = task && task.docs.find(d => d.key === key);
   const stamp = entry ? JSON.stringify([entry.exists, entry.status]) : '';
   const { doc, error } = useDoc(taskId, key, stamp);
+  const phone = usePhone();
   const body = useRef(null);
   const scroll = useRef(null);
   const text = doc ? doc.body : null;
@@ -117,8 +118,9 @@ export function DocView({ task: taskId, doc: key, onClose }) {
   const tabs = task ? task.docs.filter(d => d.exists || d.key === key) : [];
   return html`<div class="pn-page doc-page">
     <${PageHead} title=${task ? task.title : doc ? doc.title : 'Document'}
-      lead=${!onClose && html`<${ChatBack} chat=${task && task.chats[0]} />`}>
-      ${onClose && html`<${IconButton} icon="close" label="Close" onClick=${onClose} />`}
+      lead=${!onClose ? html`<${ChatBack} chat=${task && task.chats[0]} />`
+        : phone && html`<button type="button" class="art-close" onClick=${onClose}><${Icon} name="chevron-left" />Chat</button>`}>
+      ${onClose && !phone && html`<${IconButton} icon="close" label="Close" onClick=${onClose} />`}
     <//>
     ${tabs.length > 0 && html`<nav class="doc-tabs" aria-label="Documents">
       ${tabs.map(d => html`<a key=${d.key} href=${`#/doc/${enc(taskId)}/${enc(d.key)}`} aria-current=${d.key === key ? 'page' : null}
