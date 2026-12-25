@@ -142,7 +142,7 @@ fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
         session_id: r.get(1)?,
         box_id: r.get(2)?,
         state: r.get(3)?,
-        error: r.get(4)?,
+        error: crate::remote::plain(&r.get::<_, String>(4)?),
         created_at: num(5)?,
         ended_at: num(6)?,
         cost_nanos: num(7)?,
@@ -156,7 +156,7 @@ fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
         last_tree: r.get(15)?,
         saved_at: num(16)?,
         end_wanted: num(17)?,
-        note: r.get(18)?,
+        note: crate::remote::plain(&r.get::<_, String>(18)?),
         ready_at: num(19)?,
     })
 }

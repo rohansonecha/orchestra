@@ -36,8 +36,9 @@ pub struct SailError {
 }
 
 impl SailError {
-    fn new(status: u16, text: impl Into<String>) -> Self {
-        let text = text.into();
+    /// The text may hold what a box said.
+    fn new(status: u16, text: impl AsRef<str>) -> Self {
+        let text = crate::remote::plain(text.as_ref());
         Self { status, text }
     }
 
@@ -1144,6 +1145,12 @@ mod tests {
         assert_eq!((b.id.as_str(), b.external_id.as_str()), ("sb_1", ""));
         assert_eq!(b.created_at, 1784570659);
         assert!(!b.ended());
+    }
+
+    #[test]
+    fn an_error_holds_no_control_characters() {
+        let e = SailError::new(200, "bad \x1b]52;c;aGk=\x07 news");
+        assert_eq!(e.text, "bad ]52;c;aGk= news");
     }
 
     #[test]

@@ -660,6 +660,15 @@ pub fn clock(at: u64) -> String {
         .unwrap_or_default()
 }
 
+/// Text from a box, or from Sail, for a terminal or a file here: without
+/// control characters, which a terminal would obey, and not too long.
+pub fn plain(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(2000)
+        .collect()
+}
+
 /// Append a line to ~/.orchestra/logs/remote.log; errors are ignored.
 pub fn log(line: &str) {
     use std::io::Write;
@@ -884,6 +893,21 @@ mod tests {
         assert_eq!(label(&db, &session(true)).unwrap(), "☁ unknown");
         assert!(db.remote_live().is_err() && db.read_board().is_err());
         assert!(save(&db, &s).is_err() && upkeep::end(&db, &s).is_err());
+    }
+
+    #[test]
+    fn text_from_a_box_is_plain() {
+        let said = "a\x1b]52;c;aGk=\x07b\u{9b}31mc\u{7f}\r\n\td é";
+        assert_eq!(plain(said), "a]52;c;aGk=b31mc\n\td é");
+        assert_eq!(plain(&"é".repeat(3000)).chars().count(), 2000);
+        let db = Db::open_in_memory().unwrap();
+        let s = session(true);
+        db.remote_add(&row(&s, 1)).unwrap();
+        let x = row(&s, 1).external_id;
+        db.remote_set_state(&x, STARTING, said).unwrap();
+        db.remote_set_note(&x, said).unwrap();
+        let b = db.remote_of(&s.id).unwrap().unwrap();
+        assert!(!(b.error + &b.note).contains(|c: char| c == '\x1b' || c == '\u{9b}'));
     }
 
     #[test]

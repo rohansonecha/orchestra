@@ -11,21 +11,28 @@ use super::proto::{CallReply, MAX_FRAME};
 use crate::db::{Db, TaskRecord};
 use crate::phases::Phases;
 use crate::session::Session;
-use crate::task::Cmd;
+use crate::task::{Cmd, Role};
 use crate::{lead, paths, task};
 
 const LIMIT: Duration = Duration::from_secs(600);
+/// How long the answer to a call is kept.
+const KEPT: Duration = Duration::from_secs(3600);
 const MAX_NOTICE: usize = 2000;
 /// Output that fits in a frame with its JSON escapes.
 const MAX_OUTPUT: usize = MAX_FRAME / 8;
 
-/// The arguments to run for `args`, or why they are refused.
+/// The arguments to run for `args`, or why they are refused. `is_local`:
+/// whether the brief would go to a worker that runs here.
 pub fn check(
     args: &[String],
     task: Option<&TaskRecord>,
     phases: &Phases,
     docs_dir: &Path,
+    is_local: &dyn Fn(Role, &Path) -> bool,
 ) -> Result<Vec<String>, String> {
+    // Its texts are shown here.
+    let too_long = args.iter().any(|a| a.chars().count() > MAX_NOTICE);
+    let args: Vec<String> = args.iter().map(|a| super::plain(a)).collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     let shown: Vec<&str> = words.iter().take(2).copied().collect();
     let refused = || {
@@ -34,24 +41,22 @@ pub fn check(
             shown.join(" ")
         )
     };
+    if words.first() == Some(&"project") && too_long {
+        return Err(format!("a notice has at most {MAX_NOTICE} characters"));
+    }
     match words.as_slice() {
-        ["phase", "list"] | ["version" | "--version" | "-V" | "help" | "--help" | "-h"] => {
-            Ok(args.to_vec())
-        }
+        ["phase", "list"] | ["version" | "--version" | "-V" | "help" | "--help" | "-h"] => Ok(args),
         ["project", "notify", ..] => match lead::parse_cli(&args[1..])? {
-            lead::Cmd::Notify { text, .. } if text.chars().count() > MAX_NOTICE => {
-                Err(format!("a notice has at most {MAX_NOTICE} characters"))
-            }
-            lead::Cmd::Notify { .. } => Ok(args.to_vec()),
+            lead::Cmd::Notify { .. } => Ok(args),
             _ => Err(refused()),
         },
-        ["task", rest @ ..] => {
+        ["task", ..] => {
             let (cmd, key) = task::parse_cli(&args[1..], phases)?;
             let own = task.ok_or("this session has no task")?;
             if key.is_some_and(|k| k != own.id && k != task::short_id(&own.id)) {
                 return Err("a Sailbox can only act on its own task".into());
             }
-            let mut out = without_task(args);
+            let mut out = without_task(&args);
             match cmd {
                 Cmd::Status
                 | Cmd::Goal
@@ -62,20 +67,33 @@ pub fn check(
                 | Cmd::Model { .. }
                 | Cmd::Doc(_)
                 | Cmd::FeedbackAdd { .. } => {}
-                Cmd::WorkerStart { brief, no_repo, .. } => {
-                    if no_repo || rest.contains(&"--local") {
+                Cmd::WorkerStart {
+                    role,
+                    brief,
+                    parallel,
+                    no_repo,
+                    remote,
+                    ..
+                } => {
+                    if no_repo || remote == Some(false) {
                         return Err(
                             "a worker started from a Sailbox runs on one too: leave out --no-repo and --local"
                                 .into(),
                         );
                     }
                     let brief = own_document(&brief, docs_dir)?;
+                    if !parallel && is_local(role, &brief) {
+                        return Err(format!(
+                            "the {} of this task runs on the main machine; ask its orchestrator there or Rohan",
+                            role.as_str()
+                        ));
+                    }
                     for i in 1..out.len() {
                         if out[i - 1] == "--brief" {
                             out[i] = brief.to_string_lossy().into_owned();
                         }
                     }
-                    if !rest.contains(&"--remote") {
+                    if remote.is_none() {
                         out.push("--remote".into());
                     }
                 }
@@ -128,6 +146,22 @@ fn stored(sess: &Session, id: &str) -> PathBuf {
         .join(format!("{id}.json"))
 }
 
+/// A box asks again within minutes, or not at all.
+fn forget_old(replies: Option<&Path>) {
+    for e in replies
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let time = e.metadata().and_then(|m| m.modified());
+        let age = time.ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > KEPT) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Run a call of the agent of `sess`. A call that ran already, sent again
 /// after a lost connection, is answered as before.
 pub fn run(sess: &Session, id: &str, args: &[String]) -> CallReply {
@@ -141,6 +175,7 @@ pub fn run(sess: &Session, id: &str, args: &[String]) -> CallReply {
         return reply(1, String::new(), "a bad call\n".into());
     }
     let file = stored(sess, id);
+    forget_old(file.parent());
     let before = std::fs::read_to_string(&file).ok();
     if let Some(r) = before.and_then(|t| serde_json::from_str(&t).ok()) {
         return r;
@@ -156,6 +191,10 @@ pub fn run(sess: &Session, id: &str, args: &[String]) -> CallReply {
         own.as_ref(),
         &db.phases(),
         docs.as_deref().unwrap_or(Path::new("/nonexistent")),
+        &|role, brief| {
+            let worker = |t: &TaskRecord| task::worker_for(&db, &t.id, role, brief);
+            own.as_ref().and_then(worker).is_some_and(|s| !s.remote)
+        },
     );
     drop(db);
     let words: Vec<&str> = args
@@ -243,6 +282,18 @@ mod tests {
     use crate::classify::IngestKind;
 
     #[test]
+    fn old_replies_are_forgotten() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, secs) in [("old", 3700), ("new", 100)] {
+            let f = std::fs::File::create(tmp.path().join(name)).unwrap();
+            let then = std::time::SystemTime::now() - Duration::from_secs(secs);
+            f.set_modified(then).unwrap();
+        }
+        forget_old(Some(tmp.path()));
+        assert!(!tmp.path().join("old").exists() && tmp.path().join("new").exists());
+    }
+
+    #[test]
     fn a_box_acts_on_its_own_task_only() {
         let mut db = Db::open_in_memory().unwrap();
         let id = db
@@ -262,7 +313,8 @@ mod tests {
                 .map(String::from)
                 .collect()
         };
-        let run = |line: &str| check(&split(line), Some(&task), &phases, docs);
+        let local = |role: Role, _: &Path| role == Role::Reviewer;
+        let run = |line: &str| check(&split(line), Some(&task), &phases, docs, &local);
         let own = format!("--task|{id}");
         let short = task::short_id(&id);
         let same_card = format!(
@@ -297,6 +349,24 @@ mod tests {
                     "task|worker|start|--parallel|--same-card|--role|tester|--brief|$D/impl-plan.md|--remote|{own}"
                 ),
             ),
+            // A title that reads like an option is no option.
+            (
+                "task|worker|start|--role|tester|--title|--remote|--brief|$D/impl-plan.md",
+                format!(
+                    "task|worker|start|--role|tester|--title|--remote|--brief|$D/impl-plan.md|--remote|{own}"
+                ),
+            ),
+            (
+                "task|worker|start|--role|reviewer|--parallel|--brief|$D/impl-plan.md|--remote",
+                format!(
+                    "task|worker|start|--role|reviewer|--parallel|--brief|$D/impl-plan.md|--remote|{own}"
+                ),
+            ),
+            (
+                "task|approve|plan|--said|a\x1b]52;c;aGk=\x07b",
+                format!("task|approve|plan|--said|a]52;c;aGk=b|{own}"),
+            ),
+            ("project|notify|he\x1b[2Jllo", "project|notify|he[2Jllo".into()),
             ("project|notify|hello", "project|notify|hello".into()),
             ("phase|list", "phase|list".into()),
             ("version", "version".into()),
@@ -336,6 +406,14 @@ mod tests {
                 "task|worker|start|--role|tester|--brief|$D/impl-plan.md|--no-repo",
                 "--no-repo",
             ),
+            (
+                "task|worker|start|--role|tester|--brief|$D/impl-plan.md|--local",
+                "--local",
+            ),
+            (
+                "task|worker|start|--role|reviewer|--brief|$D/impl-plan.md",
+                "the reviewer of this task runs on the main machine; ask",
+            ),
             ("spawn|x", "not available from a Sailbox: spawn x"),
             ("send|a|b", "not available"),
             ("artifact|publish|x.html", "not available"),
@@ -349,7 +427,7 @@ mod tests {
             let e = run(line).unwrap_err();
             assert!(e.contains(why), "{line}: {e}");
         }
-        let e = check(&split("task|status"), None, &phases, docs).unwrap_err();
+        let e = check(&split("task|status"), None, &phases, docs, &local).unwrap_err();
         assert_eq!(e, "this session has no task");
     }
 }

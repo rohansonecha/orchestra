@@ -46,7 +46,8 @@ const FIRST_DELAY: Duration = Duration::from_secs(30);
 const MOST_DELAY: Duration = Duration::from_secs(300);
 /// Attempts to connect again before the pane shows an error.
 const QUIET_TRIES: usize = 6;
-const MAX_LOG: u64 = 200 << 20;
+/// All transcripts of a session together.
+const MAX_LOG: u64 = 500 << 20;
 const MAX_LOGS: usize = 2000;
 const MAX_CALLS_A_MINUTE: usize = 60;
 
@@ -315,6 +316,8 @@ struct Connection {
     greeted: bool,
     /// Everything it had at the start has arrived, the documents too.
     known: bool,
+    /// The log says that a file was refused: once is enough.
+    refused: bool,
 }
 
 /// A document the box has changed, written here after the next save.
@@ -390,8 +393,9 @@ struct Link {
     doc_base: BTreeMap<String, u64>,
     doc_sent: HashMap<String, u64>,
     doc_seen: HashMap<String, (u64, u64)>,
-    /// The transcripts that came from the box.
+    /// The transcripts that came from the box, and their size together.
     logs: BTreeMap<String, u64>,
+    logged: u64,
 }
 
 pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
@@ -465,6 +469,7 @@ impl Link {
             db,
             doc_base: read_json(&dir.join("docs.json")),
             logs: read_json(&dir.join("logs.json")),
+            logged: 0,
             sess,
             spec,
             dir,
@@ -838,7 +843,7 @@ impl Link {
             self.job = None;
         }
         match e {
-            Event::Say(line) => self.say(&line),
+            Event::Say(line) => self.say(&super::plain(&line)),
             Event::Boxed(Ok(r)) => self.boxed(*r),
             Event::Boxed(Err(e)) => self.fail(e),
             Event::Reached(r) => self.reached(r),
@@ -897,6 +902,7 @@ impl Link {
                     since: Instant::now(),
                     greeted: false,
                     known: false,
+                    refused: false,
                 });
                 self.size = window();
                 self.hello();
@@ -1016,7 +1022,7 @@ impl Link {
     }
 
     fn hello(&mut self) {
-        let mut files = BTreeMap::new();
+        let mut files: BTreeMap<String, u64> = BTreeMap::new();
         for key in self.logs.keys() {
             if let Some(m) = self
                 .log_path(key)
@@ -1025,6 +1031,7 @@ impl Link {
                 files.insert(key.clone(), m.len());
             }
         }
+        self.logged = files.values().sum();
         let hello = LinkHello {
             version: proto::version(),
             run: self.spec.run.clone(),
@@ -1086,7 +1093,7 @@ impl Link {
             }
             Frame::Exit(e) => {
                 self.agent = false;
-                self.fail(e.text);
+                self.fail(super::plain(&e.text));
             }
             _ => {}
         }
@@ -1472,14 +1479,21 @@ impl Link {
         self.task().map(|t| paths::task_dir(&t))
     }
 
+    fn refuse(&mut self, why: &str) {
+        if let Some(c) = self.conn.as_mut().filter(|c| !c.refused) {
+            c.refused = true;
+            super::log(&format!("{}: refused a file: {why}", self.sess.name));
+        }
+    }
+
     fn file(&mut self, h: &FileHead, bytes: &[u8]) {
         if !proto::safe_key(&h.key) {
-            return super::log(&format!("{}: refused a file name", self.sess.name));
+            return self.refuse("a bad name");
         }
         match h.key.split_once('/') {
             Some(("log", _)) => {
                 if let Err(e) = self.log_part(h, bytes) {
-                    super::log(&format!("{}: {}: {e}", self.sess.name, h.key));
+                    self.refuse(&format!("{}: {e}", h.key));
                 }
             }
             Some(("doc", name)) => {
@@ -1529,19 +1543,17 @@ impl Link {
         if !self.logs.contains_key(&h.key) && self.logs.len() >= MAX_LOGS {
             return Err("too many transcripts".into());
         }
-        let len = if h.reset {
-            0
-        } else {
-            meta.map_or(0, |m| m.len())
-        };
-        if h.offset + bytes.len() as u64 > MAX_LOG {
-            return Err("the transcript is too long".into());
-        }
+        let had = meta.map_or(0, |m| m.len());
+        let len = if h.reset { 0 } else { had };
         if h.offset > len {
             self.lost_connection("a transcript has a gap");
             return Err("a gap".into());
         }
         let new = bytes.get((len - h.offset) as usize..).unwrap_or_default();
+        let logged = self.logged.saturating_sub(had - len) + new.len() as u64;
+        if logged > MAX_LOG {
+            return Err("the transcripts are too long".into());
+        }
         let parent = path.parent().ok_or("no directory")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         // No link on the way to it.
@@ -1564,6 +1576,7 @@ impl Link {
             f.set_len(0).map_err(|e| e.to_string())?;
         }
         f.write_all(new).map_err(|e| e.to_string())?;
+        self.logged = logged;
         self.wrote = Instant::now();
         if self.logs.insert(h.key.clone(), 1).is_none() {
             write_json(&self.dir.join("logs.json"), &self.logs);
