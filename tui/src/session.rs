@@ -2200,7 +2200,7 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
 }
 
 /// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored.
-fn append_log(logs_dir: &Path, file: &str, text: &str) {
+pub fn append_log(logs_dir: &Path, file: &str, text: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(logs_dir);
     if let Ok(mut f) = std::fs::OpenOptions::new()

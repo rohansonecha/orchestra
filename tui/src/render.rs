@@ -420,11 +420,12 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     let renaming = app.rename_session.is_some()
         && app.input_mode == InputMode::Rename
         && app.overlay.is_none();
-    let footer_is_status = !app.status_message.is_empty() && !renaming;
+    let status = app.footer_status().filter(|_| !renaming);
+    let footer_is_status = status.is_some();
     let footer = if renaming {
         "rename — enter to save · esc to cancel · empty resets to the default name".into()
-    } else if footer_is_status {
-        app.status_message.clone()
+    } else if let Some(status) = status {
+        status
     } else if let Some(o) = &app.overlay {
         overlay_hint(o).into()
     } else {
@@ -986,8 +987,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     } else {
         "↑↓ agent"
     };
-    let footer = if !app.status_message.is_empty() {
-        app.status_message.clone()
+    let footer = if let Some(status) = app.footer_status() {
+        status
     } else if let Some(o) = &app.overlay {
         overlay_hint(o).into()
     } else if app.input_mode == InputMode::Rename {

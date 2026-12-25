@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::repo::{git, Repo};
+use crate::session::Session;
 
 pub struct Worktree {
     pub path: PathBuf,
@@ -42,21 +43,28 @@ pub fn enclosing(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
+/// The error is one short line: it is shown in the TUI's footer.
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+    // The subcommand, without `-c` settings before it, or its options and
+    // what follows them, such as a long path.
+    let name = || {
+        let settings = args.chunks(2).take_while(|a| a[0] == "-c").count();
+        let words = args.iter().skip(2 * settings);
+        let words = words.take_while(|a| !a.starts_with('-'));
+        words.copied().collect::<Vec<_>>().join(" ")
+    };
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        .map_err(|e| format!("git {}: {e}", name()))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason: Vec<&str> = stderr.split_whitespace().collect();
+        Err(format!("git {} failed: {}", name(), reason.join(" ")))
     }
 }
 
@@ -106,14 +114,16 @@ pub fn fetch_base(
     fetch(repo_root, remote, branch, timeout)
 }
 
-/// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
-/// branched from the repo's default base (origin/<default>, fetched first).
+/// `create_worktree_from` the repo's default base.
+#[cfg(test)]
 pub fn create_worktree(repo: &Repo, name: &str) -> Result<Worktree, String> {
     create_worktree_from(repo, name, None)
 }
 
-/// Same, from an explicit commit/ref (no fetch). Used when forking a
-/// session so the copy starts from the code the conversation was about.
+/// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
+/// branched from the commit or ref `base` (no fetch; a fork starts from the
+/// code the conversation was about), else from the repo's default base
+/// (origin/<default>, fetched first).
 pub fn create_worktree_from(
     repo: &Repo,
     name: &str,
@@ -181,6 +191,20 @@ pub fn create_worktree_from(
         branch,
         warnings,
     })
+}
+
+/// Create a worktree for the new session `sess` and record it there. Returns warnings. Runs git, maybe over the network: never on the UI thread.
+pub fn give_worktree(
+    sess: &mut Session,
+    repo: &Repo,
+    base: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let wt = create_worktree_from(repo, &sess.name, base)?;
+    sess.worktree_path = wt.path.to_string_lossy().to_string();
+    sess.repo_root = Some(repo.root.to_string_lossy().to_string());
+    sess.base_ref = Some(base.unwrap_or(&repo.base_ref).to_string());
+    sess.branch = Some(wt.branch);
+    Ok(wt.warnings)
 }
 
 /// Add `/.orchestra/` to the repo's info/exclude once.
@@ -571,6 +595,21 @@ mod tests {
     }
 
     #[test]
+    fn an_error_starts_with_its_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::repo::tests::sh(tmp.path(), &["init", "-q"]);
+        let path = tmp.path().join("long".repeat(20));
+        let path = path.to_str().unwrap();
+        let args = ["worktree", "add", "--quiet", "-b", "x", path, "nowhere"];
+        let e = run(tmp.path(), &args).unwrap_err();
+        assert!(e.starts_with("git worktree add failed: "), "{e}");
+        assert!(!e.contains('\n'), "{e}");
+        assert!(!e.contains("--quiet"), "{e}");
+        let e = run(tmp.path(), &["-c", "a.b=c", "commit", "-qm", "x"]).unwrap_err();
+        assert!(e.starts_with("git commit failed: "), "{e}");
+    }
+
+    #[test]
     fn a_failed_add_leaves_no_worktree_or_branch() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
@@ -581,6 +620,29 @@ mod tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(create_worktree(&detect(&clone).unwrap(), "a").is_err());
         assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+    }
+
+    #[test]
+    fn give_worktree_records_it_on_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let head = git(&clone, &["rev-parse", "HEAD"]).unwrap();
+        for (name, base, want) in [
+            ("a", None, "origin/trunk"),
+            ("b", Some(head.as_str()), head.as_str()),
+        ] {
+            let backend = crate::session::Backend::Claude;
+            let mut sess = Session::new(name.into(), "p".into(), String::new(), backend);
+            let warnings = give_worktree(&mut sess, &repo, base).unwrap();
+            assert_eq!(warnings, Vec::<String>::new());
+            let path = repo.worktrees_dir().join(name);
+            assert!(path.join("README").exists());
+            assert_eq!(sess.worktree_path, path.to_string_lossy());
+            assert_eq!(sess.repo_root.as_deref(), repo.root.to_str());
+            assert_eq!(sess.base_ref.as_deref(), Some(want));
+            assert_eq!(sess.branch, Some(format!("worktree-{name}")));
+        }
     }
 
     #[test]

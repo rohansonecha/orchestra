@@ -66,6 +66,7 @@ mod selection;
 mod serve;
 mod session;
 mod spawn;
+mod starts;
 mod switch;
 mod task;
 mod term_frame;
@@ -510,11 +511,19 @@ fn main() -> anyhow::Result<()> {
     let open_db = || db::Db::open_default().map_err(anyhow::Error::msg);
     let (board_db, poller_db) = (open_db()?, open_db()?);
 
-    // Put the terminal back even if orchestra panics.
+    // Put the terminal back even if orchestra panics. A panic on another
+    // thread does not end it, and must not touch the screen it still draws.
+    let main_thread = std::thread::current().id();
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        default_hook(info);
+        if !health::log_thread_panic(
+            main_thread,
+            &paths::state_dir().join("logs"),
+            &info.to_string(),
+        ) {
+            restore_terminal();
+            default_hook(info);
+        }
     }));
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -668,6 +677,7 @@ fn main() -> anyhow::Result<()> {
     // The saver thread may not have written the last view yet.
     view_state::save_to(&view_state::file(), &app.view_state());
     session::save_sessions(&app.sessions);
+    app.wait_for_starts();
     Ok(())
 }
 
