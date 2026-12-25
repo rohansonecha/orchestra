@@ -802,7 +802,10 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     s.refresh_state(&live);
     // Claude Code may have moved the session to a new id: read that one.
     if session::follow_claude_rotation(s) {
-        session::save_session(s);
+        // On the session as saved now: it may have been switched meanwhile.
+        session::update(s, |s| {
+            session::follow_claude_rotation(s);
+        });
     }
     let task = db.task_for_session(&s.id).map(|(t, _)| t);
     let t = task.as_ref();

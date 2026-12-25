@@ -339,7 +339,7 @@ const TAILSCALE_WAIT: Duration = Duration::from_secs(6);
 /// may say that the owner is not one of them.
 fn users() -> Vec<String> {
     static LOGGED: Mutex<String> = Mutex::new(String::new());
-    let config = Config::read();
+    let config = Config::load_strict();
     let error = config.as_ref().err().cloned().unwrap_or_default();
     let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
     if *logged != error {

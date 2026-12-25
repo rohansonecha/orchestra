@@ -201,7 +201,10 @@ fn kept(id: &str) -> Arc<Mutex<Kept>> {
 fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     // Claude Code may have moved the session to a new id: read that one.
     if session::follow_claude_rotation(sess) {
-        session::save_session(sess);
+        // On the session as saved now: it may have been switched meanwhile.
+        session::update(sess, |s| {
+            session::follow_claude_rotation(s);
+        });
     }
     // The screen first: a reply that ends in between is then in the
     // transcript, and not in neither.

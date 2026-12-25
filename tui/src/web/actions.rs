@@ -201,8 +201,9 @@ fn rename_chat(id: &str, v: &Value) -> Answer {
     let title = text(v, "title")?.ok_or_else(|| bad("title is missing"))?;
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut s = chat(id)?;
-    s.set_title(&title);
-    session::save_session(&s);
+    if !session::update(&mut s, |s| s.set_title(&title)) {
+        return Err(Resp::err(404, "The chat was deleted."));
+    }
     Ok(json!({ "ok": true }))
 }
 
@@ -335,6 +336,14 @@ fn end_switch(id: &str, done: Result<(), String>) {
 
 fn switch_chat(id: &str, v: &Value) -> Answer {
     let target = model_of(v)?.ok_or_else(|| bad("model is missing"))?;
+    // From before the session is read: the board may be switching it.
+    let Some(lock) = switch::try_lock(id).map_err(failed)? else {
+        not_switching(id)?;
+        return Err(Resp::err(
+            409,
+            "This chat is already switching to another model.",
+        ));
+    };
     let s = chat(id)?;
     let label = target.label();
     if s.backend == target.backend && s.model == target.model {
@@ -346,6 +355,8 @@ fn switch_chat(id: &str, v: &Value) -> Answer {
         let work = std::panic::AssertUnwindSafe(|| run_switch(s, &target));
         let done = std::panic::catch_unwind(work)
             .unwrap_or_else(|_| Err("orchestra crashed while switching".into()));
+        // Free before the page hears that it is done, and may switch again.
+        drop(lock);
         end_switch(&id, done);
     });
     Ok(json!({
@@ -366,8 +377,12 @@ fn run_switch(mut s: Session, target: &Target) -> Result<(), String> {
         switch::keep_name(&mut s, &now);
         let lock = commands::try_stop_lock(&s.name);
         if lock.is_some() || Instant::now() >= deadline {
-            return switch::restart(&mut s)
-                .map_err(|e| format!("Switched, but the agent did not start: {e}"));
+            return switch::restart(&mut s).map_err(|e| match e {
+                switch::RestartError::Deleted => "Not switched: the chat was deleted".into(),
+                switch::RestartError::NotStarted(e) => {
+                    format!("Switched, but the agent did not start: {e}")
+                }
+            });
         }
         std::thread::sleep(Duration::from_millis(250));
     }
@@ -476,11 +491,12 @@ fn models_json(pi: &[(String, String, String)]) -> Value {
 
 fn set_default_model(v: &Value) -> Answer {
     let target = model_of(v)?.ok_or_else(|| bad("model is missing"))?;
-    // Not saved over a file that cannot be read.
-    let mut config = Config::read().map_err(|e| bad(&e))?;
-    config.default_backend = target.backend;
-    config.set_model(target.backend, target.model);
-    config.save();
+    Config::default()
+        .try_update(|c| {
+            c.default_backend = target.backend;
+            c.set_model(target.backend, target.model);
+        })
+        .map_err(|e| bad(&e))?;
     Ok(json!({ "ok": true }))
 }
 

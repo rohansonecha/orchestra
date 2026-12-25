@@ -49,16 +49,16 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        Self::read().unwrap_or_default()
+        Self::load_strict().unwrap_or_default()
     }
 
     /// The defaults when there is no file; an error when there is one that
     /// cannot be read. Who may use the web GUI must not fall back to defaults.
-    pub fn read() -> Result<Self, String> {
-        Self::read_at(&paths::config_file())
+    pub fn load_strict() -> Result<Self, String> {
+        Self::load_strict_at(&paths::config_file())
     }
 
-    fn read_at(path: &Path) -> Result<Self, String> {
+    fn load_strict_at(path: &Path) -> Result<Self, String> {
         let failed = |e: String| format!("{}: {e}", path.display());
         match std::fs::read_to_string(path) {
             Ok(s) => serde_json::from_str(&s).map_err(|e| failed(e.to_string())),
@@ -67,34 +67,41 @@ impl Config {
         }
     }
 
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(paths::state_dir());
-        let _ = self.save_at(&paths::config_file());
+    /// The settings in `path`; None when it is missing or not valid.
+    pub fn read(path: &Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
     }
 
-    /// Leaves a file that cannot be read alone. `web_users` and `web_url` are
-    /// only set by hand, so the file's are kept: `self` may be older than them.
-    fn save_at(&self, path: &Path) -> Result<(), String> {
-        let now = Self::read_at(path)?;
-        let config = Self {
-            web_users: now.web_users,
-            web_url: now.web_url,
-            ..self.clone()
-        };
-        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-        // Through a link to the file itself. Nobody reads half a file.
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let tmp = path.with_extension(uuid::Uuid::new_v4().simple().to_string());
-        let written = std::fs::write(&tmp, text).and_then(|()| {
-            if let Ok(m) = std::fs::metadata(&path) {
-                std::fs::set_permissions(&tmp, m.permissions())?;
-            }
-            std::fs::rename(&tmp, &path)
-        });
-        written.map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })
+    /// `try_update` for a caller that has nobody to tell: `self` changes even
+    /// when nothing was saved.
+    pub fn update(&mut self, change: impl FnOnce(&mut Config)) {
+        let _ = self.try_update(change);
+    }
+
+    /// Make `change` to the settings on disk, and take the rest from there:
+    /// another process may have changed them since this copy was read. A file
+    /// that cannot be read is left alone: writing over it would lose who may
+    /// use the web GUI.
+    pub fn try_update(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+        self.update_at(&paths::state_dir(), change)
+    }
+
+    fn update_at(&mut self, dir: &Path, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+        let lock = crate::lead::open_lock(&dir.join("locks"), "config").ok();
+        if let Some(l) = &lock {
+            let _ = l.0.lock();
+        }
+        let path = dir.join("config.json");
+        let readable = Self::load_strict_at(&path);
+        if let Some(saved) = Self::read(&path) {
+            *self = saved;
+        }
+        change(self);
+        readable?;
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // Through a link to the file itself.
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        paths::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn suspend_after(&self) -> Option<std::time::Duration> {
@@ -276,6 +283,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_update_keeps_what_another_process_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = (Config::default(), Config::default());
+        a.update_at(dir.path(), |c| {
+            c.default_backend = Backend::Codex;
+            c.set_model(Backend::Codex, Some("gpt-6".into()));
+        })
+        .unwrap();
+        b.update_at(dir.path(), |c| c.pinned.push("session:x".into()))
+            .unwrap();
+        let saved = Config::read(&dir.path().join("config.json")).unwrap();
+        assert_eq!(saved.default_backend, Backend::Codex);
+        assert_eq!(saved.model_for(Backend::Codex).as_deref(), Some("gpt-6"));
+        assert_eq!(saved.pinned, ["session:x"]);
+        assert_eq!(b, saved);
+    }
+
+    #[test]
     fn test_idle_limit_only_in_test_mode() {
         assert_eq!(test_suspend_secs(Some("30"), true), Some(30));
         assert_eq!(test_suspend_secs(Some("30"), false), None);
@@ -323,35 +348,39 @@ mod tests {
     fn a_broken_file_is_an_error_and_stays() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        assert_eq!(Config::read_at(&path), Ok(Config::default()));
+        assert_eq!(Config::load_strict_at(&path), Ok(Config::default()));
         for broken in [
             "",
             r#"{"web_users": ["#,
             r#"{"web_users": ["a@b.c"], "kanban_rhs_pct": "x"}"#,
         ] {
             std::fs::write(&path, broken).unwrap();
-            assert!(Config::read_at(&path).is_err(), "{broken}");
-            assert!(Config::default().save_at(&path).is_err());
+            assert!(Config::load_strict_at(&path).is_err(), "{broken}");
+            let mut c = Config {
+                theme: Some("light".into()),
+                ..Config::default()
+            };
+            let saved = c.update_at(dir.path(), |c| c.kanban_rhs_pct = Some(50));
+            assert!(saved.is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+            // An open board goes on with its own settings.
+            assert_eq!(c.theme.as_deref(), Some("light"));
+            assert_eq!(c.kanban_rhs_pct, Some(50));
         }
     }
 
     #[test]
-    fn saving_keeps_who_may_use_the_web_gui() {
+    fn an_update_keeps_who_may_use_the_web_gui() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        let old = Config {
-            theme: Some("light".into()),
-            ..Config::default()
-        };
-        old.save_at(&path).unwrap();
         std::fs::write(&path, r#"{"web_users": [], "web_url": "https://x"}"#).unwrap();
-        old.save_at(&path).unwrap();
-        let now = Config::read_at(&path).unwrap();
+        let mut old = Config::default();
+        old.update_at(dir.path(), |c| c.theme = Some("light".into()))
+            .unwrap();
+        let now = Config::read(&path).unwrap();
         assert_eq!(now.web_users, Some(vec![]));
         assert_eq!(now.web_url.as_deref(), Some("https://x"));
         assert_eq!(now.theme.as_deref(), Some("light"));
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

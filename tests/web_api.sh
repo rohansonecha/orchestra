@@ -142,8 +142,14 @@ is "stop" "$(code "$(api POST "chats/$CHAT/stop")")" 200
 is "stopped" "$(state "v['chats'][0]['status']")" stopped
 is "resume" "$(code "$(api POST "chats/$CHAT/resume")")" 200
 soon "resumed" 30 chat_is "$CHAT" status ready
+# Another process, such as an open board, has the switch lock.
+mkdir -p "$HOME/.orchestra/locks"
+exec 8> "$HOME/.orchestra/locks/switch-$CHAT.lock"; flock 8
+is "switch while the board switches" "$(code "$(api POST "chats/$CHAT/model" '{"model":"claude:haiku"}')")" 409
+exec 8>&-
 is "switch" "$(code "$(api POST "chats/$CHAT/model" '{"model":"claude:haiku"}')")" 200
 soon "switched" 40 chat_is "$CHAT" model claude:haiku
+soon "the switch is over" 40 chat_is "$CHAT" switching null
 is "after the switch" "$(state "[v['chats'][0][k] for k in ('switching','model_label','title','switch_error')]")" '[null, "haiku", "Login", null]'
 soon "ready on it" 30 chat_is "$CHAT" status ready
 is "switch to pi" "$(code "$(api POST "chats/$CHAT/model" '{"model":"pi:sail/zai/GLM"}')")" 200

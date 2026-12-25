@@ -419,6 +419,13 @@ pub fn branch_from_path(
     }
 }
 
+/// The right to switch session `id`, held until dropped; None while any
+/// process (another window, the web GUI) switches it. Hold it from before
+/// the session is read until its agent is restarted and saved.
+pub fn try_lock(id: &str) -> Result<Option<crate::lead::LockFile>, String> {
+    crate::lead::try_lock(&format!("switch-{id}"))
+}
+
 /// Give `switched` the name and title its session has now (`now`): it may
 /// have been renamed during the switch.
 pub fn keep_name(switched: &mut Session, now: &Session) {
@@ -426,15 +433,34 @@ pub fn keep_name(switched: &mut Session, now: &Session) {
     switched.title = now.title.clone();
 }
 
-/// Restart a switched session on its new agent, and save it.
-pub fn restart(sess: &mut Session) -> Result<(), String> {
-    session::kill_tmux(&sess.name);
-    let _ = std::fs::remove_file(session::ready_marker(&sess.name));
+/// Why `restart` left no agent running.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RestartError {
+    /// The session was deleted meanwhile.
+    Deleted,
+    /// Saved on its new agent, which did not start.
+    NotStarted(String),
+}
+
+/// Save a switched session and restart it on its new agent.
+pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
     sess.state = session::SessionState::Initializing;
     sess.stopped = None;
-    let started = session::spawn(sess).map_err(|e| e.to_string());
-    session::save_session(sess);
-    started
+    // Before the old agent stops: whoever resumes the session in between
+    // then starts the new one.
+    if !session::save_agent(sess) {
+        return Err(RestartError::Deleted);
+    }
+    session::kill_tmux(&sess.name);
+    let _ = std::fs::remove_file(session::ready_marker(&sess.name));
+    let started = session::spawn(sess);
+    if !session::save_agent(sess) {
+        // Deleted while it started: no list would show it.
+        session::kill_tmux(&sess.name);
+        let _ = std::fs::remove_file(session::ready_marker(&sess.name));
+        return Err(RestartError::Deleted);
+    }
+    started.map_err(|e| RestartError::NotStarted(e.to_string()))
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
@@ -603,6 +629,13 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deleted_session_is_not_restarted() {
+        let mut s = Session::new("gone-2".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        assert_eq!(restart(&mut s), Err(RestartError::Deleted));
+        assert!(!paths::sessions_dir().join("gone-2").exists());
+    }
 
     #[test]
     fn parses_targets() {
