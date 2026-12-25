@@ -575,8 +575,8 @@ pub(crate) struct App {
     pub(crate) outbox: HashMap<String, Vec<OutRow>>,
     /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
-    /// No stops by orchestra before this time: the database could not be opened.
-    pub(crate) stop_retry: Option<Instant>,
+    /// No idle stops before this time: the database could not be opened.
+    pub(crate) idle_retry: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
     pub(crate) cleaning:
         Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
@@ -762,7 +762,7 @@ impl App {
             autopilot: Default::default(),
             task_models: Default::default(),
             tidied: None,
-            stop_retry: None,
+            idle_retry: None,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
@@ -4490,7 +4490,7 @@ impl App {
                     commands::stop_loop(&self.sessions[i].name);
                 }
                 let idle = self.idle_secs(i) / 60;
-                self.suspend_session(None, i, session::StopReason::Command, idle);
+                self.suspend_session(i, session::StopReason::Command, idle);
                 self.status_message = format!(
                     "Suspended {} — its conversation is kept; Enter resumes it",
                     self.sessions[i].display_title()
@@ -4651,58 +4651,14 @@ impl App {
         }
     }
 
-    /// Everything a session can run on: Claude Code and Codex (their own
-    /// default model, plus Claude's model aliases) and every model pi knows.
+    /// The options of the model picker.
     pub(crate) fn pick_options(&mut self) -> Vec<PickOption> {
-        let t = |backend, model: Option<&str>| switch::Target {
-            backend,
-            model: model.map(str::to_string),
-        };
-        let mut v = vec![PickOption {
-            name: "Claude Code".into(),
-            desc: "its default model".into(),
-            target: t(Backend::Claude, None),
-        }];
-        for (alias, desc) in [
-            ("opus", "Anthropic's most capable everyday model"),
-            ("sonnet", "faster, cheaper"),
-            ("haiku", "fastest"),
-        ] {
-            v.push(PickOption {
-                name: format!("Claude Code · {alias}"),
-                desc: desc.into(),
-                target: t(Backend::Claude, Some(alias)),
-            });
-        }
-        v.push(PickOption {
-            name: "Codex".into(),
-            desc: "its default model".into(),
-            target: t(Backend::Codex, None),
-        });
         if self.pi_models.is_none() {
             // Still loading: wait for the background load rather than
             // starting a second one.
             self.pi_models = self.pi_models_rx.take().and_then(|rx| rx.recv().ok());
         }
-        let models = self
-            .pi_models
-            .get_or_insert_with(config::pi_models_table)
-            .clone();
-        for (provider, model, ctx) in models {
-            v.push(PickOption {
-                name: format!("pi · {model}"),
-                desc: format!("{provider} · {ctx} context"),
-                target: t(Backend::Pi, Some(&format!("{provider}/{model}"))),
-            });
-        }
-        if !v.iter().any(|o| o.target.backend == Backend::Pi) {
-            v.push(PickOption {
-                name: "pi".into(),
-                desc: "its default model (add providers in ~/.pi/agent/models.json)".into(),
-                target: t(Backend::Pi, None),
-            });
-        }
-        v
+        model_options(self.pi_models.get_or_insert_with(config::pi_models_table))
     }
 
     pub(crate) fn open_picker(&mut self, purpose: PickPurpose) {
@@ -4819,31 +4775,14 @@ impl App {
         }
     }
 
-    /// The database for stopping agents from the main loop, or None to skip
-    /// this round: a locked database must not hold up the board.
-    fn db_for_stops(&mut self, what: &str) -> Option<Db> {
-        if self.stop_retry.is_some_and(|t| Instant::now() < t) {
-            return None;
-        }
-        match Db::open_now() {
-            Ok(db) => {
-                self.stop_retry = None;
-                Some(db)
-            }
-            Err(e) => {
-                self.stop_retry = Some(Instant::now() + std::time::Duration::from_secs(10));
-                self.status_message = format!("{what} not stopped: {e}");
-                None
-            }
-        }
-    }
-
+    /// Move session `idx` to `target`, keeping its conversation, and
+    /// restart its tmux session on the new agent.
     /// Stop sessions nobody is using (see Config::suspend_after): not open,
     /// not working, no /loop, local, and no conversation writes for that
     /// long. Their agent process ends; the conversation is kept and Enter
     /// resumes it.
     pub(crate) fn suspend_idle(&mut self) {
-        if self.stop_retry.is_some_and(|t| Instant::now() < t) {
+        if self.idle_retry.is_some_and(|t| Instant::now() < t) {
             return;
         }
         let Some(after) = self.config.suspend_after() else {
@@ -4869,7 +4808,6 @@ impl App {
                         .is_some_and(|t| t.elapsed() >= after)
             })
             .collect();
-        let mut db = None;
         for i in idle {
             let used = self.idle_secs(i);
             // Read fresh: another window, the phone or the watcher may have
@@ -4878,12 +4816,14 @@ impl App {
             if !session::idle_stop_due(created, used, after.as_secs(), now) {
                 continue;
             }
-            if db.is_none() {
-                db = self.db_for_stops("Idle sessions");
+            // One try a minute: a locked database holds up the board.
+            if let Err(e) = Db::open_default() {
+                self.idle_retry = Some(Instant::now() + std::time::Duration::from_secs(60));
+                self.status_message = format!("Idle sessions not stopped: {e}");
+                return;
             }
-            let Some(db) = &db else { return };
             let age = created.map_or(used, |c| now.saturating_sub(c));
-            if self.suspend_session(Some(db), i, session::StopReason::Idle, used.min(age) / 60) {
+            if self.suspend_session(i, session::StopReason::Idle, used.min(age) / 60) {
                 self.status_message = format!(
                     "Suspended {} after {} — Enter resumes it",
                     self.sessions[i].display_title(),
@@ -4971,13 +4911,7 @@ impl App {
         }
         let plan = crate::cleanup::plan_tidy(&input, now);
         let mut stopped = Vec::new();
-        let db = if plan.stop.is_empty() {
-            None
-        } else {
-            self.db_for_stops("Finished agents")
-        };
         for id in &plan.stop {
-            let Some(db) = &db else { break };
             let Some(i) = self.sessions.iter().position(|s| &s.id == id) else {
                 continue;
             };
@@ -4993,7 +4927,7 @@ impl App {
                 task.phase,
                 m.role.doc().file
             );
-            if crate::cleanup::stop_member(db, &mut self.sessions[i], &why) {
+            if crate::cleanup::stop_member(&mut self.sessions[i], &why) {
                 self.last_used.remove(&self.sessions[i].name);
                 stopped.push(self.sessions[i].display_title());
             }
@@ -5050,12 +4984,11 @@ impl App {
     /// left running (see `session::stop`).
     pub(crate) fn suspend_session(
         &mut self,
-        db: Option<&Db>,
         idx: usize,
         reason: session::StopReason,
         idle_minutes: u64,
     ) -> bool {
-        let stopped = self.change_session(idx, |s| session::stop(db, s, reason, idle_minutes));
+        let stopped = self.change_session(idx, |s| session::stop(s, reason, idle_minutes));
         if stopped {
             self.last_used.remove(&self.sessions[idx].name);
             self.reloaded_here = Some(Instant::now());
@@ -5726,131 +5659,36 @@ impl App {
         self.status_message = "Cancelled".to_string();
     }
 
-    /// Full cleanup for a session: tmux kill-session + git worktree remove +
-    /// git branch -D + rm state dir + rm .ready marker. Removes the session
-    /// from the in-memory list. Used by both Agent View (`x`) and Tree View
+    /// Delete a session (see delete.rs) and take it, and the workers that go
+    /// with it, off the in-memory list. Used by both Agent View (`x`) and Tree View
     /// (`x` on a session node).
     pub(crate) fn delete_session(&mut self, name: &str) -> bool {
-        let mut logs = Vec::new();
-
-        // Deleting a task's orchestrator deletes the task, so its workers go
-        // first. The task's documents in ~/.orchestra/tasks/<id>/ are kept.
-        let member = self
-            .sessions
-            .iter()
-            .find(|s| s.name == name)
-            .and_then(|s| self.members.get(&s.id).cloned());
-        if let Some(m) = member.as_ref().filter(|m| m.role == Role::Orchestrator) {
-            let workers: Vec<String> = self
-                .sessions
-                .iter()
-                .filter(|s| {
-                    self.members
-                        .get(&s.id)
-                        .is_some_and(|w| w.task_id == m.task_id && w.role != Role::Orchestrator)
-                })
-                .map(|s| s.name.clone())
-                .collect();
-            for w in workers {
-                self.delete_session(&w);
-            }
+        let Some(sess) = self.sessions.iter().find(|s| s.name == name) else {
+            self.status_message = format!("No session named '{name}'");
+            return false;
+        };
+        let deleted = crate::delete::delete_session(&self.db, sess, &self.sessions);
+        for id in &deleted.ids {
+            self.preview_cache.remove(id);
+            self.preview_stale.remove(id);
         }
-
-        // 1. Kill the tmux session.
-        let kill = crate::tmux::cmd(["kill-session", "-t", &format!("={name}")])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        match kill {
-            Ok(s) if s.success() => logs.push(format!("tmux '{name}' killed")),
-            Ok(_) => logs.push(format!(
-                "tmux kill-session failed for '{name}' (may already be gone)"
-            )),
-            Err(e) => logs.push(format!("tmux unavailable: {e}")),
-        }
-
-        // 2. Remove the git worktree + branch — only if orchestra created
-        // them. Imported sessions run in their original directory, and
-        // their Claude/Codex transcripts are never deleted.
-        let owned = self
-            .sessions
-            .iter()
-            .find(|s| s.name == name)
-            .and_then(|s| s.owned_worktree());
-        match owned {
-            Some((repo_root, wt, branch)) => {
-                match worktree::remove_worktree(&repo_root, &wt, &branch) {
-                    Ok(()) => logs.push("worktree removed".to_string()),
-                    Err(e) => logs.push(format!("worktree remove failed: {e}")),
-                }
-            }
-            None => logs.push("directory left in place".to_string()),
-        }
-
-        // Keep the transcript findable after the session's state is gone.
-        if let Some(s) = self
-            .sessions
-            .iter()
-            .find(|s| s.name == name)
-            .filter(|_| member.is_some())
-        {
-            if let Some(p) = switch::native_transcript(s) {
-                if let Err(e) = self.db.set_transcript(&s.id, &p.to_string_lossy()) {
-                    logs.push(format!("transcript not logged: {e}"));
-                }
-            }
-        }
-
-        // 3. Remove the state directory + .ready marker.
-        let state_dir = paths::sessions_dir().join(name);
-        let ready_marker = paths::sessions_dir().join(format!("{name}.ready"));
-        let mut rm_ok = std::fs::remove_dir_all(&state_dir).is_ok();
-        rm_ok |= std::fs::remove_file(&ready_marker).is_ok();
-        if rm_ok {
-            logs.push("state files removed".to_string());
-        }
-
-        // The pi conversation (~/.orchestra/pi-sessions/<id>) is kept.
-        if let Some(s) = self.sessions.iter().find(|s| s.name == name) {
-            let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", s.id)));
-            match &member {
-                Some(m) if m.role == Role::Orchestrator => {
-                    let _ = self.db.delete_task(&m.task_id);
-                }
-                Some(_) => {
-                    let _ = self.db.remove_member(&s.id);
-                }
-                None => {}
-            }
-            let _ = self.db.outbox_remove_session(&s.id);
-            self.preview_cache.remove(&s.id);
-            self.preview_stale.remove(&s.id);
-        }
-        if member.is_some() {
+        if deleted.ids.iter().any(|id| self.members.contains_key(id)) {
             self.reload_tasks();
         }
 
-        // 4. Remove from the in-memory session list. A reload already
+        // Remove them from the in-memory session list. A reload already
         // running may have read it from disk: drop that reload.
         self.reloaded_here = Some(Instant::now());
-        let before = self.sessions.len();
-        self.sessions.retain(|s| s.name != name);
-        let removed = self.sessions.len() < before;
-        if removed {
-            // Adjust selection if we removed the selected item.
-            if let Some(idx) = self.list_state.selected() {
-                if idx >= self.sessions.len() {
-                    self.list_state.select(if self.sessions.is_empty() {
-                        None
-                    } else {
-                        Some(self.sessions.len() - 1)
-                    });
-                }
+        self.sessions.retain(|s| !deleted.ids.contains(&s.id));
+        // Adjust selection if we removed the selected item.
+        if let Some(idx) = self.list_state.selected() {
+            if idx >= self.sessions.len() {
+                self.list_state.select(self.sessions.len().checked_sub(1));
             }
         }
 
-        self.status_message = format!("Deleted '{name}' ({})", logs.join(", "));
-        removed
+        self.status_message = format!("Deleted '{name}' ({})", deleted.log);
+        true
     }
 
     /// Two-press confirmation for `x` in Agent View. First press arms the
@@ -5876,15 +5714,11 @@ impl App {
             _ => {
                 // First press — arm. Say what would be lost.
                 let s = &self.sessions[idx];
-                let what = match s.owned_worktree() {
-                    Some((_, wt, _)) => {
-                        let base = s.base_ref.as_deref().unwrap_or("HEAD");
-                        match worktree::pending_changes(&wt, base) {
-                            Some(changes) => format!("tmux + worktree with {changes} + state"),
-                            None => "tmux + worktree + state".to_string(),
-                        }
-                    }
-                    None => "tmux + state; directory kept".to_string(),
+                let going = crate::delete::with_workers(&self.db, s, &self.sessions);
+                let what = match (crate::delete::unsaved_text(&going), s.owned_worktree()) {
+                    (Some(lost), _) => format!("tmux + worktree + state; LOSES {lost}"),
+                    (None, Some(_)) => "tmux + worktree + state".to_string(),
+                    (None, None) => "tmux + state; directory kept".to_string(),
                 };
                 self.pending_delete = Some(idx);
                 self.status_message = format!(
@@ -5894,6 +5728,52 @@ impl App {
             }
         }
     }
+}
+
+/// Everything a session can run on: Claude Code and Codex (their own default
+/// model, plus Claude's model aliases) and `pi_models`, every model pi knows
+/// (provider, id, context). For the board's picker and the web GUI's.
+pub(crate) fn model_options(pi_models: &[(String, String, String)]) -> Vec<PickOption> {
+    let t = |backend, model: Option<&str>| switch::Target {
+        backend,
+        model: model.map(str::to_string),
+    };
+    let mut v = vec![PickOption {
+        name: "Claude Code".into(),
+        desc: "its default model".into(),
+        target: t(Backend::Claude, None),
+    }];
+    for (alias, desc) in [
+        ("opus", "Anthropic's most capable everyday model"),
+        ("sonnet", "faster, cheaper"),
+        ("haiku", "fastest"),
+    ] {
+        v.push(PickOption {
+            name: format!("Claude Code · {alias}"),
+            desc: desc.into(),
+            target: t(Backend::Claude, Some(alias)),
+        });
+    }
+    v.push(PickOption {
+        name: "Codex".into(),
+        desc: "its default model".into(),
+        target: t(Backend::Codex, None),
+    });
+    for (provider, model, ctx) in pi_models {
+        v.push(PickOption {
+            name: format!("pi · {model}"),
+            desc: format!("{provider} · {ctx} context"),
+            target: t(Backend::Pi, Some(&format!("{provider}/{model}"))),
+        });
+    }
+    if !v.iter().any(|o| o.target.backend == Backend::Pi) {
+        v.push(PickOption {
+            name: "pi".into(),
+            desc: "its default model (add providers in ~/.pi/agent/models.json)".into(),
+            target: t(Backend::Pi, None),
+        });
+    }
+    v
 }
 
 fn insert_at(input: &mut String, cursor: &mut usize, text: &str) {
@@ -6097,7 +5977,7 @@ fn is_menu_cursor(l: &str) -> bool {
 }
 
 /// A horizontal rule across the pane.
-fn is_rule(l: &str) -> bool {
+pub(crate) fn is_rule(l: &str) -> bool {
     let t = l.trim();
     t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
 }
@@ -6332,7 +6212,7 @@ pub(crate) fn background_work(text: &str) -> Option<String> {
 /// runs: a spinner glyph, a verb ending in "…", then the elapsed time,
 /// e.g. "✶ Doodling… (2m 43s · ↓ 9.3k tokens)". When the turn ends it
 /// becomes "✻ Crunched for 2m 14s", with no "…".
-fn claude_spinner_line(line: &str) -> bool {
+pub(crate) fn claude_spinner_line(line: &str) -> bool {
     let t = line.trim_start();
     let mut chars = t.chars();
     let Some(glyph) = chars.next() else {
@@ -6432,7 +6312,7 @@ fn line_above_input<'a>(lines: &[&'a str]) -> Option<&'a str> {
 /// only read after the input box's bottom rule (the first line starting
 /// with "─" after the last "❯" line), so a multi-line draft in the box
 /// is not read as rows.
-fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
+pub(crate) fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let Some(input) = lines.iter().rposition(|l| l.starts_with('❯')) else {
         return (lines, false);
@@ -6486,7 +6366,12 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
         prompt.push(l.trim());
     }
     let prompt = prompt.join(" ").trim().to_string();
-    let after = &range[p + 1..];
+    Some((prompt, last_text_block(&range[p + 1..])?))
+}
+
+/// The last `●` block of Claude Code's screen lines `after` a prompt, None
+/// when it is a tool call.
+pub(crate) fn last_text_block(after: &[&str]) -> Option<String> {
     // A tool call is `● Name(…)`, or any `●` line followed by a `⎿` result
     // line (`● Update Todos`, `● server - tool (MCP)(…)`, `● Read 3 files`).
     let tool_call = |i: usize| {
@@ -6518,7 +6403,7 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
     while raw.last().is_some_and(|l| l.is_empty()) {
         raw.pop();
     }
-    Some((prompt, unwrap_pane_text(&raw)))
+    Some(unwrap_pane_text(&raw))
 }
 
 /// Joins the screen lines Claude Code wrapped at the pane width back into
@@ -6527,7 +6412,7 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
 /// the paragraph's own indent (after the marker for a list item). Code
 /// blocks, which the pane draws indented and without fences, are never
 /// joined.
-fn unwrap_pane_text(lines: &[&str]) -> String {
+pub(crate) fn unwrap_pane_text(lines: &[&str]) -> String {
     let starts_block = |l: &str| {
         let t = l.trim_start();
         let digits = t.chars().take_while(char::is_ascii_digit).count();
@@ -7925,16 +7810,29 @@ mod tests {
         assert_eq!(selected_name(&app), "b");
     }
 
-    /// board_app plus a tester (added first) and an implementer in task a.
+    thread_local! {
+        static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A temporary directory removed when the test's thread ends.
+    fn test_dir() -> PathBuf {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        TEST_DIRS.with(|d| d.borrow_mut().push(dir));
+        path
+    }
+
     /// A task's documents directory with plan.md written, under a fresh
     /// temporary directory that `app.tasks_dir` points at.
     fn write_plan(app: &mut App, task_id: &str) {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir = test_dir();
         std::fs::create_dir_all(dir.join(task_id)).unwrap();
         std::fs::write(dir.join(task_id).join("plan.md"), "# Plan\n").unwrap();
         app.tasks_dir = dir;
     }
 
+    /// board_app plus a tester (added first) and an implementer in task a.
     pub(super) fn task_with_workers() -> (App, Vec<String>) {
         let (mut app, ids) = board_app();
         let t = session("t", SessionState::Idle);
@@ -7980,7 +7878,7 @@ mod tests {
     #[test]
     fn viewer_stays_closed_without_documents() {
         let (mut app, _) = task_with_workers();
-        app.tasks_dir = tempfile::tempdir().unwrap().keep();
+        app.tasks_dir = test_dir();
         app.cycle_doc(1);
         assert!(!app.rhs_view().doc_open);
         app.open_doc();

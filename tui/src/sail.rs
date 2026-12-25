@@ -630,7 +630,10 @@ fn refresh(
 
 /// The model ORCHESTRA_MODEL and ORCHESTRA_PROVIDER name, as
 /// `provider/id`. Each is looked up in `env` first, then in `process`.
-fn orchestra_model(env: &Env, process: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+pub(crate) fn orchestra_model(
+    env: &Env,
+    process: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
     let get = |name: &str| {
         env.get(name)
             .cloned()

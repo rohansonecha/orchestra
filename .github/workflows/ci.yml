@@ -13,7 +13,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
-# Two jobs without `needs`: `orchestra task merge` must see both checks from
+# Jobs without `needs`: `orchestra task merge` must see all checks from
 # the start of the run.
 jobs:
   rust:
@@ -35,9 +35,16 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
-        run: cargo test
+        # With its own temp dir: a test that leaves a folder behind fails.
+        run: |
+          export TMPDIR="$RUNNER_TEMP/tests"; mkdir "$TMPDIR"
+          cargo test
+          left="$(ls -A "$TMPDIR")"
+          [ -z "$left" ] || { echo "tests left in the temp dir:"; echo "$left"; exit 1; }
       - name: phone page
-        run: for t in ../tests/pwa_*.mjs; do node "$t"; done
+        run: for t in ../tests/pwa_*.mjs ../tests/web/*.mjs; do case "${t##*/}" in mock.mjs|browser.mjs) ;; *) node "$t" || exit 1 ;; esac; done
+      - name: artifact gate
+        run: python3 ../tests/artifact_gate.py
 
   sessions:
     runs-on: ubuntu-latest
@@ -45,6 +52,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: tui
@@ -55,4 +64,38 @@ jobs:
         run: cargo build
         working-directory: tui
       - name: shell tests
-        run: bash tests/e2e.sh
+        # With its own temp dir: a test that leaves a folder behind fails.
+        run: |
+          export TMPDIR="$RUNNER_TEMP/tests"; mkdir "$TMPDIR"
+          bash tests/e2e.sh
+          left="$(ls -A "$TMPDIR")"
+          [ -z "$left" ] || { echo "tests left in the temp dir:"; echo "$left"; exit 1; }
+
+  browser:
+    # The newest one that Playwright 1.49.1 has WebKit for.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PLAYWRIGHT: /tmp/playwright
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tui
+      - name: tmux
+        run: command -v tmux || { sudo apt-get update && sudo apt-get install -y tmux; }
+      - name: build
+        run: cargo build
+        working-directory: tui
+      - name: Playwright with Chromium and WebKit
+        run: |
+          npm install --prefix "$PLAYWRIGHT" --no-audit --no-fund playwright@1.49.1
+          "$PLAYWRIGHT/node_modules/.bin/playwright" install --with-deps --only-shell chromium webkit
+      - name: the web GUI in real browsers
+        run: SHOTS=/tmp/shots bash tests/web/browser.sh
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-shots
+          path: /tmp/shots

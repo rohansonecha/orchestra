@@ -25,7 +25,9 @@ use ratatui::Terminal;
 mod agent_env;
 mod agent_view;
 mod app;
+mod artifact;
 mod bugreport;
+mod cargo_share;
 mod classify;
 mod claude_policy;
 mod cleanup;
@@ -34,6 +36,7 @@ mod commands;
 mod config;
 mod coverage;
 mod db;
+mod delete;
 mod docs;
 mod docwatch;
 mod env_backup;
@@ -56,6 +59,7 @@ mod rename;
 mod render;
 mod repo;
 mod sail;
+mod sailbox;
 mod selection;
 mod serve;
 mod session;
@@ -67,6 +71,7 @@ mod tmux;
 mod uploads;
 mod view_state;
 mod watch;
+mod web;
 mod worktree;
 
 use app::{pane_working, App, InputMode};
@@ -266,6 +271,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 return serve::run(&bind);
             }
+            "web" => {
+                return web::auth::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
+            }
             "version" | "--version" | "-V" => {
                 println!(
                     "orchestra {} ({})",
@@ -351,6 +359,15 @@ fn main() -> anyhow::Result<()> {
                 if let Err(e) = lead::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "artifact" => {
+                watch::ensure();
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = artifact::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
                 }
                 return Ok(());
             }

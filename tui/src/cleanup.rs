@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::app::{pane_state, PaneState};
+use crate::cargo_share;
 use crate::db::{CleanupRow, Db, TaskRecord, WorkerBrief};
 use crate::docs::{self, DocStatus};
 use crate::docwatch;
@@ -138,8 +139,8 @@ pub fn session_may_stop(f: StopFacts) -> bool {
 
 /// Stop a member's agent and log why. False when it was left running (see
 /// `session::stop`).
-pub fn stop_member(db: &Db, sess: &mut Session, why: &str) -> bool {
-    let stopped = session::stop(Some(db), sess, StopReason::Finished, 0);
+pub fn stop_member(sess: &mut Session, why: &str) -> bool {
+    let stopped = session::stop(sess, StopReason::Finished, 0);
     if stopped {
         log(&format!("stopped {} ({why})", sess.name));
     }
@@ -161,6 +162,9 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let s = short(task_id);
     let phases = db.phases();
     let done = phases.is_last(to);
+    if done {
+        crate::artifact::end_of_task(db, task_id, "its task is done");
+    }
     for m in db.members_of(task_id) {
         let finished = || {
             let docs = member_docs(&dir, &briefs, &m.session_id, m.role);
@@ -180,7 +184,7 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
         } else {
             format!("task {s} moved to {to}; {} done", m.role.doc().file)
         };
-        if stop_member(db, &mut sess, &why) {
+        if stop_member(&mut sess, &why) {
             stopped.push(sess.name.clone());
         }
     }
@@ -287,8 +291,8 @@ pub struct Report {
     pub branches_kept: Vec<String>,
 }
 
-/// The shared cargo build dir (`<repo>/.orchestra/cargo-build`) is deleted
-/// at Done cleanup once it is larger than this.
+/// The shared cargo build dir (`cargo_share::DIR`) is deleted at Done cleanup
+/// once it is larger than this.
 pub const SHARED_BUILD_CAP: u64 = 4 << 30;
 
 /// Whether a `cargo` process may be running: false only when pgrep runs and
@@ -306,6 +310,25 @@ fn cargo_running() -> bool {
     }
 }
 
+/// Delete the build dirs the worktrees of `root` share: the current one when
+/// it is larger than `cap`, the one older versions used whatever its size.
+/// Nothing while cargo runs. Returns what was deleted, with its size.
+fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf, u64)> {
+    if cargo_running {
+        return Vec::new();
+    }
+    [(cargo_share::DIR, Some(cap)), (cargo_share::OLD_DIR, None)]
+        .into_iter()
+        .map(|(rel, cap)| (root.join(rel), cap))
+        .filter(|(dir, _)| dir.exists())
+        .map(|(dir, cap)| (worktree::dir_size(&dir), dir, cap))
+        .filter(|(size, dir, cap)| {
+            cap.is_none_or(|cap| *size > cap) && std::fs::remove_dir_all(dir).is_ok()
+        })
+        .map(|(size, dir, _)| (dir, size))
+        .collect()
+}
+
 /// Clean up a Done task: stop every agent (orchestrator included), fetch the
 /// base, and remove every owned worktree. Cargo target dirs are deleted, then
 /// uncommitted work is committed to the worktree's branch (a detached HEAD is
@@ -315,7 +338,8 @@ fn cargo_running() -> bool {
 /// in the worktree is left alone. A
 /// worktree is kept only when saving or removing it fails; those are recorded
 /// and retried later (see `needs_cleaning`). Finally the repo's shared cargo
-/// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs.
+/// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs,
+/// and the one older versions used (`cargo_share::OLD_DIR`) whatever its size.
 /// Session state files, transcripts, documents and DB rows are never touched.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session)
@@ -332,7 +356,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            if !stop_member(db, &mut sess, &format!("task {s} is done")) {
+            if !stop_member(&mut sess, &format!("task {s} is done")) {
                 // Its agent still works there; the next cleanup takes it.
                 r.kept.push(format!(
                     "{} ({}): a message is on its way to it",
@@ -440,9 +464,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         }
     }
     for root in &roots {
-        let dir = root.join(".orchestra/cargo-build");
-        let size = worktree::dir_size(&dir);
-        if size > SHARED_BUILD_CAP && !cargo_running() && std::fs::remove_dir_all(&dir).is_ok() {
+        for (dir, size) in remove_build_dirs(root, SHARED_BUILD_CAP, cargo_running()) {
             log(&format!(
                 "removed shared build dir {} ({:.1} GiB)",
                 dir.display(),
@@ -473,6 +495,35 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
 mod tests {
     use super::*;
     use crate::classify::IngestKind;
+
+    #[test]
+    fn build_dirs_are_removed_by_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let shared = root.join(cargo_share::DIR);
+        let old = root.join(cargo_share::OLD_DIR);
+        assert_eq!(remove_build_dirs(root, 0, false), []);
+        for dir in [&shared, &old] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("out"), [0; 100]).unwrap();
+        }
+        let size = worktree::dir_size(&shared);
+        assert!(size >= 100, "{size}");
+
+        assert_eq!(remove_build_dirs(root, 0, true), []);
+        assert!(shared.exists() && old.exists(), "cargo runs");
+        assert_eq!(
+            remove_build_dirs(root, size, false),
+            [(old.clone(), size)],
+            "the shared one is at the cap"
+        );
+        assert!(shared.exists() && !old.exists());
+        assert_eq!(
+            remove_build_dirs(root, size - 1, false),
+            [(shared.clone(), size)]
+        );
+        assert!(!shared.exists());
+    }
 
     #[test]
     fn worker_finished_rule() {

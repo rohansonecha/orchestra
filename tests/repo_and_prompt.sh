@@ -152,10 +152,11 @@ PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0))
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
 SERVE=$!
 until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
-board_asks() { BOARD="$(curl -s -m 20 "http://127.0.0.1:$PORT/api/board")"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
+board() { curl -s -m 20 -H "Authorization: Bearer $("$BIN" web token)" "http://127.0.0.1:$PORT/api/board"; }
+board_asks() { BOARD="$(board)"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
 until_true 20 board_asks || true
 check "phone board: names the prompt" "$(has "orchestrator asks: Trust this folder?" "$BOARD")" yes
-phone_lead() { curl -s -m 20 "http://127.0.0.1:$PORT/api/board" | python3 -c '
+phone_lead() { board | python3 -c '
 import json, sys
 print([l["asks"] for l in json.load(sys.stdin)["leads"] if l["project"] == "web"])'; }
 phone_lead_asks() { PHONE_LEAD="$(phone_lead)"; grep -qF "orchestrator asks: Trust this folder?" <<<"$PHONE_LEAD"; }
@@ -227,6 +228,19 @@ worker_model() {
     if [ -n "$name" ]; then field "$name" model; else echo "not started: $OUT"; fi
 }
 check "task model: a worker uses it" "$(worker_model)" opus
+sleep 1.1
+run_in "$HOME" task worker start --task "$MODEL_TASK" --role tester --brief "$HOME/brief.md"
+WORKER="$(sed -n 's/^Started tester \([^ ]*\) .*/\1/p' <<<"$OUT")"
+worker_path() { # the first folder on the PATH of a child of the worker's pane
+    local pane pid
+    pane="$(tmux display-message -p -t "=$WORKER:" '#{pane_pid}')" || return 0
+    for pid in $(pgrep -P "$pane"); do
+        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^PATH=\([^:]*\):.*/\1/p'
+    done
+}
+has_launcher() { worker_path | grep -qxF -- "$REPO/.orchestra/bin"; }
+until_true 20 has_launcher || true
+check "a worker's PATH starts with orchestra's cargo" "$(has_launcher && echo yes || echo "no: $(worker_path) $OUT")" yes
 check "worker --model wins" "$(worker_model --parallel --model claude:sonnet)" sonnet
 "$BIN" task model none --task "$MODEL_TASK" > /dev/null
 check "no task model: the phase's" "$(worker_model --parallel)" haiku
