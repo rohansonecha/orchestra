@@ -159,24 +159,74 @@ fi
 # --------------------------------------------------------------------------
 # Clone or update the repo
 # --------------------------------------------------------------------------
+# Earlier versions of this script cloned with the GitHub token in the remote
+# URL, which left it in .git/config. Remove it from the clone's remotes.
+strip_url_tokens() {
+  local key url urls user clean found write
+  local login='^(https?://)([^/@]*)@(github\.com/.*)$'
+  local token='(:|^gh[a-z]_|^github_pat_)' # user:password, or only a token
+  [ -e "$ORCHESTRA_HOME/.git" ] || return 0
+  while IFS= read -r key; do
+    urls=()
+    found=0
+    while IFS= read -r url; do
+      if [[ "$url" =~ $login ]]; then
+        user="${BASH_REMATCH[2]}"
+        clean="${BASH_REMATCH[1]}${BASH_REMATCH[3]}"
+        if [[ "$user" =~ $token ]]; then
+          url="$clean"
+          found=1
+        fi
+      fi
+      urls+=("$url")
+    done < <(git -C "$ORCHESTRA_HOME" config --local --get-all "$key")
+    [ "$found" = "1" ] || continue
+    # A remote can have several URLs: the first write replaces them all.
+    write="--replace-all"
+    for url in "${urls[@]}"; do
+      git -C "$ORCHESTRA_HOME" config --local "$write" "$key" "$url" \
+        || die "Could not remove the GitHub token from $key in $ORCHESTRA_HOME"
+      write="--add"
+    done
+    warn "removed a GitHub token from $key in the git config of $ORCHESTRA_HOME; revoke the token if others could read that file"
+  done < <(git -C "$ORCHESTRA_HOME" config --local --name-only --get-regexp '^remote\..*\.(url|pushurl)$' | sort -u)
+}
+
+# git with $token as the password for github.com. It is passed in the
+# environment, so it is not in .git/config, the arguments or a stored login:
+# the empty helper drops the configured ones, which git would tell to save it.
+git_with_token() {
+  if [ -z "$token" ]; then
+    git "$@"
+    return
+  fi
+  # shellcheck disable=SC2016 # expanded by the shell that git starts
+  ORCHESTRA_CLONE_TOKEN="$token" git \
+    -c credential.https://github.com.helper= \
+    -c credential.https://github.com.helper='!f() { [ "$1" != get ] || printf "username=x-access-token\npassword=%s\n" "$ORCHESTRA_CLONE_TOKEN"; }; f' \
+    "$@"
+}
+
+strip_url_tokens
+
 if [ "$IN_CLONE" = "0" ]; then
   step "Fetching orchestra repo → $ORCHESTRA_HOME"
 
-  # Pick an authenticated clone URL for private repos.
+  # For private repos: a token, or else an SSH key.
   clone_url="https://github.com/${ORCHESTRA_REPO}.git"
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
-    clone_url="https://x-access-token:${GITHUB_TOKEN}@github.com/${ORCHESTRA_REPO}.git"
-  elif need_cmd gh && gh auth token >/dev/null 2>&1; then
-    clone_url="https://x-access-token:$(gh auth token)@github.com/${ORCHESTRA_REPO}.git"
-  elif [ -e "$HOME/.ssh/id_ed25519" ] || [ -e "$HOME/.ssh/id_rsa" ]; then
+  token="${GITHUB_TOKEN:-}"
+  if [ -z "$token" ] && need_cmd gh; then
+    token="$(gh auth token 2>/dev/null || true)"
+  fi
+  if [ -z "$token" ] && { [ -e "$HOME/.ssh/id_ed25519" ] || [ -e "$HOME/.ssh/id_rsa" ]; }; then
     clone_url="git@github.com:${ORCHESTRA_REPO}.git"
   fi
 
   if [ -d "$ORCHESTRA_HOME/.git" ]; then
     info "Repo exists — pulling latest"
-    git -C "$ORCHESTRA_HOME" pull --rebase --autostash || warn "git pull failed; continuing with existing checkout"
+    git_with_token -C "$ORCHESTRA_HOME" pull --rebase --autostash || warn "git pull failed; continuing with existing checkout"
   else
-    git clone "$clone_url" "$ORCHESTRA_HOME" || die "Clone failed. For a private repo, set GITHUB_TOKEN or run 'gh auth login'."
+    git_with_token clone "$clone_url" "$ORCHESTRA_HOME" || die "Clone failed. For a private repo, set GITHUB_TOKEN or run 'gh auth login'."
   fi
   ok "$(git -C "$ORCHESTRA_HOME" log -1 --format='%h %s')"
 fi
