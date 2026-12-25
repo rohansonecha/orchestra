@@ -31,10 +31,13 @@ if [ -n "$keyed" ]; then
         case "$a" in incremental=*) inc="${a#incremental=}" ;; esac
         prev="$a"
     done
-    case "$out" in
-    */.orchestra/cargo-cache/*/build/*/*/out)
-        echo "$CARGO_PROFILE_DEV_CODEGEN_UNITS" 2>/dev/null > "${out%/out}/worktree-key" || : ;;
-    esac
+    # OUT_DIR: what the crate's build script wrote; rustc never writes there.
+    for d in "$out" "${OUT_DIR:-}"; do
+        case "$d" in
+        */.orchestra/cargo-cache/*/build/*/*/out)
+            echo "$CARGO_PROFILE_DEV_CODEGEN_UNITS" 2>/dev/null > "${d%/out}/worktree-key" || : ;;
+        esac
+    done
     # rustc takes the last one.
     case "$inc" in
     */.orchestra/cargo-cache/*/incremental)

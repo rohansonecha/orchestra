@@ -64,6 +64,7 @@ EOF2
 cat > "$REPO/build.rs" <<'EOF2'
 fn main() {
     println!("cargo::rustc-env=WHO=main");
+    std::fs::write(std::env::var("OUT_DIR").unwrap() + "/who", "main").unwrap();
     println!("cargo::rerun-if-changed=build.rs");
 }
 EOF2
@@ -259,6 +260,7 @@ owned_by() { # owned_by <key>: how many outputs carry it
 }
 owned() { owned_by "$(key_of "$1")"; } # owned <worktree>
 some() { [ "$1" -gt 0 ] && echo some || echo none; }
+scripts() { { find "$CACHE" -path '*/build/app/*/out/who' -exec grep -lx "$1" {} + || true; } | wc -l; } # scripts <word>: outputs of build scripts that wrote it
 there() { [ -e "$1" ] && echo yes || echo no; }
 trim() { "$BIN" cargo-trim --repo "$REPO" "$@"; }
 wait_for() { # wait_for <seconds> <command...>: until it succeeds
@@ -299,11 +301,14 @@ check "the dependency is not compiled again" "$(grep -c 'Compiling dep ' "$HOME/
 
 # The watcher trims a worktree that was removed; its record goes too.
 KEY_B="$(key_of b)"
+check "b's build script has an output" "$(some "$(scripts b)")" some
 git -C "$REPO" worktree remove --force "$WT/b"
 "$BIN" watch > "$HOME/watch.out" 2>&1 & pid_w=$!
 b_gone() { [ "$(owned_by "$KEY_B")" -eq 0 ] && [ ! -e "$CACHE/worktrees/$KEY_B" ]; }
 wait_for 30 b_gone || true
 check "watch: the outputs of a removed worktree go" "$(owned_by "$KEY_B")" 0
+check "watch: what its build script wrote goes" "$(scripts b)" 0
+check "watch: what a's build script wrote stays" "$(some "$(scripts a)")" some
 check "watch: its record goes" "$(there "$CACHE/worktrees/$KEY_B")" no
 check "watch: a's test still runs" "$(kill -0 "$pid_a" 2>/dev/null && echo yes || echo no)" yes
 kill "$pid_w" 2>/dev/null || true; wait "$pid_w" 2>/dev/null || true

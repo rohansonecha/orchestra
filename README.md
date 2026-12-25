@@ -263,7 +263,7 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - A cargo alias of your own that builds another workspace, or `cargo -Zscript` on another worktree's manifest, can get the wrong worktree's output: the launcher does not see what an alias stands for. Ordinary aliases such as `t = "test"` are fine.
 - A `rustc-wrapper` from a cargo config file is not used in worktrees: set `RUSTC_WRAPPER` in `~/.orchestra/env` to keep it.
 - `CARGO_TARGET_TMPDIR` is one folder for all worktrees: integration tests that write fixed file names there can clash.
-- Every minute orchestra trims the shared folder: outputs of worktrees that no longer exist go, and above 4 GiB those of the worktrees unused for longest, then the oldest dependencies. Outputs that a running cargo or its tests may use stay. Trim by hand with `orchestra cargo-trim [--repo DIR] [--cap MIB]`.
+- Every minute orchestra trims the shared folder: outputs of worktrees that no longer exist go, and above 4 GiB those of the worktrees unused for longest, then the oldest dependencies (only while no cargo runs in the repo's worktrees). Outputs that a running cargo or its tests may use stay. Trim by hand with `orchestra cargo-trim [--repo DIR] [--cap MIB]`.
 - Deleting a session removes its worktree and branch, and the confirmation tells you first if it has uncommitted files or commits not on the base branch. Deleting an adopted session only stops it; its directory and its Claude Code or Codex transcript are left alone.
 
 ### Sessions from outside orchestra

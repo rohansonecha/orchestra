@@ -11,17 +11,20 @@
 // Two things protect a running cargo:
 //   - cargo's own lock, held here while outputs are chosen and moved away:
 //     cargo holds it while it compiles;
-//   - the environment of every process (`/proc`): cargo frees its lock before
+//   - the environment of every cargo (`/proc`): cargo frees its lock before
 //     it runs the tests, whose programs lie in the shared folder. The launcher
 //     puts the workspace and its key there.
 //
 // Outputs are first renamed to `TRASH` and deleted once the lock is free, so
-// other builds wait for a rename, not for the deletion of gigabytes.
+// other builds wait for a rename, not for the deletion of gigabytes. A folder
+// whose lock stays taken is left for the next pass.
 
 use std::collections::{HashMap, HashSet};
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, SystemTime};
 
 use crate::cargo_share;
 use crate::session;
@@ -32,6 +35,10 @@ pub const CAP: u64 = 4 << 30;
 const EVERY_SECS: u64 = 60;
 /// Cargo's lock file in each profile folder.
 const LOCK: &str = ".cargo-build-lock";
+/// The one of an older cargo.
+const OLD_LOCK: &str = ".cargo-lock";
+/// How long to wait for one profile folder's lock.
+const WAIT: Duration = Duration::from_secs(20);
 /// Where outputs wait for their deletion, below the repo.
 const TRASH: &str = ".orchestra/cargo-trash";
 const USAGE: &str = "usage: orchestra cargo-trim [--repo DIR] [--cap MIB]";
@@ -217,8 +224,11 @@ fn plan(groups: &[Group], total: u64, cap: u64, in_use: &HashSet<String>) -> Vec
     chosen
 }
 
-/// The keys of the workspaces of `root`'s worktrees that a cargo, or a
-/// program it started, is running for. None: cannot tell.
+/// The keys of the workspaces of `root`'s worktrees that a cargo is running
+/// for. None: cannot tell. Only cargo itself counts (and tools like
+/// cargo-nextest): it lives until its tests end, and a program that it left
+/// behind may run for days. `cargo run` replaces itself with the program, but
+/// that file is in the worktree's own `target`.
 #[cfg(target_os = "linux")]
 fn in_use(root: &Path) -> Option<HashSet<String>> {
     let worktrees = root.canonicalize().ok()?.join(".orchestra/worktrees");
@@ -226,6 +236,10 @@ fn in_use(root: &Path) -> Option<HashSet<String>> {
     let mut keys = HashSet::new();
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         if !is_key(&entry.file_name().to_string_lossy()) {
+            continue;
+        }
+        // `comm`: the name of the file it was started from.
+        if !std::fs::read(entry.path().join("comm")).is_ok_and(|c| c.starts_with(b"cargo")) {
             continue;
         }
         // It ended, or it is another user's.
@@ -277,28 +291,119 @@ fn remove_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Trim the shared build dir of the repo `root` to `cap` bytes. Returns what
-/// was removed, with its size. The caller holds the lock `cargo-trim`.
+fn open_lock(path: &Path) -> std::io::Result<File> {
+    File::options().read(true).write(true).open(path)
+}
+
+fn lock_error(path: &Path, e: std::io::Error) -> String {
+    format!("cannot lock {}: {e}", path.display())
+}
+
+/// Take cargo's lock `path`, waiting at most `limit`; None when it stays
+/// taken. A thread waits for it in the kernel, in line with the cargos: a
+/// poll would almost never win against them.
+fn lock_within(path: &Path, limit: Duration) -> Result<Option<File>, String> {
+    /// The locks a thread waits for, also after its caller gave up.
+    static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    let waiting = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let mut waiting = waiting();
+        if waiting.iter().any(|p| p == path) {
+            return Ok(None);
+        }
+        waiting.push(path.to_path_buf());
+    }
+    let (send, receive) = mpsc::channel();
+    let wanted = path.to_path_buf();
+    std::thread::spawn(move || {
+        let locked = open_lock(&wanted).and_then(|f| f.lock().map(|()| f));
+        waiting().retain(|p| *p != wanted);
+        // When the caller gave up, this drops the file, which frees the lock.
+        let _ = send.send(locked);
+    });
+    match receive.recv_timeout(limit) {
+        Ok(locked) => locked.map(Some).map_err(|e| lock_error(path, e)),
+        Err(_) => Ok(None),
+    }
+}
+
+/// What a trim did.
+#[derive(Debug, Default, PartialEq)]
+struct Trimmed {
+    /// What was removed, with its size.
+    removed: Vec<(String, u64)>,
+    /// Profile folders left alone because a cargo holds their lock.
+    skipped: Vec<PathBuf>,
+}
+
+/// Remove all of the build dir `dir`, unless a cargo uses it.
+fn remove_whole(
+    root: &Path,
+    dir: &Path,
+    idle: &dyn Fn() -> bool,
+    done: &mut Trimmed,
+) -> Result<(), String> {
+    if !idle() {
+        return Ok(());
+    }
+    // Several locks at once cannot deadlock here: this never waits.
+    let mut locks = Vec::new();
+    for profile in candidates(dir) {
+        for path in [LOCK, OLD_LOCK].map(|name| profile.join(name)) {
+            if !path.is_file() {
+                continue;
+            }
+            let file = open_lock(&path).map_err(|e| lock_error(&path, e))?;
+            match file.try_lock() {
+                Ok(()) => locks.push(file),
+                Err(TryLockError::WouldBlock) => {
+                    done.skipped.push(profile);
+                    return Ok(());
+                }
+                Err(TryLockError::Error(e)) => return Err(lock_error(&path, e)),
+            }
+        }
+    }
+    // Again: a build may have started meanwhile.
+    if !idle() {
+        return Ok(());
+    }
+    let trash = root.join(TRASH);
+    let to = trash.join("whole");
+    make_dir(&trash)?;
+    std::fs::rename(dir, &to).map_err(|e| format!("cannot move {}: {e}", dir.display()))?;
+    drop(locks);
+    done.removed
+        .push((dir.display().to_string(), dir_size(&to)));
+    remove_dir(&trash)
+}
+
+fn make_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display()))
+}
+
+/// Trim the shared build dir of the repo `root` to `cap` bytes, waiting at
+/// most `wait` for each profile folder. The caller holds the lock
+/// `cargo-trim`.
 fn trim(
     root: &Path,
     cap: u64,
+    wait: Duration,
     in_use: &dyn Fn() -> Option<HashSet<String>>,
-) -> Result<Vec<(String, u64)>, String> {
+) -> Result<Trimmed, String> {
     let idle = || in_use().is_some_and(|keys| keys.is_empty());
-    let mut removed: Vec<(String, u64)> = Vec::new();
+    let mut done = Trimmed::default();
     // A pass that was killed left it.
     let trash = root.join(TRASH);
     remove_dir(&trash)?;
     for old in cargo_share::OLD_DIRS.map(|d| root.join(d)) {
-        if old.exists() && idle() {
-            let size = dir_size(&old);
-            remove_dir(&old)?;
-            removed.push((old.display().to_string(), size));
+        if old.exists() {
+            remove_whole(root, &old, &idle, &mut done)?;
         }
     }
     let dir = root.join(cargo_share::DIR);
     if !dir.exists() {
-        return Ok(removed);
+        return Ok(done);
     }
 
     // The groups to remove from one profile folder.
@@ -321,21 +426,16 @@ fn trim(
         if planned(&profile).is_empty() {
             continue;
         }
-        let path = profile.join(LOCK);
-        let failed = |e: std::io::Error| format!("cannot lock {}: {e}", path.display());
-        // One at a time: cargo with --target takes two, so holding two could
-        // deadlock.
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(failed)?;
-        lock.lock().map_err(failed)?;
+        // One at a time: cargo with --target takes two, so waiting for one
+        // while holding another could deadlock.
+        let Some(lock) = lock_within(&profile.join(LOCK), wait)? else {
+            done.skipped.push(profile);
+            continue;
+        };
         // Again: a build may have started or ended while this waited.
         let groups = planned(&profile);
         let names = records(&dir);
-        std::fs::create_dir_all(&trash)
-            .map_err(|e| format!("cannot create {}: {e}", trash.display()))?;
+        make_dir(&trash)?;
         let mut moved: Vec<(String, PathBuf)> = Vec::new();
         for g in &groups {
             let name = match &g.owner {
@@ -360,20 +460,16 @@ fn trim(
         drop(lock);
         for (name, path) in moved {
             let size = dir_size(&path);
-            match removed.iter_mut().find(|(n, _)| *n == name) {
+            match done.removed.iter_mut().find(|(n, _)| *n == name) {
                 Some((_, sum)) => *sum += size,
-                None => removed.push((name, size)),
+                None => done.removed.push((name, size)),
             }
         }
         remove_dir(&trash)?;
     }
 
-    if old_layout(&dir) {
-        let size = dir_size(&dir);
-        if size > cap && idle() {
-            remove_dir(&dir)?;
-            removed.push((dir.display().to_string(), size));
-        }
+    if old_layout(&dir) && dir_size(&dir) > cap {
+        remove_whole(root, &dir, &idle, &mut done)?;
     }
 
     if let Some(keys) = in_use() {
@@ -385,7 +481,21 @@ fn trim(
             }
         }
     }
-    Ok(removed)
+    Ok(done)
+}
+
+/// `trim` of a real repo. Its cargo setup is written first, so that no cargo
+/// goes to an old folder.
+fn trim_repo(repo: &Path, cap: u64) -> Result<Trimmed, String> {
+    if has_setup(repo) {
+        cargo_share::write_setup(repo)
+            .map_err(|e| format!("cannot write the cargo setup of {}: {e}", repo.display()))?;
+    }
+    trim(repo, cap, WAIT, &|| in_use(repo))
+}
+
+fn has_setup(repo: &Path) -> bool {
+    repo.join(".orchestra/bin/cargo").is_file()
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -425,16 +535,12 @@ fn trim_all() -> Result<(), String> {
     repos.sort();
     repos.dedup();
     for repo in repos {
-        if !repo.join(".orchestra/bin/cargo").is_file() {
+        if !has_setup(&repo) {
             continue;
         }
-        // First, so that no cargo goes to an old folder.
-        let trimmed = cargo_share::write_setup(&repo)
-            .map_err(|e| format!("cannot write its cargo setup: {e}"))
-            .and_then(|()| trim(&repo, CAP, &|| in_use(&repo)));
-        match trimmed {
-            Ok(removed) if removed.is_empty() => {}
-            Ok(removed) => crate::cleanup::log(&log_line(&repo, &removed)),
+        match trim_repo(&repo, CAP) {
+            Ok(done) if done.removed.is_empty() => {}
+            Ok(done) => crate::cleanup::log(&log_line(&repo, &done.removed)),
             Err(e) => crate::watch::log(&format!(
                 "shared cargo folder of {} not trimmed: {e}",
                 repo.display()
@@ -488,8 +594,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
     };
     let _lock = crate::lead::lock("cargo-trim")?;
-    let removed = trim(&repo, cap, &|| in_use(&repo))?;
-    if removed.is_empty() {
+    let Trimmed { removed, skipped } = trim_repo(&repo, cap)?;
+    for profile in &skipped {
+        println!("skipped {}: a cargo is compiling", profile.display());
+    }
+    if removed.is_empty() && skipped.is_empty() {
         println!("nothing to remove");
     }
     for (name, size) in removed {
@@ -501,9 +610,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use std::time::Duration;
-
     const SIZE: usize = 1000;
 
     /// A repo with a shared build dir that has one profile folder.
@@ -569,8 +675,19 @@ mod tests {
             unit
         }
         fn trim(&self, cap: u64, keys: &[&str]) -> Vec<(String, u64)> {
-            trim(self.root(), cap, &|| Some(set(keys))).unwrap()
+            run(self.root(), cap, &|| Some(set(keys)))
         }
+    }
+
+    /// `trim` that must find no lock taken.
+    fn run(
+        root: &Path,
+        cap: u64,
+        in_use: &dyn Fn() -> Option<HashSet<String>>,
+    ) -> Vec<(String, u64)> {
+        let done = trim(root, cap, WAIT, in_use).unwrap();
+        assert_eq!(done.skipped, [] as [PathBuf; 0]);
+        done.removed
     }
 
     fn set(keys: &[&str]) -> HashSet<String> {
@@ -633,7 +750,7 @@ mod tests {
         let (gone, dep) = (f.worktree("1", 0, true), f.shared("dep"));
         let old = f.root().join(cargo_share::OLD_DIRS[0]);
         std::fs::create_dir_all(&old).unwrap();
-        assert_eq!(trim(f.root(), 0, &|| None).unwrap(), []);
+        assert_eq!(run(f.root(), 0, &|| None), []);
         assert!(gone.exists() && dep.exists() && old.exists() && f.record("1").exists());
     }
 
@@ -646,7 +763,7 @@ mod tests {
         let lock = std::fs::File::open(f.debug().join(LOCK)).unwrap();
         lock.lock().unwrap();
         std::thread::scope(|s| {
-            let trimming = s.spawn(|| trim(f.root(), 0, in_use).unwrap());
+            let trimming = s.spawn(|| run(f.root(), 0, in_use));
             std::thread::sleep(Duration::from_millis(300));
             assert!(!trimming.is_finished());
             meanwhile();
@@ -682,11 +799,57 @@ mod tests {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("out"), [0; SIZE]).unwrap();
         }
-        assert_eq!(trim(tmp.path(), CAP, &|| Some(set(&["1"]))).unwrap(), []);
+        assert_eq!(run(tmp.path(), CAP, &|| Some(set(&["1"]))), []);
         assert!(old.iter().all(|d| d.exists()));
         let want = old.clone().map(|d| (d.display().to_string(), dir_size(&d)));
-        assert_eq!(trim(tmp.path(), CAP, &|| Some(set(&[]))).unwrap(), want);
+        assert_eq!(run(tmp.path(), CAP, &|| Some(set(&[]))), want);
         assert!(!old.iter().any(|d| d.exists()));
+    }
+
+    #[test]
+    fn a_held_lock_keeps_an_old_folder() {
+        for name in [LOCK, OLD_LOCK] {
+            let tmp = tempfile::tempdir().unwrap();
+            let old = tmp.path().join(cargo_share::OLD_DIRS[0]);
+            let profile = old.join("x86_64-unknown-linux-gnu/debug");
+            std::fs::create_dir_all(&profile).unwrap();
+            let lock = File::create(profile.join(name)).unwrap();
+            lock.lock().unwrap();
+            let done = trim(tmp.path(), CAP, WAIT, &|| Some(set(&[]))).unwrap();
+            assert_eq!(done.skipped, [profile], "{name}");
+            assert!(done.removed.is_empty() && old.exists(), "{name}");
+            drop(lock);
+            assert_eq!(run(tmp.path(), CAP, &|| Some(set(&[]))).len(), 1, "{name}");
+            assert!(!old.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_compile_does_not_stop_the_trim_of_other_folders() {
+        let f = Fixture::new();
+        let unit = f.worktree("1", 0, false);
+        let release = f.dir().join("release");
+        let output = release.join("build/dep/0123abcd/out");
+        std::fs::create_dir_all(&output).unwrap();
+        std::fs::write(output.join("lib"), [0; SIZE]).unwrap();
+        std::fs::write(release.join(LOCK), "").unwrap();
+        let lock = File::open(f.debug().join(LOCK)).unwrap();
+        lock.lock().unwrap();
+        // The second pass finds the first one's thread still waiting.
+        for _ in 0..2 {
+            let short = Duration::from_millis(100);
+            let done = trim(f.root(), 0, short, &|| Some(set(&[]))).unwrap();
+            assert_eq!(done.skipped, [f.debug()]);
+            assert!(unit.exists() && !output.exists());
+        }
+        drop(lock);
+        // That thread frees the lock at once.
+        let gone = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            trim(f.root(), 0, WAIT, &|| Some(set(&[]))).unwrap();
+            !unit.exists()
+        });
+        assert!(gone);
     }
 
     #[test]
@@ -702,29 +865,45 @@ mod tests {
         assert!(!f.dir().exists());
     }
 
+    /// A shell started from a file called `name`, with cargo's variables for a
+    /// worktree of `root`. It ends when its input is closed.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn in_use_reads_the_environment() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        assert_eq!(in_use(&root), Some(set(&[])));
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
+    fn start_as(root: &Path, name: &str) -> std::process::Child {
+        let program = root.join(name);
+        std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+        std::process::Command::new(program)
+            .args(["-c", "echo; read -r x; :"])
             .env(
                 "ORCHESTRA_CARGO_WORKSPACE",
                 root.join(".orchestra/worktrees/a"),
             )
             .env("CARGO_PROFILE_DEV_CODEGEN_UNITS", "1234567890")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
-            .unwrap();
-        // Until its exec the child still has the environment of this process.
-        let found = (0..100).any(|_| {
-            std::thread::sleep(Duration::from_millis(50));
-            in_use(&root) == Some(set(&["1234567890"]))
-        });
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(found);
-        assert_eq!(in_use(&root), Some(set(&[])));
+            .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_use_reads_the_environment_of_cargos_only() {
+        use std::io::Read;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for (name, want) in [
+            ("cargo", set(&["1234567890"])),
+            ("cargo-nextest", set(&["1234567890"])),
+            ("daemon", set(&[])),
+        ] {
+            assert_eq!(in_use(&root), Some(set(&[])));
+            let mut child = start_as(&root, name);
+            // Its first output: it runs under its own name now.
+            let out = child.stdout.as_mut().unwrap();
+            out.read_exact(&mut [0]).unwrap();
+            let found = in_use(&root);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(found, Some(want), "{name}");
+        }
     }
 }

@@ -16,6 +16,7 @@ IFS="$old_ifs"
 
 # What an outer cargo may have left, for another workspace.
 unset CARGO_PROFILE_DEV_CODEGEN_UNITS CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS CARGO_PROFILE_RELEASE_CODEGEN_UNITS CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS
+case "${OUT_DIR:-}" in */.orchestra/cargo-cache/*) unset OUT_DIR ;; esac
 case "${RUSTC_WORKSPACE_WRAPPER:-}" in */.orchestra/*/rustc-wrapper) unset RUSTC_WORKSPACE_WRAPPER ;; esac
 case "${RUSTC_WRAPPER:-}" in
 */.orchestra/rustc-wrapper)
