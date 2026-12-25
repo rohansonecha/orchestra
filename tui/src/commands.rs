@@ -983,6 +983,26 @@ pub fn resume_and_send(
     message: &Message,
     state: &AtomicU8,
 ) -> Result<(), SendError> {
+    let name = sess.name.clone();
+    logged(&name, || resume_and_send_now(sess, message, state))
+}
+
+/// `send`, with a line of its own in the delivery log unless it is part of a
+/// delivery that has one.
+fn logged(name: &str, send: impl FnOnce() -> Result<(), SendError>) -> Result<(), SendError> {
+    let log = delivery_log::start_if_none("direct", "-", name);
+    let sent = send();
+    if log.is_some() {
+        delivery_log::end_with(&sent);
+    }
+    sent
+}
+
+fn resume_and_send_now(
+    sess: &mut Session,
+    message: &Message,
+    state: &AtomicU8,
+) -> Result<(), SendError> {
     let mut _delivery = delivery_lock(&sess.name);
     // A rename holds the lock too, so the name is settled once it is ours.
     while take_rename(sess, crate::spawn::find_session(&sess.id)) {
@@ -1273,13 +1293,17 @@ fn unsent(name: &str, text: &str) -> bool {
 /// Type `message` and press Enter until the box no longer holds it, at most
 /// five times. The box may still hold it then: the caller finds out whether
 /// the agent took it. The caller holds the send lock and has claimed the send.
+/// `before`: the screen with the input box (`capture_e`) just before; as long
+/// as it stays the same, the agent has not read the text.
 fn type_and_enter(
     name: &str,
     backend: Backend,
     message: &Message,
     state: &AtomicU8,
+    before: Option<&str>,
 ) -> Result<(), SendError> {
     let typed = type_message(name, backend, message);
+    let typed_at = Instant::now();
     delivery_log::step("type");
     if let Err(e) = typed {
         if matches!(e, SendError::NotTyped(_)) {
@@ -1288,21 +1312,73 @@ fn type_and_enter(
         }
         return Err(e);
     }
-    let enters = press_enter(name, &message.plain());
+    // A short pause so the agent's input box has taken the paste before Enter
+    // arrives.
+    let pause = Duration::from_millis(300);
+    std::thread::sleep(pause);
+    let drawn = wait_until_drawn(name, before, typed_at);
+    if drawn != Drawn::AtOnce {
+        delivery_log::step("drawn");
+    }
+    let mut may_enter = true;
+    match drawn {
+        Drawn::AtOnce => {}
+        Drawn::Later => {
+            std::thread::sleep(pause);
+            // A question may have opened during the wait.
+            may_enter = !capture(name).is_some_and(|screen| may_hold_menu(&screen));
+        }
+        Drawn::Never => {
+            delivery_log::note("enters", 0);
+            return Err(not_taken(name));
+        }
+    }
+    let enters = match may_enter {
+        true => press_enter(name, &message.plain()),
+        false => 0,
+    };
     delivery_log::note("enters", enters);
     delivery_log::step("enter");
     Ok(())
 }
 
-/// The Enters of `type_and_enter`; how many were pressed.
+/// When the agent's screen changed after a message was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Drawn {
+    /// At the first look, or it is not known.
+    AtOnce,
+    Later,
+    /// Not within `FROZEN_WAIT`.
+    Never,
+}
+
+/// Wait while `name` still shows exactly the screen `before`: its agent, e.g.
+/// one frozen by a slow disk, has not read anything yet. Text and Enter would
+/// then arrive in one read, which an agent may take as a paste.
+fn wait_until_drawn(name: &str, before: Option<&str>, typed_at: Instant) -> Drawn {
+    // The whole screen: the box may show the text in another form.
+    let same = || before.is_some() && capture_e(name).as_deref() == before;
+    let mut drawn = Drawn::AtOnce;
+    while same() {
+        if typed_at.elapsed() >= FROZEN_WAIT {
+            return Drawn::Never;
+        }
+        drawn = Drawn::Later;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    drawn
+}
+
+/// The Enters of `type_and_enter`, the first one at once; how many were
+/// pressed.
 fn press_enter(name: &str, text: &str) -> u32 {
     for attempt in 0..5 {
-        // A short pause so the agent's input box has taken the paste before
-        // Enter arrives.
-        std::thread::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 }));
-        // A question may have opened during the pause.
-        if attempt > 0 && !unsent(name, text) {
-            return attempt;
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(700));
+            // A question may have opened during the pause.
+            if !unsent(name, text) {
+                return attempt;
+            }
         }
         press(name, &["Enter"]);
         std::thread::sleep(Duration::from_millis(400));
@@ -1316,6 +1392,15 @@ fn press_enter(name: &str, text: &str) -> u32 {
 /// The send behind `send_to_session_claimed`; with `expect`, it also checks
 /// that the pane runs that session's agent.
 fn send_checked(
+    name: &str,
+    expect: Option<&Session>,
+    message: &Message,
+    state: &AtomicU8,
+) -> Result<(), SendError> {
+    logged(name, || send_checked_now(name, expect, message, state))
+}
+
+fn send_checked_now(
     name: &str,
     expect: Option<&Session>,
     message: &Message,
@@ -1348,21 +1433,25 @@ fn send_checked(
             continue;
         }
         let guard = send_lock(name);
-        let still = still_takes_text(name, expect, sess.is_some(), backend);
+        let takes = takes_text(name, expect, sess.is_some(), backend);
         delivery_log::step("guard");
-        if !still? {
+        let Some(shown) = takes? else {
             drop(guard);
             if Instant::now() >= deadline {
                 return Err(no_box(name));
             }
             std::thread::sleep(Duration::from_millis(500));
             continue;
-        }
+        };
         if !claim_send(state, SEND_TYPING) {
             return Err(SendError::Cancelled);
         }
         let m = sess.map(mark);
-        type_and_enter(name, backend, message, state)?;
+        let before = match &shown {
+            Shown::Box(screen) => Some(screen.as_str()),
+            Shown::Unknown => None,
+        };
+        type_and_enter(name, backend, message, state, before)?;
         break (m, ready);
     };
     let taken = match (sess, &m, backend) {
@@ -1378,22 +1467,34 @@ fn send_checked(
     taken
 }
 
-/// Just before typing, under the send lock: whether `name` still shows a box
-/// that takes text. An error when its pane does not run `expect`'s agent.
-/// `known`: orchestra has a session of this name.
-fn still_takes_text(
+/// What a pane that takes text shows.
+enum Shown {
+    /// The input box, on this screen (`capture_e`).
+    Box(String),
+    /// No box, in a session orchestra does not know.
+    Unknown,
+}
+
+/// Just before typing, under the send lock: what `name` shows, or None when
+/// it does not take text any more. An error when its pane does not run
+/// `expect`'s agent. `known`: orchestra has a session of this name.
+fn takes_text(
     name: &str,
     expect: Option<&Session>,
     known: bool,
     backend: Backend,
-) -> Result<bool, SendError> {
+) -> Result<Option<Shown>, SendError> {
     if let Some(s) = expect {
         let reply = pane_reply(name).ok_or_else(no_tmux_answer)?;
         let procs = procs_from_reply(&reply).ok_or_else(|| no_pane(name))?;
         pane_runs(s, &procs).map_err(|e| SendError::NotTyped(format!("not sent: {e}")))?;
     }
-    let screen = read_screen(&look(name)?, backend);
-    Ok(screen == Screen::Box || (!known && screen == Screen::NotReady))
+    let screen = look(name)?;
+    Ok(match read_screen(&screen, backend) {
+        Screen::Box => Some(Shown::Box(screen)),
+        Screen::NotReady if !known => Some(Shown::Unknown),
+        _ => None,
+    })
 }
 
 /// Why a send stopped waiting for the agent to take the typed text.

@@ -17,7 +17,8 @@ const SLOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Record {
-    /// "reply", "board", "notice" or "held".
+    /// "reply", "board", "notice", "held", or "direct" for one that has no
+    /// outbox row of its own.
     what: String,
     id: String,
     session: String,
@@ -70,6 +71,13 @@ pub fn start(what: &str, id: &str, session: &str, since: Instant) -> Guard {
     };
     OPEN.set(Some(record));
     Guard(())
+}
+
+/// `start` for a delivery that began now, unless this thread has a record
+/// open already: that one goes on, and there is no guard.
+pub fn start_if_none(what: &str, id: &str, session: &str) -> Option<Guard> {
+    let open = OPEN.with_borrow(Option::is_some);
+    (!open).then(|| start(what, id, session, Instant::now()))
 }
 
 fn with_open(f: impl FnOnce(&mut Record)) {
@@ -146,6 +154,14 @@ pub fn end(result: &str) {
     let logs = paths::state_dir().join("logs");
     session::trim_log(&logs.join("deliver.log"), LOG_MAX);
     session::append_log(&logs, "deliver.log", &text);
+}
+
+/// `end` with the result of the send: "sent" or "failed: <error>".
+pub fn end_with<E: std::fmt::Display>(sent: &Result<(), E>) {
+    match sent {
+        Ok(()) => end("sent"),
+        Err(e) => end(&format!("failed: {e}")),
+    }
 }
 
 /// The 10 s averages of `/proc/pressure/io`, "<some> <full>": the share of
@@ -263,6 +279,14 @@ mod tests {
         tmux("capture-pane", ms(1));
         end("sent");
         assert!(OPEN.take().is_none());
+    }
+
+    #[test]
+    fn a_delivery_inside_another_has_no_record_of_its_own() {
+        let _log = start("reply", "m1", "fake", Instant::now());
+        assert!(start_if_none("direct", "-", "fake").is_none());
+        assert_eq!(OPEN.take().unwrap().what, "reply");
+        assert!(start_if_none("direct", "-", "fake").is_some());
     }
 
     #[test]

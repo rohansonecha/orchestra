@@ -21,7 +21,8 @@ SERVE=""
 FROZEN=""
 cleanup() { thaw; [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true; orch_test_cleanup; }
 # Stop process $1 for $2 seconds; also a part that fails lets it go on.
-freeze() { kill -STOP "$1"; FROZEN="$1"; sleep "$2"; thaw; }
+freeze() { stop_pid "$1"; sleep "$2"; thaw; }
+stop_pid() { kill -STOP "$1"; FROZEN="$1"; }
 thaw() { [ -z "$FROZEN" ] || kill -CONT "$FROZEN" 2>/dev/null || true; FROZEN=""; }
 trap cleanup EXIT
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
@@ -503,6 +504,8 @@ print(json.dumps([["one\ntwo\x1b[201~\nthree\nfour\nfive", True]]))')" marks-esc
     "$BIN" send fake "$(python3 -c 'print("x" * 899 + "y")')" || true
     check "orchestra send: tagged" "$(newest_is "$parts")" exact
     outbox_empty "orchestra send"
+    check "orchestra send: one line in deliver.log" \
+        "$(count " direct - session=fake " "$HOME/.orchestra/logs/deliver.log")" 1
 
     reset box; "$BIN" resume fake > /dev/null
     CLAUDE_CODE_SESSION_ID="$ID" "$BIN" send fake "a short one" || true
@@ -645,6 +648,15 @@ test_stall() {
     check "agent: one line in deliver.log" "$(deliver_line stall-msg-1 | wc -l)" 1
     check "agent: the line says sent, after 5 Enters" \
         "$(deliver_line stall-msg-1 | grep -o 'ms sent |\|enters=5' | paste -sd' ')" "ms sent | enters=5"
+
+    # Frozen before anything is typed: its screen never shows the text.
+    stop_pid "$pid"
+    reply "to an agent that sleeps" stall-msg-4 > /dev/null
+    sleep 25; thaw
+    until_true 30 logged stall-msg-4 || true
+    check "agent, 25 s: in the transcript once" "$(count "to an agent that sleeps" "$TRANSCRIPT")" 1
+    check "agent, 25 s: no row left" "$(outbox "select state, error from outbox")" ""
+    check "agent, 25 s: the line says sent" "$(has "ms sent |" "$(deliver_line stall-msg-4)")" yes
 
     pid="$(tmux display-message -p '#{pid}')"
     reply "to a tmux that comes back" stall-msg-2 > /dev/null

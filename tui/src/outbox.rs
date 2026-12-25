@@ -137,10 +137,7 @@ pub fn deliver(id: &str, asked: Instant, stored: Instant) {
     let sent = sent.map_err(String::from);
     settle(id, &sent);
     delivery_log::step("record");
-    delivery_log::end(&match sent {
-        Ok(()) => "sent".into(),
-        Err(e) => format!("failed: {e}"),
-    });
+    delivery_log::end_with(&sent);
 }
 
 /// Send a message typed on the board. `row` is its outbox row, gone once the
@@ -158,10 +155,7 @@ pub fn send_stored(
         settle(id, &Ok(()));
         delivery_log::step("record");
     }
-    delivery_log::end(&match &sent {
-        Ok(()) => "sent".into(),
-        Err(e) => format!("failed: {e}"),
-    });
+    delivery_log::end_with(&sent);
     sent
 }
 
