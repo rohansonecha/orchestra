@@ -137,16 +137,16 @@ struct Table {
     rows: Vec<Vec<String>>,
 }
 
-/// The tables in `lines`, grouped: only blank lines separate the tables of
-/// one group. A table may be indented. Rows after a blank line that do not
-/// start a table with a header belong to the table before, so none is missed.
-fn tables(lines: &[&str]) -> Vec<Vec<Table>> {
+/// The tables in `lines`. A table may be indented. Rows after a blank line
+/// that do not start a table with a header belong to the table before, so none
+/// is missed.
+fn tables(lines: &[&str]) -> Vec<Table> {
     let is_separator = |row: &Vec<String>| {
         row.iter()
             .all(|c| c.contains("--") && c.chars().all(|c| matches!(c, '-' | ':')))
     };
     let lines: Vec<&str> = lines.iter().map(|l| l.trim()).collect();
-    let mut groups = Vec::new();
+    let mut all = Vec::new();
     for group in lines.split(|l| !l.is_empty() && !l.starts_with('|')) {
         let mut tables: Vec<Table> = Vec::new();
         for block in group.split(|l| l.is_empty()).filter(|b| !b.is_empty()) {
@@ -166,11 +166,9 @@ fn tables(lines: &[&str]) -> Vec<Vec<Table>> {
                 });
             }
         }
-        if !tables.is_empty() {
-            groups.push(tables);
-        }
+        all.extend(tables);
     }
-    groups
+    all
 }
 
 /// The trimmed cells of a table row; `\|` is a bar inside a cell.
@@ -190,10 +188,28 @@ fn is_blank(cell: &str) -> bool {
     matches!(cell.to_lowercase().as_str(), "" | "-" | "—" | "none")
 }
 
-/// Issues under "## Issues" that are not resolved or withdrawn: rows of its
-/// table, and "### " headings with a "**Status:**" line, or with an id but
-/// no row. Any other heading is a note. An issue whose status cannot be read
-/// counts as open, so it is refused rather than merged.
+/// Whether a table cell is the id of an issue, such as "R1", "#2" or
+/// "Issue 3".
+fn is_issue_id(cell: &str) -> bool {
+    let cell = cell.trim_matches(['*', '`']).to_lowercase();
+    let (prefix, digits) = cell.split_at(cell.find(|c: char| c.is_ascii_digit()).unwrap_or(0));
+    let is_prefix =
+        prefix == "issue " || prefix.chars().all(|c| c == '#' || c.is_ascii_lowercase());
+    !prefix.is_empty() && is_prefix && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The status in an issue's line "- **Status:** open", with or without the
+/// bold and the dash.
+fn status_line(line: &str) -> Option<&str> {
+    let status = line.trim_start_matches(['-', '*', ' ']);
+    let status = status.strip_prefix("Status")?.trim_start_matches('*');
+    Some(status.strip_prefix(':')?.trim_matches(['*', ' ']))
+}
+
+/// Issues under "## Issues" that are not resolved or withdrawn, from its
+/// tables and its "### " headings. An issue whose status cannot be read
+/// counts as open, so it is refused rather than merged. Other rows and
+/// headings are notes.
 fn open_issues(review: &str) -> Result<Vec<String>, String> {
     let lines = outside_code(review).map_err(|e| format!("review.md has {e}"))?;
     let lines = section(&lines, "## Issues").ok_or("review.md has no \"## Issues\" section")?;
@@ -205,53 +221,70 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
     };
     let mut ids: Vec<String> = Vec::new();
     let mut open: Vec<String> = Vec::new();
-    // Tables without these columns are notes, such as a list of checks.
-    let is_issues = |t: &Table| {
-        let has = |name: &str| t.header.iter().any(|h| h.eq_ignore_ascii_case(name));
-        t.header.is_empty() || has("Id") || has("Status")
-    };
-    let mut groups = tables(&lines);
-    for group in &mut groups {
-        group.retain(is_issues);
-    }
-    groups.retain(|g| !g.is_empty());
-    // Issues tables further down belong to an issue's text.
-    for row in groups.iter().take(1).flatten().flat_map(|t| &t.rows) {
-        let id = row[0].clone();
-        if is_blank(&id) {
-            // A review without issues fills the table with one blank row.
-            if row.get(2).is_some_and(|s| !is_blank(s)) {
-                open.push("an issue without an id".to_string());
+    for table in tables(&lines) {
+        let column = |name: &str| {
+            let is_name = |h: &String| h.trim_matches('*').eq_ignore_ascii_case(name);
+            table.header.iter().position(is_name)
+        };
+        let status = column("Status");
+        let is_issues =
+            column("Severity").is_some() || (column("Id").is_some() && status.is_some());
+        for row in &table.rows {
+            let id = row[0].clone();
+            let status = row.get(status.unwrap_or(2));
+            if is_blank(&id) {
+                // A review without issues fills the table with one blank row.
+                if is_issues && status.is_some_and(|s| !is_blank(s)) {
+                    open.push("an issue without an id".to_string());
+                }
+                continue;
             }
-            continue;
+            // In another table, a row counts when it has the id of an issue
+            // that no table before it lists.
+            if !is_issues && (!is_issue_id(&id) || ids.contains(&id)) {
+                continue;
+            }
+            if !status.is_some_and(|s| settled(s)) {
+                open.push(id.clone());
+            }
+            ids.push(id);
         }
-        if !row.get(2).is_some_and(|s| settled(s)) {
-            open.push(id.clone());
-        }
-        ids.push(id);
     }
-    // Each heading's name, with the statuses given under it.
-    let mut parts: Vec<(&str, Vec<&str>)> = vec![("an issue without a heading", Vec::new())];
+    // The part above the first heading, then one part for each heading: its
+    // name, the statuses given in it, and whether it gives a severity.
+    let mut parts = vec![("an issue without a heading".to_string(), Vec::new(), false)];
     for l in lines.iter().map(|l| l.trim()) {
         if let Some(title) = l.strip_prefix("### ") {
-            let word = title.split_whitespace().next().unwrap_or(l);
-            parts.push((word.trim_end_matches(':'), Vec::new()));
-        } else if let Some(status) = l
-            .trim_start_matches(['-', '*', ' '])
-            .strip_prefix("Status:**")
-        {
-            parts.last_mut().unwrap().1.push(status);
+            // The id: "R1", or the two words "Issue 1".
+            let words = if title.to_lowercase().starts_with("issue ") {
+                2
+            } else {
+                1
+            };
+            let name: Vec<&str> = title.split_whitespace().take(words).collect();
+            let name = name.join(" ").trim_end_matches(':').to_string();
+            parts.push((name, Vec::new(), false));
+            continue;
         }
+        // The template explains "Status:" and "Severity:" above the headings.
+        if parts.len() == 1 && !l.contains("**") {
+            continue;
+        }
+        let part = parts.last_mut().unwrap();
+        part.1.extend(status_line(l));
+        part.2 |= l
+            .trim_start_matches(['-', '*', ' '])
+            .starts_with("Severity");
     }
-    for (name, statuses) in parts {
+    for (name, statuses, has_severity) in parts {
         let is_open = if statuses.is_empty() {
-            // An id, such as "R1", without a row or a status.
-            name.contains(|c: char| c.is_ascii_digit()) && !ids.iter().any(|id| id == name)
+            let is_issue = has_severity || name.contains(|c: char| c.is_ascii_digit());
+            is_issue && !ids.contains(&name)
         } else {
             !statuses.iter().all(|s| settled(s))
         };
-        if is_open && !open.iter().any(|id| id == name) {
-            open.push(name.to_string());
+        if is_open && !open.contains(&name) {
+            open.push(name);
         }
     }
     Ok(open)
@@ -262,7 +295,7 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
 fn cases_not_passed(test_plan: &str) -> Result<Vec<String>, String> {
     let lines = outside_code(test_plan).map_err(|e| format!("test-plan.md has {e}"))?;
     let lines = section(&lines, "## Cases").ok_or("test-plan.md has no \"## Cases\" section")?;
-    let tables: Vec<Table> = tables(&lines).into_iter().flatten().collect();
+    let tables: Vec<Table> = tables(&lines);
     if tables.is_empty() {
         return Err("test-plan.md has no table of cases".into());
     }
@@ -785,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn open_issues_reads_only_the_issues_table() {
+    fn open_issues_reads_the_issues_section() {
         let review = "\
 ## Overview
 
@@ -814,7 +847,7 @@ mod tests {
 | R9 | high | open | after |
 ";
         let open = |text: &str| open_issues(text).unwrap();
-        assert_eq!(open(review), ["R3", "R10", "Issue 1", "R11"]);
+        assert_eq!(open(review), ["R3", "R10", "Issue 1", "R11", "R12"]);
         assert!(open("## Issues\n\nNo issues found.\n\n## Decision summary\n").is_empty());
         assert_eq!(open("## Issues\n| R1 | low | open | no header |\n"), ["R1"]);
         assert_eq!(
@@ -948,6 +981,46 @@ mod tests {
         assert_eq!(open("| Id | Title |\n|---|---|\n| R1 | a |\n"), ["R1"]);
         // A heading without an id is an issue when it has a status.
         assert_eq!(open("### Race in stop\n\n- **Status:** open\n"), ["Race"]);
+    }
+
+    /// Issues that do not follow the template are refused, not missed.
+    #[test]
+    fn open_issues_finds_other_formats() {
+        const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
+        let open = |body: &str| open_issues(&format!("## Issues\n\n{body}\n")).unwrap();
+        for (body, want) in [
+            // Other column names, a bold header, a row below a table of checks.
+            (
+                "| # | Severity | State | Title |\n|---|---|---|---|\n| R1 | high | open | a |",
+                "R1",
+            ),
+            (
+                "| **Id** | **Severity** | **Status** |\n|---|---|---|\n| R1 | high | open |",
+                "R1",
+            ),
+            (
+                "| Check | Result |\n|---|---|\n| t | pass |\n\n| R1 | low | open | a |",
+                "R1",
+            ),
+            // Other spellings of the status line, or none.
+            ("### Race in stop\n\n- **Status**: open", "Race"),
+            ("### Race in stop\n\nStatus: open", "Race"),
+            ("### Race in stop\n\n- **Severity:** high", "Race"),
+            ("### Issue 2: b", "Issue 2"),
+        ] {
+            assert_eq!(open(body), [want], "{body}");
+        }
+        // A second issues table below a note.
+        assert_eq!(
+            open(&format!("{HEAD}| R1 | low | resolved | a |\n\n### Round 2\n\n{HEAD}| R2 | high | open | b |")),
+            ["R2"]
+        );
+        // Still notes: a table of checks with a status, the template's line
+        // of statuses, and a later table that names a settled issue.
+        assert!(open(&format!(
+            "{HEAD}| R1 | low | resolved | a |\n\n| Check | Status |\n|---|---|\n| t | pass |\n\nStatus: open, resolved, withdrawn, needs-you.\n\n### Fixed\n\n| Issue | Commit |\n|---|---|\n| R1 | abc |"
+        ))
+        .is_empty());
     }
 
     #[test]
