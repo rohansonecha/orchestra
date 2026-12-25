@@ -1533,8 +1533,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
-    // `*`: a rename moves the folder while the wrapper runs.
+    // `*`: a rename moves the folder while the wrapper runs. A box does not
+    // have this machine's file: its script brings the prompt.
     let read_prompt = match prompt {
+        Some(text) if sess.remote => format!("orchestra_prompt={};", sq(text)),
         Some(_) => format!(
             "orchestra_prompt=\"$(cat {}/*/{})\" || exit 1;",
             sq(&paths::sessions_dir().to_string_lossy()),
@@ -1543,8 +1545,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         None => String::new(),
     };
     let forget_prompt = match prompt {
-        Some(_) => format!("{} forget-prompt {}", sq(&orchestra_bin()), sq(&sess.id)),
-        None => "true".to_string(),
+        Some(_) if !sess.remote => {
+            format!("{} forget-prompt {}", sq(&orchestra_bin()), sq(&sess.id))
+        }
+        _ => "true".to_string(),
     };
     let wrapper = Wrapper {
         agent_env: &agent_env_command(sess),
@@ -1568,7 +1572,6 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         // A conversation that has begun needs no prompt.
         let again = Wrapper {
             read_prompt: "",
-            forget_prompt: "true",
             first: &launch.restart,
             ..there
         };
@@ -1628,7 +1631,7 @@ bind-key -n C-c detach-client
     let prompt_file = paths::sessions_dir()
         .join(name)
         .join(prompt_file_name(&sess.id));
-    match prompt {
+    match prompt.filter(|_| !sess.remote) {
         Some(text) => {
             if let Err(e) = write_prompt(&prompt_file, text) {
                 discard_prompt(&prompt_file);

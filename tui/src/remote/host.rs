@@ -1009,8 +1009,12 @@ fn open_terminal(s: &Start) -> std::io::Result<(Child, std::fs::File)> {
         libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
         libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK);
     }
+    // From a file, which bash holds open while it runs: with a long prompt the
+    // script is too long for an argument.
+    let script = paths::state_dir().join(format!("start-{}.sh", uuid::Uuid::new_v4()));
+    write_whole(&script, format!("rm -f -- \"$0\"\n{}", s.script).as_bytes())?;
     let mut c = Command::new("bash");
-    c.args(["-c", &s.script])
+    c.arg(&script)
         .current_dir(&s.cwd)
         .envs(&s.env)
         .env("TERM", "screen-256color")

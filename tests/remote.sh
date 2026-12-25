@@ -175,8 +175,12 @@ test_life() {
 
 test_calls() {
     echo "--- orchestra in the box, and the task's documents ---"
-    start "begin"
-    answers "[1] you said: begin" 40 || true
+    # More than an argument with the script around it can hold.
+    start "begin $(python3 -c "print('it\\'s long ' * 11800)") the end"
+    ok "a prompt of 127 KB starts an agent" answers "[1] you said: begin it's long" 40
+    ok "and is whole" says "long  the end"
+    check "with no copy of it left here" "$(find "$O/sessions" -name 'prompt-*')" ""
+    check "or in the box" "$(find "$BOXES/sb_1/home" -name 'start-*.sh')" ""
     send "run: orchestra task status"
     ok "orchestra task status works in the box" answers "Job"
     ok "and says where it runs" says " · Sailbox running"

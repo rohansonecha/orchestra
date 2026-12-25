@@ -323,6 +323,7 @@ mod tests {
             ("spawn|x", "not available from a Sailbox: spawn x"),
             ("send|a|b", "not available"),
             ("artifact|publish|x.html", "not available"),
+            ("task|worker|promote|w-1", "not available"),
             ("project|delete|x", "not available"),
             ("phase|remove|x", "not available"),
             ("prod-access|x", "not available"),
