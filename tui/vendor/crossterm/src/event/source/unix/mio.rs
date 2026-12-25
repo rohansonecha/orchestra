@@ -96,7 +96,10 @@ impl UnixInternalEventSource {
 
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
-        self.parser.flush_stale();
+        // orchestra patch: not while the rest of the sequence is already waiting.
+        if !tty_readable(&self.tty_fd) {
+            self.parser.flush_stale();
+        }
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));
         }

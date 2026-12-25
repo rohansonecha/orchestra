@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """tests/key_burst.py: write many keystrokes to a real orchestra TUI at once,
 as a paste without bracketed paste or a slow ssh connection does, and send
-nothing after them. Every key must be handled.
+nothing after them. Every key must be handled. One case stalls the TUI in the
+middle of a paste.
 
 The counts come from the TUI's own status file (tui/src/health.rs), which it
 rewrites every 2 s. Each case has its own TUI, and all run at the same time.
 Run it through tests/key_burst.sh, which gives it a private tmux server and a
 temp HOME; it refuses to run without one.
 """
-import fcntl, os, re, struct, sys, termios, time
+import fcntl, os, re, signal, struct, sys, termios, time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
@@ -19,15 +20,20 @@ from vt import COLS, ROWS
 READ = 1024  # TTY_BUFFER_SIZE in mio.rs: the most bytes of one read
 text = lambda n: (b"the quick brown fox " * (n // 20 + 1))[:n]
 
-# name: (bytes, keys in them, characters the prompt then holds, resize too)
+PASTE = b"\x1b[200~" + text(40) + b"\x1b[201~"
+CUT = len(b"\x1b[200~") + 20  # half of the pasted text
+
+# name: (bytes, keys in them, characters the prompt then holds, "resize" with
+# the bytes, or "stall" the TUI between the halves of the paste)
 CASES = {
-    "one read": (text(500), 500, 500, False),
-    "one byte more than a read": (text(READ + 1), READ + 1, READ + 1, False),
-    "3,000 keys": (text(3000), 3000, 3000, False),
-    "10,000 keys": (text(10000), 10000, 10000, False),
+    "one read": (text(500), 500, 500, ""),
+    "one byte more than a read": (text(READ + 1), READ + 1, READ + 1, ""),
+    "3,000 keys": (text(3000), 3000, 3000, ""),
+    "10,000 keys": (text(10000), 10000, 10000, ""),
     # More text follows, so this Enter is a pasted line break.
-    "Enter as the last byte of a read": (text(READ - 1) + b"\r" + text(500), READ + 500, READ + 500, False),
-    "3,000 keys and a resize": (text(3000), 3000, 3000, True),
+    "Enter as the last byte of a read": (text(READ - 1) + b"\r" + text(500), READ + 500, READ + 500, ""),
+    "3,000 keys and a resize": (text(3000), 3000, 3000, "resize"),
+    "a paste cut by a stall": (PASTE, 0, 40, "stall"),
 }
 
 
@@ -57,12 +63,26 @@ def burst(tui, data, resize):
     return len(data)
 
 
+def stall(tui, data):
+    """Write data in two halves; the second arrives while the TUI is stopped,
+    for longer than it waits for the end of a sequence (500 ms)."""
+    os.write(tui.fd, data[:CUT])
+    tui.pump(0.2)
+    os.kill(tui.pid, signal.SIGSTOP)
+    try:
+        os.write(tui.fd, data[CUT:])
+        time.sleep(0.8)
+    finally:
+        os.kill(tui.pid, signal.SIGCONT)
+    return 0
+
+
 def run(name):
-    data, keys, chars, resize = CASES[name]
+    data, keys, chars, how = CASES[name]
     tui = tuis[name]
     if not tui.pump(20, lambda: status(tui)):
         return name, "the TUI wrote no status"
-    left = burst(tui, data, resize)
+    left = stall(tui, data) if how == "stall" else burst(tui, data, how == "resize")
     if left:
         return name, f"the TUI stopped reading: {left} of {len(data)} bytes not taken; {status(tui)}"
     if not tui.pump(10, lambda: status(tui) == (keys, chars)):
