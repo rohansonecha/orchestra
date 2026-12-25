@@ -4,12 +4,12 @@
 
 **Goal:** the work in your brief, now on its own card: a sub-task of "{{parent}}" (task {{parent_id}}).
 
-You were a worker of that task; orchestra made you a sub-task (`orchestra task worker promote`). Your conversation and your brief stay the same.
+{{origin}}
 
-## What changed
+## How you work
 
 - **Folder:** {{folder}}
-- **Brief:** {{brief}}
+{{current}}- **Brief:** {{brief}}
 - **Role:** you still do the work yourself. Leave out the usual task flow: no plan documents, no plan approval, no workers, no PR and no merge, unless your brief asks for them. The parent task does those.
 
 {{edits}}## How to report

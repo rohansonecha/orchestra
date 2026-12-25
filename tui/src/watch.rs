@@ -291,6 +291,9 @@ pub fn tick(db: &Db, now: u64) {
                 path: &path,
                 status: &st,
                 changed_at: unix_secs(changed),
+                own_worktree: worker
+                    .as_ref()
+                    .is_some_and(|w| w.owned_worktree().is_some()),
             };
             let short = &t.id[..t.id.len().min(8)];
             match docwatch::decide(&doc, row.as_ref(), waiting, orch_agent, now) {
