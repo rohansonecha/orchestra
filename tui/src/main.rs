@@ -98,8 +98,7 @@ fn rename_cli() -> anyhow::Result<()> {
 /// orchestra tmux pane runs to reopen a Claude Code session. `claude
 /// --resume` refuses a session that is running as a Claude Code background
 /// session, so attach to those instead; a session open in another terminal
-/// is reported rather than resumed twice. A session without a transcript,
-/// whose first start failed, is started again with its prompt.
+/// is reported rather than resumed twice.
 fn claude_open_cli() -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let args: Vec<String> = std::env::args().skip(2).collect();
@@ -121,20 +120,11 @@ fn claude_open_cli() -> anyhow::Result<()> {
             );
             std::process::exit(1);
         }
-        None => {
-            let sess = spawn::find_session(id);
-            let recorded = sess
-                .as_ref()
-                .is_some_and(|s| switch::native_transcript(s).is_some());
-            Command::new("claude")
-                .args(session::claude_open_args(
-                    sess.as_ref(),
-                    recorded,
-                    id,
-                    extra,
-                ))
-                .exec()
-        }
+        None => Command::new("claude")
+            .arg("--resume")
+            .arg(id)
+            .args(extra)
+            .exec(),
     };
     // exec only returns on failure.
     Err(anyhow::anyhow!("cannot run claude: {err}"))
@@ -263,6 +253,12 @@ fn main() -> anyhow::Result<()> {
             "agent-env" => {
                 agent_env::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
                 return Ok(());
+            }
+            // Exit status for the wrapper: 0 when the session must be
+            // started with its first command.
+            "unstarted" => {
+                let id = std::env::args().nth(2).unwrap_or_default();
+                std::process::exit(i32::from(!session::unstarted(&id)));
             }
             "pi-open" => return pi_open_cli(),
             "claude-open" => return claude_open_cli(),

@@ -307,25 +307,40 @@ check "cannot be resumed: says what is lost" \
     "$(has "a new agent without the conversation of $STATE_WORKER" "$OUT")" yes
 check "cannot be resumed: says why" "$(has "claude: being updated" "$OUT")" yes
 check "cannot be resumed: the old one is saved as stopped" "$(field "$STATE_WORKER" state)" Completed
-# A new session whose first start fails gets its prompt when it is restarted.
+# A new session whose first start fails is started again with its prompt,
+# until the agent has recorded a conversation.
 mv "$HOME/bin/claude" "$HOME/bin/claude.good"
-printf '#!/bin/bash\necho "claude: being updated" >&2\nexit 1\n' > "$HOME/bin/claude"
-chmod +x "$HOME/bin/claude"
-spawn_in "$REPO" --project web
-UNSTARTED="$(started)"; ARGS="$HOME/args-$(field "$UNSTARTED" id)"
-pane_has() { tmux capture-pane -p -t "=$UNSTARTED:" | grep -qF "$1"; }
-until_true 20 pane_has "exited right after starting" || true
-check "first start fails: the pane says so" "$(pane_has "exited right after starting" && echo yes || echo no)" yes
-# From now on `claude` works, and notes the arguments of each new session.
-cat > "$HOME/bin/claude" <<'EOF'
+for agent in claude codex pi; do
+    printf '#!/bin/bash\necho "%s: being updated" >&2\nexit 1\n' "$agent" > "$HOME/bin/$agent"
+    chmod +x "$HOME/bin/$agent"
+    run_in "$REPO" spawn --from lead-default --title t --project web --model "$agent" "unstarted-$agent"
+    NAME="$(started)"; STARTS="$HOME/starts-$agent"
+    pane_has() { tmux capture-pane -p -t "=$NAME:" | grep -qF "$1"; }
+    until_true 20 pane_has "exited right after starting" || true
+    check "$agent, first start fails: the pane says so" \
+        "$(pane_has "exited right after starting" && echo yes || echo "no: $OUT")" yes
+    # From now on it works, notes how it was started, and ends on Enter.
+    cat > "$HOME/bin/$agent" <<EOF
 #!/bin/bash
-[ "$1" != --session-id ] || printf '%s\n' "$@" > "$HOME/args-$2"
-exec "$HOME/bin/claude.good" "$@"
+case "\$1" in agents) echo "[]"; exit ;; -p) exit 1 ;; esac
+case "\$*" in *unstarted-$agent*|*"--resume $(field "$NAME" id)"*) echo "\$*" >> "$STARTS" ;; esac
+printf '%s\n' "fake $agent" "? for shortcuts" "0%/200k"
+read -r _
 EOF
-tmux send-keys -t "=$UNSTARTED:" Enter
-until_true 20 test -s "$ARGS" || true
-check "first start fails: the restart has the prompt" "$(has "number$N" "$(cat "$ARGS" 2>/dev/null)")" yes
+    tmux send-keys -t "=$NAME:" Enter
+    until_true 20 test -s "$STARTS" || true
+    check "$agent, first start fails: started again with its prompt" "$(count "unstarted-$agent" "$STARTS")" 1
+    if [ "$agent" = claude ]; then
+        transcript "$NAME"
+        resumed() { tmux send-keys -t "=$NAME:" Enter; grep -qs -e --resume "$STARTS"; }
+        until_true 30 resumed || true
+        check "claude, with a transcript: resumed" "$(grep -qs -e --resume "$STARTS" && echo yes || echo no)" yes
+        check "claude, with a transcript: the prompt is not sent again" "$(count "unstarted-claude" "$STARTS")" 1
+    fi
+    tmux kill-session -t "=$NAME"
+done
 mv "$HOME/bin/claude.good" "$HOME/bin/claude"
+rm "$HOME/bin/codex" "$HOME/bin/pi"
 # A tmux that cannot start a session.
 mkdir -p "$HOME/shim"
 cat > "$HOME/shim/tmux" <<EOF

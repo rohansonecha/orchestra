@@ -983,29 +983,11 @@ pub fn current_claude_id(id: &str) -> String {
     sess.external_id.clone().unwrap_or_else(|| sess.id.clone())
 }
 
-/// The arguments with which `claude` opens conversation `id`: `--resume`,
-/// or, when `sess` is a session whose first start failed (`recorded`: it has
-/// a transcript), its first start again, with its prompt.
-pub fn claude_open_args(
-    sess: Option<&Session>,
-    recorded: bool,
-    id: &str,
-    extra: &[String],
-) -> Vec<String> {
-    let unstarted = sess.filter(|s| !recorded && s.external_id.is_none() && s.id == id);
-    let flag = if unstarted.is_some() {
-        "--session-id"
-    } else {
-        "--resume"
-    };
-    let mut args = vec![flag.to_string(), id.to_string()];
-    args.extend_from_slice(extra);
-    if let Some(s) = unstarted {
-        if s.origin == Origin::New && !s.prompt.trim().is_empty() {
-            args.extend(["--".to_string(), s.prompt.clone()]);
-        }
-    }
-    args
+/// Whether the agent of the session with this id has recorded no
+/// conversation yet, so that only its first command has its prompt.
+pub fn unstarted(id: &str) -> bool {
+    crate::spawn::find_session(id)
+        .is_some_and(|s| s.external_id.is_none() && crate::switch::native_transcript(&s).is_none())
 }
 
 /// The Claude session whose id, external id or former id is `id`.
@@ -1197,11 +1179,15 @@ fn agent_env_command(sess: &Session) -> String {
 /// Each start evaluates what `agent_env` prints in a subshell that becomes
 /// the agent: the pane's shell never holds a secret, and a key changed in
 /// ~/.orchestra/env is used when the agent restarts.
+///
+/// While `unstarted` succeeds, the agent has no conversation to reopen:
+/// `first`, which has the prompt, runs again instead of `restart`.
 fn wrapper_script(
     agent_env: &str,
     ready_check: &str,
     ready_marker: &str,
     cargo_env: &str,
+    unstarted: &str,
     first: &str,
     restart: &str,
 ) -> String {
@@ -1215,9 +1201,10 @@ fn wrapper_script(
             done
             touch {ready_marker}
         ) &
+        start_first() {{ exec {first}; }}
         started=$(date +%s)
         delay=30
-        ( eval \"$({agent_env})\"; exec {first} )
+        ( eval \"$({agent_env})\"; start_first )
         while true; do
             # An agent that exits right after starting would otherwise be
             # relaunched every second, flooding the pane with its error. Retry
@@ -1230,8 +1217,13 @@ fn wrapper_script(
                 delay=30
                 sleep 1
             fi
+            if {unstarted}; then again=first; else again=restart; fi
             started=$(date +%s)
-            ( eval \"$({agent_env})\"; exec {restart} )
+            if [ $again = first ]; then
+                ( eval \"$({agent_env})\"; start_first )
+            else
+                ( eval \"$({agent_env})\"; exec {restart} )
+            fi
         done"
     )
 }
@@ -1289,6 +1281,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         &ready_check,
         &ready_marker,
         &cargo_env_line(sess),
+        &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
         &launch.first,
         &launch.restart,
     );
@@ -2249,7 +2242,15 @@ mod tests {
 
     #[test]
     fn wrapper_retries_on_a_timer() {
-        let s = wrapper_script("E", "true", "M", "export CARGO_X=1", "FIRST", "RESTART");
+        let s = wrapper_script(
+            "E",
+            "true",
+            "M",
+            "export CARGO_X=1",
+            "UNSTARTED",
+            "FIRST",
+            "RESTART",
+        );
         assert!(s.contains("read -r -t \"$delay\" _"), "{s}");
         assert!(!s.contains("read -r _"), "{s}");
         assert!(s.contains("exited right after starting"), "{s}");
@@ -2260,13 +2261,16 @@ mod tests {
 
     #[test]
     fn the_wrapper_never_sources_the_env_file() {
-        let s = wrapper_script("ENV_CMD", "true", "M", "", "FIRST", "RESTART");
+        let s = wrapper_script("ENV_CMD", "true", "M", "", "UNSTARTED", "FIRST", "RESTART");
         assert!(!s.contains("set -a"), "{s}");
-        for start in ["FIRST", "RESTART"] {
-            let line = format!("( eval \"$(ENV_CMD)\"; exec {start} )");
-            assert_eq!(s.matches(&line).count(), 1, "{s}");
-            assert_eq!(s.matches(start).count(), 1, "{s}");
-        }
+        let first = "( eval \"$(ENV_CMD)\"; start_first )";
+        assert_eq!(s.matches(first).count(), 2, "{s}");
+        let restart = "( eval \"$(ENV_CMD)\"; exec RESTART )";
+        assert_eq!(s.matches(restart).count(), 1, "{s}");
+        assert!(s.contains("start_first() { exec FIRST; }"), "{s}");
+        // A long prompt fits into tmux's command only once.
+        assert_eq!(s.matches("FIRST").count(), 1, "{s}");
+        assert!(s.contains("if UNSTARTED; then again=first"), "{s}");
     }
 
     #[test]
@@ -2288,7 +2292,15 @@ mod tests {
 
     #[test]
     fn wrapper_script_is_valid_bash() {
-        let s = wrapper_script("E", "true", "M", "export CARGO_X=1", "FIRST", "RESTART");
+        let s = wrapper_script(
+            "E",
+            "true",
+            "M",
+            "export CARGO_X=1",
+            "UNSTARTED",
+            "FIRST",
+            "RESTART",
+        );
         let path =
             std::env::temp_dir().join(format!("orchestra-wrapper-test-{}.sh", std::process::id()));
         std::fs::write(&path, &s).unwrap();
@@ -2730,23 +2742,6 @@ mod tests {
         );
         assert_eq!(find_running(json, "nope"), None);
         assert_eq!(find_running("not json", "x"), None);
-    }
-
-    #[test]
-    fn claude_open_restarts_a_session_that_never_started() {
-        let extra = ["--model".to_string(), "opus".to_string()];
-        let s = sess(Backend::Claude, "- do x");
-        let open = |s: Option<&Session>, recorded| claude_open_args(s, recorded, "ID", &extra);
-        let first = ["--session-id", "ID", "--model", "opus", "--", "- do x"];
-        let resume = ["--resume", "ID", "--model", "opus"];
-        assert_eq!(open(Some(&s), false), first);
-        assert_eq!(open(Some(&s), true), resume);
-        assert_eq!(open(None, false), resume);
-        let empty = sess(Backend::Claude, " ");
-        assert_eq!(open(Some(&empty), false), first[..4]);
-        let mut moved = sess(Backend::Claude, "do x");
-        moved.external_id = Some("ID".into());
-        assert_eq!(open(Some(&moved), false), resume);
     }
 
     #[test]
