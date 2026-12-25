@@ -70,7 +70,6 @@ mod worktree;
 use app::{pane_working, App, InputMode};
 use keys::{handle_key, handle_mouse};
 use render::ui;
-use session::Session;
 
 /// `orchestra rename <old> <new>` — rename a session from the CLI.
 /// Uses the same logic as the TUI's rename, so it's scriptable and
@@ -131,20 +130,40 @@ fn claude_open_cli() -> anyhow::Result<()> {
     Err(err.into())
 }
 
+/// `orchestra pi-open <session-dir> [pi args...]` — what the pane runs to
+/// reopen a pi session: `pi --continue` skips conversations of another
+/// folder, and the session's worktree may have been renamed.
+fn pi_open_cli() -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let args: Vec<String> = std::env::args().skip(2).collect();
+    let Some((dir, extra)) = args.split_first() else {
+        eprintln!("usage: orchestra pi-open <session-dir> [pi args...]");
+        std::process::exit(2);
+    };
+    let cwd = std::env::current_dir()?;
+    if let Err(e) = history::claim_pi_dir(std::path::Path::new(dir), &cwd.to_string_lossy()) {
+        eprintln!("[orchestra] could not update the pi conversation: {e}");
+    }
+    let err = Command::new("pi")
+        .arg("--session-dir")
+        .arg(dir)
+        .args(extra)
+        .exec();
+    // exec only returns on failure.
+    Err(err.into())
+}
+
 /// `orchestra codex-open <session> [codex args...]` — what the pane runs to
 /// reopen a Codex session orchestra started: resume its own thread by id
 /// (recording it the first time), never "the latest in this directory".
 fn codex_open_cli() -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let args: Vec<String> = std::env::args().skip(2).collect();
-    let Some((name, extra)) = args.split_first() else {
+    let Some((key, extra)) = args.split_first() else {
         eprintln!("usage: orchestra codex-open <session> [codex args...]");
         std::process::exit(2);
     };
-    let state = paths::sessions_dir().join(name).join("state.json");
-    let mut sess: Option<Session> = std::fs::read_to_string(&state)
-        .ok()
-        .and_then(|c| serde_json::from_str(&c).ok());
+    let mut sess = spawn::find_session(key);
     let id = sess
         .as_ref()
         .and_then(|s| s.external_id.clone())
@@ -159,6 +178,8 @@ fn codex_open_cli() -> anyhow::Result<()> {
         Some(id) => Command::new("codex")
             .arg("resume")
             .arg(&id)
+            .arg("-C")
+            .arg(std::env::current_dir()?)
             .args(extra)
             .exec(),
         None => {
@@ -192,7 +213,7 @@ fn main() -> anyhow::Result<()> {
     let subcommand = std::env::args().nth(1);
     // These become an agent, or print for one: with the whole env file loaded
     // they would hand it every credential.
-    let for_agent = ["agent-env", "claude-open", "codex-open"];
+    let for_agent = ["agent-env", "pi-open", "claude-open", "codex-open"];
     if !subcommand
         .as_deref()
         .is_some_and(|c| for_agent.contains(&c))
@@ -233,6 +254,7 @@ fn main() -> anyhow::Result<()> {
                 agent_env::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
                 return Ok(());
             }
+            "pi-open" => return pi_open_cli(),
             "claude-open" => return claude_open_cli(),
             "codex-open" => return codex_open_cli(),
             "roi" => {

@@ -523,14 +523,16 @@ pub fn launch_commands(
                          ${ORCHESTRA_MODEL:+--model \"$ORCHESTRA_MODEL\"}"
                     .to_string(),
             };
-            let cont = if sess.origin == Origin::New {
-                ""
-            } else {
-                " --continue"
-            };
+            // Continuing goes through `orchestra pi-open`: the worktree may
+            // have moved since the conversation was saved.
+            let open = format!("{} pi-open {dir} --continue", sq(&orchestra_bin()));
             Launch {
-                first: format!("pi --session-dir {dir}{cont}{model}{sp}{prompt_arg}"),
-                restart: format!("pi --session-dir {dir} --continue{sp}"),
+                first: if sess.origin == Origin::New {
+                    format!("pi --session-dir {dir}{model}{sp}{prompt_arg}")
+                } else {
+                    format!("{open}{model}{sp}{prompt_arg}")
+                },
+                restart: format!("{open}{sp}"),
             }
         }
         Backend::Claude => {
@@ -584,20 +586,26 @@ pub fn launch_commands(
                 .unwrap_or_default();
             match &sess.external_id {
                 Some(ext) => {
-                    let resume = format!("codex resume {}{model}", sq(ext));
+                    // -C: after a rename Codex would ask which folder to use,
+                    // and offer the old one first. `env pwd`, not bash's own
+                    // `pwd`, which prints the old path when another session
+                    // has taken the old name.
+                    let resume = format!("codex resume {}{model} -C \"$(env pwd -P)\"", sq(ext));
                     Launch {
                         first: resume.clone(),
                         restart: resume,
                     }
                 }
                 // Codex picks its own session id; `orchestra codex-open`
-                // finds and records it, then resumes that thread by id.
+                // finds and records it, then resumes that thread by id. It
+                // gets the session's id: a rename changes the name while the
+                // wrapper runs.
                 None => Launch {
                     first: format!("codex{model}{prompt_arg}"),
                     restart: format!(
                         "{} codex-open {}{model}",
                         sq(&orchestra_bin()),
-                        sq(&sess.name)
+                        sq(&sess.id)
                     ),
                 },
             }
@@ -2458,7 +2466,13 @@ mod tests {
         assert!(l.first.contains("--append-system-prompt '/sp.md'"));
         assert!(l.first.contains("ORCHESTRA_MODEL"));
         assert!(!l.first.contains("--continue"));
-        assert!(l.restart.contains("--continue") && !l.restart.contains("fix"));
+        assert!(l.restart.contains(" pi-open '"), "{}", l.restart);
+        assert!(
+            l.restart.contains("/pi-sessions/ID' --continue"),
+            "{}",
+            l.restart
+        );
+        assert!(!l.restart.contains("fix"));
         assert!(!l.first.contains("--name"));
     }
 
@@ -2470,6 +2484,7 @@ mod tests {
             from: "claude:abc".into(),
         };
         let l = launch_commands(&s, None, None);
+        assert!(l.first.contains(" pi-open '"), "{}", l.first);
         assert!(
             l.first
                 .contains("--continue --model 'openrouter/qwen/qwen3'"),
@@ -2658,7 +2673,7 @@ mod tests {
         let l = launch_commands(&s, None, None);
         assert_eq!(l.first, "codex -m 'gpt-6' -- 'do y'");
         assert!(
-            l.restart.ends_with(" codex-open 'n' -m 'gpt-6'"),
+            l.restart.ends_with(" codex-open 'ID' -m 'gpt-6'"),
             "{}",
             l.restart
         );
@@ -2666,7 +2681,9 @@ mod tests {
         let mut r = sess(Backend::Codex, "");
         r.origin = Origin::Resumed;
         r.external_id = Some("019a".into());
-        assert_eq!(launch_commands(&r, None, None).first, "codex resume '019a'");
+        let l = launch_commands(&r, None, None);
+        assert_eq!(l.first, "codex resume '019a' -C \"$(env pwd -P)\"");
+        assert_eq!(l.restart, l.first);
     }
 
     #[test]
