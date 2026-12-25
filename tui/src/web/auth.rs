@@ -11,3 +11,8 @@ pub fn refuse(_req: &Req) -> Option<Resp> {
 pub fn base_url() -> Option<String> {
     None
 }
+
+/// The Tailscale login this machine belongs to.
+pub fn owner() -> Option<String> {
+    None
+}

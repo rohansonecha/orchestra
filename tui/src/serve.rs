@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
-use crate::app::{pane_state, PaneState};
+use crate::app::{pane_prompt, pane_state, PaneState};
 use crate::classify::{self, IngestKind};
 use crate::db::Db;
 use crate::docs;
@@ -61,6 +61,7 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
+    web::actions::refresh_models();
     crate::watch::ensure();
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -298,18 +299,14 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
-/// The line on a card for `s`, which is stopped at a prompt.
-fn ask_text(role: Role, s: &Session) -> String {
-    format!(
-        "{} asks: {}",
-        role.as_str(),
-        crate::app::pane_prompt(&s.name)
-    )
+/// The line on a card for a session stopped at `prompt`.
+pub(crate) fn ask_text(role: Role, prompt: &str) -> String {
+    format!("{} asks: {prompt}", role.as_str())
 }
 
 /// A task card's status from its orchestrator's (`own`) and every session
 /// of the task: waiting if any asks, working if any works, else its own.
-fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
+pub(crate) fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
     if own == "waiting" || all.contains(&"waiting") {
         "waiting"
     } else if own == "working" || all.contains(&"working") {
@@ -330,7 +327,7 @@ fn phases_json(phases: &Phases) -> Vec<Value> {
 
 /// A task id from a URL: letters, digits and dashes only, so it can never
 /// name a path outside `~/.orchestra/tasks/`.
-fn valid_task_id(id: &str) -> bool {
+pub(crate) fn valid_task_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -362,7 +359,7 @@ fn read_doc(dir: &Path, spec: &docs::DocSpec) -> Option<(Option<docs::DocStatus>
 
 /// Every document of the task in `dir`, in `docs::DOCS` order, for the
 /// detail view's chips: `{key, label, exists, status}`.
-fn docs_list(dir: &Path, phases: &Phases) -> Vec<Value> {
+pub(crate) fn docs_list(dir: &Path, phases: &Phases) -> Vec<Value> {
     docs::DOCS
         .iter()
         .map(|spec| {
@@ -401,7 +398,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             if status == "waiting" {
                 asks.entry(m.task_id.as_str())
                     .or_default()
-                    .push(ask_text(m.role, s));
+                    .push(ask_text(m.role, &pane_prompt(&s.name)));
             }
         }
     }
@@ -471,7 +468,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             }
             let status = live_status(s, &live);
             let asks: Vec<String> = (status == "waiting")
-                .then(|| ask_text(Role::Orchestrator, s))
+                .then(|| ask_text(Role::Orchestrator, &pane_prompt(&s.name)))
                 .into_iter()
                 .collect();
             Some(json!({
@@ -513,7 +510,7 @@ fn pick_lead_project(
 }
 
 /// The message in a posted `{text, parts: [{text, pasted}]}`.
-fn posted_message(v: &Value) -> Message {
+pub(crate) fn posted_message(v: &Value) -> Message {
     let text = |v: &Value| {
         v.get("text")
             .and_then(Value::as_str)
@@ -532,7 +529,7 @@ fn posted_message(v: &Value) -> Message {
 }
 
 /// `message` with the uploaded images named in a posted `{images: [id]}`.
-fn with_images(dir: &Path, message: Message, v: &Value) -> Result<Message, String> {
+pub(crate) fn with_images(dir: &Path, message: Message, v: &Value) -> Result<Message, String> {
     let Some(images) = v.get("images") else {
         return Ok(message);
     };
@@ -592,8 +589,8 @@ fn api_lead(body: &[u8]) -> Response {
     }
 }
 
-/// `api_lead` once the message is checked. An orchestrator that exists gets
-/// it through the outbox; one that does not is started with it.
+/// `api_lead` once the message is checked: pick the project and tell its
+/// orchestrator.
 fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     let mut db = Db::open_default();
     let text = uploads::without_images(&message.plain());
@@ -607,14 +604,49 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     if text.is_empty() {
         note = "no text to classify".into();
     }
+    match tell_lead(&mut db, id, message, &project) {
+        Ok(told) => {
+            let mut answer = json!({
+                "ok": true,
+                "project": project,
+                "started": told.started,
+                "message": format!("{note} · {} the {project} orchestrator", told.what),
+            });
+            if let Some(id) = told.session_id {
+                answer["id"] = json!(id);
+            }
+            json_ok(answer)
+        }
+        Err((status, e)) => json_err(status, &e),
+    }
+}
+
+/// What `tell_lead` did.
+pub(crate) struct LeadTold {
+    /// None for a message sent again whose orchestrator is gone since.
+    pub session_id: Option<String>,
+    pub started: bool,
+    /// "sending to", "sent to" or "started".
+    what: &'static str,
+}
+
+/// Send `message` to `project`'s orchestrator. One that exists gets it
+/// through the outbox; one that does not is started with it. Safe to repeat
+/// with the same `id`. The error has an HTTP status.
+pub(crate) fn tell_lead(
+    db: &mut Db,
+    id: &str,
+    message: &Message,
+    project: &str,
+) -> Result<LeadTold, (u16, String)> {
     // Read before the row below: the first request stores its row, then its
     // orchestrator, so a repeat that finds the one also finds the other.
-    let orchestrator = lead::session(&db, &project);
+    let orchestrator = lead::session(db, project);
     let still_starting = || {
-        json_err(
+        Err((
             409,
-            &format!("The {project} orchestrator is still starting; press send again in a moment."),
-        )
+            format!("The {project} orchestrator is still starting; press send again in a moment."),
+        ))
     };
     // A row of no session: an earlier request with this id started it.
     if let Some(row) = db.outbox_row(id).filter(|r| r.session_id.is_empty()) {
@@ -624,16 +656,12 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
         }
     }
     if let Some(s) = orchestrator {
-        return match send_from_outbox(id, &s.id, message) {
-            Ok(()) => json_ok(json!({
-                "ok": true,
-                "id": s.id,
-                "project": project,
-                "started": false,
-                "message": format!("{note} · sending to the {project} orchestrator"),
-            })),
-            Err(e) => json_err(500, &e),
-        };
+        send_from_outbox(id, &s.id, message).map_err(|e| (500, e))?;
+        return Ok(LeadTold {
+            session_id: Some(s.id),
+            started: false,
+            what: "sending to",
+        });
     }
     // Starting one can outlast the page's 15 s: the row, of no session yet,
     // refuses the id when the page sends it again meanwhile.
@@ -648,15 +676,14 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
         if db.outbox_row(id).is_some_and(|r| r.session_id.is_empty()) {
             return still_starting();
         }
-        return json_ok(json!({
-            "ok": true,
-            "project": project,
-            "started": false,
-            "message": format!("{note} · sent to the {project} orchestrator"),
-        }));
+        return Ok(LeadTold {
+            session_id: None,
+            started: false,
+            what: "sent to",
+        });
     }
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
-    let sent = lead::ensure(&mut db, &project, &fallback, message);
+    let sent = lead::ensure(db, project, &fallback, message);
     let settled = match &sent {
         Ok(_) => db.outbox_delivered(id, session::unix_now()),
         // The page keeps the text and may send it again.
@@ -665,22 +692,17 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     if let Err(e) = settled {
         eprintln!("outbox {id}: {e}");
     }
-    match sent {
-        Ok((s, started)) => {
-            let what = if started { "started" } else { "sent to" };
-            json_ok(json!({
-                "ok": true,
-                "id": s.id,
-                "project": project,
-                "started": started,
-                "message": format!("{note} · {what} the {project} orchestrator"),
-            }))
-        }
-        Err(e) => json_err(
+    let (s, started) = sent.map_err(|e| {
+        (
             500,
-            &format!("Could not reach the {project} orchestrator: {e}"),
-        ),
-    }
+            format!("Could not reach the {project} orchestrator: {e}"),
+        )
+    })?;
+    Ok(LeadTold {
+        session_id: Some(s.id),
+        started,
+        what: if started { "started" } else { "sent to" },
+    })
 }
 
 /// The session's messages that did not reach its agent yet.
@@ -760,7 +782,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
 
 /// `GET api/docs/<task id>/<key>`: one of the task's own documents, read-only.
 /// Only `docs::DOCS` keys and known task ids; nothing else is read.
-fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
+pub(crate) fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
     let Some(spec) = docs::spec(key) else {
         return json_err(404, "unknown document");
     };
@@ -801,12 +823,12 @@ fn api_doc_in(
     }))
 }
 
-type Response = (u16, &'static str, Vec<u8>);
+pub(crate) type Response = (u16, &'static str, Vec<u8>);
 
 /// The page's id for a message (8 to 64 characters of `[A-Za-z0-9-]`), or a
 /// new one when it sent none. The page sends the same id again when it got
 /// no answer, so a message is never taken twice.
-fn message_id(v: &Value) -> Result<String, String> {
+pub(crate) fn message_id(v: &Value) -> Result<String, String> {
     let Some(id) = v.get("msg_id") else {
         return Ok(uuid::Uuid::new_v4().to_string());
     };
@@ -819,7 +841,11 @@ fn message_id(v: &Value) -> Result<String, String> {
 
 /// Put a phone message for `session_id` in the outbox and send it from a
 /// thread. An id the outbox knows is not sent again.
-fn send_from_outbox(id: &str, session_id: &str, message: &Message) -> Result<(), String> {
+pub(crate) fn send_from_outbox(
+    id: &str,
+    session_id: &str,
+    message: &Message,
+) -> Result<(), String> {
     // Not `open_default`: its in-memory fallback would lose the message.
     let added = Db::open(&crate::paths::db_file()).and_then(|db| {
         db.outbox_add(&OutRow::new(
@@ -843,7 +869,7 @@ fn deliver_on_thread(id: &str) {
 
 /// `POST /api/tasks/<session id>/reply {text, parts, images, msg_id}`: answers at once; the
 /// chat shows the message as sending until the agent has it.
-fn api_reply(session_id: &str, body: &[u8]) -> Response {
+pub(crate) fn api_reply(session_id: &str, body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
@@ -892,21 +918,26 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         return json_err(400, "invalid json");
     };
     let mut db = Db::open_default();
+    let word = v.get("phase").and_then(Value::as_str).unwrap_or("");
+    let task_id = db.task_for_session(id).map(|(t, _)| t.id);
+    match move_card(&mut db, task_id.as_deref(), word, "PWA") {
+        Ok(v) => json_ok(v),
+        Err((status, e)) => json_err(status, &e),
+    }
+}
+
+/// Move a task to the phase `word` names, as Rohan in `src`, and tell its
+/// orchestrator. Returns the answer, or an HTTP status and why not.
+pub(crate) fn move_card(
+    db: &mut Db,
+    task_id: Option<&str>,
+    word: &str,
+    src: &'static str,
+) -> Result<Value, (u16, String)> {
     let phases = db.phases();
-    let Some(to_phase) = v
-        .get("phase")
-        .and_then(Value::as_str)
-        .and_then(|w| phases.find(w))
-    else {
-        return json_err(400, "invalid phase");
-    };
-    let Some((t, _)) = db.task_for_session(id) else {
-        return json_err(404, "task not found");
-    };
-    let moved = match task::move_task(&mut db, &t.id, &to_phase.key, &Caller::Human("PWA")) {
-        Ok(m) => m,
-        Err(e) => return json_err(400, &e),
-    };
+    let to = phases.find(word).ok_or((400, "invalid phase".into()))?;
+    let id = task_id.ok_or((404, "task not found".into()))?;
+    let moved = task::move_task(db, id, &to.key, &Caller::Human(src)).map_err(|e| (400, e))?;
     for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
         outbox::notify_on_thread(n);
     }
@@ -914,7 +945,7 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     if let Some(n) = moved.note {
         message.push_str(&format!(" — {n}"));
     }
-    json_ok(json!({ "ok": true, "phase": moved.to, "message": message }))
+    Ok(json!({ "ok": true, "phase": moved.to, "message": message }))
 }
 
 fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {

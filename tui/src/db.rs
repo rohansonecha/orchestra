@@ -235,7 +235,30 @@ CREATE TABLE IF NOT EXISTS rohan_messages (
     used_for   TEXT NOT NULL DEFAULT '',
     outbox_id  TEXT NOT NULL DEFAULT ''
 );
+-- Requests of the web GUI to start a task, by the page's id for them, so one
+-- sent again starts nothing. session_id: the new task's orchestrator; empty
+-- while owner (session::this_process) still starts it.
+CREATE TABLE IF NOT EXISTS task_requests (
+    id         TEXT PRIMARY KEY,
+    owner      TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    at         INTEGER NOT NULL
+);
 ";
+
+/// Days a `task_requests` row is kept.
+const KEEP_REQUEST_DAYS: u64 = 7;
+
+/// What `Db::claim_task_request` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskRequest {
+    /// The caller starts the task, then calls `end_task_request`.
+    New,
+    /// Another request with this id starts it now.
+    Starting,
+    /// It was started; its orchestrator's session id.
+    Started(String),
+}
 
 /// A message Rohan sent to a task (`rohan_messages`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1330,6 +1353,66 @@ impl Db {
         move_session()?;
         tx.commit().map_err(db_err)?;
         Ok(moved)
+    }
+
+    /// Claim request `id` to start a task (see `task_requests`).
+    pub fn claim_task_request(&self, id: &str) -> rusqlite::Result<TaskRequest> {
+        let (me, now) = (session::this_process(), session::unix_now());
+        self.conn.execute(
+            "DELETE FROM task_requests WHERE at < ?1",
+            params![now.saturating_sub(KEEP_REQUEST_DAYS * 24 * 3600) as i64],
+        )?;
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO task_requests (id, owner, at) VALUES (?1, ?2, ?3)",
+            params![id, me, now as i64],
+        )?;
+        if added > 0 {
+            return Ok(TaskRequest::New);
+        }
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT owner, session_id FROM task_requests WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((owner, session_id)) = row else {
+            // It failed just now; the page may send it again.
+            return Ok(TaskRequest::Starting);
+        };
+        if !session_id.is_empty() {
+            return Ok(TaskRequest::Started(session_id));
+        }
+        let alive = owner
+            .split_once(' ')
+            .is_some_and(|(pid, start)| pid.parse().is_ok_and(|p| session::pid_alive(p, start)));
+        // The server that started it is gone: one caller takes over.
+        let taken = !alive
+            && self.conn.execute(
+                "UPDATE task_requests SET owner = ?3 WHERE id = ?1 AND owner = ?2 AND session_id = ''",
+                params![id, owner, me],
+            )? > 0;
+        Ok(if taken {
+            TaskRequest::New
+        } else {
+            TaskRequest::Starting
+        })
+    }
+
+    /// Record how a claimed request ended: the new session, or None when it
+    /// failed and may be sent again.
+    pub fn end_task_request(&self, id: &str, session_id: Option<&str>) -> rusqlite::Result<()> {
+        match session_id {
+            Some(s) => self.conn.execute(
+                "UPDATE task_requests SET session_id = ?2 WHERE id = ?1",
+                params![id, s],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM task_requests WHERE id = ?1", params![id])?,
+        };
+        Ok(())
     }
 
     /// Move a task to another project (creating the project if needed).
@@ -2563,6 +2646,25 @@ mod tests {
         let again = Db::open(&path).unwrap();
         assert_eq!(again.user_version().unwrap(), 4);
         assert!(again.phases().get("done").unwrap().hidden);
+    }
+
+    #[test]
+    fn a_task_request_starts_one_task() {
+        let db = Db::open_in_memory().unwrap();
+        let claim = || db.claim_task_request("m1").unwrap();
+        assert_eq!(claim(), TaskRequest::New);
+        assert_eq!(claim(), TaskRequest::Starting);
+        // It failed: the page may send it again.
+        db.end_task_request("m1", None).unwrap();
+        assert_eq!(claim(), TaskRequest::New);
+        // Its server died.
+        db.conn
+            .execute("UPDATE task_requests SET owner = '4294967295 1'", [])
+            .unwrap();
+        assert_eq!(claim(), TaskRequest::New);
+        assert_eq!(claim(), TaskRequest::Starting);
+        db.end_task_request("m1", Some("s1")).unwrap();
+        assert_eq!(claim(), TaskRequest::Started("s1".into()));
     }
 
     #[test]

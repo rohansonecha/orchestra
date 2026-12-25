@@ -218,11 +218,38 @@ fn row(db: &Db, id: &str) -> Result<Artifact, String> {
         .ok_or_else(|| HAS_ENDED.into())
 }
 
+/// End what task `task_id` published. The watcher finds it too, some seconds
+/// later; this is so that the GUI shows it at once.
+pub fn end_of_task(db: &Db, task_id: &str, why: &str) {
+    end_where(db, why, |a| a.task_id.as_deref() == Some(task_id));
+}
+
+/// End what a session in no task published; a task's artifacts outlive the
+/// worker that made them.
+pub fn end_of_session(db: &Db, session_id: &str, why: &str) {
+    end_where(db, why, |a| {
+        a.task_id.is_none() && a.session_id == session_id
+    });
+}
+
+fn end_where(db: &Db, why: &str, over: impl Fn(&Artifact) -> bool) {
+    for a in db.artifacts().unwrap_or_default() {
+        if !a.ended() && over(&a) {
+            if let Err(e) = end(db, &a.id, why) {
+                log(&format!("artifact {} not ended: {e}", a.id));
+            }
+        }
+    }
+}
+
 fn end(db: &Db, id: &str, why: &str) -> rusqlite::Result<()> {
     if db.artifact_end(id, unix_now())? {
         log(&format!("artifact {id} ended: {why}"));
     }
-    let _ = std::fs::remove_dir_all(dir(id));
+    // A unit test runs with the real HOME.
+    if !cfg!(test) {
+        let _ = std::fs::remove_dir_all(dir(id));
+    }
     Ok(())
 }
 
@@ -1408,6 +1435,38 @@ mod tests {
         assert_eq!(db.artifact("a").unwrap().unwrap().box_id, "");
         assert_eq!(open(&db, "a").unwrap_err(), HAS_ENDED);
         assert_eq!(open(&db, "b").unwrap_err(), HAS_ENDED);
+    }
+
+    #[test]
+    fn a_task_or_a_session_ends_only_its_own() {
+        let db = Db::open_in_memory().unwrap();
+        for (id, session, task) in [
+            ("a", "s1", Some("t1")),
+            ("b", "s2", Some("t2")),
+            ("c", "s1", None),
+        ] {
+            let mut a = artifact(id, LIVE);
+            a.session_id = session.into();
+            a.task_id = task.map(str::to_string);
+            db.artifact_add(&a).unwrap();
+        }
+        let left = || {
+            let mut ids: Vec<String> = db
+                .artifacts()
+                .unwrap()
+                .into_iter()
+                .filter(|a| !a.ended())
+                .map(|a| a.id)
+                .collect();
+            ids.sort();
+            ids.join("")
+        };
+        end_of_session(&db, "s2", "");
+        assert_eq!(left(), "abc", "a worker's artifacts stay with the task");
+        end_of_session(&db, "s1", "");
+        assert_eq!(left(), "ab");
+        end_of_task(&db, "t1", "");
+        assert_eq!(left(), "b");
     }
 
     #[test]

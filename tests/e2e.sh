@@ -14,7 +14,7 @@ export BIN
 export ORCH_E2E_RUN="$$"
 source "$DIR/lib/kill-env.sh"
 
-TESTS=(basic upgrade repo_and_prompt project_rename task_cli agent_env artifacts)
+TESTS=(basic upgrade repo_and_prompt project_rename task_cli agent_env web_api artifacts)
 parts="$(bash "$DIR/delivery.sh" --list)"
 [ -n "$parts" ] || { echo "delivery.sh lists no parts"; exit 1; }
 for part in $parts; do TESTS+=("delivery $part"); done
