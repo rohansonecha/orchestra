@@ -429,6 +429,7 @@ async function fetchBoard() {
   try {
     const r = await fetch('api/board');
     const d = await r.json();
+    if (!r.ok) { toast(d.error || 'The board could not be loaded'); return; }
     state.projects = d.projects || ['default'];
     if (state.project && !state.projects.includes(state.project)) state.project = null; // renamed or deleted
     state.tasks = d.tasks || [];
@@ -542,15 +543,49 @@ async function movePhase(id, phase) {
     body: JSON.stringify({ phase })
   });
   const d = await r.json();
+  if (!r.ok) { toast(d.error || `Not moved to ${phase}`); return false; }
   toast(d.message || `Moved to ${phase}`);
   // A move into a hidden column leaves the board on the current tab.
   if (visibleTabs().some(p => p.id === phase)) state.phase = phase;
   await fetchBoard();
   if (state.openId === id) await loadMessages(id, false);
+  return true;
+}
+
+// Move a task to another project; false, with the reason shown, when refused.
+async function moveProject(id, project) {
+  const r = await fetch(`api/tasks/${encodeURIComponent(id)}/project`, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ project })
+  });
+  const d = await r.json();
+  if (!r.ok) { toast(d.error || `Not moved to ${project}`); return false; }
+  toast(`Moved to ${project}`);
+  await fetchBoard();
+  return true;
+}
+
+async function createProject(name) {
+  const r = await fetch('api/projects', {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ name })
+  });
+  const d = await r.json();
+  if (!r.ok) { toast(d.error || `Project ${name} not created`); return; }
+  state.project = name;
+  toast(`Created project ${name}`);
+  await fetchBoard();
 }
 
 async function openTask(id) {
   state.openId = id;
+  // Nothing of the task opened before stays if this one does not load.
+  document.getElementById('detailTitle').textContent = '';
+  document.getElementById('detailModel').textContent = '';
+  document.getElementById('detailPhase').style.display = 'none';
+  document.getElementById('detailProject').style.display = 'none';
+  setHtml(document.getElementById('detailDocs'), '');
+  setHtml(document.getElementById('chatScroll'), '<div class="empty">Loading…</div>');
   document.getElementById('detail').classList.add('open');
   await loadMessages(id, true);
 }
@@ -576,8 +611,12 @@ function outboxHtml(rows) {
 
 async function loadMessages(id, scrollToBottom) {
   const r = await fetch(`api/tasks/${encodeURIComponent(id)}/messages`);
-  if (!r.ok) return;
   const d = await r.json();
+  if (!r.ok) {
+    // Asked again every few seconds: only a server error is worth repeating.
+    if (scrollToBottom || r.status >= 500) toast(d.error || 'The chat could not be loaded');
+    return;
+  }
   document.getElementById('detailTitle').textContent = d.title;
   document.getElementById('detailModel').textContent = d.model;
   // A project orchestrator has no phase or project to change.
@@ -587,26 +626,19 @@ async function loadMessages(id, scrollToBottom) {
   const phSel = document.getElementById('detailPhase');
   setHtml(phSel, PHASES.map(p => `<option value="${p.id}" ${p.id === d.phase ? 'selected' : ''}>${p.label}</option>`).join(''));
   phSel.value = d.phase; // setHtml may skip the write; undo a refused pick
-  phSel.onchange = () => movePhase(id, phSel.value);
+  phSel.onchange = async () => { if (!await movePhase(id, phSel.value)) phSel.value = d.phase; };
 
   const prSel = document.getElementById('detailProject');
   setHtml(prSel, state.projects.map(p => `<option value="${esc(p)}" ${p === d.project ? 'selected' : ''}>${esc(p)}</option>`).join(''));
   prSel.value = d.project;
-  prSel.onchange = async () => {
-    await fetch(`api/tasks/${encodeURIComponent(id)}/project`, {
-      method: 'POST', headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ project: prSel.value })
-    });
-    toast(`Moved to ${prSel.value}`);
-    fetchBoard();
-  };
+  prSel.onchange = async () => { if (!await moveProject(id, prSel.value)) prSel.value = d.project; };
 
   // One chip per written document; the one waiting for Rohan is highlighted.
   const chips = document.getElementById('detailDocs');
   const chipsHtml = (d.docs || []).filter(x => x.exists).map(x =>
     `<button type="button" class="doc-chip${x.status && x.status.waiting_for === 'rohan' ? ' rohan' : ''}" data-task="${esc(d.task_id)}" data-doc="${esc(x.key)}">📄 ${esc(x.label)}</button>`
   ).join('');
-  if (chips.dataset.src !== chipsHtml) { chips.innerHTML = chipsHtml; chips.dataset.src = chipsHtml; }
+  setHtml(chips, chipsHtml);
 
   const sc = document.getElementById('chatScroll');
   const nearBottom = scrollToBottom || (sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80);
@@ -691,14 +723,7 @@ document.addEventListener('click', e => {
 
 document.getElementById('newProjBtn').onclick = async () => {
   const name = prompt('New project name:');
-  if (!name || !name.trim()) return;
-  await fetch('api/projects', {
-    method: 'POST', headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({ name: name.trim() })
-  });
-  state.project = name.trim();
-  toast(`Created project ${name.trim()}`);
-  fetchBoard();
+  if (name && name.trim()) await createProject(name.trim());
 };
 
 function autoGrow(el) {
