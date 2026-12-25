@@ -65,6 +65,7 @@ PY
     locker=$!
     within 15 test -e "$HOME/locked" || { echo "could not lock the database"; exit 1; }
     : > "$FRAMES"
+    if worker_gone; then echo "$name: the worker was stopped before the lock"; exit 1; fi
     if [ "$name" = finished ]; then echo "> status: done; waiting_for: none; round: 1" > "$DOC"; fi
 
     if within 40 worker_gone; then ok "$name: the worker is stopped during the lock"; else bad "$name: the worker is stopped during the lock" "$(screen)"; fi
