@@ -301,7 +301,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .mp-none { padding: 24px 12px; color: var(--muted); text-align: center; }
 .popover .mp { width: 330px; max-width: 100%; }
 .modal .mp { margin: 0; }
-@media (max-width: 767px) { .sheet > .mp { padding: 0 10px; } .mp .menu-item { min-height: 46px; font-size: 16px; } .mp-list { max-height: 58dvh; } }
+@media (max-width: 767px) { .sheet .mp { padding: 0 10px; } .mp .menu-item { min-height: 46px; font-size: 16px; } .mp-list { max-height: 58dvh; } }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
