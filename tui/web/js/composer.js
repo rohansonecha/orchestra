@@ -50,13 +50,12 @@ const failures = new Map();
 
 /** The box. `onSend({text, parts, images, msg_id})` returns a promise: the
  *  draft goes when it resolves and stays when it throws (the error is shown).
- *  `tools` stands beside the image button; `onStop` shows a Stop button;
- *  `name` says whose message failed when another chat is open by then.
- *  Nothing of one `draftKey` is ever drawn into the box of another: each has
- *  its own elements. */
+ *  `onStop` shows a Stop button; `name` says whose message failed when another
+ *  chat is open by then. Nothing of one `draftKey` is ever drawn into the box
+ *  of another: each has its own elements. */
 export const ComposerBox = props => html`<${Box} key=${props.draftKey} ...${props} />`;
 
-function Box({ draftKey, placeholder, autofocus, sendLabel, disabled, tools, onSend, onSent, onStop, name, boxRef }) {
+function Box({ draftKey, placeholder, autofocus, disabled, onSend, onSent, onStop, name, boxRef }) {
   const d = useDraft(draftKey);
   const el = useRef(null);
   const picker = useRef(null);
@@ -140,12 +139,13 @@ function Box({ draftKey, placeholder, autofocus, sendLabel, disabled, tools, onS
     },
   };
   const empty = !d.text.trim() && !d.images.length;
-  // Pressing a button must not take the focus: the phone's keyboard would close.
-  const keep = e => { if (document.activeElement === el.current) e.preventDefault(); };
+  // Pressing a button must not take the focus: the phone's keyboard would
+  // close. The field itself needs the press, to place the caret.
+  const keep = e => { if (e.target !== el.current && document.activeElement === el.current) e.preventDefault(); };
   const stopOnly = onStop && empty && !d.sending;
 
   return html`<div class=${cx('cbox', over && 'over')} ...${dropTarget} onPointerDown=${e => {
-    if (e.target === e.currentTarget && !isTouch()) { e.preventDefault(); el.current.focus(); }
+    if (e.target.matches('.cbox, .cbox-row') && !isTouch()) { e.preventDefault(); el.current.focus(); }
   }}>
     ${d.images.length > 0 && html`<div class="cbox-images">${d.images.map(img => html`<div key=${img.key}
       class=${cx('thumb', img.failed ? 'failed' : !img.id && 'busy')} title=${img.failed ? 'Not uploaded; Send tries again' : ''}>
@@ -153,22 +153,21 @@ function Box({ draftKey, placeholder, autofocus, sendLabel, disabled, tools, onS
       ${!img.id && !img.failed && html`<${Spinner} />`}
       <button type="button" aria-label="Remove image" onPointerDown=${keep} onClick=${() => drafts.removeImages(draftKey, [img])}><${Icon} name="close" size=${13} /></button>
     </div>`)}</div>`}
-    <textarea ref=${el} rows="1" placeholder=${placeholder} aria-label=${placeholder || 'Message'}
-      enterkeyhint=${isTouch() ? 'enter' : 'send'} onInput=${onInput} onPaste=${onPaste} onDrop=${() => { pasting.current = true; setTimeout(() => { pasting.current = false; }, 0); }}
-      onKeyDown=${onKeyDown}></textarea>
     <div class="cbox-row" onPointerDown=${keep}>
       <${IconButton} icon="image" label="Add images" size=${20} onClick=${() => picker.current.click()} />
       <input ref=${picker} type="file" accept="image/*" multiple hidden onChange=${e => {
         add([...e.currentTarget.files]);
         e.currentTarget.value = ''; // the same photo can be picked again
       }} />
-      <div class="cbox-tools">${tools}</div>
+      <textarea ref=${el} rows="1" placeholder=${placeholder} aria-label=${placeholder || 'Message'}
+        enterkeyhint=${isTouch() ? 'enter' : 'send'} onInput=${onInput} onPaste=${onPaste} onDrop=${() => { pasting.current = true; setTimeout(() => { pasting.current = false; }, 0); }}
+        onKeyDown=${onKeyDown}></textarea>
       ${onStop && !stopOnly && html`<${IconButton} icon="stop" label="Stop the agent" class="cbox-stop" size=${20} onClick=${onStop} />`}
       ${stopOnly
         ? html`<button type="button" class="cbox-send stop" aria-label="Stop the agent" title="Stop the agent" onClick=${onStop}><${Icon} name="stop" size=${22} /></button>`
-        : html`<button type="button" class=${cx('cbox-send', sendLabel && 'wide')} aria-label=${sendLabel || 'Send'} title=${sendLabel || 'Send'}
+        : html`<button type="button" class="cbox-send" aria-label="Send" title="Send"
             disabled=${disabled || empty || d.sending} onClick=${submit}>
-            ${d.sending ? html`<${Spinner} size=${17} />` : sendLabel ? html`<span>${sendLabel}</span>` : html`<${Icon} name="send" size=${20} />`}</button>`}
+            ${d.sending ? html`<${Spinner} size=${17} />` : html`<${Icon} name="send" size=${20} />`}</button>`}
     </div>
   </div>`;
 }

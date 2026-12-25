@@ -354,7 +354,7 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
     <div class="dock"><div class="dock-in">
       ${data && state && html`<${Bars} data=${data} state=${state} docOpen=${docOpen} onReply=${() => field.current && field.current.focus()} />`}
       <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
-        placeholder=${chat.status === 'stopped' ? 'Stopped. A message starts it again…' : `Message${to}…`}
+        placeholder=${chat.status === 'stopped' ? 'Stopped. Write to restart…' : `Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}
         onSend=${async msg => {
           const r = await post(path('chats', id, 'messages'), msg);
