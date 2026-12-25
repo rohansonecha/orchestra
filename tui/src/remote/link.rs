@@ -7,7 +7,7 @@
 // time, and comes back as an event. Others ask it through link.sock: `wake`,
 // `save`, `sleep`, `status`.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -393,9 +393,51 @@ struct Link {
     doc_base: BTreeMap<String, u64>,
     doc_sent: HashMap<String, u64>,
     doc_seen: HashMap<String, (u64, u64)>,
-    /// The transcripts that came from the box, and their size together.
+    /// The transcripts that came from the box.
     logs: BTreeMap<String, u64>,
+    room: LogRoom,
+}
+
+/// How much of the transcripts is here, and which ones found no room.
+#[derive(Default)]
+struct LogRoom {
     logged: u64,
+    full: HashSet<String>,
+}
+
+/// What to do with a part of a transcript.
+#[derive(Debug, PartialEq, Eq)]
+enum LogPart {
+    /// Write it, without its first bytes: they are here.
+    Write(usize),
+    /// Something before it is missing.
+    Gap,
+    /// No room for it, nor for what follows in this transcript.
+    Full,
+}
+
+impl LogRoom {
+    /// `had`: the size of the transcript here.
+    fn take(&mut self, h: &FileHead, bytes: usize, had: u64) -> LogPart {
+        // One that starts anew may fit again.
+        if !h.reset && self.full.contains(&h.key) {
+            return LogPart::Full;
+        }
+        let len = if h.reset { 0 } else { had };
+        let new = h.offset.saturating_add(bytes as u64).saturating_sub(len);
+        let logged = self.logged.saturating_sub(had - len) + new;
+        // Before the gap: the box goes on after a part refused here.
+        if logged > MAX_LOG {
+            self.full.insert(h.key.clone());
+            return LogPart::Full;
+        }
+        if h.offset > len {
+            return LogPart::Gap;
+        }
+        self.full.remove(&h.key);
+        self.logged = logged;
+        LogPart::Write((len - h.offset) as usize)
+    }
 }
 
 pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
@@ -469,7 +511,7 @@ impl Link {
             db,
             doc_base: read_json(&dir.join("docs.json")),
             logs: read_json(&dir.join("logs.json")),
-            logged: 0,
+            room: LogRoom::default(),
             sess,
             spec,
             dir,
@@ -1031,7 +1073,7 @@ impl Link {
                 files.insert(key.clone(), m.len());
             }
         }
-        self.logged = files.values().sum();
+        self.room.logged = files.values().sum();
         let hello = LinkHello {
             version: proto::version(),
             run: self.spec.run.clone(),
@@ -1544,16 +1586,23 @@ impl Link {
             return Err("too many transcripts".into());
         }
         let had = meta.map_or(0, |m| m.len());
-        let len = if h.reset { 0 } else { had };
-        if h.offset > len {
-            self.lost_connection("a transcript has a gap");
-            return Err("a gap".into());
-        }
-        let new = bytes.get((len - h.offset) as usize..).unwrap_or_default();
-        let logged = self.logged.saturating_sub(had - len) + new.len() as u64;
-        if logged > MAX_LOG {
-            return Err("the transcripts are too long".into());
-        }
+        let first = self.room.full.is_empty();
+        let new = match self.room.take(h, bytes.len(), had) {
+            LogPart::Write(skip) => bytes.get(skip..).unwrap_or_default(),
+            LogPart::Gap => {
+                self.lost_connection("a transcript has a gap");
+                return Err("a gap".into());
+            }
+            LogPart::Full => {
+                if first {
+                    self.say(&format!(
+                        "[orchestra] The transcripts are over {} MiB; start a new session.",
+                        MAX_LOG >> 20
+                    ));
+                }
+                return Ok(());
+            }
+        };
         let parent = path.parent().ok_or("no directory")?;
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         // No link on the way to it.
@@ -1576,7 +1625,6 @@ impl Link {
             f.set_len(0).map_err(|e| e.to_string())?;
         }
         f.write_all(new).map_err(|e| e.to_string())?;
-        self.logged = logged;
         self.wrote = Instant::now();
         if self.logs.insert(h.key.clone(), 1).is_none() {
             write_json(&self.dir.join("logs.json"), &self.logs);
@@ -1819,6 +1867,46 @@ pub fn agent_vars() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transcript_without_room_is_left_out() {
+        let part = |key: &str, offset, reset| FileHead {
+            key: key.into(),
+            offset,
+            reset,
+            ..Default::default()
+        };
+        let mut room = LogRoom {
+            logged: MAX_LOG - 10,
+            ..Default::default()
+        };
+        let had = MAX_LOG - 10;
+        assert_eq!(
+            room.take(&part("a", had - 2, false), 7, had),
+            LogPart::Write(2)
+        );
+        assert_eq!(room.logged, MAX_LOG - 5);
+        assert_eq!(
+            room.take(&part("a", had + 5, false), 6, had + 5),
+            LogPart::Full
+        );
+        // The box goes on after it: no gap, which would end the connection.
+        assert_eq!(
+            room.take(&part("a", had + 11, false), 1, had + 5),
+            LogPart::Full
+        );
+        assert_eq!(room.logged, MAX_LOG - 5);
+        // Another one still has room, and its gaps count.
+        assert_eq!(room.take(&part("b", 0, false), 3, 0), LogPart::Write(0));
+        assert_eq!(room.take(&part("b", 4, false), 1, 3), LogPart::Gap);
+        // Started anew, it is short again.
+        assert_eq!(
+            room.take(&part("a", 0, true), 9, had + 5),
+            LogPart::Write(0)
+        );
+        assert_eq!(room.logged, 12);
+        assert_eq!(room.take(&part("a", 9, false), 1, 9), LogPart::Write(0));
+    }
 
     #[test]
     fn a_box_sleeps_only_when_its_agent_waits() {
