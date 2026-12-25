@@ -49,6 +49,10 @@ echo "--- gh and git credentials ---"
 bash "$SCRIPT_DIR/gh_credential.sh"
 echo ""
 
+echo "--- install.sh and the GitHub token ---"
+bash "$SCRIPT_DIR/install_token.sh"
+echo ""
+
 echo "--- Low-priority commands ---"
 bash "$SCRIPT_DIR/low_priority.sh"
 echo ""
