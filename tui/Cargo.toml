@@ -24,6 +24,9 @@ anyhow = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 unicode-width = "0.1"
 libc = "0.2"
+# The tunnel to a Sailbox (sailbox.rs, remote/).
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 [dev-dependencies]
 tempfile = "3"

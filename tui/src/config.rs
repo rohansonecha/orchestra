@@ -47,7 +47,53 @@ pub struct Config {
     /// The web GUI's address, when `tailscale serve` does not tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    /// Agents on Sailboxes (remote/).
+    #[serde(default)]
+    pub remote: RemoteConfig,
 }
+
+/// How agents on Sailboxes run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteConfig {
+    /// Limits of a new box, not what it costs.
+    pub vcpus: u32,
+    pub memory_gib: u32,
+    pub disk_gib: u32,
+    /// A box sleeps after its agent waited this long.
+    pub sleep_after_secs: u64,
+    /// New tasks of these projects run on Sailboxes unless --local.
+    pub projects: Vec<String>,
+    /// "repo": the box may use this machine's GitHub token for the session's
+    /// own repo. "none": it may not.
+    pub github: String,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            vcpus: 4,
+            memory_gib: 8,
+            disk_gib: 32,
+            sleep_after_secs: 60,
+            projects: Vec::new(),
+            github: "repo".into(),
+        }
+    }
+}
+
+impl RemoteConfig {
+    /// How long an agent waits before its box sleeps.
+    pub fn sleep_after(&self) -> std::time::Duration {
+        let test = std::env::var(TEST_SLEEP_ENV).ok();
+        let secs = test_suspend_secs(test.as_deref(), crate::tmux::test_mode())
+            .unwrap_or(self.sleep_after_secs.max(20));
+        std::time::Duration::from_secs(secs)
+    }
+}
+
+/// tests/remote.sh sets it: `sleep_after_secs` without its lower limit.
+const TEST_SLEEP_ENV: &str = "ORCHESTRA_TEST_SLEEP_SECS";
 
 impl Config {
     pub fn load() -> Self {
@@ -330,6 +376,17 @@ mod tests {
         assert_eq!(test_suspend_secs(Some("0"), true), None);
         assert_eq!(test_suspend_secs(Some("x"), true), None);
         assert_eq!(test_suspend_secs(None, true), None);
+    }
+
+    #[test]
+    fn remote_defaults() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert_eq!(c.remote, RemoteConfig::default());
+        let c: Config =
+            serde_json::from_str(r#"{"remote":{"sleep_after_secs":5,"projects":["a"]}}"#).unwrap();
+        assert_eq!((c.remote.vcpus, c.remote.github.as_str()), (4, "repo"));
+        assert_eq!(c.remote.sleep_after().as_secs(), 20);
+        assert_eq!(c.remote.projects, ["a"]);
     }
 
     #[test]

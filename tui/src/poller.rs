@@ -75,6 +75,8 @@ pub struct SessionScan {
     pub claude_id: Option<String>,
     /// The panel session only: the last finished turn read from its pane.
     pub pane_reply: Option<(String, String)>,
+    /// A session on a Sailbox: its box's state and cost (`remote::label`).
+    pub remote: Option<String>,
 }
 
 pub struct ActivityScan {
@@ -294,6 +296,12 @@ pub fn activity(
     } else {
         Vec::new()
     };
+    let boxes = req
+        .sessions
+        .iter()
+        .any(|s| s.session.as_ref().is_some_and(|c| c.remote))
+        .then(crate::db::Db::open_default)
+        .and_then(Result::ok);
     for mut s in req.sessions {
         let is_live = live.contains_key(&s.name);
         // Claude Code may have moved the session to a new id: find its
@@ -386,6 +394,10 @@ pub fn activity(
             codex_id,
             claude_id,
             pane_reply,
+            remote: boxes
+                .as_ref()
+                .zip(s.session.as_ref())
+                .and_then(|(db, c)| crate::remote::label(db, c)),
         });
     }
     let summaries_out = req

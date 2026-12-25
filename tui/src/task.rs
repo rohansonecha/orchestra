@@ -368,7 +368,12 @@ pub fn move_task_said(
         // Reopened: clean it again when it next reaches Done, and wake the
         // orchestrator the cleanup stopped so the notice reaches it.
         let _ = db.clear_cleanup(task_id);
-        if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
+        // None: the cleanup is at work on it.
+        let free = |o: &Session| commands::try_delivery_lock(&o.name);
+        let lock = orch.as_ref().filter(|o| o.remote).map(free);
+        if matches!(lock, Some(None)) {
+            note = Some("the orchestrator is stopped and its worktree is being removed; start a new session to continue".to_string());
+        } else if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
             if !Path::new(&o.worktree_path).is_dir() {
                 note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());
             } else if let Err(e) = session::resume(o) {
@@ -842,6 +847,8 @@ pub struct WorkerStart<'a> {
     pub same_card: bool,
     /// Allow a new worker's directory to be outside a git repo.
     pub no_repo: bool,
+    /// Run a new worker on a Sailbox; None: where its orchestrator runs.
+    pub remote: Option<bool>,
 }
 
 /// Give a worker the brief. Unless `parallel`, the agent `worker_for` picks
@@ -880,7 +887,7 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
             let message =
                 Message::pasted(&worker_message(role, &brief, s.owned_worktree().is_some()));
             if commands::agent_alive(&s.name) {
-                commands::send_to_session(&s.name, &message)?;
+                commands::send_or_resume(&mut s, &message)?;
                 return Ok(Started::Sent(s));
             }
             match commands::resume_ready(&mut s) {
@@ -894,7 +901,7 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                         .task_for_session(&s.id)
                         .filter(|(t, _)| t.id != task_id)
                         .map(|_| start_point(Some(&s), &orch));
-                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_ref())
+                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_ref(), s.remote)
                         .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
                     return Ok(Started::Replaced {
                         new,
@@ -905,9 +912,14 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
             }
         }
     }
-    let apart = w.parallel && !w.same_card && pick_worker(db, task_id, role).is_some();
+    let remote = w.remote.unwrap_or(orch.remote && !w.no_repo);
+    if remote && w.no_repo {
+        return Err("a remote agent needs a git repository: drop --no-repo".into());
+    }
+    // A box has the documents of its own task only, and the brief is this one's.
+    let apart = w.parallel && !w.same_card && !remote && pick_worker(db, task_id, role).is_some();
     let from = apart.then(|| start_point(None, &orch));
-    new_worker(db, task_id, w, &brief, &orch, from.as_ref()).map(Started::New)
+    new_worker(db, task_id, w, &brief, &orch, from.as_ref(), remote).map(Started::New)
 }
 
 /// `brief`, a watched document of the task whose directory is `dir`, was
@@ -1015,6 +1027,7 @@ fn new_worker(
     brief: &Path,
     orch: &Session,
     from: Option<&promote::Start>,
+    remote: bool,
 ) -> Result<Fresh, String> {
     let role = w.role;
     let dir = worker_dir(orch, w.no_repo)?;
@@ -1025,6 +1038,12 @@ fn new_worker(
         phases.for_worker(role).and_then(|p| p.model.as_ref()),
         &Config::load(),
     );
+    if let Some(e) = remote
+        .then(|| crate::remote::setup::refusal_for(target.backend))
+        .flatten()
+    {
+        return Err(e);
+    }
     let title = orch.display_title();
     let name = session::generate_name(&format!("{} {title}", role.as_str()));
     let prompt = worker_prompt(role, &title, task_id, brief);
@@ -1041,9 +1060,13 @@ fn new_worker(
             card: Some(card),
         });
     }
+    sess.remote = remote;
+    // Its base, for the box's copy of the repo.
+    sess.base_ref = orch.base_ref.clone().filter(|_| remote);
     db.add_member(task_id, &sess.id, role)
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if let Err(e) = session::spawn(&sess) {
+        let _ = db.remote_want_end(&sess.id);
         let _ = db.forget_member(&sess.id);
         // Written by `session::spawn` before it starts tmux.
         let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", sess.id)));
@@ -1234,10 +1257,11 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                 .label();
                 let state = session_state(&s, &procs);
                 out.push_str(&format!(
-                    "  {:<14}{}  {}  {target}\n",
+                    "  {:<14}{}  {}  {target}{}\n",
                     role.as_str(),
                     s.name,
-                    state
+                    state,
+                    crate::remote::status_words(db, &s)
                 ));
                 if state == "waiting" {
                     out.push_str(&format!(
@@ -1383,12 +1407,13 @@ Drive the Kanban task this session belongs to (or --task).
                                       none = each phase's model
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
-  worker start --role <implementer|tester|reviewer> --brief <file> [--title <text>] [--model <target>] [--parallel [--same-card]] [--no-repo]
+  worker start --role <implementer|tester|reviewer> --brief <file> [--title <text>] [--model <target>] [--parallel [--same-card]] [--no-repo] [--remote | --local]
     hand the brief to the worker that has it, else to the role's agent (message it, or resume it if stopped);
     --parallel starts another one; when the role has a worker already, the new one is a sub-task with its own
-    card, worktree and branch (--same-card: a worker on this task's card, in its folder);
+    card, worktree and branch (--same-card, or on a Sailbox: a worker on this task's card, in its folder);
     --title names a new worker on the board (default: the brief's name);
-    --no-repo allows a worker outside a git repo
+    --no-repo allows a worker outside a git repo;
+    --remote runs it on its own Sailbox, --local here (default: where the orchestrator runs)
   worker promote <session> [--title <text>] [--worktree <dir>]
     turn a worker into a sub-task with its own card, worktree and branch; its conversation goes on;
     --worktree takes over a worktree the worker made itself
@@ -1446,6 +1471,8 @@ pub enum Cmd {
         parallel: bool,
         same_card: bool,
         no_repo: bool,
+        /// On a Sailbox or not; None: as the default says.
+        remote: Option<bool>,
     },
     /// Turn a worker into a sub-task (promote.rs).
     WorkerPromote {
@@ -1473,6 +1500,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
     let mut parallel = false;
     let mut same_card = false;
     let mut no_repo = false;
+    let mut remote = None;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let flag: &'static str = match arg.as_str() {
@@ -1487,6 +1515,10 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             }
             "--no-repo" => {
                 no_repo = true;
+                continue;
+            }
+            "--remote" | "--local" => {
+                remote = Some(arg == "--remote");
                 continue;
             }
             "--task" => "--task",
@@ -1599,6 +1631,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 parallel,
                 same_card,
                 no_repo,
+                remote,
             }
         }
         ["worker", "promote", s] => Cmd::WorkerPromote {
@@ -1881,6 +1914,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             parallel,
             same_card,
             no_repo,
+            remote,
         } => {
             may_drive(&who, &task.id)?;
             let model = model.as_deref().map(switch::resolve_target).transpose()?;
@@ -1909,6 +1943,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     parallel,
                     same_card,
                     no_repo,
+                    remote,
                 },
             )?;
             let brief = std::fs::canonicalize(&brief).unwrap_or(brief);
@@ -1931,11 +1966,15 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     }
                     .label();
                     println!(
-                        "Started {} {} on {target} with brief {}.",
+                        "Started {} {} on {target} with brief {}{}.",
                         role.as_str(),
                         s.name,
-                        brief.display()
+                        brief.display(),
+                        crate::remote::on_a_box(s)
                     );
+                    if s.remote && parallel && !same_card {
+                        println!("It is on this task's card: a worker on a Sailbox gets none of its own.");
+                    }
                     if let Some(card) = &f.card {
                         println!("It has its own card: {}", card_line(&db, &card.task, s));
                         if card.uncommitted > 0 {
@@ -2928,6 +2967,7 @@ mod tests {
             PromptRole::Lead("p".into()),
             &[],
             &seed,
+            false,
         ));
         assert!(lead.contains(
             "Helpers are tasks (`orchestra spawn`), never the agent program's own subagents"
@@ -2966,6 +3006,7 @@ mod tests {
             parallel: false,
             same_card: false,
             no_repo: false,
+            remote: None,
         }
     }
 

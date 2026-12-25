@@ -332,6 +332,13 @@ function toast(msg) {
   toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
 }
 
+// The Sailbox a session runs on, e.g. "☁ asleep · $0.12".
+// box-label:start
+function boxLabel(r) {
+  const state = r.state === 'sleeping' ? 'asleep' : r.state;
+  return `☁ ${state}` + (r.cost_usd == null ? '' : ` · $${r.cost_usd.toFixed(2)}`);
+}
+// box-label:end
 function esc(s) {
   return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 }
@@ -524,7 +531,7 @@ function renderBoard() {
       ${(c.asks || []).map(a => `<div class="card-asks">⚠ ${esc(a)}</div>`).join('')}
       ${(c.errors || []).map(e => `<div class="card-errors">⚠ ${esc(e)}</div>`).join('')}
       <div class="card-meta">
-        <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${esc(c.age)}</span>
+        <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${c.remote ? esc(boxLabel(c.remote)) + ' · ' : ''}${esc(c.age)}</span>
         <span class="card-actions">
           ${idx > 0 ? `<button class="mini-btn mv" data-id="${esc(c.id)}" data-to="${PHASES[idx-1].id}">←</button>` : ''}
           ${idx < PHASES.length - 1 ? `<button class="mini-btn mv" data-id="${esc(c.id)}" data-to="${PHASES[idx+1].id}">→</button>` : ''}
@@ -623,7 +630,7 @@ async function loadMessages(id, scrollToBottom) {
     return;
   }
   document.getElementById('detailTitle').textContent = d.title;
-  document.getElementById('detailModel').textContent = d.model;
+  document.getElementById('detailModel').textContent = d.model + (d.remote ? ' · ' + boxLabel(d.remote) : '');
   // A project orchestrator has no phase or project to change.
   document.getElementById('detailPhase').style.display = d.lead ? 'none' : '';
   document.getElementById('detailProject').style.display = d.lead ? 'none' : '';

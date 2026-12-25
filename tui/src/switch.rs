@@ -523,6 +523,12 @@ pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
 /// Switch `sess` (state only — the caller restarts its tmux session).
 /// Returns a one-line summary for the status bar.
 pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
+    let refused = sess
+        .remote
+        .then(|| crate::remote::setup::refusal_for(target.backend));
+    if let Some(e) = refused.flatten() {
+        return Err(e);
+    }
     let from = Target {
         backend: sess.backend,
         model: sess.model.clone(),

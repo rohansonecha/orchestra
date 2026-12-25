@@ -769,6 +769,20 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_row_shows_its_box() {
+        let mut r = row("fix-the-bug", Status::Ready);
+        r.meta = "☁ asleep · $0.12 · cc:opus".into();
+        let l = row_line(&r, 100, false);
+        let s: String = l.spans.iter().map(|s| s.content.to_string()).collect();
+        assert_eq!(width(&s), 100, "{s:?}");
+        assert!(s.contains("Ready"), "{s:?}");
+        assert!(
+            s.trim_end().ends_with("☁ asleep · $0.12 · cc:opus    3m"),
+            "{s:?}"
+        );
+    }
+
+    #[test]
     fn long_summary_is_truncated_not_wrapped() {
         let mut r = row("n", Status::Ready);
         r.summary = "x".repeat(500);

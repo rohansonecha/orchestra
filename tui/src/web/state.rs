@@ -300,9 +300,10 @@ fn last_activity(s: &Session) -> u64 {
 }
 
 /// What the agent of a session costs on its Sailbox and how it is, for
-/// sessions that run on one. Filled in by the task that adds remote sessions.
-fn remote(_s: &Session) -> Value {
-    Value::Null
+/// sessions that run on one; null for the others.
+fn remote(s: &Session, board: &BoardRead) -> Value {
+    let boxes = board.boxes.get(&s.id).map_or(&[][..], Vec::as_slice);
+    crate::remote::json_of(s, boxes)
 }
 
 /// The approval point Rohan answers when the task's current document waits
@@ -485,7 +486,7 @@ impl Facts {
             "switch_error": switch.and_then(|w| w.error.as_ref()),
             "last_activity": seen.map_or(s.created_at, |s| s.last_activity),
             "cwd": s.worktree_path,
-            "remote": remote(s),
+            "remote": remote(s, &self.board),
         })
     }
 }
@@ -601,6 +602,32 @@ mod tests {
         let (provider, id) = (("ORCHESTRA_PROVIDER", "xai"), ("ORCHESTRA_MODEL", "g"));
         assert_eq!(model(&[provider, id]).unwrap(), "xai/g");
         assert_eq!(model(&[provider]), None);
+    }
+
+    #[test]
+    fn a_chat_on_a_sailbox_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = Db::open_in_memory().unwrap();
+        let (here, mut there) = (named("here"), named("there"));
+        there.remote = true;
+        let external_id = format!("i:{}:1", there.id);
+        let row = crate::remote::RemoteBox {
+            external_id: external_id.clone(),
+            session_id: there.id.clone(),
+            state: "starting".into(),
+            ..Default::default()
+        };
+        db.remote_add(&row).unwrap();
+        db.remote_set_box(&external_id, "sb_1", "").unwrap();
+        db.remote_set_state(&external_id, "sleeping", "").unwrap();
+        db.remote_set_cost(&external_id, 120_000_000, 1).unwrap();
+        let f = facts(&db, vec![here, there], tmp.path());
+        let chats = f.json()["chats"].clone();
+        assert_eq!(chats[0]["remote"], Value::Null);
+        assert_eq!(
+            chats[1]["remote"],
+            json!({"box": "sb_1", "state": "sleeping", "cost_usd": 0.12})
+        );
     }
 
     #[test]

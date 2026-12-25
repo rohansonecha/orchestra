@@ -99,6 +99,14 @@ pub fn attach(message: &Message, files: &[PathBuf]) -> Message {
     Message::from_parts(parts.chain([(lines, false)]))
 }
 
+/// The files that the lines `attach` adds to `text` name.
+pub fn attached(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .filter_map(|l| l.trim().strip_prefix(LINE_START)?.strip_suffix(']'))
+        .map(PathBuf::from)
+        .collect()
+}
+
 /// `text` without the lines `attach` adds.
 pub fn without_images(text: &str) -> String {
     let mut out = String::new();
