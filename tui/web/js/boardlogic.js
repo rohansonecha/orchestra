@@ -1,4 +1,5 @@
-// boardlogic.js — What the board shows, worked out from GET /state. Pure.
+// boardlogic.js — What the board and the sidebar show, worked out from GET /state. Pure.
+import { isDone } from './store.js';
 
 export const LEADS = 'orchestrate';
 
@@ -63,6 +64,43 @@ export function cardFacts(state, task) {
     artifacts: (state.artifacts || []).filter(a => a.task_id === task.id),
     boxes: [first, ...rest].filter(c => c && c.remote),
   };
+}
+
+/** A project's tasks as rows: [{task, depth}], sub-tasks under their parent,
+ *  the latest first; and its finished tasks. */
+export function taskRows(state, project) {
+  const mine = state.tasks.filter(t => t.project === project);
+  const open = mine.filter(t => !isDone(state, t));
+  const ids = new Set(open.map(t => t.id));
+  // Created, not updated: rows must not jump around while agents work.
+  const latest = (a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1);
+  const rows = [];
+  const add = (list, depth) => list.sort(latest).forEach(task => {
+    rows.push({ task, depth });
+    add(open.filter(t => t.parent_id === task.id), Math.min(depth + 1, 3));
+  });
+  add(open.filter(t => !ids.has(t.parent_id)), 0);
+  return { rows, done: mine.filter(t => !open.includes(t)).sort((a, b) => b.updated_at - a.updated_at) };
+}
+
+/** The rows of `taskRows` that show while the chat `chatId` is open (null:
+ *  none): [{task, depth, open, waits}]. A sub-task shows only while its parent
+ *  is open: the task of that chat, and the tasks above it. `waits`: how many
+ *  of the row's task and the sub-tasks hidden under it are in `needs`, the ids
+ *  of the tasks that wait for Rohan. */
+export function shownRows(state, rows, chatId, needs) {
+  const byId = new Map(state.tasks.map(t => [t.id, t]));
+  const open = new Set();
+  let task = state.tasks.find(t => t.chats.includes(chatId));
+  for (; task && !open.has(task.id); task = byId.get(task.parent_id)) open.add(task.id);
+  const listed = new Set(rows.map(r => r.task.id));
+  const out = [];
+  for (const { task: t, depth } of rows) {
+    const waits = needs.has(t.id) ? 1 : 0;
+    if (!listed.has(t.parent_id) || open.has(t.parent_id)) out.push({ task: t, depth, open: open.has(t.id), waits });
+    else out[out.length - 1].waits += waits; // hidden rows come right after the one that hides them
+  }
+  return out;
 }
 
 const BOX = {
