@@ -18,6 +18,8 @@ const LIMIT: Duration = Duration::from_secs(600);
 /// How long the answer to a call is kept.
 const KEPT: Duration = Duration::from_secs(3600);
 const MAX_NOTICE: usize = 2000;
+/// Characters in one argument of any other call.
+const MAX_ARG: usize = 100_000;
 /// Output that fits in a frame with its JSON escapes.
 const MAX_OUTPUT: usize = MAX_FRAME / 8;
 
@@ -31,18 +33,24 @@ pub fn check(
     is_local: &dyn Fn(Role, &Path) -> bool,
 ) -> Result<Vec<String>, String> {
     // Its texts are shown here.
-    let too_long = args.iter().any(|a| a.chars().count() > MAX_NOTICE);
-    let args: Vec<String> = args.iter().map(|a| super::plain(a)).collect();
+    let longest = args.iter().map(|a| a.chars().count()).max().unwrap_or(0);
+    let args: Vec<String> = args
+        .iter()
+        .map(|a| super::without_controls(a).collect())
+        .collect();
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let shown: Vec<&str> = words.iter().take(2).copied().collect();
+    let shown: Vec<String> = words.iter().take(2).map(|w| super::plain(w)).collect();
     let refused = || {
         format!(
             "not available from a Sailbox: {}. Ask the task's orchestrator or Rohan.",
             shown.join(" ")
         )
     };
-    if words.first() == Some(&"project") && too_long {
+    if words.first() == Some(&"project") && longest > MAX_NOTICE {
         return Err(format!("a notice has at most {MAX_NOTICE} characters"));
+    }
+    if longest > MAX_ARG {
+        return Err(format!("an argument has at most {MAX_ARG} characters"));
     }
     match words.as_slice() {
         ["phase", "list"] | ["version" | "--version" | "-V" | "help" | "--help" | "-h"] => Ok(args),
@@ -373,6 +381,9 @@ mod tests {
         ] {
             assert_eq!(run(line).unwrap(), split(&want), "{line}");
         }
+        let whole = format!("task|approve|plan|--said|{}", "é".repeat(MAX_ARG));
+        assert_eq!(run(&whole).unwrap(), split(&format!("{whole}|{own}")));
+        let longer = format!("{whole}é");
         let long = format!("project|notify|{}", "a".repeat(2001));
         for (line, why) in [
             ("task|status|--task|other", "own task"),
@@ -423,6 +434,7 @@ mod tests {
             ("prod-access|x", "not available"),
             ("upgrade", "not available"),
             (&long, "at most 2000"),
+            (&longer, "at most 100000"),
         ] {
             let e = run(line).unwrap_err();
             assert!(e.contains(why), "{line}: {e}");

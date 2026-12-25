@@ -663,10 +663,12 @@ pub fn clock(at: u64) -> String {
 /// Text from a box, or from Sail, for a terminal or a file here: without
 /// control characters, which a terminal would obey, and not too long.
 pub fn plain(text: &str) -> String {
+    without_controls(text).take(2000).collect()
+}
+
+fn without_controls(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-        .take(2000)
-        .collect()
 }
 
 /// Append a line to ~/.orchestra/logs/remote.log; errors are ignored.
