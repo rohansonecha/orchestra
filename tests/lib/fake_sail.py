@@ -10,6 +10,7 @@ What only tests ask for is under /_test/.
 """
 
 import base64
+import faulthandler
 import hashlib
 import json
 import os
@@ -31,6 +32,7 @@ KEY = os.environ["FAKE_SAIL_KEY"]
 LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
 CALLS = []  # method and path of every request but the tests' own
+STOPPING = False
 REFUSE = {"create": 0, "file": 0, "policy": 0}  # how many of the next ones fail
 
 
@@ -225,6 +227,8 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "sailboxes"):
                 b = body()
                 with LOCK:
+                    if STOPPING:
+                        return self.fail(400, "no more boxes")
                     for x in BOXES.values():
                         if x.body.get("external_id") == b["external_id"] and x.status in ("running", "sleeping"):
                             return self.answer(200, x.json())
@@ -438,17 +442,23 @@ class Tunnel:
 
 
 def stop(*_):
-    for b in BOXES.values():
-        if b.status in ("running", "sleeping"):
-            b.end()
-    if SUDO:
-        subprocess.run([*SUDO, "rm", "-rf", "--one-file-system", STATE])
-    os._exit(0)
+    global STOPPING
+    try:
+        with LOCK:
+            STOPPING = True  # a link asks for a new box when its own ends
+            for b in BOXES.values():
+                if b.status in ("running", "sleeping"):
+                    b.end()
+        if SUDO:
+            subprocess.run([*SUDO, "rm", "-rf", "--one-file-system", STATE])
+    finally:
+        os._exit(0)
 
 
 os.makedirs(STATE, exist_ok=True)
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
+faulthandler.register(signal.SIGUSR1, all_threads=True)  # says where it is
 signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=stop).start())
 print(server.server_address[1], flush=True)
 server.serve_forever()

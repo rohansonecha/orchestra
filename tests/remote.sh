@@ -17,7 +17,7 @@ if [ $# -ne 1 ]; then
     # Each part has its own HOME, tmux server and Sail.
     out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
     [ $# -gt 0 ] || set -- $PARTS
-    for p in "$@"; do BIN="$BIN" bash "$0" "$p" > "$out/$p" 2>&1 & echo $! > "$out/$p.pid"; done
+    for p in "$@"; do BIN="$BIN" timeout -k 60 180 bash "$0" "$p" > "$out/$p" 2>&1 & echo $! > "$out/$p.pid"; done
     bad=0
     for p in "$@"; do wait "$(cat "$out/$p.pid")" || bad=1; cat "$out/$p"; done
     exit $bad
@@ -29,12 +29,25 @@ unset CLAUDE_CODE_SESSION_ID SUBQ_API_KEY SAIL_API_KEY SAILBOX_ID GH_TOKEN GITHU
 SAIL_PID=""
 cleanup() {
     # Its boxes first: they hold mounts under HOME.
-    if [ -n "$SAIL_PID" ]; then kill "$SAIL_PID" 2>/dev/null || true; wait "$SAIL_PID" 2>/dev/null || true; fi
+    if [ -n "$SAIL_PID" ]; then
+        kill "$SAIL_PID" 2>/dev/null || true
+        until_true 30 sh -c "! kill -0 $SAIL_PID 2>/dev/null" || { echo "the fake Sail does not stop"; kill -9 "$SAIL_PID" || true; }
+        wait "$SAIL_PID" 2>/dev/null || true
+    fi
     orch_test_cleanup
     rm -rf "$BOXES"
 }
+stuck() { # the time of `timeout` is up: say where it was
+    local i; echo "  FAIL: this part took too long; it was at"
+    for i in 0 1 2 3 4 5; do caller $i || break; done
+    ps -eo pid,ppid,etimes,stat,args | grep -F -e "$HOME" -e "$ORCHESTRA_TMUX_SOCKET" | grep -v "grep -F" | cut -c1-200
+    [ -z "$SAIL_PID" ] || { kill -USR1 "$SAIL_PID" && sleep 1; tail -n 60 "$HOME/sail.err"; }
+    tail -n 20 "$HOME/.orchestra/logs/remote.log"
+    exit 1
+}
 BOXES="$(mktemp -d)"
 trap cleanup EXIT
+trap stuck TERM
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 
 # --- the main machine ---
@@ -337,7 +350,8 @@ test_aside() {
     send "run: git add -A && git commit -qm mine && git merge -q -X ours refs/orchestra/in/wip 2>&1; git status --short; cat both.txt; echo merged"
     ok "it merges them" answers "theirs\\nmerged" 30
     ok "and the worktree here gets the result" until_true 25 grep -q theirs "$WT/both.txt"
-    ok "nothing is left aside" sh -c "! '$BIN' remote list | grep -q 'not in the worktree'"
+    # The files come a moment before the branch moves to their commit.
+    ok "nothing is left aside" until_true 10 sh -c "! '$BIN' remote list | grep -q 'not in the worktree'"
 }
 
 test_branch() {
