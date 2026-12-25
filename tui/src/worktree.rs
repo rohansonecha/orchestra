@@ -45,6 +45,20 @@ pub fn enclosing(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 
 /// The error is one short line: it is shown in the TUI's footer.
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+    run_git(Command::new("git").current_dir(dir), args)
+}
+
+/// `run` in a worktree, never in the repo around it: a worktree lies inside
+/// the main checkout, which git would use when the worktree's `.git` is gone.
+fn run_inside(worktree: &Path, args: &[&str]) -> Result<String, String> {
+    let mut git = Command::new("git");
+    if let Some(parent) = worktree.parent() {
+        git.env("GIT_CEILING_DIRECTORIES", parent);
+    }
+    run_git(git.current_dir(worktree), args)
+}
+
+fn run_git(git: &mut Command, args: &[&str]) -> Result<String, String> {
     // The subcommand, without `-c` settings before it, or its options and
     // what follows them, such as a long path.
     let name = || {
@@ -53,9 +67,8 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
         let words = words.take_while(|a| !a.starts_with('-'));
         words.copied().collect::<Vec<_>>().join(" ")
     };
-    let out = Command::new("git")
+    let out = git
         .args(args)
-        .current_dir(dir)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("git {}: {e}", name()))?;
@@ -438,7 +451,7 @@ pub fn delete_branch(repo_root: &Path, branch: &str) -> Result<(), String> {
 /// The branch checked out in the worktree; `None` on a detached HEAD or
 /// any git failure.
 pub fn current_branch(worktree: &Path) -> Option<String> {
-    run(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+    run_inside(worktree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -448,17 +461,17 @@ pub fn current_branch(worktree: &Path) -> Option<String> {
 /// keeping uncommitted changes, so a later commit lands on that branch.
 /// Fails when `branch` already exists.
 pub fn save_detached(worktree: &Path, branch: &str) -> Result<(), String> {
-    run(worktree, &["switch", "--quiet", "-c", branch]).map(|_| ())
+    run_inside(worktree, &["switch", "--quiet", "-c", branch]).map(|_| ())
 }
 
 /// Commit every change in the worktree, untracked files included. Uses the
 /// configured identity; falls back to an orchestra one when none is set.
 pub fn commit_wip(worktree: &Path, task_short: &str) -> Result<(), String> {
-    run(worktree, &["add", "-A"])?;
+    run_inside(worktree, &["add", "-A"])?;
     let msg = format!("orchestra: WIP saved when task {task_short} moved to Done");
     // A WIP save must not fail on a signing setup with no agent reachable.
     let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
-    if run(worktree, &["config", "user.email"]).is_err() {
+    if run_inside(worktree, &["config", "user.email"]).is_err() {
         args.extend([
             "-c",
             "user.name=orchestra",
@@ -467,7 +480,7 @@ pub fn commit_wip(worktree: &Path, task_short: &str) -> Result<(), String> {
         ]);
     }
     args.extend(["commit", "--quiet", "--no-verify", "-m", &msg]);
-    run(worktree, &args).map(|_| ())
+    run_inside(worktree, &args).map(|_| ())
 }
 
 /// Delete cargo target dirs (any directory holding a `CACHEDIR.TAG`) up to
@@ -525,7 +538,7 @@ pub fn is_clean(worktree: &Path) -> bool {
     if !worktree.exists() {
         return true;
     }
-    run(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
+    run_inside(worktree, &["status", "--porcelain"]).is_ok_and(|s| s.trim().is_empty())
 }
 
 /// True when `branch` is merged into `base_ref`: it is an ancestor of it, or
@@ -850,6 +863,28 @@ mod tests {
         assert!(is_clean(&wt.path));
         let subject = git(&wt.path, &["log", "-1", "--format=%s"]).unwrap();
         assert!(subject.starts_with("orchestra: WIP saved"), "{subject}");
+    }
+
+    #[test]
+    fn a_worktree_without_git_is_not_the_main_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let wt = create_worktree(&repo, "half").unwrap().path;
+        std::fs::write(clone.join("README"), "changed").unwrap();
+        std::fs::write(clone.join("new"), "x").unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        let main = || {
+            let state = [&["rev-parse", "HEAD"][..], &["status", "--porcelain"]];
+            state.map(|args| git(&clone, args).unwrap())
+        };
+        let before = main();
+        assert!(before[1].contains("README") && before[1].contains("new"));
+        assert_eq!(current_branch(&wt), None);
+        assert!(!is_clean(&wt));
+        assert!(commit_wip(&wt, "abcd1234").is_err());
+        assert!(save_detached(&wt, "saved").is_err());
+        assert_eq!(main(), before);
     }
 
     #[test]

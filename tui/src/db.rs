@@ -1151,17 +1151,19 @@ impl Db {
             .collect())
     }
 
-    /// The sessions of one task, oldest first.
+    /// The sessions of one task, oldest first; none when they cannot be read.
     pub fn members_of(&self, task_id: &str) -> Vec<Member> {
-        let Ok(mut stmt) = self.conn.prepare(
+        self.try_members_of(task_id).unwrap_or_default()
+    }
+
+    /// `members_of`, or why they cannot be read.
+    pub fn try_members_of(&self, task_id: &str) -> rusqlite::Result<Vec<Member>> {
+        let mut stmt = self.conn.prepare(
             "SELECT session_id, task_id, role, created_at FROM task_sessions
              WHERE task_id = ?1 ORDER BY created_at ASC, session_id ASC",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map(params![task_id], member_from_row)
-            .map(|rows| rows.flatten().collect())
-            .unwrap_or_default()
+        )?;
+        let rows = stmt.query_map(params![task_id], member_from_row)?;
+        rows.collect()
     }
 
     /// The sub-tasks of a task, oldest first.

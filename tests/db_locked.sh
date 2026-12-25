@@ -1,7 +1,8 @@
 #!/bin/bash
 # tests/db_locked.sh — another process that holds the database's write lock
-# does not hold up the board: a finished worker and an idle one are stopped
-# during the lock, and the main loop never stalls.
+# holds up neither `orchestra watch` nor the board: the first stops a finished
+# worker during the lock, the second an idle one, and the board's main loop
+# never stalls. A Done task is cleaned up only after the lock.
 # Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,6 +14,7 @@ STATE="$HOME/.orchestra"
 DB="$STATE/orchestra.db"
 TASK=bbbbbbbb-1111-2222-3333-444444444444
 WORKER=aaaaaaaa-1111-2222-3333-444444444444
+DONE_TASK=cccccccc-1111-2222-3333-444444444444
 DOC="$STATE/tasks/$TASK/impl-plan.md"
 FRAMES="$HOME/frames.log"
 
@@ -25,6 +27,7 @@ within() { # within <seconds> <command...>: until it succeeds
 }
 screen() { tmux capture-pane -p -J -t board; }
 shows() { screen | grep -qF -- "$1"; }
+done_cleaned() { grep -qs "task ${DONE_TASK:0:8} cleaned" "$STATE/logs/cleanup.log"; }
 worker_gone() { ! tmux has-session -t =w1 2>/dev/null; }
 
 # Frames of the board that took over a second: a stop that waits for the lock
@@ -34,7 +37,7 @@ slow_frames() { awk 'match($0, /total [0-9]+ ms/) { split(substr($0, RSTART), w,
 # scenario finished: the worker's document says done during the lock.
 # scenario idle: nobody uses the worker for 8 s.
 scenario() {
-    local name="$1" env="" locker slow
+    local name="$1" env="" locker locked slow
     if [ "$name" = idle ]; then env="ORCHESTRA_TEST_SUSPEND_SECS=8"; fi
 
     # A task in Testing whose implementer still runs; its document is not done yet.
@@ -52,10 +55,16 @@ JSON
     within 20 shows "default" || { echo "the board did not start"; screen; exit 1; }
     sleep 3
 
-    # Hold the write lock until $HOME/release exists.
-    python3 - "$DB" "$HOME" <<'PY' &
+    # Add a task that is due for cleanup 10 s from now (120 s after its move to
+    # Done), and at once hold the write lock until $HOME/release exists: no pass
+    # that began before the lock cleans it.
+    python3 - "$DB" "$HOME" "$DONE_TASK" <<'PY' &
 import os, sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None)
+c.execute("BEGIN IMMEDIATE")
+c.execute("INSERT INTO tasks (id, project, phase, created_at, updated_at) VALUES (?, 'default', 'done', 1, 1)", sys.argv[3:])
+c.execute("INSERT INTO phase_transitions (task_id, from_phase, to_phase, created_at) VALUES (?, 'review', 'done', ?)", (sys.argv[3], int(time.time()) - 110))
+c.execute("COMMIT")
 c.execute("BEGIN IMMEDIATE")
 open(sys.argv[2] + "/locked", "w").close()
 while not os.path.exists(sys.argv[2] + "/release"):
@@ -64,6 +73,7 @@ c.execute("COMMIT")
 PY
     locker=$!
     within 15 test -e "$HOME/locked" || { echo "could not lock the database"; exit 1; }
+    locked=$SECONDS
     : > "$FRAMES"
     if worker_gone; then echo "$name: the worker was stopped before the lock"; exit 1; fi
     if [ "$name" = finished ]; then echo "> status: done; waiting_for: none; round: 1" > "$DOC"; fi
@@ -74,7 +84,18 @@ PY
     if ! grep -q 'total [0-9]* ms' "$FRAMES"; then bad "$name: the main loop never stalled" "no frame was logged"
     elif [ -n "$slow" ]; then bad "$name: the main loop never stalled" "$slow"
     else ok "$name: the main loop never stalled"; fi
+    # Due 10 s into the lock, and a pass comes every 15 s: after 35 s one has
+    # seen the Done task when it was due.
+    if [ "$name" = finished ]; then
+        while [ $((SECONDS - locked)) -lt 35 ]; do sleep 0.5; done
+        if done_cleaned; then bad "$name: the Done task waits for the lock" "$(cat "$STATE/logs/cleanup.log")"
+        else ok "$name: the Done task waits for the lock"; fi
+    fi
     touch "$HOME/release"; wait "$locker"
+    if [ "$name" = finished ]; then
+        if within 40 done_cleaned; then ok "$name: the Done task is cleaned up after the lock"
+        else bad "$name: the Done task is cleaned up after the lock" "$(tail -20 "$STATE"/logs/{watch,cleanup}.log)"; fi
+    fi
 }
 
 scenario finished
