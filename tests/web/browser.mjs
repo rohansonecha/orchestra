@@ -236,15 +236,23 @@ try {
         return [[-21, 0], [21, 0], [0, -21], [0, 21]].some(([dx, dy]) => !b.contains(document.elementFromPoint(x + dx, y + dy)));
       }));
       assert.deepEqual(missed, [], '44 px to press');
-      // As high as the page is with the iPhone's keyboard open.
+      // As high as the page is with the iPhone's keyboard open. Playwright's
+      // WebKit crashes when the window changes: there, set what fitViewport()
+      // in main.js sets.
       const full = page.viewportSize();
-      await page.setViewportSize({ width: full.width, height: 380 });
+      const windowHeight = height => (engine === 'chromium'
+        ? page.setViewportSize({ width: full.width, height })
+        : page.evaluate(([h, open]) => {
+          document.documentElement.style.setProperty('--app-h', `${h}px`);
+          document.documentElement.classList.toggle('kb', open);
+        }, [height, height < full.height]));
+      await windowHeight(380);
       await until('the box is right above the keyboard', async () => {
         const { all } = await parts('.dock');
         return all.bottom <= 380 && all.bottom >= 380 - 12;
       });
       await shot('over the keyboard');
-      await page.setViewportSize(full);
+      await windowHeight(full.height);
     }
 
     await page.locator('.dock input[type=file]').setInputFiles(new URL('../../tui/web/icons/icon-192.png', import.meta.url).pathname);
@@ -255,6 +263,7 @@ try {
     await gone(page.locator('.dock .thumb'));
     await box().fill('');
     await until('the box is one line again', async () => (await parts('.dock')).all.height === before.all.height);
+    await openChat('Beta task'); // the next step opens Alpha
   });
 
   await step('send and reply', async () => {
