@@ -1035,22 +1035,33 @@ impl App {
         self.refresh_picker();
     }
 
-    /// Give an open model picker the loaded models. The highlighted choice
-    /// stays highlighted.
+    /// Give an open model picker the loaded models. It still lists the
+    /// current choice and the highlighted one, which stays highlighted.
     fn refresh_picker(&mut self) {
+        let current = match &self.overlay {
+            Some(Overlay::Picker(p)) if !matches!(p.purpose, PickPurpose::MoveProject(_)) => {
+                self.picker_target(&p.purpose)
+            }
+            _ => return,
+        };
         let Some(Overlay::Picker(p)) = &mut self.overlay else {
             return;
         };
-        if matches!(p.purpose, PickPurpose::MoveProject(_)) {
-            return;
-        }
-        let chosen = p.visible().get(p.selected).map(|o| o.target.clone());
+        let chosen = p.visible().get(p.selected).map(|o| (*o).clone());
         p.options = model_options(self.pi_models.as_deref().unwrap_or_default());
-        p.selected = p
-            .visible()
-            .iter()
-            .position(|o| Some(&o.target) == chosen.as_ref())
-            .unwrap_or(0);
+        if let Some(t) = current {
+            keep_option(&mut p.options, current_option(t));
+        }
+        p.selected = 0;
+        if let Some(chosen) = chosen {
+            let target = chosen.target.clone();
+            keep_option(&mut p.options, chosen);
+            p.selected = p
+                .visible()
+                .iter()
+                .position(|o| o.target == target)
+                .unwrap_or(0);
+        }
     }
 
     /// Take a reload read by the poller (see `refresh_sessions`).
@@ -4710,7 +4721,11 @@ impl App {
     }
 
     pub(crate) fn open_picker(&mut self, purpose: PickPurpose) {
-        let options = self.pick_options();
+        let mut options = self.pick_options();
+        // pi's models may still be loading.
+        if let Some(t) = self.picker_target(&purpose) {
+            keep_option(&mut options, current_option(t));
+        }
         let current = self.picker_current(&purpose, &options);
         self.overlay = Some(Overlay::Picker(Picker {
             purpose,
@@ -4734,7 +4749,13 @@ impl App {
                 .map(|t| t.project.as_str())?;
             return options.iter().position(|o| o.name == cur_proj);
         }
-        let (b, m) = match purpose {
+        let target = self.picker_target(purpose)?;
+        options.iter().position(|o| o.target == target)
+    }
+
+    /// The agent and model a model picker starts from.
+    fn picker_target(&self, purpose: &PickPurpose) -> Option<switch::Target> {
+        let (backend, model) = match purpose {
             PickPurpose::Switch(name) | PickPurpose::ForkSession(name) => {
                 let s = self.sessions.iter().find(|s| &s.name == name)?;
                 (s.backend, s.model.clone())
@@ -4743,19 +4764,14 @@ impl App {
                 let e = self.import.items.iter().find(|e| &e.id == id)?;
                 (e.backend, None)
             }
-            PickPurpose::PhaseDefault(phase) => {
-                let t = self.phase_target(phase);
-                (t.backend, t.model)
-            }
-            PickPurpose::MoveProject(_) => unreachable!(),
+            PickPurpose::PhaseDefault(phase) => return Some(self.phase_target(phase)),
+            PickPurpose::MoveProject(_) => return None,
             PickPurpose::Default => (
                 self.config.default_backend,
                 self.config.model_for(self.config.default_backend),
             ),
         };
-        options
-            .iter()
-            .position(|o| o.target.backend == b && o.target.model == m)
+        Some(switch::Target { backend, model })
     }
 
     pub(crate) fn apply_pick(&mut self, picker: Picker) {
@@ -5822,6 +5838,22 @@ pub(crate) fn model_options(pi_models: &[(String, String, String)]) -> Vec<PickO
         });
     }
     v
+}
+
+/// Add `option` at the end unless its target is already offered.
+fn keep_option(options: &mut Vec<PickOption>, option: PickOption) {
+    if !options.iter().any(|o| o.target == option.target) {
+        options.push(option);
+    }
+}
+
+/// The row for the current choice when `model_options` does not have it.
+fn current_option(target: switch::Target) -> PickOption {
+    PickOption {
+        name: target.label(),
+        desc: "the current choice".into(),
+        target,
+    }
 }
 
 fn insert_at(input: &mut String, cursor: &mut usize, text: &str) {
@@ -10364,6 +10396,71 @@ mod tests {
         app.take_pi_models(vec![("sail".into(), "a/new".into(), "200K".into())]);
         assert!(at(&app, "pi · a/new").is_some());
         assert_eq!(Some(picker(&app).selected), at(&app, "Codex"));
+    }
+
+    /// A board with this default and a model picker open while pi's models load.
+    fn loading_picker(backend: Backend, model: Option<&str>) -> App {
+        let (mut app, _) = board_app();
+        app.config.default_backend = backend;
+        app.config.set_model(backend, model.map(str::to_string));
+        app.pi_models_rx = Some(std::sync::mpsc::channel().1);
+        app.open_picker(PickPurpose::Default);
+        app
+    }
+
+    fn open_model_picker(app: &mut App) -> &mut Picker {
+        match &mut app.overlay {
+            Some(Overlay::Picker(p)) => p,
+            o => panic!("no picker: {o:?}"),
+        }
+    }
+
+    fn highlighted(app: &mut App) -> switch::Target {
+        let p = open_model_picker(app);
+        p.visible()[p.selected].target.clone()
+    }
+
+    fn pi_target(model: Option<&str>) -> switch::Target {
+        switch::Target {
+            backend: Backend::Pi,
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn sail_model(id: &str) -> (String, String, String) {
+        ("sail".into(), id.into(), "200K".into())
+    }
+
+    #[test]
+    fn the_picker_keeps_pi_without_a_model() {
+        let mut app = loading_picker(Backend::Pi, None);
+        assert_eq!(highlighted(&mut app), pi_target(None));
+        app.take_pi_models(vec![sail_model("a/first")]);
+        assert_eq!(highlighted(&mut app), pi_target(None));
+    }
+
+    #[test]
+    fn the_picker_keeps_a_pi_model_that_loads_later() {
+        let slow = pi_target(Some("sail/a/slow-one"));
+        let mut app = loading_picker(Backend::Pi, Some("sail/a/slow-one"));
+        assert_eq!(highlighted(&mut app), slow);
+        app.take_pi_models(vec![sail_model("a/first"), sail_model("a/slow-one")]);
+        assert_eq!(highlighted(&mut app), slow);
+        let options = &open_model_picker(&mut app).options;
+        assert_eq!(options.iter().filter(|o| o.target == slow).count(), 1);
+    }
+
+    #[test]
+    fn the_picker_keeps_a_highlighted_row_that_goes_away() {
+        let mut app = loading_picker(Backend::Claude, None);
+        let p = open_model_picker(&mut app);
+        p.selected = p
+            .visible()
+            .iter()
+            .position(|o| o.target == pi_target(None))
+            .unwrap();
+        app.take_pi_models(vec![sail_model("a/first")]);
+        assert_eq!(highlighted(&mut app), pi_target(None));
     }
 
     #[test]
