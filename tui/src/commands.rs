@@ -631,10 +631,20 @@ pub fn shows_input_box(session: &str, pane: &str) -> bool {
         })
 }
 
+/// Wake the Sailbox of the session named `name`, if it has one, before keys go
+/// to its pane.
+fn wake_for_keys(name: &str) -> Result<(), String> {
+    crate::remote::wake_named(name).map_err(did_not_wake)
+}
+
+fn did_not_wake(e: String) -> String {
+    format!("not sent: the Sailbox did not wake: {e}")
+}
+
 /// Stop what a session's agent is doing: Esc, the interrupt key of both
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {
-    crate::remote::wake_named(name)?;
+    wake_for_keys(name)?;
     let _guard = send_lock(name);
     let ok = crate::tmux::output(["send-keys", "-t", &pane_target(name), "Escape"])
         .map_err(|e| e.to_string())?
@@ -673,8 +683,7 @@ fn enter_text(name: &str, text: &str) -> bool {
 /// nothing is sent and the answer is false. A Sailbox is woken first: only
 /// then the terminal is as it is now, and keys arrive.
 pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<bool, String> {
-    crate::remote::wake_named(name)
-        .map_err(|e| format!("not sent: the Sailbox did not wake: {e}"))?;
+    wake_for_keys(name)?;
     let _stay = delivery_lock(name);
     let _guard = send_lock(name);
     if !still() {
@@ -708,7 +717,7 @@ pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<boo
 /// stops the turn and sends the queue as the next one. pi and Codex get
 /// Esc, then Enter if the queued text comes back to the input box.
 pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), String> {
-    crate::remote::wake_named(name)?;
+    wake_for_keys(name)?;
     let _guard = send_lock(name);
     let key = |k: &str| -> Result<(), String> {
         let ok = crate::tmux::output(["send-keys", "-t", &pane_target(name), k])
@@ -1482,7 +1491,7 @@ fn send_checked_now(
         crate::remote::send_images(s, text);
         let woken = crate::remote::wake(s);
         delivery_log::step("wake");
-        woken.map_err(|e| SendError::NotTyped(format!("not sent: the Sailbox did not wake: {e}")))?;
+        woken.map_err(|e| SendError::NotTyped(did_not_wake(e)))?;
     }
     let mut deadline = Instant::now() + box_wait;
     let mut accepted = false;

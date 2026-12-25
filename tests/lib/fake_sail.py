@@ -33,7 +33,7 @@ LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
 CALLS = []  # method and path of every request but the tests' own
 STOPPING = False
-REFUSE = {"create": 0, "file": 0, "policy": 0}  # how many of the next ones fail
+REFUSE = {"create": 0, "file": 0, "policy": 0, "wake": 0}  # how many of the next ones fail
 
 
 def unshare_command():
@@ -319,6 +319,8 @@ class Handler(BaseHTTPRequestHandler):
                 x.end()
                 return self.answer(200, x.json())
             case ("POST", "resume"):
+                if refused("wake"):
+                    return self.fail(400, "no waking today")
                 x.wake("resume")
                 return self.answer(200, {"resume_state": "ready"})
             case ("POST", "sleep"):

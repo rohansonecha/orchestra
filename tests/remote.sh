@@ -510,6 +510,11 @@ assert r['box'] == 'sb_1' and r['state'] == 'sleeping' and 'cost_usd' in r\" 2>/
     menu="$(api "chats/$ID" | head -1 | python3 -c "import json, sys; print(json.load(sys.stdin)['prompt']['id'])")"
     check "keys for another question are refused" "$(code "chats/$ID/keys" -d '{"keys":["2"],"prompt":"other"}')" 409
     ok "it sleeps on" until_true 25 asleep sb_1
+    sail_do refuse/wake/1
+    check "a box that does not wake is no agent that does not run" "$(api "chats/$ID/keys" -d "{\"keys\":[\"2\"],\"prompt\":\"$menu\"}" | tr '\n' ' ' | grep -oE 'did not wake|409$' | tr '\n' ' ')" "did not wake 409 "
+    "$BIN" remote wake "$S" > /dev/null 2>&1 || true # tries again
+    ok "it wakes on the next try" until_true 10 is sb_1 running
+    ok "it sleeps on" until_true 25 asleep sb_1
     check "an answer is taken while it sleeps" "$(code "chats/$ID/keys" -d "{\"keys\":[\"2\"],\"prompt\":\"$menu\"}")" 200
     ok "and reaches the agent" answers "[2] chose coffee"
     local image; image="$(curl -s -H "Authorization: Bearer $TOKEN" -H 'X-Orchestra-Page: 1' --data-binary $'\xff\xd8\xff\xe0picture\xff\xd9' "$URL/api/uploads" | python3 -c "import json, sys; print(json.load(sys.stdin)['id'])")"
