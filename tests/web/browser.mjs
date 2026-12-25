@@ -595,6 +595,39 @@ try {
     });
   });
 
+  await step('a note does not block what is under it', async () => {
+    if (!phone) return;
+    await openChat('Beta task');
+    const error = 'The message could not be delivered, and the reason is as wide as the phone';
+    await page.route('**/messages', r => r.fulfill({ status: 500, json: { error } }), { times: 1 });
+    await box().fill('refused');
+    await send();
+    const note = page.locator('.toast', { hasText: error });
+    await show(note);
+    // By coordinates: tap() on the button would wait until the note is gone.
+    const n = await note.boundingBox(), m = await button('Menu').boundingBox();
+    const x = m.x + m.width / 2, y = m.y + m.height / 2;
+    assert.ok(n.x < x && x < n.x + n.width && n.y < y && y < n.y + n.height, 'the note lies over Menu');
+    assert.ok(n.x >= 0 && n.x + n.width <= page.viewportSize().width, 'the note is on the page');
+    await page.touchscreen.tap(x, y);
+    await show(page.locator('.drawer-open .side'));
+    await button('Close').click();
+    await gone(page.locator('.drawer-open'));
+    await box().fill('');
+    // Its own button takes taps. The answer names a chat that exists: no task is made.
+    let release;
+    const held = new Promise(r => { release = r; });
+    await page.route('**/api/v2/tasks', async r => { await held; await r.fulfill({ json: { chat_id: B } }); }, { times: 1 });
+    await go('#/new?project=web');
+    await newBox().fill('Not a real task');
+    await page.locator('.new-in .cbox-send').click();
+    await go('#/board/web');
+    await page.locator('.top-row.active', { hasText: 'Board' }).waitFor({ state: 'attached' });
+    release();
+    await button('Open', page.locator('.toast', { hasText: 'Task started' })).tap();
+    await show(page.locator('.chat-head h1', { hasText: 'Beta task' }));
+  });
+
   await step('the server restarts', async () => {
     await openChat('Beta task');
     process.kill(Number(process.env.SERVE));

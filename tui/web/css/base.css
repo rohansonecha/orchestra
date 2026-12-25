@@ -235,13 +235,14 @@ h1, h2, h3, h4, p { margin: 0; }
   .sheet .menu-list { padding: 0 10px 8px; overflow: auto; overscroll-behavior: contain; }
   .sheet .menu-item { min-height: 48px; font-size: 16px; gap: 14px; }
 }
+/* Taps go through it to what it covers, such as the phone's Menu; only its button takes them. */
 .toast {
   position: fixed; left: 50%; top: calc(var(--app-top, 0px) + var(--safe-t) + 14px); transform: translateX(-50%); z-index: 200;
   display: flex; align-items: center; gap: 14px; max-width: min(560px, calc(100vw - 24px)); width: max-content; padding: 9px 16px;
   border-radius: 12px; background: var(--text); color: var(--bg); font-size: 13.5px; font-weight: 500; box-shadow: var(--shadow-2);
-  animation: toast .18s ease-out; overflow-wrap: anywhere;
+  animation: toast .18s ease-out; overflow-wrap: anywhere; pointer-events: none;
 }
-.toast button { color: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; flex: none; }
+.toast button { pointer-events: auto; color: inherit; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; flex: none; }
 @keyframes toast { from { opacity: 0; transform: translate(-50%, -8px); } }
 
 /* ---- markdown (md.js) ---- */
