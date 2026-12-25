@@ -1540,7 +1540,7 @@ fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
 
 /// Whether the pane described by `procs` runs `sess`'s agent. Claude
 /// sessions: a `claude` process (argv[0]'s file name) or a process with a
-/// `claude-open` argument names the session's id (or an id it had before
+/// `claude-open` or `claude-new` argument names the session's id (or an id it had before
 /// Claude Code moved it: `former_ids`) right after `--resume`,
 /// `--session-id` or `claude-open`, or names at least its first 8
 /// characters right after `attach` (`claude attach <a>`). Other arguments,
@@ -1559,7 +1559,7 @@ pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
             let names_id = |argv: &Vec<String>| {
                 let is_claude = argv.first().is_some_and(|a0| {
                     Path::new(a0).file_name().and_then(|f| f.to_str()) == Some("claude")
-                }) || argv.iter().any(|a| a == "claude-open");
+                }) || argv.iter().any(|a| a == "claude-open" || a == "claude-new");
                 is_claude
                     && argv.windows(2).any(|w| match w[0].as_str() {
                         "--resume" | "--session-id" | "claude-open" => {
@@ -2202,6 +2202,17 @@ mod tests {
         let s = claude_sess();
         let p = procs(&[&["/usr/bin/orchestra", "claude-open", &s.id]]);
         assert_eq!(pane_runs(&s, &p), Ok(()));
+    }
+
+    #[test]
+    fn pane_runs_claude_by_claude_new() {
+        let s = claude_sess();
+        let runs = |id: &str| {
+            let bin = "/root/.orchestra/bin/orchestra";
+            pane_runs(&s, &procs(&[&[bin, "claude-new", "--session-id", id]]))
+        };
+        assert_eq!(runs(&s.id), Ok(()));
+        assert!(runs("76569aae-ad9e-47fd-af04-119508e6c427").is_err());
     }
 
     #[test]

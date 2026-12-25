@@ -14,6 +14,8 @@ const FLAG: &str = "--managed-settings";
 const POLICY: &str =
     r#"{"blockedMarketplaces":[{"source":"github","repo":"anthropics/claude-plugins-official"}]}"#;
 const OFFICIAL: &str = "claude-plugins-official";
+/// Claude Code runs its session hooks before it reports the missing prompt.
+const PROBE_POLICY: &str = r#"{"disableAllHooks":true}"#;
 /// How long Claude Code may take to say whether it knows `FLAG`.
 const PROBE_WAIT: Duration = Duration::from_secs(5);
 
@@ -47,7 +49,7 @@ fn should_block(known: &str, installed: &str, managed: bool) -> bool {
 /// any request, and its error is about the flag or about the prompt.
 fn knows_flag() -> bool {
     let Ok(mut child) = Command::new("claude")
-        .args([FLAG, "{}", "-p"])
+        .args([FLAG, PROBE_POLICY, "-p"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())

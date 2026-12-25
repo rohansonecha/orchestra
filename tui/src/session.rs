@@ -496,14 +496,11 @@ pub fn cargo_env_line(sess: &Session) -> String {
 }
 
 /// The commands that start `sess`. `claude_settings` is settings JSON for
-/// Claude Code's --settings; Pi and Codex ignore it. `claude_args` go to a new
-/// Claude Code session; `orchestra claude-open` adds its own when it reopens
-/// one.
+/// Claude Code's --settings; Pi and Codex ignore it.
 pub fn launch_commands(
     sess: &Session,
     system_prompt: Option<&Path>,
     claude_settings: Option<&str>,
-    claude_args: &[String],
 ) -> Launch {
     // `--` ends the options, so a prompt that starts with a dash (a
     // pasted checklist: "- [ ] ...") is the prompt, not an unknown option.
@@ -557,7 +554,6 @@ pub fn launch_commands(
             let st = claude_settings
                 .map(|s| format!(" --settings {}", sq(s)))
                 .unwrap_or_default();
-            let extra: String = claude_args.iter().map(|a| format!(" {}", sq(a))).collect();
             // Reopening goes through `orchestra claude-open`, which attaches
             // instead when the session is running as a Claude Code
             // background session (`claude --resume` refuses those).
@@ -577,7 +573,8 @@ pub fn launch_commands(
                 },
                 None => Launch {
                     first: format!(
-                        "claude --session-id {}{model}{extra}{st}{sp}{prompt_arg}",
+                        "{} claude-new --session-id {}{model}{st}{sp}{prompt_arg}",
+                        sq(&orchestra_bin()),
                         sq(&sess.id)
                     ),
                     restart: open(&sess.id),
@@ -2588,7 +2585,6 @@ mod tests {
             &sess(Backend::Pi, "fix it's bug"),
             Some(Path::new("/sp.md")),
             None,
-            &[],
         );
         assert!(l.first.starts_with("pi --session-dir '"), "{}", l.first);
         assert!(l.first.contains("/pi-sessions/ID'"));
@@ -2613,7 +2609,7 @@ mod tests {
         s.origin = Origin::Forked {
             from: "claude:abc".into(),
         };
-        let l = launch_commands(&s, None, None, &[]);
+        let l = launch_commands(&s, None, None);
         assert!(l.first.contains(" pi-open '"), "{}", l.first);
         assert!(
             l.first
@@ -2634,11 +2630,13 @@ mod tests {
             &sess(Backend::Claude, "do x"),
             Some(Path::new("/sp.md")),
             None,
-            &[],
         );
         assert_eq!(
             l.first,
-            "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'"
+            format!(
+                "{} claude-new --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'",
+                sq(&orchestra_bin())
+            )
         );
         assert!(
             l.restart
@@ -2651,14 +2649,14 @@ mod tests {
         r.origin = Origin::Resumed;
         r.external_id = Some("abc".into());
         r.model = Some("opus".into());
-        let l = launch_commands(&r, None, None, &[]);
+        let l = launch_commands(&r, None, None);
         assert!(
             l.first.ends_with(" claude-open 'abc' --model 'opus'"),
             "{}",
             l.first
         );
         assert_eq!(l.first, l.restart);
-        let l = launch_commands(&r, Some(Path::new("/sp.md")), None, &[]);
+        let l = launch_commands(&r, Some(Path::new("/sp.md")), None);
         for cmd in [&l.first, &l.restart] {
             assert!(
                 cmd.ends_with(
@@ -2670,20 +2668,17 @@ mod tests {
     }
 
     #[test]
-    fn claude_args_go_to_a_new_claude_only() {
-        let args = ["--managed-settings".to_string(), "{\"a\":1}".to_string()];
-        let l = launch_commands(&sess(Backend::Claude, "do x"), None, None, &args);
-        let want = " '--managed-settings' '{\"a\":1}'";
-        assert!(
-            l.first.find(want).unwrap() < l.first.find(" -- ").unwrap(),
-            "{}",
-            l.first
-        );
-        assert!(!l.restart.contains("--managed-settings"), "{}", l.restart);
+    fn a_new_claude_starts_through_claude_new() {
+        let l = launch_commands(&sess(Backend::Claude, "do x"), None, None);
+        assert!(l.first.contains(" claude-new --session-id "), "{}", l.first);
+        assert!(l.restart.contains(" claude-open "), "{}", l.restart);
+        for cmd in [&l.first, &l.restart] {
+            assert!(!cmd.contains("--managed-settings"), "{cmd}");
+        }
         for backend in [Backend::Pi, Backend::Codex] {
-            let l = launch_commands(&sess(backend, "do x"), None, None, &args);
+            let l = launch_commands(&sess(backend, "do x"), None, None);
             for cmd in [&l.first, &l.restart] {
-                assert!(!cmd.contains("--managed-settings"), "{cmd}");
+                assert!(!cmd.contains("claude-new"), "{cmd}");
             }
         }
     }
@@ -2698,18 +2693,18 @@ mod tests {
         resumed.origin = Origin::Resumed;
         resumed.external_id = Some("abc".into());
         for s in [&new, &resumed] {
-            let l = launch_commands(s, sp, Some(settings), &[]);
+            let l = launch_commands(s, sp, Some(settings));
             for cmd in [&l.first, &l.restart] {
                 assert!(cmd.contains(&want), "{cmd}");
             }
         }
-        let first = launch_commands(&new, sp, Some(settings), &[]).first;
+        let first = launch_commands(&new, sp, Some(settings)).first;
         assert!(
             first.find(&want).unwrap() < first.find(" -- ").unwrap(),
             "{first}"
         );
         for backend in [Backend::Pi, Backend::Codex] {
-            let l = launch_commands(&sess(backend, "do x"), sp, Some(settings), &[]);
+            let l = launch_commands(&sess(backend, "do x"), sp, Some(settings));
             for cmd in [&l.first, &l.restart] {
                 assert!(!cmd.contains("--settings"), "{cmd}");
             }
@@ -2820,7 +2815,7 @@ mod tests {
     fn codex_new_and_resumed() {
         let mut s = sess(Backend::Codex, "do y");
         s.model = Some("gpt-6".into());
-        let l = launch_commands(&s, None, None, &[]);
+        let l = launch_commands(&s, None, None);
         assert_eq!(l.first, "codex -m 'gpt-6' -- 'do y'");
         assert!(
             l.restart.ends_with(" codex-open 'ID' -m 'gpt-6'"),
@@ -2831,7 +2826,7 @@ mod tests {
         let mut r = sess(Backend::Codex, "");
         r.origin = Origin::Resumed;
         r.external_id = Some("019a".into());
-        let l = launch_commands(&r, None, None, &[]);
+        let l = launch_commands(&r, None, None);
         assert_eq!(l.first, "codex resume '019a' -C \"$(env pwd -P)\"");
         assert_eq!(l.restart, l.first);
     }
@@ -2841,18 +2836,21 @@ mod tests {
         // A checklist pasted from Notion starts with "-"; without `--` the
         // agent's CLI reads it as an unknown option and exits.
         let p = "- [ ] Open the repo";
-        let pi = launch_commands(&sess(Backend::Pi, p), None, None, &[]).first;
+        let pi = launch_commands(&sess(Backend::Pi, p), None, None).first;
         assert!(pi.ends_with(" -- '- [ ] Open the repo'"), "{pi}");
-        let claude = launch_commands(&sess(Backend::Claude, p), None, None, &[]).first;
-        assert_eq!(claude, "claude --session-id 'ID' -- '- [ ] Open the repo'");
-        let codex = launch_commands(&sess(Backend::Codex, p), None, None, &[]).first;
+        let claude = launch_commands(&sess(Backend::Claude, p), None, None).first;
+        assert!(
+            claude.ends_with(" claude-new --session-id 'ID' -- '- [ ] Open the repo'"),
+            "{claude}"
+        );
+        let codex = launch_commands(&sess(Backend::Codex, p), None, None).first;
         assert_eq!(codex, "codex -- '- [ ] Open the repo'");
     }
 
     #[test]
     fn empty_prompt_adds_no_end_of_options() {
         for b in [Backend::Pi, Backend::Claude, Backend::Codex] {
-            let l = launch_commands(&sess(b, "  "), None, None, &[]);
+            let l = launch_commands(&sess(b, "  "), None, None);
             assert!(!l.first.split(' ').any(|w| w == "--"), "{}", l.first);
         }
     }
