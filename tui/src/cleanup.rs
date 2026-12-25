@@ -221,6 +221,16 @@ impl DoneMember {
 /// (see `session::stop`).
 pub fn stop_member(sess: &mut Session, why: &str) -> bool {
     let stopped = session::stop(sess, StopReason::Finished, 0);
+    log_stopped(stopped, sess, why)
+}
+
+/// `stop_member` for the cleanup of a Done task (see `session::stop_for_cleanup`).
+fn stop_for_cleanup(sess: &mut Session, why: &str) -> bool {
+    let stopped = session::stop_for_cleanup(sess);
+    log_stopped(stopped, sess, why)
+}
+
+fn log_stopped(stopped: bool, sess: &Session, why: &str) -> bool {
     if stopped {
         log(&format!("stopped {} ({why})", sess.name));
     }
@@ -541,13 +551,19 @@ fn tidy(clean: bool) -> Result<(), String> {
 }
 
 /// Read again just before a cleanup, which stops every session of the task
-/// whatever it does: the task is still Done, and none of its sessions is at
-/// work. False when that cannot be read; the next pass tries again.
+/// whatever it does: the task is still Done, none of its sessions is at work,
+/// and no message is on its way to them. False when that cannot be read; the
+/// next pass tries again.
 fn may_clean(db: &Db, task_id: &str, now: u64) -> bool {
     let live = session::tmux_sessions();
     !live.is_empty()
         && may_clean_with(db, task_id, &live, spawn::find_session, |s| {
-            look(s, &live, now)
+            let (mut stop, background) = look(s, &live, now);
+            // A message is on its way to it: the next pass, not one in an hour.
+            if crate::commands::try_stop_lock(&s.name).is_none() {
+                stop.pane = PaneState::Working;
+            }
+            (stop, background)
         })
 }
 
@@ -812,7 +828,7 @@ fn cleanup_with<L>(
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            if !stop_member(&mut sess, &format!("task {s} is done")) {
+            if !stop_for_cleanup(&mut sess, &format!("task {s} is done")) {
                 // Its agent may still work there; the next cleanup takes it.
                 r.kept.push(format!(
                     "{} ({}): a message is on its way to it, or another orchestra process is changing it",
