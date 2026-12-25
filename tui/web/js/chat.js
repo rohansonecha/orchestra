@@ -354,18 +354,20 @@ function PromptBar({ id, prompt }) {
 }
 
 /** A bar with a text about the chat, until it is closed. */
-const closed = new Set();
+const closed = new Map();
 function Closable({ chat, text, icon, tone }) {
   const [, redraw] = useState(0);
-  const key = `${chat.id} ${text}`;
-  if (closed.has(key)) return null;
+  const key = `${chat.id} ${icon}`;
+  if (closed.get(key) === text) return null;
   return html`<div class=${`bar slim ${tone || ''}`}><${Icon} name=${icon} /><div class="bar-text">${text}</div>
-    <${IconButton} icon="close" label="Close" size=${15} onClick=${() => { closed.add(key); redraw(n => n + 1); }} /></div>`;
+    <${IconButton} icon="close" label="Close" size=${15} onClick=${() => { closed.set(key, text); redraw(n => n + 1); }} /></div>`;
 }
 
 function Bars({ data, state, onReply, docOpen }) {
   const { chat, task, prompt } = data;
   const own = task && chat.role === 'orchestrator' && !isDone(state, task);
+  // The next folder note of a chat can have the same text as a closed one.
+  for (const c of state ? state.chats : [chat]) if (!c.folder_note) closed.delete(`${c.id} info`);
   // Its own question is the bar with the buttons.
   const others = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(Boolean) : [];
   const workers = others.filter(c => c.status === 'waiting');

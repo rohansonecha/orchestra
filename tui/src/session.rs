@@ -2404,13 +2404,14 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
 /// same name, and save it. A missing directory is made again (folder.rs),
-/// which runs git: not on the UI thread then. A session renamed or switched
+/// which runs git, and a cleanup of its task is waited for: not on the UI
+/// thread. A session renamed or switched
 /// since `sess` was read is started as it is saved; one deleted since is not
 /// started.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
     // Typing a reply starts the agent, and Enter must not start it a second
-    // time.
-    let _one = crate::lead::lock(&format!("resume-{}", sess.id))?;
+    // time; a cleanup of its task must not remove the folder under it.
+    let _folder = crate::folder::lock(sess)?;
     let saved = saved_in(&paths::sessions_dir(), sess).ok_or_else(|| deleted_error(sess))?;
     take_saved(sess, saved);
     crate::folder::ensure(sess)

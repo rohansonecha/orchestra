@@ -235,9 +235,55 @@ pub enum Made {
     New { branch: String, base: String },
 }
 
-/// Make the removed worktree `path` of `root` again: on the first of
-/// `branches` that still exists, else on a new `branch` from `base`. Also
-/// returns warnings. Runs git, without the network: not on the UI thread.
+/// What git still knows of a worktree.
+struct Entry {
+    /// None on an unborn branch.
+    head: Option<String>,
+    branch: Option<String>,
+}
+
+/// The entry of `path` in `git worktree list`; it stays when the folder is
+/// deleted by hand.
+fn entry(root: &Path, path: &Path) -> Result<Option<Entry>, String> {
+    // Git lists real paths.
+    let real = path
+        .parent()
+        .and_then(|p| p.canonicalize().ok())
+        .zip(path.file_name())
+        .map(|(parent, name)| parent.join(name));
+    let list = run(root, &["worktree", "list", "--porcelain"])?;
+    let found = list.split("\n\n").find(|e| {
+        let at = e.lines().find_map(|l| l.strip_prefix("worktree "));
+        at.is_some_and(|at| Path::new(at) == path || real.as_deref() == Some(Path::new(at)))
+    });
+    Ok(found.map(|e| {
+        let value = |key: &str| e.lines().find_map(|l| l.strip_prefix(key));
+        let head = value("HEAD ").filter(|h| h.chars().any(|c| c != '0'));
+        Entry {
+            branch: value("branch refs/heads/")
+                .filter(|_| head.is_some())
+                .map(str::to_string),
+            head: head.map(str::to_string),
+        }
+    }))
+}
+
+/// The first of `<base>-saved`, `<base>-saved-2`, `-3`, … that does not exist.
+pub fn free_branch(root: &Path, base: &str) -> Result<String, String> {
+    let mut name = format!("{base}-saved");
+    let mut n = 1;
+    while branch_tip(root, &name)?.is_some() {
+        n += 1;
+        name = format!("{base}-saved-{n}");
+    }
+    Ok(name)
+}
+
+/// Make the removed worktree `path` of `root` again: on the branch git still
+/// lists for it, else on the first of `branches` that exists, else on a new
+/// `branch` from `base`. Commits it had on no branch get one first. Never
+/// deletes a branch. Also returns warnings. Runs git, without the network: not
+/// on the UI thread.
 pub fn make_again(
     root: &Path,
     path: &Path,
@@ -254,34 +300,41 @@ pub fn make_again(
     }
     ensure_excluded(root);
     let path_s = path.to_string_lossy();
-    // Git still lists a folder that was deleted by hand, and then refuses to
-    // add it.
-    let _ = run(root, &["worktree", "remove", "--force", &path_s]);
-    let kept = branches
-        .iter()
-        .find(|b| matches!(branch_tip(root, b), Ok(Some(_))));
-    let made = if let Some(b) = kept {
+    let entry = entry(root, path)?;
+    let mut first = None;
+    if let Some(e) = &entry {
+        first.clone_from(&e.branch);
+        if let (None, Some(head)) = (&e.branch, &e.head) {
+            if commits_only_on(root, std::slice::from_ref(head), &[])? > 0 {
+                let saved = free_branch(root, branch)?;
+                run(root, &["branch", &saved, head])?;
+                first = Some(saved);
+            }
+        }
+    }
+    let mut kept = None;
+    for b in first.iter().chain(branches) {
+        if branch_tip(root, b)?.is_some() {
+            kept = Some(b);
+            break;
+        }
+    }
+    if entry.is_some() {
+        // Git refuses to add a folder it still lists.
+        let _ = run(root, &["worktree", "remove", "--force", &path_s]);
+    }
+    let (made, added) = if let Some(b) = kept {
         let line = format!("branch refs/heads/{b}");
         let elsewhere = run(root, &["worktree", "list", "--porcelain"])?
             .lines()
             .any(|l| l == line);
-        let added = if elsewhere {
-            let at = format!("refs/heads/{b}");
-            run(
-                root,
-                &["worktree", "add", "--quiet", "--detach", &path_s, &at],
-            )
-        } else {
-            run(root, &["worktree", "add", "--quiet", &path_s, b])
-        };
-        if let Err(e) = added {
-            let _ = remove_worktree_keep_branch(root, path);
-            return Err(e);
-        }
         if elsewhere {
-            Made::Detached(b.clone())
+            let at = format!("refs/heads/{b}");
+            let args = ["worktree", "add", "--quiet", "--detach", &path_s, &at];
+            (Made::Detached(b.clone()), run(root, &args))
         } else {
-            Made::On(b.clone())
+            let args = ["worktree", "add", "--quiet", &path_s, b];
+            (Made::On(b.clone()), run(root, &args))
         }
     } else {
         let commit = format!("{base}^{{commit}}");
@@ -297,15 +350,16 @@ pub fn make_again(
             &path_s,
             base,
         ];
-        if let Err(e) = run(root, &args) {
-            let _ = remove_worktree(root, path, branch);
-            return Err(e);
-        }
-        Made::New {
+        let made = Made::New {
             branch: branch.to_string(),
             base: base.to_string(),
-        }
+        };
+        (made, run(root, &args))
     };
+    if let Err(e) = added {
+        let _ = remove_worktree_keep_branch(root, path);
+        return Err(e);
+    }
     Ok((made, copy_worktree_includes(root, path)))
 }
 
@@ -544,6 +598,13 @@ pub fn current_branch(worktree: &Path) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// Whether `branch` has the commit the worktree is at. False when git cannot
+/// tell.
+pub fn head_is_on(worktree: &Path, branch: &str) -> bool {
+    let at = format!("refs/heads/{branch}");
+    run_inside(worktree, &["merge-base", "--is-ancestor", "HEAD", &at]).is_ok()
 }
 
 /// Put a detached worktree on a new `branch` at its HEAD (`git switch -c`),
@@ -950,6 +1011,74 @@ mod tests {
         std::fs::remove_dir_all(&wt.path).unwrap();
         assert_eq!(again(&repo, &wt).unwrap().0, Made::On(wt.branch.clone()));
         assert!(wt.path.join("one").exists());
+    }
+
+    #[test]
+    fn a_worktree_deleted_by_hand_comes_back_on_the_branch_it_was_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, _) = committed(&clone_fixture(tmp.path()));
+        crate::repo::tests::sh(&wt.path, &["checkout", "-q", "-b", "mine"]);
+        commit(&wt.path, "two");
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert_eq!(again(&repo, &wt).unwrap().0, Made::On("mine".into()));
+        assert!(wt.path.join("two").exists());
+    }
+
+    #[test]
+    fn commits_on_no_branch_get_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, _) = committed(&clone_fixture(tmp.path()));
+        for (file, saved) in [("two", "worktree-w-saved"), ("three", "worktree-w-saved-2")] {
+            crate::repo::tests::sh(&wt.path, &["checkout", "-q", "--detach"]);
+            commit(&wt.path, file);
+            std::fs::remove_dir_all(&wt.path).unwrap();
+            assert_eq!(again(&repo, &wt).unwrap().0, Made::On(saved.into()));
+            assert!(wt.path.join(file).exists());
+        }
+        // A detached commit that a branch has needs none.
+        crate::repo::tests::sh(&wt.path, &["checkout", "-q", "--detach"]);
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        again(&repo, &wt).unwrap();
+        assert_eq!(branch_tip(&repo.root, "worktree-w-saved-3"), Ok(None));
+    }
+
+    /// Make every checkout fail, after git made the folder.
+    fn failing_hook(clone: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_failed_add_never_deletes_a_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let (repo, wt, tip) = committed(&clone);
+        remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
+        // It exists, but is not among the branches to look for.
+        let e = make_again(&repo.root, &wt.path, &[], &wt.branch, "HEAD").unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+        assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip.clone())));
+        failing_hook(&clone);
+        assert!(again(&repo, &wt).is_err());
+        assert!(!wt.path.exists());
+        assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip)));
+    }
+
+    #[test]
+    fn a_git_error_is_not_a_missing_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, tip) = committed(&clone_fixture(tmp.path()));
+        remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
+        // No program can be given a NUL byte.
+        let branches = ["no\0name".to_string(), wt.branch.clone()];
+        assert!(branch_tip(&repo.root, &branches[0]).is_err());
+        let made = make_again(&repo.root, &wt.path, &branches, &wt.branch, "HEAD");
+        assert!(made.is_err(), "{made:?}");
+        assert!(!wt.path.exists());
+        assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip)));
     }
 
     #[test]

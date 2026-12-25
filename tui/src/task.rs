@@ -169,8 +169,10 @@ pub struct Moved {
     pub parent_notice: Option<(Session, String)>,
     /// tmux names of agents stopped because their work is done (cleanup.rs).
     pub stopped: Vec<String>,
-    /// Something Rohan should know about the move (reopening a cleaned-up task).
-    pub note: Option<String>,
+    /// The orchestrator of a task that left the last phase, when its agent
+    /// does not run: start it (`wake`, or the board's own way) before the
+    /// notices are sent.
+    pub wake: Option<Session>,
 }
 
 /// Who may move a task's card and approve its gates: whoever drives it, and
@@ -308,7 +310,7 @@ pub fn move_task_said(
             }
         }
     }
-    let mut orch = db
+    let orch = db
         .orchestrator_of(task_id)
         .and_then(|id| spawn::find_session(&id));
     let label = orch.as_ref().map(|s| {
@@ -363,16 +365,14 @@ pub fn move_task_said(
         _ => {}
     }
     let stopped = crate::cleanup::after_move(db, task_id, &to.key);
-    let mut note = None;
+    let mut wake = None;
     if phases.is_last(&task.phase) {
-        // Reopened: clean it again when it next reaches Done, and wake the
-        // orchestrator the cleanup stopped so the notice reaches it.
+        // Reopened: clean it again when it next reaches Done.
         let _ = db.clear_cleanup(task_id);
-        if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
-            if let Err(e) = session::resume(o) {
-                note = Some(format!("the orchestrator is stopped ({e})"));
-            }
-        }
+        wake = orch
+            .as_ref()
+            .filter(|o| !commands::agent_alive(&o.name))
+            .map(Session::clone_for_read);
     }
     let from_label = phases.label(&task.phase).to_string();
     let notice = move_notice(
@@ -407,8 +407,16 @@ pub fn move_task_said(
         lead_notice,
         parent_notice,
         stopped,
-        note,
+        wake,
     })
+}
+
+/// Start the orchestrator in `Moved::wake`, so that the notice reaches it.
+/// Returns what Rohan should know when that fails. Can wait for git: not on
+/// the UI thread.
+pub fn wake(orch: &mut Session) -> Option<String> {
+    let e = session::resume(orch).err()?;
+    Some(format!("the orchestrator is stopped ({e})"))
 }
 
 /// What a parent's orchestrator is told when a sub-task is done.
@@ -1797,7 +1805,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             println!("{}", goal_text(&orch).trim());
         }
         Cmd::Move { to, said } => {
-            let m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
+            let mut m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
             println!(
                 "Moved \"{}\" from {} to {}.",
                 m.title, m.from_label, m.to_label
@@ -1805,7 +1813,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if !m.stopped.is_empty() {
                 println!("Stopped finished agents: {}.", m.stopped.join(", "));
             }
-            if let Some(n) = &m.note {
+            if let Some(n) = m.wake.as_mut().and_then(wake) {
                 println!("Note: {n}.");
             }
             if let Some(n) = &m.notice {
@@ -1888,7 +1896,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     worker_dir(&orch, no_repo)?;
                 }
             }
-            if let Some(m) = follow_worker(&mut db, &task.id, &task.phase, role, &who)? {
+            if let Some(mut m) = follow_worker(&mut db, &task.id, &task.phase, role, &who)? {
+                if let Some(n) = m.wake.as_mut().and_then(wake) {
+                    println!("Note: {n}.");
+                }
                 println!(
                     "Moved the task from {} to {}: the {} has the work now.",
                     m.from_label,

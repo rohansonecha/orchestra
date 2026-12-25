@@ -520,8 +520,14 @@ fn tidy(clean: bool) -> Result<(), String> {
     }
     // Before the cleanup, which can take a minute.
     crate::idle::pass(&db, &sessions, &live, &procs);
-    if let Some(id) = plan.clean.filter(|id| clean && may_clean(&db, id, now)) {
-        cleanup_done(&db, &id);
+    if let Some(id) = plan.clean.filter(|_| clean) {
+        // Held until its row is written: no agent starts meanwhile. When it is
+        // taken, one starts now; the next pass tries again.
+        if let Some(_folder) = crate::folder::lock_task(&id)? {
+            if may_clean(&db, &id, now) {
+                cleanup_done(&db, &id);
+            }
+        }
     }
     Ok(())
 }
@@ -712,8 +718,9 @@ fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf
 /// Clean up a Done task: stop every agent (orchestrator included), fetch the
 /// base, and remove every owned worktree. Cargo target dirs are deleted, then
 /// uncommitted work is committed to the worktree's branch (a detached HEAD is
-/// first switched onto a new `<branch>-saved`). Only the task's own branches
-/// (the recorded one and `<branch>-saved`) are deleted, and only when merged;
+/// first switched onto a new `<branch>-saved`, unless `<branch>` has all of it).
+/// Only the task's own branches (the recorded one and `<branch>-saved…`) are
+/// deleted, and only when merged;
 /// unmerged ones are kept (`branches_kept`), and any other branch checked out
 /// in the worktree is left alone. A
 /// worktree is kept only when saving or removing it fails; those are recorded
@@ -721,6 +728,7 @@ fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf
 /// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs,
 /// and the one older versions used (`cargo_share::OLD_DIR`) whatever its size.
 /// Session state files, transcripts, documents and DB rows are never touched.
+/// The caller holds `folder::lock_task`.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session)
 }
@@ -772,26 +780,28 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             roots.push(repo_root.clone());
         }
         let short_id = short(task_id);
+        // Build output is never worth saving: drop it before the WIP commit
+        // so `git add -A` cannot pick up an unignored target dir.
+        worktree::remove_cargo_targets(&wt);
         let work = match worktree::current_branch(&wt) {
             Some(head) => head,
+            // On no branch, with nothing that its branch does not have.
+            None if worktree::is_clean(&wt) && worktree::head_is_on(&wt, &branch) => branch.clone(),
             None => {
-                let saved = format!("{branch}-saved");
-                match worktree::save_detached(&wt, &saved) {
-                    Ok(()) => saved,
+                let saved = worktree::free_branch(&repo_root, &branch)
+                    .and_then(|b| worktree::save_detached(&wt, &b).map(|()| b));
+                match saved {
+                    Ok(b) => b,
                     Err(e) => {
                         r.kept.push(format!(
                             "{} ({branch}): detached HEAD, could not save: {e}",
                             wt.display()
                         ));
-                        worktree::remove_cargo_targets(&wt);
                         continue;
                     }
                 }
             }
         };
-        // Build output is never worth saving: drop it before the WIP commit
-        // so `git add -A` cannot pick up an unignored target dir.
-        worktree::remove_cargo_targets(&wt);
         if !worktree::is_clean(&wt) {
             if let Err(e) = worktree::commit_wip(&wt, short_id) {
                 r.kept.push(format!(
@@ -807,7 +817,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         }
         // Only branches the task created may be deleted; any other branch
         // checked out here (e.g. Rohan's own, or local main) is left alone.
-        let owned = work == branch || work == format!("{branch}-saved");
+        let owned = work == branch || work.starts_with(&format!("{branch}-saved"));
         let merged = worktree::is_merged(&repo_root, &work, &base);
         let removed = if !owned {
             worktree::remove_worktree_keep_branch(&repo_root, &wt).map(|()| {
@@ -870,7 +880,14 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             log(&format!("kept {item}"));
         }
     }
-    if let Err(e) = db.record_cleanup(task_id, &kept) {
+    // Moved out of Done meanwhile: with a row, its next Done would not be
+    // cleaned up.
+    let done = db
+        .task(task_id)
+        .is_some_and(|t| db.try_phases().is_ok_and(|p| p.is_last(&t.phase)));
+    if !done {
+        log(&format!("task {s} left Done during its cleanup"));
+    } else if let Err(e) = db.record_cleanup(task_id, &kept) {
         log(&format!("task {s}: the cleanup could not be recorded: {e}"));
     }
     log(&format!(
@@ -1717,6 +1734,55 @@ mod tests {
         assert_eq!(branch_tip(&clone, "b-ext"), None);
         assert_eq!(r.branches_kept.len(), 3, "{:?}", r.branches_kept);
         assert_eq!(db.cleanup_row(&id).unwrap().kept, "");
+    }
+
+    #[test]
+    fn a_detached_head_that_its_branch_has_needs_no_new_branch() {
+        use crate::repo::tests::{clone_fixture, sh};
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        // `ahead`: its branch has one commit more than HEAD, unmerged.
+        let ahead = worktree_fixture(tmp.path(), &clone, "ahead");
+        std::fs::write(ahead.join("f"), "f").unwrap();
+        sh(&ahead, &["add", "."]);
+        sh(&ahead, &["commit", "-q", "-m", "f"]);
+        let tip = crate::repo::git(&ahead, &["rev-parse", "HEAD"]).unwrap();
+        sh(&ahead, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let merged = worktree_fixture(tmp.path(), &clone, "merged");
+        sh(&merged, &["checkout", "-q", "--detach"]);
+        // The name of the last time is taken.
+        let again = worktree_fixture(tmp.path(), &clone, "again");
+        sh(&clone, &["branch", "b-again-saved", "trunk"]);
+        sh(&again, &["checkout", "-q", "--detach"]);
+        std::fs::write(again.join("new"), "n").unwrap();
+
+        let mut db = Db::open_in_memory().unwrap();
+        let wts = [
+            ("ahead", ahead.clone()),
+            ("merged", merged.clone()),
+            ("again", again.clone()),
+        ];
+        let (_, r) = run_cleanup(&mut db, &clone, &wts);
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        assert!(!ahead.exists() && !merged.exists() && !again.exists());
+        assert_eq!(branch_tip(&clone, "b-ahead"), Some(tip));
+        assert_eq!(branch_tip(&clone, "b-ahead-saved"), None);
+        assert_eq!(branch_tip(&clone, "b-merged"), None);
+        assert_eq!(branch_tip(&clone, "b-merged-saved"), None);
+        assert_eq!(
+            crate::repo::git(&clone, &["show", "b-again-saved-2:new"]).as_deref(),
+            Some("n")
+        );
+    }
+
+    #[test]
+    fn a_task_that_left_done_gets_no_row() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("orch", "default", IngestKind::Feature, "review", None)
+            .unwrap();
+        cleanup_with(&db, &t.id, |_| None);
+        assert_eq!(db.cleanup_row(&t.id), None);
     }
 
     #[test]
