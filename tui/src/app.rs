@@ -982,6 +982,13 @@ impl App {
         }
     }
 
+    /// Load pi's models when there are none and no load runs.
+    fn need_pi_models(&mut self) {
+        if self.pi_models.is_none() && self.pi_models_rx.is_none() {
+            self.load_pi_models();
+        }
+    }
+
     /// Load the picker's pi models on a thread.
     fn load_pi_models(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1008,7 +1015,7 @@ impl App {
     /// Take a loaded list of pi models, and say what a reload changed.
     fn take_pi_models(&mut self, new: Vec<(String, String, String)>) {
         if new.is_empty() {
-            return; // pi failed: the next picker tries again
+            return; // pi failed: the next one to need them tries again
         }
         if let Some(old) = &self.pi_models {
             let missing_in = |from: &[(String, String, String)],
@@ -1035,32 +1042,17 @@ impl App {
         self.refresh_picker();
     }
 
-    /// Give an open model picker the loaded models. It still lists the
-    /// current choice and the highlighted one, which stays highlighted.
+    /// Add the loaded models to an open model picker. The rows it shows stay
+    /// as they are: a digit key picks by row number.
     fn refresh_picker(&mut self) {
-        let current = match &self.overlay {
-            Some(Overlay::Picker(p)) if !matches!(p.purpose, PickPurpose::MoveProject(_)) => {
-                self.picker_target(&p.purpose)
-            }
-            _ => return,
-        };
         let Some(Overlay::Picker(p)) = &mut self.overlay else {
             return;
         };
-        let chosen = p.visible().get(p.selected).map(|o| (*o).clone());
-        p.options = model_options(self.pi_models.as_deref().unwrap_or_default());
-        if let Some(t) = current {
-            keep_option(&mut p.options, current_option(t));
+        if matches!(p.purpose, PickPurpose::MoveProject(_)) {
+            return;
         }
-        p.selected = 0;
-        if let Some(chosen) = chosen {
-            let target = chosen.target.clone();
-            keep_option(&mut p.options, chosen);
-            p.selected = p
-                .visible()
-                .iter()
-                .position(|o| o.target == target)
-                .unwrap_or(0);
+        for option in model_options(self.pi_models.as_deref().unwrap_or_default()) {
+            keep_option(&mut p.options, option);
         }
     }
 
@@ -3848,15 +3840,35 @@ impl App {
 
     /// File an /issue draft on a thread: gh and the versions can take long.
     pub(crate) fn file_issue(&mut self, draft: commands::BugDraft) {
+        let file = commands::issue_file();
+        let Some(draft) = self.save_issue(draft, &file) else {
+            return;
+        };
         self.status_message = "Filing the issue…".into();
         let tx = self.filed_tx.clone();
         std::thread::spawn(move || {
-            let line = match commands::file_bug(&draft.title, &draft.full_body()) {
-                Ok(url) => format!("Filed {url}"),
-                Err(e) => format!("gh issue create failed: {e}"),
-            };
-            let _ = tx.send(line);
+            let filed = commands::write_issue(&file, &draft.full_body())
+                .map_err(|e| commands::not_filed(&file, &e))
+                .and_then(|()| commands::file_bug(&draft.title, &file));
+            let _ = tx.send(filed.map_or_else(|e| e, |url| format!("Filed {url}")));
         });
+    }
+
+    /// Write a draft to `file` as far as it is known, so that quitting before
+    /// it is filed keeps its text. When that fails the draft stays open.
+    fn save_issue(
+        &mut self,
+        draft: commands::BugDraft,
+        file: &std::path::Path,
+    ) -> Option<commands::BugDraft> {
+        match commands::write_issue(file, &draft.body()) {
+            Ok(()) => Some(draft),
+            Err(e) => {
+                self.status_message = format!("not filed, cannot write {}: {e}", tilde(file));
+                self.overlay = Some(Overlay::Bug(draft));
+                None
+            }
+        }
     }
 
     pub(crate) fn poll_filed(&mut self) {
@@ -4344,12 +4356,13 @@ impl App {
                     self.status_message = "usage: /btw <question>".into();
                     return false;
                 }
+                self.need_pi_models();
                 let Some(model) = commands::side_model(
                     self.config.model_for(Backend::Pi),
                     self.pi_models.as_deref().unwrap_or_default(),
                 ) else {
                     self.status_message =
-                        "/btw needs a pi model (add one to ~/.pi/agent/models.json)".into();
+                        "pi's models are still loading; try again in a moment".into();
                     return false;
                 };
                 let sess = self.sessions[i].clone_for_read();
@@ -4412,6 +4425,7 @@ impl App {
                     .unwrap_or_else(|| "default".into());
                 let parent_task = origin_task.as_ref().map(|t| t.id.clone());
                 let origin_project = origin_task.as_ref().map(|t| t.project.clone());
+                self.need_pi_models();
                 let model = commands::side_model(
                     self.config.model_for(Backend::Pi),
                     self.pi_models.as_deref().unwrap_or_default(),
@@ -4717,9 +4731,7 @@ impl App {
     /// The options of the model picker. Never waits for pi: its models join
     /// an open picker when they arrive (`refresh_picker`).
     pub(crate) fn pick_options(&mut self) -> Vec<PickOption> {
-        if self.pi_models.is_none() && self.pi_models_rx.is_none() {
-            self.load_pi_models();
-        }
+        self.need_pi_models();
         model_options(self.pi_models.as_deref().unwrap_or_default())
     }
 
@@ -10472,6 +10484,102 @@ mod tests {
             .unwrap();
         app.take_pi_models(vec![sail_model("a/first")]);
         assert_eq!(highlighted(&mut app), pi_target(None));
+    }
+
+    #[test]
+    fn the_picker_keeps_its_rows_when_the_models_arrive() {
+        let rows = |app: &mut App| -> Vec<(String, String)> {
+            let p = open_model_picker(app);
+            p.visible()
+                .iter()
+                .map(|o| (o.name.clone(), o.desc.clone()))
+                .collect()
+        };
+        for filter in ["", "current choice"] {
+            let mut app = loading_picker(Backend::Pi, Some("sail/a/slow-one"));
+            let p = open_model_picker(&mut app);
+            p.filter = filter.into();
+            p.selected = p.visible().len() - 1;
+            let before = rows(&mut app);
+            app.take_pi_models(vec![sail_model("a/first"), sail_model("a/slow-one")]);
+            let after = rows(&mut app);
+            assert_eq!(after[..before.len()], before[..]);
+            assert_eq!(open_model_picker(&mut app).selected, before.len() - 1);
+            assert_eq!(after.len() > before.len(), filter.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_saved_issue_is_on_disk_before_the_versions_are_known() {
+        let (mut app, _) = board_app();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tmp/bug-1.md");
+        let draft = commands::BugDraft::new("it froze", None);
+        assert!(app.save_issue(draft, &file).is_some());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("it froze") && text.contains("- pi: checking…"));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn an_issue_that_cannot_be_written_stays_open() {
+        let (mut app, _) = board_app();
+        let dir = tempfile::tempdir().unwrap();
+        // A file in the place of the folder.
+        std::fs::write(dir.path().join("tmp"), "").unwrap();
+        let file = dir.path().join("tmp/bug-1.md");
+        let draft = commands::BugDraft::new("it froze", None);
+        assert!(app.save_issue(draft, &file).is_none());
+        assert!(matches!(&app.overlay, Some(Overlay::Bug(d)) if d.title == "it froze"));
+        assert!(
+            app.status_message.contains("cannot write"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn the_kept_issue_path_is_visible_at_100_columns() {
+        let (mut app, _) = board_app();
+        let file = commands::issue_file();
+        let error = "To get started with GitHub CLI, please run:  gh auth login ".repeat(4);
+        app.filed_tx
+            .send(commands::not_filed(&file, &error))
+            .unwrap();
+        app.poll_filed();
+        let screen = draw_rows(&mut app, 100, 30);
+        assert!(
+            find_text(&screen, &tilde(&file)).is_some(),
+            "{}",
+            screen.join("\n")
+        );
+    }
+
+    #[test]
+    fn btw_says_that_pi_models_are_loading() {
+        let (mut app, _) = board_app();
+        app.pi_models_rx = Some(std::sync::mpsc::channel().1);
+        assert!(!app.run_command("btw", "why?"));
+        assert_eq!(
+            app.status_message,
+            "pi's models are still loading; try again in a moment"
+        );
+    }
+
+    #[test]
+    fn a_command_that_needs_pi_models_starts_one_load() {
+        let (mut app, _) = board_app();
+        app.pi_models = Some(vec![sail_model("a/first")]);
+        app.need_pi_models();
+        assert!(app.pi_models_rx.is_none());
+        app.pi_models = None;
+        assert!(!app.run_command("btw", "why?"));
+        assert!(app.pi_models_rx.is_some());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.pi_models_rx = Some(rx);
+        app.need_pi_models();
+        let still = app.pi_models_rx.as_ref().unwrap().try_recv();
+        assert_eq!(still, Err(std::sync::mpsc::TryRecvError::Empty));
     }
 
     #[test]
