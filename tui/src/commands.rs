@@ -670,8 +670,11 @@ fn enter_text(name: &str, text: &str) -> bool {
 /// Keys pressed by a person who looks at session `name`'s terminal. They
 /// never land in the middle of a message being typed. `still` is asked just
 /// before: false when the terminal shows something else by now, and then
-/// nothing is sent and the answer is false.
+/// nothing is sent and the answer is false. A Sailbox is woken first: only
+/// then the terminal is as it is now, and keys arrive.
 pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<bool, String> {
+    crate::remote::wake_named(name)
+        .map_err(|e| format!("not sent: the Sailbox did not wake: {e}"))?;
     let _stay = delivery_lock(name);
     let _guard = send_lock(name);
     if !still() {

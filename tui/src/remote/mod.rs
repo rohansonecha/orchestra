@@ -622,12 +622,19 @@ pub fn json_for(db: &Db, sess: &Session) -> Value {
     if !sess.remote {
         return Value::Null;
     }
-    let boxes = db.remote_all_of(&sess.id);
+    json_of(sess, &db.remote_all_of(&sess.id))
+}
+
+/// `json_for` with every box the session has had, oldest first.
+pub fn json_of(sess: &Session, boxes: &[RemoteBox]) -> Value {
+    if !sess.remote {
+        return Value::Null;
+    }
     let last = boxes.last();
     json!({
         "box": last.map(|b| b.box_id.as_str()).filter(|b| !b.is_empty()),
         "state": last.map_or(STARTING, |b| b.state.as_str()),
-        "cost_usd": cost_usd(&boxes),
+        "cost_usd": cost_usd(boxes),
     })
 }
 

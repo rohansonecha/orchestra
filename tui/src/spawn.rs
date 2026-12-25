@@ -42,8 +42,6 @@ pub struct Request {
     pub said: Option<String>,
     /// The whole task's model; None = each phase's.
     pub model: Option<Target>,
-    /// Run its agent on a Sailbox.
-    pub remote: bool,
 }
 
 /// Footer appended to a spawned task's prompt so the new agent knows where
@@ -211,9 +209,19 @@ pub fn no_repo_error(project: &str, tried: &[PathBuf]) -> String {
     )
 }
 
-/// Create the session (worktree, tmux, agent) and its Kanban task. Also
-/// returns the worktree's warnings.
+/// `create_on`, on a Sailbox when the project's tasks run there by default.
 pub fn create(db: &mut Db, req: &Request) -> Result<(Session, Vec<String>), String> {
+    let remote = req.no_repo.is_none() && remote::by_default(&req.project);
+    create_on(db, req, remote)
+}
+
+/// Create the session (worktree, tmux, agent) and its Kanban task. Also
+/// returns the worktree's warnings. `remote`: run its agent on a Sailbox.
+pub fn create_on(
+    db: &mut Db,
+    req: &Request,
+    remote: bool,
+) -> Result<(Session, Vec<String>), String> {
     let prompt = req.prompt.trim();
     if prompt.is_empty() {
         return Err("empty prompt".into());
@@ -225,7 +233,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<(Session, Vec<String>), Stri
         db.phase_target(&req.phase).as_ref(),
         &config,
     );
-    if req.remote {
+    if remote {
         if req.no_repo.is_some() {
             return Err("a remote agent needs a git repository: drop --no-repo".into());
         }
@@ -237,7 +245,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<(Session, Vec<String>), Stri
     let name = session::generate_name(title.as_deref().unwrap_or(prompt));
     let mut sess = Session::new(name, prompt.to_string(), String::new(), target.backend);
     sess.model = target.model.clone();
-    sess.remote = req.remote;
+    sess.remote = remote;
     sess.title = title;
 
     let repo = match &req.no_repo {
@@ -560,7 +568,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| !a.no_repo && remote::by_default(&project));
 
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
-    let (sess, warnings) = create(
+    let (sess, warnings) = create_on(
         &mut db,
         &Request {
             prompt,
@@ -575,8 +583,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             mode: a.mode(),
             said: a.said.clone(),
             model,
-            remote,
         },
+        remote,
     )?;
     for w in &warnings {
         eprintln!("warning: {w}");
@@ -629,7 +637,6 @@ mod tests {
             mode: None,
             said: None,
             model: None,
-            remote: false,
         }
     }
 
@@ -836,7 +843,6 @@ mod tests {
                 mode: None,
                 said: None,
                 model: None,
-                remote: false,
             },
         )
         .unwrap_err();

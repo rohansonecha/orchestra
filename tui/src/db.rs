@@ -612,6 +612,8 @@ pub struct BoardRead {
     pub leads: Vec<LeadRow>,
     pub projects: Vec<String>,
     pub phases: Phases,
+    /// Every Sailbox a session has had, oldest first, by session id.
+    pub boxes: HashMap<String, Vec<RemoteBox>>,
 }
 
 /// Collect a query's rows. A row that does not decode (a value this
@@ -1195,6 +1197,14 @@ impl Db {
     /// Every box, ended ones too, oldest first.
     pub fn remote_all(&self) -> Vec<RemoteBox> {
         self.remote_rows("ORDER BY created_at, rowid", [])
+    }
+
+    fn remote_by_session(&self) -> HashMap<String, Vec<RemoteBox>> {
+        let mut all: HashMap<String, Vec<RemoteBox>> = HashMap::new();
+        for b in self.remote_all() {
+            all.entry(b.session_id.clone()).or_default().push(b);
+        }
+        all
     }
 
     /// Every box that has not ended.
@@ -2610,6 +2620,7 @@ impl Db {
             leads: self.try_leads()?,
             projects: self.try_list_projects()?,
             phases: self.try_phases()?,
+            boxes: self.remote_by_session(),
         };
         tx.commit()?;
         Ok(board)

@@ -4427,8 +4427,8 @@ impl App {
                                 mode: None,
                                 said: None,
                                 model: task_model,
-                                remote: origin.remote || crate::remote::by_default(&project),
                             },
+                            remote,
                         )?;
                         let said = format!(
                             "Started {what} {} in {project} · {}",

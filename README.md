@@ -290,7 +290,7 @@ The session behaves like a local one: the same pane, board, messages, approvals 
 | holds | the repo with its history, the session's transcript, its task's documents, your skills and `CLAUDE.md` |
 | can use, but not read | the Claude token, only for `api.anthropic.com`; the GitHub token, only for the session's own repo; for pi, the Sail key, only for models. Sail adds them to requests on their way out, and the box sees placeholders |
 | never gets | `~/.orchestra/env`, ignored files (also those in `.worktreeinclude`), other tasks' documents, the Claude refresh token |
-| can ask this machine | `orchestra task` for its own task, and `orchestra project notify`; anything else, such as `orchestra spawn`, is refused |
+| can ask this machine | `orchestra task` for its own task, and `orchestra project notify`; anything else, such as `orchestra spawn` or `orchestra artifact`, is refused |
 
 Outbound internet is open, and an agent can push to its own repo and use your Claude subscription while its box lives.
 
@@ -312,7 +312,7 @@ ln -sf ~/.cargo/bin/* /usr/local/bin/
 
 `orchestra remote list` shows every box; `wake`, `sleep`, `save` and `end <session>` act on one, and `sweep` ends unused ones now.
 
-**Limits.** No Codex. The agent's own timers stop while its box sleeps; `/loop` runs here and wakes it. GitHub's GraphQL API is refused, and with it `gh pr create`; agents are told to use the REST API.
+**Limits.** No Codex. An agent on a Sailbox cannot publish artifacts (`orchestra artifact`). The agent's own timers stop while its box sleeps; `/loop` runs here and wakes it. GitHub's GraphQL API is refused, and with it `gh pr create`; agents are told to use the REST API.
 
 ### Sessions from outside orchestra
 

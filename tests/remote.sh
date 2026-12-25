@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="life calls link lost done upgrade aside branch quiet"
+PARTS="life calls link lost done upgrade aside branch quiet web"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -125,6 +125,19 @@ answers() { until_true "${2:-20}" says "$1"; }
 calls() { sail "len(s['calls'])"; }
 refused() { [ "$(sail "log.count('refused: $1')")" -gt 0 ]; }
 retry_now() { tmux send-keys -t "=$S:" Enter; } # the link waits 30 s after an error
+serve() { # sets URL, TOKEN and SERVE_PID
+    TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    ( umask 077; echo "$TOKEN" > "$O/web-token" )
+    local port; port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+    URL="http://127.0.0.1:$port"
+    "$BIN" serve "127.0.0.1:$port" > "$HOME/serve" 2>&1 & SERVE_PID=$!
+    until_true 10 curl -s -o /dev/null "$URL/" || cat "$HOME/serve"
+}
+api() { # api <path under /api/v2> [curl options]: the answer, and its code on a last line
+    local path="$1"; shift
+    curl -s -m 60 -w '\n%{http_code}' -H "Authorization: Bearer $TOKEN" "$@" "$URL/api/v2/$path"
+}
+code() { api "$@" | tail -1; }
 asleep() { is "$1" sleeping && [ "$(state)" = sleeping ]; }
 
 # --- parts ---
@@ -138,8 +151,9 @@ test_life() {
     ok "and answered" answers "[2] you said: hello there"
     send "run: echo new > new.txt && git add new.txt && git commit -qm 'from the box' && echo more >> file && echo loose > loose.txt; echo x > ignored; git status --short"
     ok "the agent works in the same directory" answers "?? loose.txt"
-    ok "a commit reaches the worktree" until_true 20 test -f "$WT/new.txt"
-    check "with its message" "$(git -C "$WT" log -1 --format=%s)" "from the box"
+    # The files come a moment before the branch moves to their commit.
+    ok "a commit reaches the worktree" until_true 20 sh -c "git -C '$WT' log -1 --format=%s | grep -qx 'from the box'"
+    ok "with its file" test -f "$WT/new.txt"
     ok "an uncommitted change too" grep -q more "$WT/file"
     ok "and an untracked file" test -f "$WT/loose.txt"
     ok "but no ignored one" test ! -e "$WT/ignored"
@@ -245,13 +259,12 @@ test_done() {
     send "run: echo late > late.txt"
     answers "[3] exit 0" || true
     # The phone page's board.
-    local port; port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
-    "$BIN" serve "127.0.0.1:$port" > "$HOME/serve" 2>&1 & local serve=$!
-    ok "the phone page shows the box" until_true 10 sh -c "curl -s http://127.0.0.1:$port/api/board | python3 -c \"
+    serve
+    ok "the phone page shows the box" until_true 10 sh -c "curl -s -H 'Authorization: Bearer $TOKEN' $URL/api/board | python3 -c \"
 import json, sys
 t = json.load(sys.stdin)['tasks'][0]
 assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/null"
-    kill $serve
+    kill "$SERVE_PID"
     "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
     # The board cleans up two minutes after the move.
     sql "update phase_transitions set created_at = created_at - 130"
@@ -353,6 +366,48 @@ test_quiet() {
     local before; before="$(calls)"
     sleep 15
     check "and then no call is made" "$(sail "s['calls'][$before:]")" "[]"
+}
+
+test_web() {
+    echo "--- the web GUI on an agent on a Sailbox ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    check "this machine's cargo settings stay here" "$(grep -oiE 'cargo[-_][a-z]*' "$O/remote/$ID/start.json" | sort -u)" ""
+    send ask
+    ok "it sleeps on a question" until_true 25 asleep sb_1
+    serve
+    ok "the chat says how its box is" until_true 10 sh -c "curl -s -H 'Authorization: Bearer $TOKEN' $URL/api/v2/state | python3 -c \"
+import json, sys
+r = json.load(sys.stdin)['chats'][0]['remote']
+assert r['box'] == 'sb_1' and r['state'] == 'sleeping' and 'cost_usd' in r\" 2>/dev/null"
+    local wakes menu; wakes="$(box sb_1 wakes)"
+    curl -sN -m 10 -H "Authorization: Bearer $TOKEN" "$URL/api/v2/events?chat=$ID" > "$HOME/events" & local events=$!
+    for _ in 1 2 3 4 5 6 7 8 9; do
+        check "looking works" "$(code "chats/$ID") $(code "chats/$ID/screen")" "200 200"; sleep 1
+    done
+    wait $events || true
+    check "and does not wake it" "$(test -s "$HOME/events" && box sb_1 wakes)" "$wakes"
+    menu="$(api "chats/$ID" | head -1 | python3 -c "import json, sys; print(json.load(sys.stdin)['prompt']['id'])")"
+    check "keys for another question are refused" "$(code "chats/$ID/keys" -d '{"keys":["2"],"prompt":"other"}')" 409
+    ok "it sleeps on" until_true 25 asleep sb_1
+    check "an answer is taken while it sleeps" "$(code "chats/$ID/keys" -d "{\"keys\":[\"2\"],\"prompt\":\"$menu\"}")" 200
+    ok "and reaches the agent" answers "[2] chose coffee"
+    local image; image="$(curl -s -H "Authorization: Bearer $TOKEN" -H 'X-Orchestra-Page: 1' --data-binary $'\xff\xd8\xff\xe0picture\xff\xd9' "$URL/api/uploads" | python3 -c "import json, sys; print(json.load(sys.stdin)['id'])")"
+    check "a message with an image is taken" "$(code "chats/$ID/messages" -d "{\"text\":\"look\",\"images\":[\"$image\"],\"msg_id\":\"msg-0001\"}")" 200
+    ok "and answered" answers "[3] you said: look" 30
+    ok "the image is in the box" sh -c "find '$BOXES/sb_1/home' -name '$image*' | grep -q ."
+    check "interrupt works" "$(code "chats/$ID/interrupt" -X POST)" 200
+    check "rename works" "$(code "chats/$ID/rename" -d '{"title":"Other"}') $(field title)" "200 Other"
+    check "Codex is refused" "$(code "chats/$ID/model" -d '{"model":"codex"}' > /dev/null; sleep 2; api state | head -1 | grep -c 'Codex cannot run on a Sailbox')" 1
+    check "a model switch is taken" "$(code "chats/$ID/model" -d '{"model":"claude:sonnet"}')" 200
+    ok "and the agent goes on with it" until_true 40 sh -c "tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -t '=$S:' | grep -q 'resumed after 3'"
+    check "stop works" "$(code "chats/$ID/stop" -X POST)" 200
+    ok "its box sleeps then" until_true 20 asleep sb_1
+    check "resume works" "$(code "chats/$ID/resume" -X POST)" 200
+    ok "a message is answered" send "back again"
+    ok "by the same conversation" answers "[4] you said: back again" 30
+    kill "$SERVE_PID"
+    no_secrets
 }
 
 no_secrets() {
