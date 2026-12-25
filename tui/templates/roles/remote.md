@@ -6,7 +6,8 @@ the same as on Rohan's main machine: your repo, `~/.orchestra/tasks/`, and
 
 - **Your work is saved to the main machine by itself**: commits, uncommitted
   and untracked files, whenever you finish a turn. Ignored files stay here.
-  Files that change on the main machine arrive here before your next message.
+  Files that change on the main machine arrive here before your next message;
+  those that change while you work, with the first message after your turn.
 - **`orchestra task …` and `orchestra project notify "<text>"` work** and act
   on your own task. Other orchestra commands, such as `orchestra spawn` or
   `orchestra artifact`, do not: ask the task's orchestrator or Rohan. A worker you start with

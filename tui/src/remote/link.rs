@@ -40,6 +40,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(600);
 /// A save that fails holds up the sleep this long at most.
 const SAVE_PATIENCE: Duration = Duration::from_secs(300);
 const SAVE_RETRY: Duration = Duration::from_secs(30);
+/// A message waits this long for a job that runs, to bring files with it.
+const JOB_PATIENCE: Duration = Duration::from_secs(20);
 const FIRST_DELAY: Duration = Duration::from_secs(30);
 const MOST_DELAY: Duration = Duration::from_secs(300);
 /// Attempts to connect again before the pane shows an error.
@@ -273,6 +275,7 @@ enum Event {
     Prepared(Result<(), String>),
     Saved(Instant, Result<Saved, String>),
     Slept(Result<(), String>),
+    Pushed,
     Called(CallReply),
 }
 
@@ -283,6 +286,7 @@ enum Job {
     Prepare,
     Save,
     Sleep,
+    Push,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +301,8 @@ struct Waiter {
     stream: UnixStream,
     ask: Ask,
     since: Instant,
+    /// What changed here is in the box, for a `Wake`.
+    pushed: bool,
     /// The ping whose answer ends a `Wake`.
     ping: Option<u64>,
 }
@@ -574,7 +580,7 @@ impl Link {
             if self.job.is_none() && !self.asleep && self.sleep_next.is_some() {
                 self.start_sleep();
             }
-            if !matches!(self.job, Some(Job::Save | Job::Sleep)) {
+            if !matches!(self.job, Some(Job::Save | Job::Sleep | Job::Push)) {
                 return;
             }
             if let Ok(e) = self.rx.recv_timeout(Duration::from_millis(100)) {
@@ -849,6 +855,7 @@ impl Link {
                 self.active = Instant::now();
                 self.answer(Some(Ask::Sleep), |_| true, Err(&e));
             }
+            Event::Pushed => {}
             Event::Called(r) => {
                 self.calling = false;
                 self.active = Instant::now();
@@ -1289,6 +1296,7 @@ impl Link {
             stream: s,
             ask,
             since: Instant::now(),
+            pushed: false,
             ping: None,
         };
         let starting = self.row.is_none() || !self.shown;
@@ -1330,6 +1338,38 @@ impl Link {
         }
     }
 
+    /// Bring the files changed here to an agent that waits, before the message
+    /// it is about to get; true until that is done. One that works gets them
+    /// with its next message after the turn.
+    fn pushes(&mut self) -> bool {
+        let new = |w: &&mut Waiter| w.ask == Ask::Wake && !w.pushed;
+        let Some(first) = self.waiters.iter_mut().filter(new).map(|w| w.since).min() else {
+            return self.job == Some(Job::Push);
+        };
+        if self.job.is_some() {
+            // It may be a save that takes long; the message goes all the same.
+            return self.job == Some(Job::Push) || first.elapsed() < JOB_PATIENCE;
+        }
+        self.waiters.iter_mut().for_each(|w| w.pushed = true);
+        let works = app::pane_capture(&self.pane, 12)
+            .is_none_or(|t| app::classify_pane(&t) == PaneState::Working);
+        if works {
+            return false;
+        }
+        let sess = self.sess.clone_for_read();
+        self.start_job(Job::Push, move |_| {
+            let pushed = Db::open_default().and_then(|db| {
+                let sail = Sail::open().map_err(setup::said)?;
+                super::push_work(&db, &sail, &sess)
+            });
+            if let Err(e) = pushed {
+                super::log(&format!("{}: work not sent: {e}", sess.name));
+            }
+            Event::Pushed
+        });
+        true
+    }
+
     /// Once the box runs: send what changed here, then a ping. Its answer
     /// says that the agent has all of it and that its screen is up to date.
     fn wake_waiters(&mut self) {
@@ -1343,7 +1383,7 @@ impl Link {
             && self.replay_to.is_none()
             && self.conn.as_ref().is_some_and(|c| c.greeted && c.known);
         let new = |w: &Waiter| w.ask == Ask::Wake && w.ping.is_none();
-        if !up || !self.waiters.iter().any(new) {
+        if !up || !self.waiters.iter().any(new) || self.pushes() {
             return;
         }
         self.send_docs();
