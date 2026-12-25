@@ -1,8 +1,7 @@
 // cleanup.rs — stop a task's agents when their work is done, and clean up a
 // task when it moves to Done. Never deletes records: only tmux sessions,
-// the task's worktrees (uncommitted work is committed to the branch first),
-// merged branches (unmerged ones are kept), and an oversized shared cargo
-// build dir. `orchestra watch` runs it (`tick`).
+// the task's worktrees (uncommitted work is committed to the branch first)
+// and merged branches (unmerged ones are kept). `orchestra watch` runs it (`tick`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::app::{classify_pane, has_background_work, pane_capture, PaneState};
-use crate::cargo_share;
 use crate::db::{CleanupRow, Db, Member, TaskRecord, WorkerBrief};
 use crate::docs::{self, DocStatus};
 use crate::docwatch;
@@ -29,7 +27,7 @@ pub fn log_path() -> PathBuf {
 
 /// Append one line, prefixed with the local time, to cleanup.log. Errors
 /// are ignored; nothing is written from tests.
-fn log(line: &str) {
+pub(crate) fn log(line: &str) {
     use std::io::Write;
     if cfg!(test) {
         return;
@@ -774,44 +772,6 @@ pub struct Report {
     pub branches_kept: Vec<String>,
 }
 
-/// The shared cargo build dir (`cargo_share::DIR`) is deleted at Done cleanup
-/// once it is larger than this.
-pub const SHARED_BUILD_CAP: u64 = 4 << 30;
-
-/// Whether a `cargo` process may be running: false only when pgrep runs and
-/// reports no match (exit 1). A missing pgrep or any other result counts as
-/// running, so the shared build dir is never deleted under a build.
-fn cargo_running() -> bool {
-    match std::process::Command::new("pgrep")
-        .args(["-x", "cargo"])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-    {
-        Ok(st) => st.code() != Some(1),
-        Err(_) => true,
-    }
-}
-
-/// Delete the build dirs the worktrees of `root` share: the current one when
-/// it is larger than `cap`, the one older versions used whatever its size.
-/// Nothing while cargo runs. Returns what was deleted, with its size.
-fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf, u64)> {
-    if cargo_running {
-        return Vec::new();
-    }
-    [(cargo_share::DIR, Some(cap)), (cargo_share::OLD_DIR, None)]
-        .into_iter()
-        .map(|(rel, cap)| (root.join(rel), cap))
-        .filter(|(dir, _)| dir.exists())
-        .map(|(dir, cap)| (worktree::dir_size(&dir), dir, cap))
-        .filter(|(size, dir, cap)| {
-            cap.is_none_or(|cap| *size > cap) && std::fs::remove_dir_all(dir).is_ok()
-        })
-        .map(|(size, dir, _)| (dir, size))
-        .collect()
-}
-
 /// Clean up a Done task: stop every agent (orchestrator included), fetch the
 /// base, and remove every owned worktree. Cargo target dirs are deleted, then
 /// uncommitted work is committed to the worktree's branch (a detached HEAD is
@@ -820,9 +780,7 @@ fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf
 /// unmerged ones are kept (`branches_kept`), and any other branch checked out
 /// in the worktree is left alone. A
 /// worktree is kept only when saving or removing it fails; those are recorded
-/// and retried later (see `needs_cleaning`). Finally the repo's shared cargo
-/// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs,
-/// and the one older versions used (`cargo_share::OLD_DIR`) whatever its size.
+/// and retried later (see `needs_cleaning`).
 /// Session state files, transcripts, documents and DB rows are never touched.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session, |s| {
@@ -842,7 +800,6 @@ fn cleanup_with<L>(
     let mut r = Report::default();
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
-    let mut roots: Vec<PathBuf> = Vec::new();
     // Several sessions can share a worktree: all of them stop, and all work on
     // Sailboxes comes back, before one is removed.
     let mut stopped: Vec<Session> = Vec::new();
@@ -917,9 +874,6 @@ fn cleanup_with<L>(
         if !fetched.contains(&(repo_root.clone(), base.clone())) {
             let _ = worktree::fetch_base(&repo_root, &base, std::time::Duration::from_secs(20));
             fetched.push((repo_root.clone(), base.clone()));
-        }
-        if !roots.contains(&repo_root) {
-            roots.push(repo_root.clone());
         }
         let short_id = short(task_id);
         let work = match worktree::current_branch(&wt) {
@@ -1002,15 +956,6 @@ fn cleanup_with<L>(
         }
     }
     drop(quiet);
-    for root in &roots {
-        for (dir, size) in remove_build_dirs(root, SHARED_BUILD_CAP, cargo_running()) {
-            log(&format!(
-                "removed shared build dir {} ({:.1} GiB)",
-                dir.display(),
-                size as f64 / (1u64 << 30) as f64
-            ));
-        }
-    }
     let kept = r.kept.join("\n");
     // Log kept worktrees only when the list changed since the last check,
     // so the hourly retry does not repeat them.
@@ -1036,35 +981,6 @@ fn cleanup_with<L>(
 mod tests {
     use super::*;
     use crate::classify::IngestKind;
-
-    #[test]
-    fn build_dirs_are_removed_by_size() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let shared = root.join(cargo_share::DIR);
-        let old = root.join(cargo_share::OLD_DIR);
-        assert_eq!(remove_build_dirs(root, 0, false), []);
-        for dir in [&shared, &old] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("out"), [0; 100]).unwrap();
-        }
-        let size = worktree::dir_size(&shared);
-        assert!(size >= 100, "{size}");
-
-        assert_eq!(remove_build_dirs(root, 0, true), []);
-        assert!(shared.exists() && old.exists(), "cargo runs");
-        assert_eq!(
-            remove_build_dirs(root, size, false),
-            [(old.clone(), size)],
-            "the shared one is at the cap"
-        );
-        assert!(shared.exists() && !old.exists());
-        assert_eq!(
-            remove_build_dirs(root, size - 1, false),
-            [(shared.clone(), size)]
-        );
-        assert!(!shared.exists());
-    }
 
     #[test]
     fn worker_finished_rule() {

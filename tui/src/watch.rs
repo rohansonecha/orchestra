@@ -154,6 +154,7 @@ pub fn run() -> anyhow::Result<()> {
                 crate::artifact::tick(&db, now);
                 if !changed {
                     crate::cleanup::tick(now, true);
+                    crate::cargo_trim::tick(now);
                     crate::remote::upkeep::tick(now);
                 }
                 env_backup.tick();
