@@ -3,7 +3,8 @@
 # orchestra cleans the task up, or while git still fills the folder it makes
 # again (tui/src/folder.rs): the agent always starts in a whole folder, the
 # folder is cleaned up again later, and the board never waits. Also a change of
-# the model and a move out of Done during the cleanup.
+# the model and a move out of Done during the cleanup, and a message while
+# another resume starts the agent.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
 # on a private tmux socket and a temp HOME. Takes about three minutes.
 set -euo pipefail
@@ -183,6 +184,23 @@ check "pgrep: the row names the folder" "$(kept "$TASK2")" "$WT2: made again for
 api "$(field "$ORCH2" id)/stop" -X POST >/dev/null
 sql "update cleanups set checked_at = checked_at - 3700 where task_id = '$TASK2'"
 check "pgrep: once stopped, the folder is removed" "$(yes_if until_true 40 gone "$WT2")" yes
+
+echo "--- a message while another resume starts the agent ---"
+until_true 10 has_row "$TASK2" || true
+BEFORE="$(starts "$WT2")"
+started_again() { [ "$(starts "$WT2")" -gt "$BEFORE" ] && ready "$ORCH2"; }
+# Shorter than the 6 s that a start of its own is watched for.
+slowly smudge 2
+api "$(field "$ORCH2" id)/resume" -X POST >/dev/null & RESUME=$!
+check "resume: git fills the folder" "$(yes_if until_true 20 test -e "$HOME/in-smudge")" yes
+say "$ORCH2" "a quick reply" & SAY=$!
+check "resume: the agent is ready" "$(yes_if until_true 30 started_again)" yes
+check "resume: the message is there within 3 s" "$(yes_if until_true 3 answered "$ORCH2" "a quick reply")" yes
+quick smudge
+wait "$RESUME" "$SAY"
+until_true 20 answered "$ORCH2" "a quick reply" || true
+check "resume: one agent is started" "$(starts "$WT2")" "$((BEFORE + 1))"
+check "resume: the message is entered once" "$(grep -cF "a quick reply" "$HOME/fake-entered")" 1
 
 echo "--- two sessions of a folder that git still fills ---"
 finish "$TASK3"

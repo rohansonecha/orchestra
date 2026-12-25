@@ -289,11 +289,14 @@ fn resume_tries(sess: &mut Session) -> Result<(), String> {
 }
 
 /// Start the agent of `sess` and wait until it can take input or has exited
-/// (its tmux session is then killed).
+/// (its tmux session is then killed). Does not wait for an agent that someone
+/// else started meanwhile: sending waits for the input box.
 fn resume_once(sess: &mut Session) -> Result<Resume, String> {
     let started = Instant::now();
-    if let Err(e) = crate::session::resume(sess) {
-        return Err(format!("could not resume {}: {e}", sess.name));
+    match crate::session::resume(sess) {
+        Ok(true) => {}
+        Ok(false) => return Ok(Resume::Ready),
+        Err(e) => return Err(format!("could not resume {}: {e}", sess.name)),
     }
     // An agent that exits within 5 s leaves the wrapper's "Press Enter"
     // prompt; typing there would restart it and drop the text.

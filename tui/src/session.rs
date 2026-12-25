@@ -2403,8 +2403,8 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
 /// which runs git, and a cleanup of its task is waited for: not on the UI
 /// thread. A session renamed or switched
 /// since `sess` was read is started as it is saved; one deleted since is not
-/// started.
-pub fn resume(sess: &mut Session) -> Result<(), String> {
+/// started. Returns whether it started the agent: false when it already ran.
+pub fn resume(sess: &mut Session) -> Result<bool, String> {
     // Typing a reply starts the agent, and Enter must not start it a second
     // time; a cleanup of its task must not remove the folder under it.
     let _folder = crate::folder::lock(sess)?;
@@ -2442,7 +2442,7 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
         // Already resumed by someone else: keep its agent and its marker. What
         // was read above may be older than a switch that started it.
         update(sess, |s| s.stopped = None);
-        return Ok(());
+        return Ok(false);
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Initializing;
@@ -2453,7 +2453,7 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
         let _ = std::fs::remove_file(ready_marker(&sess.name));
         return Err(deleted_error(sess));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Words of a session name before its number, and their longest total length.

@@ -4865,7 +4865,7 @@ impl App {
             let _ = tx.send(ResumeDone {
                 session,
                 said: shown,
-                result: result.map(|()| note),
+                result: result.map(|_| note),
             });
         });
         said
