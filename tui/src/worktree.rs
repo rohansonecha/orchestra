@@ -60,40 +60,32 @@ fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// `git fetch --quiet <remote> <branch>`, killed after `timeout` if given.
+/// How long the fetch before a new worktree may take.
+const FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `git fetch --quiet <remote> <branch>`, killed after `limit`.
 /// Never prompts for credentials.
 pub fn fetch(
     dir: &Path,
     remote: &str,
     branch: &str,
-    timeout: Option<std::time::Duration>,
+    limit: std::time::Duration,
 ) -> Result<(), String> {
-    let Some(limit) = timeout else {
-        return run(dir, &["fetch", "--quiet", remote, branch]).map(|_| ());
-    };
-    let mut child = Command::new("git")
-        .args(["fetch", "--quiet", remote, branch])
+    let mut cmd = Command::new("git");
+    cmd.args(["fetch", "--quiet", remote, branch])
         .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("git fetch: {e}"))?;
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) if st.success() => return Ok(()),
-            Ok(Some(st)) => return Err(format!("git fetch {remote} {branch} failed ({st})")),
-            Ok(None) if start.elapsed() >= limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("git fetch {remote} {branch} timed out"));
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(e) => return Err(format!("git fetch: {e}")),
-        }
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = crate::proc::output_within(&mut cmd, limit).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => format!("git fetch {remote} {branch} timed out"),
+        _ => format!("git fetch: {e}"),
+    })?;
+    if out.status.success() {
+        return Ok(());
     }
+    Err(format!(
+        "git fetch {remote} {branch} failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
 }
 
 /// Fetch the branch behind a remote-tracking `base_ref` (`origin/main` →
@@ -111,7 +103,7 @@ pub fn fetch_base(
     if !remotes.lines().any(|r| r.trim() == remote) {
         return Ok(());
     }
-    fetch(repo_root, remote, branch, Some(timeout))
+    fetch(repo_root, remote, branch, timeout)
 }
 
 /// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
@@ -146,7 +138,7 @@ pub fn create_worktree_from(
 
     let base_ref = base.unwrap_or(&repo.base_ref);
     if let (None, Some(b)) = (base, repo.remote_branch()) {
-        if let Err(e) = fetch(&repo.root, "origin", b, None) {
+        if let Err(e) = fetch(&repo.root, "origin", b, FETCH_WAIT) {
             // Offline or auth trouble: branch from the last-fetched ref.
             warnings.push(format!("fetch failed, using cached {}: {e}", repo.base_ref));
         }
@@ -560,6 +552,23 @@ mod tests {
         detect,
         tests::{clone_fixture, orchestra_worktrees},
     };
+
+    #[test]
+    fn a_hung_fetch_times_out() {
+        use crate::repo::tests::sh;
+        let tmp = tempfile::tempdir().unwrap();
+        sh(tmp.path(), &["init", "-q"]);
+        sh(
+            tmp.path(),
+            &["remote", "add", "origin", "ssh://nowhere.invalid/x"],
+        );
+        sh(tmp.path(), &["config", "core.sshCommand", "sleep 600 #"]);
+        let start = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(500);
+        let e = fetch(tmp.path(), "origin", "main", limit).unwrap_err();
+        assert!(e.contains("timed out"), "{e}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
 
     #[test]
     fn a_failed_add_leaves_no_worktree_or_branch() {

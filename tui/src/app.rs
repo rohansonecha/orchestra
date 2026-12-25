@@ -207,6 +207,8 @@ pub(crate) struct Activity {
     /// Rohan has its tmux session open.
     pub(crate) attached: bool,
     pub(crate) summary: Option<String>,
+    /// The API error its last turn ended on, while its agent is idle.
+    pub(crate) error: Option<String>,
     pub(crate) last_active: Option<u64>,
     /// Claude Code: background work left running after its turn, from its
     /// status bar, e.g. "2 shells, 1 monitor".
@@ -282,10 +284,7 @@ pub(crate) enum Overlay {
         body: String,
     },
     /// /issue draft waiting for Enter to file it.
-    Bug {
-        title: String,
-        body: String,
-    },
+    Bug(commands::BugDraft),
 }
 
 /// A finished switch or fork, from its worker thread. Converting a long
@@ -448,6 +447,8 @@ pub(crate) struct App {
     /// a second or two) so the picker opens instantly.
     pub(crate) pi_models: Option<Vec<(String, String, String)>>,
     pub(crate) pi_models_rx: Option<std::sync::mpsc::Receiver<Vec<(String, String, String)>>>,
+    /// The last finished load listed no pi models.
+    pub(crate) pi_models_empty: bool,
     /// mtime of pi's models.json when `pi_models` was loaded.
     pub(crate) pi_models_mtime: Option<SystemTime>,
     /// A newer build is installed: both views' headers say to restart.
@@ -456,6 +457,9 @@ pub(crate) struct App {
     /// Finished /spawn and /subtask workers: a status line or an error.
     pub(crate) spawn_tx: std::sync::mpsc::Sender<SpawnDone>,
     pub(crate) spawn_rx: std::sync::mpsc::Receiver<SpawnDone>,
+    /// Finished /issue filings, as status lines.
+    pub(crate) filed_tx: std::sync::mpsc::Sender<String>,
+    pub(crate) filed_rx: std::sync::mpsc::Receiver<String>,
     /// Replies typed in the RHS that are still being delivered, by session
     /// name, each with its send state (`commands::SEND_PENDING` …); shown in
     /// the preview until the agent takes them.
@@ -659,6 +663,7 @@ impl App {
         let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
+        let (filed_tx, filed_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
         let (pulled_tx, pulled_rx) = std::sync::mpsc::channel();
         let (lead_route_tx, lead_route_rx) = std::sync::mpsc::channel();
@@ -702,11 +707,14 @@ impl App {
             overlay: None,
             pi_models: None,
             pi_models_rx: None,
+            pi_models_empty: false,
             pi_models_mtime: None,
             new_build: false,
             side_rx: None,
             spawn_tx,
             spawn_rx,
+            filed_tx,
+            filed_rx,
             sending: HashMap::new(),
             sending_rows: Vec::new(),
             pulling: None,
@@ -979,6 +987,13 @@ impl App {
         }
     }
 
+    /// Load pi's models when there are none and no load runs.
+    fn need_pi_models(&mut self) {
+        if self.pi_models.is_none() && self.pi_models_rx.is_none() {
+            self.load_pi_models();
+        }
+    }
+
     /// Load the picker's pi models on a thread.
     fn load_pi_models(&mut self) {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1004,10 +1019,11 @@ impl App {
 
     /// Take a loaded list of pi models, and say what a reload changed.
     fn take_pi_models(&mut self, new: Vec<(String, String, String)>) {
+        self.pi_models_empty = new.is_empty();
+        if new.is_empty() {
+            return; // pi failed: the next one to need them tries again
+        }
         if let Some(old) = &self.pi_models {
-            if new.is_empty() && !old.is_empty() {
-                return; // pi failed to run
-            }
             let missing_in = |from: &[(String, String, String)],
                               list: &[(String, String, String)]| {
                 from.iter()
@@ -1029,6 +1045,21 @@ impl App {
             }
         }
         self.pi_models = Some(new);
+        self.refresh_picker();
+    }
+
+    /// Add the loaded models to an open model picker. The rows it shows stay
+    /// as they are: a digit key picks by row number.
+    fn refresh_picker(&mut self) {
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        if matches!(p.purpose, PickPurpose::MoveProject(_)) {
+            return;
+        }
+        for option in model_options(self.pi_models.as_deref().unwrap_or_default()) {
+            keep_option(&mut p.options, option);
+        }
     }
 
     /// Take a reload read by the poller (see `refresh_sessions`).
@@ -1736,6 +1767,13 @@ impl App {
             && !matches!(s.state, SessionState::Completed | SessionState::Failed)
         {
             Status::Waiting
+        } else if act.is_some_and(|a| a.error.is_some())
+            && !matches!(
+                s.state,
+                SessionState::Completed | SessionState::Failed | SessionState::Initializing
+            )
+        {
+            Status::Failing
         } else {
             match s.state {
                 SessionState::Initializing => Status::Starting,
@@ -3020,7 +3058,11 @@ impl App {
         if let Some((name, args)) =
             command::parse_reply(expand_pastes(&self.rhs_input, &self.rhs_pastes).trim())
         {
-            self.run_reply_command(&name, &args, &message);
+            if name == "switch" {
+                self.switch_from_reply(&args);
+            } else {
+                self.run_reply_command(&name, &args, &message);
+            }
             return;
         }
         let Some(idx) = self.rhs_session() else {
@@ -3082,6 +3124,28 @@ impl App {
                 row,
             });
         });
+    }
+
+    /// `/switch [target]` typed in the reply box: switch the agent the chat
+    /// shows, or pick its new model when no target is given. The box is
+    /// cleared only when the command is accepted.
+    fn switch_from_reply(&mut self, target: &str) {
+        let Some(idx) = self.rhs_session() else {
+            self.status_message = "No task selected".into();
+            return;
+        };
+        if target.is_empty() {
+            self.clear_rhs();
+            self.open_picker(PickPurpose::Switch(self.sessions[idx].name.clone()));
+            return;
+        }
+        match switch::resolve_target(target) {
+            Ok(t) => {
+                self.clear_rhs();
+                self.status_message = self.switch_session(idx, &t);
+            }
+            Err(e) => self.status_message = e,
+        }
     }
 
     /// An orchestra command typed in the reply box (see
@@ -3166,7 +3230,10 @@ impl App {
     /// so a repeated "yes" is drawn even when the last user line is "yes".
     pub(crate) fn rhs_chat_lines(&mut self, idx: usize) -> Vec<PreviewLine> {
         let mut lines = self.preview_lines_for(idx);
-        if self.status_of(&self.sessions[idx]) == agent_view::Status::Ready {
+        if matches!(
+            self.status_of(&self.sessions[idx]),
+            agent_view::Status::Ready | agent_view::Status::Failing
+        ) {
             if let Some(pr) = self
                 .pane_reply
                 .as_ref()
@@ -3434,7 +3501,12 @@ impl App {
                     .iter()
                     .any(|l| l.kind == kanban_view::PreviewKind::Queued)
             });
-        if status == agent_view::Status::Ready && shown_queue && interrupted.is_none() {
+        if matches!(
+            status,
+            agent_view::Status::Ready | agent_view::Status::Failing
+        ) && shown_queue
+            && interrupted.is_none()
+        {
             return EscAction::SendQueue;
         }
         let (_, delivered) = self.rhs_pending_texts(idx);
@@ -3813,9 +3885,49 @@ impl App {
         }
     }
 
+    /// File an /issue draft on a thread: gh and the versions can take long.
+    pub(crate) fn file_issue(&mut self, draft: commands::BugDraft) {
+        let file = commands::issue_file();
+        let Some(draft) = self.save_issue(draft, &file) else {
+            return;
+        };
+        self.status_message = "Filing the issue…".into();
+        let tx = self.filed_tx.clone();
+        std::thread::spawn(move || {
+            let filed = commands::write_issue(&file, &draft.full_body())
+                .map_err(|e| commands::not_filed(&file, &e))
+                .and_then(|()| commands::file_bug(&draft.title, &file));
+            let _ = tx.send(filed.map_or_else(|e| e, |url| format!("Filed {url}")));
+        });
+    }
+
+    /// Write a draft to `file` as far as it is known, so that quitting before
+    /// it is filed keeps its text. When that fails the draft stays open.
+    fn save_issue(
+        &mut self,
+        draft: commands::BugDraft,
+        file: &std::path::Path,
+    ) -> Option<commands::BugDraft> {
+        match commands::write_issue(file, &draft.body()) {
+            Ok(()) => Some(draft),
+            Err(e) => {
+                self.status_message = format!("not filed, cannot write {}: {e}", tilde(file));
+                self.overlay = Some(Overlay::Bug(draft));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn poll_filed(&mut self) {
+        while let Ok(line) = self.filed_rx.try_recv() {
+            self.status_message = line;
+        }
+    }
+
     pub(crate) fn refresh_activity(&mut self) {
         crate::health::timed("poll_side_answer", || self.poll_side_answer());
         crate::health::timed("poll_spawns", || self.poll_spawns());
+        crate::health::timed("poll_filed", || self.poll_filed());
         crate::health::timed("poll_lead_routes", || self.poll_lead_routes());
         crate::health::timed("poll_leads", || self.poll_leads());
         crate::health::timed("poll_sent", || self.poll_sent());
@@ -4037,6 +4149,7 @@ impl App {
                     looping: s.looping,
                     attached: s.attached,
                     summary: s.summary,
+                    error: s.error,
                     last_active,
                     background: s.background,
                 },
@@ -4291,9 +4404,17 @@ impl App {
                     self.status_message = "usage: /btw <question>".into();
                     return false;
                 }
-                let Some(model) = commands::side_model(self.config.model_for(Backend::Pi)) else {
-                    self.status_message =
-                        "/btw needs a pi model (add one to ~/.pi/agent/models.json)".into();
+                self.need_pi_models();
+                let Some(model) = commands::side_model(
+                    self.config.model_for(Backend::Pi),
+                    self.pi_models.as_deref().unwrap_or_default(),
+                ) else {
+                    self.status_message = if self.pi_models_empty {
+                        "/btw needs a pi model, and pi listed none (add one to ~/.pi/agent/models.json)"
+                    } else {
+                        "pi's models are still loading; try again in a moment"
+                    }
+                    .into();
                     return false;
                 };
                 let sess = self.sessions[i].clone_for_read();
@@ -4356,7 +4477,11 @@ impl App {
                     .unwrap_or_else(|| "default".into());
                 let parent_task = origin_task.as_ref().map(|t| t.id.clone());
                 let origin_project = origin_task.as_ref().map(|t| t.project.clone());
-                let model = commands::side_model(self.config.model_for(Backend::Pi));
+                self.need_pi_models();
+                let model = commands::side_model(
+                    self.config.model_for(Backend::Pi),
+                    self.pi_models.as_deref().unwrap_or_default(),
+                );
                 let tx = self.spawn_tx.clone();
                 let what = if sub { "sub-task" } else { "follow-up" };
                 self.status_message = format!(
@@ -4484,8 +4609,9 @@ impl App {
                     return false;
                 }
                 let sel = selected.map(|i| &self.sessions[i]);
-                let (title, body) = commands::bug_draft(args, sel, "");
-                self.overlay = Some(Overlay::Bug { title, body });
+                let draft = commands::BugDraft::new(args, sel);
+                draft.read_versions();
+                self.overlay = Some(Overlay::Bug(draft));
             }
             "suspend" => {
                 let Some(i) = need(self) else { return false };
@@ -4654,18 +4780,19 @@ impl App {
         }
     }
 
-    /// The options of the model picker.
+    /// The options of the model picker. Never waits for pi: its models join
+    /// an open picker when they arrive (`refresh_picker`).
     pub(crate) fn pick_options(&mut self) -> Vec<PickOption> {
-        if self.pi_models.is_none() {
-            // Still loading: wait for the background load rather than
-            // starting a second one.
-            self.pi_models = self.pi_models_rx.take().and_then(|rx| rx.recv().ok());
-        }
-        model_options(self.pi_models.get_or_insert_with(config::pi_models_table))
+        self.need_pi_models();
+        model_options(self.pi_models.as_deref().unwrap_or_default())
     }
 
     pub(crate) fn open_picker(&mut self, purpose: PickPurpose) {
-        let options = self.pick_options();
+        let mut options = self.pick_options();
+        // pi's models may still be loading.
+        if let Some(t) = self.picker_target(&purpose) {
+            keep_option(&mut options, current_option(t));
+        }
         let current = self.picker_current(&purpose, &options);
         self.overlay = Some(Overlay::Picker(Picker {
             purpose,
@@ -4689,7 +4816,13 @@ impl App {
                 .map(|t| t.project.as_str())?;
             return options.iter().position(|o| o.name == cur_proj);
         }
-        let (b, m) = match purpose {
+        let target = self.picker_target(purpose)?;
+        options.iter().position(|o| o.target == target)
+    }
+
+    /// The agent and model a model picker starts from.
+    fn picker_target(&self, purpose: &PickPurpose) -> Option<switch::Target> {
+        let (backend, model) = match purpose {
             PickPurpose::Switch(name) | PickPurpose::ForkSession(name) => {
                 let s = self.sessions.iter().find(|s| &s.name == name)?;
                 (s.backend, s.model.clone())
@@ -4698,19 +4831,14 @@ impl App {
                 let e = self.import.items.iter().find(|e| &e.id == id)?;
                 (e.backend, None)
             }
-            PickPurpose::PhaseDefault(phase) => {
-                let t = self.phase_target(phase);
-                (t.backend, t.model)
-            }
-            PickPurpose::MoveProject(_) => unreachable!(),
+            PickPurpose::PhaseDefault(phase) => return Some(self.phase_target(phase)),
+            PickPurpose::MoveProject(_) => return None,
             PickPurpose::Default => (
                 self.config.default_backend,
                 self.config.model_for(self.config.default_backend),
             ),
         };
-        options
-            .iter()
-            .position(|o| o.target.backend == b && o.target.model == m)
+        Some(switch::Target { backend, model })
     }
 
     pub(crate) fn apply_pick(&mut self, picker: Picker) {
@@ -4792,26 +4920,7 @@ impl App {
             return;
         };
         let now = session::unix_now();
-        let idle: Vec<usize> = (0..self.sessions.len())
-            .filter(|&i| {
-                let s = &self.sessions[i];
-                let recent_write = self
-                    .activity
-                    .get(&s.name)
-                    .and_then(|a| a.last_active)
-                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
-                matches!(
-                    s.state,
-                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
-                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
-                    && !recent_write
-                    && self
-                        .last_used
-                        .get(&s.name)
-                        .is_some_and(|t| t.elapsed() >= after)
-            })
-            .collect();
-        for i in idle {
+        for i in self.idle_sessions(after, now) {
             let used = self.idle_secs(i);
             // Read fresh: another window, the phone or the watcher may have
             // resumed it since the last scan.
@@ -4834,6 +4943,31 @@ impl App {
                 );
             }
         }
+    }
+
+    /// The sessions `suspend_idle` may stop: unused for `after`.
+    fn idle_sessions(&self, after: std::time::Duration, now: u64) -> Vec<usize> {
+        (0..self.sessions.len())
+            .filter(|&i| {
+                let s = &self.sessions[i];
+                let recent_write = self
+                    .activity
+                    .get(&s.name)
+                    .and_then(|a| a.last_active)
+                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
+                matches!(
+                    s.state,
+                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
+                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
+                    // A failing session stays up, so that the board keeps showing it.
+                    && self.status_of(s) != agent_view::Status::Failing
+                    && !recent_write
+                    && self
+                        .last_used
+                        .get(&s.name)
+                        .is_some_and(|t| t.elapsed() >= after)
+            })
+            .collect()
     }
 
     /// What `cleanup::session_may_stop` needs to know about a session.
@@ -5787,6 +5921,22 @@ pub(crate) fn model_options(pi_models: &[(String, String, String)]) -> Vec<PickO
     v
 }
 
+/// Add `option` at the end unless its target is already offered.
+fn keep_option(options: &mut Vec<PickOption>, option: PickOption) {
+    if !options.iter().any(|o| o.target == option.target) {
+        options.push(option);
+    }
+}
+
+/// The row for the current choice when `model_options` does not have it.
+fn current_option(target: switch::Target) -> PickOption {
+    PickOption {
+        name: target.label(),
+        desc: "the current choice".into(),
+        target,
+    }
+}
+
 fn insert_at(input: &mut String, cursor: &mut usize, text: &str) {
     let at = input
         .char_indices()
@@ -6243,6 +6393,20 @@ pub(crate) fn claude_spinner_line(line: &str) -> bool {
         && (after.strip_prefix(" (").is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) || after.trim().is_empty())
 }
 
+/// pi's line while it waits to repeat a failed request or makes room in the
+/// context, e.g. "⠹ Retrying (1/3) in 4s... (esc to cancel)" or
+/// "── ⠧ Context overflow detected, Auto-compacting... (escape to cancel) ──".
+/// Without the spinner at its start it is quoted text.
+fn pi_busy_line(l: &str) -> bool {
+    let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '─' || c == '━');
+    l.starts_with(['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'])
+        && (l
+            .split_once("Retrying (")
+            .is_some_and(|(_, after)| after.contains(") in "))
+            || l.contains("Auto-compacting...")
+            || l.contains("Compacting context..."))
+}
+
 /// Claude Code's line while a turn waits on background subagents,
 /// e.g. "✻ Waiting for 3 background agents to finish". It has no "…",
 /// so `claude_spinner_line` does not match it. Claude draws it at
@@ -6488,7 +6652,7 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(12)
-        .any(|l| claude_spinner_line(l));
+        .any(|l| claude_spinner_line(l) || pi_busy_line(l));
     // Waiting on background subagents is still a running turn.
     // Claude leaves old waiting lines in the transcript, and prints agent
     // reports below a live one. So the waiting line counts only right above
@@ -7139,6 +7303,54 @@ mod tests {
         );
     }
 
+    fn failing() -> Activity {
+        Activity {
+            error: Some("400: too long".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_failing_task_counts_as_need_you() {
+        let (mut app, _) = board_app();
+        app.activity.insert("a".into(), failing());
+        let text = draw_rows(&mut app, 600, 40).join("\n");
+        assert!(text.contains("1 need you"), "{text}");
+        assert!(
+            text.contains("orchestrator failing: 400: too long"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_failing_session_is_not_ready() {
+        use agent_view::Status;
+        let (mut app, _) = board_app();
+        app.activity.insert("a".into(), failing());
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Failing);
+        app.activity.get_mut("a").unwrap().working = true;
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Working);
+        app.activity.get_mut("a").unwrap().working = false;
+        app.sessions[0].state = SessionState::Completed;
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Stopped);
+    }
+
+    #[test]
+    fn a_failing_session_is_not_suspended() {
+        let (mut app, _) = board_app();
+        for name in ["a", "b"] {
+            app.last_used.insert(name.into(), Instant::now());
+        }
+        app.activity.insert("a".into(), failing());
+        app.activity.insert("b".into(), Activity::default());
+        let idle = app.idle_sessions(std::time::Duration::ZERO, session::unix_now());
+        let names: Vec<&str> = idle
+            .iter()
+            .map(|&i| app.sessions[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["b"]);
+    }
+
     #[test]
     fn a_project_orchestrator_at_a_prompt_is_shown() {
         let (mut app, _) = board_app();
@@ -7469,6 +7681,7 @@ mod tests {
                 background: None,
                 menu: None,
                 summary: Some("did a thing".into()),
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -7509,6 +7722,7 @@ mod tests {
                 background: None,
                 menu: None,
                 summary: None,
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -7580,6 +7794,7 @@ mod tests {
                 background: None,
                 menu: None,
                 summary: None,
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -10309,6 +10524,203 @@ mod tests {
     }
 
     #[test]
+    fn an_open_picker_gets_the_models_when_they_arrive() {
+        let (mut app, _) = board_app();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.pi_models_rx = Some(rx);
+        app.open_picker(PickPurpose::Default);
+        let picker = |app: &App| match &app.overlay {
+            Some(Overlay::Picker(p)) => p.clone(),
+            o => panic!("no picker: {o:?}"),
+        };
+        let at = |app: &App, name: &str| picker(app).visible().iter().position(|o| o.name == name);
+        assert!(at(&app, "Claude Code · opus").is_some());
+        let codex = at(&app, "Codex").unwrap();
+        if let Some(Overlay::Picker(p)) = &mut app.overlay {
+            p.selected = codex;
+        }
+        app.take_pi_models(vec![("sail".into(), "a/new".into(), "200K".into())]);
+        assert!(at(&app, "pi · a/new").is_some());
+        assert_eq!(Some(picker(&app).selected), at(&app, "Codex"));
+    }
+
+    /// A board with this default and a model picker open while pi's models load.
+    fn loading_picker(backend: Backend, model: Option<&str>) -> App {
+        let (mut app, _) = board_app();
+        app.config.default_backend = backend;
+        app.config.set_model(backend, model.map(str::to_string));
+        app.pi_models_rx = Some(std::sync::mpsc::channel().1);
+        app.open_picker(PickPurpose::Default);
+        app
+    }
+
+    fn open_model_picker(app: &mut App) -> &mut Picker {
+        match &mut app.overlay {
+            Some(Overlay::Picker(p)) => p,
+            o => panic!("no picker: {o:?}"),
+        }
+    }
+
+    fn highlighted(app: &mut App) -> switch::Target {
+        let p = open_model_picker(app);
+        p.visible()[p.selected].target.clone()
+    }
+
+    fn pi_target(model: Option<&str>) -> switch::Target {
+        switch::Target {
+            backend: Backend::Pi,
+            model: model.map(str::to_string),
+        }
+    }
+
+    fn sail_model(id: &str) -> (String, String, String) {
+        ("sail".into(), id.into(), "200K".into())
+    }
+
+    #[test]
+    fn the_picker_keeps_pi_without_a_model() {
+        let mut app = loading_picker(Backend::Pi, None);
+        assert_eq!(highlighted(&mut app), pi_target(None));
+        app.take_pi_models(vec![sail_model("a/first")]);
+        assert_eq!(highlighted(&mut app), pi_target(None));
+    }
+
+    #[test]
+    fn the_picker_keeps_a_pi_model_that_loads_later() {
+        let slow = pi_target(Some("sail/a/slow-one"));
+        let mut app = loading_picker(Backend::Pi, Some("sail/a/slow-one"));
+        assert_eq!(highlighted(&mut app), slow);
+        app.take_pi_models(vec![sail_model("a/first"), sail_model("a/slow-one")]);
+        assert_eq!(highlighted(&mut app), slow);
+        let options = &open_model_picker(&mut app).options;
+        assert_eq!(options.iter().filter(|o| o.target == slow).count(), 1);
+    }
+
+    #[test]
+    fn the_picker_keeps_a_highlighted_row_that_goes_away() {
+        let mut app = loading_picker(Backend::Claude, None);
+        let p = open_model_picker(&mut app);
+        p.selected = p
+            .visible()
+            .iter()
+            .position(|o| o.target == pi_target(None))
+            .unwrap();
+        app.take_pi_models(vec![sail_model("a/first")]);
+        assert_eq!(highlighted(&mut app), pi_target(None));
+    }
+
+    #[test]
+    fn the_picker_keeps_its_rows_when_the_models_arrive() {
+        let rows = |app: &mut App| -> Vec<(String, String)> {
+            let p = open_model_picker(app);
+            p.visible()
+                .iter()
+                .map(|o| (o.name.clone(), o.desc.clone()))
+                .collect()
+        };
+        for filter in ["", "current choice"] {
+            let mut app = loading_picker(Backend::Pi, Some("sail/a/slow-one"));
+            let p = open_model_picker(&mut app);
+            p.filter = filter.into();
+            p.selected = p.visible().len() - 1;
+            let before = rows(&mut app);
+            app.take_pi_models(vec![sail_model("a/first"), sail_model("a/slow-one")]);
+            let after = rows(&mut app);
+            assert_eq!(after[..before.len()], before[..]);
+            assert_eq!(open_model_picker(&mut app).selected, before.len() - 1);
+            assert_eq!(after.len() > before.len(), filter.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_saved_issue_is_on_disk_before_the_versions_are_known() {
+        let (mut app, _) = board_app();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tmp/bug-1.md");
+        let draft = commands::BugDraft::new("it froze", None);
+        assert!(app.save_issue(draft, &file).is_some());
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("it froze") && text.contains("- pi: checking…"));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn an_issue_that_cannot_be_written_stays_open() {
+        let (mut app, _) = board_app();
+        let dir = tempfile::tempdir().unwrap();
+        // A file in the place of the folder.
+        std::fs::write(dir.path().join("tmp"), "").unwrap();
+        let file = dir.path().join("tmp/bug-1.md");
+        let draft = commands::BugDraft::new("it froze", None);
+        assert!(app.save_issue(draft, &file).is_none());
+        assert!(matches!(&app.overlay, Some(Overlay::Bug(d)) if d.title == "it froze"));
+        assert!(
+            app.status_message.contains("cannot write"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn the_kept_issue_path_is_visible_at_100_columns() {
+        let (mut app, _) = board_app();
+        let file = commands::issue_file();
+        let error = "To get started with GitHub CLI, please run:  gh auth login ".repeat(4);
+        for line in [
+            commands::not_filed(&file, &error),
+            commands::no_answer(&file),
+        ] {
+            app.filed_tx.send(line).unwrap();
+            app.poll_filed();
+            let screen = draw_rows(&mut app, 100, 30);
+            assert!(
+                find_text(&screen, &tilde(&file)).is_some(),
+                "{}",
+                screen.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn btw_says_that_pi_models_are_loading() {
+        let (mut app, _) = board_app();
+        app.pi_models_rx = Some(std::sync::mpsc::channel().1);
+        assert!(!app.run_command("btw", "why?"));
+        assert_eq!(
+            app.status_message,
+            "pi's models are still loading; try again in a moment"
+        );
+    }
+
+    #[test]
+    fn btw_says_when_pi_lists_no_models() {
+        let (mut app, _) = board_app();
+        app.take_pi_models(vec![]);
+        assert!(!app.run_command("btw", "why?"));
+        assert_eq!(
+            app.status_message,
+            "/btw needs a pi model, and pi listed none (add one to ~/.pi/agent/models.json)"
+        );
+        assert!(app.pi_models_rx.is_some(), "a new load starts");
+    }
+
+    #[test]
+    fn a_command_that_needs_pi_models_starts_one_load() {
+        let (mut app, _) = board_app();
+        app.pi_models = Some(vec![sail_model("a/first")]);
+        app.need_pi_models();
+        assert!(app.pi_models_rx.is_none());
+        app.pi_models = None;
+        assert!(!app.run_command("btw", "why?"));
+        assert!(app.pi_models_rx.is_some());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.pi_models_rx = Some(rx);
+        app.need_pi_models();
+        let still = app.pi_models_rx.as_ref().unwrap().try_recv();
+        assert_eq!(still, Err(std::sync::mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
     fn models_mtime_first_seen_does_not_reload() {
         let (mut app, _) = board_app();
         let t = SystemTime::UNIX_EPOCH;
@@ -10671,6 +11083,31 @@ mod pane_state_tests {
             );
         }
         assert_eq!(classify_pane(pane), PaneState::Working);
+    }
+
+    #[test]
+    fn a_pi_that_recovers_by_itself_is_working() {
+        let rule = "─".repeat(75);
+        let screen =
+            |line: &str| format!("said\n\n{line}\n\n{rule}\n~/w\n1.9%/100k (auto)      m\n");
+        let overflow = "Context overflow detected, Auto-compacting... (escape to cancel)";
+        let manual = "Compacting context... (escape to cancel)";
+        let retry = "Retrying (1/3) in 4s... (escape to cancel)";
+        for busy in [
+            // As pi 1.10.0 drew it.
+            format!("── ⠧ {overflow} ─────"),
+            "── ⠋ Auto-compacting... (escape to cancel) ─────".to_string(),
+            format!("── ⠏ {manual} ─────"),
+            format!("━━ ⠹ {retry} ━━━━━"),
+            format!(" ⠹ {retry}"),
+        ] {
+            assert_eq!(classify_pane(&screen(&busy)), PaneState::Working, "{busy}");
+        }
+        for text in [overflow, manual, retry] {
+            for quoted in [format!("It said: {text}"), format!("── {text} ─────")] {
+                assert_eq!(classify_pane(&screen(&quoted)), PaneState::Idle, "{quoted}");
+            }
+        }
     }
 
     #[test]
@@ -11055,6 +11492,14 @@ mod reply_command_tests {
     }
 
     #[test]
+    fn a_filed_issue_is_shown_in_the_status_line() {
+        let (mut app, _) = reply_app();
+        app.filed_tx.send("Filed x".into()).unwrap();
+        app.poll_filed();
+        assert_eq!(app.status_message, "Filed x");
+    }
+
+    #[test]
     fn spawn_failure_puts_text_back() {
         let (mut app, b) = reply_app();
         let sid = app.sessions[b].id.clone();
@@ -11146,6 +11591,51 @@ mod reply_command_tests {
             "{}",
             app.status_message
         );
+    }
+
+    #[test]
+    fn switch_in_the_reply_box_picks_for_the_shown_agent() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = super::tests::task_with_workers();
+        app.focus_orchestrator_reply();
+        let i = app.sessions.iter().position(|s| s.name == "i").unwrap();
+        app.select_agent(i);
+        app.sync_rhs_draft();
+        app.rhs_input = "/switch".into();
+        app.send_rhs_reply();
+        match &app.overlay {
+            Some(Overlay::Picker(p)) => assert_eq!(p.purpose, PickPurpose::Switch("i".into())),
+            _ => panic!("no picker"),
+        }
+        assert!(app.rhs_input.is_empty());
+        // The picker has the keys until it closes, then the reply box again.
+        let mut press = |code| {
+            crate::keys::handle_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE));
+            let filter = match &app.overlay {
+                Some(Overlay::Picker(p)) => Some(p.filter.clone()),
+                _ => None,
+            };
+            (filter, app.rhs_input.clone())
+        };
+        assert_eq!(press(KeyCode::Char('o')), (Some("o".into()), "".into()));
+        assert_eq!(press(KeyCode::Esc), (None, "".into()));
+        assert_eq!(press(KeyCode::Char('o')), (None, "o".into()));
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn a_bad_switch_target_stays_in_the_reply_box() {
+        let (mut app, b) = reply_app();
+        app.rhs_input = "/switch gpt:x".into();
+        app.send_rhs_reply();
+        assert_eq!(app.rhs_input, "/switch gpt:x");
+        assert_eq!(
+            Some(app.status_message.clone()),
+            switch::resolve_target("gpt:x").err()
+        );
+        assert!(app.overlay.is_none() && app.switching.is_empty());
+        assert!(!app.sending.contains_key(&app.sessions[b].name));
+        assert!(app.db.outbox_rows().is_empty());
     }
 
     #[test]

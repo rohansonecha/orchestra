@@ -225,7 +225,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/background <prompt>` | Start a session without opening it |
 | `/backend <pi\|claude\|codex>` | Default agent for new sessions |
 | `/model [name]` | Default model for new sessions (no name opens the picker; `-` resets) |
-| `/switch [target]` | Move the selected session to another agent or model (no target opens the picker). Targets look like `claude`, `claude:opus`, `codex`, `pi:<provider>/<model>` or a pi model name |
+| `/switch [target]` | Move the selected session to another agent or model (no target opens the picker); in the reply box, the agent the chat shows. Targets look like `claude`, `claude:opus`, `codex`, `pi:<provider>/<model>` or a pi model name |
 | `/code-review [target]` | A separate, read-only reviewer on the selected session's worktree, using your default agent |
 | `/simplify` | Ask the session to clean up its own changes and apply the fixes |
 | `/autofix-pr [pr]` | Ask the session to fix its PR's failing checks and review comments, then push |
@@ -274,7 +274,7 @@ The list shows Claude Code sessions (`~/.claude/projects/`), Codex sessions (`~/
 
 A session whose tmux session is gone (tmux restarted, or the machine rebooted) stays in the list as **Stopped**, and so does one stopped for being idle. Enter resumes it: its agent starts again on its own conversation (`pi --continue`, `claude --resume`, `codex resume`) in the same directory. Only the running process and its screen are lost; the conversation, the worktree and the session's settings are kept.
 
-A session is stopped after 30 minutes when it is not open, not working, not waiting on a question, has no `/loop`, and has written nothing to its conversation. `/suspend` stops one right away. A stopped task says so in the board's right-hand panel. Starting to type a reply restarts its agent, and the reply shows as sending until the agent takes it. An agent that exits as soon as it is restarted, for example while Claude Code updates itself, is tried three times; `~/.orchestra/logs/resume.log` keeps its last screen each time. Replies sent while an agent is working wait in its queue; Esc in the reply box stops the agent's turn and sends them now (the cursor stays in the reply box; Ctrl+G leaves it). Set `"suspend_after_minutes"` in `~/.orchestra/config.json` to change the limit (`0` turns it off). Claude Code's own background sessions are managed by Claude Code, not orchestra.
+A session is stopped after 30 minutes when it is not open, not working, not waiting on a question, has no `/loop`, and has written nothing to its conversation. A session whose last turn ended in an API error shows as **Failing**, with the error, on the board, the phone and in `orchestra task status`; it is not stopped for being idle, and after 2 minutes the project's orchestrator is told. `/suspend` stops one right away. A stopped task says so in the board's right-hand panel. Starting to type a reply restarts its agent, and the reply shows as sending until the agent takes it. An agent that exits as soon as it is restarted, for example while Claude Code updates itself, is tried three times; `~/.orchestra/logs/resume.log` keeps its last screen each time. Replies sent while an agent is working wait in its queue; Esc in the reply box stops the agent's turn and sends them now (the cursor stays in the reply box; Ctrl+G leaves it). Set `"suspend_after_minutes"` in `~/.orchestra/config.json` to change the limit (`0` turns it off). Claude Code's own background sessions are managed by Claude Code, not orchestra.
 
 `orchestra watch` runs in the tmux session `orchestra-watch` (the TUI, `orchestra serve` and `orchestra task` start it). Every 5 seconds it reads each open task's documents; when a status line waits on a role (`waiting_for: <role>`, or `blocked` for the orchestrator), it resumes that role's session if stopped and sends it an `[orchestra]` notice. If that session never starts a turn, it sends one reminder after 10 idle minutes, then marks the card stuck. It logs to `~/.orchestra/logs/watch.log`. Once a day it also updates Sail's model list (see Models and providers), and it ends the artifacts, with their Sailboxes, of tasks that are Done or deleted. A document waiting for you (`waiting_for: rohan`) is not sent to any session: the task's orchestrator runs `orchestra project notify` at each approval point, the project orchestrator tells you, and the card counts in its lead's "need you". When a project orchestrator relays your words with `orchestra project tell`, the task's orchestrator owes a `notify`; if it goes quiet for 60 seconds without one, `orchestra watch` sends the project orchestrator its last message instead.
 A session that a document of its open task waits on is never stopped as idle.
@@ -312,7 +312,9 @@ Claude Code and Codex use their own logins and models (for example `/switch clau
 - **Built-in providers** (Anthropic, OpenAI, OpenRouter, Gemini, Groq, Mistral and more), through their usual API key environment variables or pi's `/login`.
 - **Custom providers** in `~/.pi/agent/models.json`: any OpenAI-compatible endpoint, such as vLLM, OpenRouter, or a token proxy or gateway. See `pi/models.json.example`. Keep keys out of the file with pi's command syntax, for example `"apiKey": "!printf %s \"$MY_API_KEY\""`.
 
-The models of a provider named `sail` in that file are kept up to date: `orchestra watch` asks Sail once a day, `orchestra models refresh [--dry-run]` does it at once, and `orchestra models` shows the last check. Fields you edited and models you deleted by hand stay as you left them; delete `~/.orchestra/sail-models.json` to have deleted ones added again. The previous file is kept as `models.json.orchestra-backup`. A model Sail withdraws goes away once nothing uses it, and comes back with your edits if Sail offers it again. Your default project's orchestrator tells you what changed, which new models lack data and so were not added, and when the sync has failed for more than 3 days. A key changed in `~/.orchestra/env` is used at the next sync.
+The models of a provider named `sail` in that file are kept up to date: `orchestra watch` asks Sail once a day, `orchestra models refresh [--dry-run]` does it at once, and `orchestra models` shows the last check. `maxTokens` is capped at 131072 and at a quarter of the context window, because Sail refuses a request whose input and output together reach the window. Fields you edited and models you deleted by hand stay as you left them; delete `~/.orchestra/sail-models.json` to have deleted ones added again. The previous file is kept as `models.json.orchestra-backup`. A model Sail withdraws goes away once nothing uses it, and comes back with your edits if Sail offers it again. Your default project's orchestrator tells you what changed, which new models lack data and so were not added, and when the sync has failed for more than 3 days. A key changed in `~/.orchestra/env` is used at the next sync.
+
+Some models accept only a few images per request (GLM-5.3-Flash: 8), counting those of earlier turns. `pi/extensions/image-limit.js` leaves the oldest ones out of the request, so the conversation goes on; the conversation itself keeps them. For a model whose limit it does not know, one turn fails and the next message goes through.
 
 A new pi session starts on the model set with `/model`, or else `ORCHESTRA_PROVIDER` / `ORCHESTRA_MODEL` from `~/.orchestra/env`, or else pi's own default. You can also switch inside a pi session with pi's `/model`, and the change survives restarts.
 
@@ -397,6 +399,7 @@ orchestra/
 │   ├── worktree.rs      # worktrees, .worktreeinclude
 │   ├── repo.rs          # finds the repo and its default branch
 │   ├── line_edit.rs     # prompt editing keys
+│   ├── proc.rs          # run a program with a time limit
 │   ├── config.rs        # ~/.orchestra/config.json
 │   ├── sail.rs          # daily sync of Sail's models into pi's models.json; orchestra models
 │   ├── artifact.rs      # orchestra artifact: pages and apps on Sailboxes; artifact_gate.py serves them there
@@ -409,6 +412,7 @@ orchestra/
 ├── tui/templates/       # task document templates and role notes (built into the binary)
 ├── pi/
 │   ├── extensions/claude-look.ts   # Claude Code-style tool rendering for pi
+│   ├── extensions/image-limit.js   # leaves old images out for models that limit them
 │   ├── themes/                     # orchestra-dark and orchestra-light pi themes
 │   └── models.json.example         # OpenAI-compatible provider template
 ├── docs/switching-agents.md        # what carries over in a switch, and why

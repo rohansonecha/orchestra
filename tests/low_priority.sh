@@ -70,10 +70,20 @@ read -r OTHER_SHELL _ < "$HOME/pids-other"
 PANE_PID="$(ps -o ppid= -p "$AGENT_PID" | tr -d ' ')"
 
 "$BIN" watch & WATCH=$!
-for _ in $(seq 100); do [ "$(policy "$SHELL_PID")" = SCHED_IDLE ] && break; sleep 0.1; done
+# The watcher lowers them one by one: wait for all three before checking any.
+CHILD_PID=""
+all_idle() {
+    local pid
+    CHILD_PID="$(ps -o pid= --ppid "$SHELL_PID" | tr -d ' ' || true)"
+    [ -n "$CHILD_PID" ] || return 1
+    for pid in "$SHELL_PID" "$CHILD_PID" "$OWN_PID"; do
+        [ "$(policy "$pid")" = SCHED_IDLE ] || return 1
+    done
+}
+for _ in $(seq 100); do all_idle && break; sleep 0.1; done
 
 expect "shell in its own session" "$SHELL_PID" SCHED_IDLE
-expect "command below that shell" "$(ps -o pid= --ppid "$SHELL_PID" | tr -d ' ')" SCHED_IDLE
+expect "command below that shell" "$CHILD_PID" SCHED_IDLE
 expect "command in its own session, no shell" "$OWN_PID" SCHED_IDLE
 expect "plain child of the agent" "$PLAIN_PID" SCHED_OTHER
 expect "agent" "$AGENT_PID" SCHED_OTHER

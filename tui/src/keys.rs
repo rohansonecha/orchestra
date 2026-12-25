@@ -11,7 +11,6 @@ use crossterm::terminal::{
 use ratatui::layout::Rect;
 
 use crate::app::*;
-use crate::commands;
 use crate::kanban_view::KanbanLayout;
 use crate::line_edit;
 use crate::message::paste_token;
@@ -135,6 +134,11 @@ pub(crate) fn delete_token(input: &mut String, cursor: &mut usize, pastes: &[Str
 }
 
 pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
+    // The picker that `/switch` opened from this box.
+    if matches!(app.overlay, Some(Overlay::Picker(_))) {
+        handle_overlay_key(app, key);
+        return false;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
@@ -491,16 +495,11 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
     };
     let mut p = match overlay {
         Overlay::Picker(p) => p,
-        Overlay::Bug { title, body } => {
+        Overlay::Bug(draft) => {
             match key.code {
-                KeyCode::Enter => {
-                    app.status_message = match commands::file_bug(&title, &body) {
-                        Ok(url) => format!("Filed {url}"),
-                        Err(e) => format!("gh issue create failed: {e}"),
-                    };
-                }
+                KeyCode::Enter => app.file_issue(draft),
                 KeyCode::Esc => app.status_message = "Bug report not filed".into(),
-                _ => app.overlay = Some(Overlay::Bug { title, body }),
+                _ => app.overlay = Some(Overlay::Bug(draft)),
             }
             return true;
         }
