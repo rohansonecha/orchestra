@@ -16,6 +16,10 @@ unset TMUX TMUX_PANE
 export ORCHESTRA_TEST=1
 export ORCHESTRA_TMUX_SOCKET="orchestra-test-$$"
 ORCH_TEST_HOME="$(mktemp -d)"
+if [ ! -d "$ORCH_TEST_HOME" ] || [ "$ORCH_TEST_HOME" -ef "$ORCH_REAL_HOME" ]; then
+    echo "tests/lib/tmux-isolation.sh: no temp HOME; refusing to test in $ORCH_REAL_HOME" >&2
+    exit 1
+fi
 export HOME="$ORCH_TEST_HOME"
 tmux() { command tmux -L "$ORCHESTRA_TMUX_SOCKET" "$@"; }
 export -f tmux

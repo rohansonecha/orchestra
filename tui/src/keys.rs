@@ -332,7 +332,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     let row = mouse.row;
     let lay = app.kanban_layout.clone();
 
-    // Wheel over the document scrolls it; over the conversation, that.
+    // The wheel scrolls what it is over: the document, the conversation or a column.
     if matches!(
         mouse.kind,
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -348,6 +348,10 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         }
         if lay.convo_area.width > 0 && inside(lay.convo_area, col, row) {
             scroll_convo(app, down);
+            return;
+        }
+        if let Some(v) = lay.column_views.iter().find(|v| inside(v.rect, col, row)) {
+            app.scroll_column(&v.key, down.signum());
             return;
         }
     }
@@ -420,9 +424,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
                     app.follow_pending = None;
                     app.input_mode = InputMode::Dispatch;
                     app.kanban_project = proj.clone();
-                    app.kanban_col_sel.clear();
-                    app.rhs_hold = None;
-                    app.preview_scroll = 0;
+                    app.reset_columns();
                     return;
                 }
             }
@@ -668,15 +670,11 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
                 let idx = (c as usize) - ('1' as usize);
                 if idx == 0 {
                     app.kanban_project = None;
-                    app.kanban_col_sel.clear();
-                    app.rhs_hold = None;
-                    app.preview_scroll = 0;
+                    app.reset_columns();
                     return false;
                 } else if let Some(proj) = app.projects.get(idx - 1).cloned() {
                     app.kanban_project = Some(proj);
-                    app.kanban_col_sel.clear();
-                    app.rhs_hold = None;
-                    app.preview_scroll = 0;
+                    app.reset_columns();
                     return false;
                 }
             }
@@ -694,6 +692,8 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
             app.mode = ViewMode::Agent;
             app.clear_input();
         }
+        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => app.kanban_page_row(-1),
+        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => app.kanban_page_row(1),
         KeyCode::Up => app.kanban_move_row(-1),
         KeyCode::Down => app.kanban_move_row(1),
         KeyCode::Left => {
