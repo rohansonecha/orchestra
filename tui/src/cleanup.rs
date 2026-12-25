@@ -140,9 +140,10 @@ pub fn session_may_stop(f: StopFacts) -> bool {
     f.pane == PaneState::Idle && !f.attached && !f.looping && !f.waited_on
 }
 
-/// A Done task waits at most this long for workers at work. Claude Code ends
-/// a foreground command after 10 minutes at most, so a test run and a commit
-/// fit; what is still uncommitted then is saved on the branch.
+/// A Done task waits at most this long for each worker at work, counted from
+/// when that worker became busy. Claude Code ends a foreground command after
+/// 10 minutes at most, so a test run and a commit fit; what is still
+/// uncommitted then is saved on the branch.
 pub const BUSY_WORKER_SECS: u64 = 1800;
 
 /// A running session of a Done task.
@@ -154,6 +155,8 @@ pub struct DoneMember {
     pub stop: StopFacts,
     /// Shells or monitors it started still run; a stop would kill them.
     pub background: bool,
+    /// Seconds the cleanup has waited for it so far (`note_waits`).
+    pub waited: u64,
 }
 
 impl DoneMember {
@@ -164,6 +167,7 @@ impl DoneMember {
             role: m.role,
             stop,
             background,
+            waited: 0,
         }
     }
 
@@ -183,12 +187,12 @@ impl DoneMember {
         })
     }
 
-    /// `busy`, when the cleanup still waits for it after `waited` seconds:
-    /// without limit for the orchestrator and for a session Rohan has open.
-    fn holds(&self, waited: u64) -> Option<&'static str> {
+    /// `busy`, when the cleanup still waits for it: up to `BUSY_WORKER_SECS`,
+    /// and without limit for the orchestrator and a session Rohan has open.
+    fn holds(&self) -> Option<&'static str> {
         let no_limit = self.role == Role::Orchestrator || self.stop.attached;
         self.busy()
-            .filter(|_| no_limit || waited < BUSY_WORKER_SECS)
+            .filter(|_| no_limit || self.waited < BUSY_WORKER_SECS)
     }
 }
 
@@ -289,8 +293,6 @@ pub struct TidyTask {
     pub cleanup: Option<CleanupRow>,
     /// Its running sessions, orchestrator included, when it is Done.
     pub running: Vec<DoneMember>,
-    /// Seconds its cleanup has waited for them so far (`note_waits`).
-    pub waited: u64,
     pub members: Vec<TidyMember>,
 }
 
@@ -306,10 +308,7 @@ impl TidyTask {
 
     /// Whom its cleanup waits for and why, for the log; empty: nobody.
     fn held(&self) -> String {
-        let held = |m: &DoneMember| {
-            m.holds(self.waited)
-                .map(|why| format!("{} ({why})", m.name))
-        };
+        let held = |m: &DoneMember| m.holds().map(|why| format!("{} ({why})", m.name));
         self.running
             .iter()
             .filter_map(held)
@@ -369,7 +368,7 @@ pub fn plan_tidy(tasks: &[TidyTask], now: u64) -> TidyPlan {
             let why = format!(
                 "task {} is done; {why} after waiting {} minutes",
                 short(&t.id),
-                t.waited / 60
+                m.waited / 60
             );
             plan.stop.push((m.session_id.clone(), why));
         }
@@ -378,8 +377,11 @@ pub fn plan_tidy(tasks: &[TidyTask], now: u64) -> TidyPlan {
 }
 
 /// The wait of a Done task for its sessions at work.
+#[derive(Default)]
 struct Wait {
-    since: u64,
+    /// The first pass that saw each session busy and not open in tmux, by
+    /// session id.
+    busy: HashMap<String, u64>,
     /// `TidyTask::held` as last logged.
     logged: String,
 }
@@ -388,23 +390,28 @@ struct Wait {
 /// worker the full time again, and one that was down cuts nobody off.
 static WAITS: Mutex<Option<HashMap<String, Wait>>> = Mutex::new(None);
 
-/// Set `waited` of the tasks due for cleanup, start the waits of those that
-/// are held up, and forget the others. Returns the lines to log: one when a
-/// task starts to wait, and one when whom it waits for changes.
+/// Set `waited` of each session of the tasks due for cleanup, and forget the
+/// other tasks. The time is counted per session: it starts again when the
+/// session was idle, stopped or open in tmux in between, but not when only
+/// the reason it is busy changes. Returns the lines to log: one when a task
+/// starts to wait, and one when whom it waits for changes.
 fn note_waits(waits: &mut HashMap<String, Wait>, tasks: &mut [TidyTask], now: u64) -> Vec<String> {
     waits.retain(|id, _| tasks.iter().any(|t| &t.id == id && t.due(now)));
+    let counts = |m: &DoneMember| !m.stop.attached && m.busy().is_some();
     let mut lines = Vec::new();
     for t in tasks.iter_mut().filter(|t| t.due(now)) {
-        t.waited = waits.get(&t.id).map_or(0, |w| now.saturating_sub(w.since));
-        let held = t.held();
-        if held.is_empty() {
-            continue;
+        let wait = waits.entry(t.id.clone()).or_default();
+        wait.busy
+            .retain(|id, _| t.running.iter().any(|m| &m.session_id == id && counts(m)));
+        for m in &mut t.running {
+            m.waited = 0;
+            if counts(m) {
+                let since = *wait.busy.entry(m.session_id.clone()).or_insert(now);
+                m.waited = now.saturating_sub(since);
+            }
         }
-        let wait = waits.entry(t.id.clone()).or_insert(Wait {
-            since: now,
-            logged: String::new(),
-        });
-        if wait.logged != held {
+        let held = t.held();
+        if !held.is_empty() && wait.logged != held {
             lines.push(format!(
                 "task {} is done; cleanup waits for {held}",
                 short(&t.id)
@@ -572,7 +579,6 @@ fn tidy_input(
             done_at: None,
             cleanup: None,
             running: Vec::new(),
-            waited: 0,
             members: Vec::new(),
         };
         if tidy.done {
@@ -1057,7 +1063,6 @@ mod tests {
             done_at: None,
             cleanup: None,
             running: Vec::new(),
-            waited: 0,
             members: Vec::new(),
         }
     }
@@ -1076,6 +1081,7 @@ mod tests {
             role,
             stop,
             background: false,
+            waited: 0,
         }
     }
 
@@ -1116,13 +1122,15 @@ mod tests {
             (o, idle(), true, None, false, false),
         ];
         for (role, stop, background, why, before, after) in cases {
-            let m = DoneMember {
+            let m = |waited| DoneMember {
                 background,
+                waited,
                 ..running("s", role, stop)
             };
-            assert_eq!(m.busy(), why, "{m:?}");
-            assert_eq!(m.holds(BUSY_WORKER_SECS - 1).is_some(), before, "{m:?}");
-            assert_eq!(m.holds(BUSY_WORKER_SECS).is_some(), after, "{m:?}");
+            let (early, late) = (m(BUSY_WORKER_SECS - 1), m(BUSY_WORKER_SECS));
+            assert_eq!(early.busy(), why, "{early:?}");
+            assert_eq!(early.holds().is_some(), before, "{early:?}");
+            assert_eq!(late.holds().is_some(), after, "{late:?}");
         }
     }
 
@@ -1131,9 +1139,11 @@ mod tests {
         let held = |orch: StopFacts, worker: StopFacts, waited: u64| TidyTask {
             running: vec![
                 running("orch", Role::Orchestrator, orch),
-                running("impl", Role::Implementer, worker),
+                DoneMember {
+                    waited,
+                    ..running("impl", Role::Implementer, worker)
+                },
             ],
-            waited,
             ..done_task("t", 600)
         };
         let working = pane(PaneState::Working);
@@ -1175,16 +1185,16 @@ mod tests {
         let lines = note_waits(&mut waits, &mut tasks, NOW);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("impl (mid-turn)"), "{lines:?}");
-        assert_eq!(tasks[0].waited, 0);
+        assert_eq!(tasks[0].running[0].waited, 0);
 
         assert!(note_waits(&mut waits, &mut tasks, NOW + 15).is_empty());
-        assert_eq!(tasks[0].waited, 15);
+        assert_eq!(tasks[0].running[0].waited, 15);
 
         tasks[0].running[0].stop = pane(PaneState::Waiting);
         let lines = note_waits(&mut waits, &mut tasks, NOW + 30);
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("on a question"), "{lines:?}");
-        assert_eq!(tasks[0].waited, 30, "not started again");
+        assert_eq!(tasks[0].running[0].waited, 30, "not started again");
 
         let limit = NOW + BUSY_WORKER_SECS;
         assert!(note_waits(&mut waits, &mut tasks, limit).is_empty());
@@ -1197,6 +1207,65 @@ mod tests {
         });
         assert!(note_waits(&mut waits, &mut tasks, limit).is_empty());
         assert!(waits.is_empty());
+    }
+
+    /// A due Done task with these two sessions.
+    fn pair(orch: StopFacts, worker: StopFacts) -> [TidyTask; 1] {
+        [TidyTask {
+            running: vec![
+                running("orch", Role::Orchestrator, orch),
+                running("impl", Role::Implementer, worker),
+            ],
+            ..done_task("t", 600)
+        }]
+    }
+
+    #[test]
+    fn a_worker_gets_the_full_time_after_another_wait() {
+        let working = pane(PaneState::Working);
+        let attached = StopFacts {
+            attached: true,
+            ..working
+        };
+        // Long waits without a limit: Rohan has the worker open, or the
+        // orchestrator works while the worker is idle.
+        for (orch, worker) in [(idle(), attached), (working, idle())] {
+            let mut waits = HashMap::new();
+            for at in [NOW, NOW + 2400] {
+                let mut tasks = pair(orch, worker);
+                note_waits(&mut waits, &mut tasks, at);
+                assert_eq!(tasks[0].running[1].waited, 0);
+                assert_eq!(plan_tidy(&tasks, at), TidyPlan::default());
+            }
+            if orch == working {
+                // It starts to work in the orchestrator's last busy pass.
+                note_waits(&mut waits, &mut pair(orch, working), NOW + 2415);
+            }
+            let mut tasks = pair(idle(), working);
+            note_waits(&mut waits, &mut tasks, NOW + 2430);
+            let waited = if orch == working { 15 } else { 0 };
+            assert_eq!(tasks[0].running[1].waited, waited);
+            assert_eq!(plan_tidy(&tasks, NOW + 2430), TidyPlan::default());
+        }
+    }
+
+    #[test]
+    fn a_worker_busy_for_the_whole_time_is_stopped() {
+        let mut waits = HashMap::new();
+        let mut pass = |worker: StopFacts, at: u64| {
+            let mut tasks = pair(idle(), worker);
+            note_waits(&mut waits, &mut tasks, at);
+            plan_tidy(&tasks, at)
+        };
+        let working = pane(PaneState::Working);
+        assert_eq!(pass(working, NOW), TidyPlan::default());
+        let before = NOW + BUSY_WORKER_SECS - 1;
+        assert_eq!(pass(working, before), TidyPlan::default());
+        let limit = NOW + BUSY_WORKER_SECS;
+        assert_eq!(stop_ids(&pass(working, limit)), ["impl"]);
+        // Idle once: its next turn starts at 0.
+        assert_eq!(pass(idle(), limit + 15).clean.as_deref(), Some("t"));
+        assert_eq!(pass(working, limit + 30), TidyPlan::default());
     }
 
     #[test]
