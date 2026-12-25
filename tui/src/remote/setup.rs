@@ -18,12 +18,26 @@ use crate::sailbox::{NewBox, Sail, SailError};
 use crate::session::{sq, Backend, Session};
 use crate::{history, paths, repo, session, switch};
 
-const CLAUDE_SECRET: &str = "ORCHESTRA_CLAUDE_TOKEN";
-const GITHUB_SECRET: &str = "ORCHESTRA_GITHUB_TOKEN";
-const SAIL_SECRET: &str = "ORCHESTRA_SAIL_KEY";
-pub const SECRETS: [&str; 3] = [CLAUDE_SECRET, GITHUB_SECRET, SAIL_SECRET];
+const CLAUDE_SECRET: &str = "CLAUDE_TOKEN";
+const GITHUB_SECRET: &str = "GITHUB_TOKEN";
+const SAIL_SECRET: &str = "SAIL_KEY";
+const SECRETS: [&str; 3] = [CLAUDE_SECRET, GITHUB_SECRET, SAIL_SECRET];
+
+/// What tells this installation's secrets and policies from those of another
+/// one with the same Sail account.
+fn short_install_id() -> Result<String, String> {
+    Ok(super::install_id()?.chars().take(8).collect())
+}
+
+/// The name at Sail of one of `SECRETS`.
+fn secret_name(install: &str, secret: &str) -> String {
+    format!("ORCHESTRA_{install}_{secret}")
+}
+
 /// How the names of our egress policies start.
-pub const POLICY: &str = "orchestra-";
+fn policy_prefix(install: &str) -> String {
+    format!("orchestra-{install}-")
+}
 
 /// Sail puts a box to sleep by itself after this long without traffic, should
 /// the link not do it.
@@ -818,8 +832,8 @@ pub fn stable_hash(text: &str) -> u64 {
 }
 
 /// Which requests of a box get which token. The box itself has placeholders.
-fn policy_document(backend: Backend, github: Option<&(String, String)>) -> Value {
-    let secret = |name: &str| format!("${{secrets.{name}}}");
+fn policy_document(install: &str, backend: Backend, github: Option<&(String, String)>) -> Value {
+    let secret = |name: &str| format!("${{secrets.{}}}", secret_name(install, name));
     let (mut credentials, mut rules) = (Map::new(), Map::new());
     if backend == Backend::Pi {
         credentials.insert(
@@ -905,13 +919,14 @@ fn access(sail: &Sail, sess: &Session) -> Result<String, String> {
         })?;
         stored.put(sail, name, &value)?;
     }
-    let document = policy_document(sess.backend, github.as_ref());
+    let install = short_install_id()?;
+    let document = policy_document(&install, sess.backend, github.as_ref());
     let hash = format!("{:016x}", stable_hash(&document.to_string()));
-    sail.policy(&format!("{POLICY}{}", &hash[..12]), &document)
-        .map_err(said)
+    let name = format!("{}{}", policy_prefix(&install), &hash[..12]);
+    sail.policy(&name, &document).map_err(said)
 }
 
-/// The tokens stored at Sail, each as a hash.
+/// The tokens (`SECRETS`) stored at Sail, each as a hash.
 struct Stored(BTreeMap<String, String>);
 
 impl Stored {
@@ -929,7 +944,8 @@ impl Stored {
         if self.0.get(name) == Some(&hash) {
             return Ok(());
         }
-        sail.set_secret(name, value).map_err(said)?;
+        sail.set_secret(&secret_name(&short_install_id()?, name), value)
+            .map_err(said)?;
         self.0.insert(name.into(), hash);
         let text = serde_json::to_string(&self.0).unwrap_or_default();
         host::write_whole(&Self::path(), text.as_bytes())
@@ -1041,23 +1057,26 @@ pub fn has_access() -> bool {
 }
 
 /// After the last box ended: remove our policies and, when none is left, the
-/// tokens. Another installation with the same account may still use them.
+/// tokens.
 pub fn withdraw_access(sail: &Sail) -> Result<(), String> {
     let _lock = crate::lead::lock("remote-tokens")?;
     if Stored::load().0.is_empty() {
         return Ok(());
     }
+    let install = short_install_id()?;
     let ours = |all: Vec<(String, String)>| -> Vec<(String, String)> {
-        let mine = |n: &str| n.strip_prefix(POLICY).is_some_and(|h| h.len() == 12);
-        all.into_iter().filter(|(_, n)| mine(n)).collect()
+        let prefix = policy_prefix(&install);
+        let mine = |(_, n): &(String, String)| n.starts_with(&prefix);
+        all.into_iter().filter(mine).collect()
     };
     for (id, _) in ours(sail.policies().map_err(said)?) {
-        // An error means a box still uses it.
+        // An error means a box that is just ending still uses it.
         let _ = sail.delete_policy(&id);
     }
     if ours(sail.policies().map_err(said)?).is_empty() {
         for name in SECRETS {
-            sail.delete_secret(name).map_err(said)?;
+            sail.delete_secret(&secret_name(&install, name))
+                .map_err(said)?;
         }
         let _ = std::fs::remove_file(Stored::path());
     }
@@ -1111,12 +1130,12 @@ mod tests {
     #[test]
     fn policy_for_claude_with_github() {
         let repo = ("o".to_string(), "r".to_string());
-        let d = policy_document(Backend::Claude, Some(&repo));
+        let d = policy_document("0a1b2c3d", Backend::Claude, Some(&repo));
         let names: Vec<&String> = d["credentials"].as_object().unwrap().keys().collect();
         assert_eq!(names, ["CLAUDE", "GH", "GHGIT"]);
         assert_eq!(
             d["credentials"]["CLAUDE"]["token"],
-            "${secrets.ORCHESTRA_CLAUDE_TOKEN}"
+            "${secrets.ORCHESTRA_0a1b2c3d_CLAUDE_TOKEN}"
         );
         assert_eq!(
             d["rules"],
@@ -1134,7 +1153,7 @@ mod tests {
 
     #[test]
     fn policy_for_pi_without_github() {
-        let d = policy_document(Backend::Pi, None);
+        let d = policy_document("0a1b2c3d", Backend::Pi, None);
         assert_eq!(d["credentials"].as_object().unwrap().len(), 1);
         assert_eq!(d["rules"].as_object().unwrap().len(), 1);
         assert_eq!(

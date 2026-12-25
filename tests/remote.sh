@@ -308,6 +308,9 @@ test_done() {
     sail_do add "{\"external_id\":\"$mine:gone:2\",\"age\":5000}"   # sb_5: this machine
     # As another version of orchestra would leave the table.
     sql "alter table remote_boxes rename column note to remark"
+    # Another installation's access.
+    curl -s -X PUT -H "Authorization: Bearer $KEY" -d '{"value":"x"}' "$ORCHESTRA_SAIL_API/user/secrets/ORCHESTRA_00000000_CLAUDE_TOKEN"
+    curl -s -H "Authorization: Bearer $KEY" -d '{"name":"orchestra-00000000-0123456789ab"}' "$ORCHESTRA_SAIL_API/egress-policies" > /dev/null
     SAILBOX_ID=sb_5 "$BIN" remote sweep > "$HOME/swept"
     check "an orphan ends; a young, a foreign, the own and a used box do not" \
         "$(for b in 1 2 3 4 5; do box sb_$b; done | sed 's/sleeping/running/' | tr '\n' ' ')" "running terminated running running running "
@@ -331,7 +334,8 @@ assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/
     check "the branch has the commit" "$(git -C "$REPO" show "$branch:c.txt" 2>&1)" committed
     check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
     check "remote list is empty" "$("$BIN" remote list)" "No session has a Sailbox."
-    ok "the secrets are taken back" until_true 30 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"secrets\": \[\]'"
+    until_true 30 sh -c "! curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q 'ORCHESTRA_${mine:0:8}'" || true
+    check "the secrets are taken back, not those of another installation" "$(sail "s['secrets'], s['policies']")" "['ORCHESTRA_00000000_CLAUDE_TOKEN'] ['orchestra-00000000-0123456789ab']"
 }
 
 test_upgrade() {
@@ -469,7 +473,7 @@ print(*(s['name'] for s in every if s['id'] != '$one'))")"
 }
 
 test_quiet() {
-    echo "--- another installation still uses the access: Sail is left alone ---"
+    echo "--- Sail does not let the access go: it is not asked again and again ---"
     start "begin"
     answers "[1] you said: begin" 40 || true
     sail_do refuse/policy/1000

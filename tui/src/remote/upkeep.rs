@@ -229,8 +229,8 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
         t.orphans = now;
         sweep(db, &Sail::open().map_err(setup::said)?)?;
     }
-    // Right after our last box ended, then only now and then: another
-    // installation with a box keeps the access from being taken back.
+    // Right after our last box ended, then only now and then: Sail refuses
+    // while it still ends that box.
     let last_end = db.remote_all()?.iter().map(|r| r.ended_at).max();
     let last_end = last_end.unwrap_or_default();
     if (orphans_due || t.withdrawn != last_end)
