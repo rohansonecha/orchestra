@@ -11,6 +11,7 @@ import os, shutil, subprocess, sys
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(TESTS, "lib"))
+from guard import require_test_world
 from tui import Tui
 
 LEFT, RIGHT, ENTER, TAB, CTRL_C = b"\x1b[D", b"\x1b[C", b"\r", b"\t", b"\x03"
@@ -188,8 +189,7 @@ def upgrade_visited(flow):
 
 
 if __name__ == "__main__":
-    if os.environ.get("ORCHESTRA_TEST") != "1" or not os.environ.get("ORCHESTRA_TMUX_SOCKET"):
-        sys.exit("run it through tests/basic.sh or tests/upgrade.sh (needs a private tmux server)")
+    require_test_world("tests/basic.sh or tests/upgrade.sh")
     cases = {c.__name__: c for c in (basic, upgrade_ready, upgrade_starting, upgrade_visited)}
     if len(sys.argv) != 2 or sys.argv[1] not in cases:
         sys.exit(f"usage: session_flow.py {'|'.join(cases)}")

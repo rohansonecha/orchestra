@@ -12,6 +12,7 @@ opted_out, session_visit, session_keys); none runs them all.
 import fcntl, json, os, pty, re, struct, subprocess, sys, termios, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
+from guard import require_test_world
 from tui import ATTRS_QUERY, Tui
 from vt import COLS, ROWS
 
@@ -271,8 +272,7 @@ def session_keys():
 
 if __name__ == "__main__":
     BIN = os.environ["BIN"]
-    if os.environ.get("ORCHESTRA_TEST") != "1" or not os.environ.get("ORCHESTRA_TMUX_SOCKET"):
-        sys.exit("run it through tests/word_delete.sh (needs a private tmux server)")
+    require_test_world("tests/word_delete.sh")
     cases = (kitty, legacy, opted_out, session_visit, session_keys)
     for case in [c for c in cases if c.__name__ in sys.argv[1:]] or cases:
         try:

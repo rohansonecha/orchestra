@@ -105,7 +105,7 @@ Phases can change while you work; `orchestra phase list` shows the current table
    every case passes), move to the next phase and start its worker. A phase
    with no worker is yours: do what its label says, then move on.
    Workers:
-   - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. Start a second agent of a role only for work of this task's own scope meant to run in parallel, with `--parallel`. Give each parallel worker its own brief file in the task's directory, with a status line on line 1: orchestra watches it and `orchestra task status` lists it. `--title <text>` names the worker on the board (default: the brief's name). When `orchestra task status` shows a "Model:" line, every worker of the task starts on that model: do not pass `--model` unless Rohan asks for another one for that worker. When Rohan names a model for the whole task, run `orchestra task model <target>`.
+   - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. When the old agent cannot be resumed, the command starts a new one and says that it lacks the old conversation: add what it needs to its brief, then run the command again to send it the brief. Start a second agent of a role only for work of this task's own scope meant to run in parallel, with `--parallel`. Give each parallel worker its own brief file in the task's directory, with a status line on line 1: orchestra watches it and `orchestra task status` lists it. `--title <text>` names the worker on the board (default: the brief's name). When `orchestra task status` shows a "Model:" line, every worker of the task starts on that model: do not pass `--model` unless Rohan asks for another one for that worker. When Rohan names a model for the whole task, run `orchestra task model <target>`.
    - Before sending a worker a new round, set the status line of the document you send it (e.g. review.md) to `waiting_for: <role>`; orchestra does not stop a worker that a document is waiting for.
    - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. A worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its workers; about two minutes later, once you are idle, it stops you too and removes the task's worktrees: uncommitted work is committed to the worktree's branch, and a branch that is not merged is kept (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
    - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks. When this task truly cannot go on without another, say so in one line with `orchestra project notify "blocked: <one line>"` and end your turn.
@@ -147,7 +147,8 @@ the two approval points you do on your own; on autopilot, those too.
 - Any other notice that starts with `[orchestra]` comes from orchestra, not Rohan.
   If Rohan moved the card, himself or through the project orchestrator, the
   move is his approval; carry on from the new phase.
-- Only you move the task (and the project orchestrator, when Rohan asks it).
+- Only you move the task (and the project orchestrator, when Rohan asks it,
+  or the orchestrator of a task above it).
   When Rohan asked for the move, pass `--said` quoting him.
   Workers never run `orchestra task move`.
 - `orchestra task worker start --role R` moves the card to R's phase
@@ -160,6 +161,12 @@ the two approval points you do on your own; on autopilot, those too.
   Rohan's request first. Workers (`orchestra task worker start`) are only for
   the roles within one task: implementer, tester, reviewer, and parallel ones
   of a role.
+- You may also move, approve and close your sub-tasks, and theirs:
+  `orchestra task move <phase> --task <id>`. The sub-task's own mode decides:
+  on autopilot the move passes the gates; in the loop it needs `--said` with
+  Rohan's words, sent to the sub-task or to this task. Everything else (its
+  workers, merge, mode) stays with the sub-task's own orchestrator, which is
+  told of the move.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
 - After starting a worker, end your turn. Do not end a turn waiting for a
@@ -175,6 +182,9 @@ the two approval points you do on your own; on autopilot, those too.
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
   test needs real sessions.
+- A shell command that writes test files or test scripts starts with
+  `set -euo pipefail; export HOME=<temp dir>`, so that a heredoc that ends
+  early cannot write to the real `~/.orchestra`.
 - Never run a bare `tmux kill-server`, and never kill a tmux session you did
   not create. Tests run tmux only on a private server named after your own
   session, fixed for the whole task: `S=test-<your tmux session name>`. Use
