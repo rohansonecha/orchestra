@@ -232,8 +232,10 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
     let orphans_due = since(t.orphans) >= orphans;
     if list_due {
         t.listed = now;
-        let running = states(db, &live)?;
-        unlinked(db, &mut t.ask, &running, now);
+        let mut rows = states(db, &live)?;
+        rows.retain(|r| r.ready_at > 0);
+        rows.extend(live.iter().filter(|r| r.ready_at == 0));
+        unlinked(db, &mut t.ask, &rows, now);
         crate::cleanup::end_done_boxes(db, &mut t.done, now)?;
         if let Err(e) = setup::refresh_tokens(db) {
             super::log(&format!("tokens not renewed: {e}"));
@@ -269,12 +271,13 @@ fn soon(secs: u64) -> u64 {
     secs
 }
 
-/// Put to sleep the boxes among `running` that have no link to do it: their
-/// pane ended without a stop. Nothing else stops what they cost: Sail's own
+/// Put to sleep the boxes among `rows` that have no link to do it: their
+/// pane ended without a stop. One that was never filled ends: no agent ran in
+/// it, and the next start makes a new one. Nothing else stops what they cost: Sail's own
 /// sleep did not act within 20 minutes on a real box. `ask`: when each is asked.
-fn unlinked(db: &Db, ask: &mut HashMap<String, u64>, running: &[&RemoteBox], now: u64) {
-    ask.retain(|x, _| running.iter().any(|r| r.external_id == *x));
-    for row in running.iter().filter(|r| r.ready_at > 0) {
+fn unlinked(db: &Db, ask: &mut HashMap<String, u64>, rows: &[&RemoteBox], now: u64) {
+    ask.retain(|x, _| rows.iter().any(|r| r.external_id == *x));
+    for row in rows {
         // A link that starts meanwhile waits for this lock.
         let lock = link::open_lock(&row.session_id);
         let Ok(_lock) = lock.and_then(|l| match l.0.try_lock() {
@@ -291,7 +294,12 @@ fn unlinked(db: &Db, ask: &mut HashMap<String, u64>, running: &[&RemoteBox], now
             continue;
         }
         *at = now + soon(QUIET);
-        if let Err(e) = sleep_if_quiet(db, row) {
+        let done = if row.ready_at == 0 {
+            end_box(db, row, false).map(|_| ())
+        } else {
+            sleep_if_quiet(db, row)
+        };
+        if let Err(e) = done {
             super::log(&format!("{} runs without a link: {e}", row.box_id));
         }
     }
