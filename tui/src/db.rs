@@ -1154,6 +1154,18 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// The sub-tasks of a task, oldest first.
+    pub fn subtasks_of(&self, task_id: &str) -> Vec<TaskRecord> {
+        let Ok(mut stmt) = self.conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE parent_id = ?1 ORDER BY created_at ASC, id ASC"
+        )) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![task_id], task_from_row)
+            .and_then(collect_rows)
+            .unwrap_or_default()
+    }
+
     /// Session id of the task's orchestrator.
     pub fn orchestrator_of(&self, task_id: &str) -> Option<String> {
         self.conn
@@ -1283,6 +1295,76 @@ impl Db {
             parent_id: None,
             spawned_from: None,
         })
+    }
+
+    /// Turn the worker `session_id` of `parent` into the orchestrator of a new
+    /// sub-task in `phase`, in one transaction. The sub-task gets the parent's
+    /// project, kind, mode and model. `model` is the label of what it runs on.
+    pub fn promote_member(
+        &mut self,
+        session_id: &str,
+        parent: &TaskRecord,
+        phase: &str,
+        model: Option<&str>,
+    ) -> rusqlite::Result<TaskRecord> {
+        let id = uuid::Uuid::now_v7().to_string();
+        let now = session::unix_now() as i64;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO tasks (id, project, kind, phase, created_at, updated_at, parent_id, spawned_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6,
+                     (SELECT session_id FROM task_sessions WHERE task_id = ?6 AND role = 'orchestrator'))",
+            params![id, parent.project, parent.kind.as_str(), phase, now, parent.id],
+        )?;
+        let changed = tx.execute(
+            "UPDATE task_sessions SET task_id = ?1, role = 'orchestrator', created_at = ?2
+             WHERE session_id = ?3 AND task_id = ?4 AND role != 'orchestrator'",
+            params![id, now, session_id, parent.id],
+        )?;
+        if changed == 0 {
+            // Not a worker of `parent`: the dropped transaction undoes the insert.
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO session_log (session_id, task_id, role, added_at)
+             VALUES (?1, ?2, 'orchestrator', ?3)",
+            params![session_id, id, now],
+        )?;
+        tx.execute(
+            "INSERT INTO phase_transitions (task_id, from_phase, to_phase, model, created_at)
+             VALUES (?1, NULL, ?2, ?3, ?4)",
+            params![id, phase, model, now],
+        )?;
+        tx.execute(
+            "INSERT INTO task_modes (task_id, mode, said, set_at)
+             SELECT ?1, mode, said, ?2 FROM task_modes WHERE task_id = ?3",
+            params![id, now, parent.id],
+        )?;
+        tx.execute(
+            "INSERT INTO task_models (task_id, spec, set_at)
+             SELECT ?1, spec, ?2 FROM task_models WHERE task_id = ?3",
+            params![id, now, parent.id],
+        )?;
+        tx.commit()?;
+        self.task(&id).ok_or(rusqlite::Error::QueryReturnedNoRows)
+    }
+
+    /// Remove the sub-task `task_id` that `promote_member` made, for a worker
+    /// deleted meanwhile. Its log entry goes back to `parent_id`, which then
+    /// lists it as after any other delete.
+    pub fn undo_promote_member(
+        &mut self,
+        task_id: &str,
+        parent_id: &str,
+        role: Role,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE session_log SET task_id = ?1, role = ?2 WHERE task_id = ?3",
+            params![parent_id, role.as_str(), task_id],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
+        tx.commit()
     }
 
     /// Transition a task to `to_phase` atomically, appending to `phase_transitions`.
@@ -2634,6 +2716,77 @@ mod tests {
         assert_eq!(tasks[&child].parent_id.as_deref(), Some(parent.as_str()));
         assert_eq!(tasks[&child].spawned_from.as_deref(), Some("parent"));
         assert_eq!(tasks[&parent].parent_id, None);
+    }
+
+    #[test]
+    fn promote_member_makes_a_subtask() {
+        let mut db = Db::open_in_memory().unwrap();
+        let parent = db
+            .create_task("o1", "gpu", IngestKind::Bug, "plan", None)
+            .unwrap();
+        db.add_member(&parent.id, "w1", Role::Implementer).unwrap();
+        db.set_task_mode(&parent.id, Mode::Autopilot, "go").unwrap();
+        let model = Target::parse("claude:opus");
+        db.set_task_target(&parent.id, model.as_ref()).unwrap();
+
+        let t = db
+            .promote_member("w1", &parent, "implementation", Some("Claude Code (opus)"))
+            .unwrap();
+        assert_ne!(t.id, parent.id);
+        assert_eq!(t.parent_id.as_deref(), Some(parent.id.as_str()));
+        assert_eq!((t.project.as_str(), t.kind), ("gpu", IngestKind::Bug));
+        assert_eq!(t.spawned_from.as_deref(), Some("o1"));
+        assert_eq!(t.phase, "implementation");
+        let moves = db.transitions_for(&t.id);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].from_phase, None);
+        assert_eq!(moves[0].model.as_deref(), Some("Claude Code (opus)"));
+
+        assert_eq!(db.orchestrator_of(&t.id).as_deref(), Some("w1"));
+        let left: Vec<String> = db
+            .members_of(&parent.id)
+            .into_iter()
+            .map(|m| m.session_id)
+            .collect();
+        assert_eq!(left, ["o1"]);
+        assert!(db.session_log_for(&parent.id).iter().all(|l| l.0 != "w1"));
+        assert_eq!(
+            db.session_log_for(&t.id),
+            [("w1".to_string(), Role::Orchestrator, None)]
+        );
+        let mode = db.task_mode(&t.id);
+        assert_eq!((mode.mode, mode.said.as_str()), (Mode::Autopilot, "go"));
+        assert_eq!(db.task_target(&t.id), model);
+        assert_eq!(db.subtasks_of(&parent.id), std::slice::from_ref(&t));
+
+        // The orchestrator, or a session that already left, is no worker.
+        for id in ["o1", "w1"] {
+            assert!(db.promote_member(id, &parent, "plan", None).is_err());
+            assert_eq!(db.load_tasks().len(), 2);
+        }
+    }
+
+    #[test]
+    fn undo_promote_member_leaves_a_deleted_worker() {
+        let mut db = Db::open_in_memory().unwrap();
+        let parent = db
+            .create_task("o1", "gpu", IngestKind::Bug, "plan", None)
+            .unwrap();
+        db.add_member(&parent.id, "w1", Role::Implementer).unwrap();
+        let t = db
+            .promote_member("w1", &parent, "implementation", None)
+            .unwrap();
+        db.undo_promote_member(&t.id, &parent.id, Role::Implementer)
+            .unwrap();
+        assert!(db.task(&t.id).is_none());
+        assert!(db.members_of(&t.id).is_empty());
+        assert!(db.transitions_for(&t.id).is_empty());
+        assert!(db.subtasks_of(&parent.id).is_empty());
+        assert!(db.session_log_for(&parent.id).contains(&(
+            "w1".to_string(),
+            Role::Implementer,
+            None
+        )));
     }
 
     #[test]
