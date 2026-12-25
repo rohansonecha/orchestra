@@ -302,9 +302,9 @@ test_first() {
     drop_lead
 }
 
-# Reply from the board to an agent that takes 12 s to load, then end the board.
+# Reply from the board to an agent that is still loading, then end the board.
 board_reply() { # board_reply <text> <ctrl-c | kill>
-    reset late; echo "late 12" > "$HOME/fake-mode"
+    reset late; echo "late 60" > "$HOME/fake-mode"
     echo "{\"mode\":\"kanban\",\"phase\":\"plan\",\"task\":\"$ID\"}" > "$HOME/.orchestra/view.json"
     tmux new-session -d -s board -x 200 -y 50 "exec $BIN"
     until_true 20 board_shows "click here to reply" || true
@@ -312,7 +312,8 @@ board_reply() { # board_reply <text> <ctrl-c | kill>
     tmux send-keys -t =board: -l $'\e'"[<0;150;${row}M"$'\e'"[<0;150;${row}m"
     until_true 10 board_shows "replying" || true
     tmux send-keys -t =board: -l "$1"; sleep 0.5
-    tmux send-keys -t =board: Enter; sleep 1.5
+    tmux send-keys -t =board: Enter
+    until_true 20 outbox_is "state='sending'" 1 || true
     check "$2: stored before it is sent" "$(outbox "select state, kind, text from outbox")" "sending|reply|$1"
     local pid; pid="$(tmux display-message -p -t =board: '#{pane_pid}')"
     if [ "$2" = kill ]; then kill -9 "$pid"
@@ -321,7 +322,7 @@ board_reply() { # board_reply <text> <ctrl-c | kill>
     check "$2: the board is closed" "$(ended "$pid" && echo yes)" yes
     # Its tmux session can outlive it: tmux waits for all who hold the pane.
     tmux kill-session -t =board 2>/dev/null || true
-    until_true 15 outbox_is "state='failed'" 1 || true
+    until_true 60 outbox_is "state='failed'" 1 || true
     check "$2: not delivered, with the reason" "$(outbox "select state, kind, text, error from outbox")" \
         "failed|reply|$1|the program sending it stopped; check the chat before sending it again"
     check "$2: not in the transcript" "$(count "$1" "$TRANSCRIPT")" 0

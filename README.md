@@ -168,6 +168,7 @@ Pick one (number keys work, and typing filters the list). The row shows **Switch
 - `/loop 10m check CI and fix failures` resends a prompt whenever the session is idle; `/loop stop` ends it.
 - Ctrl+P pins a session, yours or one from outside orchestra, to a Pinned group at the top of the list; Ctrl+P again unpins it. An outside session stays pinned after you adopt it.
 - Ctrl+R renames a session. Ctrl+X twice deletes it along with its worktree and branch; you are told first if it has uncommitted work. On an Orchestrate card, Ctrl+R renames the project.
+- `orchestra rename <old> <new>` also renames the session's worktree and branch. The conversation continues at the next start.
 - Sessions you haven't used for 30 minutes are stopped to free memory and CPU. They stay in the list as **Stopped**, and Enter resumes them where they left off.
 
 ## How cross-harness interoperability works

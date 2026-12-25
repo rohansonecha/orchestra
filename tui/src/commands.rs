@@ -819,14 +819,20 @@ fn renamed_since(sess: &Session, saved: Option<Session>) -> Option<Session> {
     saved.filter(|s| s.name != sess.name)
 }
 
-/// Take the name and title of `saved` when `sess` was renamed since it was
-/// read; true when it was.
+/// Take the name, title, folder and branch of `saved` when `sess` was renamed
+/// since it was read, and the agent's own id when `sess` has none; true when
+/// it was.
 pub(crate) fn take_rename(sess: &mut Session, saved: Option<Session>) -> bool {
     let Some(s) = renamed_since(sess, saved) else {
         return false;
     };
     sess.name = s.name;
     sess.title = s.title;
+    sess.worktree_path = s.worktree_path;
+    sess.branch = s.branch;
+    if sess.external_id.is_none() {
+        sess.external_id = s.external_id;
+    }
     true
 }
 
@@ -2407,11 +2413,17 @@ mod tests {
         let mut saved = sess.clone_for_read();
         saved.name = "lead-site".into();
         saved.title = Some("site orchestrator".into());
+        saved.worktree_path = "/w/lead-site".into();
+        saved.branch = Some("worktree-lead-site".into());
+        saved.external_id = Some("e1".into());
         assert!(!take_rename(&mut sess, None));
         assert_eq!(sess.name, "lead-web");
         assert!(take_rename(&mut sess, Some(saved.clone_for_read())));
         assert_eq!(sess.name, "lead-site");
         assert_eq!(sess.title.as_deref(), Some("site orchestrator"));
+        assert_eq!(sess.worktree_path, "/w/lead-site");
+        assert_eq!(sess.branch.as_deref(), Some("worktree-lead-site"));
+        assert_eq!(sess.external_id.as_deref(), Some("e1"));
         assert!(!take_rename(&mut sess, Some(saved)), "once");
     }
 

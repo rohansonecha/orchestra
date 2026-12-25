@@ -529,14 +529,16 @@ pub fn launch_commands(
                          ${ORCHESTRA_MODEL:+--model \"$ORCHESTRA_MODEL\"}"
                     .to_string(),
             };
-            let cont = if sess.origin == Origin::New {
-                ""
-            } else {
-                " --continue"
-            };
+            // Continuing goes through `orchestra pi-open`: the worktree may
+            // have moved since the conversation was saved.
+            let open = format!("{} pi-open {dir} --continue", sq(&orchestra_bin()));
             Launch {
-                first: format!("pi --session-dir {dir}{cont}{model}{sp}{prompt_arg}"),
-                restart: format!("pi --session-dir {dir} --continue{sp}"),
+                first: if sess.origin == Origin::New {
+                    format!("pi --session-dir {dir}{model}{sp}{prompt_arg}")
+                } else {
+                    format!("{open}{model}{sp}{prompt_arg}")
+                },
+                restart: format!("{open}{sp}"),
             }
         }
         Backend::Claude => {
@@ -590,20 +592,26 @@ pub fn launch_commands(
                 .unwrap_or_default();
             match &sess.external_id {
                 Some(ext) => {
-                    let resume = format!("codex resume {}{model}", sq(ext));
+                    // -C: after a rename Codex would ask which folder to use,
+                    // and offer the old one first. `env pwd`, not bash's own
+                    // `pwd`, which prints the old path when another session
+                    // has taken the old name.
+                    let resume = format!("codex resume {}{model} -C \"$(env pwd -P)\"", sq(ext));
                     Launch {
                         first: resume.clone(),
                         restart: resume,
                     }
                 }
                 // Codex picks its own session id; `orchestra codex-open`
-                // finds and records it, then resumes that thread by id.
+                // finds and records it, then resumes that thread by id. It
+                // gets the session's id: a rename changes the name while the
+                // wrapper runs.
                 None => Launch {
                     first: format!("codex{model}{prompt_arg}"),
                     restart: format!(
                         "{} codex-open {}{model}",
                         sq(&orchestra_bin()),
-                        sq(&sess.name)
+                        sq(&sess.id)
                     ),
                 },
             }
@@ -1239,6 +1247,9 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
             format!("{} is already running", sess.name),
         ));
     }
+    // The agent's wrapper touches its ready marker in here once, maybe before
+    // the caller saves the session: on a new install nothing else made it yet.
+    std::fs::create_dir_all(paths::sessions_dir())?;
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
@@ -2027,15 +2038,53 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
     Ok(())
 }
 
-pub fn generate_name(prompt: &str) -> String {
-    // Take first 3 words, lowercase, replace non-alphanumeric with hyphen.
-    let words: Vec<&str> = prompt.split_whitespace().take(3).collect();
-    let base: String = words
-        .join("-")
-        .to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+/// Words of a session name before its number, and their longest total length.
+const NAME_WORDS: usize = 3;
+const NAME_CHARS: usize = 32;
+
+/// `word` as a part of a session name; None when it says nothing about the
+/// task: a path or URL, an id (uuid, commit), an article, bare punctuation.
+fn name_word(word: &str) -> Option<String> {
+    let clean = crate::rename::sanitize_name(word);
+    let is_id = |part: &str| {
+        part.len() >= 7
+            && part.chars().all(|c| c.is_ascii_hexdigit())
+            && part.chars().any(|c| c.is_ascii_digit())
+    };
+    let noise = clean.is_empty()
+        || word.contains('/')
+        || clean.split('-').any(is_id)
+        || matches!(clean.as_str(), "a" | "an" | "the");
+    (!noise).then_some(clean)
+}
+
+/// The readable part of a session name, valid for tmux, git and a folder:
+/// the first words of `text` that say something, cut to `NAME_CHARS`.
+fn name_base(text: &str) -> String {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .filter_map(name_word)
+        .take(NAME_WORDS)
         .collect();
+    let mut base = String::new();
+    for word in words {
+        if base.is_empty() {
+            base = word.chars().take(NAME_CHARS).collect();
+        } else if base.chars().count() + 1 + word.chars().count() <= NAME_CHARS {
+            base = format!("{base}-{word}");
+        } else {
+            break;
+        }
+    }
+    match base.trim_end_matches('-') {
+        "" => "task".to_string(),
+        base => base.to_string(),
+    }
+}
+
+/// A new session's name (tmux, worktree, branch) from its title or prompt.
+pub fn generate_name(text: &str) -> String {
+    let base = name_base(text);
     // Not the time: two agents can start in the same second.
     let mut name = String::new();
     for _ in 0..100 {
@@ -2064,7 +2113,42 @@ mod tests {
         let names: std::collections::HashSet<String> =
             (0..5).map(|_| generate_name("# You are the")).collect();
         assert!(names.len() > 1, "{names:?}");
-        assert!(names.iter().all(|n| n.starts_with("--you-are-")));
+        assert!(names.iter().all(|n| n.starts_with("you-are-")));
+    }
+
+    #[test]
+    fn names_skip_paths_ids_and_noise() {
+        for (text, want) in [
+            (
+                "Read /root/.orchestra/tasks/01a2aa71-8564-7a72/plan.md and fix it",
+                "read-and-fix",
+            ),
+            (
+                "Small bug: `orchestra spawn` names the session",
+                "small-bug-orchestra",
+            ),
+            ("Add a collapsible sidebar", "add-collapsible-sidebar"),
+            (
+                "- (see https://x.io/a) revert 324dbce now",
+                "see-revert-now",
+            ),
+            ("Fix SKY-1234 --title", "fix-sky-1234-title"),
+            ("/root/a.md 01a2aa71-8564 — the", "task"),
+            ("", "task"),
+        ] {
+            assert_eq!(name_base(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn names_are_capped() {
+        assert_eq!(name_base(&"x".repeat(90)), "x".repeat(NAME_CHARS));
+        assert_eq!(
+            name_base("internationalization configuration cleanup"),
+            "internationalization"
+        );
+        let cut = format!("{}-tail", "x".repeat(NAME_CHARS - 1));
+        assert_eq!(name_base(&cut), "x".repeat(NAME_CHARS - 1));
     }
 
     #[test]
@@ -2391,7 +2475,13 @@ mod tests {
         assert!(l.first.contains("--append-system-prompt '/sp.md'"));
         assert!(l.first.contains("ORCHESTRA_MODEL"));
         assert!(!l.first.contains("--continue"));
-        assert!(l.restart.contains("--continue") && !l.restart.contains("fix"));
+        assert!(l.restart.contains(" pi-open '"), "{}", l.restart);
+        assert!(
+            l.restart.contains("/pi-sessions/ID' --continue"),
+            "{}",
+            l.restart
+        );
+        assert!(!l.restart.contains("fix"));
         assert!(!l.first.contains("--name"));
     }
 
@@ -2403,6 +2493,7 @@ mod tests {
             from: "claude:abc".into(),
         };
         let l = launch_commands(&s, None, None);
+        assert!(l.first.contains(" pi-open '"), "{}", l.first);
         assert!(
             l.first
                 .contains("--continue --model 'openrouter/qwen/qwen3'"),
@@ -2591,7 +2682,7 @@ mod tests {
         let l = launch_commands(&s, None, None);
         assert_eq!(l.first, "codex -m 'gpt-6' -- 'do y'");
         assert!(
-            l.restart.ends_with(" codex-open 'n' -m 'gpt-6'"),
+            l.restart.ends_with(" codex-open 'ID' -m 'gpt-6'"),
             "{}",
             l.restart
         );
@@ -2599,7 +2690,9 @@ mod tests {
         let mut r = sess(Backend::Codex, "");
         r.origin = Origin::Resumed;
         r.external_id = Some("019a".into());
-        assert_eq!(launch_commands(&r, None, None).first, "codex resume '019a'");
+        let l = launch_commands(&r, None, None);
+        assert_eq!(l.first, "codex resume '019a' -C \"$(env pwd -P)\"");
+        assert_eq!(l.restart, l.first);
     }
 
     #[test]

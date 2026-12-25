@@ -90,7 +90,7 @@ class Flow:
         self.shows(f"/claude {PROMPT}", "the prompt shows what is typed")
         self.press(ENTER)
         self.until(lambda: "Starting" in self.row(), "the new session is listed as Starting")
-        names = [n for n in tmux("list-sessions", "-F", "#{session_name}").split() if n.startswith("write-a-hello")]
+        names = [n for n in tmux("list-sessions", "-F", "#{session_name}").split() if n.startswith("write-hello-world")]
         check(len(names) == 1, "it runs on the private tmux server", names)
         self.name = names[0]
         check(self.name not in tmux("list-sessions", "-F", "#{session_name}", socket="default").split(),

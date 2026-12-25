@@ -1549,6 +1549,54 @@ pub fn pi_leaf(file: &Path) -> Option<String> {
     })
 }
 
+/// Record `cwd` as the folder of the pi conversation in `file`: `pi
+/// --continue` skips a conversation of another folder and starts an empty
+/// one. Only the header (the first line) changes. pi must not be running.
+pub fn set_pi_cwd(file: &Path, cwd: &str) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(file)?;
+    let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    let mut header =
+        pi_header(first).ok_or_else(|| std::io::Error::other("not a pi conversation"))?;
+    header["cwd"] = json!(cwd);
+    let part = part_path(file);
+    std::fs::write(&part, format!("{header}\n{rest}"))?;
+    std::fs::rename(&part, file)
+}
+
+/// `line` as the header of a pi conversation, if it is one.
+fn pi_header(line: &str) -> Option<Value> {
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .filter(|h| h.get("type").and_then(Value::as_str) == Some("session"))
+}
+
+/// Before pi starts in `cwd`: make every conversation in `dir`, one
+/// session's own pi folder, belong to `cwd`. Its worktree may have moved
+/// (`orchestra rename`). File times are kept: pi continues the newest.
+pub fn claim_pi_dir(dir: &Path, cwd: &str) -> std::io::Result<()> {
+    let claim = |file: &Path| -> std::io::Result<()> {
+        let mut first = String::new();
+        BufReader::new(std::fs::File::open(file)?).read_line(&mut first)?;
+        let moved =
+            pi_header(&first).is_some_and(|h| h.get("cwd").and_then(Value::as_str) != Some(cwd));
+        if !moved {
+            return Ok(());
+        }
+        let modified = std::fs::metadata(file)?.modified()?;
+        set_pi_cwd(file, cwd)?;
+        std::fs::File::options()
+            .write(true)
+            .open(file)?
+            .set_modified(modified)
+    };
+    let mut result = Ok(());
+    for file in crate::switch::jsonl_in(dir) {
+        // One bad file does not stop the others.
+        result = result.and(claim(&file));
+    }
+    result
+}
+
 /// ~/.claude/projects/<cwd with every non-alphanumeric char as '-'>/
 pub fn claude_project_dir(cwd: &str) -> PathBuf {
     let enc: String = cwd
@@ -1878,6 +1926,61 @@ pub fn handoff_note(from: &str, to: &str) -> Vec<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_pi_cwd_changes_only_the_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("a.jsonl");
+        let rest = "{\"type\":\"message\", \"id\":\"m1\"}\n{\"type\":\"message\",\"id\":\"m2\"}\n";
+        let header = r#"{"type":"session","version":3,"id":"s1","cwd":"/old"}"#;
+        std::fs::write(&file, format!("{header}\n{rest}")).unwrap();
+        set_pi_cwd(&file, "/new").unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let (first, after) = text.split_once('\n').unwrap();
+        let h: Value = serde_json::from_str(first).unwrap();
+        assert_eq!(h["cwd"], "/new");
+        assert_eq!(h["id"], "s1");
+        assert_eq!(after, rest);
+
+        std::fs::write(&file, rest).unwrap();
+        assert!(set_pi_cwd(&file, "/new").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), rest);
+    }
+
+    #[test]
+    fn claim_pi_dir_takes_over_moved_conversations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let time = |secs| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let write = |name: &str, text: &str, secs: u64| {
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            let f = std::fs::File::options().write(true).open(&file).unwrap();
+            f.set_modified(time(secs)).unwrap();
+        };
+        let conversation = |id: &str, cwd: &str| {
+            format!(
+                "{{\"type\":\"session\", \"id\":\"{id}\",\"cwd\":\"{cwd}\"}}\n{{\"id\":\"m\"}}\n"
+            )
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        write("a.jsonl", &conversation("a", "/old"), 1000);
+        write("b.jsonl", &conversation("b", "/old"), 2000);
+        write("c.jsonl", &conversation("c", "/new"), 3000);
+        write("x.jsonl", "not pi\n", 4000);
+        claim_pi_dir(dir, "/new").unwrap();
+        for (name, secs) in [("a.jsonl", 1000), ("b.jsonl", 2000)] {
+            let text = read(name);
+            let h: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+            assert_eq!(h["cwd"], "/new", "{name}");
+            let modified = dir.join(name).metadata().unwrap().modified().unwrap();
+            assert_eq!(modified, time(secs), "{name}");
+        }
+        assert_eq!(read("c.jsonl"), conversation("c", "/new"));
+        assert_eq!(read("x.jsonl"), "not pi\n");
+
+        assert!(claim_pi_dir(&dir.join("missing"), "/new").is_ok());
+    }
 
     fn text(role: Role, t: &str) -> Msg {
         Msg {
