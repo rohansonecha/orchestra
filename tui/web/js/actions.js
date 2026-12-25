@@ -33,19 +33,22 @@ const GATE = {
   merge: 'This passes the merge approval: moving it counts as your approval to merge.',
 };
 
-export async function moveTask(task, key) {
+/** Move a task; asks first when that gives an approval. `began` is called when
+ *  the move is on its way. Answers whether it worked. */
+export async function moveTask(task, key, began = () => {}) {
   const { phases } = store.get().state;
   const to = phases.find(p => p.key === key);
   const gates = gatesPassed(phases, task.phase, key);
   if (gates.length && !await confirmDialog({
     title: `Move to ${to.label}?`, text: gates.map(g => GATE[g] || `This passes the ${g} approval.`).join('\n'), confirm: 'Approve and move',
-  })) return;
-  await run(() => post(path('tasks', task.id, 'move'), { phase: key }));
+  })) return false;
+  began();
+  return run(() => post(path('tasks', task.id, 'move'), { phase: key }));
 }
 
 /** Delete after a question. When orchestra says that work would be lost (409),
  *  its reason is shown and asked about. Answers whether it is gone. */
-async function deleteAsking(where, question) {
+export async function deleteAsking(where, question) {
   if (!await confirmDialog({ confirm: 'Delete', danger: true, ...question })) return false;
   try {
     await del(where);
