@@ -89,6 +89,17 @@ fn rename_cli() -> anyhow::Result<()> {
         std::process::exit(2);
     }
     let (old, display) = (&args[0], &args[1]);
+    // Not while a message is on its way to it, or a promote moves it. Held
+    // until the rename is done, and taken before its folder is read.
+    let mut names = vec![old.clone(), rename::sanitize_name(display)];
+    names.dedup();
+    let locks: Option<Vec<_>> = names.iter().map(|n| commands::try_stop_lock(n)).collect();
+    let Some(_locks) = locks else {
+        eprintln!(
+            "rename failed: {old} is being moved or gets a message; try again in a few seconds"
+        );
+        std::process::exit(1);
+    };
     let paths = rename::paths_for_session(old);
     let out = rename::rename_session(old, display, &paths);
     if out.new_name.is_empty() {
