@@ -1,4 +1,4 @@
-// A request without an answer is sent again (retryLost in tui/web/js/api.js).
+// A request without an answer, or told "not now", is sent again (retryLost in tui/web/js/api.js).
 //   node tests/web/retry.mjs
 import assert from 'node:assert';
 import { ApiError, retryLost } from '../../tui/web/js/api.js';
@@ -31,10 +31,15 @@ assert.deepEqual(await run([lost(), lost(), 'ok']), { got: 'ok', calls: 3, waits
   assert.deepEqual(r.waits, [500, 1500, 3000]);
 }
 
-// orchestra answered with an error: not again.
-{
-  const r = await run([new ApiError('x', 500)]);
-  assert.equal(r.got.status, 500);
+// "Not now", as from a busy database or a proxy: again.
+for (const status of [502, 503, 504]) {
+  assert.deepEqual(await run([new ApiError('x', status), 'ok']), { got: 'ok', calls: 2, waits: [500] });
+}
+
+// orchestra answered with another error: not again.
+for (const status of [400, 404, 409, 500]) {
+  const r = await run([new ApiError('x', status)]);
+  assert.equal(r.got.status, status);
   assert.equal(r.calls, 1);
 }
 

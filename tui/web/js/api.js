@@ -34,13 +34,15 @@ export async function request(url, { method = 'GET', body, headers, ms = 15000 }
 }
 
 const AGAIN = [500, 1500, 3000], AGAIN_WITHIN = 15000;
-/** `send()`, again when no answer came. Only for a request the server takes
- *  once, however often it comes (a message has its msg_id). */
+const TRANSIENT = [0, 502, 503, 504];
+/** `send()`, again when no answer came or one that says "not now". Only for a
+ *  request the server takes once, however often it comes (a message has its
+ *  msg_id). */
 export async function retryLost(send, { wait = ms => new Promise(r => setTimeout(r, ms)), now = Date.now } = {}) {
   const start = now();
   for (let n = 0; ; n++) {
     try { return await send(); } catch (e) {
-      if (e.status !== 0 || n >= AGAIN.length || now() - start >= AGAIN_WITHIN) throw e;
+      if (!TRANSIENT.includes(e.status) || n >= AGAIN.length || now() - start >= AGAIN_WITHIN) throw e;
     }
     await wait(AGAIN[n]);
   }

@@ -397,6 +397,33 @@ try {
     await show(answer(text));
   });
 
+  await step('a busy database holds a message up, and does not lose it', async () => {
+    const text = 'while it is locked';
+    // Longer than the 5 s orchestra waits for the database.
+    const lock = spawn('python3', ['-c', `import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+print("held", flush=True)
+time.sleep(7)
+db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const ended = new Promise((done, failed) => { lock.on('exit', done); lock.on('error', failed); });
+    await Promise.race([
+      new Promise(held => lock.stdout.on('data', d => { if (String(d).includes('held')) held(); })),
+      ended.then(code => { throw new Error(`the lock ended early: ${code}`); }),
+    ]);
+    await box().fill(text);
+    await send();
+    await until('alpha has it', () => said(A, text), 30000);
+    assert.equal(await said(A, text), 1);
+    await boxIs(box(), '');
+    assert.equal(await kept().count(), 0);
+    assert.equal(await page.locator('.cbox-failed').count(), 0);
+    assert.equal(await ended, 0);
+    await until('nothing is on its way', async () => !(await api(`chats/${A}`)).outbox.length);
+    assert.equal(await said(A, text), 1);
+    await show(answer(text));
+  });
+
   await step('a message that was not sent stays marked', async () => {
     const mark = title => page.locator('.side-list .project .row', { hasText: title }).locator('.row-unsent');
     const line = page.locator('.dock .cbox-failed', { hasText: 'Not sent' });
