@@ -7274,16 +7274,29 @@ mod tests {
         assert_eq!(selected_name(&app), "b");
     }
 
-    /// board_app plus a tester (added first) and an implementer in task a.
+    thread_local! {
+        static TEST_DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A temporary directory removed when the test's thread ends.
+    fn test_dir() -> PathBuf {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        TEST_DIRS.with(|d| d.borrow_mut().push(dir));
+        path
+    }
+
     /// A task's documents directory with plan.md written, under a fresh
     /// temporary directory that `app.tasks_dir` points at.
     fn write_plan(app: &mut App, task_id: &str) {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir = test_dir();
         std::fs::create_dir_all(dir.join(task_id)).unwrap();
         std::fs::write(dir.join(task_id).join("plan.md"), "# Plan\n").unwrap();
         app.tasks_dir = dir;
     }
 
+    /// board_app plus a tester (added first) and an implementer in task a.
     pub(super) fn task_with_workers() -> (App, Vec<String>) {
         let (mut app, ids) = board_app();
         let t = session("t", SessionState::Idle);
@@ -7329,7 +7342,7 @@ mod tests {
     #[test]
     fn viewer_stays_closed_without_documents() {
         let (mut app, _) = task_with_workers();
-        app.tasks_dir = tempfile::tempdir().unwrap().keep();
+        app.tasks_dir = test_dir();
         app.cycle_doc(1);
         assert!(!app.rhs_view().doc_open);
         app.open_doc();

@@ -15,7 +15,8 @@ export PATH="$CARGO_HOME/bin:$PATH"
 unset TMUX TMUX_PANE
 export ORCHESTRA_TEST=1
 export ORCHESTRA_TMUX_SOCKET="orchestra-test-$$"
-ORCH_TEST_HOME="$(mktemp -d)"
+source "$(dirname "${BASH_SOURCE[0]}")/tmp.sh"
+ORCH_TEST_HOME="$(orch_test_mktemp)"
 export HOME="$ORCH_TEST_HOME"
 tmux() { command tmux -L "$ORCHESTRA_TMUX_SOCKET" "$@"; }
 export -f tmux

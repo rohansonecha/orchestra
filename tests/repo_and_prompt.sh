@@ -228,6 +228,20 @@ worker_model() {
     if [ -n "$name" ]; then field "$name" model; else echo "not started: $OUT"; fi
 }
 check "task model: a worker uses it" "$(worker_model)" opus
+sleep 1.1
+run_in "$HOME" task worker start --task "$MODEL_TASK" --role tester --brief "$HOME/brief.md"
+WORKER="$(sed -n 's/^Started tester \([^ ]*\) .*/\1/p' <<<"$OUT")"
+worker_env_has() { # worker_env_has <NAME=value>: a child of the worker's pane has it
+    local pane pid
+    pane="$(tmux display-message -p -t "=$WORKER:" '#{pane_pid}')" || return 1
+    for pid in $(pgrep -P "$pane"); do
+        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qxF -- "$1" && return 0
+    done
+    return 1
+}
+KEY="RUSTC_WORKSPACE_WRAPPER=$(field "$WORKER" worktree_path)/../../rustc-wrapper"
+until_true 20 worker_env_has "$KEY" || true
+check "a worker has its worktree's cargo setup" "$(worker_env_has "$KEY" && echo yes || echo "no: $OUT")" yes
 check "worker --model wins" "$(worker_model --parallel --model claude:sonnet)" sonnet
 "$BIN" task model none --task "$MODEL_TASK" > /dev/null
 check "no task model: the phase's" "$(worker_model --parallel)" haiku

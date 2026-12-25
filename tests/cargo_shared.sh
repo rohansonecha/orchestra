@@ -1,0 +1,183 @@
+#!/bin/bash
+# tests/cargo_shared.sh — the worktrees of a repo share compiled dependencies
+# and never run each other's code. Two worktrees whose crates differ in one
+# word build with the environment the real binary gives their sessions (a fake
+# claude, a private tmux socket, a temp HOME). Needs no network.
+set -euo pipefail
+TESTS="$(cd "$(dirname "$0")" && pwd)"
+BIN="$(realpath "${BIN:-$TESTS/../tui/target/debug/orchestra}")"
+source "$TESTS/lib/tmux-isolation.sh"
+trap orch_test_cleanup EXIT
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
+export CARGO_HOME="$HOME/cargo-home"
+# This shell may itself be an agent's, in a worktree.
+unset CARGO_BUILD_BUILD_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR
+unset CARGO_PROFILE_DEV_CODEGEN_UNITS CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS
+unset CLAUDE_CODE_SESSION_ID
+
+PASS=0; FAIL=0
+check() { # check <name> <got> <want>
+    if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  PASS: $1"
+    else FAIL=$((FAIL+1)); echo "  FAIL: $1: got '$2', want '$3'"; fi
+}
+commit() { # commit <repo>: everything in it
+    git -C "$1" add -A
+    git -C "$1" -c user.name=t -c user.email=t@t commit -q -m x
+}
+
+# A dependency from outside the repo.
+mkdir -p "$HOME/dep/src"
+cat > "$HOME/dep/Cargo.toml" <<'EOF2'
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+EOF2
+echo 'pub fn one() -> i32 { 1 }' > "$HOME/dep/src/lib.rs"
+git -C "$HOME/dep" init -q
+commit "$HOME/dep"
+
+REPO="$HOME/repo"
+mkdir -p "$REPO/src" "$REPO/mem/src" "$REPO/outside/src"
+cat > "$REPO/Cargo.toml" <<EOF2
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+members = ["mem"]
+exclude = ["outside"]
+
+[features]
+x = ["dep:outside"]
+
+[dependencies]
+dep = { git = "file://$HOME/dep" }
+mem = { path = "mem" }
+outside = { path = "outside", optional = true }
+EOF2
+cat > "$REPO/build.rs" <<'EOF2'
+fn main() {
+    println!("cargo::rustc-env=WHO=main");
+    println!("cargo::rerun-if-changed=build.rs");
+}
+EOF2
+cat > "$REPO/src/main.rs" <<'EOF2'
+fn main() {
+    println!("{} {} {}", env!("WHO"), mem::who(), dep::one());
+}
+
+#[test]
+fn t_main() {
+    assert_eq!(env!("WHO"), "main");
+    assert_eq!(mem::who(), "main");
+}
+EOF2
+for crate in mem outside; do
+    printf '[package]\nname = "%s"\nversion = "0.1.0"\nedition = "2021"\n' "$crate" > "$REPO/$crate/Cargo.toml"
+done
+echo 'pub fn who() -> &'"'"'static str { "main" }' > "$REPO/mem/src/lib.rs"
+echo 'pub fn two() -> i32 { 2 }' > "$REPO/outside/src/lib.rs"
+printf 'target/\n.orchestra/\n' > "$REPO/.gitignore"
+git -C "$REPO" init -q
+(cd "$REPO" && cargo generate-lockfile --quiet)
+commit "$REPO"
+
+# rename <dir> <from> <to>: the word its crates print, and the test's name.
+rename() { sed -i "s/\"$2\"/\"$3\"/; s/WHO=$2/WHO=$3/; s/t_$2\b/t_$3/" "$1/build.rs" "$1/src/main.rs" "$1/mem/src/lib.rs"; }
+# Older than any output: cargo then takes another worktree's for up to date.
+make_old() { find "$1" -type f -not -path '*/target/*' -exec touch -d '1 hour ago' {} +; }
+WT="$REPO/.orchestra/worktrees"
+for w in a b; do
+    git -C "$REPO" worktree add -q -b "worktree-$w" "$WT/$w"
+    rename "$WT/$w" main "$w"
+done
+make_old "$WT/b"
+
+mkdir -p "$HOME/bin"
+cat > "$HOME/bin/claude" <<'EOF2'
+#!/bin/bash
+[ "${1:-}" != agents ] || { echo "[]"; exit 0; }
+me="$(basename "$PWD")"
+env > "$HOME/$me.env.part" && mv "$HOME/$me.env.part" "$HOME/$me.env"
+printf '%s\n' "fake claude" "? for shortcuts" "0%/200k"
+sleep 600
+EOF2
+chmod +x "$HOME/bin/claude"
+mkdir -p "$HOME/.orchestra"
+echo 'export PATH="$HOME/bin:$PATH"' > "$HOME/.orchestra/env"
+
+start() { # start <worktree> <session id>: writes its environment to <worktree>.env
+    mkdir -p "$HOME/.orchestra/sessions/fake-$1"
+    cat > "$HOME/.orchestra/sessions/fake-$1/state.json" <<EOF2
+{"name":"fake-$1","prompt":"old","worktree_path":"$WT/$1","created_at":1,"last_activity":1,"state":"Completed","id":"$2","backend":"claude"}
+EOF2
+    "$BIN" resume "fake-$1" > "$HOME/$1.out" 2>&1 || { echo "resume fake-$1 failed:"; cat "$HOME/$1.out"; }
+    local end=$(($(date +%s) + 30))
+    until [ -e "$HOME/$1.env" ]; do
+        [ "$(date +%s)" -lt "$end" ] || { echo "$1 did not start"; tmux capture-pane -p -t "=fake-$1:" || true; exit 1; }
+        sleep 0.2
+    done
+}
+start a aaaaaaaa-1111-2222-3333-444444444444
+start b bbbbbbbb-1111-2222-3333-444444444444
+
+run_at() { # run_at <dir> <worktree> <command...>: with that session's cargo settings
+    local dir="$1" vars; mapfile -t vars < <(grep -E '^(CARGO|RUSTC)_' "$HOME/$2.env"); shift 2
+    (cd "$dir" && env "${vars[@]}" "$@")
+}
+run() { run_at "$WT/$1" "$@"; }
+# The tests an output says it ran, and how each ended.
+ran() { sed -n 's/^test \(t_[a-z]*\) \.\.\. \(.*\)/\1 \2/p' "$1" | paste -sd, ; }
+
+run a cargo test > "$HOME/a1" 2>&1 & pid_a=$!
+run b cargo test > "$HOME/b1" 2>&1 & pid_b=$!
+wait "$pid_a" || true; wait "$pid_b" || true
+check "at the same time: a runs its own test" "$(ran "$HOME/a1")" "t_a ok"
+check "at the same time: b runs its own test" "$(ran "$HOME/b1")" "t_b ok"
+for w in a b; do run "$w" cargo test > "$HOME/${w}2" 2>&1 || true; done
+check "one after the other: a runs its own test" "$(ran "$HOME/a2")" "t_a ok"
+check "one after the other: b runs its own test" "$(ran "$HOME/b2")" "t_b ok"
+check "the dependency is compiled once" "$(cat "$HOME"/[ab][12] | grep -c 'Compiling dep ' || true)" 1
+for w in a b; do run "$w" cargo test --release > "$HOME/${w}3" 2>&1 || true; done
+check "--release: a runs its own test" "$(ran "$HOME/a3")" "t_a ok"
+check "--release: b runs its own test" "$(ran "$HOME/b3")" "t_b ok"
+check "the shared folder is used" "$([ -d "$REPO/.orchestra/cargo-shared" ] && echo yes || echo no)" yes
+check "no build folder in a worktree" "$(ls -d "$WT"/*/target/debug/build 2>/dev/null || true)" ""
+
+BAD='pub fn bad() -> i32 { return 5; }'
+for f in mem/src/lib.rs src/main.rs build.rs; do echo "$BAD" >> "$WT/b/$f"; done
+make_old "$WT/b"
+clippy() { RC=0; run "$1" cargo clippy --workspace --all-targets --keep-going -- -D warnings -A dead_code > "$HOME/$1.clippy" 2>&1 || RC=$?; }
+b_names() { # b_names <file>: clippy failed in b, on this file
+    check "clippy: b fails on its $1" "$([ "$RC" -ne 0 ] && grep -qE -- "--> $1:" "$HOME/b.clippy" && echo yes || echo no)" yes
+}
+clippy a
+check "clippy: a passes" "$RC" 0
+clippy b
+b_names mem/src/lib.rs
+b_names build.rs
+# main.rs needs both, so clippy gets to it only once they pass.
+sed -i "/^pub fn bad/d" "$WT/b/mem/src/lib.rs" "$WT/b/build.rs"
+make_old "$WT/b"
+clippy b
+b_names src/main.rs
+
+RC=0; run b cargo build --features x > "$HOME/b.x" 2>&1 || RC=$?
+check "a path dependency outside the workspace: refused" \
+    "$([ "$RC" -ne 0 ] && grep -q 'cannot be built in the build folder' "$HOME/b.x" && echo yes || echo no)" yes
+RC=0; run b env CARGO_BUILD_BUILD_DIR="$WT/b/target" cargo build --features x > "$HOME/b.own" 2>&1 || RC=$?
+check "in the worktree's own folder: built" "$RC" 0
+
+# A copy of the repo elsewhere, built by b's session.
+mkdir "$HOME/copy"
+tar -C "$WT/b" --exclude=./target --exclude=./.git -cf - . | tar -C "$HOME/copy" -xf -
+rename "$HOME/copy" b out
+run_at "$HOME/copy" b cargo test > "$HOME/copy.out" 2>&1 || true
+check "a copy outside the worktrees runs its own test" "$(ran "$HOME/copy.out")" "t_out ok"
+
+if [ "$FAIL" -gt 0 ]; then
+    for f in "$HOME"/[ab][123] "$HOME"/*.clippy "$HOME"/b.x "$HOME"/b.own "$HOME"/copy.out; do echo "--- ${f##*/}"; tail -15 "$f"; done
+fi
+echo "cargo_shared: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

@@ -253,7 +253,10 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - New worktrees branch from `origin/<default-branch>` (detected from the remote, not assumed) after a `git fetch`. Your main checkout is never pulled or switched, so it can be dirty or on a feature branch.
 - `.orchestra/` is added to the repo's `.git/info/exclude`, so worktrees never show up in `git status`.
 - Gitignored files listed in a `.worktreeinclude` file at the repo root (for example `.env`) are copied into each new worktree. The format is the same as Claude Code's.
-- Agent sessions in orchestra worktrees build with `CARGO_BUILD_BUILD_DIR=<repo>/.orchestra/cargo-build`, so compiled dependencies are shared across task worktrees; each worktree keeps its own binaries in `target/`. Done cleanup deletes the shared dir when it passes 4 GiB and no cargo is running.
+- Agent sessions in orchestra worktrees, a task's workers included, share compiled dependencies in `<repo>/.orchestra/cargo-shared`, so each is compiled once. The crates of the workspace itself get their own outputs per worktree, so a worktree never runs another's code.
+- A build in a worktree that would mix them is refused: a path dependency outside the workspace, `cargo clippy --release`, or a shell or session without orchestra's cargo setup (your own shell, a session started before the update). Build in the worktree's own folder instead: `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
+- Do not make a second copy of the repo inside a worktree and build it there: the two copies would share outputs.
+- Done cleanup deletes the shared folder when it passes 4 GiB and no cargo is running.
 - Deleting a session removes its worktree and branch, and the confirmation tells you first if it has uncommitted files or commits not on the base branch. Deleting an adopted session only stops it; its directory and its Claude Code or Codex transcript are left alone.
 
 ### Sessions from outside orchestra

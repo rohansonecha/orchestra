@@ -13,13 +13,14 @@ export BIN
 # Marks every process of this run, for the trap below.
 export ORCH_E2E_RUN="$$"
 source "$DIR/lib/kill-env.sh"
+source "$DIR/lib/tmp.sh"
 
-TESTS=(basic upgrade repo_and_prompt project_rename task_cli agent_env)
+TESTS=(basic upgrade repo_and_prompt project_rename task_cli agent_env cargo_shared)
 parts="$(bash "$DIR/delivery.sh" --list)"
 [ -n "$parts" ] || { echo "delivery.sh lists no parts"; exit 1; }
 for part in $parts; do TESTS+=("delivery $part"); done
 
-LOGS="$(mktemp -d)"
+LOGS="$(orch_test_mktemp)"
 mkdir "$LOGS/tmp" # the tests' temp dirs
 trap 'rm -rf "$LOGS" || true' EXIT
 # Each test cleans up when it is told to end; then end what is left.

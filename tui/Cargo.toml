@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Agent orchestration platform: run Claude Code, Codex and pi sessions in parallel worktrees and move work between them"
 
+# The patched crossterm below is a member: a path dependency outside the
+# workspace cannot be built in the folder that worktrees share (README).
+[workspace]
+members = ["vendor/crossterm"]
+
 [[bin]]
 name = "orchestra"
 path = "src/main.rs"

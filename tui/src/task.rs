@@ -821,7 +821,8 @@ fn new_worker(
     let title = orch.display_title();
     let name = session::generate_name(&format!("{} {title}", role.as_str()));
     let prompt = worker_prompt(role, &title, task_id, brief);
-    // No repo_root or branch: deleting the worker never removes the shared worktree.
+    // No repo_root or branch: deleting the worker never removes the shared
+    // worktree. Its cargo setup comes from the path (cargo_share).
     let mut sess = Session::new(name, prompt, dir, target.backend);
     sess.model = target.model.clone();
     sess.title = Some(format!("{title} · {}", role.as_str()));

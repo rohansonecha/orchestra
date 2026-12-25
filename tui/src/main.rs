@@ -26,6 +26,7 @@ mod agent_env;
 mod agent_view;
 mod app;
 mod bugreport;
+mod cargo_share;
 mod classify;
 mod cleanup;
 mod command;

@@ -51,12 +51,25 @@ if [ -d /proc/self ]; then
     kill "$other" 2>/dev/null || true
 fi
 
+# A new temp dir first removes the dirs of tests that are gone.
+(
+    export TMPDIR="$HOME/sweep"
+    sleep 0 & p=$!; wait "$p"
+    mkdir -p "$TMPDIR/orch-$p.abcdef" "$TMPDIR/orch-$$.abcdef" "$TMPDIR/orch-notes.abcdef"
+    orch_test_sweep
+    echo "$p" > "$HOME/sweep-pid"
+)
+if [ ! -e "$HOME/sweep/orch-$(cat "$HOME/sweep-pid").abcdef" ]; then pass "sweep removes an ended test's dir"; else fail "sweep removes an ended test's dir"; fi
+if [ -d "$HOME/sweep/orch-$$.abcdef" ]; then pass "sweep keeps a running test's dir"; else fail "sweep keeps a running test's dir"; fi
+if [ -d "$HOME/sweep/orch-notes.abcdef" ]; then pass "sweep keeps other dirs"; else fail "sweep keeps other dirs"; fi
+
 # Source check. e2e.sh runs neither tmux nor orchestra itself, only the other
-# scripts, each with its own isolation.
+# scripts, each with its own isolation. gh_credential.sh runs neither: it only
+# names the file ~/.orchestra/env.
 for f in "$TESTS_DIR"/*.sh; do
     name="$(basename "$f")"
     [ "$name" = "tmux_isolation.sh" ] && continue
-    if [ "$name" != e2e.sh ] && grep -qE 'tmux|orchestra|\$BIN' "$f"; then
+    if [ "$name" != e2e.sh ] && [ "$name" != gh_credential.sh ] && grep -qE 'tmux|orchestra|\$BIN' "$f"; then
         if grep -qE '^[[:space:]]*(source|\.)[[:space:]].*lib/tmux-isolation\.sh' "$f"; then pass "$name sources lib/tmux-isolation.sh"; else fail "$name sources lib/tmux-isolation.sh"; fi
     fi
     if grep -q 'kill-server' "$f"; then fail "$name has no kill-server"; else pass "$name has no kill-server"; fi

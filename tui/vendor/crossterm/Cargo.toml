@@ -206,3 +206,7 @@ optional = true
 unexpected_cfgs = "allow"
 unused_parens = "allow"
 dead_code = "allow"
+
+[lints.clippy.all]
+level = "allow"
+priority = -1

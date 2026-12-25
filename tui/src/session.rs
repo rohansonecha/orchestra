@@ -479,18 +479,12 @@ pub struct Launch {
     pub restart: String,
 }
 
-/// Shell line exporting a per-repo shared cargo build dir (cargo's
-/// `build.build-dir`) for sessions in an orchestra-owned worktree, so
-/// compiled dependencies are shared across task worktrees while each
-/// worktree keeps its own final binaries in `target/`. Empty otherwise.
+/// Shell line that lets cargo share compiled dependencies between the repo's
+/// worktrees and keeps this worktree's own crates apart (see cargo_share),
+/// for every session in an orchestra worktree, workers included. Empty
+/// otherwise.
 pub fn cargo_env_line(sess: &Session) -> String {
-    match sess.owned_worktree() {
-        Some((repo_root, _, _)) => format!(
-            "export CARGO_BUILD_BUILD_DIR={}",
-            sq(&repo_root.join(".orchestra/cargo-build").to_string_lossy())
-        ),
-        None => String::new(),
-    }
+    crate::cargo_share::env_line(Path::new(&sess.worktree_path)).unwrap_or_default()
 }
 
 /// The commands that start `sess`. `claude_settings` is settings JSON for
@@ -1251,11 +1245,22 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
+    // Without its files the environment would name a wrapper that is missing.
+    let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
+        Some((repo, _)) => match crate::cargo_share::write_setup(&repo) {
+            Ok(()) => cargo_env_line(sess),
+            Err(e) => {
+                eprintln!("cargo setup for {}: {e}", repo.display());
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
     let cmd_str = wrapper_script(
         &agent_env_command(sess),
         &ready_check,
         &ready_marker,
-        &cargo_env_line(sess),
+        &cargo_env,
         &launch.first,
         &launch.restart,
     );
@@ -2621,15 +2626,21 @@ mod tests {
     }
 
     #[test]
-    fn cargo_env_line_only_for_owned_worktrees() {
+    fn cargo_env_line_for_sessions_in_worktrees() {
         let mut s = sess(Backend::Pi, "p");
         assert_eq!(cargo_env_line(&s), "");
         s.repo_root = Some("/r".into());
         s.branch = Some("b".into());
-        assert_eq!(
-            cargo_env_line(&s),
-            "export CARGO_BUILD_BUILD_DIR='/r/.orchestra/cargo-build'"
+        assert_eq!(cargo_env_line(&s), "");
+
+        let mut worker = sess(Backend::Pi, "p");
+        worker.worktree_path = "/r/.orchestra/worktrees/n".into();
+        let line = cargo_env_line(&worker);
+        assert!(
+            line.contains("/r/.orchestra/worktrees/n/../../rustc-wrapper"),
+            "{line}"
         );
+        assert!(worker.owned_worktree().is_none());
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use crate::app::{pane_state, PaneState};
+use crate::cargo_share;
 use crate::db::{CleanupRow, Db, TaskRecord};
 use crate::docs;
 use crate::paths;
@@ -268,8 +269,8 @@ pub struct Report {
     pub branches_kept: Vec<String>,
 }
 
-/// The shared cargo build dir (`<repo>/.orchestra/cargo-build`) is deleted
-/// at Done cleanup once it is larger than this.
+/// The shared cargo build dir (`cargo_share::DIR`) is deleted at Done cleanup
+/// once it is larger than this.
 pub const SHARED_BUILD_CAP: u64 = 4 << 30;
 
 /// Whether a `cargo` process may be running: false only when pgrep runs and
@@ -296,7 +297,8 @@ fn cargo_running() -> bool {
 /// in the worktree is left alone. A
 /// worktree is kept only when saving or removing it fails; those are recorded
 /// and retried later (see `needs_cleaning`). Finally the repo's shared cargo
-/// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs.
+/// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs,
+/// and the one older versions used (`cargo_share::OLD_DIR`) whatever its size.
 /// Session state files, transcripts, documents and DB rows are never touched.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session)
@@ -421,14 +423,25 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         }
     }
     for root in &roots {
-        let dir = root.join(".orchestra/cargo-build");
-        let size = worktree::dir_size(&dir);
-        if size > SHARED_BUILD_CAP && !cargo_running() && std::fs::remove_dir_all(&dir).is_ok() {
-            log(&format!(
-                "removed shared build dir {} ({:.1} GiB)",
-                dir.display(),
-                size as f64 / (1u64 << 30) as f64
-            ));
+        for (rel, cap) in [
+            (cargo_share::DIR, Some(SHARED_BUILD_CAP)),
+            (cargo_share::OLD_DIR, None),
+        ] {
+            let dir = root.join(rel);
+            if !dir.exists() {
+                continue;
+            }
+            let size = worktree::dir_size(&dir);
+            if cap.is_none_or(|cap| size > cap)
+                && !cargo_running()
+                && std::fs::remove_dir_all(&dir).is_ok()
+            {
+                log(&format!(
+                    "removed shared build dir {} ({:.1} GiB)",
+                    dir.display(),
+                    size as f64 / (1u64 << 30) as f64
+                ));
+            }
         }
     }
     let kept = r.kept.join("\n");
