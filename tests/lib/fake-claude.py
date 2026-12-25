@@ -7,6 +7,8 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
   quotes         `box`, with the wrapper's "exited" message on the screen
   late [secs]    blank for 4 s, or text that changes for `secs`; then `box`
   wait           blank until $HOME/agent-go exists; then `box`
+  works          a box; mid-turn while $HOME/fake-work exists; reads no input until
+                 $HOME/fake-worked exists; then `box`
   summary        the resume menu; typed text is dropped; Enter waits 3 s,
                  appends a `compact_boundary` row, then `box`
   summary-moved  the resume menu with its second line highlighted
@@ -392,6 +394,17 @@ def main():
         draw("")
         while not os.path.exists(f"{HOME}/agent-go"):
             time.sleep(0.1)
+    elif mode == "works":
+        shown = None
+        while not os.path.exists(f"{HOME}/fake-worked"):
+            hint = " · esc to interrupt" if os.path.exists(f"{HOME}/fake-work") else ""
+            # Only on a change: a pane read during a redraw could look idle.
+            if hint != shown:
+                draw("hello", "", RULE, "❯ ", RULE, f"  ⏵⏵ auto mode on{hint}")
+                shown = hint
+            time.sleep(0.1)
+        # tmux keeps cleared frames in its scrollback, which orchestra reads too.
+        sys.stdout.write("\x1b[2J\x1b[3J")
     elif mode == "summary":
         resume_menu(1)
         wait_for_enter(typed)
