@@ -14,6 +14,12 @@ export function setTheme(name) {
   write(THEME, name === 'system' ? null : name);
   if (name === 'system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', name);
+  // The browser's frame takes the chosen colour too, as in theme.js.
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) {
+    if (!m.dataset.media) m.dataset.media = m.media;
+    const own = m.dataset.media;
+    m.media = name === 'system' ? own : own.includes(name) ? 'all' : 'not all';
+  }
 }
 
 // ---- notifications ----
