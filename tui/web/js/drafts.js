@@ -54,6 +54,9 @@ export function fitWithin(w, h, max) {
   return [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
 }
 
+/** The line under the box; some of orchestra's reasons say "not sent: " too. */
+export const failureText = reason => `Not sent: ${reason.replace(/^not sent: /i, '').replace(/\.$/, '')}`;
+
 const newId = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID()
   : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
 
@@ -110,9 +113,17 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
   // ---- images: {file, blob, thumb, id, failed, uploaded}. `id` is set once the
   // server has it; `uploaded` settles when the first try ended.
   let lastDecode = Promise.resolve(); // one at a time: photos need a lot of memory
-  function removeImages(owner, gone) {
+  // With other images it is another message, as after an edit of the text.
+  function imagesChanged(owner) {
     const d = draft(owner);
+    d.failed = '';
+    d.unsent = null; // or a reload would take it for one that was being sent
+    save(owner);
+  }
+  function removeImages(owner, gone) {
+    const d = draft(owner), before = d.images.length;
     d.images = d.images.filter(img => !gone.includes(img));
+    if (d.images.length !== before) imagesChanged(owner);
     gone.forEach(img => { if (img.thumb) freeThumb(img.thumb); });
     tell(owner);
   }
@@ -138,6 +149,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
         return uploadImage(owner, img);
       }, () => { removeImages(owner, [img]); unreadable(); });
     }
+    if (files.length && room > 0) imagesChanged(owner);
     tell(owner);
     return files.length > room ? `At most ${MAX_IMAGES} images in a message` : null;
   }

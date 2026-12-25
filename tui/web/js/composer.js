@@ -2,7 +2,7 @@
 // its draft (drafts.js). Used by the chat and the New task page.
 import { html, useState, useEffect, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
 import { upload } from './api.js';
-import { createDrafts, fitWithin } from './drafts.js';
+import { createDrafts, failureText, fitWithin } from './drafts.js';
 import { Icon, IconButton, Spinner, cx, isTouch, toast } from './ui.js';
 
 /** A picked file as a JPEG of at most 2000 px a side. Phones store HEIC, which
@@ -156,7 +156,7 @@ function Box({ draftKey, placeholder, autofocus, disabled, onSend, onSent, onSto
   // close. The field itself needs the press, to place the caret. Safari moves
   // the focus of a tap on mousedown, Chromium already on pointerdown.
   const keep = e => { if (e.target !== el.current && document.activeElement === el.current) e.preventDefault(); };
-  const reason = drafts.notSent(draftKey).replace(/\.$/, '');
+  const reason = drafts.notSent(draftKey);
   const stopOnly = onStop && empty && !d.sending;
 
   return html`<div class=${cx('cbox', over && 'over')} ...${dropTarget} onPointerDown=${e => {
@@ -187,7 +187,7 @@ function Box({ draftKey, placeholder, autofocus, disabled, onSend, onSent, onSto
             disabled=${disabled || empty || d.sending} onClick=${submit}>
             ${d.sending ? html`<${Spinner} size=${17} />` : html`<${Icon} name="send" size=${20} />`}</button>`}
     </div>
-    ${reason && html`<div class="cbox-failed" role="status">Not sent: ${reason}</div>`}
+    ${reason && html`<div class="cbox-failed" role="status">${failureText(reason)}</div>`}
   </div>`;
 }
 

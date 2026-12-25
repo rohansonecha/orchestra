@@ -40,11 +40,14 @@ const TRANSIENT = [0, 502, 503, 504];
  *  msg_id). */
 export async function retryLost(send, { wait = ms => new Promise(r => setTimeout(r, ms)), now = Date.now } = {}) {
   const start = now();
+  let last;
   for (let n = 0; ; n++) {
     try { return await send(); } catch (e) {
-      if (!TRANSIENT.includes(e.status) || n >= AGAIN.length || now() - start >= AGAIN_WITHIN) throw e;
+      if (!TRANSIENT.includes(e.status) || n >= AGAIN.length || now() - start + AGAIN[n] >= AGAIN_WITHIN) throw e;
+      last = e;
     }
     await wait(AGAIN[n]);
+    if (now() - start >= AGAIN_WITHIN) throw last; // the phone slept meanwhile
   }
 }
 

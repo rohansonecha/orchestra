@@ -2,7 +2,7 @@
 // goes to the chat it was written for, once.
 //   node tests/web/drafts.mjs
 import assert from 'node:assert';
-import { createDrafts, editRanges, fitWithin, isPaste, messageParts } from '../../tui/web/js/drafts.js';
+import { createDrafts, editRanges, failureText, fitWithin, isPaste, messageParts } from '../../tui/web/js/drafts.js';
 
 const DAY = 24 * 3600 * 1000;
 function memory() {
@@ -227,6 +227,35 @@ const fail = async () => { throw new Error('No answer'); };
   assert.equal(p.notSent('A'), '');
   assert.equal(page({ disk: p.disk }).notSent('A'), '');
 }
+
+// Other images make it another message: adding one and removing one each clear
+// the mark, also after a reload.
+{
+  const p = page();
+  p.edit('A', 'go');
+  const now = () => [p.notSent('A'), page({ disk: p.disk }).notSent('A')];
+  const failed = async () => { await assert.rejects(p.send('A', fail)); assert.deepEqual(now(), ['No answer', 'No answer']); };
+  await failed();
+  p.addImages('A', ['photo']);
+  assert.deepEqual(now(), ['', '']);
+  await failed();
+  p.removeImages('A', [...p.get('A').images]);
+  assert.deepEqual(now(), ['', '']);
+}
+// A message of one image: the next image is not marked with its failure.
+{
+  const p = page();
+  p.addImages('A', ['photo']);
+  await assert.rejects(p.send('A', fail));
+  assert.equal(p.notSent('A'), 'No answer');
+  p.removeImages('A', [...p.get('A').images]);
+  p.addImages('A', ['another']);
+  assert.equal(p.notSent('A'), '');
+}
+// "Not sent" is said once.
+assert.equal(failureText('not sent: database is locked'), 'Not sent: database is locked');
+assert.equal(failureText('Not sent: x.'), 'Not sent: x');
+assert.equal(failureText('No answer from orchestra'), 'Not sent: No answer from orchestra');
 
 // The page is closed while the request runs: nobody knows whether it arrived.
 {

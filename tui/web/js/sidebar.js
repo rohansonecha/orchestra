@@ -42,13 +42,13 @@ const Row = memo(function Row({ href, active, depth = 0, status, icon, title, no
 const ROLE = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', orchestrator: 'Orchestrator' };
 
 /** A task, and its agents while it is `open`. */
-function TaskRows({ state, task, depth, open, waits, chatId }) {
+function TaskRows({ state, task, depth, open, waits, chats, chatId }) {
   const [first, ...others] = task.chats;
   const workers = open ? others.map(id => chatById(state, id)).filter(Boolean) : [];
   const phase = phaseOf(state, task.phase);
   return html`
     <${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${!!first && chatId === first} depth=${depth}
-      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits} chats=${open ? first || '' : task.chats.join(' ')}
+      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits} chats=${chats.join(' ')}
       menu=${() => taskMenu(state, task)} menuTitle=${task.title} />
     ${workers.map(w => html`<${Row} key=${w.id} of=${w} chats=${w.id} href=${chatHref(w.id)} active=${chatId === w.id} depth=${depth + 1} cls="worker"
       status=${w.status} title=${ROLE[w.role] || w.title || w.role} note=${w.model_label} menu=${() => chatMenu(state, w)} menuTitle=${`${ROLE[w.role] || w.role} · ${task.title}`} />`)}`;

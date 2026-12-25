@@ -5,17 +5,18 @@ import { ApiError, retryLost } from '../../tui/web/js/api.js';
 
 const lost = () => new ApiError('No answer', 0);
 // Runs retryLost with `answers` in turn (the last one again and again); an
-// Error is thrown. Each call takes `ms`, each wait as long as asked.
-async function run(answers, ms = 0) {
+// Error is thrown. Each call takes `ms` (a list: one after the other), each
+// wait as long as asked and `late` more.
+async function run(answers, ms = 0, late = 0) {
   let time = 1e12, calls = 0;
   const waits = [];
   const send = async () => {
+    time += Array.isArray(ms) ? ms[calls] : ms;
     const a = answers[Math.min(calls++, answers.length - 1)];
-    time += ms;
     if (a instanceof Error) throw a;
     return a;
   };
-  const wait = async n => { waits.push(n); time += n; };
+  const wait = async n => { waits.push(n); time += n + late; };
   const got = await retryLost(send, { wait, now: () => time }).catch(e => e);
   return { got, calls, waits };
 }
@@ -47,6 +48,23 @@ for (const status of [400, 404, 409, 500]) {
 {
   const r = await run([lost()], 15000);
   assert.equal(r.got.status, 0);
+  assert.equal(r.calls, 1);
+}
+
+// The next try would start after 15 s: neither it nor the wait before it.
+{
+  const last = lost();
+  const r = await run([lost(), lost(), last, 'too late'], [5000, 5000, 2900, 0]);
+  assert.equal(r.got, last);
+  assert.equal(r.calls, 3);
+  assert.deepEqual(r.waits, [500, 1500]);
+}
+
+// The phone slept during the wait: no try when it wakes up.
+{
+  const last = lost();
+  const r = await run([last, 'too late'], 0, 60000);
+  assert.equal(r.got, last);
   assert.equal(r.calls, 1);
 }
 
