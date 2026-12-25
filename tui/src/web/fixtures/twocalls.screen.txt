@@ -1,0 +1,24 @@
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+ │ head -1 /etc/os-release
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, allow reading from /etc and /usr/lib from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+ ↑ 17 more lines
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

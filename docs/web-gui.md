@@ -125,7 +125,9 @@ items of the chat, so what comes before your first one is `total` minus yours.
   ],
   "live": "text the agent is writing now, not yet in items"|null,
   "activity": "cargo test · 4 steps"|null,
-  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // never null while status is waiting
+  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}],   // never null while status is waiting
+      "card": {"title", "note", "agent", "kind": "command|file|diff|text|plan|", "path", "body", "reasons": [],
+          "left": 60|null, "back": false, "cut": false}} | null,
   "queued": ["text"],                                     // the agent takes these at its next step
   "outbox": [{"id","kind","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
 }
@@ -151,6 +153,15 @@ A `prompt` option's `key` is what `POST keys` takes to pick it: `{"keys": [key],
 option `[ ] …` is ticked by its key; "Next" or "Submit" ends the question. For
 "Type something else" send its key, then `{text}`, then `Enter`. A question of
 Claude Code is in `items` only once it is answered; until then it is only here.
+
+`card` is what the page draws over the options. Its content comes from the
+`PermissionRequest` hook that orchestra gives each Claude Code session
+(`orchestra ask-hook`, files in `~/.orchestra/asks/<session id>/`), and only
+when what the screen shows is part of it. Else it comes from the screen,
+without borders and with wrapped lines joined. It is empty when `options` is.
+An input counts only when it makes what the screen shows (white space aside).
+When two different ones fit, the card is the screen's: Claude Code asks for
+read-only calls of one message at once. Of plans only an agent's newest counts.
 
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
 characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:

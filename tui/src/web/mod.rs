@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use serde_json::{json, Value};
 
 pub mod actions;
+pub mod ask;
 pub mod auth;
 pub mod chat;
 pub mod events;

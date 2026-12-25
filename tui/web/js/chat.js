@@ -8,7 +8,7 @@ import { ModelPicker } from './modelpicker.js';
 import { ComposerBox } from './composer.js';
 import { Item, Pending } from './thread.js';
 import { chatHref, chatMenu, interrupt, resumeChat, run, setModel, taskMenu, useApproval } from './actions.js';
-import { Badge, Button, EmptyState, Icon, IconButton, Menu, Spinner, StatusDot, Toggle, cx, local, memo, toast, usePhone } from './ui.js';
+import { Badge, Button, EmptyState, Icon, IconButton, Menu, Spinner, StatusDot, Toggle, cx, local, memo, toast, usePhone, useTick } from './ui.js';
 
 const enc = encodeURIComponent;
 const ROLE = { lead: 'Orchestrator', orchestrator: 'Orchestrator', implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', session: 'Chat' };
@@ -269,6 +269,40 @@ function ScreenPrompt({ id, prompt }) {
       aria-label=${label} onClick=${() => press(key)}>${sign}</button>`)}</div></div>`;
 }
 
+/** Counts down between two looks at the terminal. */
+function Countdown({ left }) {
+  const kept = useRef({});
+  useTick(1000);
+  if (kept.current.left !== left) {
+    const end = Date.now() + left * 1000;
+    // The terminal's time is in whole seconds and comes late: small steps are not new.
+    const same = Math.abs(end - kept.current.end) <= 2000;
+    kept.current = { left, end: same ? kept.current.end : end };
+  }
+  const s = Math.max(0, Math.ceil((kept.current.end - Date.now()) / 1000));
+  return html`<div class="ask-left" role="timer" aria-live="off">${s
+    ? `Blocked automatically in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : 'Being blocked now…'}</div>`;
+}
+
+/** "add" or "del" for a line of a change, which has a number before its sign when it comes from the screen. */
+const changed = line => ({ '+': 'add', '-': 'del' }[(/^\s*\d*\s?([-+])/.exec(line) || [])[1]]);
+
+/** What the agent asks, over the options (`Card` in tui/src/web/ask.rs). */
+function AskCard({ card }) {
+  const { kind, body } = card;
+  const lines = kind === 'diff' && body ? body.split('\n') : [];
+  return html`<div class="ask-card">
+    <div class="ask-title">${card.title}${card.agent && html`<small>from the ${card.agent} agent</small>`}</div>
+    ${(card.reasons || []).map(r => html`<div class="ask-reason"><${Icon} name="warning" size=${16} /><span>${r}</span></div>`)}
+    ${card.note && html`<div class="ask-note">${card.note}</div>`}
+    ${card.path && html`<div class="ask-path">${card.path}</div>`}
+    ${body && (kind === 'plan' ? html`<div class="ask-body md" tabindex="0"><${Markdown} text=${body} /></div>`
+      : kind === 'diff' ? html`<pre class="ask-body" tabindex="0">${lines.map(l => html`<span class=${changed(l)}>${l || ' '}</span>`)}</pre>`
+        : html`<pre class="ask-body" tabindex="0">${body}</pre>`)}
+    ${card.cut && html`<div class="ask-note">A part is out of sight.</div>`}
+  </div>`;
+}
+
 function PromptBar({ id, prompt }) {
   const [sent, setSent] = useState(null);
   // Not the text: it can count down.
@@ -289,15 +323,19 @@ function PromptBar({ id, prompt }) {
   const options = prompt.options.map(o => {
     const tick = /^\[(.)\] ?(.*)$/.exec(o.label);
     const label = tick ? tick[2] : o.label;
-    return { ...o, label, ticked: tick ? tick[1].trim() !== '' : null, own: /^type something/i.test(label) };
+    return { ...o, label, ticked: tick ? tick[1].trim() !== '' : null, own: /^(type something|tell claude what to change)/i.test(label) };
   });
   // "Next" and "Submit" end a question with boxes to tick.
   const boxes = options.some(o => o.ticked !== null);
   const ends = o => boxes && /^(next|submit)$/i.test(o.label);
   const own = options.find(o => o.own);
-  const plain = !/[─│┌└╭╰]|\n.*\n/.test(prompt.text.trim());
-  return html`<div class="bar ask column" role="region" aria-label="Question">
-    <pre class=${cx('ask-text', plain && 'plain')} tabindex="0">${prompt.text.trim()}</pre>
+  // A server from before the cards sends none.
+  const card = prompt.card || { title: prompt.text.trim() };
+  const back = () => run(() => post(path('chats', id, 'keys'), { keys: ['Left'], prompt: prompt.id }), '');
+  const last = options.filter(ends);
+  return html`<div class="bar ask column ask-tall" role="region" aria-label="Question">
+    <${AskCard} key=${prompt.id} card=${card} />
+    ${typeof card.left === 'number' && html`<${Countdown} key=${`left ${prompt.id}`} left=${card.left} />`}
     <div class="ask-options">${options.filter(o => !o.own && !ends(o)).map(o => html`<button type="button" key=${o.key} disabled=${busy}
       role=${o.ticked === null ? undefined : 'checkbox'} aria-checked=${o.ticked === null ? undefined : String(o.ticked)} onClick=${() => send(o)}>
       ${o.ticked !== null ? html`<i class="ask-tick">${o.ticked && html`<${Icon} name="check" size=${13} />`}</i>`
@@ -307,10 +345,12 @@ function PromptBar({ id, prompt }) {
       e.preventDefault();
       const field = e.currentTarget.querySelector('input');
       const text = field.value.trim();
-      if (text && !busy && await send(own, { text }, { keys: ['Enter'] })) field.value = '';
+      if (text && !busy && await send(own, { text, enter: true, prompt: prompt.id })) field.value = '';
     }}><input class="input" placeholder="Or type your own answer" aria-label="Your own answer" autocomplete="off" disabled=${busy} />
       <${Button} type="submit" size="small" disabled=${busy}>Answer<//></form>`}
-    ${options.some(ends) && html`<div class="ask-foot">${options.filter(ends).map(o => html`<${Button} key=${o.key} size="small" kind="primary" busy=${sent === say + o.key} disabled=${busy} onClick=${() => send(o)}>${o.label}<//>`)}</div>`}</div>`;
+    ${(card.back || last.length > 0) && html`<div class="ask-foot">
+      ${card.back && html`<${Button} size="small" kind="quiet" disabled=${busy} onClick=${back}>Back<//>`}
+      ${last.map(o => html`<${Button} key=${o.key} size="small" kind="primary" busy=${sent === say + o.key} disabled=${busy} onClick=${() => send(o)}>${o.label}<//>`)}</div>`}</div>`;
 }
 
 /** Why the last switch of the model failed, until it is closed. */

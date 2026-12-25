@@ -132,6 +132,7 @@ fn delete_one(db: &Db, s: &Session, out: &mut Deleted) {
         logs.push("state files removed".to_string());
     }
     let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", s.id)));
+    let _ = std::fs::remove_dir_all(paths::asks_dir().join(&s.id));
 
     let ended = match member {
         Some((t, Role::Orchestrator)) => end_task(db, &t.id),

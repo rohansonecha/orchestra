@@ -245,7 +245,10 @@ fn pane_status(screen: &str) -> (&'static str, Option<String>) {
 /// What the agent asks in `menu`, on one line: in Claude Code's question form
 /// the question, without the form's tabs; else the prompt's name.
 fn prompt_text(menu: &[String]) -> String {
-    let lines: Vec<String> = menu.iter().map(|l| app::strip_marks(l)).collect();
+    let lines: Vec<String> = menu
+        .iter()
+        .map(|l| pane::strip_bar(&app::strip_marks(l)).to_string())
+        .collect();
     let question = lines
         .iter()
         .position(|l| pane::is_tabs(l))
@@ -264,7 +267,7 @@ fn prompt_text(menu: &[String]) -> String {
         .filter(|q| !q.is_empty());
     match question {
         Some(q) => app::prompt_name(&[q]),
-        None => app::prompt_name(menu),
+        None => app::prompt_name(&lines),
     }
 }
 
@@ -720,6 +723,18 @@ mod tests {
         assert_eq!(status, "waiting");
         assert_eq!(prompt.unwrap(), "Bash command: rm -rf build");
         assert_eq!(pane_status("$ \n"), ("ready", None));
+    }
+
+    #[test]
+    fn a_question_has_no_borders() {
+        let (status, prompt) = pane_status(include_str!("fixtures/rmw.screen.txt"));
+        assert_eq!(status, "waiting");
+        let prompt = prompt.unwrap();
+        assert!(
+            prompt.starts_with("Bash command: Write test file"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains('│'));
     }
 
     #[test]

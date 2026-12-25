@@ -33,6 +33,11 @@ pub fn prompts_dir() -> PathBuf {
     state_dir().join("prompts")
 }
 
+/// What each Claude Code session asked last, by session id (see web/ask.rs).
+pub fn asks_dir() -> PathBuf {
+    state_dir().join("asks")
+}
+
 pub fn env_file() -> PathBuf {
     state_dir().join("env")
 }

@@ -1,0 +1,24 @@
+ │  paper.\n")
+ │     f.write("56. The historian pieced together letters, ledgers, and
+ │  newspaper clippings to reconstruct daily life in a town that had nearly
+ │  vanished.\n")
+ │     f.write("57. Greenhouses trap warmth from the sun, letting seedlings
+ │  grow early while frost still lingers across the surrounding fields and
+ │  hills.\n")
+ │     f.write("58. A good code review focuses on clarity, correctness, and
+ │  edge cases, offering suggestions kindly so that authors feel supported
+ │  rather than judged.\n")
+ │     f.write("59. Sculptors chip away stone gradually, stepping back often to
+ │  view the form from different angles before making the next careful cut.\n")
+ │     f.write("60. As the sun set over the harbor, the last ferry sounded its
+ │  horn, and the gulls scattered across the darkening water toward shore.\n")
+ │ print("wrote 60 lines")
+ │ EOF
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: python3 *
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+ ↑ 155 more lines
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
