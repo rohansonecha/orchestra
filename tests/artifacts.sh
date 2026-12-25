@@ -114,12 +114,15 @@ echo "--- links ---"
 PORT=$(python3 -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")
 "$BIN" serve "127.0.0.1:$PORT" >/dev/null 2>&1 & SERVE=$!
 for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && break; sleep 0.1; done
-visit() { curl -s -o "$HOME/body" -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$PORT/a/$1"; }
+# The link leads to the artifact's secret, so it is for who is signed in.
+AUTH="Authorization: Bearer $("$BIN" web token)"
+visit() { curl -s -H "$AUTH" -o "$HOME/body" -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$PORT/a/$1"; }
 same "the link leads to the page" "$(visit "$PAGE")" "302 $URL/~$SECRET/"
 BOX=$(field "$PAGE" box_id); fake "end?id=$BOX" >/dev/null
 check "a Sailbox that Sail ended is started again" "$(visit "$PAGE")" "302 http"
 hasnt "on a new Sailbox" "$(field "$PAGE" box_id)" "$BOX"
-check "with the kept files" "$(curl -sL "http://127.0.0.1:$PORT/a/$PAGE")" "v2"
+check "with the kept files" "$(curl -sL -H "$AUTH" "http://127.0.0.1:$PORT/a/$PAGE")" "v2"
+same "not signed in" "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/a/$PAGE")" 401
 same "no such artifact" "$(visit nothing)" "410 "
 check "says so" "$(cat "$HOME/body")" "This artifact has ended"
 

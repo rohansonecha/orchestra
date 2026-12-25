@@ -61,6 +61,7 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
+    web::auth::listening(listener.local_addr()?.port());
     web::actions::refresh_models();
     crate::watch::ensure();
     std::thread::spawn(|| loop {
@@ -122,17 +123,20 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         .header("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    let refused = web::auth::refuse(&req);
     let max = if path == UPLOAD_PATH {
         uploads::MAX_BYTES
     } else {
         MAX_BODY
     };
-    if refused.is_some() || content_len > max {
+    let refused = if content_len > max {
+        Some(json_err(413, "too large").into())
+    } else {
+        web::auth::refuse(&req)
+    };
+    if let Some(answer) = refused {
         // Read on, so the browser gets the answer and not a closed connection.
         let mut rest = reader.by_ref().take(MAX_DRAIN.min(content_len as u64));
         let _ = std::io::copy(&mut rest, &mut std::io::sink());
-        let answer = refused.unwrap_or_else(|| json_err(413, "too large").into());
         return write_resp(&mut stream, &answer);
     }
     req.body = vec![0u8; content_len];
@@ -177,6 +181,7 @@ fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
         404 => "Not Found",
         409 => "Conflict",
         413 => "Content Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -706,7 +711,7 @@ pub(crate) fn tell_lead(
 }
 
 /// The session's messages that did not reach its agent yet.
-fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
+pub(crate) fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
     db.outbox_rows()
         .iter()
         .filter(|r| r.session_id == session_id)

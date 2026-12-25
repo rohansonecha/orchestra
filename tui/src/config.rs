@@ -37,6 +37,13 @@ pub struct Config {
     /// Width of the Kanban RHS conversation pane in percent (20..=75).
     #[serde(default)]
     pub kanban_rhs_pct: Option<u16>,
+    /// Tailscale logins that may use the web GUI. Unset: the owner of this
+    /// Tailscale node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_users: Option<Vec<String>>,
+    /// The web GUI's address, when `tailscale serve` does not tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
 }
 
 impl Config {

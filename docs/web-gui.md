@@ -12,6 +12,9 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/auth.rs` | who may use the server |
 | `tui/src/web/state.rs` | `GET state`: projects, tasks, chats |
 | `tui/src/web/chat.rs` | one chat: items, terminal, keys |
+| `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
+| `tui/src/web/pane.rs` | reads a terminal: state, menu, the reply being written |
+| `tui/src/web/tools.rs` | titles of tool calls |
 | `tui/src/web/events.rs` | the event stream |
 | `tui/src/web/actions.rs` | everything that changes something |
 | `tui/src/delete.rs` | where a deleted session or task ends, for the TUI and the GUI |
@@ -75,7 +78,14 @@ A model spec is `claude`, `claude:opus`, `codex`, `codex:<model>`, `pi:<provider
 
 `event: state` with the `GET /state` body, and with `chat` also `event: chat`
 with the `GET /chats/<id>` body. Each is sent once at the start and then when it
-changed. A comment line every 15 s keeps the connection open.
+changed. A comment line every 15 s keeps the connection open. `limit` works as
+in `GET /chats/<id>`.
+
+With `delta=1` a chat that changed comes as `event: chat_delta` where possible
+(a long chat is hundreds of kB, and a reply being written changes it twice a
+second): the same body without `earlier`, and with `"after"`: keep your items up
+to and with this id, and put `items` in place of the rest. `"total"` counts all
+items of the chat, so what comes before your first one is `total` minus yours.
 
 ### Chats
 
@@ -109,7 +119,7 @@ changed. A comment line every 15 s keeps the connection open.
   ],
   "live": "text the agent is writing now, not yet in items"|null,
   "activity": "cargo test · 4 steps"|null,
-  "prompt": {"text", "options": [{"key": "1", "label"}]} | null,   // status waiting: a menu is open
+  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // status waiting: a menu is open
   "queued": ["text"],                                     // the agent takes these at its next step
   "outbox": [{"id","kind","text","state":"sending|failed|held","error"}]
 }
@@ -123,6 +133,13 @@ another model, `stop`, `resume` and deleting it answer 409.
 `needs_rohan.gate` is null when the document asks something else than its
 approval: its state is not `ready`, or the task has passed that point. A task
 with no session left is not listed.
+
+A `prompt` option's `key` is what `POST keys` takes to pick it: `{"keys": [key],
+"prompt": id}`. It can hold several keys ("Down Down Enter"). With `prompt`, a
+409 says that the agent asks something else by now, and nothing was sent. An
+option `[ ] …` is ticked by its key; "Next" or "Submit" ends the question. For
+"Type something else" send its key, then `{text}`, then `Enter`. A question of
+Claude Code is in `items` only once it is answered; until then it is only here.
 
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
 characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:
@@ -171,4 +188,11 @@ publishes again. Each has its own Sailbox, whose web server
 ### Signing in
 
 Any path without permission answers 401; a page request gets `login.html`.
-`POST /api/v2/login {token}` sets the cookie.
+`POST /api/v2/login {token}` sets the cookie. `orchestra web` prints the
+address and who may use it, `orchestra web token` the token (`--new` replaces
+it). Scripts send `Authorization: Bearer <token>`.
+
+Without a token only the owner of this Tailscale node gets in, through
+`tailscale serve`. In `~/.orchestra/config.json`, `web_users` (a list of
+Tailscale logins) names others instead, and `web_url` the address when
+`tailscale serve` does not tell it.

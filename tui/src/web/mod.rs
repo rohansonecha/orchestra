@@ -10,7 +10,10 @@ pub mod actions;
 pub mod auth;
 pub mod chat;
 pub mod events;
+mod pane;
 pub mod state;
+mod tools;
+mod transcript;
 
 /// One HTTP request, read in full.
 pub struct Req {
@@ -73,7 +76,7 @@ impl Resp {
     }
 }
 
-const JSON: &str = "application/json; charset=utf-8";
+pub(crate) const JSON: &str = "application/json; charset=utf-8";
 
 macro_rules! files {
     ($($path:literal),* $(,)?) => {
@@ -87,6 +90,7 @@ macro_rules! files {
 files![
     "index.html",
     "login.html",
+    "js/login.js",
     "manifest.webmanifest",
     "icons/icon.svg",
     "icons/icon-192.png",
@@ -168,6 +172,7 @@ pub fn route(req: &Req, rest: &str) -> Resp {
     let parts: Vec<String> = rest.split('/').map(crate::serve::percent_decode).collect();
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     match (req.method.as_str(), parts.as_slice()) {
+        ("POST", ["login"]) => auth::login(req),
         ("GET", ["state"]) => state::get(),
         ("GET", ["chats", id]) => chat::get(req, id),
         ("GET", ["chats", id, "screen"]) => chat::screen(id),

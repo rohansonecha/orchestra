@@ -5626,7 +5626,7 @@ fn is_menu_cursor(l: &str) -> bool {
 }
 
 /// A horizontal rule across the pane.
-fn is_rule(l: &str) -> bool {
+pub(crate) fn is_rule(l: &str) -> bool {
     let t = l.trim();
     t.chars().count() >= 10 && t.chars().all(|c| c == '─' || c == '━')
 }
@@ -5861,7 +5861,7 @@ pub(crate) fn background_work(text: &str) -> Option<String> {
 /// runs: a spinner glyph, a verb ending in "…", then the elapsed time,
 /// e.g. "✶ Doodling… (2m 43s · ↓ 9.3k tokens)". When the turn ends it
 /// becomes "✻ Crunched for 2m 14s", with no "…".
-fn claude_spinner_line(line: &str) -> bool {
+pub(crate) fn claude_spinner_line(line: &str) -> bool {
     let t = line.trim_start();
     let mut chars = t.chars();
     let Some(glyph) = chars.next() else {
@@ -5961,7 +5961,7 @@ fn line_above_input<'a>(lines: &[&'a str]) -> Option<&'a str> {
 /// only read after the input box's bottom rule (the first line starting
 /// with "─" after the last "❯" line), so a multi-line draft in the box
 /// is not read as rows.
-fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
+pub(crate) fn split_agent_list(text: &str) -> (Vec<&str>, bool) {
     let lines: Vec<&str> = text.lines().collect();
     let Some(input) = lines.iter().rposition(|l| l.starts_with('❯')) else {
         return (lines, false);
@@ -6015,7 +6015,12 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
         prompt.push(l.trim());
     }
     let prompt = prompt.join(" ").trim().to_string();
-    let after = &range[p + 1..];
+    Some((prompt, last_text_block(&range[p + 1..])?))
+}
+
+/// The last `●` block of Claude Code's screen lines `after` a prompt, None
+/// when it is a tool call.
+pub(crate) fn last_text_block(after: &[&str]) -> Option<String> {
     // A tool call is `● Name(…)`, or any `●` line followed by a `⎿` result
     // line (`● Update Todos`, `● server - tool (MCP)(…)`, `● Read 3 files`).
     let tool_call = |i: usize| {
@@ -6047,7 +6052,7 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
     while raw.last().is_some_and(|l| l.is_empty()) {
         raw.pop();
     }
-    Some((prompt, unwrap_pane_text(&raw)))
+    Some(unwrap_pane_text(&raw))
 }
 
 /// Joins the screen lines Claude Code wrapped at the pane width back into
@@ -6056,7 +6061,7 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
 /// the paragraph's own indent (after the marker for a list item). Code
 /// blocks, which the pane draws indented and without fences, are never
 /// joined.
-fn unwrap_pane_text(lines: &[&str]) -> String {
+pub(crate) fn unwrap_pane_text(lines: &[&str]) -> String {
     let starts_block = |l: &str| {
         let t = l.trim_start();
         let digits = t.chars().take_while(char::is_ascii_digit).count();

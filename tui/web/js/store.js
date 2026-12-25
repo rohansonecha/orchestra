@@ -209,6 +209,23 @@ export function joinChat(prev, next) {
   return reuse(prev, { ...next, items, earlier });
 }
 
+/** A chat with what an `event: chat_delta` changes; null when it does not fit. */
+export function applyDelta(prev, { after, total, items, ...rest }) {
+  if (!prev || prev.chat.id !== rest.chat.id) return null;
+  const at = prev.items.findIndex(i => i.id === after);
+  if (at < 0) return null;
+  const all = prev.items.slice(0, at + 1).concat(items);
+  return reuse(prev, { ...rest, items: all, earlier: Math.max(0, total - all.length) });
+}
+
+function gotDelta(delta) {
+  const id = delta.chat.id;
+  const next = applyDelta(seenChats.get(id), delta);
+  if (!next) { apiGet(path('chats', id)).then(gotChat, () => {}); return; }
+  seenChats.set(id, next);
+  if (id === openChat) store.set({ chat: next, chatError: null });
+}
+
 function gotChat(chat) {
   const id = chat.chat.id;
   const joined = joinChat(seenChats.get(id), chat);
@@ -256,7 +273,7 @@ function up() {
 function connect() {
   clearTimeout(retry);
   if (source) source.close();
-  sourceUrl = 'api/v2/events' + (openChat ? `?chat=${encodeURIComponent(openChat)}` : '');
+  sourceUrl = 'api/v2/events' + (openChat ? `?delta=1&chat=${encodeURIComponent(openChat)}` : '');
   const es = new EventSource(sourceUrl);
   source = es;
   const on = (name, f) => es.addEventListener(name, e => {
@@ -269,6 +286,7 @@ function connect() {
   });
   on('state', gotState);
   on('chat', d => { if (d && d.chat) gotChat(d); });
+  on('chat_delta', d => { if (d && d.chat) gotDelta(d); });
   es.onopen = () => { if (source === es) up(); };
   es.onerror = () => {
     if (source !== es) return;

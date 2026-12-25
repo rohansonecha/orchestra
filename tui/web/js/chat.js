@@ -260,13 +260,13 @@ function PromptBar({ id, prompt }) {
   }
   const pick = async o => {
     setSent(say + o.key);
-    if (!await run(() => post(path('chats', id, 'keys'), { keys: [o.key] }), '')) setSent(null);
+    if (!await run(() => post(path('chats', id, 'keys'), { keys: [o.key], prompt: prompt.id }), '')) setSent(null);
   };
   const busy = sent && sent.startsWith(say);
   return html`<div class="bar ask column" role="region" aria-label="Question">
     <pre class="ask-text" tabindex="0">${prompt.text}</pre>
     <div class="ask-options">${prompt.options.map(o => html`<button type="button" key=${o.key} disabled=${busy} onClick=${() => pick(o)}>
-      <kbd>${o.key}</kbd><span>${o.label}</span>${sent === say + o.key && html`<${Spinner} size=${14} />`}</button>`)}</div>
+      ${!o.key.includes(' ') && o.key.length < 3 && html`<kbd>${o.key}</kbd>`}<span>${o.label}${o.description && html`<br /><small>${o.description}</small>`}</span>${sent === say + o.key && html`<${Spinner} size=${14} />`}</button>`)}</div>
     <div class="ask-foot">${terminal}</div></div>`;
 }
 
