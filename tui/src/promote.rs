@@ -714,7 +714,15 @@ fn plan_text(f: &Facts) -> String {
             };
             format!("{dir}, your own worktree on branch `{branch}`. Work and commit only there; the parent merges that branch. It starts at {start}.")
         }
-        Place::Boxed => format!("{dir}, your own worktree on branch `{branch}`. Orchestra moved your repo there as it was, uncommitted files included; {old} is now a link to it. Work and commit only there; the parent merges that branch. If you were asked to merge {}/wip, do not: that was the parent's folder.", remote::host::IN),
+        Place::Boxed => {
+            // Inside the old folder: `move_script` makes no link.
+            let link = if f.dir.starts_with(f.old_dir) {
+                String::new()
+            } else {
+                format!("; {old} is now a link to it")
+            };
+            format!("{dir}, your own worktree on branch `{branch}`. Orchestra moved your repo there as it was, uncommitted files included{link}. Work and commit only there; the parent merges that branch. If you were asked to merge {}/wip, do not: that was the parent's folder.", remote::host::IN)
+        }
         Place::Adopt(..) => format!("{dir}, the worktree you made, on branch `{branch}`. Work and commit only there; the parent merges that branch."),
         Place::Stay if f.started => format!("{dir}, the same as the parent's orchestrator."),
         Place::Stay => format!("{dir}, as before."),
@@ -1000,7 +1008,7 @@ mod tests {
 
     #[test]
     fn plan_text_for_a_sailbox() {
-        let text = |place: &Place, brief: Option<&Path>| {
+        let text_in = |dir: &str, place: &Place, brief: Option<&Path>| {
             let t = plan_text(&Facts {
                 title: "chat",
                 parent: "GUI",
@@ -1010,7 +1018,7 @@ mod tests {
                 place,
                 old_dir: Path::new("/old"),
                 commit: None,
-                dir: Path::new("/new"),
+                dir: Path::new(dir),
                 branch: "worktree-w",
                 uncommitted: 2,
                 brief,
@@ -1020,7 +1028,7 @@ mod tests {
             assert!(!t.contains("{{"), "{t}");
             for want in [
                 "`git merge \"$(orchestra task parent-commit)\"`",
-                "/new, your own worktree on branch `worktree-w`",
+                &format!("{dir}, your own worktree on branch `worktree-w`"),
             ] {
                 assert!(t.contains(want), "{want}: {t}");
             }
@@ -1030,13 +1038,17 @@ mod tests {
             }
             t
         };
+        let text = |place: &Place, brief| text_in("/new", place, brief);
         let brief = Some(Path::new("/x/brief.md"));
         for place in [&Place::New, &Place::Boxed] {
             let t = text(place, brief);
             assert!(t.contains("under \"## For the orchestrator\""), "{t}");
             assert!(t.contains("documents.\n- When the work is finished"), "{t}");
         }
-        assert!(text(&Place::Boxed, brief).contains("/old is now a link to it"));
+        assert!(text(&Place::Boxed, brief).contains("included; /old is now a link to it. Work"));
+        let inside = text_in("/old/w", &Place::Boxed, brief);
+        assert!(inside.contains("files included. Work"), "{inside}");
+        assert!(!inside.contains("link to it"), "{inside}");
         let t = text(&Place::Boxed, None);
         assert!(!t.contains("For the orchestrator"), "{t}");
         assert!(
