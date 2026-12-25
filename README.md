@@ -96,9 +96,9 @@ Every project has a card in Orchestrate, even before its orchestrator starts. Su
 - The classifier is SubQ Snap when `SUBQ_API_KEY` is set and answers, else Claude Haiku (`claude -p --model haiku`). When both fail, the text goes to the open tab's project, else `default`.
 - Wrong project: tell that orchestrator "this is for gpu-manager"; it acts on it in gpu-manager itself (`orchestra spawn --project gpu-manager …`, or `orchestra project tell <task>` for an existing task).
 - Talking to one task is unchanged: click its card and type in the reply box on the right.
-- On the phone page, the composer does the same; its `Task` toggle starts a task directly.
-- A message from the phone stays in the chat, as `Sending…`, until the agent has it. One that did not get through stays there in red as `Not delivered: <reason>`, on the phone and in the board's chat.
-- The image button left of the phone page's text box adds photos (up to 10) to the next message. The page turns them into JPEGs of at most 2000 px; they are stored in `~/.orchestra/uploads` for 30 days, and the message names each file for the agent to read. A model without image input gets only the text.
+- In the web GUI, **New task** starts a task and **Orchestrator** beside it messages the project's orchestrator.
+- A message from the web GUI stays in the chat, as `Sending…`, until the agent has it. One that did not get through stays there in red as `Not delivered: <reason>`, there and in the board's chat.
+- The image button in the web GUI's message box adds photos (up to 10) to the next message. The page turns them into JPEGs of at most 2000 px; they are stored in `~/.orchestra/uploads` for 30 days, and the message names each file for the agent to read. A model without image input gets only the text.
 - **Resend** sends it again and **Discard** drops it; on the board, ↑ in the reply box takes it back for editing. A reason that says to check the chat first means the agent may have it already.
 
 #### Project orchestrator vs task orchestrator
@@ -282,6 +282,19 @@ On Linux, `orchestra watch` also gives the commands agents run (builds, tests) t
 ### Renaming
 
 Sessions are listed by a readable name: the title Claude Code or Codex gave an adopted session, or else the first line of the prompt. Ctrl+R or `/rename <name>` changes only the name shown, which is safe while the agent is working; an empty name goes back to the default. `orchestra rename <old> <new>` on the command line also renames the tmux session, the worktree directory and branch, and the state directory.
+
+## Web GUI (laptop and phone)
+
+`orchestra serve 127.0.0.1:8420` serves it; `tailscale serve --bg --https=8443 http://127.0.0.1:8420` puts it on your tailnet with HTTPS. Open the address `orchestra web` prints. On an iPhone: Safari, Share, **Add to Home Screen**.
+
+- **Who gets in:** the Tailscale account this machine belongs to, without a password. Anyone else, and any other way in, needs the token from `orchestra web token` (`--new` replaces it and signs everybody out). `web_users` in `~/.orchestra/config.json` names other Tailscale accounts instead.
+- **Sidebar:** **Needs you** lists approvals and questions; below it every project with its orchestrator, tasks and workers. Ctrl+B or the button folds it; on the phone it is a drawer. Ctrl+K searches.
+- **Chat:** replies appear as they are written. Questions, permission prompts and approvals are answered with buttons. Each chat keeps its own draft. The terminal button shows the agent's real screen and takes keys.
+- **Models:** the button at the top of a chat switches that chat and keeps the conversation. **Settings** has the default and one model per phase.
+- **Artifacts:** ask any agent for a page, chart or small app ("make me an artifact of ..."). It opens beside the chat (drag the edge to resize it), on the phone over the chat. Each runs on its own small Sailbox, sleeps when nobody looks, and ends when its task is done or deleted, or its orchestrator is forgotten. The link orchestra shows (`/a/<id>`) asks for the sign-in. Whoever has the Sailbox address that opens behind it can see the page until it ends, so do not pass that one on.
+- **The old phone page** is at `/classic`.
+
+The API is in [docs/web-gui.md](docs/web-gui.md).
 
 ## Models and providers
 
