@@ -222,26 +222,29 @@ pub fn promote(
 #[derive(Debug)]
 pub struct Card {
     pub task: TaskRecord,
-    /// Uncommitted files in the parent's folder: it does not see them.
+    /// The folder whose last commit its worktree starts at.
+    pub from: PathBuf,
+    /// Uncommitted files in `from`: it does not see them.
     pub uncommitted: usize,
 }
 
 /// Start `sess`, a new worker of `parent` that is not running yet, as a
-/// sub-task with its own card, worktree and branch. An error leaves nothing.
+/// sub-task with its own card, and with a worktree and branch that start at
+/// the last commit of `from`. An error leaves nothing.
 pub(crate) fn start_apart(
     db: &mut Db,
     parent: &TaskRecord,
     role: Role,
     sess: &mut Session,
     brief: &Path,
+    from: &Path,
 ) -> Result<Card, String> {
-    let old_dir = PathBuf::from(&sess.worktree_path);
-    let (place, uncommitted) = if repo::is_inside_repo(&old_dir) {
-        (Place::New, uncommitted_files(&old_dir))
+    let (place, uncommitted) = if repo::is_inside_repo(from) {
+        (Place::New, uncommitted_files(from))
     } else {
         (Place::Stay, 0)
     };
-    let folder = folder(&place, &old_dir, &sess.name)?;
+    let folder = folder(&place, from, &sess.name)?;
     if let Some(f) = &folder {
         move_to(sess, f);
     }
@@ -286,7 +289,7 @@ pub(crate) fn start_apart(
             parent_id: &parent.id,
             parent_session: &db.orchestrator_of(&parent.id).unwrap_or_default(),
             place: &place,
-            old_dir: &old_dir,
+            old_dir: from,
             dir: Path::new(&sess.worktree_path),
             branch: sess.branch.as_deref().unwrap_or_default(),
             // None of them are its own, so it has none to move.
@@ -304,7 +307,11 @@ pub(crate) fn start_apart(
         return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
     }
     session::save_session(sess);
-    Ok(Card { task, uncommitted })
+    Ok(Card {
+        task,
+        from: from.to_path_buf(),
+        uncommitted,
+    })
 }
 
 /// Write the plan.md of the sub-task `task_id`. Returns its path.

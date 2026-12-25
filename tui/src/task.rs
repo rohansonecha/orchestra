@@ -748,7 +748,7 @@ pub enum Started {
     /// session, without its conversation, was started with the brief.
     Replaced {
         new: Fresh,
-        old: String,
+        old: Box<Session>,
         why: String,
     },
 }
@@ -844,7 +844,7 @@ pub struct WorkerStart<'a> {
 /// fails: `Started::Replaced`) a new session starts. The first of a role runs
 /// on the task's card, in the orchestrator's worktree. An extra one gets its
 /// own card and worktree, unless `same_card`; a replacement goes where the old
-/// one was.
+/// one was, and on from its last commit.
 pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Started, String> {
     let role = w.role;
     if role == Role::Orchestrator {
@@ -884,14 +884,15 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                     return Ok(Started::Resumed(s));
                 }
                 Err(why) => {
-                    let apart = db
+                    let from = db
                         .task_for_session(&s.id)
-                        .is_some_and(|(t, _)| t.id != task_id);
-                    let new = new_worker(db, task_id, w, &brief, &orch, apart)
+                        .filter(|(t, _)| t.id != task_id)
+                        .map(|_| start_folder(Some(&s), &orch));
+                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_deref())
                         .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
                     return Ok(Started::Replaced {
                         new,
-                        old: s.name,
+                        old: Box::new(s),
                         why,
                     });
                 }
@@ -899,7 +900,8 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
         }
     }
     let apart = w.parallel && !w.same_card && pick_worker(db, task_id, role).is_some();
-    new_worker(db, task_id, w, &brief, &orch, apart).map(Started::New)
+    let from = apart.then(|| start_folder(None, &orch));
+    new_worker(db, task_id, w, &brief, &orch, from.as_deref()).map(Started::New)
 }
 
 /// `brief`, a watched document of the task whose directory is `dir`, was
@@ -944,16 +946,24 @@ fn worker_title(task: &str, role: Role, brief: &Path, title: Option<&str>) -> St
     format!("{task} · {part}")
 }
 
-/// Start a new worker session: in the orchestrator's worktree, or as a
-/// sub-task with its own card and worktree when `apart`. `brief` is the
-/// canonical path of `w.brief`.
+/// The folder whose last commit a worker with its own card starts at: that of
+/// `old`, the worker it replaces, while it exists, else the orchestrator's.
+fn start_folder(old: Option<&Session>, orch: &Session) -> PathBuf {
+    old.map(|s| PathBuf::from(&s.worktree_path))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(|| PathBuf::from(&orch.worktree_path))
+}
+
+/// Start a new worker session: in the orchestrator's worktree, or, with
+/// `from`, as a sub-task with its own card and a worktree that starts at the
+/// last commit of that folder. `brief` is the canonical path of `w.brief`.
 fn new_worker(
     db: &mut Db,
     task_id: &str,
     w: &WorkerStart,
     brief: &Path,
     orch: &Session,
-    apart: bool,
+    from: Option<&Path>,
 ) -> Result<Fresh, String> {
     let role = w.role;
     let dir = worker_dir(orch, w.no_repo)?;
@@ -972,9 +982,9 @@ fn new_worker(
     let mut sess = Session::new(name, prompt, dir, target.backend);
     sess.model = target.model.clone();
     sess.title = Some(worker_title(&title, role, brief, w.title));
-    if apart {
+    if let Some(from) = from {
         let task = db.task(task_id).ok_or("the task was deleted")?;
-        let card = promote::start_apart(db, &task, role, &mut sess, brief)?;
+        let card = promote::start_apart(db, &task, role, &mut sess, brief, from)?;
         return Ok(Fresh {
             session: sess,
             card: Some(card),
@@ -1881,16 +1891,27 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                             println!(
                                 "{} uncommitted file(s) in {} are not in its worktree; commit what it needs.",
                                 card.uncommitted,
-                                orchestrator_session(&db, &task.id)
-                                    .map(|o| o.worktree_path)
-                                    .unwrap_or_default()
+                                card.from.display()
                             );
                         }
                     }
                     if let Started::Replaced { old, why, .. } = &started {
+                        let name = &old.name;
                         println!(
-                            "It is a new agent without the conversation of {old}, which could not be resumed: {why}. Put what it needs from {old} in the brief."
+                            "It is a new agent without the conversation of {name}, which could not be resumed: {why}. Put what it needs from {name} in the brief."
                         );
+                        let old_task = db.task_for_session(&old.id).map(|(t, _)| t.id);
+                        if let (Some(_), Some(id)) = (&f.card, old_task) {
+                            let branch = old
+                                .branch
+                                .as_ref()
+                                .map(|b| format!(", with its branch {b}"))
+                                .unwrap_or_default();
+                            println!(
+                                "The card of {name} stays{branch}; close it when you no longer need it: orchestra task move done --task {}",
+                                short_id(&id)
+                            );
+                        }
                     }
                 }
                 Started::Sent(_) => println!("Sent the brief to {} {}.", role.as_str(), s.name),
@@ -2899,6 +2920,22 @@ mod tests {
             same_card: false,
             no_repo: false,
         }
+    }
+
+    #[test]
+    fn a_replacement_starts_at_the_old_workers_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |dir: PathBuf| {
+            let dir = dir.display().to_string();
+            Session::new("s".into(), "p".into(), dir, session::Backend::Claude)
+        };
+        let orch = at(tmp.path().join("orch"));
+        let orch_dir = Path::new(&orch.worktree_path);
+        assert_eq!(start_folder(None, &orch), orch_dir);
+        let old = at(tmp.path().to_path_buf());
+        assert_eq!(start_folder(Some(&old), &orch), tmp.path());
+        let gone = at(tmp.path().join("gone"));
+        assert_eq!(start_folder(Some(&gone), &orch), orch_dir);
     }
 
     #[test]
