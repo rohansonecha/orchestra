@@ -805,6 +805,8 @@ mod tests {
     fn half_made_worktree(clone: &Path) -> PathBuf {
         let dir = clone.join(".git/worktrees/other");
         std::fs::create_dir_all(&dir).unwrap();
+        // git's own mark, so that nothing prunes it meanwhile.
+        std::fs::write(dir.join("locked"), "initializing").unwrap();
         std::fs::write(dir.join("HEAD"), "ref: refs/heads/other\n").unwrap();
         std::fs::write(dir.join("gitdir"), "/nowhere/other/.git\n").unwrap();
         std::fs::write(dir.join("commondir"), "").unwrap();
