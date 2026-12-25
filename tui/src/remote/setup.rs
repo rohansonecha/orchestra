@@ -186,7 +186,10 @@ fn make(
         under: super::kept_namespace(&sess.id),
         agreed: "",
     };
-    let (snap, refs, bundle) = pack_repo(sess, aside.is_some(), &keep)?;
+    let (snap, refs, bundle) = {
+        let _lock = super::lock_worktree(wt)?;
+        pack_repo(sess, aside.is_some(), &keep)?
+    };
     let files = pack_files(sess)?;
     let c = Config::load().remote;
     say(&format!(

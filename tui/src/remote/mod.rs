@@ -195,8 +195,22 @@ pub enum Saved {
 
 const MAX_WORK: u64 = 1 << 30;
 
-fn lock_work(session_id: &str) -> Result<crate::lead::LockFile, String> {
-    crate::lead::lock(&format!("remote-save-{session_id}"))
+type Lock = crate::lead::LockFile;
+
+/// Nobody else brings work into `worktree`, or reads it for a box: sessions of
+/// one task can share it.
+fn lock_worktree(worktree: &Path) -> Result<Lock, String> {
+    let real = worktree.canonicalize();
+    let real = real.as_deref().unwrap_or(worktree).to_string_lossy();
+    let name = format!("remote-worktree-{:016x}", setup::stable_hash(&real));
+    crate::lead::lock(&name)
+}
+
+/// The locks for moving the work of a session: always in this order.
+fn lock_work(worktree: &Path, session_id: &str) -> Result<(Lock, Lock), String> {
+    let first = lock_worktree(worktree)?;
+    let then = crate::lead::lock(&format!("remote-save-{session_id}"))?;
+    Ok((first, then))
 }
 
 /// Bring the work of a session's box here, uncommitted files too. When both
@@ -222,7 +236,7 @@ pub fn save(db: &Db, sess: &Session) -> Result<Saved, String> {
 /// `save` for a box whose session may be gone. `apply`: put it in the
 /// worktree too, not only in the repo.
 pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
-    let _lock = lock_work(&row.session_id)?;
+    let _locks = lock_work(Path::new(&row.worktree), &row.session_id)?;
     let Some(row) = db
         .remote_of(&row.session_id)?
         .filter(|r| r.external_id == row.external_id)
@@ -323,8 +337,8 @@ fn bundle_from(sail: &Sail, box_id: &str) -> Result<work::Temp, String> {
 /// Keep the work of a box of `sess` that has no live row, next to that of the
 /// session's other box: only in the repo, as an older version.
 pub fn save_stray(sail: &Sail, sess: &Session, box_id: &str) -> Result<(), String> {
-    let _lock = lock_work(&sess.id)?;
     let wt = Path::new(&sess.worktree_path);
+    let _locks = lock_work(wt, &sess.id)?;
     let root = sess.repo_root.as_deref().map(Path::new);
     let repo = Some(wt).filter(|w| w.is_dir()).or(root).ok_or("no repo")?;
     let (snap, refs, new) = snapshot_in(sail, box_id, &sess.worktree_path, &[])?;
@@ -431,8 +445,8 @@ pub fn tell_aside(db: &Db, row: &RemoteBox) {
 /// Bring what changed in the worktree here to the box, before its agent goes
 /// on. Work both sides changed is left to the agent to merge.
 pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
-    let _lock = lock_work(&sess.id)?;
     let wt = Path::new(&sess.worktree_path);
+    let _locks = lock_work(wt, &sess.id)?;
     let Some(row) = db.remote_of(&sess.id)?.filter(|_| wt.is_dir()) else {
         return Ok(());
     };
@@ -799,6 +813,19 @@ mod tests {
         db.remote_slept(&x).unwrap();
         db.remote_set_state(&x, SLEEPING, "").unwrap();
         assert!(db.remote_of(&s.id).unwrap().unwrap().all_saved());
+    }
+
+    #[test]
+    fn two_sessions_do_not_change_one_worktree_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tmp.path().join("link");
+        std::os::unix::fs::symlink(tmp.path(), &other).unwrap();
+        let held = lock_work(tmp.path(), "test-one").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(lock_work(&other, "test-two").is_ok()));
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(true));
     }
 
     #[test]

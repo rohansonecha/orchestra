@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life aside heads quiet link lost done upgrade calls branch" # the longest first
+PARTS="web life pair aside heads quiet link lost done upgrade calls branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -416,6 +416,37 @@ test_heads() {
     tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
     ok "Done removes the worktree" until_true 60 test ! -e "$WT"
     check "and leaves the branches" "$(git -C "$REPO" log -1 --format=%s feat-a) $(git -C "$REPO" log -1 --format=%s feat-b)" "A2 B"
+}
+
+test_pair() {
+    echo "--- two boxes share a worktree, and save at once ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    local docs="$O/tasks/$T" one="$ID" first="$S" at m
+    mkdir -p "$docs"
+    echo "do it" > "$docs/brief.md"
+    # So many files that a save is slow.
+    cat > "$docs/turn.sh" <<'EOF'
+while [ $(date +%s) -lt $2 ]; do sleep 0.02; done
+mkdir many; for i in $(seq 1500); do echo $i > many/f$i; done
+echo $1 > $1.txt; git add .; git commit -qm $1
+EOF
+    "$BIN" task worker start --role tester --task "$T" --brief "$docs/brief.md" --remote > "$HOME/worker" 2>&1 || cat "$HOME/worker"
+    use "$(python3 -c "
+import glob, json
+every = [json.load(open(p)) for p in glob.glob('$O/sessions/*/state.json')]
+print(*(s['name'] for s in every if s['id'] != '$one'))")"
+    ok "a worker starts on a box of its own" answers "[1] you said" 40
+    check "in the same worktree" "$(sql "select count(distinct worktree) || ' ' || count(*) from remote_boxes")" "1 2"
+    at=$(($(date +%s) + 6))
+    "$BIN" send "$first" "run: bash $docs/turn.sh one $at" > /dev/null 2>&1 & local sends=$!
+    send "run: bash $docs/turn.sh two $at"
+    wait $sends || true
+    ok "one of them is kept aside" until_true 30 sh -c "[ \"\$('$BIN' remote list | grep -c 'not in the worktree')\" = 1 ]"
+    check "the other is in the worktree" "$(git -C "$WT" log -3 --format=%s | grep -cE '^(one|two)$')" 1
+    for m in one two; do
+        check "commit $m is here" "$(git -C "$WT" log --glob='refs/orchestra/*' --format=%s | grep -cx $m)" 1
+    done
 }
 
 test_quiet() {
