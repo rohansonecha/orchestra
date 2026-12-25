@@ -43,6 +43,10 @@ pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     app.pending_row = None;
     // Clear status message on any key press — it's transient.
     app.status_message.clear();
+    // An open overlay covers the board, so it has the keys before any box.
+    if handle_overlay_key(app, key) {
+        return false;
+    }
 
     // --- Inline modal input modes capture all keys ---
     if app.input_mode == InputMode::Rename {
@@ -135,11 +139,6 @@ pub(crate) fn delete_token(input: &mut String, cursor: &mut usize, pastes: &[Str
 }
 
 pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
-    // The picker that `/switch` opened from this box.
-    if matches!(app.overlay, Some(Overlay::Picker(_))) {
-        handle_overlay_key(app, key);
-        return false;
-    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
@@ -488,8 +487,7 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     }
 }
 
-/// Keys while the picker or shortcut list is open. Returns true if the
-/// key was consumed.
+/// Keys while an overlay is open. Returns true if the key was consumed.
 pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
     let Some(overlay) = app.overlay.take() else {
         return false;
@@ -575,9 +573,6 @@ pub(crate) fn open_selected(app: &mut App) {
 }
 
 pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
-    if handle_overlay_key(app, key) {
-        return false;
-    }
     let empty = app.input.is_empty();
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -737,9 +732,6 @@ pub(crate) fn handle_kanban_key(app: &mut App, key: event::KeyEvent) -> bool {
 }
 
 pub(crate) fn handle_agent_key(app: &mut App, key: event::KeyEvent) -> bool {
-    if handle_overlay_key(app, key) {
-        return false;
-    }
     // Letters always go into the prompt (a prompt may start with any
     // letter); shortcuts use Ctrl, like Claude Code's agents view. The one
     // exception is `?` on an empty prompt.

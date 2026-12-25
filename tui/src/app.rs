@@ -5239,9 +5239,15 @@ impl App {
     /// lines]` token in the prompt and in the reply box (as in Claude Code),
     /// expanded to the full text on Enter; short single-line text is inserted as typed. The
     /// rename box takes everything inline, newlines as spaces.
+    /// With a picker open, the text goes into its filter.
     pub(crate) fn paste(&mut self, text: &str) {
         self.sync_rhs_draft();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            p.filter.push_str(&flat(&text));
+            p.selected = 0;
+            return;
+        }
         if self.input_mode == InputMode::DocFocus {
             self.input_mode = InputMode::RhsReply;
         }
@@ -11221,6 +11227,93 @@ mod reply_command_tests {
         assert!(app.rhs_input.is_empty());
         assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
         assert!(app.sending.is_empty());
+    }
+
+    /// One key, through the same entry point as the event loop.
+    fn press(app: &mut App, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        crate::keys::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn a_text_overlay_from_the_reply_box_takes_the_next_key() {
+        use crossterm::event::KeyCode;
+        for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('x')] {
+            let (mut app, _) = reply_app();
+            app.rhs_input = "/phase list".into();
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
+            assert!(!press(&mut app, code));
+            assert!(app.overlay.is_none(), "{code:?} did not close it");
+            assert_eq!(app.input_mode, InputMode::RhsReply, "{code:?}");
+            assert_eq!(app.rhs_input, "", "{code:?}");
+            press(&mut app, KeyCode::Char('y'));
+            assert_eq!(app.rhs_input, "y");
+        }
+    }
+
+    #[test]
+    fn an_issue_draft_from_the_reply_box_has_the_keys_until_esc() {
+        use crossterm::event::KeyCode;
+        let (mut app, _) = reply_app();
+        app.rhs_input = "/issue it froze".into();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Some(Overlay::Bug { .. })));
+        assert_eq!(app.rhs_input, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.status_message, "Bug report not filed");
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn an_overlay_over_the_document_viewer_takes_the_next_key() {
+        use crossterm::event::KeyCode;
+        let (mut app, _) = reply_app();
+        app.input_mode = InputMode::DocFocus;
+        app.overlay = Some(Overlay::Help);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.input_mode, InputMode::DocFocus);
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_open_picker() {
+        let (mut app, _) = reply_app();
+        app.rhs_input = "/switch".into();
+        app.send_rhs_reply();
+        app.paste("opus\n");
+        match &app.overlay {
+            Some(Overlay::Picker(p)) => assert_eq!(p.filter, "opus"),
+            _ => panic!("no picker"),
+        }
+        assert_eq!(app.rhs_input, "");
+    }
+
+    #[test]
+    fn the_board_footer_names_the_keys_of_an_open_overlay() {
+        for (command, hint) in [
+            ("/phase list", "any key to close"),
+            ("/issue it froze", "enter to file this issue (public)"),
+            ("/switch", "enter to select"),
+        ] {
+            let (mut app, _) = reply_app();
+            app.rhs_input = command.into();
+            app.send_rhs_reply();
+            app.status_message.clear();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| crate::render::ui(f, &mut app)).unwrap();
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains(hint), "{command}: {screen}");
+        }
     }
 
     #[test]
