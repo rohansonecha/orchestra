@@ -9,6 +9,7 @@ const values = {
   state: null,        // the last GET /state
   chat: null,         // the last GET /chats/<id> of the open chat
   chatError: null,    // why the open chat could not be read
+  openChat: null,     // the id of the open chat
   connected: false,
   route: null,
 };
@@ -147,6 +148,7 @@ export function navigate(route, { replace = false } = {}) {
   if (hash === location.hash) return;
   if (replace) {
     history.replaceState(history.state, '', hash);
+    trail.pop();
     onRoute();
   } else {
     location.hash = hash;
@@ -158,7 +160,19 @@ export const useRoute = () => useStore(s => s.route);
 /** The chat whose events the page wants: that of the last chat route. */
 let openChat = null;
 
+// The addresses visited on this page, to know what Back leads to.
+const trail = [];
+function follow(hash) {
+  if (trail[trail.length - 1] === hash) return;
+  if (trail[trail.length - 2] === hash) trail.pop(); // went back
+  else trail.push(hash);
+  if (trail.length > 50) trail.shift();
+}
+/** The address Back leads to, or null when it is not one of this page. */
+export const previousRoute = () => trail[trail.length - 2] || null;
+
 function onRoute() {
+  follow(location.hash || '#/');
   const route = parseRoute(location.hash);
   const patch = { route };
   if (route.name === 'chat' || route.name === 'terminal') Object.assign(patch, select(route.args[0]));
@@ -175,7 +189,7 @@ function select(id) {
   if (openChat === id) return {};
   openChat = id;
   connect();
-  return { chat: seenChats.get(id) || null, chatError: null };
+  return { openChat: id, chat: seenChats.get(id) || null, chatError: null };
 }
 
 /** Follow `id` without changing the route (an artifact opened by its link). */
@@ -225,6 +239,7 @@ export async function loadEarlier(id, more = 200) {
 let source = null;
 let sourceUrl = '';
 let lastEvent = 0;
+let events = 0; // how many came: an answer asked for before the last one is old
 let retry = null;
 let retryMs = 1000;
 
@@ -247,6 +262,7 @@ function connect() {
   const on = (name, f) => es.addEventListener(name, e => {
     if (source !== es) return;
     up();
+    events++;
     let data;
     try { data = JSON.parse(e.data); } catch (err) { return; }
     f(data);
@@ -260,6 +276,7 @@ function connect() {
     // sleep, so the page connects again itself, and asks once meanwhile.
     es.close();
     source = null;
+    if (document.visibilityState === 'hidden') return; // wake() connects again
     retry = setTimeout(connect, retryMs);
     retryMs = Math.min(retryMs * 1.7, 10000);
     refresh();
@@ -269,9 +286,10 @@ function connect() {
 /** Ask for the state and the open chat now, without the event stream. */
 export async function refresh() {
   const id = openChat;
-  const jobs = [apiGet('state').then(s => { gotState(s); return true; })];
+  const before = events;
+  const jobs = [apiGet('state').then(s => { if (events === before) gotState(s); })];
   if (id) {
-    jobs.push(apiGet(path('chats', id)).then(gotChat, e => {
+    jobs.push(apiGet(path('chats', id)).then(c => { if (events === before || !values.chat) gotChat(c); }, e => {
       if (e.status && id === openChat && !values.chat) store.set({ chatError: e.message });
     }));
   }
@@ -288,11 +306,23 @@ export async function refresh() {
 /** Back from the background or from sleep: the stream can be dead without an
  *  error, so start a new one. */
 function wake() {
-  if (document.visibilityState === 'hidden') return;
+  clearTimeout(hidden);
+  if (document.visibilityState === 'hidden') { hidden = setTimeout(sleep, 60000); return; }
   if (source && Date.now() - lastEvent < 5000) return;
   retryMs = 1000;
   connect();
   refresh();
+}
+
+/** Hidden for a minute: end the stream, since without https a browser opens
+ *  only six connections to one server, for all its tabs. The interval in
+ *  `start` asks for the state instead, for the notifications. */
+let hidden = null;
+function sleep() {
+  if (document.visibilityState !== 'hidden') return;
+  clearTimeout(retry);
+  if (source) source.close();
+  source = null;
 }
 
 /** Called once by main.js. */
@@ -307,9 +337,8 @@ export function start() {
   // A quiet stream is normal (nothing changed), so ask now and then: a dead
   // stream shows as a state that this answer changes.
   setInterval(() => {
-    if (document.visibilityState === 'hidden') return;
-    if (!source) return;
-    if (Date.now() - lastEvent < 25000) return;
+    if (document.visibilityState === 'hidden') { if (!source) refresh(); return; }
+    if (!source || Date.now() - lastEvent < 25000) return;
     const before = [values.state, values.chat];
     refresh().then(() => {
       if (before[0] !== values.state || before[1] !== values.chat) connect();

@@ -313,13 +313,13 @@ export function Modal(props) {
   return html`<${Layer}><${ModalBox} ...${props} /><//>`;
 }
 
-function ModalBox({ title, onClose, footer, children, wide, class: cls }) {
+function ModalBox({ title, label, onClose, footer, children, wide, class: cls }) {
   const ref = useRef(null);
   const phone = usePhone();
   useEscape(onClose);
   useFocusTrap(ref);
   return html`<div class="backdrop" onPointerDown=${e => { if (e.target === e.currentTarget) { e.preventDefault(); onClose(); } }}>
-    <div ref=${ref} class=${cx('modal', wide && 'wide', cls)} role="dialog" aria-modal="true" aria-label=${title} tabindex="-1">
+    <div ref=${ref} class=${cx('modal', wide && 'wide', cls)} role="dialog" aria-modal="true" aria-label=${title || label} tabindex="-1">
       ${phone && html`<${Grabber} sheet=${ref} onClose=${onClose} />`}
       ${title && html`<div class="modal-head"><h2>${title}</h2>
         <${IconButton} icon="close" label="Close" onClick=${onClose} /></div>`}
