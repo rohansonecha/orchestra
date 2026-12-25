@@ -63,7 +63,7 @@
 
 /* ---- board ---- */
 .bd-cols { flex: 1; min-height: 0; display: flex; gap: 12px; padding: 4px 20px 16px; overflow-x: auto; overscroll-behavior-x: contain; }
-.bd-col { flex: 1 0 272px; max-width: 380px; display: flex; flex-direction: column; min-height: 0; border-radius: 14px; background: var(--side); transition: box-shadow .12s; }
+.bd-col { flex: 1 0 238px; max-width: 380px; display: flex; flex-direction: column; min-height: 0; border-radius: 14px; background: var(--side); transition: box-shadow .12s; }
 .bd-col > header { display: flex; align-items: center; gap: 8px; height: 44px; padding: 0 6px 0 14px; flex: none; }
 .bd-col h2 { margin: 0; font-size: 13.5px; font-weight: 600; white-space: nowrap; }
 .bd-count { font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
