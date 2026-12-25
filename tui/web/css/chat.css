@@ -98,7 +98,7 @@
 
 /* ---- bars and composer ---- */
 .dock { flex: none; padding: 0 24px max(16px, var(--safe-b)); }
-.dock-in { max-width: var(--col); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+.dock-in { container-type: inline-size; max-width: var(--col); margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
 .bar { display: flex; align-items: center; gap: 10px 14px; padding: 10px 10px 10px 16px; border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); border-radius: 14px; background: var(--accent-soft); }
 .bar-text { flex: 1; min-width: 0; overflow-wrap: anywhere; } .bar-text b { font-weight: 600; } .bar-text small { display: block; color: var(--muted); font-size: 12.5px; }
 .bar-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -115,7 +115,7 @@
 .ask-foot { display: flex; justify-content: flex-end; margin-top: -4px; }
 @media (hover: hover) { .ask-options button:hover:not(:disabled) { background: var(--hover); } }
 
-.cbox { border: 1px solid var(--border-strong); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow-1); transition: border-color .12s; cursor: text; }
+.cbox { width: 100%; border: 1px solid var(--border-strong); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow-1); transition: border-color .12s; cursor: text; }
 .cbox:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, var(--border-strong)); }
 .cbox.over { border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 25%, transparent); }
 .cbox textarea { display: block; width: 100%; resize: none; border: 0; outline: none; background: none; padding: 13px 18px 4px; font-size: var(--t-l); line-height: 1.5; overscroll-behavior: contain; }
@@ -134,13 +134,16 @@
 @media (pointer: coarse) { .cbox textarea { font-size: 16px; } .cbox-send { min-width: 38px; height: 38px; } }
 @media (max-width: 767px) {
   .head-row, .head-row:has(> .menu-btn) { gap: 4px; padding: 0 6px; }
-  .head-title { flex-direction: column; align-items: stretch; gap: 0; padding: 5px 0; }
+  .head-title { flex-direction: column; align-items: stretch; gap: 0; padding: 5px 0 5px 5px; }
   .head-title h1 { font-size: 16px; } .title-input { font-size: 16px; }
   .model-btn { max-width: 112px; min-height: 34px; margin: 0; }
   .head-tabs { padding: 0 12px 8px; gap: 10px; } .tabs + .chips:not(:empty) { padding-left: 10px; } .tabs a { min-height: 34px; } .chip { min-height: 32px; }
   .model-choice { width: auto; } .model-task { padding: 14px 6px 10px; margin: 4px 10px 0; }
   .thread { scrollbar-gutter: auto; } .thread-in { padding: 18px 16px 10px; } .bubble { max-width: 88%; }
   .dock { padding: 0 10px max(10px, var(--safe-b)); } .kb .dock { padding-bottom: 8px; }
-  .bar { flex-wrap: wrap; padding: 11px 12px 11px 14px; } .bar:not(.slim):not(.column) .bar-text { flex-basis: 100%; } .bar-buttons { flex: 1; } .bar-buttons .btn { flex: 1; padding: 3px 8px; } .bar.slim { flex-wrap: nowrap; }
   .ask-options button { min-height: 46px; }
+}
+@container (max-width: 560px) {
+  .bar:not(.slim):not(.column) { flex-wrap: wrap; padding: 11px 12px 11px 14px; } .bar:not(.slim):not(.column) .bar-text { flex-basis: 100%; }
+  .bar:not(.slim):not(.column) .bar-buttons { flex: 1; } .bar:not(.slim):not(.column) .bar-buttons .btn { flex: 1; padding: 3px 8px; }
 }

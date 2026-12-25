@@ -124,7 +124,7 @@ function Stage({ before }) {
     else navigate(chat ? chatHref(chat) : '#/', { replace: true });
   };
   const onPanel = artifacts => {
-    if (panel) { close(); return; }
+    if (panel && panel.key === 'artifact') { close(); return; }
     const last = lastArtifact.current.get(chat);
     const a = artifacts.find(x => x.id === last) || [...artifacts].sort((x, y) => y.updated_at - x.updated_at)[0];
     if (a) navigate(`#/artifact/${enc(a.id)}`);
@@ -138,7 +138,7 @@ function Stage({ before }) {
   }
   const covered = !!panel && !split;
   return html`<main class=${cx('stage', panel && (split ? 'split' : 'covered'))} ref=${stage}>
-    <div class="stage-chat" inert=${covered}>${chat ? html`<${ChatView} key="chat" id=${chat} before=${before} panelOpen=${!!panel} onPanel=${onPanel} />`
+    <div class="stage-chat" inert=${covered}>${chat ? html`<${ChatView} key="chat" id=${chat} before=${before} panelOpen=${!!panel && panel.key === 'artifact'} docOpen=${panel && panel.key === 'doc' ? panel.doc : null} onPanel=${onPanel} />`
       : html`<div class="wait"><${Spinner} size=${20} /></div>`}</div>
     ${panel && split && html`<${Divider} stage=${stage} share=${share} setShare=${setShare} />`}
     ${panel && html`<aside class="stage-panel" key="panel"><${View} view=${panel} onClose=${close} /></aside>`}
@@ -236,12 +236,20 @@ function App() {
   const phone = usePhone();
   const route = useRoute();
   const [shown, setShown] = useState(() => local.get('sidebar', true));
+  // Beside a panel on a small laptop the sidebar gives way to the chat.
+  const tight = useMedia('(min-width: 900px) and (max-width: 1179px)') && (route.name === 'artifact' || route.name === 'doc');
+  const [insist, setInsist] = useState(false);
+  useEffect(() => { if (!tight) setInsist(false); }, [tight]);
+  const visible = tight ? insist : shown;
   const [drawer, setDrawer] = useState(false);
   const [search, setSearch] = useState(false);
   const root = useRef(null);
   useTitle();
-  const toggle = () => (matchMedia('(max-width: 767px)').matches ? setDrawer(o => !o)
-    : setShown(on => { local.set('sidebar', !on); return !on; }));
+  const toggle = () => {
+    if (phone) setDrawer(o => !o);
+    else if (tight) setInsist(o => !o);
+    else setShown(on => { local.set('sidebar', !on); return !on; });
+  };
   useEffect(() => {
     const onKey = e => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
@@ -254,7 +262,7 @@ function App() {
     };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);
-  }, [search]);
+  }, [search, phone, tight]);
   useEffect(() => { setDrawer(false); }, [route, phone]);
   useDrawer(root, phone, drawer, setDrawer);
   // The drawer covers the page: Escape closes it.
@@ -268,10 +276,10 @@ function App() {
 
   const openSearch = () => { setDrawer(false); setSearch(true); };
   const side = html`<${Sidebar} phone=${phone} onClose=${toggle} onSearch=${openSearch} />`;
-  const before = (phone || !shown) && html`<${MenuButton} phone=${phone} onClick=${toggle} />`;
-  return html`<div class=${cx('app', phone && 'phone', !phone && !shown && 'no-side', drawer && 'drawer-open')} ref=${root}>
+  const before = (phone || !visible) && html`<${MenuButton} phone=${phone} onClick=${toggle} />`;
+  return html`<div class=${cx('app', phone && 'phone', !phone && !visible && 'no-side', drawer && 'drawer-open')} ref=${root}>
     ${phone ? html`<div class="drawer-scrim" onClick=${() => setDrawer(false)} /><div class="drawer" inert=${!drawer}>${side}</div>`
-      : html`<div class="side-box" inert=${!shown}>${side}</div>`}
+      : html`<div class="side-box" inert=${!visible}>${side}</div>`}
     <${Stage} before=${before} />
     ${search && html`<${Search} onClose=${() => setSearch(false)} />`}
   </div>`;

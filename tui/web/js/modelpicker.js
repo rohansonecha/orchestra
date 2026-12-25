@@ -12,13 +12,22 @@ let known = null;
 /** The model group list, or null while it loads. */
 export function useModels() {
   const [state, set] = useState({ groups: known, error: null });
+  const on = useRef(true), timer = useRef(null);
   const load = () => {
     set(s => ({ ...s, error: null }));
     get('models').then(
-      d => { known = d.groups || []; set({ groups: known, error: null }); },
+      d => {
+        if (!on.current) return;
+        known = d.groups || [];
+        set({ groups: known, error: null, loading: !!d.loading });
+        if (d.loading) timer.current = setTimeout(load, 1500); // pi's models come later
+      },
       e => set(s => ({ ...s, error: e.message })));
   };
-  useEffect(load, []);
+  useEffect(() => {
+    load();
+    return () => { on.current = false; clearTimeout(timer.current); };
+  }, []);
   return { ...state, load };
 }
 
@@ -39,7 +48,7 @@ export function modelGroups(groups, query, recent) {
 }
 
 export function ModelPicker({ value, onPick, allowDefault, defaultNote }) {
-  const { groups, error, load } = useModels();
+  const { groups, error, loading, load } = useModels();
   const [query, setQuery] = useState('');
   const [at, setAt] = useState(-1); // the row the arrow keys are on
   const list = useRef(null);
@@ -91,7 +100,8 @@ export function ModelPicker({ value, onPick, allowDefault, defaultNote }) {
       </div>`)}
       ${!groups && !error && html`<div class="mp-none"><${Spinner} /></div>`}
       ${!groups && error && html`<div class="mp-none">${error}<br /><br /><${Button} size="small" onClick=${load}>Try again<//></div>`}
-      ${groups && !shown.length && html`<div class="mp-none">No model matches “${query}”</div>`}
+      ${groups && loading && html`<div class="mp-none"><${Spinner} size=${13} /> Loading more models…</div>`}
+      ${groups && !loading && !shown.length && html`<div class="mp-none">No model matches “${query}”</div>`}
     </div>
   </div>`;
 }
