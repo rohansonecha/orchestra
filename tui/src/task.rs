@@ -1967,6 +1967,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         brief.display(),
                         crate::remote::on_a_box(s)
                     );
+                    if s.remote && parallel && !same_card {
+                        println!("It is on this task's card: a worker on a Sailbox gets none of its own.");
+                    }
                     if let Some(card) = &f.card {
                         println!("It has its own card: {}", card_line(&db, &card.task, s));
                         if card.uncommitted > 0 {

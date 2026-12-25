@@ -94,7 +94,14 @@ fn without_task(args: &[String]) -> Vec<String> {
     let mut out = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
-        let alone = ["--parallel", "--no-repo", "--remote", "--local"].contains(&a.as_str());
+        let alone = [
+            "--parallel",
+            "--same-card",
+            "--no-repo",
+            "--remote",
+            "--local",
+        ]
+        .contains(&a.as_str());
         let value = (a.starts_with("--") && !alone).then(|| it.next()).flatten();
         if a != "--task" {
             out.push(a.clone());
@@ -258,6 +265,9 @@ mod tests {
         let run = |line: &str| check(&split(line), Some(&task), &phases, docs);
         let own = format!("--task|{id}");
         let short = task::short_id(&id);
+        let same_card = format!(
+            "task|worker|start|--parallel|--same-card|{own}|--role|tester|--brief|$D/impl-plan.md"
+        );
         for (line, want) in [
             ("task|status", format!("task|status|{own}")),
             (
@@ -279,6 +289,12 @@ mod tests {
                 "task|worker|start|--role|implementer|--brief|$D/impl-plan.md",
                 format!(
                     "task|worker|start|--role|implementer|--brief|$D/impl-plan.md|--remote|{own}"
+                ),
+            ),
+            (
+                same_card.as_str(),
+                format!(
+                    "task|worker|start|--parallel|--same-card|--role|tester|--brief|$D/impl-plan.md|--remote|{own}"
                 ),
             ),
             ("project|notify|hello", "project|notify|hello".into()),
