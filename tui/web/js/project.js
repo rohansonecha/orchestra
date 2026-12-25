@@ -3,8 +3,8 @@ import { html, useState } from '../vendor/preact-htm.js';
 import { patch, path, post } from './api.js';
 import { artifactById, chatById, navigate, projectTasks, useStore } from './store.js';
 import { Button, EmptyState, Icon, Modal, StatusDot, openLayer, timeAgo, toast } from './ui.js';
-import { deleteChat } from './actions.js';
-import { MODES, PageHead, Row, Section, Skeleton, TextModal, deleteAsking, run } from './widgets.js';
+import { deleteAsking, deleteChat, run } from './actions.js';
+import { MODES, PageHead, Row, Section, Skeleton, TextModal } from './widgets.js';
 import { ArtifactCard } from './artifacts.js';
 
 const enc = encodeURIComponent;

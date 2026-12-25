@@ -4,7 +4,8 @@ import { html, useState, useEffect, useRef } from '../vendor/preact-htm.js';
 import { del, path, post } from './api.js';
 import { artifactById, chatById, navigate, taskById, useStore } from './store.js';
 import { Button, EmptyState, Icon, IconButton, Menu, Spinner, confirmDialog, timeAgo, usePhone } from './ui.js';
-import { PageHead, Skeleton, copyText, run } from './widgets.js';
+import { run } from './actions.js';
+import { PageHead, Skeleton, copyText } from './widgets.js';
 
 const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups '
   + 'allow-popups-to-escape-sandbox allow-modals allow-downloads';

@@ -4,8 +4,8 @@ import { path, post } from './api.js';
 import { navigate, useStore } from './store.js';
 import { Button, Icon, IconButton, Menu, StatusDot, local, timeAgo, usePhone } from './ui.js';
 import { LEADS, boxLabel, cardFacts, columns, count, kindLabel } from './boardlogic.js';
-import { deleteChat, deleteTask } from './actions.js';
-import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, modelLabel, moveTask, run } from './widgets.js';
+import { deleteChat, deleteTask, moveTask, run } from './actions.js';
+import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, modelLabel } from './widgets.js';
 
 const FOLDED = 'board.folded';
 const enc = encodeURIComponent;
@@ -34,8 +34,9 @@ function useMoves(tasks) {
   useEffect(() => {
     for (const t of tasks) if (moves[t.id] === t.phase) drop(t.id);
   }, [tasks, moves]);
-  const move = useCallback(async (phases, task, key) => {
-    const ok = await moveTask(phases, task, key, () => setMoves(m => ({ ...m, [task.id]: key })));
+  const move = useCallback(async (task, key) => {
+    if (key === task.phase) return;
+    const ok = await moveTask(task, key, () => setMoves(m => ({ ...m, [task.id]: key })));
     if (!ok) drop(task.id);
     // The state normally brings the new phase; do not wait for it forever.
     else setTimeout(() => drop(task.id), 6000);
@@ -59,7 +60,7 @@ function CardDialog({ kind, state, task, facts, move, onClose }) {
   if (kind === 'move') {
     return html`<${ChoiceModal} title="Move to" value=${task.phase} onClose=${onClose}
       options=${state.phases.map(p => ({ value: p.key, label: p.label, note: p.gate ? `Needs the ${p.gate} approval` : null }))}
-      onPick=${key => move(state.phases, task, key)} />`;
+      onPick=${key => move(task, key)} />`;
   }
   if (kind === 'project') {
     return html`<${ChoiceModal} title="Project" value=${task.project} onClose=${onClose}
@@ -68,16 +69,16 @@ function CardDialog({ kind, state, task, facts, move, onClose }) {
   }
   if (kind === 'mode') {
     return html`<${ChoiceModal} title="Mode" value=${task.mode} onClose=${onClose} options=${MODES}
-      onPick=${mode => run(() => post(`${path('tasks', task.id)}/mode`, { mode }), r => r.message || 'Mode changed')} />`;
+      onPick=${mode => run(() => post(`${path('tasks', task.id)}/mode`, { mode }))} />`;
   }
   if (kind === 'chat-model') {
     return html`<${ModelModal} title="Model of this chat" value=${facts.chat.model} onClose=${onClose}
       note="The conversation goes on with the new model."
-      onPick=${model => run(() => post(`${path('chats', facts.chat.id)}/model`, { model }), r => r.message || `Switching to ${modelLabel(model)}`)} />`;
+      onPick=${model => run(() => post(`${path('chats', facts.chat.id)}/model`, { model }))} />`;
   }
   return html`<${ModelModal} title="Model for the task’s next agents" value=${task.model} allowDefault onClose=${onClose}
     note="Agents that already run keep their model. Default is the model set for each phase."
-    onPick=${model => run(() => post(`${path('tasks', task.id)}/model`, { model }), r => r.message || 'Model changed')} />`;
+    onPick=${model => run(() => post(`${path('tasks', task.id)}/model`, { model }))} />`;
 }
 
 function Card({ state, task, showProject, move, drag }) {
@@ -158,7 +159,7 @@ function Cards({ col, state, showProject, move, drag }) {
 }
 
 /// Dragging a card to another column with the mouse.
-function useDrag(move, state) {
+function useDrag(move) {
   const [id, setId] = useState(null);
   const [over, setOver] = useState(null);
   const held = useRef(null);
@@ -185,7 +186,7 @@ function useDrag(move, state) {
         if (!task) return;
         e.preventDefault();
         end();
-        move(state.phases, task, col.key);
+        move(task, col.key);
       },
     }),
   };
@@ -195,7 +196,7 @@ const NO_DRAG = { on: false, id: null, start() {}, end() {} };
 
 function Laptop({ cols, state, showProject, move }) {
   const [folded, toggle] = useFolded(state.phases);
-  const drag = useDrag(move, state);
+  const drag = useDrag(move);
   return html`<div class="bd-cols">
     ${cols.map(col => folded(col.key)
       ? html`<button type="button" key=${col.key || 'other'} class=${`bd-rail ${drag.over === col.key ? 'over' : ''}`}

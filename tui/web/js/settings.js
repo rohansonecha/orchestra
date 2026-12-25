@@ -3,7 +3,8 @@ import { html, useState } from '../vendor/preact-htm.js';
 import { path, put } from './api.js';
 import { useStore } from './store.js';
 import { Button, Icon, Toggle, isTouch } from './ui.js';
-import { ModelButton, PageHead, Row, Section, Skeleton, run } from './widgets.js';
+import { run } from './actions.js';
+import { ModelButton, PageHead, Row, Section, Skeleton } from './widgets.js';
 import { notifyOn, notifyState, setNotify, setTheme, theme } from './prefs.js';
 import { openNewProject } from './project.js';
 

@@ -5,7 +5,8 @@ import { navigate, taskById, useStore } from './store.js';
 import { Badge, Button, EmptyState, Icon, IconButton, usePhone } from './ui.js';
 import { Markdown } from './md.js';
 import { docChips } from './boardlogic.js';
-import { ChatBack, PageHead, Skeleton, run } from './widgets.js';
+import { run } from './actions.js';
+import { ChatBack, PageHead, Skeleton } from './widgets.js';
 
 const EVERY = 5000;
 const enc = encodeURIComponent;
