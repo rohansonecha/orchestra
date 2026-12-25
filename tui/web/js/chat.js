@@ -134,7 +134,7 @@ const NEAR = 48;
 
 function Thread({ data, onSentRef }) {
   const { chat, earlier, live, activity, queued } = data;
-  const outbox = useMemo(() => undelivered(data.outbox, data.items), [data.outbox, data.items]);
+  const outbox = useMemo(() => undelivered(data.outbox, data.items, queued), [data.outbox, data.items, queued]);
   // A question that is still open is asked over the composer, not here too.
   const items = useMemo(() => (chat.status === 'waiting' && data.prompt ? data.items.filter(i => i.type !== 'question' || i.answer != null) : data.items), [data.items, chat.status, !data.prompt]);
   const id = chat.id;

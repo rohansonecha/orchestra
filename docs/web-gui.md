@@ -126,7 +126,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
   "activity": "cargo test · 4 steps"|null,
   "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // status waiting: a menu is open
   "queued": ["text"],                                     // the agent takes these at its next step
-  "outbox": [{"id","kind","text","state":"sending|failed|held","error"}]
+  "outbox": [{"id","kind","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
 }
 ```
 

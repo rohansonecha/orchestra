@@ -306,6 +306,11 @@ fn main() -> anyhow::Result<()> {
                 let id = std::env::args().nth(2).unwrap_or_default();
                 std::process::exit(i32::from(!session::unstarted(&id)));
             }
+            // Exit status for the wrapper: 0 when no prompt file is left.
+            "forget-prompt" => {
+                let id = std::env::args().nth(2).unwrap_or_default();
+                std::process::exit(i32::from(!session::forget_prompt(&id)));
+            }
             "pi-open" => return pi_open_cli(),
             "claude-new" => return claude_new_cli(),
             "claude-open" => return claude_open_cli(),

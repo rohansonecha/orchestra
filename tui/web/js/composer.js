@@ -44,6 +44,10 @@ export function useDraft(owner) {
 
 const imagesOf = data => [...((data && data.files) || [])].filter(f => f.type.startsWith('image/'));
 
+// The note of a send that failed, by draft: what closes it. Not in the box,
+// which is another one after a visit to another chat.
+const failures = new Map();
+
 /** The box. `onSend({text, parts, images, msg_id})` returns a promise: the
  *  draft goes when it resolves and stays when it throws (the error is shown).
  *  `tools` stands beside the image button; `onStop` shows a Stop button;
@@ -110,11 +114,13 @@ function Box({ draftKey, placeholder, autofocus, sendLabel, disabled, tools, onS
     if (disabled || !drafts.has(draftKey)) return;
     // iOS puts a word it is still correcting in only when asked for the value.
     if (el.current.value !== d.text) drafts.edit(draftKey, el.current.value, { caret: el.current.selectionStart });
+    const endNote = failures.get(draftKey);
+    if (endNote) { failures.delete(draftKey); endNote(); } // it said to press send again
     try {
       if (await drafts.send(draftKey, onSend) && onSent) onSent();
     } catch (e) {
       const text = e.status === 0 ? `${e.message}. Your text is kept; press send again.` : e.message;
-      toast(mounted.current || !name ? text : `${name}: ${text}`, { ms: 5000 });
+      failures.set(draftKey, toast(mounted.current || !name ? text : `${name}: ${text}`, { ms: 5000 }));
     }
   };
   const onKeyDown = e => {

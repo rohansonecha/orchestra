@@ -780,12 +780,13 @@ pub(crate) fn tell_lead(
     })
 }
 
-/// The session's messages that did not reach its agent yet.
+/// The session's messages that did not reach its agent yet. "at": when the
+/// last try to send it began.
 pub(crate) fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
     db.outbox_rows()
         .iter()
         .filter(|r| r.session_id == session_id)
-        .map(|r| json!({"id": r.id, "kind": r.kind, "text": r.message().plain(), "state": r.state, "error": r.error}))
+        .map(|r| json!({"id": r.id, "kind": r.kind, "text": r.message().plain(), "state": r.state, "error": r.error, "at": r.tried_at}))
         .collect()
 }
 
@@ -1262,6 +1263,10 @@ mod tests {
         let row = OutRow::new("m1".into(), "s1", outbox::REPLY, "hi", outbox::SENDING);
         db.outbox_add(&row).unwrap();
         assert_eq!(outbox_json(&db, "s1")[0]["state"], json!("sending"));
+        assert_eq!(
+            outbox_json(&db, "s1")[0]["at"],
+            json!(db.outbox_rows()[0].tried_at)
+        );
         assert!(outbox_json(&db, "s2").is_empty());
         assert_eq!(api_outbox(&db, "m1", "resend").0, 409);
         assert_eq!(api_outbox(&db, "m1", "discard").0, 409);
