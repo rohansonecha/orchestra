@@ -117,16 +117,19 @@ fn serve() -> anyhow::Result<()> {
 }
 
 /// `orchestra remote-snapshot <dir> <have>…`: the work in `dir` as JSON, with
-/// the path of a bundle of what the main machine does not have.
+/// its branches and stashes, and the path of a bundle of what the main machine
+/// does not have.
 pub fn snapshot_cli(args: &[String]) -> Result<(), String> {
     let (dir, have) = args
         .split_first()
         .ok_or("usage: orchestra remote-snapshot <dir> <have>…")?;
-    let snap = work::snapshot(Path::new(dir))?;
+    let dir = Path::new(dir);
+    let (snap, refs) = (work::snapshot(dir)?, work::Refs::of(dir)?);
     let out = paths::state_dir().join("work.bundle");
     let _ = std::fs::remove_file(&out);
-    let new = work::bundle(Path::new(dir), &snap, have, &[], &out)?;
+    let new = work::bundle(dir, &snap, &refs, have, &[], &out)?;
     let mut v = serde_json::to_value(&snap).map_err(|e| e.to_string())?;
+    v["refs"] = serde_json::json!(refs);
     v["bundle"] = serde_json::json!(new.then_some(out));
     println!("{v}");
     Ok(())
@@ -145,20 +148,16 @@ pub fn apply_cli(args: &[String]) -> Result<(), String> {
     let snap: work::Snap = serde_json::from_str(snap).map_err(|e| e.to_string())?;
     let bundle = Some(Path::new(bundle)).filter(|b| *b != Path::new("-"));
     if dir.join(".git").exists() {
-        work::import(dir, bundle, IN, &snap, None)?;
+        work::import(dir, bundle, IN, &snap, None, None)?;
         let last = (!head.is_empty()).then_some((head.as_str(), tree.as_str()));
         println!("{}", work::apply(dir, &snap, last)?.as_str());
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     work::git(dir, &["init", "--quiet"])?;
-    work::import(dir, bundle, IN, &snap, None)?;
+    work::import(dir, bundle, IN, &snap, None, None)?;
     if let Some(b) = bundle {
-        let file = b.to_string_lossy();
-        if work::git(dir, &["bundle", "list-heads", &file])?.contains(" refs/remotes/") {
-            let all = "+refs/remotes/*:refs/remotes/*";
-            work::git(dir, &["fetch", "--quiet", "--no-tags", &file, all])?;
-        }
+        work::unpack_refs(dir, b)?;
     }
     match &snap.branch {
         Some(b) => {

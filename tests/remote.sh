@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life aside quiet link lost done upgrade calls branch" # the longest first
+PARTS="web life aside heads quiet link lost done upgrade calls branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -383,6 +383,31 @@ test_branch() {
     LOG="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9]#-#g' <<<"$WT")/$(field external_id).jsonl"
     send "run: cat loose.txt"
     ok "it has the uncommitted file and the conversation" answers "[3] exit 0: loose" 30
+}
+
+test_heads() {
+    echo "--- the agent makes branches and a stash ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: git checkout -qb feat-a && echo a > a.txt && git add . && git commit -qm A && echo s > file && git stash -q && git checkout -qb feat-b origin/main && echo b > b.txt && git add . && git commit -qm B; git status --short"
+    answers "[2] exit 0" || true
+    ok "remote end ends the box" "$BIN" remote end "$S"
+    check "both branches are here" "$(git -C "$REPO" log -1 --format=%s feat-a 2>&1) $(git -C "$REPO" log -1 --format=%s feat-b 2>&1)" "A B"
+    check "the worktree is where the agent was" "$(git -C "$WT" log -1 --format=%s)" B
+    "$BIN" resume "$S" "run: git branch --format='%(refname:short) %(subject)'; git branch --show-current; git stash list | wc -l" > "$HOME/resumed" 2>&1 || cat "$HOME/resumed"
+    ok "the next box has them, and the stash" answers "feat-a A\nfeat-b B" 40
+    ok "on the same branch" says "\nfeat-b\n1\""
+    send "run: git checkout -q feat-a && echo a2 > a2.txt && git add . && git commit -qm A2 && git stash drop -q"
+    ok "a commit on one moves it here" until_true 20 sh -c "git -C '$REPO' log -1 --format=%s feat-a | grep -qx A2"
+    sail_do lose/sb_2
+    ok "there is a third box" answers "Your Sailbox was lost and replaced" 60
+    send "run: git log -1 --format=%s feat-b; git log -1 --format=%s; git branch --show-current; git stash list | wc -l"
+    ok "it has them too" answers "exit 0: B\nA2\nfeat-a\n0" 30
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    sql "update phase_transitions set created_at = created_at - 130"
+    tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
+    ok "Done removes the worktree" until_true 60 test ! -e "$WT"
+    check "and leaves the branches" "$(git -C "$REPO" log -1 --format=%s feat-a) $(git -C "$REPO" log -1 --format=%s feat-b)" "A2 B"
 }
 
 test_quiet() {

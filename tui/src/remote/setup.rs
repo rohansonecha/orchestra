@@ -181,7 +181,11 @@ fn make(
     // First what can fail here, before a machine is started.
     // Work of the lost box that is not in the worktree goes on, not what is.
     let aside = replaced.filter(|_| super::kept_aside(&sess.id));
-    let (snap, bundle) = pack_repo(sess, aside.is_some())?;
+    let keep = work::Keep {
+        under: super::kept_namespace(&sess.id),
+        agreed: "",
+    };
+    let (snap, refs, bundle) = pack_repo(sess, aside.is_some(), &keep)?;
     let files = pack_files(sess)?;
     let c = Config::load().remote;
     say(&format!(
@@ -262,12 +266,7 @@ fn make(
     setup_scripts(sail, id, sess, row, say)?;
     start_host(sail, id)?;
     let ns = super::namespace(&sess.id);
-    let keep = work::Keep {
-        under: super::kept_namespace(&sess.id),
-        worktree: Some(wt),
-        agreed: "",
-    };
-    work::import(wt, None, &ns, &snap, Some(&keep))?;
+    work::import(wt, None, &ns, &snap, Some(&refs), Some(&keep))?;
     // Both sides have this work now. With work kept aside it is what they had
     // before each changed it: so the agent is given our version to merge.
     let (head, tree) = match aside {
@@ -418,21 +417,28 @@ fn setup_scripts(
 // The repo
 // ---------------------------------------------------------------------------
 
-/// The session's work and the history under it, as a bundle.
-/// `aside`: the work kept aside, in place of what is in the worktree.
-fn pack_repo(sess: &Session, aside: bool) -> Result<(work::Snap, work::Temp), String> {
+/// The session's work and the history under it, as a bundle, with the branches
+/// and stashes of an earlier box. `aside`: the work kept aside, in place of
+/// what is in the worktree.
+fn pack_repo(
+    sess: &Session,
+    aside: bool,
+    keep: &work::Keep,
+) -> Result<(work::Snap, work::Refs, work::Temp), String> {
     let wt = Path::new(&sess.worktree_path);
     if work::git(wt, &["rev-parse", "--is-shallow-repository"])? == "true" {
         return Err("this repo is a shallow clone; run git fetch --unshallow first".into());
     }
     let mut snap = work::snapshot(wt)?;
+    let ns = super::namespace(&sess.id);
     if aside {
-        let ns = super::namespace(&sess.id);
         let rev = |r: &str| work::git(wt, &["rev-parse", "--verify", &format!("{ns}/{r}")]);
         snap.head = rev("head")?;
         snap.wip = rev("wip")?;
         snap.tree = rev("wip^{tree}")?;
     }
+    let mut refs = work::Refs::under(wt, &ns)?;
+    on_branch(wt, &mut snap, &mut refs, keep)?;
     // The base of a branched session is a commit, not a branch of the remote.
     let base = [sess.base_ref.clone(), repo::detect(wt).map(|r| r.base_ref)]
         .into_iter()
@@ -444,7 +450,7 @@ fn pack_repo(sess: &Session, aside: bool) -> Result<(work::Snap, work::Temp), St
     {
         // The refs a bundle names are the whole repo's.
         let _lock = crate::lead::lock("remote-bundle")?;
-        work::bundle(wt, &snap, &[], &also, &out.0)?;
+        work::bundle(wt, &snap, &refs, &[], &also, &out.0)?;
     }
     let size = std::fs::metadata(&out.0).map_or(0, |m| m.len());
     if size > MAX_BUNDLE {
@@ -453,7 +459,32 @@ fn pack_repo(sess: &Session, aside: bool) -> Result<(work::Snap, work::Temp), St
             size as f64 / (1u64 << 30) as f64
         ));
     }
-    Ok((snap, out))
+    Ok((snap, refs, out))
+}
+
+/// Choose the branch a new box is on. The worktree here keeps its own branch
+/// when the agent goes to another one, so that branch may have other work in
+/// `refs`, what the earlier box had.
+fn on_branch(
+    wt: &Path,
+    snap: &mut work::Snap,
+    refs: &mut work::Refs,
+    keep: &work::Keep,
+) -> Result<(), String> {
+    let Some(own) = snap.branch.clone() else {
+        return Ok(());
+    };
+    if let Some(old) = refs.heads.get(&own).filter(|h| **h != snap.head) {
+        if let Some((there, _)) = refs.heads.iter().find(|(_, h)| **h == snap.head) {
+            snap.branch = Some(there.clone());
+            return Ok(());
+        }
+        if work::git(wt, &["merge-base", "--is-ancestor", old, &snap.wip]).is_err() {
+            keep.put(wt, old, old)?;
+        }
+    }
+    refs.heads.insert(own, snap.head.clone());
+    Ok(())
 }
 
 fn origin_of(wt: &Path) -> Option<String> {

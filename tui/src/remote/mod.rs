@@ -238,15 +238,8 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     let sail = Sail::open().map_err(setup::said)?;
     let started = unix_now();
     let ns = namespace(&row.session_id);
-    let mut have = vec![row.last_head.clone()];
-    have.extend(["head", "wip"].iter().filter_map(|n| {
-        work::git(
-            repo,
-            &["rev-parse", "--verify", "--quiet", &format!("{ns}/{n}")],
-        )
-        .ok()
-    }));
-    have.retain(|h| work::is_hash(h));
+    let had = work::Refs::under(repo, &ns)?;
+    let have = known(repo, &row, &had);
     let script = format!(
         "{} remote-snapshot {} {}",
         sq(&box_bin()),
@@ -258,13 +251,15 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     let v: Value = serde_json::from_str(out.trim()).map_err(|_| bad())?;
     let snap: work::Snap = serde_json::from_value(v.clone()).map_err(|_| bad())?;
     snap.check()?;
+    let refs: work::Refs = serde_json::from_value(v["refs"].clone()).map_err(|_| bad())?;
     let done = |saved| {
         db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, started)
             .map_err(|e| format!("DB write failed: {e}"))?;
         settle_aside(db, &row);
         Ok(saved)
     };
-    if snap.same_work(&row.last_head, &row.last_tree) {
+    let same = snap.same_work(&row.last_head, &row.last_tree);
+    if same && refs == had {
         return done(Saved::Same);
     }
     let file = work::Temp::new("bundle");
@@ -276,7 +271,6 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     }
     let keep = work::Keep {
         under: kept_namespace(&row.session_id),
-        worktree: wt.is_dir().then_some(wt),
         agreed: &row.last_tree,
     };
     work::import(
@@ -284,9 +278,12 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
         new.then_some(file.0.as_path()),
         &ns,
         &snap,
+        Some(&refs),
         Some(&keep),
     )?;
-    if !apply || !wt.is_dir() {
+    work::branches(repo, &ns, &refs)?;
+    // `same`: only another branch or a stash is new.
+    if same || !apply || !wt.is_dir() {
         return done(Saved::Done);
     }
     match work::apply(wt, &snap, Some((&row.last_head, &row.last_tree)))? {
@@ -300,6 +297,21 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
             Ok(Saved::Aside)
         }
     }
+}
+
+/// The commits of a session's box that `repo` has: a bundle leaves them out.
+fn known(repo: &Path, row: &RemoteBox, refs: &work::Refs) -> Vec<String> {
+    let ns = namespace(&row.session_id);
+    let mut have = vec![row.last_head.clone()];
+    have.extend(["head", "wip"].iter().filter_map(|n| {
+        let name = format!("{ns}/{n}");
+        work::git(repo, &["rev-parse", "--verify", "--quiet", &name]).ok()
+    }));
+    have.extend(refs.heads.values().chain(&refs.stash).cloned());
+    have.retain(|h| work::is_hash(h));
+    have.sort();
+    have.dedup();
+    have
 }
 
 /// Bring the work of `sess` here before another session is made from it. What
@@ -390,18 +402,12 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
         return Ok(());
     }
     let ns = namespace(&sess.id);
-    let mut have = vec![row.last_head.clone()];
-    have.extend(["head", "wip"].iter().filter_map(|n| {
-        work::git(
-            wt,
-            &["rev-parse", "--verify", "--quiet", &format!("{ns}/{n}")],
-        )
-        .ok()
-    }));
+    let refs = work::Refs::default();
+    let have = known(wt, &row, &refs);
     let file = work::Temp::new("bundle");
     let new = {
         let _lock = crate::lead::lock("remote-bundle")?;
-        work::bundle(wt, &snap, &have, &[], &file.0)?
+        work::bundle(wt, &snap, &refs, &have, &[], &file.0)?
     };
     let there = paths::state_dir().join("in.bundle");
     let there = there.to_string_lossy();
@@ -435,10 +441,9 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
     let _ = std::fs::remove_file(refused);
     let keep = work::Keep {
         under: kept_namespace(&sess.id),
-        worktree: Some(wt),
         agreed: &row.last_tree,
     };
-    work::import(wt, None, &ns, &snap, Some(&keep))?;
+    work::import(wt, None, &ns, &snap, None, Some(&keep))?;
     settle_aside(db, &row);
     db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, unix_now())
         .map_err(|e| format!("DB write failed: {e}"))
