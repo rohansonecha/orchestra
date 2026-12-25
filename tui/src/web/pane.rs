@@ -6,6 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use serde_json::{json, Value};
 
+use super::ask::Card;
 use crate::app::{self, PaneState};
 use crate::commands;
 use crate::session::Backend;
@@ -20,7 +21,9 @@ const MENU_LINES: usize = 80;
 /// An agent's screen as it is now, and what scrolled off it last.
 #[derive(Debug, Default, PartialEq)]
 pub struct Pane {
-    /// The height of the screen, in lines.
+    /// The width of the screen, in characters.
+    pub cols: usize,
+    /// Its height, in lines.
     rows: usize,
     /// With escape codes, one for each line of `plain`.
     ansi: Vec<String>,
@@ -38,7 +41,7 @@ impl Pane {
             "-p",
             "-t",
             &target,
-            "#{pane_height}",
+            "#{pane_width} #{pane_height}",
             ";",
             "capture-pane",
             "-p",
@@ -57,10 +60,13 @@ impl Pane {
         Pane::parse(&String::from_utf8_lossy(&out.stdout))
     }
 
-    /// `out` is the screen's height on a line of its own, then the lines.
+    /// `out` is the screen's width and height on a line of their own, then the
+    /// lines.
     fn parse(out: &str) -> Option<Pane> {
-        let (rows, screen) = out.split_once('\n')?;
+        let (size, screen) = out.split_once('\n')?;
+        let (cols, rows) = size.split_once(' ')?;
         Some(Pane {
+            cols: cols.parse().ok()?,
             rows: rows.parse().ok()?,
             ..Pane::of(screen)
         })
@@ -74,6 +80,16 @@ impl Pane {
                 .map(str::to_string)
                 .collect(),
             ..Pane::default()
+        }
+    }
+
+    /// A screen in a test.
+    #[cfg(test)]
+    pub(super) fn sized(screen: &str, cols: usize, rows: usize) -> Pane {
+        Pane {
+            cols,
+            rows,
+            ..Pane::of(screen)
         }
     }
 
@@ -96,7 +112,8 @@ impl Pane {
     }
 
     pub fn menu(&self) -> Option<Menu> {
-        Menu::read(&self.plain)
+        let top = self.plain.len().saturating_sub(self.rows);
+        Menu::read(&self.plain, top)
     }
 
     /// What a waiting agent asks: its menu, or the text on its screen, with
@@ -147,6 +164,8 @@ impl Pane {
         Menu {
             text,
             options: Vec::new(),
+            lines: Vec::new(),
+            hidden: false,
             start: 0,
         }
     }
@@ -497,7 +516,7 @@ pub fn is_same(shown: &str, said: &str) -> bool {
     letters(shown) == letters(&without_links(said))
 }
 
-fn letters(s: &str) -> String {
+pub(super) fn letters(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -512,7 +531,7 @@ fn words(s: &str) -> impl Iterator<Item = String> + '_ {
 
 /// Markdown without the addresses of its links and the names of its code
 /// blocks' languages.
-fn without_links(md: &str) -> String {
+pub(super) fn without_links(md: &str) -> String {
     let mut out = String::new();
     for line in md.lines() {
         if line.trim_start().starts_with("```") {
@@ -538,12 +557,18 @@ fn without_links(md: &str) -> String {
 pub struct Menu {
     pub text: String,
     pub options: Vec<Choice>,
+    /// The lines over the options as the screen has them.
+    pub lines: Vec<String>,
+    /// A part of it is out of sight.
+    pub hidden: bool,
     /// The line it starts on.
     start: usize,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
+    /// The number before its label.
+    pub number: Option<usize>,
     /// Keys for `POST keys`, separated by spaces.
     pub key: String,
     pub label: String,
@@ -592,7 +617,13 @@ fn without_box(label: &str) -> &str {
     label[..end.unwrap_or(label.len())].trim_end()
 }
 
-fn is_line(l: &str) -> bool {
+/// The line Claude Code draws over and under a command, a file or a plan.
+pub(super) fn is_dashes(l: &str) -> bool {
+    let t = l.trim();
+    t.chars().count() >= 10 && t.chars().all(|c| c == '╌')
+}
+
+pub(super) fn is_line(l: &str) -> bool {
     let t = l.trim();
     !t.is_empty() && t.chars().all(|c| matches!(c, '─' | '━' | '╌' | '┄' | '═'))
 }
@@ -619,7 +650,8 @@ fn is_hint(l: &str) -> bool {
 }
 
 impl Menu {
-    fn read(lines: &[String]) -> Option<Menu> {
+    /// `top` is the first line of `lines` that is on the screen.
+    fn read(lines: &[String], top: usize) -> Option<Menu> {
         let cursor = CURSORS.iter().find_map(|c| {
             lines
                 .iter()
@@ -638,7 +670,7 @@ impl Menu {
             })
             .unwrap_or_default();
         let first = rows.first().map_or(cursor, |r| r.line);
-        let start = menu_start(lines, first);
+        let (start, is_cut) = menu_start(lines, first, top);
         let asks = hint.contains("to select") || lines[start..first].iter().any(|l| is_tabs(l));
         // With previews a digit only moves the cursor.
         let digits = !hint.contains("to add notes");
@@ -658,6 +690,7 @@ impl Menu {
                     false => (format!("{} {more}", r.label), String::new()),
                 };
                 Choice {
+                    number,
                     key,
                     label,
                     description,
@@ -665,13 +698,24 @@ impl Menu {
             })
             .collect();
         let mut text = menu_text(&lines[start..first]);
-        // As in app::menu_text: a key must not leave the terminal.
-        if text.is_empty() || text.contains("API key") || text.contains("API_KEY") {
+        // `text` and the id leave a plan out.
+        let (plan, is_plan_cut) = plan_lines(lines, start, first, top)
+            .unwrap_or_else(|| (Vec::new(), asks_for_plan(&lines[start..first])));
+        let over: Vec<String> = plan
+            .iter()
+            .chain(&lines[start..first])
+            .map(|l| l.trim_end().to_string())
+            .collect();
+        if text.is_empty() || hides_key(&over) {
             text = app::prompt_name(&lines[start..end]);
         }
         Some(Menu {
             text,
             options,
+            lines: over,
+            hidden: is_cut
+                || is_plan_cut
+                || lines[start..].iter().any(|l| without_scroll_hint(l) != l),
             start,
         })
     }
@@ -695,33 +739,89 @@ impl Menu {
         format!("{:016x}", h.finish())
     }
 
-    pub fn json(&self) -> Value {
-        let options: Vec<Value> = self
-            .options
+    /// The chat's `prompt`, with what `ask::card` made of it.
+    pub fn json(&self, card: &Card, choices: &[Choice]) -> Value {
+        let options: Vec<Value> = choices
             .iter()
             .map(|o| json!({"key": o.key, "label": o.label, "description": o.description}))
             .collect();
-        json!({"id": self.id(), "text": self.text, "options": options})
+        json!({"id": self.id(), "text": self.text, "options": options, "card": card})
     }
 }
 
-/// `text` without the time left in "Claude Code will automatically block this
-/// request in 1:02". Only that time: two commands can differ in another one.
-/// The lines wrap elsewhere when it gets shorter.
-fn without_countdown(text: &str) -> String {
-    let is_time = |w: &str| {
+/// Whether `text` is about an API key, which must not leave the terminal (as
+/// in app::menu_text).
+fn has_key(text: &str) -> bool {
+    text.contains("API key") || text.contains("API_KEY")
+}
+
+/// Whether `lines`, which stand over the options, must not leave the terminal:
+/// Claude Code's own question about an API key. A command or a file that only
+/// names one has dashed lines around it, or "$ " before it in Codex.
+pub(super) fn hides_key(lines: &[String]) -> bool {
+    let is_shown = |l: &String| is_dashes(l) || l.trim_start().starts_with("$ ");
+    has_key(&lines.join("\n")) && !lines.iter().any(is_shown)
+}
+
+/// `l` without the border Claude Code draws before wrapped text.
+pub fn strip_bar(l: &str) -> &str {
+    match l.trim_start().strip_prefix('│') {
+        Some(rest) => rest.strip_prefix(' ').unwrap_or(rest),
+        None => l,
+    }
+}
+
+/// Where the time left stands in "Claude Code will automatically block this
+/// request in 1:02". The last one: a command or a reason can quote these words.
+fn countdown(words: &[&str]) -> Option<(usize, usize)> {
+    let is_time = |w: &&&str| {
         w.starts_with(|c: char| c.is_ascii_digit())
             && w.chars()
                 .all(|c| c.is_ascii_digit() || ":hms,.".contains(c))
     };
-    let mut words: Vec<&str> = text.split_whitespace().collect();
     let says = ["will", "automatically", "block", "this", "request", "in"];
-    let at = words.windows(says.len()).position(|w| w == says);
-    if let Some(from) = at.map(|i| i + says.len()) {
-        let times = words[from..].iter().take_while(|w| is_time(w)).count();
-        words.drain(from..from + times);
+    let from = words.windows(says.len()).rposition(|w| w == says)? + says.len();
+    let times = words[from..].iter().take_while(is_time).count();
+    Some((from, from + times))
+}
+
+/// `text` without the time left. Only that time: two commands can differ in
+/// another one. The lines wrap elsewhere when it gets shorter.
+fn without_countdown(text: &str) -> String {
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    if let Some((from, to)) = countdown(&words) {
+        words.drain(from..to);
     }
     words.join(" ")
+}
+
+/// The time left, in seconds: "1:02", "59s" or "1m 2s".
+pub fn seconds_left(text: &str) -> Option<u32> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let (from, to) = countdown(&words)?;
+    let time = words[from..to].join(" ");
+    let time = time.trim_end_matches([',', '.']);
+    if time.contains(':') {
+        let parts: Vec<u32> = time
+            .split(':')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        return match parts[..] {
+            [m, s] => m.checked_mul(60)?.checked_add(s),
+            [h, m, s] => h
+                .checked_mul(3600)?
+                .checked_add(m.checked_mul(60)?)?
+                .checked_add(s),
+            _ => None,
+        };
+    }
+    let unit = |w: &str, unit: char| w.strip_suffix(unit)?.parse::<u32>().ok();
+    match time.split(' ').collect::<Vec<_>>()[..] {
+        [one] => unit(one, 's').or_else(|| unit(one, 'm')?.checked_mul(60)),
+        [m, s] => unit(m, 'm')?.checked_mul(60)?.checked_add(unit(s, 's')?),
+        _ => None,
+    }
 }
 
 /// A line that says how much of a long prompt is out of sight: "↑ 34 more
@@ -853,13 +953,20 @@ fn plain_rows(lines: &[String], cursor: usize, end: usize) -> Option<(Vec<Row>, 
 
 /// Where the menu with its first option on line `first` starts: under the
 /// rule above it, else after what the agent did last (Codex draws no rule).
-fn menu_start(lines: &[String], first: usize) -> usize {
-    let least = first.saturating_sub(MENU_LINES);
+/// Also whether neither was found in `MENU_LINES`, so that its top is missing.
+/// Claude Code says how many lines are missing when the prompt is taller than
+/// the screen: what stands over the screen's `top` is then the chat.
+fn menu_start(lines: &[String], first: usize, top: usize) -> (usize, bool) {
+    let mut least = first.saturating_sub(MENU_LINES);
+    let is_tall = lines[first..].iter().any(|l| without_scroll_hint(l) != l);
+    if is_tall {
+        least = least.max(top.min(first));
+    }
     let rule = lines[least..first].iter().rposition(|l| app::is_rule(l));
     let step = lines[least..first]
         .iter()
         .rposition(|l| l.starts_with(['•', '›', '●', '⎿']));
-    match (rule, step) {
+    let start = match (rule, step) {
         (Some(r), _) => least + r + 1,
         // The step's own lines end with an empty one.
         (None, Some(s)) => lines[least + s..first]
@@ -867,14 +974,79 @@ fn menu_start(lines: &[String], first: usize) -> usize {
             .position(|l| l.trim().is_empty())
             .map_or(first, |i| least + s + i),
         (None, None) => least,
+    };
+    (start, least > 0 && rule.is_none() && step.is_none())
+}
+
+/// Whether `lines`, which stand over the options, end with the question under
+/// a plan.
+pub(super) fn asks_for_plan(lines: &[String]) -> bool {
+    let last = lines.iter().rfind(|l| !l.trim().is_empty());
+    last.is_some_and(|l| l.trim() == "Would you like to proceed?")
+}
+
+/// `l` without the lone `arrow` at its end, with which Claude Code says that a
+/// plan goes on there. An arrow of the plan's own text stays: that one has no
+/// two spaces before it.
+fn without_arrow(l: &str, arrow: char) -> Option<&str> {
+    let text = l.trim_end().strip_suffix(arrow)?;
+    (text.ends_with("  ") || is_dashes(text)).then(|| text.trim_end())
+}
+
+/// The lines of a plan, whose question at `start` has a rule of its own over
+/// it, down to a dashed line, and whether a part of it is out of sight.
+fn plan_lines(
+    lines: &[String],
+    start: usize,
+    first: usize,
+    top: usize,
+) -> Option<(Vec<String>, bool)> {
+    let above = &lines[top.min(start)..start.checked_sub(1)?.max(top.min(start))];
+    let end = above.iter().rposition(|l| !l.trim().is_empty())?;
+    // Of a whole plan the last row is a dashed line, so an arrow there is
+    // never the plan's own.
+    let last = above[end].trim_end();
+    let arrow = last.strip_suffix('↓').map(str::trim_end);
+    let is_whole = is_dashes(arrow.unwrap_or(last));
+    if !asks_for_plan(&lines[start..first]) {
+        return None;
     }
+    let is_edge = |l: &String| l.starts_with("▔▔▔");
+    let edge = above[..end].iter().rposition(is_edge).map(|i| i + 1);
+    let dashes = || above[..end].iter().position(|l| is_dashes(l));
+    let from = edge.or_else(dashes);
+    if !is_whole && arrow.is_none() {
+        // Only the lower dashed line can be missing, or more: the screen does
+        // not tell. The rows are the plan's when its upper end is in sight.
+        let is_text = |l: &String| !l.trim().is_empty();
+        let is_upper = |i: usize| edge.is_some() || above[i + 1..end].iter().any(is_text);
+        from.filter(|i| is_upper(*i))?;
+    }
+    // The first row in sight of a plan that was scrolled.
+    let least = from.unwrap_or(0);
+    let scrolled = above[least..end]
+        .iter()
+        .position(|l| without_arrow(l, '↑').is_some())
+        .map(|i| least + i);
+    let mut plan = above[scrolled.unwrap_or(least)..=end].to_vec();
+    if let (Some(_), Some(row)) = (scrolled, plan.first_mut()) {
+        *row = without_arrow(row, '↑').unwrap_or("").to_string();
+    }
+    if let (Some(text), Some(row)) = (arrow, plan.last_mut()) {
+        *row = text.to_string();
+    }
+    if !is_whole {
+        plan.push("╌".repeat(10));
+    }
+    let is_cut = from.is_none() || scrolled.is_some() || !is_whole;
+    Some((plan, is_cut))
 }
 
 /// The lines over the options as text, without tabs, rules and their margin.
 fn menu_text(lines: &[String]) -> String {
     let lines: Vec<&str> = lines
         .iter()
-        .map(|l| l.trim_end())
+        .map(|l| strip_bar(l).trim_end())
         .filter(|l| !is_line(l) && !is_tabs(l))
         .collect();
     let margin = lines
@@ -901,10 +1073,7 @@ mod tests {
     const RULE: &str = "────────────────────────────────────────────────────────────";
 
     fn pane(screen: &str) -> Pane {
-        Pane {
-            rows: 40,
-            ..Pane::of(&screen.replace("RULE", RULE))
-        }
+        Pane::sized(&screen.replace("RULE", RULE), 100, 40)
     }
 
     /// Each option as `key label` or `key label | description`.
@@ -1069,7 +1238,8 @@ RULE
     #[test]
     fn an_api_key_stays_in_the_terminal() {
         let m = menu("RULE\n Detected a custom API key in your environment\n ANTHROPIC_API_KEY: sk-ant-...secret\n Do you want to use this API key?\n   1. Yes\n ❯ 2. No (recommended)\n Enter to confirm · Esc to cancel\n");
-        assert!(!m.json().to_string().contains("secret"));
+        let json = m.json(&Card::default(), &m.options);
+        assert!(!json.to_string().contains("secret"));
         assert_eq!(m.options[1].key, "2");
     }
 
@@ -1131,6 +1301,42 @@ RULE
         assert_eq!(id("  Signing in (4s)\n  * one\n    two"), first);
         assert_eq!(id("  Signing in (4s)\n  * one\n    two\n  abc"), first);
         assert_ne!(id("  Signing out (3s)\n  * one\n    two"), first);
+    }
+
+    #[test]
+    fn borders_are_not_text() {
+        let m = Pane::sized(include_str!("fixtures/rm.screen.txt"), 80, 40)
+            .menu()
+            .unwrap();
+        assert!(m.lines.iter().any(|l| l.contains('│')));
+        assert!(!m.text.contains('│'), "{}", m.text);
+        assert!(m.text.contains("\nopen(p,\"w\").write(t)\n"), "{}", m.text);
+        assert!(!m.hidden);
+        assert_eq!(strip_bar("a │ b"), "a │ b");
+        assert_eq!(strip_bar(" │   b"), "  b");
+    }
+
+    #[test]
+    fn the_time_left() {
+        let left = |time: &str| {
+            seconds_left(&format!(
+                "⚠ Claude Code will automatically block this request in {time} to avoid"
+            ))
+        };
+        for (time, secs) in [
+            ("1:02,", 62),
+            ("10:00.", 600),
+            ("1:00:00", 3600),
+            ("59s", 59),
+            ("1m 2s,", 62),
+            ("1m", 60),
+        ] {
+            assert_eq!(left(time), Some(secs), "{time}");
+        }
+        for time in ["", "soon", "5", "1:", "1:2:3:4", "9999999999s"] {
+            assert_eq!(left(time), None, "{time}");
+        }
+        assert_eq!(seconds_left("sleep 1:02"), None);
     }
 
     /// Claude Code's screen after a prompt, `turn` being what it drew.
@@ -1369,8 +1575,8 @@ RULE
 
     #[test]
     fn a_pane_is_parsed() {
-        let p = Pane::parse("2\nold\n\u{1b}[31mred\u{1b}[0m\nlast\n").unwrap();
-        assert_eq!(p.rows, 2);
+        let p = Pane::parse("80 2\nold\n\u{1b}[31mred\u{1b}[0m\nlast\n").unwrap();
+        assert_eq!((p.cols, p.rows), (80, 2));
         assert_eq!(p.ansi, ["old", "\u{1b}[31mred\u{1b}[0m", "last"]);
         assert_eq!(p.plain, ["old", "red", "last"]);
         assert_eq!(p.screen(&p.plain, 0), ["red", "last"]);

@@ -271,6 +271,7 @@ fn main() -> anyhow::Result<()> {
     let for_agent = [
         "agent-env",
         "pi-open",
+        "ask-hook",
         "claude-new",
         "claude-open",
         "codex-open",
@@ -334,6 +335,11 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(i32::from(!session::forget_prompt(&id)));
             }
             "pi-open" => return pi_open_cli(),
+            // Claude Code's PermissionRequest hook (session::claude_settings).
+            "ask-hook" => {
+                web::ask::hook_cli();
+                return Ok(());
+            }
             "claude-new" => return claude_new_cli(),
             "claude-open" => return claude_open_cli(),
             "codex-open" => return codex_open_cli(),

@@ -54,7 +54,7 @@ const gone = l => l.waitFor({ state: 'detached' });
 const button = (name, root = page) => root.getByRole('button', { name, exact: true });
 const box = () => page.locator('.dock textarea');
 const newBox = () => page.locator('.new-in textarea');
-const send = () => page.locator('.dock .cbox-send').click();
+const send = () => page.locator('.dock .cbox-send:not(.stop)').click(); // Stop stands there while the agent works
 const mine = text => page.locator('.thread .msg.user', { hasText: text });
 const answer = text => page.locator('.thread .msg.agent', { hasText: `You said: ${text}` });
 const go = hash => page.evaluate(h => { location.hash = h; }, hash);
@@ -403,6 +403,74 @@ try {
     await page.goBack();
     await button('Approve', bar).click();
     await show(answer('Approved: go ahead with the plan.'));
+  });
+
+  // What the agent asks: the screens and inputs are those of a real Claude Code.
+  const asks = page.locator('.dock .bar.ask');
+  const title = text => show(asks.locator('.ask-title', { hasText: text }));
+  const option = label => asks.locator('.ask-options button', { hasText: new RegExp(`${label}`) });
+  const say = async text => { await box().fill(text); await send(); };
+  const answers = () => readFileSync(`${HOME}/fake-answers`, 'utf8').trim().split('\n');
+  const command = JSON.parse(readFileSync(new URL('../../tui/src/web/fixtures/rm.hook.json', import.meta.url), 'utf8')).tool_input.command;
+
+  await step('a permission card', async () => {
+    await openChat('Alpha task');
+    await say('ask run');
+    await title('Run this command?');
+    assert.equal(await asks.locator('.ask-body').textContent(), command);
+    assert.equal(await asks.locator('.ask-reason').count(), 2);
+    assert.doesNotMatch(await asks.innerText(), /│/);
+    const timer = asks.locator('.ask-left');
+    await timer.filter({ hasText: /Blocked automatically in 0:\d\d/ }).waitFor({ timeout: 5000 });
+    const before = await timer.innerText();
+    await until('the time goes on', async () => await timer.innerText() !== before, 2500);
+    const { width, height } = page.viewportSize();
+    const inWindow = b => b.x >= 0 && b.y >= 0 && b.x + b.width <= width && b.y + b.height <= height;
+    assert.ok(inWindow(await timer.boundingBox()), 'the timer is in the window');
+    const [card, reason, body] = await Promise.all(['.ask-card', '.ask-reason', '.ask-body'].map(s => asks.locator(s).first().boundingBox()));
+    assert.ok(reason.y >= card.y && reason.y + reason.height <= card.y + card.height, 'the first warning is in sight without scrolling');
+    assert.ok(reason.y < body.y, 'the warnings are over the command');
+    assert.equal(await asks.locator('.ask-card .ask-left').count(), 0, 'the timer does not scroll with the card');
+    for (const label of ['Yes', 'No']) {
+      const b = await option(label).boundingBox();
+      assert.ok(inWindow(b), `${label} is in the window`);
+      assert.ok(b.height >= (phone ? 44 : 38), `${label} is ${b.height} px high`);
+    }
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'nothing to scroll sideways');
+    await shot('a permission card open');
+    await option('No').click();
+    await gone(asks);
+    assert.equal(answers().at(-1), '2');
+  });
+
+  await step('a card without the hook', async () => {
+    await say('ask bare');
+    await title('Run this command?');
+    assert.equal(await asks.locator('.ask-body').textContent(), command); // the pane is 80 columns wide
+    assert.doesNotMatch(await asks.innerText(), /│/);
+    await option('Yes').click();
+    await gone(asks);
+    assert.equal(answers().at(-1), '1');
+  });
+
+  await step('a form with two questions', async () => {
+    await say('ask form');
+    await title('Which colour?');
+    await show(option('Red').getByText('A warm, bold red.'));
+    assert.equal(await button('Back', asks).count(), 0);
+    await option('Blue').click();
+    await title('Which toppings?');
+    await shot('a form open');
+    await button('Back', asks).click();
+    await title('Which colour?');
+    await asks.getByLabel('Your own answer').fill('Dark green');
+    await button('Answer', asks).click();
+    await title('Which toppings?');
+    await option('Ham').click();
+    await show(asks.locator('.ask-options button[aria-checked=true]', { hasText: 'Ham' }));
+    await button('Next', asks).click();
+    await gone(asks);
+    assert.deepEqual(answers().slice(-6), ['2', 'Left', '3', 'Dark green', '2', 'Enter']);
   });
 
   await step('a view that does not load has a way out', async () => {

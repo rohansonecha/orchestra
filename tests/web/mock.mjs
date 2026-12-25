@@ -95,6 +95,9 @@ function task(id, title, phaseKey, over = {}, workers = []) {
   return t;
 }
 
+// 12 lines, one of them 200 characters long.
+const COMMAND = ['set -euo pipefail', 'cd /root/orchestra/tui', 'OUT=target/debug', 'git status --short', 'df -h /',
+  'echo '.padEnd(200, 'long-word '), 'for d in incremental deps build; do', '  du -sh "$OUT/$d"', 'done', 'rm -rf $OUT/*.o', 'cargo build', 'ls -la $OUT'].join('\n');
 const LONG = Array.from({ length: 60 }, (_, i) =>
   `[2026-12-24 09:${String(i).padStart(2, '0')}:12] worker ${i % 4}: retry ${i} of request /v1/orders?page=${i}`).join('\n');
 
@@ -217,9 +220,14 @@ fill('o-t-login', [
   say('assistant', 'The cookie is set with `SameSite=Strict`, and Safari drops it after the redirect from the sign-in provider.\n\nThe plan is ready:\n\n- ~/.orchestra/tasks/t-login/plan.md\n- ~/.orchestra/tasks/t-login/impl-plan.md\n\nTell me if I may go on.', 4),
 ]);
 fill('o-t-gui-panels', [say('user', 'build the panels', 40), tools(), say('assistant', 'I need a permission to go on.', 1)], {
-  prompt: { text: 'Bash command\n\n  rm -rf tui/target/debug/incremental\n  Remove the old build files\n\nDo you want to proceed?', options: [
+  prompt: { id: 'p1', text: 'Bash command\nRemove the old build files\n\nDo you want to proceed?', options: [
     { key: '1', label: 'Yes' }, { key: '2', label: "Yes, and don't ask again for rm commands in this folder" },
-    { key: '3', label: 'No, and tell Claude what to do differently (esc)' }] },
+    { key: '3', label: 'No, and tell Claude what to do differently (esc)' }],
+  card: { title: 'Run this command?', note: 'Remove the old build files', agent: 'general-purpose', kind: 'command',
+    path: '/root/orchestra/tui/clean.sh', body: COMMAND,
+    reasons: ['Dangerous rm operation on possibly-empty variable path: $OUT/*.o in `rm -rf $OUT/*.o` (rewrite it as "${OUT:?}"/*.o or use a literal path)',
+      "A variable in this command can't be checked before it runs"],
+    left: 60, back: true, cut: true } },
 });
 fill('o-t-cash', [say('user', 'transfers to my 401k should not count as spending', 200), tools(),
   say('assistant', 'PR #41 is ready to merge. See ~/.orchestra/tasks/t-cash/review.md', 22)]);

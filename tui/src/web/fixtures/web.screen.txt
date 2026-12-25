@@ -1,0 +1,32 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   /tmp/claude-0/s/899664077297/scratchpad/probe/work
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+
+❯ Use the WebFetch tool on https://example.com and tell me its title.
+
+● I don't have a WebFetch tool in this session, so I'll use the web-fetch agent
+  to read the page.
+
+  Fetch(https://example.com)
+  ⎿  Fetching…
+
+────────────────────────────────────────────────────────────────────────────────
+ Fetch · from the web-fetch agent            ctrl+x r to report unwanted prompt
+ Claude wants to fetch content from example.com
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ url: https://example.com/
+ │ prompt: What is the exact text inside the <title> element of the HTML? Also,
+ │ what is the visible main heading (h1) text, if any? Reply with just the
+ │ title text and the visible main heading if it differs.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to allow Claude to fetch this content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for example.com
+   3. No, and tell Claude what to do differently
+
+ enter to confirm · esc to cancel

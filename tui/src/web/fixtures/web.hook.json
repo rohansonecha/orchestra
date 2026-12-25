@@ -1,0 +1,1 @@
+{"tool_name": "WebFetch", "tool_input": {"url": "https://example.com", "prompt": "What is the exact text inside the <title> element of the HTML? Also, what is the visible main heading (h1) text, if any? Reply with just the title text and the visible main heading if it differs."}, "agent_type": "web-fetch"}

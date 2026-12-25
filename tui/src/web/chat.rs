@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 
+use super::ask::Card;
 use super::pane::{self, Pane, Writing};
 use super::transcript::Transcript;
-use super::{state, tools, Req, Resp};
+use super::{ask, state, tools, Req, Resp};
 use crate::app::PaneState;
 use crate::commands::{self, Keys};
 use crate::db::Db;
@@ -265,10 +266,18 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     if let (Some(p), Backend::Pi | Backend::Codex) = (&pane, sess.backend) {
         queued.extend(p.queued());
     }
-    let asks = pane
-        .as_ref()
-        .filter(|_| status == "waiting")
-        .map(Pane::asks);
+    let prompt = pane.as_ref().filter(|_| status == "waiting").map(|p| {
+        let menu = p.asks();
+        if menu.options.is_empty() {
+            return menu.json(&Card::default(), &[]);
+        }
+        let asks = match sess.backend {
+            Backend::Claude => ask::recent(&sess.id),
+            _ => Vec::new(),
+        };
+        let (card, choices) = ask::card(&menu, p.cols, &asks);
+        menu.json(&card, &choices)
+    });
     let (mut chat, task) = in_state(&state::value(), sess, status);
     chat["error"] = json!(error);
     let head = json!({
@@ -276,7 +285,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
         "task": task,
         "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.writing)),
         "activity": thread.activity.as_ref().filter(|_| working),
-        "prompt": asks.map(|m| m.json()),
+        "prompt": prompt,
         "queued": queued,
         "outbox": Db::open_default().map_or_else(|_| vec![], |db| serve::outbox_json(&db, &sess.id)),
     });

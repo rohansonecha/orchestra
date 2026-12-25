@@ -1,0 +1,45 @@
+  t="""a line that is quite long so that the terminal has to wrap it somewhere
+  in the middle of a word or so, yes
+    - indented
+  """
+  open(p,"w").write(t)
+  PY
+  cat a.txt | sed -n '1p;25,60p'; git status --short; ls $SP; df -h / | tail
+  -1; rm -rf $SP/tests-copy $SP/*.sh $SP/*.out $SP/main-build.log
+
+● Writing probe file, inspecting a.txt, git status, listing and clean probe dir
+  ⎿  $ SP=/tmp/claude-0/s/899664077297/scratchpad/probe/empty
+     python3 - <<'PY'
+     p="/tmp/claude-0/s/899664077297/scratchpad/probe/empty/out.md"
+     t="""a line that is quite long so that the terminal has to wrap it
+     somewhere in the middle of a word or so, yes
+     - indented…
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Write probe file, inspect a.txt, git status, list and clean probe dir
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ SP=/tmp/claude-0/s/899664077297/scratchpad/probe/empty
+ │ python3 - <<'PY'
+ │ p="/tmp/claude-0/s/899664077297/scratchpad/probe/empty/out.md"
+ │ t="""a line that is quite long so that the terminal has to wrap it somewhere
+ │  in the middle of a word or so, yes
+ │   - indented
+ │ """
+ │ open(p,"w").write(t)
+ │ PY
+ │ cat a.txt | sed -n '1p;25,60p'; git status --short; ls $SP; df -h / | tail
+ │  -1; rm -rf $SP/tests-copy $SP/*.sh $SP/*.out $SP/main-build.log
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ │ Dangerous rm operation on possibly-empty variable path: $SP/*.sh in `rm -rf
+ │ $SP/tests-copy $SP/*.sh $SP/*.out $SP/main-build.log` (rewrite it as
+ │ "${SP:?}"/*.sh or use a literal path)
+ │ A variable in this command can't be checked before it runs
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
