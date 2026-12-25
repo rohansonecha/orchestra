@@ -49,7 +49,7 @@ fn ended_before(session_id: &str) -> Saved {
 
 /// `end` for a box whose session may be gone. `apply` as in `save_box`.
 pub fn end_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
-    // The board and `orchestra watch` may both end the boxes of a Done task.
+    // `cleanup_done` and `end_done_boxes` run on two threads of the watcher.
     let _lock = crate::lead::lock(&format!("remote-end-{}", row.session_id))?;
     let live = db.remote_of(&row.session_id)?;
     if live.is_none_or(|r| r.external_id != row.external_id) {

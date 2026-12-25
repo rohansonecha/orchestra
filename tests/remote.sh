@@ -385,9 +385,7 @@ assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/
     sql "update remote_boxes set created_at = created_at - 1000" # made before the move
     ok "Done ends every box, with no board open" until_true 40 sh -c "[ \"\$('$BIN' remote list)\" = 'No session has a Sailbox.' ]"
     check "at Sail too" "$(box sb_1) $(box sb_6)" "terminated terminated"
-    check "the commit and the file are here" "$(cat "$WT/c.txt") $(cat "$WT/late.txt")" "committed late"
-    tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
-    ok "the board removes the worktree" until_true 40 test ! -e "$WT"
+    ok "and the worktree goes" until_true 40 test ! -e "$WT"
     local branch; branch="$(field branch)"
     check "the branch has the commit" "$(git -C "$REPO" show "$branch:c.txt" 2>&1)" committed
     check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
@@ -494,7 +492,6 @@ test_heads() {
     ok "it has them too" answers "exit 0: B\nA2\nfeat-a\n0" 30
     "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
     sql "update phase_transitions set created_at = created_at - 130"
-    tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
     ok "Done removes the worktree" until_true 60 test ! -e "$WT"
     check "and leaves the branches" "$(git -C "$REPO" log -1 --format=%s feat-a) $(git -C "$REPO" log -1 --format=%s feat-b)" "A2 B"
 }

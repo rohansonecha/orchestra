@@ -897,8 +897,8 @@ mod tests {
         assert!(before[1].contains("README") && before[1].contains("new"));
         assert_eq!(current_branch(&wt), None);
         assert!(!is_clean(&wt));
-        assert!(commit_wip(&wt, "abcd1234").is_err());
-        assert!(save_detached(&wt, "saved").is_err());
+        assert!(commit_wip(&wt, "abcd1234", false).is_err());
+        assert!(save_detached(&wt, "saved", false).is_err());
         assert_eq!(main(), before);
     }
 
