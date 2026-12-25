@@ -1,9 +1,10 @@
 #!/bin/bash
 # tests/watch_reexec.sh — `orchestra watch` restarts itself when its binary is
 # replaced, also on a machine that has made Sailboxes, where it looks after
-# them on every pass.
+# them on every pass. And `orchestra upgrade` waits for the watcher's work on
+# a Sailbox before it restarts it.
 # Runs on private tmux servers and temp HOMEs (tests/lib/tmux-isolation.sh).
-# Takes about 20 seconds.
+# Takes about 30 seconds.
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$DIR/../tui/target/debug/orchestra}"
@@ -52,5 +53,33 @@ sleep 6
 for c in local boxes; do
     check "$c: once, as one watcher" [ "$(watchers "$c") $(grep -c re-exec "$HOME/$c/.orchestra/logs/watch.log")" = "1 1" ]
 done
+
+echo "--- orchestra upgrade waits for work on a Sailbox ---"
+U="$HOME/upgrade"; mkdir -p "$U/.orchestra" "$U/bin" "$U/.cargo" "$U/orchestra/tui"
+echo 0123456789abcdef0123456789abcdef > "$U/.orchestra/install-id"
+echo "SAIL_API_KEY=sk-test" > "$U/.orchestra/env"
+# Nothing to pull and nothing to build.
+printf '#!/bin/bash\nexit 0\n' | tee "$U/bin/git" > "$U/bin/cargo"; chmod +x "$U/bin/"*
+touch "$U/.cargo/env"
+python3 -c "
+import socket, time
+s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(50)
+print(s.getsockname()[1], flush=True)
+time.sleep(600)" > "$HOME/port" &
+SILENT=$!
+within 10 test -s "$HOME/port"
+cp "$BIN" "$U/orchestra-bin"
+tmux new-session -d -s orchestra-watch "HOME='$U' ORCHESTRA_SAIL_API='http://127.0.0.1:$(cat "$HOME/port")' exec '$U/orchestra-bin' watch"
+works() { [ -e "$U/.orchestra/locks/upkeep.lock" ] && ! flock -n "$U/.orchestra/locks/upkeep.lock" true; }
+check "the watcher works on a Sailbox" within 20 works
+HOME="$U" PATH="$U/bin:$PATH" "$U/orchestra-bin" upgrade > "$HOME/upgraded" 2>&1 &
+UPGRADE=$!
+check "the upgrade says that it waits" within 10 grep -q "to finish work on a Sailbox" "$HOME/upgraded"
+sleep 3
+check "and leaves the watcher alone" logged upgrade "started (pid" 1
+kill "$SILENT"
+check "it ends once that work has" wait "$UPGRADE"
+check "and says so" grep -q "Restarted orchestra-watch" "$HOME/upgraded"
+check "the watcher was restarted" within 15 logged upgrade "started (pid" 2
 
 echo "watch_reexec: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
