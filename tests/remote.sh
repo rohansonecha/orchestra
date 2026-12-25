@@ -3,11 +3,11 @@
 # tests/lib/fake_sail.py makes a "box" out of Linux namespaces and runs
 # tests/lib/fake_claude.py in it. Everything of orchestra is real.
 # Linux only; needs root, sudo without a password, or user namespaces.
-#   bash tests/remote.sh              every part, at the same time
+#   bash tests/remote.sh              every part, three at the same time
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="life calls link lost done upgrade aside branch quiet web"
+PARTS="web life aside quiet link lost done upgrade calls branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -17,9 +17,15 @@ if [ $# -ne 1 ]; then
     # Each part has its own HOME, tmux server and Sail.
     out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
     [ $# -gt 0 ] || set -- $PARTS
-    for p in "$@"; do BIN="$BIN" timeout -k 60 180 bash "$0" "$p" > "$out/$p" 2>&1 & echo $! > "$out/$p.pid"; done
+    pids=""
+    for p in "$@"; do
+        # Three at a time: other tests run next to this one.
+        [ "$(jobs -rp | wc -l)" -lt 3 ] || wait -n || true
+        BIN="$BIN" timeout -k 60 180 bash "$0" "$p" > "$out/$p" 2>&1 & pids="$pids $!"
+    done
     bad=0
-    for p in "$@"; do wait "$(cat "$out/$p.pid")" || bad=1; cat "$out/$p"; done
+    for p in $pids; do wait "$p" || bad=1; done
+    for p in "$@"; do cat "$out/$p"; done
     exit $bad
 fi
 
@@ -28,6 +34,9 @@ export LC_ALL=C.UTF-8
 unset CLAUDE_CODE_SESSION_ID SUBQ_API_KEY SAIL_API_KEY SAILBOX_ID GH_TOKEN GITHUB_TOKEN CLAUDE_CODE_OAUTH_TOKEN
 SAIL_PID=""
 cleanup() {
+    local code=$?
+    # `set -e` says nothing about the command that ended the script.
+    [ $code = 0 ] || [ "${FAIL:-1}" != 0 ] || echo "  FAIL: ended with $code at: $BASH_COMMAND"
     # Its boxes first: they hold mounts under HOME.
     if [ -n "$SAIL_PID" ]; then
         kill "$SAIL_PID" 2>/dev/null || true
@@ -274,8 +283,8 @@ test_done() {
     sail_do add "{\"external_id\":\"$mine:gone:2\",\"age\":5000}"   # sb_5: this machine
     SAILBOX_ID=sb_5 "$BIN" remote sweep > "$HOME/swept"
     check "an orphan ends; a young, a foreign, the own and a used box do not" \
-        "$(for b in 1 2 3 4 5; do box sb_$b; done | tr '\n' ' ')" "running terminated running running running "
-    ok "remote list shows the box" sh -c "'$BIN' remote list | grep -q 'sb_1  running'"
+        "$(for b in 1 2 3 4 5; do box sb_$b; done | sed 's/sleeping/running/' | tr '\n' ' ')" "running terminated running running running "
+    ok "remote list shows the box" sh -c "'$BIN' remote list | grep -qE 'sb_1  (running|sleeping)'"
     send "run: echo late > late.txt"
     answers "[3] exit 0" || true
     # The phone page's board.

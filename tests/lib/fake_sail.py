@@ -95,9 +95,10 @@ class Box:
             children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
             pid = int(children.stdout.split()[0])
         self.pid = pid
-        self.ns = subprocess.run([*SUDO, "readlink", f"/proc/{pid}/ns/pid"], capture_output=True, text=True).stdout.strip()
+        ns = subprocess.run([*SUDO, "readlink", f"/proc/{pid}/ns/pid"], capture_output=True, text=True)
+        self.ns = ns.stdout.strip()
         if not self.ns:
-            raise RuntimeError("the box has no process namespace")
+            raise RuntimeError(f"no process namespace of {pid}: {ns.returncode} {ns.stderr}, the holder is {self.holder.pid}")
 
     def processes(self):
         if SUDO:
