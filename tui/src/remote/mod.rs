@@ -220,7 +220,8 @@ pub fn briefs(db: &Db, sess: &Session) -> Vec<(String, PathBuf)> {
 }
 
 /// Those of `candidates` that are documents in `dir`, that of the task `parent`.
-fn briefs_in(dir: &Path, parent: &str, candidates: &[PathBuf]) -> Vec<(String, PathBuf)> {
+/// Those of `candidates` that are documents in `dir`, the task `parent`'s.
+pub fn briefs_in(dir: &Path, parent: &str, candidates: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut out: Vec<_> = candidates
         .iter()
         .filter_map(|c| document_in(dir, c))
@@ -711,11 +712,35 @@ pub fn moved_out(db: &Db, sess: &Session, snap: &work::Snap) {
     }
 }
 
-/// Forget what both sides had: the session gets another task and folder.
-pub fn forget_sync(session_id: &str) {
-    for name in ["docs.json", "started", "push-refused"] {
-        let _ = std::fs::remove_file(dir(session_id).join(name));
+/// Forget what both sides had: the session gets another task and folder. Not
+/// for `briefs`, which it keeps: its agent may write one until its host is
+/// stopped, and that version is known as the newer one by what both had.
+pub fn forget_sync(session_id: &str, briefs: &[(String, PathBuf)]) {
+    let dir = dir(session_id);
+    let docs = dir.join("docs.json");
+    let had = std::fs::read(&docs)
+        .ok()
+        .and_then(|t| serde_json::from_slice(&t).ok())
+        .unwrap_or_default();
+    let kept = as_briefs(&had, briefs);
+    let written = !kept.is_empty()
+        && serde_json::to_vec(&kept).is_ok_and(|t| host::write_whole(&docs, &t).is_ok());
+    if !written {
+        let _ = std::fs::remove_file(docs);
     }
+    for name in ["started", "push-refused"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+/// The hashes in `had`, of documents of its own task, that go on under the
+/// keys of `briefs`.
+fn as_briefs(had: &BTreeMap<String, u64>, briefs: &[(String, PathBuf)]) -> BTreeMap<String, u64> {
+    let kept = briefs.iter().filter_map(|(key, path)| {
+        let name = path.file_name()?.to_str()?;
+        Some((key.clone(), *had.get(name)?))
+    });
+    kept.collect()
 }
 
 /// Whether new work came from the box since it refused ours: it may have
@@ -1050,6 +1075,19 @@ mod tests {
             briefs_in(&dir, "t", &all),
             [("brief/t/a.md".to_string(), dir.join("a.md"))]
         );
+    }
+
+    #[test]
+    fn only_a_brief_keeps_its_hash() {
+        let brief = ("brief/p/a.md".to_string(), PathBuf::from("/t/p/a.md"));
+        let hashes = |all: &[(&str, u64)]| -> BTreeMap<String, u64> {
+            all.iter().map(|(k, h)| (k.to_string(), *h)).collect()
+        };
+        let had = hashes(&[("a.md", 1), ("plan.md", 2), ("brief/x/a.md", 3)]);
+        let kept = as_briefs(&had, std::slice::from_ref(&brief));
+        assert_eq!(kept, hashes(&[("brief/p/a.md", 1)]));
+        assert!(as_briefs(&had, &[]).is_empty());
+        assert!(as_briefs(&hashes(&[("plan.md", 2)]), &[brief]).is_empty());
     }
 
     #[test]

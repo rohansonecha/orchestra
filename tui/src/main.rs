@@ -342,10 +342,11 @@ fn main() -> anyhow::Result<()> {
             "remote-link" => {
                 return remote::link::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
             }
-            "remote-snapshot" | "remote-apply" | "remote-status" => {
+            "remote-snapshot" | "remote-apply" | "remote-claim" | "remote-status" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 let done = match cmd.as_str() {
                     "remote-apply" => remote::host::apply_cli(&a),
+                    "remote-claim" => remote::host::claim_cli(&a),
                     "remote-snapshot" => remote::host::snapshot_cli(&a),
                     _ => remote::host::status_cli(),
                 };

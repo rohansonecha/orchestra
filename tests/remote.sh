@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="done reopened web life promote promote2 card unlinked aside heads pair ignored quiet link lost upgrade calls waking busy fetch undone tries cleaned unfilled branch" # the longest first
+PARTS="done reopened web life promote promote2 promote_pi card unlinked aside heads pair ignored quiet link lost upgrade calls waking busy fetch undone tries cleaned unfilled branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -73,7 +73,11 @@ EOF
 echo "{\"claudeAiOauth\":{\"accessToken\":\"$CLAUDE_TOKEN\",\"refreshToken\":\"XYZZYrefresh\",\"expiresAt\":99999999999999}}" > "$HOME/.claude/.credentials.json"
 echo '{"theme":"dark","oauthAccount":{"emailAddress":"XYZZYmail"}}' > "$HOME/.claude.json"
 printf '#!/bin/bash\n[ "$1" = agents ] && echo "[]"; exit 0\n' > "$HOME/bin/claude"
-chmod +x "$HOME/bin/claude"
+cat > "$HOME/bin/pi" <<'EOF'
+#!/bin/bash
+case "$*" in *--list-models*) printf 'provider model\nsail zai-org/GLM-5.3\n' ;; *) echo 0.1.0 ;; esac
+EOF
+chmod +x "$HOME/bin/claude" "$HOME/bin/pi"
 export PATH="$HOME/bin:$PATH"
 export ORCHESTRA_TEST_SLEEP_SECS=3
 git config --global user.name Tester
@@ -128,6 +132,11 @@ print($1)"
 }
 sail_do() { curl -s -X POST -d "${2:-}" "$ORCHESTRA_SAIL_API/_test/$1" > /dev/null; }
 box() { sail "s['boxes']['$1']['${2:-status}']"; }
+in_box() { # in_box <path>: that file as the box of S has it
+    local there; there="$(box "$(last_box)" dir)/home/${1#"$HOME/"}"
+    cat "$there" 2>/dev/null || sudo -n cat "$there"
+}
+same_log() { cmp -s "$LOG" <(in_box "$LOG"); } # byte by byte
 is() { [ "$(box "$1")" = "$2" ]; }
 sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
 state() { sql "select state from remote_boxes where session_id='$ID' order by rowid desc limit 1"; }
@@ -915,6 +924,10 @@ worker() { # worker <brief> [options]: starts an implementer, and uses it
     "$BIN" task worker start --task "$T" --role implementer --brief "$O/tasks/$T/$1" --remote "${@:2}" > "$HOME/worker" 2>&1 || cat "$HOME/worker"
     use "$(sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' "$HOME/worker")"
 }
+pi_log() { # pi_log [seconds]: the transcript of a pi session, once it is here
+    until_true "${1:-1}" sh -c "ls '$O/pi-sessions/$ID/'*.jsonl > /dev/null 2>&1" || true
+    ls "$O/pi-sessions/$ID/"*.jsonl
+}
 tasks() { sql "select count(*) from tasks"; }
 sessions() { ls -d "$O"/sessions/*/ | wc -l; }
 short() { git -C "$1" status --short | paste -sd,; }
@@ -967,21 +980,32 @@ test_promote() {
     local id="$ID"
     check "a worker shares the card and the folder" "$T $WT" "$parent $pwt"
     answers "Your brief: $docs/part.md" 40 || true
-    send "run: echo c > c.txt; git add .; git commit -qm c; echo loose > loose.txt; echo kept > ignored; echo added >> $there/part.md; echo ready"
+    send "run: echo c > c.txt; git add .; git commit -qm c; echo loose > loose.txt; echo kept > ignored; echo line 0 > lines.txt; echo added >> $there/part.md; echo ready"
     answers "exit 0: ready" || true
+    # Its agent writes from when the box is woken to be moved, after the last
+    # save, until its host is stopped, a second later. HUP ends it between lines.
+    send "run: trap s=1 HUP; n=0; while [ -z \"\$s\" ]; do sleep 0.2; [ -e ~/woken ] || continue; n=\$((n+1)); echo line \$n >> lines.txt; echo line \$n >> $there/part.md; done"
+    ok "it is at work" until_true 20 says "run: trap"
+    sail_do waking/1
     "$BIN" task worker promote "$S" --task "$T" --title Part > "$HOME/promoted" 2>&1 && check "promote works" 0 0 || check "promote works" "$(cat "$HOME/promoted")" 0
     use "$S"
     check "it has a card under its task" "$(tasks) $(sql "select parent_id from tasks where id='$T'")" "2 $parent"
     check "the same session" "$ID" "$id"
     check "in its own worktree and branch" "$WT $(field branch)" "$REPO/.orchestra/worktrees/$S worktree-$S"
     check "with its commit" "$(top "$WT")" c
-    check "and its uncommitted file" "$(short "$WT")" "?? loose.txt"
+    check "and its uncommitted files" "$(short "$WT")" "?? lines.txt,?? loose.txt"
     ok "the agent is told" answers "You are now a sub-task with your own card" 40
-    ok "it goes on with its conversation" sh -c "tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -t '=$S:' | grep -q 'resumed after 2 messages'"
+    ok "it goes on with its conversation" sh -c "tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -t '=$S:' | grep -q 'resumed after 3 messages'"
     check "in the same box" "$(sql "select count(*) from remote_boxes where session_id='$ID'")" 1
-    send "run: pwd; cat loose.txt ignored; git branch --show-current; ls $there; tail -1 $there/part.md"
-    ok "which has moved, with all its files" answers "[4] exit 0: $WT\\nloose\\nkept\\nworktree-$S\\npart.md\\nadded" 30
-    check "what it added to its brief is here" "$(tail -1 "$docs/part.md")" added
+    sail_do waking/0
+    send "run: pwd; cat loose.txt ignored; git branch --show-current; ls $there; tail -qn 1 lines.txt $there/part.md"
+    local last; last="$(in_box "$WT/lines.txt" | tail -1)"
+    ok "which has moved, with all its files and the last line of its brief" answers "[5] exit 0: $WT\\nloose\\nkept\\nworktree-$S\\npart.md\\n$last\\n$last" 30
+    ok "its transcript here is the one in the box" until_true 20 same_log
+    ok "it wrote on after the last save" test "${last#line }" -gt 0
+    ok "what it wrote to its brief last is here" until_true 30 sh -c "tail -1 '$docs/part.md' | grep -qx '$last'"
+    ok "and all before it" grep -qx added "$docs/part.md"
+    ok "and in its worktree" until_true 30 sh -c "tail -1 '$WT/lines.txt' | grep -qx '$last'"
     local was; was="$(git -C "$pwt" rev-parse HEAD) $(short "$pwt")"
     send "run: echo d > d.txt; git add d.txt; git commit -qm d"
     ok "its next commit is on its branch" until_true 30 sh -c "git -C '$REPO' log -1 --format=%s 'worktree-$S' | grep -qx d"
@@ -994,6 +1018,28 @@ test_promote() {
     ok "and removes its worktree" until_true 30 test ! -e "$WT"
     check "its branch stays" "$(git -C "$REPO" show "worktree-$S:d.txt" 2>&1)" d
     check "the parent's box runs on" "$(box sb_1 | sed 's/sleeping/running/')" running
+}
+
+test_promote_pi() {
+    echo "--- a pi worker on a Sailbox becomes a sub-task ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    local parent="$T"
+    brief part.md
+    worker part.md --model pi:sail/zai-org/GLM-5.3
+    LOG="$(pi_log 40)"
+    ok "it answers" answers "Your brief: " 40
+    send "run: echo one > one.txt; echo written"
+    ok "and again" answers "[2] exit 0: written"
+    "$BIN" task worker promote "$S" --task "$T" > "$HOME/promoted" 2>&1 || cat "$HOME/promoted"
+    use "$S"
+    LOG="$(pi_log)"
+    check "it has a card" "$(tasks) $(sql "select parent_id from tasks where id='$T'")" "2 $parent"
+    send "run: pwd; cat one.txt"
+    ok "it goes on in its new folder" answers "[4] exit 0: $WT\\none" 40
+    ok "its transcript here is the one in the box" until_true 20 same_log
+    ok "every line of it is whole" python3 -c "import json; [json.loads(l) for l in open('$LOG')]"
+    check "it names the new folder" "$(head -1 "$LOG" | python3 -c "import json,sys; print(json.load(sys.stdin)['cwd'])")" "$WT"
 }
 
 test_promote2() {
@@ -1038,6 +1084,23 @@ test_promote2() {
     use "$two"
     check "which has a card" "$(tasks) $(sql "select parent_id from tasks where id='$T'")" "3 $parent"
     check "and its work" "$(cat "$WT/last.txt" 2>&1)" last
+    echo "--- its brief changes here during the promote ---"
+    T="$parent"
+    brief late.md
+    worker late.md
+    answers "Your brief: " 40 || true
+    local late="$O/tasks/$parent/late.md"
+    sail_do waking/3
+    "$BIN" task worker promote "$S" --task "$T" > "$HOME/promoted" 2>&1 & local job=$!
+    # The card is there once the last files of the box are: now it is stopped or moves.
+    ok "it gets a card" until_true 40 sh -c "[ \"\$(sqlite3 '$DB' 'select count(*) from tasks')\" = 4 ]"
+    echo "from here" >> "$late"
+    wait "$job" || cat "$HOME/promoted"
+    sail_do waking/0
+    use "$S"
+    send "run: tail -1 ~/.orchestra/tasks/$parent/late.md"
+    ok "the change is in its box" answers "exit 0: from here" 40
+    check "and still here" "$(tail -1 "$late")" "from here"
 }
 
 no_secrets() {

@@ -10,12 +10,15 @@ writes, keeps its conversation over `--resume`, and does what it is told:
   new              go on in another conversation, as /clear does
   <anything else>  answer "you said: …"
 
+Run as `pi` it stands in for pi: its transcript, its screen, no process record.
+
 The number of messages so far is on the screen and in every answer, so a test
 sees one that was lost or came twice.
 """
 
 import codecs
 import datetime
+import glob
 import json
 import os
 import re
@@ -28,6 +31,7 @@ import uuid
 
 HOME = os.environ["HOME"]
 RULE = "─" * 60
+PI = os.path.basename(sys.argv[0]) == "pi"
 PROJECT = f"{HOME}/.claude/projects/" + re.sub("[^A-Za-z0-9]", "-", os.getcwd())
 
 
@@ -37,6 +41,8 @@ def value(flag):
 
 class Claude:
     def __init__(self):
+        if PI:
+            return self.open_pi()
         new, old = value("--session-id"), value("--resume")
         self.sid = new or old or sys.exit("fake-claude: no session id")
         self.lines, self.count = [], 0
@@ -51,7 +57,28 @@ class Claude:
             self.lines.append(f"resumed after {self.count} messages")
         self.record()
 
+    def open_pi(self):
+        folder = value("--session-dir")
+        os.makedirs(folder, exist_ok=True)
+        self.sid, self.lines, self.count = None, [], 0
+        old = sorted(glob.glob(f"{folder}/*.jsonl")) if "--continue" in sys.argv else []
+        if old:
+            self.file = old[-1]
+            with open(self.file) as f:
+                head, *rest = map(json.loads, f)
+            if head["cwd"] != os.getcwd():
+                sys.exit("this conversation is of another folder")
+            self.count = sum(r["message"]["role"] == "user" for r in rest)
+            self.lines.append(f"resumed after {self.count} messages")
+            return
+        self.sid = str(uuid.uuid4())
+        self.file = f"{folder}/{self.sid}.jsonl"
+        with open(self.file, "w") as f:
+            f.write(json.dumps({"type": "session", "version": 3, "id": self.sid, "cwd": os.getcwd()}) + "\n")
+
     def path(self):
+        if PI:
+            return self.file
         return f"{PROJECT}/{self.sid}.jsonl"
 
     def record(self):
@@ -67,6 +94,9 @@ class Claude:
             "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z",
             "message": {"role": kind, "content": content},
         }
+        if PI:
+            row = {"type": "message", "id": row["uuid"], "timestamp": row["timestamp"], "message": row["message"]}
+            row["message"]["stopReason"] = "stop"
         with open(self.path(), "a") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
@@ -79,10 +109,14 @@ class Claude:
         sys.stdout.flush()
 
     def box(self, text=""):
+        if PI:
+            return self.draw(RULE, *text.split("\n"), RULE, "0.2%/1.0M (auto)")
         first, *rest = text.split("\n")
         self.draw(RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on")
 
     def busy(self):
+        if PI:
+            return self.draw("── ⠏ Working " + RULE[13:], "", RULE, "0.2%/1.0M (auto)")
         self.draw("✶ Doodling… (esc to interrupt)", RULE, "❯ ", RULE, "  ⏵⏵ auto mode on · esc to interrupt")
 
     def say(self, text):
@@ -147,6 +181,8 @@ def keys():
 
 
 def main():
+    if sys.argv[1:] == ["--version"]:
+        return print("0.1.0")
     if sys.argv[1:2] == ["agents"]:
         return print("[]")
     if "-p" in sys.argv:

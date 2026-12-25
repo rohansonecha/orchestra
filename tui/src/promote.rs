@@ -181,7 +181,7 @@ pub fn promote(
         task,
         uncommitted,
         folder,
-    } = match move_out(db, parent, role, &mut sess, &place, title) {
+    } = match move_out(db, parent, role, &mut sess, &place, title, brief.as_deref()) {
         Ok(moved) => moved,
         Err(e) => {
             let kept = save_whole(&mut old);
@@ -444,6 +444,7 @@ fn move_out(
     sess: &mut Session,
     place: &Place,
     title: Option<&str>,
+    brief: Option<&Path>,
 ) -> Result<Moved, String> {
     let old_dir = PathBuf::from(&sess.worktree_path);
     let work = (*place == Place::Boxed)
@@ -477,7 +478,7 @@ fn move_out(
         sess,
         folder.as_ref(),
         title,
-        work.as_ref(),
+        work.as_ref().map(|w| (w, brief)),
     );
     if let (Err(_), Some(f)) = (&task, &folder) {
         f.undo();
@@ -613,7 +614,7 @@ fn settle(
     sess: &mut Session,
     folder: Option<&Folder>,
     title: Option<&str>,
-    work: Option<&work::Snap>,
+    boxed: Option<(&work::Snap, Option<&Path>)>,
 ) -> Result<TaskRecord, String> {
     let target = Target {
         backend: sess.backend,
@@ -628,14 +629,16 @@ fn settle(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         sess.title = Some(t.to_string());
     }
-    if sess.remote {
-        remote::forget_sync(&sess.id);
+    if let Some((_, brief)) = boxed {
+        let brief: Vec<PathBuf> = brief.map(Path::to_path_buf).into_iter().collect();
+        let briefs = remote::briefs_in(&paths::task_dir(&parent.id), &parent.id, &brief);
+        remote::forget_sync(&sess.id, &briefs);
     }
     let phase = phase_of(db, parent, role);
     let task = db
         .promote_member(&sess.id, parent, &phase, Some(&target.label()))
         .map_err(|e| format!("task DB write failed: {e}"))?;
-    if let Some(w) = work {
+    if let Some((w, _)) = boxed {
         remote::moved_out(db, sess, w);
     }
     // `promote` notices a delete once it has resumed the session.

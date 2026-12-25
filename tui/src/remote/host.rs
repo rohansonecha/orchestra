@@ -180,6 +180,15 @@ pub fn status_cli() -> Result<(), String> {
 /// Where work from the main machine is kept in the box's repo.
 pub const IN: &str = "refs/orchestra/in";
 
+/// `orchestra remote-claim <dir> <cwd>`: make the pi conversations in `dir`
+/// belong to `cwd`.
+pub fn claim_cli(args: &[String]) -> Result<(), String> {
+    let [dir, cwd] = args else {
+        return Err("usage: orchestra remote-claim <dir> <cwd>".into());
+    };
+    crate::history::claim_pi_dir(Path::new(dir), cwd).map_err(|e| format!("{dir}: {e}"))
+}
+
 /// `orchestra remote-apply <dir> <bundle or -> <snap> <last head> <last tree>`:
 /// put work from the main machine in `dir`. A folder without a repo gets one.
 pub fn apply_cli(args: &[String]) -> Result<(), String> {
@@ -230,6 +239,7 @@ fn runs_in_box(command: Option<&str>) -> bool {
         "remote-host",
         "remote-snapshot",
         "remote-apply",
+        "remote-claim",
         "remote-status",
         "agent-env",
         "claude-new",
@@ -1318,7 +1328,13 @@ mod tests {
 
     #[test]
     fn only_calls_for_the_main_machine_are_forwarded() {
-        for c in ["ask-hook", "agent-env", "unstarted", "remote-status"] {
+        for c in [
+            "ask-hook",
+            "agent-env",
+            "unstarted",
+            "remote-claim",
+            "remote-status",
+        ] {
             assert!(runs_in_box(Some(c)), "{c}");
         }
         for c in [None, Some("task"), Some("project"), Some("spawn")] {

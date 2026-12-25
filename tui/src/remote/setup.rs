@@ -227,6 +227,7 @@ fn move_box(
         dir.to_string_lossy().into_owned()
     };
     let task = db.task_for_session(&sess.id).map(|(t, _)| t.id);
+    let briefs: Vec<String> = brief_paths(db, sess);
     let script = move_script(&Move {
         old: &row.worktree,
         new: &sess.worktree_path,
@@ -236,13 +237,43 @@ fn move_box(
         tasks: &paths::tasks_dir().to_string_lossy(),
         former: &paths::state_dir().join("former-tasks").to_string_lossy(),
         own_task: &task.unwrap_or_default(),
+        briefs: &briefs,
     });
     run(sail, id, &script, 180)?;
     put_binary(sail, id)?;
+    if sess.backend == Backend::Pi {
+        claim_here(sess)?;
+        let claim = format!(
+            "{} remote-claim {} {}",
+            sq(&super::box_bin()),
+            sq(&sess.pi_session_dir().to_string_lossy()),
+            sq(&sess.worktree_path)
+        );
+        run(sail, id, &claim, 60)?;
+    }
     start_host(sail, id)?;
     db.remote_set_state(&row.external_id, super::RUNNING, "")
         .map_err(|e| format!("DB write failed: {e}"))?;
     set_place(db, sess, row)
+}
+
+/// Write the folder of `sess` into its pi conversation here, as `pi-open` does
+/// in the box. The link appends by offset: this copy must stay a beginning of
+/// the box's file, so both change while nothing is connected.
+fn claim_here(sess: &Session) -> Result<(), String> {
+    if sess.backend != Backend::Pi {
+        return Ok(());
+    }
+    history::claim_pi_dir(&sess.pi_session_dir(), &sess.worktree_path)
+        .map_err(|e| format!("cannot update the pi conversation: {e}"))
+}
+
+/// The briefs of its parent task that a box has.
+fn brief_paths(db: &Db, sess: &Session) -> Vec<String> {
+    let briefs = super::briefs(db, sess).into_iter();
+    briefs
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .collect()
 }
 
 /// What `move_script` moves: paths in the box.
@@ -257,11 +288,20 @@ struct Move<'a> {
     /// Where the documents of other tasks go.
     former: &'a str,
     own_task: &'a str,
+    /// Files in `tasks` that stay: the agent wrote them until its host was
+    /// stopped, so the box may have the only copy of the last lines.
+    briefs: &'a [String],
 }
 
 /// Deletes nothing, and goes on where an earlier run was cut short. The repo
 /// goes through `$old.moving`: the new folder can be inside the old one.
 const MOVE: &str = r#"
+has_brief() {
+  for f in "$1"/*; do
+    if [ -e "$f" ] && is_brief "$f"; then return 0; fi
+  done
+  return 1
+}
 if [ ! -e "$new/.git" ]; then
   [ -e "$old.moving/.git" ] || mv -T "$old" "$old.moving"
   mkdir -p "$(dirname "$new")"
@@ -282,7 +322,19 @@ mkdir -p "$former"
 for d in "$tasks"/*/; do
   [ -d "$d" ] || continue
   n="$(basename "$d")"
-  [ "$n" = "$own_task" ] || mv -T "$tasks/$n" "$former/$n.$(date +%s%N)"
+  [ "$n" != "$own_task" ] || continue
+  to="$former/$n.$(date +%s%N)"
+  if ! has_brief "$tasks/$n"; then
+    mv -T "$tasks/$n" "$to"
+    continue
+  fi
+  for f in "$tasks/$n"/* "$tasks/$n"/.[!.]* "$tasks/$n"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    if ! is_brief "$f"; then
+      mkdir -p "$to"
+      mv -T "$f" "$to/$(basename "$f")"
+    fi
+  done
 done
 "#;
 
@@ -301,7 +353,9 @@ fn move_script(m: &Move) -> String {
         .iter()
         .map(|(name, v)| format!("{name}={}\n", sq(v)))
         .collect();
-    set + MOVE
+    // As literal patterns; the empty one stands for no brief.
+    let briefs: String = m.briefs.iter().map(|b| format!("|{}", sq(b))).collect();
+    set + &format!("is_brief() {{ case \"$1\" in ''{briefs}) ;; *) return 1 ;; esac; }}\n") + MOVE
 }
 
 /// The box that `row` replaces: the last one an agent ran in, if it was lost.
@@ -341,6 +395,7 @@ fn make(
 ) -> Result<(), String> {
     let wt = Path::new(&sess.worktree_path);
     // First what can fail here, before a machine is started.
+    claim_here(sess)?;
     // Work of the lost box that is not in the worktree goes on, not what is.
     let aside = replaced.filter(|_| super::kept_aside(&sess.id));
     let keep = work::Keep {
@@ -858,6 +913,18 @@ fn stage_session(s: &Stage, sess: &Session) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Unpacks `tar`, but not over a transcript or one of `briefs`. All quoted.
+/// `tar` takes no `--no-overwrite-dir` with `--skip-old-files`; the names there
+/// are only files.
+fn restart_script(tar: &str, briefs: &[String]) -> String {
+    let names: String = briefs.iter().map(|b| format!(" {b}")).collect();
+    let but: String = briefs.iter().map(|b| format!(" --exclude={b}")).collect();
+    format!(
+        "tar -C / --skip-old-files -xf {tar} --wildcards '*.jsonl' --no-wildcards{names} 2>/dev/null || true\n\
+         tar -C / --no-overwrite-dir --exclude='*.jsonl' --no-wildcards{but} -xf {tar}; rm -f {tar}"
+    )
+}
+
 /// Give a box that has run already what changed for another start of its
 /// agent: another model, or another agent on the same conversation.
 pub fn prepare_restart(
@@ -872,12 +939,14 @@ pub fn prepare_restart(
     let tar = paths::state_dir().join("setup.tar");
     let tar = tar.to_string_lossy();
     put(sail, id, &files.0, &tar, 0o600)?;
-    // The box may have more of its conversation than has arrived here.
-    let script = format!(
-        "tar -C / --no-overwrite-dir --skip-old-files --wildcards -xf {t} '*.jsonl' 2>/dev/null || true\n\
-         tar -C / --no-overwrite-dir --exclude='*.jsonl' -xf {t}; rm -f {t}",
-        t = sq(&tar)
-    );
+    // The box may have more of its conversation than has arrived here, and a
+    // newer brief: its agent may write that until its host is stopped. The
+    // link knows which one is newer.
+    let briefs: Vec<String> = brief_paths(db, sess)
+        .iter()
+        .map(|p| sq(&format!(".{p}")))
+        .collect();
+    let script = restart_script(&sq(&tar), &briefs);
     run(sail, id, &script, 60)?;
     if policy != row.policy_id {
         // Another agent: other variables, which only a new host gets.
@@ -1408,10 +1477,13 @@ mod tests {
         for (dir, file) in [
             ("log-a", "x.jsonl"),
             ("tasks/p", "a.md"),
+            ("tasks/p", ".hidden"),
+            ("tasks/p", "it's.md"),
+            ("tasks/q", "c.md"),
             ("tasks/s", "b.md"),
         ] {
             std::fs::create_dir_all(tmp.join(dir)).unwrap();
-            std::fs::write(tmp.join(dir).join(file), "x").unwrap();
+            std::fs::write(tmp.join(dir).join(file), file).unwrap();
         }
         let head = work::git(&from, &["rev-parse", "HEAD"]).unwrap();
         let script = move_script(&Move {
@@ -1423,6 +1495,7 @@ mod tests {
             tasks: &at("tasks"),
             former: &at("former"),
             own_task: "s",
+            briefs: &[at("tasks/p/it's.md"), at("tasks/p/gone.md")],
         });
         for _ in 0..2 {
             let out = Command::new("sh")
@@ -1437,13 +1510,31 @@ mod tests {
         assert_eq!(git(&["status", "--short"]), "?? loose");
         assert!(to.join("ignored").exists() && !tmp.join(format!("{old}.moving")).exists());
         assert!(tmp.join("log-b/x.jsonl").exists() && !tmp.join("log-a").exists());
-        assert!(tmp.join("tasks/s/b.md").exists() && !tmp.join("tasks/p").exists());
-        let former: Vec<_> = std::fs::read_dir(tmp.join("former"))
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        assert_eq!(former.len(), 1);
-        assert!(former[0].join("a.md").exists());
+        // The brief stays; what else its task had, and other tasks, do not.
+        let names = |dir: &Path| {
+            let mut all: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(names(&tmp.join("tasks")), ["p", "s"]);
+        assert_eq!(names(&tmp.join("tasks/s")), ["b.md"]);
+        assert_eq!(names(&tmp.join("tasks/p")), ["it's.md"]);
+        let brief = std::fs::read_to_string(tmp.join("tasks/p/it's.md"));
+        assert_eq!(brief.unwrap(), "it's.md");
+        let former = names(&tmp.join("former"));
+        assert_eq!(former.len(), 2, "{former:?}");
+        assert!(former[0].starts_with("p.") && former[1].starts_with("q."));
+        let at = |i: usize| names(&tmp.join("former").join(&former[i]));
+        assert_eq!(
+            (at(0), at(1)),
+            (
+                vec![".hidden".into(), "a.md".into()],
+                vec!["c.md".to_string()]
+            )
+        );
     }
 
     #[test]
@@ -1477,10 +1568,36 @@ mod tests {
             tasks: &at("tasks"),
             former: &at("former"),
             own_task: "s",
+            briefs: &[at("tasks/p/it's.md"), at("tasks/p/gone.md")],
         });
         let done = Command::new("sh").args(["-e", "-c", &script]).status();
         assert!(done.unwrap().success() && tmp.path().join("b/loose").exists());
         assert!(tmp.path().join("a").is_symlink());
+    }
+
+    #[test]
+    fn a_restart_keeps_the_newer_files_of_the_box() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("box");
+        let s = Stage::new().unwrap();
+        let all = ["x.jsonl", "[b].md", "new.md", "other.md"];
+        for f in all {
+            s.text(&dir.join(f), "from here").unwrap();
+        }
+        std::fs::create_dir(&dir).unwrap();
+        for f in ["x.jsonl", "[b].md", "other.md"] {
+            std::fs::write(dir.join(f), "in the box").unwrap();
+        }
+        let tar = s.tar().unwrap();
+        let name = |f: &str| sq(&format!(".{}", dir.join(f).display()));
+        let script = restart_script(
+            &sq(&tar.0.to_string_lossy()),
+            &[name("[b].md"), name("new.md"), name("none.md")],
+        );
+        let done = Command::new("sh").args(["-e", "-c", &script]).status();
+        assert!(done.unwrap().success());
+        let got = all.map(|f| std::fs::read_to_string(dir.join(f)).unwrap());
+        assert_eq!(got, ["in the box", "in the box", "from here", "from here"]);
     }
 
     #[test]
