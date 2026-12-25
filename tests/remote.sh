@@ -345,6 +345,7 @@ test_lost() {
     sail_do age/sb_2/5000
     "$BIN" remote sweep > "$HOME/swept" 2>&1
     check "a box whose row ended is ended too" "$(box sb_2)" terminated
+    ok "and the access is taken back" grep -qxF "No token or egress policy of this machine is at Sail." "$HOME/swept"
     check "but not without its work: the session is still there" "$(git -C "$REPO" for-each-ref --format='%(refname)' "refs/orchestra/kept/${ID:0:8}/*/wip" | while read -r r; do git -C "$REPO" show "$r:loose.txt"; done)" loose
     no_secrets
 }
@@ -399,7 +400,8 @@ assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/
     check "the branch has the commit" "$(git -C "$REPO" show "$branch:c.txt" 2>&1)" committed
     check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
     check "and what the worker wrote last" "$(git -C "$REPO" show "$branch:last.txt" 2>&1)" last
-    check "remote list is empty" "$("$BIN" remote list)" "No session has a Sailbox."
+    # The access is taken back a moment after the last box.
+    ok "remote list is empty" until_true 30 sh -c "[ \"\$('$BIN' remote list)\" = 'No session has a Sailbox.' ]"
     until_true 30 sh -c "! curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q 'ORCHESTRA_${mine:0:8}'" || true
     check "the secrets are taken back, not those of another installation" "$(sail "s['secrets'], s['policies']")" "['ORCHESTRA_00000000_CLAUDE_TOKEN'] ['orchestra-00000000-0123456789ab']"
     echo "--- a message to the chat of that Done task ---"
@@ -819,16 +821,32 @@ test_waking() {
 asked() { grep '"type": "user"' "$LOG" | grep -c -- "$1"; }
 
 test_quiet() {
-    echo "--- Sail does not let the access go: it is not asked again and again ---"
+    echo "--- Sail does not let the access go: the tokens go first, the rest is tried again ---"
     start "begin"
     answers "[1] you said: begin" 40 || true
+    local id before; id="$(head -c 8 "$O/install-id")"
+    sail_do refuse/secret/6
     sail_do refuse/policy/1000
     ok "remote end ends the box" "$BIN" remote end "$S"
-    ok "taking the access back is tried" until_true 20 refused policy
-    sleep 2
-    local before; before="$(calls)"
+    ok "remote list names the token that is left" until_true 20 sh -c "'$BIN' remote list | grep -q 'ORCHESTRA_${id}_CLAUDE_TOKEN'"
+    ok "the tokens go although the policy does not" until_true 40 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | python3 -c \"
+import json, sys
+s = json.load(sys.stdin)
+assert s['secrets'] == [] and len(s['policies']) == 1\" 2>/dev/null"
+    # Sail forgets them a moment before the watcher has noted it.
+    ok "remote list says why the policy is left" until_true 10 sh -c "'$BIN' remote list > '$HOME/list'; ! grep -q _TOKEN '$HOME/list' && grep -q 'egress policies orchestra-$id-.*in use elsewhere' '$HOME/list'"
+    before="$(calls)"
     sleep 15
+    check "watch.log says it once" "$(grep -c 'still at Sail: egress policies' "$O/logs/watch.log")" 1
+    ok "it is not asked again and again" test "$(sail "sum(c.startswith('DELETE /egress-policies/') for c in s['calls'][$before:])")" -le 2
+    sail_do refuse/policy/0
+    ok "the policy goes once Sail lets it" until_true 90 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"policies\": \[\]'"
+    ok "remote list is empty" until_true 10 sh -c "[ \"\$('$BIN' remote list)\" = 'No session has a Sailbox.' ]"
+    ok "watch.log says that all is gone" until_true 10 grep -q "removed this machine's tokens and egress policies from Sail" "$O/logs/watch.log"
+    before="$(calls)"
+    sleep 12
     check "and then no call is made" "$(sail "s['calls'][$before:]")" "[]"
+    no_secrets
 }
 
 test_web() {

@@ -33,7 +33,7 @@ LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
 CALLS = []  # method and path of every request but the tests' own
 STOPPING = False
-REFUSE = {"create": 0, "file": 0, "policy": 0, "wake": 0}  # how many of the next ones fail
+REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "wake": 0}  # how many of the next ones fail
 
 
 def unshare_command():
@@ -258,10 +258,14 @@ class Handler(BaseHTTPRequestHandler):
                 if x.status not in ("running", "sleeping"):
                     return self.fail(404, "the Sailbox has ended")
                 return self.box(x, method, rest[0], q, data)
+            case ("GET", "user", "secrets"):
+                return self.answer(200, {"data": [{"name": n} for n in sorted(SECRETS)], "has_more": False})
             case ("PUT", "user", "secrets", name):
                 SECRETS[name] = body()["value"]
                 return self.answer(200)
             case ("DELETE", "user", "secrets", name):
+                if refused("secret"):
+                    return self.fail(409, "not now")
                 return self.answer(200) if SECRETS.pop(name, None) else self.fail(404, "no such secret")
             case ("GET", "egress-policies"):
                 found = [{"id": i, "name": p["name"]} for i, p in POLICIES.items() if q.get("name", p["name"]) == p["name"]]

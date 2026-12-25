@@ -22,6 +22,8 @@ const CLAUDE_SECRET: &str = "CLAUDE_TOKEN";
 const GITHUB_SECRET: &str = "GITHUB_TOKEN";
 const SAIL_SECRET: &str = "SAIL_KEY";
 const SECRETS: [&str; 3] = [CLAUDE_SECRET, GITHUB_SECRET, SAIL_SECRET];
+/// In Stored: egress policies of ours may be at Sail.
+const POLICIES: &str = "POLICIES";
 
 /// What tells this installation's secrets and policies from those of another
 /// one with the same Sail account.
@@ -931,6 +933,7 @@ fn access(sail: &Sail, sess: &Session) -> Result<String, String> {
         needed.push(GITHUB_SECRET);
     }
     let _lock = crate::lead::lock("remote-tokens")?;
+    let _ = std::fs::remove_file(failure_path());
     if needed.contains(&CLAUDE_SECRET) {
         renew_claude_login();
     }
@@ -948,6 +951,10 @@ fn access(sail: &Sail, sess: &Session) -> Result<String, String> {
         })?;
         stored.put(sail, name, &value)?;
     }
+    if !stored.0.contains_key(POLICIES) {
+        stored.0.insert(POLICIES.into(), String::new());
+        stored.save()?;
+    }
     let install = short_install_id()?;
     let document = policy_document(&install, sess.backend, github.as_ref());
     let hash = format!("{:016x}", stable_hash(&document.to_string()));
@@ -955,7 +962,8 @@ fn access(sail: &Sail, sess: &Session) -> Result<String, String> {
     sail.policy(&name, &document).map_err(said)
 }
 
-/// The tokens (`SECRETS`) stored at Sail, each as a hash.
+/// What of ours may be at Sail: each of `SECRETS` with a hash of its value
+/// (empty: not sure which value), and `POLICIES`.
 struct Stored(BTreeMap<String, String>);
 
 impl Stored {
@@ -973,9 +981,28 @@ impl Stored {
         if self.0.get(name) == Some(&hash) {
             return Ok(());
         }
+        // Noted first: a crash must not leave a token at Sail that nobody knows of.
+        self.0.insert(name.into(), String::new());
+        self.save()?;
         sail.set_secret(&secret_name(&short_install_id()?, name), value)
             .map_err(said)?;
         self.0.insert(name.into(), hash);
+        self.save()
+    }
+
+    /// Without entries there is no file, and no failure to tell of.
+    fn save(&self) -> Result<(), String> {
+        if self.0.is_empty() {
+            for path in [Self::path(), failure_path()] {
+                match std::fs::remove_file(&path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(format!("cannot remove {}: {e}", path.display()));
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         let text = serde_json::to_string(&self.0).unwrap_or_default();
         host::write_whole(&Self::path(), text.as_bytes())
             .map_err(|e| format!("cannot write tokens.json: {e}"))
@@ -1061,11 +1088,12 @@ fn renew_claude_login() {
 /// Give Sail the tokens that changed here since they were stored. Called by
 /// `orchestra watch` and before a box wakes.
 pub fn refresh_tokens(db: &Db) -> Result<(), String> {
+    // First: no token is sent again while our access is being withdrawn.
+    let _lock = crate::lead::lock("remote-tokens")?;
     let live = db.remote_live()?;
     if live.is_empty() {
         return Ok(());
     }
-    let _lock = crate::lead::lock("remote-tokens")?;
     let mut stored = Stored::load();
     if stored.0.contains_key(CLAUDE_SECRET) && live.iter().any(|r| r.state != super::SLEEPING) {
         renew_claude_login();
@@ -1080,36 +1108,117 @@ pub fn refresh_tokens(db: &Db) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether tokens of this machine are stored at Sail.
+/// Whether tokens or egress policies of this machine may be at Sail.
 pub fn has_access() -> bool {
     !Stored::load().0.is_empty()
 }
 
-/// After the last box ended: remove our policies and, when none is left, the
-/// tokens.
-pub fn withdraw_access(sail: &Sail) -> Result<(), String> {
+/// Remove our tokens and egress policies from Sail, unless a box lives (then
+/// false). An error says why some are left. The tokens go first: Sail deletes
+/// a personal secret at any time, but refuses to delete a policy while a box
+/// that uses it is ending, which takes about a second.
+pub fn withdraw_access(sail: &Sail, db: &Db) -> Result<bool, String> {
     let _lock = crate::lead::lock("remote-tokens")?;
-    if Stored::load().0.is_empty() {
-        return Ok(());
+    if !db.remote_live()?.is_empty() {
+        return Ok(false);
     }
     let install = short_install_id()?;
-    let ours = |all: Vec<(String, String)>| -> Vec<(String, String)> {
-        let prefix = policy_prefix(&install);
-        let mine = |(_, n): &(String, String)| n.starts_with(&prefix);
-        all.into_iter().filter(mine).collect()
-    };
-    for (id, _) in ours(sail.policies().map_err(said)?) {
-        // An error means a box that is just ending still uses it.
-        let _ = sail.delete_policy(&id);
+    let mut stored = Stored::load();
+    // After a failed delete nobody knows whether the token is there, so the
+    // next box must store it again.
+    for hash in stored.0.values_mut() {
+        hash.clear();
     }
-    if ours(sail.policies().map_err(said)?).is_empty() {
-        for name in SECRETS {
-            sail.delete_secret(&secret_name(&install, name))
-                .map_err(said)?;
+    stored.0.insert(POLICIES.into(), String::new());
+    stored.save()?;
+
+    let mut why: Vec<String> = Vec::new();
+    for name in SECRETS {
+        if let Err(e) = sail.delete_secret(&secret_name(&install, name)) {
+            why.push(said(e));
         }
-        let _ = std::fs::remove_file(Stored::path());
     }
-    Ok(())
+    match sail.secrets() {
+        Ok(there) => {
+            for name in SECRETS {
+                if there.contains(&secret_name(&install, name)) {
+                    stored.0.insert(name.into(), String::new());
+                } else {
+                    stored.0.remove(name);
+                }
+            }
+        }
+        Err(e) => why.push(said(e)),
+    }
+    let prefix = policy_prefix(&install);
+    let ours = || -> Result<Vec<String>, String> {
+        let all = sail.policies().map_err(said)?;
+        let mine = all.into_iter().filter(|(_, n)| n.starts_with(&prefix));
+        Ok(mine.map(|(id, _)| id).collect())
+    };
+    match ours() {
+        Ok(ids) => {
+            for id in ids {
+                if let Err(e) = sail.delete_policy(&id) {
+                    why.push(said(e));
+                }
+            }
+        }
+        Err(e) => why.push(e),
+    }
+    match ours() {
+        Ok(left) if left.is_empty() => {
+            stored.0.remove(POLICIES);
+        }
+        Ok(_) => {}
+        Err(e) => why.push(e),
+    }
+    stored.save()?;
+    if stored.0.is_empty() {
+        return Ok(true);
+    }
+    let mut once: Vec<String> = Vec::new();
+    for w in why {
+        if !once.contains(&w) {
+            once.push(w);
+        }
+    }
+    if once.is_empty() {
+        return Err("Sail still lists them".into());
+    }
+    Err(once.join("; "))
+}
+
+/// What of ours may be at Sail, by the names it has there.
+pub fn left_at_sail() -> Vec<String> {
+    let stored = Stored::load().0;
+    let install = short_install_id().unwrap_or_else(|_| "?".into());
+    let mut left: Vec<String> = SECRETS
+        .iter()
+        .filter(|name| stored.contains_key(**name))
+        .map(|name| secret_name(&install, name))
+        .collect();
+    if stored.contains_key(POLICIES) {
+        left.push(format!("egress policies {}*", policy_prefix(&install)));
+    }
+    left
+}
+
+fn failure_path() -> PathBuf {
+    paths::state_dir().join("remote/withdraw-failed.json")
+}
+
+/// Keep why `withdraw_access` failed, for `orchestra remote list`.
+pub fn note_failure(why: &str) {
+    let v = json!({"at": session::unix_now(), "why": why});
+    let _ = host::write_whole(&failure_path(), v.to_string().as_bytes());
+}
+
+/// When `withdraw_access` last failed (unix seconds), and why.
+pub fn last_failure() -> Option<(u64, String)> {
+    let text = std::fs::read_to_string(failure_path()).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    Some((v["at"].as_u64()?, v["why"].as_str()?.to_string()))
 }
 
 #[cfg(test)]

@@ -72,6 +72,8 @@ cp "$BIN" "$U/orchestra-bin"
 tmux new-session -d -s orchestra-watch "HOME='$U' ORCHESTRA_SAIL_API='http://127.0.0.1:$(cat "$HOME/port")' exec '$U/orchestra-bin' watch"
 works() { [ -e "$U/.orchestra/locks/upkeep.lock" ] && ! flock -n "$U/.orchestra/locks/upkeep.lock" true; }
 check "the watcher works on a Sailbox" within 20 works
+path_of_watch() { tr '\0' '\n' < "/proc/$(tmux list-panes -t =orchestra-watch: -F '#{pane_pid}')/environ" | grep '^PATH='; }
+BEFORE="$(path_of_watch)"
 HOME="$U" PATH="$U/bin:$PATH" "$U/orchestra-bin" upgrade > "$HOME/upgraded" 2>&1 &
 UPGRADE=$!
 check "the upgrade says that it waits" within 10 grep -q "to finish work on a Sailbox" "$HOME/upgraded"
@@ -81,5 +83,6 @@ kill "$SILENT"
 check "it ends once that work has" wait "$UPGRADE"
 check "and says so" grep -q "Restarted orchestra-watch" "$HOME/upgraded"
 check "the watcher was restarted" within 15 logged upgrade "started (pid" 2
+check "with the PATH it had, not that of the upgrade" [ "$(path_of_watch)" = "$BEFORE" ]
 
 echo "watch_reexec: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
