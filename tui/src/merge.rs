@@ -205,19 +205,17 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
     };
     let mut ids: Vec<String> = Vec::new();
     let mut open: Vec<String> = Vec::new();
-    // Tables below a heading belong to an issue or a note, unless the issues
-    // table itself stands there.
-    let is_heading = |l: &&str| l.trim().starts_with("### ");
-    let (top, below) = lines.split_at(lines.iter().position(is_heading).unwrap_or(lines.len()));
-    let mut groups = tables(top);
-    if groups.is_empty() {
-        groups = tables(below);
-        groups.retain(|g| {
-            g.iter().any(|t| {
-                t.header.is_empty() || t.header.iter().any(|h| h.eq_ignore_ascii_case("Status"))
-            })
-        });
+    // Tables without these columns are notes, such as a list of checks.
+    let is_issues = |t: &Table| {
+        let has = |name: &str| t.header.iter().any(|h| h.eq_ignore_ascii_case(name));
+        t.header.is_empty() || has("Id") || has("Status")
+    };
+    let mut groups = tables(&lines);
+    for group in &mut groups {
+        group.retain(is_issues);
     }
+    groups.retain(|g| !g.is_empty());
+    // Issues tables further down belong to an issue's text.
     for row in groups.iter().take(1).flatten().flat_map(|t| &t.rows) {
         let id = row[0].clone();
         if is_blank(&id) {
@@ -929,7 +927,7 @@ mod tests {
                 open(&format!(
                     "### {note}\n\n{CHECKS}\n{HEAD}| R1 | low | open | a |\n"
                 )),
-                ["`npm test`", "R1"]
+                ["R1"]
             );
             assert_eq!(
                 open(&format!(
@@ -938,6 +936,16 @@ mod tests {
                 ["R1"]
             );
         }
+        // A table of checks before any heading, alone or above the issues.
+        assert!(open(&format!("No issues.\n\n{CHECKS}")).is_empty());
+        assert_eq!(
+            open(&format!(
+                "{CHECKS}\nText.\n\n{HEAD}| R1 | low | open | a |\n"
+            )),
+            ["R1"]
+        );
+        // An issues table without a status cannot be read.
+        assert_eq!(open("| Id | Title |\n|---|---|\n| R1 | a |\n"), ["R1"]);
         // A heading without an id is an issue when it has a status.
         assert_eq!(open("### Race in stop\n\n- **Status:** open\n"), ["Race"]);
     }
