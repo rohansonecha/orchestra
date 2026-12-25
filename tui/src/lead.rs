@@ -1012,7 +1012,7 @@ fn settle_tell<E: std::fmt::Display>(
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = parse_cli(args)?;
-    let mut db = Db::open_default();
+    let mut db = Db::open_default()?;
     let current = spawn::current_session();
     match cmd {
         Cmd::Status { project } => {
