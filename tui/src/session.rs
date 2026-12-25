@@ -2030,9 +2030,16 @@ pub fn generate_name(prompt: &str) -> String {
         .chars()
         .map(|c| if c.is_alphanumeric() { c } else { '-' })
         .collect();
-    // Ensure uniqueness with a short suffix.
-    let suffix = unix_now() % 10000;
-    format!("{base}-{suffix}")
+    // Not the time: two agents can start in the same second.
+    let mut name = String::new();
+    for _ in 0..100 {
+        let suffix = uuid::Uuid::new_v4().as_u128() % 10000;
+        name = format!("{base}-{suffix:04}");
+        if !paths::sessions_dir().join(&name).exists() {
+            break;
+        }
+    }
+    name
 }
 
 pub fn unix_now() -> u64 {
@@ -2045,6 +2052,14 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_made_in_the_same_second_differ() {
+        let names: std::collections::HashSet<String> =
+            (0..5).map(|_| generate_name("# You are the")).collect();
+        assert!(names.len() > 1, "{names:?}");
+        assert!(names.iter().all(|n| n.starts_with("--you-are-")));
+    }
 
     #[test]
     fn attach_keys_keep_escape_and_delete_words() {

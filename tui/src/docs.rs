@@ -1,8 +1,10 @@
 // docs.rs — The four documents of a Kanban task in ~/.orchestra/tasks/<task id>/:
-// their templates and the status line on line 1.
+// their templates and the status line on line 1. Also lists the workers' own
+// briefs, whose status lines are watched like those of the four.
 
 use std::path::{Path, PathBuf};
 
+use crate::db::WorkerBrief;
 use crate::paths;
 
 /// One kind of task document.
@@ -74,6 +76,48 @@ pub fn spec(key: &str) -> Option<&'static DocSpec> {
         other => other,
     };
     DOCS.iter().find(|d| d.key == k || d.file == k)
+}
+
+/// A document whose status line is watched: one of `DOCS`, or a worker's own brief.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watched {
+    /// Its key in db doc_waits: `DocSpec::key`, or the brief's full path.
+    pub key: String,
+    pub path: PathBuf,
+}
+
+/// The file name to show for a `Watched::key`.
+pub fn label(key: &str) -> String {
+    if let Some(d) = DOCS.iter().find(|d| d.key == key) {
+        return d.file.to_string();
+    }
+    Path::new(key)
+        .file_name()
+        .map_or_else(|| key.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// The documents to watch for the task whose directory is `dir`: `DOCS`, then each brief that is not one of them, once.
+pub fn watched(dir: &Path, briefs: &[WorkerBrief]) -> Vec<Watched> {
+    let mut out: Vec<Watched> = DOCS
+        .iter()
+        .map(|d| Watched {
+            key: d.key.to_string(),
+            path: dir.join(d.file),
+        })
+        .collect();
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for b in briefs {
+        let path = PathBuf::from(&b.path);
+        if DOCS.iter().any(|d| canonical.join(d.file) == path) || out.iter().any(|w| w.path == path)
+        {
+            continue;
+        }
+        out.push(Watched {
+            key: b.path.clone(),
+            path,
+        });
+    }
+    out
 }
 
 /// Where a task's document lives.
@@ -192,6 +236,43 @@ mod tests {
         assert_eq!(spec("impl-plan.md").unwrap().key, "impl-plan");
         assert_eq!(spec("Test").unwrap().key, "test-plan");
         assert!(spec("design").is_none());
+    }
+
+    #[test]
+    fn watched_adds_briefs_once() {
+        use crate::task::Role;
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        let brief = |path: PathBuf, role| WorkerBrief {
+            path: path.display().to_string(),
+            role,
+            session_id: "s".into(),
+        };
+        let chat = real.join("brief-chat.md");
+        let briefs = [
+            brief(real.join("impl-plan.md"), Role::Implementer),
+            brief(chat.clone(), Role::Implementer),
+            brief(chat.clone(), Role::Reviewer),
+            brief("/elsewhere/x.md".into(), Role::Implementer),
+        ];
+        let got = watched(dir.path(), &briefs);
+        let keys: Vec<&str> = got.iter().map(|w| w.key.as_str()).collect();
+        let chat = chat.display().to_string();
+        assert_eq!(
+            keys,
+            [
+                "plan",
+                "impl-plan",
+                "test-plan",
+                "review",
+                chat.as_str(),
+                "/elsewhere/x.md"
+            ]
+        );
+        assert_eq!(got[0].path, dir.path().join("plan.md"));
+        assert_eq!(got[4].path, Path::new(&chat));
+        assert_eq!(label("review"), "review.md");
+        assert_eq!(label("/a/b/brief-chat.md"), "brief-chat.md");
     }
 
     #[test]
