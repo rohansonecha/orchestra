@@ -529,8 +529,11 @@ pub(crate) struct App {
     pub(crate) outbox: HashMap<String, Vec<OutRow>>,
     /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
+    /// No idle stops before this time: the database could not be opened.
+    pub(crate) idle_retry: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
-    pub(crate) cleaning: Option<std::sync::mpsc::Receiver<(String, crate::cleanup::Report)>>,
+    pub(crate) cleaning:
+        Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Async Haiku short-title updates: `(session_id, title)`.
@@ -573,11 +576,10 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(db: Db) -> Self {
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
-        let db = Db::open_default();
         let mut app = Self::from_parts(db, sessions, repo, launch_dir, Config::load());
         app.load_pi_models();
         app.rescan_import();
@@ -714,6 +716,7 @@ impl App {
             autopilot: Default::default(),
             task_models: Default::default(),
             tidied: None,
+            idle_retry: None,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
@@ -2233,8 +2236,8 @@ impl App {
             .lead_session_id(&project)
             .and_then(|sid| self.store_reply(&sid, &message));
         std::thread::spawn(move || {
-            let mut db = Db::open_default();
-            let result = crate::lead::ensure(&mut db, &project, &fallback, &message);
+            let result = Db::open_default()
+                .and_then(|mut db| crate::lead::ensure(&mut db, &project, &fallback, &message));
             // With an origin, a failed text goes back to its reply box first.
             if let Some(id) = row.as_ref().filter(|_| result.is_ok() || origin.is_none()) {
                 outbox::settle(id, &result.as_ref().map(|_| ()).map_err(String::clone));
@@ -4179,7 +4182,7 @@ impl App {
                             ),
                         }
                         prompt.push_str(&spawn::origin_footer(&origin, sub));
-                        let mut db = Db::open_default();
+                        let mut db = Db::open_default()?;
                         let known = crate::lead::known_repo(&db, &project);
                         let sess = spawn::create(
                             &mut db,
@@ -4620,6 +4623,9 @@ impl App {
     /// long. Their agent process ends; the conversation is kept and Enter
     /// resumes it.
     pub(crate) fn suspend_idle(&mut self) {
+        if self.idle_retry.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
         let Some(after) = self.config.suspend_after() else {
             return;
         };
@@ -4650,6 +4656,12 @@ impl App {
             let created = session::tmux_session_created(&self.sessions[i].name);
             if !session::idle_stop_due(created, used, after.as_secs(), now) {
                 continue;
+            }
+            // One try a minute: a locked database holds up the board.
+            if let Err(e) = Db::open_default() {
+                self.idle_retry = Some(Instant::now() + std::time::Duration::from_secs(60));
+                self.status_message = format!("Idle sessions not stopped: {e}");
+                return;
             }
             let age = created.map_or(used, |c| now.saturating_sub(c));
             if self.suspend_session(i, session::StopReason::Idle, used.min(age) / 60) {
@@ -4772,8 +4784,8 @@ impl App {
             let (tx, rx) = std::sync::mpsc::channel();
             self.cleaning = Some(rx);
             std::thread::spawn(move || {
-                let db = Db::open_default();
-                let _ = tx.send((title, crate::cleanup::cleanup_done(&db, &task_id)));
+                let r = Db::open_default().map(|db| crate::cleanup::cleanup_done(&db, &task_id));
+                let _ = tx.send((title, r));
             });
         }
     }
@@ -4790,6 +4802,13 @@ impl App {
             }
         };
         self.cleaning = None;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                self.status_message = format!("{title} not cleaned up: {e}");
+                return;
+            }
+        };
         self.status_message = format!(
             "Cleaned up {title}: {} stopped, {} worktrees removed, {} kept, {} unmerged branches kept (see ~/.orchestra/logs/cleanup.log)",
             r.stopped.len(),
