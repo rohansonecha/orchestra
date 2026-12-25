@@ -111,6 +111,7 @@ finish() { # finish <task>: Done, and old enough to be cleaned up
 new_task fetching; ORCH1="$ORCH" TASK1="$TASK" WT1="$WT"
 new_task counting; ORCH2="$ORCH" TASK2="$TASK" WT2="$WT"
 new_task moved; ORCH4="$ORCH" TASK4="$TASK" WT4="$WT"
+new_task leaving; ORCH6="$ORCH" TASK6="$TASK" WT6="$WT"
 new_task model; ORCH5="$ORCH" TASK5="$TASK" WT5="$WT"
 git -C "$WT5" checkout -q -b mine
 git -C "$WT5" add left.txt
@@ -149,6 +150,7 @@ check "moved: the agent is stopped" "$(yes_if runs "$ORCH4")" no
 "$BIN" task move review --task "$TASK4" >/dev/null
 quick fetch
 check "moved: the orchestrator runs again" "$(yes_if until_true 30 in_folder "$ORCH4" "$WT4")" yes
+check "moved: it was started once" "$(starts "$WT4")" 1
 left_done() { grep -q "task ${TASK4:0:8} left Done during its cleanup" "$HOME/.orchestra/logs/cleanup.log"; }
 check "moved: the cleanup has ended" "$(yes_if until_true 20 left_done)" yes
 check "moved: the folder was not made again" "$(field "$ORCH4" folder_note)" None
@@ -159,6 +161,24 @@ finish "$TASK4"
 check "moved: Done again removes the folder" "$(yes_if until_true 60 gone "$WT4")" yes
 until_true 10 has_row "$TASK4" || true
 check "moved: and writes one row" "$(sql "select count(*) || ':' || max(kept) from cleanups where task_id = '$TASK4'")" "1:"
+
+echo "--- moved on a board that ends before the cleanup does ---"
+slowly fetch 20
+finish "$TASK6"
+check "gone board: the cleanup is at it" "$(yes_if until_true 40 test -e "$HOME/in-fetch")" yes
+RC=0
+(cd "$REPO" && SESSION="$ORCH6" TITLE=leaving LEAVE=1.5 python3 "$TESTS/board_move_back.py") || RC=$?
+check "gone board: the card is moved" "$RC" 0
+check "gone board: the orchestrator runs again" "$(yes_if until_true 40 in_folder "$ORCH6" "$WT6")" yes
+quick fetch
+NOTICE="Rohan moved this task from Done to Review"
+check "gone board: it has the notice" "$(yes_if until_true 30 answered "$ORCH6" "[orchestra] $NOTICE")" yes
+sleep 5 # a second start or notice would come by now
+check "gone board: once" "$(grep -hF "You said: [orchestra] $NOTICE" "$HOME"/.claude/projects/*/"$(field "$ORCH6" id).jsonl" | wc -l)" 1
+check "gone board: one agent is started" "$(starts "$WT6")" 1
+check "gone board: the folder was not made again" "$(field "$ORCH6" folder_note)" None
+check "gone board: the uncommitted file stays so" "$(git -C "$WT6" status --porcelain)" "?? left.txt"
+check "gone board: no row" "$(yes_if has_row "$TASK6")" no
 
 echo "--- another model while the cleanup fetches ---"
 slowly fetch 10

@@ -29,13 +29,12 @@ class Board(Tui):
         return "\n".join(r.rsplit("│", 1)[-1] for r in self.text().split("\n"))
 
     def select(self, title):
-        """Go to the card in the last column, which Ctrl+O shows."""
+        """Go to the card in the last column. Ctrl+O shows that, or hides it
+        when an earlier board left it shown."""
         self.check("the board is drawn", self.pump(20, lambda: "Projects:" in self.text()))
-        self.send(CTRL_O)
-        self.pump(1)
-        for key in [RIGHT] * 9 + [DOWN] * 4:
-            if title in self.panel():
-                break
+        for key in ([CTRL_O] + [RIGHT] * 9 + [DOWN] * 6) * 2:
             self.send(key)
             self.pump(0.3)
+            if title in self.panel():
+                break
         self.check("the card is selected", title in self.panel())

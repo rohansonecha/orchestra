@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""tests/remote_board.py: move the card of a Done task back on the board, which
-stays open until the agent runs again. Run through tests/remote.sh reopened."""
+"""tests/board_move_back.py: move the card of a Done task back on the board,
+which stays open until the agent runs again, or with LEAVE for that many
+seconds. Run through tests/remote.sh or tests/done_resume_race.sh."""
 import os, subprocess, sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
@@ -14,13 +15,17 @@ def runs():
 
 
 if __name__ == "__main__":
-    require_test_world("tests/remote.sh")
+    require_test_world("tests/done_resume_race.sh")
     board = Board()
     try:
         board.select(os.environ["TITLE"])
         board.check("no agent runs yet", not runs())
         board.send(ALT_LEFT)
         board.check("the card is moved", board.pump(3, lambda: "Moved '" in board.text()))
-        board.check("the agent is started", board.pump(60, runs))
+        if "LEAVE" in os.environ:
+            board.pump(float(os.environ["LEAVE"]))
+            board.check("the board ends before the agent starts", not runs())
+        else:
+            board.check("the agent is started", board.pump(60, runs))
     finally:
         board.close()

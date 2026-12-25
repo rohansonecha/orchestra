@@ -545,13 +545,35 @@ fn tidy(clean: bool) -> Result<(), String> {
     if let Some(id) = plan.clean.filter(|_| clean) {
         // Held until its row is written: no agent starts meanwhile. When it is
         // taken, one starts now; the next pass tries again.
-        if let Some(_folder) = crate::folder::lock_task(&id)? {
-            if may_clean(&db, &id, now) {
-                cleanup_done(&db, &id);
-            }
+        let folder = crate::folder::lock_task(&id)?;
+        if folder.is_some() && may_clean(&db, &id, now) {
+            cleanup_done(&db, &id);
+            drop(folder);
+            wake_if_moved(&db, &id);
         }
     }
     Ok(())
+}
+
+/// Start the orchestrator of a task that left Done during its cleanup, which
+/// may have stopped it. Who moved the task starts it too, but that board or
+/// command may be gone by now. The caller does not hold `folder::lock_task`.
+fn wake_if_moved(db: &Db, task_id: &str) {
+    let moved = db
+        .task(task_id)
+        .is_some_and(|t| db.try_phases().is_ok_and(|p| !p.is_last(&t.phase)));
+    if !moved {
+        return;
+    }
+    let orch = db
+        .orchestrator_of(task_id)
+        .and_then(|id| spawn::find_session(&id));
+    let Some(mut orch) = orch.filter(|o| !crate::commands::agent_alive(&o.name)) else {
+        return;
+    };
+    if let Some(e) = crate::task::wake(&mut orch) {
+        log(&format!("task {}: {e}", short(task_id)));
+    }
 }
 
 /// Read again just before a cleanup, which stops every session of the task

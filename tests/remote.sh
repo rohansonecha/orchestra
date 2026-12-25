@@ -697,7 +697,7 @@ test_reopened() {
     sql "update phase_transitions set created_at = created_at - 130"
     ok "the cleanup fetches" until_true 60 test -e "$HOME/in-fetch"
     check "the box has ended" "$(sql "select count(*) from remote_boxes where ended_at=0")" 0
-    ok "the board starts the orchestrator" sh -c "cd '$REPO' && BIN='$BIN' SESSION='$S' TITLE=Job python3 '$TESTS/remote_board.py'"
+    ok "the board starts the orchestrator" sh -c "cd '$REPO' && BIN='$BIN' SESSION='$S' TITLE=Job python3 '$TESTS/board_move_back.py'"
     rm -f "$HOME/slow-fetch"
     has_both() { [ "$(grep '"type": "user"' "$LOG" | grep -c "$notice")" = 2 ]; }
     ok "it has the notice" until_true 60 has_both
