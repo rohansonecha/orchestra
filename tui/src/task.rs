@@ -170,8 +170,8 @@ pub struct Moved {
     /// tmux names of agents stopped because their work is done (cleanup.rs).
     pub stopped: Vec<String>,
     /// The orchestrator of a task that left the last phase, when its agent
-    /// does not run: start it (`wake`, or the board's own way) before the
-    /// notices are sent.
+    /// does not run or a cleanup may stop it: start it (`wake`, or the board's
+    /// own way) before the notices are sent.
     pub wake: Option<Session>,
 }
 
@@ -262,6 +262,18 @@ pub fn move_task_said(
     to: &str,
     caller: &Caller,
     said: Option<&str>,
+) -> Result<Moved, String> {
+    move_task_with(db, task_id, to, caller, said, commands::agent_alive)
+}
+
+/// `move_task_said`; `alive` as `commands::agent_alive` (tests).
+fn move_task_with(
+    db: &mut Db,
+    task_id: &str,
+    to: &str,
+    caller: &Caller,
+    said: Option<&str>,
+    alive: impl Fn(&str) -> bool,
 ) -> Result<Moved, String> {
     let said = said.map(str::trim).filter(|s| !s.is_empty());
     let task = db
@@ -369,9 +381,13 @@ pub fn move_task_said(
     if phases.is_last(&task.phase) {
         // Reopened: clean it again when it next reaches Done.
         let _ = db.clear_cleanup(task_id);
+        // A cleanup at work may be about to stop an agent that still runs, or
+        // have started its pane only to fetch files. One that starts from now
+        // on finds the task moved.
+        let cleaning = matches!(crate::folder::lock_task(task_id), Ok(None));
         wake = orch
             .as_ref()
-            .filter(|o| !commands::agent_alive(&o.name))
+            .filter(|o| cleaning || !alive(&o.name))
             .map(Session::clone_for_read);
     }
     let from_label = phases.label(&task.phase).to_string();
@@ -382,7 +398,7 @@ pub fn move_task_said(
         said,
         // A finished task's stopped orchestrator has nothing left to do.
         orch.as_ref()
-            .filter(|o| !phases.is_last(&to.key) || commands::agent_alive(&o.name)),
+            .filter(|o| !phases.is_last(&to.key) || alive(&o.name)),
     );
     let lead_notice = if phases.is_last(&to.key) && lead_hears_done(caller, &task.project) {
         crate::lead::session(db, &task.project).map(|l| (l, crate::lead::done_text(&title)))
@@ -412,8 +428,8 @@ pub fn move_task_said(
 }
 
 /// Start the orchestrator in `Moved::wake`, so that the notice reaches it.
-/// Returns what Rohan should know when that fails. Can wait for git: not on
-/// the UI thread.
+/// Returns what Rohan should know when that fails; one that still runs is left
+/// alone. Waits for a cleanup of its task and for git: not on the UI thread.
 pub fn wake(orch: &mut Session) -> Option<String> {
     // Also waits for the end of its Sailbox.
     let _delivery = commands::delivery_lock(&orch.name);
@@ -2128,6 +2144,35 @@ mod tests {
         .unwrap()
         .is_none());
         assert_eq!(phase(&db), "implementation");
+    }
+
+    #[test]
+    fn a_running_orchestrator_is_woken_only_during_a_cleanup() {
+        let mut db = Db::open_in_memory().unwrap();
+        let orch = Session::new(
+            "reopened-orch".into(),
+            String::new(),
+            "/nowhere".into(),
+            session::Backend::Claude,
+        );
+        session::save_session(&orch);
+        let id = db
+            .create_task(&orch.id, "default", IngestKind::Feature, "done", None)
+            .unwrap()
+            .id;
+        let mut wakes = |alive: bool| {
+            db.move_phase(&id, "review", "done", None).unwrap();
+            let rohan = Caller::Human("shell");
+            let moved = move_task_with(&mut db, &id, "review", &rohan, None, |_| alive).unwrap();
+            moved.wake.map(|s| s.id)
+        };
+        assert_eq!(wakes(true), None);
+        assert_eq!(wakes(false).as_ref(), Some(&orch.id));
+        let cleanup = crate::folder::lock_task(&id).unwrap();
+        assert!(cleanup.is_some(), "a move gives the lock back");
+        assert_eq!(wakes(true).as_ref(), Some(&orch.id));
+        drop(cleanup);
+        let _ = std::fs::remove_dir_all(crate::paths::sessions_dir().join(&orch.name));
     }
 
     #[test]

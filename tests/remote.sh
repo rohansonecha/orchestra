@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="done web life unlinked aside heads pair ignored quiet link lost upgrade calls waking busy fetch tries cleaned unfilled branch" # the longest first
+PARTS="done reopened web life unlinked aside heads pair ignored quiet link lost upgrade calls waking busy fetch tries cleaned unfilled branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -664,6 +664,47 @@ test_cleaned() {
     check "in one new box" "$(box sb_1) $(sql "select count(*) from remote_boxes where ended_at=0 and box_id<>'sb_1'") $(sail "len(s['boxes'])")" "terminated 1 2"
     check "the cleanup will take it again" "$(sql "select kept from cleanups where task_id='$T'")" "$WT: made again for a chat"
     check "its documents and its reply are here" "$(words_here)" "done new 1"
+}
+
+test_reopened() {
+    # It takes as many seconds as $HOME/slow-fetch says; $HOME/in-fetch: it began.
+    printf '#!/bin/bash\nif [[ " $* " == *" fetch "* && -e "%s" ]]; then touch "%s"; sleep "$(cat "%s")"; fi\nexec "%s" "$@"\n' \
+        "$HOME/slow-fetch" "$HOME/in-fetch" "$HOME/slow-fetch" "$(command -v git)" > "$HOME/bin/git"
+    chmod +x "$HOME/bin/git"
+    local notice="Rohan moved this task from Done to Review"
+    echo "--- moved out of Done during the fetch of the last files ---"
+    export ORCHESTRA_TEST_SLEEP_SECS=10 # as in test_busy
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    last_words 3
+    send "work 4"
+    tmux kill-session -t "=$S"
+    sleep 6
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    sql "update phase_transitions set created_at = created_at - 130"
+    ok "the fetch has a pane" until_true 60 tmux has-session -t "=$S"
+    timeout 60 "$BIN" task move review --task "$T" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    ok "the orchestrator has the notice" answers "you said: [orchestra] $notice" 60
+    check "once" "$(grep '"type": "user"' "$LOG" | grep -c "$notice")" 1
+    ok "it runs" tmux has-session -t "=$S"
+    check "its documents and its reply are here" "$(words_here)" "done new 1"
+    check "its work too" "$(cat "$WT/last.txt" 2>&1)" last
+    check "no row" "$(sql "select count(*) from cleanups where task_id='$T'")" 0
+    echo "--- moved back on the board after its box has ended ---"
+    ok "the agent is done" until_true 30 asleep "$(sql "select box_id from remote_boxes where session_id='$ID' and ended_at=0")"
+    echo 15 > "$HOME/slow-fetch"; rm -f "$HOME/in-fetch"
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    sql "update phase_transitions set created_at = created_at - 130"
+    ok "the cleanup fetches" until_true 60 test -e "$HOME/in-fetch"
+    check "the box has ended" "$(sql "select count(*) from remote_boxes where ended_at=0")" 0
+    ok "the board starts the orchestrator" sh -c "cd '$REPO' && BIN='$BIN' SESSION='$S' TITLE=Job python3 '$TESTS/remote_board.py'"
+    rm -f "$HOME/slow-fetch"
+    has_both() { [ "$(grep '"type": "user"' "$LOG" | grep -c "$notice")" = 2 ]; }
+    ok "it has the notice" until_true 60 has_both
+    ok "it runs" tmux has-session -t "=$S"
+    ok "its worktree was not removed" test -f "$WT/last.txt"
+    check "nor made again" "$(field folder_note)" None
+    check "no row" "$(sql "select count(*) from cleanups where task_id='$T'")" 0
 }
 
 test_unfilled() {

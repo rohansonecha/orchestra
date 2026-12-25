@@ -2165,8 +2165,9 @@ impl App {
         }
         if let Some(o) = moved.wake {
             if let Some(i) = self.sessions.iter().position(|s| s.id == o.id) {
-                let said = self.resume_session(i);
-                self.status_message.push_str(&format!(" — {said}"));
+                if let Some(said) = self.wake_session(i) {
+                    self.status_message.push_str(&format!(" — {said}"));
+                }
             }
         }
     }
@@ -4897,6 +4898,35 @@ impl App {
                 sess.display_title()
             );
         };
+        sess.state = SessionState::Initializing;
+        sess.stopped = None;
+        self.resume_on_thread(idx, move || delivery)
+    }
+
+    /// Start the agent of a session whose task left Done (`task::Moved::wake`).
+    /// Unlike `resume_session` it waits, on the thread, for a cleanup that is
+    /// ending the session. None when the agent runs now: the cleanup may stop
+    /// it yet, and then it is started.
+    fn wake_session(&mut self, idx: usize) -> Option<String> {
+        let sess = &mut self.sessions[idx];
+        let name = sess.name.clone();
+        let runs = commands::agent_alive(&name);
+        if !runs {
+            sess.state = SessionState::Initializing;
+            sess.stopped = None;
+        }
+        let said = self.resume_on_thread(idx, move || commands::delivery_lock(&name));
+        (!runs).then_some(said)
+    }
+
+    /// `session::resume` on a thread, under the delivery lock that `lock`
+    /// takes there. Returns what to say meanwhile.
+    fn resume_on_thread<L>(
+        &mut self,
+        idx: usize,
+        lock: impl FnOnce() -> L + Send + 'static,
+    ) -> String {
+        let sess = &self.sessions[idx];
         let title = sess.display_title();
         let missing = !std::path::Path::new(&sess.worktree_path).is_dir();
         let said = if missing {
@@ -4904,12 +4934,11 @@ impl App {
         } else {
             format!("Resuming {title}")
         };
-        sess.state = SessionState::Initializing;
-        sess.stopped = None;
         let mut session = sess.clone_for_read();
         let tx = self.resumed_tx.clone();
         let shown = said.clone();
         std::thread::spawn(move || {
+            let delivery = lock();
             let result = session::resume(&mut session);
             drop(delivery);
             // The note of an earlier start is no news.

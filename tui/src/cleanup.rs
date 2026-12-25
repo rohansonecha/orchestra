@@ -329,11 +329,12 @@ impl TidyTask {
 
     /// Whom its cleanup waits for and why, for the log; empty: nobody.
     fn held(&self) -> String {
-        // It was cleaned before, so these were started since; the idle stop
-        // ends them.
+        // It was cleaned before, so an agent that runs was started since; the
+        // idle stop ends it. Nothing ends a box without a pane but the cleanup.
         let again = self.cleanup.as_ref().map(|_| "taken up again");
         let held = |m: &DoneMember| {
             again
+                .filter(|_| !m.box_only)
                 .or_else(|| m.holds())
                 .map(|why| format!("{} ({why})", m.name))
         };
@@ -1224,8 +1225,18 @@ mod tests {
 
     #[test]
     fn a_done_task_waits_for_a_box_at_work_without_a_pane() {
-        for role in [Role::Orchestrator, Role::Implementer] {
+        // After a cleanup that kept something it is the same.
+        let kept = CleanupRow {
+            checked_at: NOW - 2 * RETRY_KEPT_SECS,
+            kept: "/wt (b): its Sailbox did not end".into(),
+        };
+        for (role, cleanup) in [
+            (Role::Orchestrator, None),
+            (Role::Implementer, None),
+            (Role::Orchestrator, Some(kept)),
+        ] {
             let t = || TidyTask {
+                cleanup: cleanup.clone(),
                 running: vec![DoneMember {
                     box_only: true,
                     ..running("b", role, idle())
