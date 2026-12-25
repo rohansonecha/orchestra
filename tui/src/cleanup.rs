@@ -356,16 +356,15 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            if stop_member(&mut sess, &format!("task {s} is done")) {
-                r.stopped.push(sess.name.clone());
-            } else if session::tmux_alive(&sess.name) {
-                // Its agent still works there; the next cleanup takes it.
+            if !stop_member(&mut sess, &format!("task {s} is done")) {
+                // Its agent may still work there; the next cleanup takes it.
                 r.kept.push(format!(
-                    "{} ({}): a message is on its way to it",
+                    "{} ({}): a message is on its way to it, or another orchestra process is changing it",
                     sess.worktree_path, sess.name
                 ));
                 continue;
             }
+            r.stopped.push(sess.name.clone());
         }
         let Some((repo_root, wt, branch)) = sess.owned_worktree() else {
             continue;

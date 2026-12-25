@@ -218,6 +218,8 @@ stops() { grep -c "session=iota " "$STOPS" 2>/dev/null || true; }
 session iota "$IOTA" 7
 touch -d 2026-12-01 "$TRANSCRIPTS/$IOTA.jsonl"
 "$BIN" resume iota > /dev/null
+# Without its ready marker the boards ask for iota's age for another reason too.
+becomes "stop: iota is ready" test -e "$SESSIONS/iota.ready"
 # win-late's tmux: once iota is old enough to stop, its age is handed over only
 # after win-first has stopped iota. So win-late decides on an old answer.
 mkdir "$HOME/late"
