@@ -251,6 +251,33 @@ export async function loadEarlier(id, more = 200) {
   } else gotChat(older);
 }
 
+// ---- messages on their way ----
+// The outbox row of a message goes a moment after the agent took it, so for
+// that moment both are there.
+
+const seen = new Map(); // outbox id: the last item when the row was first seen
+const MAX_SEEN = 200;
+const words = text => (text || '').replace(/\s+/g, ' ').trim();
+
+/** `outbox` without the rows being sent that are already in `items`: a message
+ *  of the user with the same text, newer than the row. An equal text from
+ *  before does not count ("yes", sent twice), nor one that another row took. */
+export function undelivered(outbox, items) {
+  const taken = new Set();
+  const out = outbox.filter(row => {
+    if (!seen.has(row.id)) seen.set(row.id, items.length ? items[items.length - 1].id : null);
+    if (row.state !== 'sending') return true;
+    const mark = seen.get(row.id);
+    const from = mark === null ? 0 : items.findIndex(i => i.id === mark) + 1;
+    if (mark !== null && from === 0) return true; // that item is gone: show it
+    const item = items.slice(from).find(i => i.type === 'user' && !taken.has(i.id) && words(i.text) === words(row.text));
+    if (item) taken.add(item.id);
+    return !item;
+  });
+  while (seen.size > MAX_SEEN) seen.delete(seen.keys().next().value);
+  return out.length === outbox.length ? outbox : out;
+}
+
 // ---- live events ----
 
 let source = null;
@@ -321,12 +348,21 @@ export async function refresh() {
   await Promise.allSettled(jobs);
 }
 
+/** Is the event stream alive? A quiet one is normal (nothing changed), so ask:
+ *  when the answer shows a change that no event brought, the stream is dead. */
+function probe() {
+  const before = [values.state, values.chat, events];
+  return refresh().then(() => {
+    if (before[2] === events && (before[0] !== values.state || before[1] !== values.chat)) connect();
+  });
+}
+
 /** Back from the background or from sleep: the stream can be dead without an
  *  error, so start a new one. */
 function wake() {
   clearTimeout(hidden);
   if (document.visibilityState === 'hidden') { hidden = setTimeout(sleep, 60000); return; }
-  if (source && Date.now() - lastEvent < 5000) return;
+  if (source && Date.now() - lastEvent < 5000) { probe(); return; }
   retryMs = 1000;
   connect();
   refresh();
@@ -352,14 +388,9 @@ export function start() {
   onRoute();
   if (!source && !retry) connect();
   refresh();
-  // A quiet stream is normal (nothing changed), so ask now and then: a dead
-  // stream shows as a state that this answer changes.
   setInterval(() => {
     if (document.visibilityState === 'hidden') { if (!source) refresh(); return; }
     if (!source || Date.now() - lastEvent < 25000) return;
-    const before = [values.state, values.chat];
-    refresh().then(() => {
-      if (before[0] !== values.state || before[1] !== values.chat) connect();
-    });
+    probe();
   }, 10000);
 }

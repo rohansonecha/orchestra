@@ -4,7 +4,7 @@
 // read serves all of them: `value` computes it at most once a second, or at
 // once after `invalidate`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -121,10 +121,38 @@ fn read() -> rusqlite::Result<Value> {
     let mut v = facts.json();
     v["user"] = json!(auth::owner());
     v["host"] = json!(host());
+    v["pi_model"] = json!(pi_model());
     v["default_model"] = json!(target_spec(&switch::start_target(
         None, None, None, &config
     )));
     Ok(v)
+}
+
+/// The model a session on just "pi" starts with, as `provider/id` (only the id
+/// when ORCHESTRA_MODEL names no provider); None when
+/// that is not known. In the order the start line has (`Session::launch`).
+fn pi_model() -> Option<String> {
+    let file = std::fs::read_to_string(crate::paths::env_file()).unwrap_or_default();
+    let env = crate::repo::env_file_entries(&file).into_iter().collect();
+    let process = |name: &str| std::env::var(name).ok();
+    pi_model_from(&env, &process, crate::commands::pi_settings_default)
+}
+
+fn pi_model_from(
+    env: &BTreeMap<String, String>,
+    process: &dyn Fn(&str) -> Option<String>,
+    settings: impl Fn() -> Option<String>,
+) -> Option<String> {
+    let provider = env
+        .get("ORCHESTRA_PROVIDER")
+        .cloned()
+        .or_else(|| process("ORCHESTRA_PROVIDER"));
+    match crate::sail::orchestra_model(env, process) {
+        Some(m) => Some(m),
+        // A provider alone: pi takes that provider's own default.
+        None if provider.is_some_and(|p| !p.is_empty()) => None,
+        None => settings(),
+    }
 }
 
 fn host() -> &'static str {
@@ -310,12 +338,29 @@ impl Facts {
             "user": null,
             "host": null,
             "default_model": null,
+            "pi_model": null,
             "phases": self.phases(),
             "projects": self.board.projects.iter().map(|p| self.project(p)).collect::<Vec<_>>(),
             "tasks": tasks.into_iter().filter_map(|t| self.task(t)).collect::<Vec<_>>(),
             "chats": self.sessions.iter().map(|s| self.chat(s)).collect::<Vec<_>>(),
             "artifacts": self.artifacts,
+            "repos": self.repos(),
         })
+    }
+
+    /// The repositories of the projects and the sessions, those of the newest
+    /// sessions first after the projects'. Only ones still there.
+    fn repos(&self) -> Vec<&str> {
+        let projects = self.board.leads.iter().map(|l| l.repo.as_str());
+        let sessions = self.sessions.iter().filter_map(|s| s.repo_root.as_deref());
+        let mut repos: Vec<&str> = Vec::new();
+        for r in projects.chain(sessions) {
+            if !r.is_empty() && !repos.contains(&r) {
+                repos.push(r);
+            }
+        }
+        repos.retain(|r| Path::new(r).join(".git").exists());
+        repos
     }
 
     fn phases(&self) -> Vec<Value> {
@@ -525,6 +570,41 @@ mod tests {
         std::fs::create_dir_all(dir.join(task)).unwrap();
         let text = format!("> status: {status}; round: 1\n# T\n");
         std::fs::write(dir.join(task).join(file), text).unwrap();
+    }
+
+    #[test]
+    fn repos_are_the_known_ones_that_are_still_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = |name: &str| tmp.path().join(name).to_string_lossy().to_string();
+        for repo in ["a", "b"] {
+            std::fs::create_dir_all(tmp.path().join(repo).join(".git")).unwrap();
+        }
+        std::fs::create_dir_all(tmp.path().join("plain")).unwrap();
+        let db = Db::open_in_memory().unwrap();
+        db.set_lead("web", "", &dir("b")).unwrap();
+        db.set_lead("notes", "", &dir("plain")).unwrap();
+        let sessions = ["gone", "a", "b", "a"].map(|r| {
+            let mut s = named(r);
+            s.repo_root = Some(dir(r));
+            s
+        });
+        let f = facts(&db, sessions.into(), tmp.path());
+        assert_eq!(f.json()["repos"], json!([dir("b"), dir("a")]));
+    }
+
+    #[test]
+    fn the_model_behind_pi() {
+        let model = |vars: &[(&str, &str)]| {
+            let env = vars
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            pi_model_from(&env, &|_| None, || Some("sail/a/set".into()))
+        };
+        assert_eq!(model(&[]).unwrap(), "sail/a/set");
+        let (provider, id) = (("ORCHESTRA_PROVIDER", "xai"), ("ORCHESTRA_MODEL", "g"));
+        assert_eq!(model(&[provider, id]).unwrap(), "xai/g");
+        assert_eq!(model(&[provider]), None);
     }
 
     #[test]

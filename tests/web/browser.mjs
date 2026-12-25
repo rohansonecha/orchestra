@@ -123,6 +123,21 @@ try {
     await show(page.getByText(`${HOME}/repo`));
   });
 
+  await step('a known repository, and the model behind pi', async () => {
+    await go('#/new?project=default');
+    await button('Choose repository').click();
+    await button(/repo$/, page.locator('.pn-known')).click();
+    await gone(page.locator('.pn-known'));
+    await show(page.locator('.new-chips .pn-chip', { hasText: /^repo$/ }));
+    await page.locator('.new-chips').getByTitle(`${HOME}/repo`).click();
+    await page.getByLabel('Or another folder on this machine').fill('');
+    await button('Use it').click();
+    await show(button('Choose repository'));
+    assert.equal((await api('state')).pi_model, 'sail/zai-org/GLM-5.3');
+    await go('#/project/web');
+    await show(page.locator('.pn-head h1', { hasText: 'web' }));
+  });
+
   await step('a task, Send pressed twice', async () => {
     await button('New task', page.locator('.pn-head')).click();
     await newBox().fill('Alpha task');
@@ -308,10 +323,7 @@ try {
     await context.route('https://test.sail.box/**', async route => {
       await route.fulfill({ response: await route.fetch({ url: gate + new URL(route.request().url()).pathname }) });
     });
-    if (phone) {
-      await button('More', page.locator('.chat-head')).click();
-      await page.getByRole('menuitem', { name: 'Sales' }).click();
-    } else await page.locator('.chat-head .chip', { hasText: 'Sales' }).click();
+    await page.locator('.chat-head .chip', { hasText: 'Sales' }).click();
     const frame = page.locator('.art-frames iframe:not(.loading)').contentFrame();
     await show(frame.getByRole('heading', { name: 'Chart one' }));
     await frame.getByRole('button').click();

@@ -273,7 +273,8 @@ const docBody = (t, key) => `# ${DOCS.find(d => d[0] === key)[1]}: ${t.title}
 
 const taskOf = id => tasks.find(t => t.id === id);
 const chatOf = id => chats.find(c => c.id === id);
-const state = () => ({ user: 'rohan', host: 'mock', default_model: defaultModel, phases, projects, tasks, chats, artifacts });
+const state = () => ({ user: 'rohan', host: 'mock', default_model: defaultModel, pi_model: 'sail/open-model-1',
+  repos: projects.map(p => p.repo).filter(Boolean), phases, projects, tasks, chats, artifacts });
 
 function chatBody(id, limit = 150) {
   const c = chatOf(id);
@@ -378,7 +379,7 @@ function message(id, b) {
   th.outbox.push(row);
   later(500, () => {
     if (/please fail/.test(text)) { row.state = 'failed'; row.error = 'the agent did not take it in 30 s'; return; }
-    th.outbox = th.outbox.filter(o => o !== row);
+    later(700, () => { th.outbox = th.outbox.filter(o => o !== row); }); // the real one goes late too
     if (chatOf(id).status === 'working') th.queued.push(text);
     else { th.items.push(say('user', text)); turn(id); }
   });

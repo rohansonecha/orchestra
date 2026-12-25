@@ -2,7 +2,7 @@
 // questions, and the composer.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
 import { path, post } from './api.js';
-import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, store, useStore } from './store.js';
+import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, store, useStore, undelivered } from './store.js';
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
 import { ComposerBox } from './composer.js';
@@ -112,13 +112,13 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
         <${Menu} title=${chatTitle(chat, task)} align="end" items=${more} trigger=${html`<${IconButton} icon="more" label="More" />`} />
       </div>
     </div>
-    ${(tabs.length > 1 || docs.length > 0 || (!phone && artifacts.length > 0)) && html`<div class="head-tabs">
+    ${(tabs.length > 1 || docs.length > 0 || artifacts.length > 0) && html`<div class="head-tabs">
       ${tabs.length > 1 && html`<nav class="tabs" aria-label="Agents of this task">${tabs.map(c => html`<a key=${c.id} href=${chatHref(c.id)}
         aria-current=${c.id === chat.id ? 'page' : undefined} title=${c.model_label}><${StatusDot} status=${c.status} />${roleName(c.role)}</a>`)}</nav>`}
       <div class="chips">
         ${docs.map(d => html`<button type="button" key=${d.key} class=${cx('chip', d.key === waiting && 'due')} onClick=${() => toDoc(d)}
           title=${d.status ? `${d.status.state} · waiting for ${d.status.waiting_for}` : ''}><${Icon} name="doc" size=${14} />${d.label}</button>`)}
-        ${!phone && artifacts.map(a => html`<button type="button" key=${a.id} class="chip" title=${a.title} onClick=${() => navigate(`#/artifact/${enc(a.id)}`)}>
+        ${artifacts.map(a => html`<button type="button" key=${a.id} class="chip" title=${a.title} onClick=${() => navigate(`#/artifact/${enc(a.id)}`)}>
           ${a.status === 'publishing' ? html`<${Spinner} size=${12} />` : html`<${Icon} name=${a.status === 'error' ? 'warning' : a.kind === 'app' ? 'app' : 'page'} size=${14} />`}
           <span class="ellipsis">${a.title}</span></button>`)}
       </div>
@@ -133,7 +133,8 @@ const places = new Map();
 const NEAR = 48;
 
 function Thread({ data, onSentRef }) {
-  const { chat, earlier, live, activity, queued, outbox } = data;
+  const { chat, earlier, live, activity, queued } = data;
+  const outbox = useMemo(() => undelivered(data.outbox, data.items), [data.outbox, data.items]);
   // A question that is still open is asked over the composer, not here too.
   const items = useMemo(() => (chat.status === 'waiting' && data.prompt ? data.items.filter(i => i.type !== 'question' || i.answer != null) : data.items), [data.items, chat.status, !data.prompt]);
   const id = chat.id;

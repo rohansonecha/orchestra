@@ -157,8 +157,8 @@ export function Sidebar({ onClose, onSearch, phone }) {
     </div>
     <div class="side-foot">
       <a class=${cx('top-row', at('settings') && 'active')} href="#/settings"><${Icon} name="settings" size=${18} /><span>Settings</span></a>
-      <span class=${cx('link-state', off && 'off')} role="status" title=${off ? 'No connection to orchestra' : 'Connected'}>
-        <i />${off ? 'Reconnecting…' : state ? state.host : ''}</span>
+      <span class=${cx('link-state', off && 'off')} role="status" title=${off ? 'No connection to orchestra' : state ? `Connected to orchestra on ${state.host}` : ''}>
+        <i /><span class="ellipsis">${off ? 'Reconnecting…' : state ? `Connected to ${state.host}` : ''}</span></span>
     </div>
   </nav>`;
 }

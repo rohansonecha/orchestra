@@ -31,19 +31,18 @@ export function useModels() {
   return { ...state, load };
 }
 
-/** The groups to show for `query`: every word must match. */
+/** The groups to show for `query`: every word must match. A model stands in one
+ *  place: under Recent when it was used last, else in its group. */
 export function modelGroups(groups, query, recent) {
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const all = groups.flatMap(g => g.models.map(m => ({ ...m, group: g.label })));
+  const all = groups.flatMap(g => g.models.map(m => ({ ...m, group: g.label, label: m.label === 'Default' ? `${g.label} default` : m.label })));
   const fits = m => {
     const text = `${m.label} ${m.spec} ${m.note || ''} ${m.group}`.toLowerCase();
     return words.every(w => text.includes(w));
   };
-  const out = groups.map(g => ({ label: g.label, models: all.filter(m => m.group === g.label && fits(m)) }));
-  if (!words.length) {
-    const last = recent.map(spec => all.find(m => m.spec === spec)).filter(Boolean);
-    if (last.length) out.unshift({ label: 'Recent', models: last, recent: true });
-  }
+  const last = words.length ? [] : recent.map(spec => all.find(m => m.spec === spec)).filter(Boolean);
+  const out = groups.map(g => ({ label: g.label, models: all.filter(m => m.group === g.label && fits(m) && !last.includes(m)) }));
+  if (last.length) out.unshift({ label: 'Recent', models: last, recent: true });
   return out.filter(g => g.models.length);
 }
 

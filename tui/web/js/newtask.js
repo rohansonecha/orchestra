@@ -112,7 +112,7 @@ function NewTask({ asked }) {
     <p class="new-note">${lead
       ? 'It knows the project, answers questions and starts tasks for you.'
       : startsAs(phase, mode)}</p>
-    ${askRepo && html`<${TextModal} title="Repository of this task" label="Folder on this machine" value=${repo || ''}
+    ${askRepo && html`<${TextModal} title="Repository of this task" label=${state.repos?.length ? 'Or another folder on this machine' : 'Folder on this machine'} value=${repo || ''} choices=${state.repos}
       placeholder="~/code/website" note="Empty: the project’s own folder." confirm="Use it" onClose=${() => setAskRepo(false)}
       onSave=${async v => set({ repo: v && v !== project.repo ? v : null })} />`}
   </div></div></div>`;

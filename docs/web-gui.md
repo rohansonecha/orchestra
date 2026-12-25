@@ -39,6 +39,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
   "user": "rohan@…",
   "host": "life",
   "default_model": "claude:opus",       // what "Default" means, a spec
+  "pi_model": "sail/zai-org/GLM-5.3"|null,  // what the spec "pi" starts on now; null: not known
+  "repos": ["/path"],                   // git repositories of projects and sessions, to choose from
   "phases": [{"key", "label", "hidden", "gate": "plan"|"merge"|null,   // approval needed to enter
               "worker": "implementer"|null, "model": "claude:opus"|null}],
   "projects": [{"name", "repo": "/path"|null, "mode": "loop"|"autopilot",
