@@ -412,6 +412,7 @@ class Tunnel:
         except (OSError, struct.error):
             pass
         self.box.tunnels.discard(self)
+        self.box.wake("a tunnel that ended")
         self.close()
 
 

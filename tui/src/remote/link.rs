@@ -260,8 +260,7 @@ fn show(bytes: &[u8]) {
 
 /// What came of `reach`.
 enum Reached {
-    /// The box runs. None: the tunnel there was is kept.
-    Up(Option<Box<Tunnel>>),
+    Up(Box<Tunnel>),
     Asleep,
     Lost(String),
     Failed(String),
@@ -335,7 +334,6 @@ struct Link {
     asleep: bool,
     /// Somebody needs the box awake.
     wanted: bool,
-    slept_at: Instant,
     row_seen: Instant,
 
     error: Option<String>,
@@ -416,7 +414,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     let wake = wake_pipe()?;
     let sock = dir.join("link.sock");
     let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock)?;
+    let listener = super::link_socket(&sess.id, |p| UnixListener::bind(p))?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
@@ -467,7 +465,6 @@ impl Link {
             asleep: false,
             // The pane was started to go on.
             wanted: true,
-            slept_at: now,
             row_seen: now,
             error: None,
             retry_at: None,
@@ -652,14 +649,14 @@ impl Link {
                 Event::Boxed(setup::ensure_box(&db, &sess, &say))
             });
         };
-        if (self.conn.is_none() || self.asleep) && (self.wanted || !self.asleep) {
+        if self.conn.is_none() && (self.wanted || !self.asleep) {
             let sess = self.sess.clone_for_read();
-            let (woken, keep) = (self.wanted, self.conn.is_some());
+            let woken = self.wanted;
             if self.asleep {
                 self.set_state(super::WAKING, "");
             }
             return self.start_job(Job::Reach, move |_| {
-                Event::Reached(reach(&sess, &row.box_id, woken, keep))
+                Event::Reached(reach(&sess, &row.box_id, woken))
             });
         }
         let Some(c) = &self.conn else { return };
@@ -701,6 +698,8 @@ impl Link {
             return;
         }
         let saved = self.save_failing.is_none();
+        // A tunnel that ends while the box sleeps would wake it.
+        self.drop_connection();
         self.start_job(Job::Sleep, move |_| {
             let slept = Sail::open().and_then(|s| s.sleep(&row.box_id));
             if slept.is_ok() {
@@ -822,7 +821,6 @@ impl Link {
             Event::Saved(started, r) => self.was_saved(started, r),
             Event::Slept(Ok(())) => {
                 self.asleep = true;
-                self.slept_at = Instant::now();
                 self.row_seen = Instant::now();
                 self.answer(Some(Ask::Sleep), |_| true, Ok(()));
             }
@@ -865,26 +863,20 @@ impl Link {
                 self.set_state(super::RUNNING, "");
                 self.active = Instant::now();
                 self.doc_seen.clear();
-                if let Some(t) = tunnel {
-                    self.drop_connection();
-                    self.conn = Some(Connection {
-                        tunnel: *t,
-                        decoder: Decoder::new(From::Host),
-                        since: Instant::now(),
-                        greeted: false,
-                        known: false,
-                    });
-                    self.hello();
-                } else if let Some(c) = &mut self.conn {
-                    // Nothing came while it slept.
-                    c.tunnel.last_heard = Instant::now();
-                }
-                self.resized();
+                self.drop_connection();
+                self.conn = Some(Connection {
+                    tunnel: *tunnel,
+                    decoder: Decoder::new(From::Host),
+                    since: Instant::now(),
+                    greeted: false,
+                    known: false,
+                });
+                self.size = window();
+                self.hello();
             }
             Reached::Asleep => {
                 self.drop_connection();
                 self.asleep = true;
-                self.slept_at = Instant::now();
                 self.set_state(super::SLEEPING, "");
             }
             Reached::Lost(why) => {
@@ -1152,10 +1144,6 @@ impl Link {
     fn output(&mut self, at: u64, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
-        }
-        // Something on its way when the box fell asleep is not a wake.
-        if self.asleep && self.slept_at.elapsed() > Duration::from_secs(3) {
-            self.wanted = true;
         }
         if !self.shown {
             self.shown = true;
@@ -1644,8 +1632,8 @@ fn reply(mut w: Waiter, r: Result<(), &str>) {
 }
 
 /// Get to a running box and its host. `woken`: it may sleep, and is to run
-/// again, with what changed here. `keep`: there is a tunnel already.
-fn reach(sess: &Session, box_id: &str, woken: bool, keep: bool) -> Reached {
+/// again, with what changed here.
+fn reach(sess: &Session, box_id: &str, woken: bool) -> Reached {
     let sail = match Sail::open() {
         Ok(s) => s,
         Err(e) => return Reached::Failed(setup::said(e)),
@@ -1685,13 +1673,10 @@ fn reach(sess: &Session, box_id: &str, woken: bool, keep: bool) -> Reached {
             super::log(&format!("{}: work not sent: {e}", sess.name));
         }
     }
-    if keep {
-        return Reached::Up(None);
-    }
     let mut last = String::new();
     for _ in 0..3 {
         match sail.tunnel(box_id, proto::PORT) {
-            Ok(t) => return Reached::Up(Some(Box::new(t))),
+            Ok(t) => return Reached::Up(Box::new(t)),
             Err(e) => {
                 let started = match e.status {
                     409 => sail.resume(box_id).map_err(setup::said),

@@ -361,14 +361,25 @@ pub fn lost(db: &Db, row: &RemoteBox, why: &str) {
 // Asking the link
 // ---------------------------------------------------------------------------
 
+/// `f` with the path of a link's socket. A socket's path has at most 107
+/// bytes, which a long HOME would exceed: so it is named through the open
+/// directory.
+fn link_socket<T>(id: &str, f: impl Fn(&Path) -> std::io::Result<T>) -> std::io::Result<T> {
+    use std::os::fd::AsRawFd;
+    let open = std::fs::File::open(dir(id))?;
+    f(Path::new(&format!(
+        "/proc/self/fd/{}/link.sock",
+        open.as_raw_fd()
+    )))
+}
+
 /// Ask the link of `sess` for something (see link.rs) and wait for it. A link
 /// that is only starting is waited for.
 pub fn ask(sess: &Session, what: &str, limit: Duration) -> Result<Value, String> {
     use std::io::{BufRead, BufReader, Write};
-    let sock = dir(&sess.id).join("link.sock");
     let started = Instant::now();
     let mut s = loop {
-        match std::os::unix::net::UnixStream::connect(&sock) {
+        match link_socket(&sess.id, |p| std::os::unix::net::UnixStream::connect(p)) {
             Ok(s) => break s,
             Err(_)
                 if started.elapsed() < Duration::from_secs(10)
