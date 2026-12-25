@@ -99,14 +99,16 @@ session cx-run 22222222-1111-4222-8333-444444444444 codex
 session pi-stop 33333333-1111-4222-8333-444444444444 pi
 conversation 33333333-1111-4222-8333-444444444444 conv-stop "$TREES/pi-stop"
 session cx-stop 44444444-1111-4222-8333-444444444444 codex ',"external_id":"thread-stop"'
+session cx-known 55555555-1111-4222-8333-444444444444 codex ',"external_id":"thread-known"'
 
 echo "--- started before the rename ---"
 # A new tmux server may show the errors of ~/.tmux.conf over its first pane,
 # which then takes the keys.
 tmux new-session -d -s keep "sleep 600"
-resume pi-run cx-run
+resume pi-run cx-run cx-known
 until_true 20 logged "pi continued conv-run" || true
 until_true 20 grep -q "in $TREES/cx-run\$" "$STARTED" || true
+until_true 20 grep -q "^codex resume thread-known .*in $TREES/cx-known\$" "$STARTED" || true
 RUNNING=$SECONDS
 check "pi, running: starts in its conversation" "$(times "pi continued conv-run")" 1
 
@@ -131,13 +133,19 @@ check "codex, running: its id is not recorded" "$(field cx-run external_id)" Non
 "$BIN" rename pi-run pi-run-new > /dev/null
 "$BIN" rename cx-run cx-run-new > /dev/null
 check "codex, running: the rename records its id" "$(field cx-run-new external_id)" thread-run
+"$BIN" rename cx-known cx-known-new > /dev/null
+mkdir "$TREES/cx-known" # as when another session takes the old name
 quit pi-run-new
 quit cx-run-new
+quit cx-known-new
 WANT="codex resume thread-run -C $TREES/cx-run-new in $TREES/cx-run-new"
 until_true 20 twice "pi continued conv-run" || true
 until_true 20 logged "$WANT" || true
 check "pi, running: restarted in the same conversation" "$(times "pi continued conv-run")" 2
 check "codex, running: restarted in its thread and the new folder" "$(times "$WANT")" 1
+WANT="codex resume thread-known -C $TREES/cx-known-new in $TREES/cx-known-new"
+until_true 20 logged "$WANT" || true
+check "codex, id known, running, old name reused: restarted in the new folder" "$(times "$WANT")" 1
 check "no pi conversation was lost" "$(grep -c "pi empty" "$STARTED" || true)" 0
 
 echo "rename_conversation: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

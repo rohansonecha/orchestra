@@ -587,9 +587,10 @@ pub fn launch_commands(
             match &sess.external_id {
                 Some(ext) => {
                     // -C: after a rename Codex would ask which folder to use,
-                    // and offer the old one first. pwd -P: the wrapper's $PWD
-                    // is still the old one.
-                    let resume = format!("codex resume {}{model} -C \"$(pwd -P)\"", sq(ext));
+                    // and offer the old one first. `env pwd`, not bash's own
+                    // `pwd`, which prints the old path when another session
+                    // has taken the old name.
+                    let resume = format!("codex resume {}{model} -C \"$(env pwd -P)\"", sq(ext));
                     Launch {
                         first: resume.clone(),
                         restart: resume,
@@ -2681,7 +2682,7 @@ mod tests {
         r.origin = Origin::Resumed;
         r.external_id = Some("019a".into());
         let l = launch_commands(&r, None, None);
-        assert_eq!(l.first, "codex resume '019a' -C \"$(pwd -P)\"");
+        assert_eq!(l.first, "codex resume '019a' -C \"$(env pwd -P)\"");
         assert_eq!(l.restart, l.first);
     }
 
