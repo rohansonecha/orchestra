@@ -1,0 +1,62 @@
+// api.js — requests to orchestra. Paths are under api/v2 ("state", "chats/x").
+
+/** The text Rohan sees when no answer came at all. */
+export const NO_ANSWER = 'No answer from orchestra';
+
+export class ApiError extends Error {
+  /** `status` is 0 when there was no answer. */
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+
+/** One request; the time limit covers the body too, so a lost connection shows. */
+export async function request(url, { method = 'GET', body, headers, ms = 15000 } = {}) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  let r, text;
+  try {
+    r = await fetch(url, { method, body, headers, signal: ctl.signal });
+    text = await r.text();
+  } catch (e) {
+    throw new ApiError(NO_ANSWER, 0);
+  } finally {
+    clearTimeout(timer);
+  }
+  // Signed out: the server answers a page request with its sign-in page.
+  if (r.status === 401 && !url.endsWith('/login')) location.reload();
+  let data = null;
+  try { data = text ? JSON.parse(text) : {}; } catch (e) { /* not JSON */ }
+  if (!r.ok) throw new ApiError((data && data.error) || `orchestra answered ${r.status}`, r.status);
+  if (data === null) throw new ApiError('orchestra sent an answer this page cannot read', r.status);
+  return data;
+}
+
+const send = method => (path, body) => request(`api/v2/${path}`, {
+  method,
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body === undefined ? {} : body),
+});
+
+export const get = path => request(`api/v2/${path}`);
+export const post = send('POST');
+export const put = send('PUT');
+export const patch = send('PATCH');
+export const del = path => request(`api/v2/${path}`, { method: 'DELETE' });
+
+/** Upload one JPEG; answers {id}. */
+export const upload = blob => request('api/uploads', {
+  method: 'POST',
+  headers: { 'Content-Type': 'image/jpeg', 'X-Orchestra-Page': '1' },
+  body: blob,
+  ms: 60000,
+});
+
+/** Resend or discard a message that did not reach its agent. */
+export const outbox = (id, act) => request(`api/outbox/${encodeURIComponent(id)}/${act}`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+});
+
+/** A path from its parts, each encoded. */
+export const path = (...parts) => parts.map(encodeURIComponent).join('/');
