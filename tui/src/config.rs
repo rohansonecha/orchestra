@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -144,22 +146,28 @@ fn test_suspend_secs(value: Option<&str>, test_mode: bool) -> Option<u64> {
     value.filter(|_| test_mode)?.parse().ok().filter(|&s| s > 0)
 }
 
+/// How long pi may take to list its models. Some callers are on the UI thread.
+const LIST_MODELS_WAIT: Duration = Duration::from_secs(5);
+
+/// What `pi --list-models [pattern]` prints. pi writes the table to stderr
+/// when stdin is not a terminal, so both streams are read.
+pub fn pi_list_models(pattern: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new("pi");
+    cmd.args(["--offline", "--list-models"]).args(pattern);
+    let out = crate::proc::output_within(&mut cmd, LIST_MODELS_WAIT)
+        .map_err(|e| format!("pi --list-models: {e}"))?;
+    Ok(format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    ))
+}
+
 /// Check a pi model pattern against `pi --list-models` so a typo fails at
 /// `/model` time instead of when a session starts. Returns the matching
 /// `provider/id` lines (empty = unknown), or Err if pi couldn't be run.
 pub fn pi_models_matching(pattern: &str) -> Result<Vec<String>, String> {
-    let out = std::process::Command::new("pi")
-        .args(["--offline", "--list-models", pattern])
-        .output()
-        .map_err(|e| format!("pi not runnable: {e}"))?;
-    // Without a TTY on stdin pi runs in print mode, which redirects its
-    // stdout to stderr — read both.
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    Ok(parse_list_models(&text))
+    Ok(parse_list_models(&pi_list_models(Some(pattern))?))
 }
 
 /// pi's own directory: `$PI_CODING_AGENT_DIR`, else ~/.pi/agent.
@@ -240,18 +248,9 @@ pub fn pi_models_table() -> Vec<(String, String, String)> {
 
 /// Every model pi knows: (provider, model id, context window as printed).
 fn pi_models_all() -> Vec<(String, String, String)> {
-    let Ok(out) = std::process::Command::new("pi")
-        .args(["--offline", "--list-models"])
-        .stdin(std::process::Stdio::null())
-        .output()
-    else {
+    let Ok(text) = pi_list_models(None) else {
         return Vec::new();
     };
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
     text.lines()
         .skip_while(|l| !l.trim_start().starts_with("provider"))
         .skip(1)

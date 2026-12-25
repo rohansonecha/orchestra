@@ -55,6 +55,7 @@ mod outbox;
 mod paths;
 mod phases;
 mod poller;
+mod proc;
 mod promote;
 mod rename;
 mod render;
