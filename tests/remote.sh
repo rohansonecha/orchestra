@@ -659,7 +659,7 @@ test_unfilled() {
     ok "once the file is taken the session starts" answers "[1] you said: hello" 40
     check "in the same box" "$(sql "select count(*) from remote_boxes")" 1
 }
-tried() { [ "$(sail "sum(' sb_1 sleeps' in l for l in log)")" -ge "$1" ]; }
+tried() { [ "$(sail "log.count(' sb_1 sleeps')")" -ge "$1" ]; }
 
 test_tries() {
     echo "--- the last files cannot be fetched ---"
