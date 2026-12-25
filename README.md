@@ -224,7 +224,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/background <prompt>` | Start a session without opening it |
 | `/backend <pi\|claude\|codex>` | Default agent for new sessions |
 | `/model [name]` | Default model for new sessions (no name opens the picker; `-` resets) |
-| `/switch [target]` | Move the selected session to another agent or model (no target opens the picker). Targets look like `claude`, `claude:opus`, `codex`, `pi:<provider>/<model>` or a pi model name |
+| `/switch [target]` | Move the selected session to another agent or model (no target opens the picker); in the reply box, the agent the chat shows. Targets look like `claude`, `claude:opus`, `codex`, `pi:<provider>/<model>` or a pi model name |
 | `/code-review [target]` | A separate, read-only reviewer on the selected session's worktree, using your default agent |
 | `/simplify` | Ask the session to clean up its own changes and apply the fixes |
 | `/autofix-pr [pr]` | Ask the session to fix its PR's failing checks and review comments, then push |

@@ -980,6 +980,9 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
+    } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
+        // Also when `/switch` in the reply box opened it.
+        "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else if app.input_mode == InputMode::Rename {
         "rename — enter to save · esc to cancel".into()
     } else if app.input_mode == InputMode::NewProject {
@@ -1030,8 +1033,6 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             format!("replying — enter to send · {arrows} · tab / shift+tab document · ctrl+d documents · esc back to board")
         }
-    } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
-        "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
         "↑↓←→ nav · Enter open · ctrl+f focus · < > doc tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · ctrl+p project · ctrl+o hidden · ? help".into()
     };

@@ -3026,7 +3026,11 @@ impl App {
         if let Some((name, args)) =
             command::parse_reply(expand_pastes(&self.rhs_input, &self.rhs_pastes).trim())
         {
-            self.run_reply_command(&name, &args, &message);
+            if name == "switch" {
+                self.switch_from_reply(&args);
+            } else {
+                self.run_reply_command(&name, &args, &message);
+            }
             return;
         }
         let Some(idx) = self.rhs_session() else {
@@ -3088,6 +3092,28 @@ impl App {
                 row,
             });
         });
+    }
+
+    /// `/switch [target]` typed in the reply box: switch the agent the chat
+    /// shows, or pick its new model when no target is given. The box is
+    /// cleared only when the command is accepted.
+    fn switch_from_reply(&mut self, target: &str) {
+        let Some(idx) = self.rhs_session() else {
+            self.status_message = "No task selected".into();
+            return;
+        };
+        if target.is_empty() {
+            self.clear_rhs();
+            self.open_picker(PickPurpose::Switch(self.sessions[idx].name.clone()));
+            return;
+        }
+        match switch::resolve_target(target) {
+            Ok(t) => {
+                self.clear_rhs();
+                self.status_message = self.switch_session(idx, &t);
+            }
+            Err(e) => self.status_message = e,
+        }
     }
 
     /// An orchestra command typed in the reply box (see
@@ -11303,6 +11329,51 @@ mod reply_command_tests {
             "{}",
             app.status_message
         );
+    }
+
+    #[test]
+    fn switch_in_the_reply_box_picks_for_the_shown_agent() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = super::tests::task_with_workers();
+        app.focus_orchestrator_reply();
+        let i = app.sessions.iter().position(|s| s.name == "i").unwrap();
+        app.select_agent(i);
+        app.sync_rhs_draft();
+        app.rhs_input = "/switch".into();
+        app.send_rhs_reply();
+        match &app.overlay {
+            Some(Overlay::Picker(p)) => assert_eq!(p.purpose, PickPurpose::Switch("i".into())),
+            _ => panic!("no picker"),
+        }
+        assert!(app.rhs_input.is_empty());
+        // The picker has the keys until it closes, then the reply box again.
+        let mut press = |code| {
+            crate::keys::handle_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE));
+            let filter = match &app.overlay {
+                Some(Overlay::Picker(p)) => Some(p.filter.clone()),
+                _ => None,
+            };
+            (filter, app.rhs_input.clone())
+        };
+        assert_eq!(press(KeyCode::Char('o')), (Some("o".into()), "".into()));
+        assert_eq!(press(KeyCode::Esc), (None, "".into()));
+        assert_eq!(press(KeyCode::Char('o')), (None, "o".into()));
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn a_bad_switch_target_stays_in_the_reply_box() {
+        let (mut app, b) = reply_app();
+        app.rhs_input = "/switch gpt:x".into();
+        app.send_rhs_reply();
+        assert_eq!(app.rhs_input, "/switch gpt:x");
+        assert_eq!(
+            Some(app.status_message.clone()),
+            switch::resolve_target("gpt:x").err()
+        );
+        assert!(app.overlay.is_none() && app.switching.is_empty());
+        assert!(!app.sending.contains_key(&app.sessions[b].name));
+        assert!(app.db.outbox_rows().is_empty());
     }
 
     #[test]
