@@ -391,7 +391,7 @@ fn take_back(db: &Db, a: &mut Access) {
             a.next = unix_now() + retry_after(a.tries);
             setup::note_failure(&why);
             let left = setup::left_at_sail().join(", ");
-            let line = format!("still at Sail: {left}: {why}; trying again");
+            let line = format!("may still be at Sail: {left}: {why}; trying again");
             if line != a.said {
                 crate::watch::log(&line);
                 a.said = line;
@@ -686,7 +686,7 @@ fn left_text(names: &[String], failed: Option<(u64, String)>) -> String {
         return String::new();
     }
     let mut out = format!(
-        "Still at Sail: {}. orchestra watch is removing them.",
+        "May still be at Sail: {}. orchestra watch is removing them.",
         names.join(", ")
     );
     if let Some((at, why)) = failed {
@@ -773,7 +773,7 @@ mod tests {
         let failed = Some((1_700_000_000, "Sail answered 409: in use".to_string()));
         assert_eq!(left_text(&[], failed.clone()), "");
         let names = ["TOKEN_A".to_string(), "TOKEN_B".to_string()];
-        let still = "Still at Sail: TOKEN_A, TOKEN_B. orchestra watch is removing them.";
+        let still = "May still be at Sail: TOKEN_A, TOKEN_B. orchestra watch is removing them.";
         assert_eq!(left_text(&names, None), format!("{still}\n"));
         let text = left_text(&names, failed);
         assert!(

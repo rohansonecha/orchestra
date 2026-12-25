@@ -831,8 +831,12 @@ test_quiet() {
     answers "[1] you said: begin" 40 || true
     local id before; id="$(head -c 8 "$O/install-id")"
     sail_do refuse/secret/6
+    sail_do refuse/secrets/1
     sail_do refuse/policy/1000
     ok "remote end ends the box" "$BIN" remote end "$S"
+    # Neither the deletes nor the list: only what was noted may be there.
+    ok "watch.log says what may be left" until_true 20 grep -q 'may still be at Sail' "$O/logs/watch.log"
+    check "not the Sail key, which this box never had" "$(grep -c _SAIL_KEY "$O/logs/watch.log")" 0
     ok "remote list names the token that is left" until_true 20 sh -c "'$BIN' remote list | grep -q 'ORCHESTRA_${id}_CLAUDE_TOKEN'"
     ok "the tokens go although the policy does not" until_true 40 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | python3 -c \"
 import json, sys
@@ -842,7 +846,7 @@ assert s['secrets'] == [] and len(s['policies']) == 1\" 2>/dev/null"
     ok "remote list says why the policy is left" until_true 10 sh -c "'$BIN' remote list > '$HOME/list'; ! grep -q _TOKEN '$HOME/list' && grep -q 'egress policies orchestra-$id-.*in use elsewhere' '$HOME/list'"
     before="$(calls)"
     sleep 15
-    check "watch.log says it once" "$(grep -c 'still at Sail: egress policies' "$O/logs/watch.log")" 1
+    check "watch.log says it once" "$(grep -c 'may still be at Sail: egress policies' "$O/logs/watch.log")" 1
     ok "it is not asked again and again" test "$(sail "sum(c.startswith('DELETE /egress-policies/') for c in s['calls'][$before:])")" -le 2
     sail_do refuse/policy/0
     ok "the policy goes once Sail lets it" until_true 90 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"policies\": \[\]'"

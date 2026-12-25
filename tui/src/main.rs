@@ -856,10 +856,17 @@ fn service_path(pane: Option<String>, server: Option<String>) -> Option<String> 
 /// The PATH that the process of a pane was started with; None without /proc
 /// (macOS).
 fn pane_path(target: &str) -> Option<String> {
-    let out = crate::tmux::cmd(["display-message", "-p", "-t", target, "#{pane_pid}"])
+    let format = "#{pane_dead} #{pane_pid}";
+    let out = crate::tmux::cmd(["display-message", "-p", "-t", target, format])
         .output()
         .ok()?;
-    let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A dead pane keeps its pid, which another process may have now.
+    let (dead, pid) = text.trim().split_once(' ')?;
+    if dead == "1" {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
     let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
     let path = env
         .split(|b| *b == 0)

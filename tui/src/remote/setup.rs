@@ -1124,6 +1124,7 @@ pub fn withdraw_access(sail: &Sail, db: &Db) -> Result<bool, String> {
     }
     let install = short_install_id()?;
     let mut stored = Stored::load();
+    let lost = stored.0.is_empty();
     // After a failed delete nobody knows whether the token is there, so the
     // next box must store it again.
     for hash in stored.0.values_mut() {
@@ -1135,8 +1136,10 @@ pub fn withdraw_access(sail: &Sail, db: &Db) -> Result<bool, String> {
     let mut why: Vec<String> = Vec::new();
     for name in SECRETS {
         if let Err(e) = sail.delete_secret(&secret_name(&install, name)) {
-            // Also one that was not noted: the list below may fail too.
-            stored.0.insert(name.into(), String::new());
+            // Without a note any of them may be there.
+            if lost {
+                stored.0.insert(name.into(), String::new());
+            }
             why.push(said(e));
         }
     }
