@@ -622,7 +622,9 @@ agent_pid() {
     local f
     for f in $(grep -lszxF -- "HOME=$HOME" /proc/[0-9]*/environ 2>/dev/null); do
         f="${f%/environ}"
-        ! tr '\0' ' ' 2>/dev/null < "$f/cmdline" | grep -q "^claude .*fake-claude" || echo "${f#/proc/}"
+        # No `| grep -q`: it ends at the first match, and `tr`, with a whole
+        # system prompt to write, then fails the pipe.
+        [[ "$(tr '\0' ' ' 2>/dev/null < "$f/cmdline")" != "claude "*fake-claude* ]] || echo "${f#/proc/}"
     done
 }
 deliver_line() { grep -F " reply $1 " "$HOME/.orchestra/logs/deliver.log" 2>/dev/null || true; }
