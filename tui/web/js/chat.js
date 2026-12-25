@@ -272,11 +272,21 @@ function PromptBar({ id, prompt }) {
 
 const asked = task => task.asks && task.asks.length > 0;
 
-function Bars({ data, state, onReply }) {
+/** Why the last switch of the model failed, until it is closed. */
+const closed = new Map();
+function SwitchError({ chat }) {
+  const [, redraw] = useState(0);
+  if (!chat.switch_error || chat.switching || closed.get(chat.id) === chat.switch_error) return null;
+  return html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">The model was not changed: ${chat.switch_error}</div>
+    <${IconButton} icon="close" label="Close" size=${15} onClick=${() => { closed.set(chat.id, chat.switch_error); redraw(n => n + 1); }} /></div>`;
+}
+
+function Bars({ data, state, onReply, docOpen }) {
   const { chat, task, prompt } = data;
   const own = task && chat.role === 'orchestrator' && !isDone(state, task);
   const worker = own && task.chats.slice(1).map(id => chatById(state, id)).find(c => c && c.status === 'waiting');
   return html`
+    <${SwitchError} chat=${chat} />
     ${chat.remote && BOX_NOTE[chat.remote.state] && html`<div class="bar slim"><${Icon} name="cloud" /><div class="bar-text">${BOX_NOTE[chat.remote.state]}</div>
       ${/lost|ended/.test(chat.remote.state) && html`<${Button} size="small" onClick=${() => resumeChat(chat)}>Start<//>`}</div>`}
     ${own && task.stuck && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Stuck: ${task.stuck}</div></div>`}
@@ -284,12 +294,13 @@ function Bars({ data, state, onReply }) {
     ${worker && html`<div class="bar slim blue"><${Icon} name="question" /><div class="bar-text">The ${worker.role} asks a question</div>
       <${Button} size="small" onClick=${() => navigate(chatHref(worker.id))}>Open<//></div>`}
     ${chat.status === 'waiting' && html`<${PromptBar} key=${chat.id} id=${chat.id} prompt=${prompt} />`}
-    ${own && task.needs_rohan && html`<${ApprovalBar} key=${task.id} task=${task} state=${state} onReply=${onReply} />`}`;
+    ${own && task.needs_rohan && !(docOpen && docOpen === task.needs_rohan.doc) && html`<${ApprovalBar} key=${task.id} task=${task} state=${state} onReply=${onReply} />`}`;
 }
 
 // ---- the page ----
 
-export function ChatView({ id, before, panelOpen, onPanel }) {
+/** `docOpen`: the document beside the chat, which has its own Approve. */
+export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
   const state = useStore(s => s.state);
   const loaded = useStore(s => (s.chat && s.chat.chat.id === id ? s.chat : null));
   const error = useStore(s => s.chatError);
@@ -318,7 +329,7 @@ export function ChatView({ id, before, panelOpen, onPanel }) {
       : error ? html`<${EmptyState} icon="warning" title="Could not load this chat" text=${error} action=${html`<${Button} onClick=${refresh}>Try again<//>`} />`
       : html`<${Loading} />`}
     <div class="dock"><div class="dock-in">
-      ${data && state && html`<${Bars} data=${data} state=${state} onReply=${() => field.current && field.current.focus()} />`}
+      ${data && state && html`<${Bars} data=${data} state=${state} docOpen=${docOpen} onReply=${() => field.current && field.current.focus()} />`}
       <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
         placeholder=${`Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}

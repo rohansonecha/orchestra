@@ -84,7 +84,7 @@
 
 /* ---- the button that brings the sidebar back ---- */
 .menu-btn { position: relative; display: inline-flex; }
-.menu-count { position: absolute; right: 1px; top: 2px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 9px; background: var(--accent-strong); color: var(--on-accent); font: 650 10px/16px var(--font); text-align: center; pointer-events: none; }
+.menu-count { position: absolute; right: -4px; top: 1px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 9px; background: var(--accent-strong); color: var(--on-accent); font: 650 10px/16px var(--font); text-align: center; pointer-events: none; }
 .menu-slot { position: absolute; z-index: 5; left: 10px; top: calc(var(--safe-t) + 8px); display: grid; place-items: center; height: 40px; }
 .phone .menu-slot { left: 6px; }
 .has-menu .pn-head { padding-left: 54px; }

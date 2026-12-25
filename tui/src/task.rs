@@ -135,7 +135,7 @@ impl FixKind {
 /// Who asked for an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Caller {
-    /// Rohan, from "TUI", "PWA" or "shell".
+    /// Rohan, from "TUI", "PWA", "web GUI" or "shell".
     Human(&'static str),
     /// A session of the task, in this role.
     Member(Role),
@@ -535,7 +535,7 @@ fn may_set_model(caller: &Caller, task_id: &str) -> Result<(), String> {
 /// Set the model sessions of the task start on from now on (None: each
 /// phase's model). Sessions already started keep theirs; the text to print
 /// names them.
-fn set_model(
+pub(crate) fn set_model(
     db: &Db,
     task_id: &str,
     target: Option<Target>,

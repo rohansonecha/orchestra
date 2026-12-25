@@ -49,6 +49,7 @@ const models = { groups: [
     { spec: `pi:sail/open-model-${i + 1}`, label: `open-model-${i + 1}`, note: 'Sail' })) },
 ] };
 const label = spec => (models.groups.flatMap(g => g.models).find(m => m.spec === spec) || { label: spec }).label;
+let modelsAsked = 0;
 let defaultModel = 'claude:opus';
 
 const projects = [
@@ -66,7 +67,7 @@ function chat(id, over = {}) {
   const model = over.model || 'claude:opus';
   const c = {
     id, name: id, title: over.title || id, role: 'orchestrator', task_id: null, project: 'default',
-    backend: model.split(':')[0], model, model_label: label(model), status: 'ready', switching: null,
+    backend: model.split(':')[0], model, model_label: label(model), status: 'ready', switching: null, switch_error: null,
     last_activity: ago(3), cwd: '/root/orchestra/.orchestra/worktrees/' + id, remote: null, ...over,
   };
   chats.push(c);
@@ -413,7 +414,8 @@ function dropTask(t) {
 
 const API = {
   'GET state': state,
-  'GET models': () => models,
+  // pi's list is not there at the first question.
+  'GET models': () => ({ groups: modelsAsked++ ? models.groups : models.groups.slice(0, 2), loading: modelsAsked === 1 }),
   'PUT default-model': (_, b) => { defaultModel = b.model; return ok(); },
   'PUT phases/model': (key, b) => { need(phases.find(p => p.key === key), 'phase').model = b.model; return ok(); },
   'GET chats': (id, _, q) => need(chatBody(id, Number(q.get('limit')) || 150), 'chat'),
@@ -446,6 +448,8 @@ const API = {
   'POST chats/model': (id, b) => {
     const c = need(chatOf(id), 'chat');
     c.switching = label(b.model);
+    c.switch_error = null;
+    if (/model-13$/.test(b.model)) { later(2500, () => Object.assign(c, { switching: null, switch_error: 'Sail does not know this model.' })); return ok(`Switching to ${label(b.model)}`); }
     later(2500, () => Object.assign(c, { switching: null, model: b.model, model_label: label(b.model), backend: b.model.split(':')[0] }));
     return ok(`Switching to ${label(b.model)}`);
   },
@@ -469,7 +473,7 @@ const API = {
   'POST tasks/move': (id, b) => { Object.assign(need(taskOf(id), 'task'), { phase: b.phase, needs_rohan: null }); return ok(`Moved to ${phases.find(p => p.key === b.phase).label}`); },
   'POST tasks/approve': (id, b) => {
     const t = need(taskOf(id), 'task');
-    if (!t.needs_rohan) throw new Bad(409, 'This task does not wait for an approval.');
+    if (!t.needs_rohan || t.needs_rohan.gate !== b.gate) throw new Bad(409, 'This task does not wait for an approval.');
     message(t.chats[0], { text: APPROVED[b.gate] });
     later(1500, () => Object.assign(t, { needs_rohan: null, phase: b.gate === 'plan' ? 'implementation' : 'done' }));
     return ok();
@@ -508,11 +512,12 @@ const API = {
   'DELETE projects': name => {
     const at = projects.findIndex(p => p.name === name);
     need(at > 0, 'project');
+    if (tasks.some(t => t.project === name && t.phase !== 'done')) throw new Bad(409, 'It has open tasks. Finish, move or delete them first.');
     projects.splice(at, 1);
     tasks.forEach(t => { if (t.project === name) t.project = 'default'; });
     return ok('Deleted');
   },
-  'POST artifacts/open': id => { need(artifacts.find(x => x.id === id), 'artifact'); return { url: `http://localhost:${PORT}/mock/page/${id}`, status: 'live' }; },
+  'POST artifacts/open': id => { need(artifacts.find(x => x.id === id), 'artifact'); return { url: `http://127.0.0.1:${PORT}/mock/page/${id}`, status: 'live' }; },
   'DELETE artifacts': id => { artifacts.splice(artifacts.findIndex(x => x.id === id), 1); return ok(); },
 };
 

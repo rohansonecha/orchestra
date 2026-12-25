@@ -6,3 +6,8 @@ use super::{Req, Resp};
 pub fn refuse(_req: &Req) -> Option<Resp> {
     None
 }
+
+/// The Tailscale login this machine belongs to.
+pub fn owner() -> Option<String> {
+    None
+}
