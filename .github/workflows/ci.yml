@@ -38,6 +38,8 @@ jobs:
         run: cargo test
       - name: phone page
         run: for t in ../tests/pwa_*.mjs; do node "$t"; done
+      - name: gh and git credentials
+        run: bash ../tests/gh_credential.sh
 
   sessions:
     runs-on: ubuntu-latest

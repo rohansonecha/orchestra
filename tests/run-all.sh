@@ -45,6 +45,10 @@ echo "--- Sail model sync ---"
 bash "$SCRIPT_DIR/sail_models.sh"
 echo ""
 
+echo "--- gh and git credentials ---"
+bash "$SCRIPT_DIR/gh_credential.sh"
+echo ""
+
 echo "--- Low-priority commands ---"
 bash "$SCRIPT_DIR/low_priority.sh"
 echo ""

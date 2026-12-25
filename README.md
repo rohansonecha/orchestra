@@ -320,6 +320,7 @@ orchestra runs on one machine and orchestrates many agents there. A typical setu
    | pi | `PI_*`, and the variables of the provider in use: those its entry in `models.json` names, or a built-in provider's own (e.g. `OPENROUTER_*`) |
 
    - Everything else in the file is left out of the agent's environment. A skill that needs another token sources the file in the one command that uses it.
+   - GitHub: put `GH_TOKEN` in the file. `install.sh` adds a `gh` wrapper (`setup/gh.sh`) that reads it on each call and is also git's credential helper, so `gh` and `git push` work in agent sessions.
    - Codex with a custom provider (`env_key` in `~/.codex/config.toml`) and Claude Code on Bedrock or Vertex do not get that provider's variables from this file. Log the agent in with its own command, or set the variable in the agent's own config.
    - A session that is already running changes at its next start.
    - This is not a sandbox: agents run as root and can still read the file.
@@ -383,6 +384,7 @@ orchestra/
 ├── docs/switching-agents.md        # what carries over in a switch, and why
 ├── skills/              # orchestra skills, listed in every session's prompt
 ├── env.example         # template for ~/.orchestra/env
+├── setup/gh.sh         # gh wrapper and git credential helper for agent sessions
 ├── tests/
 └── install.sh
 ```

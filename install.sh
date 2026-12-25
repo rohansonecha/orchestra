@@ -235,6 +235,10 @@ fi
 [ -L "$HOME/.orchestra/skills" ] || ln -sfn "$ORCHESTRA_HOME/skills" "$HOME/.orchestra/skills"
 ok "~/.orchestra/skills → $ORCHESTRA_HOME/skills"
 
+# gh and git push in agent sessions, which do not get GH_TOKEN.
+bash "$ORCHESTRA_HOME/setup/gh.sh" "$BIN_DIR" | while IFS= read -r line; do info "$line"; done \
+  || warn "could not set up gh for agent sessions"
+
 # pi look and feel, matching Claude Code: tool calls rendered like Claude's
 # (extension), Claude's light/dark palettes (themes), reasoning hidden and a
 # quiet startup. Existing pi settings are kept; only missing keys are added.
