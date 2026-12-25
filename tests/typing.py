@@ -132,19 +132,31 @@ def main():
     tui = Tui(args.link_ms)
     t = time.monotonic
     screen, tail = Screen(), b""
-    tui.pump(t() + 5)
-    for _, d in tui.reads:
-        tail = replay(screen, tail + d)
-    tui.reads.clear()
-    rows = screen.text().split("\n")
-    row = next((i for i, r in enumerate(rows) if "click here to reply" in r), 0) + 1
-    tui.key(f"\x1b[<0;150;{row}M\x1b[<0;150;{row}m".encode())
-    tui.pump(t() + 1.5)
+
+    def shows(text, secs):
+        """Read what the TUI draws until the screen has `text`, or time is up."""
+        def seen():
+            nonlocal tail
+            tail = replay(screen, tail + tui.reads.pop()[1])
+            return text in screen.text()
+        return text in screen.text() or tui.pump(t() + secs, seen)
+
+    # Slow on a busy runner.
+    spins = shows("Working", 30) and shows("click here to reply", 30)
+    if spins:
+        shows("replying", 1)  # the first frames may still move the reply box
+    for _ in range(3):
+        rows = screen.text().split("\n")
+        row = next((i for i, r in enumerate(rows) if "click here to reply" in r), 0) + 1
+        tui.key(f"\x1b[<0;150;{row}M\x1b[<0;150;{row}m".encode())
+        if shows("replying", 5):
+            break
+    tui.pump(t() + 1)
     for _, d in tui.reads:
         tail = replay(screen, tail + d)
     if args.show:
         print(screen.text())
-    assert "Working" in screen.text(), "the spinner is not running:\n" + screen.text()
+    assert spins and "Working" in screen.text(), "the spinner is not running:\n" + screen.text()
     assert "replying" in screen.text(), "the reply box is not focused:\n" + screen.text()
     tui.reads.clear()
 

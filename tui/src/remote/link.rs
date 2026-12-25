@@ -1519,6 +1519,11 @@ impl Link {
             }
             *ping > n
         });
+        let answers = |w: &Waiter| w.ask == Ask::Wake && w.ping.is_some_and(|p| p <= n);
+        if self.waiters.iter().any(answers) {
+            // Its message is typed next: no sleep before that.
+            self.active = Instant::now();
+        }
         self.answer(Some(Ask::Wake), |w| w.ping.is_some_and(|p| p <= n), Ok(()));
     }
 

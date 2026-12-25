@@ -826,19 +826,20 @@ fn upgrade() -> anyhow::Result<()> {
 /// restarts them so they stop running the old build.
 const BACKGROUND_SERVICES: [&str; 2] = ["orchestra-serve", "orchestra-watch"];
 
-/// The lock of a running cleanup (cleanup.rs), so that a restart of the
-/// watcher does not end one halfway: tried every `every`, 120 times. None
-/// when it stays held or cannot be read; the restart then goes ahead.
-fn cleanup_lock<T>(
+/// A lock that the watcher holds while it works, so that a restart does not
+/// end that work halfway: tried every `every`, 1200 times. None when it stays
+/// held or cannot be read; the restart then goes ahead.
+fn watcher_lock<T>(
+    what: &str,
     mut try_lock: impl FnMut() -> Result<Option<T>, String>,
     every: std::time::Duration,
 ) -> Option<T> {
-    for i in 0..120 {
+    for i in 0..1200 {
         if let Some(lock) = try_lock().ok()? {
             return Some(lock);
         }
         if i == 0 {
-            println!("Waiting for a cleanup to finish...");
+            println!("Waiting for orchestra watch to finish {what} (at most 10 minutes)...");
         }
         std::thread::sleep(every);
     }
@@ -860,13 +861,20 @@ fn restart_background_services() -> Vec<&'static str> {
             if !running {
                 return false;
             }
+            let half_second = std::time::Duration::from_millis(500);
+            let works: &[(&str, &str)] = if *name == "orchestra-watch" {
+                &[
+                    ("a cleanup", "tidy"),
+                    ("work on a Sailbox", remote::upkeep::LOCK),
+                ]
+            } else {
+                &[]
+            };
             // Held until the pane has been respawned.
-            let _lock = (*name == "orchestra-watch")
-                .then(|| {
-                    let half_second = std::time::Duration::from_millis(500);
-                    cleanup_lock(|| lead::try_lock("tidy"), half_second)
-                })
-                .flatten();
+            let _locks: Vec<_> = works
+                .iter()
+                .filter_map(|(what, lock)| watcher_lock(what, || lead::try_lock(lock), half_second))
+                .collect();
             let ok = crate::tmux::cmd(["respawn-pane", "-k", "-t", &format!("{target}:")])
                 .status()
                 .is_ok_and(|s| s.success());
@@ -886,7 +894,8 @@ mod tests {
     fn a_restart_waits_for_a_cleanup_but_not_forever() {
         let lock = |free_at: u32| {
             let mut tries = 0;
-            let got = cleanup_lock(
+            let got = watcher_lock(
+                "a test",
                 || {
                     tries += 1;
                     Ok((tries >= free_at).then_some(()))
@@ -897,9 +906,12 @@ mod tests {
         };
         assert_eq!(lock(1), (Some(()), 1));
         assert_eq!(lock(3), (Some(()), 3));
-        assert_eq!(lock(1000), (None, 120));
+        assert_eq!(lock(5000), (None, 1200));
         let broken = || Err::<Option<()>, _>("no such directory".to_string());
-        assert_eq!(cleanup_lock(broken, std::time::Duration::ZERO), None);
+        assert_eq!(
+            watcher_lock("a test", broken, std::time::Duration::ZERO),
+            None
+        );
     }
 
     #[test]

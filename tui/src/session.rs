@@ -2468,6 +2468,35 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
 /// Finished) while a message is on its way to it or held for it, or when it
 /// no longer runs.
 pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
+    stop_unless(sess, reason, idle_minutes, |db, s| db.outbox_waits(&s.id))
+}
+
+/// `stop` for the cleanup of its Done task. A held notice does not keep a
+/// session whose Sailbox was never filled: no agent runs that could take it.
+/// The notice stays, for a chat that is taken up again.
+pub fn stop_for_cleanup(sess: &mut Session) -> bool {
+    stop_unless(sess, StopReason::Finished, 0, message_keeps)
+}
+
+fn message_keeps(db: &crate::db::Db, sess: &Session) -> bool {
+    let filled = || {
+        db.remote_of(&sess.id)
+            .map_or(true, |b| b.is_some_and(|b| b.ready_at > 0))
+    };
+    if sess.remote && !filled() {
+        db.outbox_sends(&sess.id)
+    } else {
+        db.outbox_waits(&sess.id)
+    }
+}
+
+/// `stop`; `waits`: whether a message keeps the session.
+fn stop_unless(
+    sess: &mut Session,
+    reason: StopReason,
+    idle_minutes: u64,
+    waits: impl Fn(&crate::db::Db, &Session) -> bool,
+) -> bool {
     let _lock = if reason == StopReason::Command {
         None
     } else {
@@ -2478,7 +2507,7 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     };
     if reason != StopReason::Command {
         match crate::db::Db::open_default() {
-            Ok(db) if !db.outbox_waits(&sess.id) => {}
+            Ok(db) if !waits(&db, sess) => {}
             Ok(_) => return false,
             // A message may be waiting for it.
             Err(e) => {
@@ -3434,6 +3463,44 @@ mod tests {
         assert_eq!(prompt_role(&db, "o1"), PromptRole::TaskOrchestrator);
         assert_eq!(prompt_role(&db, "i1"), PromptRole::Plain);
         assert_eq!(prompt_role(&db, "unknown"), PromptRole::Plain);
+    }
+
+    #[test]
+    fn a_held_notice_keeps_only_a_session_with_an_agent() {
+        use crate::outbox::{HELD, NOTICE, SENDING};
+        // (remote, state of the message, filled when it has a box, kept)
+        let cases = [
+            (false, Some(HELD), None, true),
+            (true, Some(HELD), None, false),
+            (true, Some(HELD), Some(false), false),
+            (true, Some(HELD), Some(true), true),
+            (true, Some(SENDING), Some(false), true),
+            (true, None, Some(true), false),
+        ];
+        for case in cases {
+            let (remote, message, filled, kept) = case;
+            let db = crate::db::Db::open_in_memory().unwrap();
+            let mut s = sess(Backend::Claude, "do x");
+            s.remote = remote;
+            if let Some(state) = message {
+                let row = crate::outbox::OutRow::new("m1".into(), &s.id, NOTICE, "moved", state);
+                assert!(db.outbox_add(&row).unwrap());
+            }
+            if let Some(filled) = filled {
+                db.remote_add(&crate::remote::RemoteBox {
+                    external_id: "x:ID:1".into(),
+                    session_id: s.id.clone(),
+                    box_id: "sb_1".into(),
+                    state: crate::remote::SLEEPING.into(),
+                    ..Default::default()
+                })
+                .unwrap();
+                if filled {
+                    db.remote_set_ready("x:ID:1", 5).unwrap();
+                }
+            }
+            assert_eq!(message_keeps(&db, &s), kept, "{case:?}");
+        }
     }
 
     #[test]

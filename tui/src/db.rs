@@ -1138,6 +1138,17 @@ impl Db {
             .unwrap_or(true)
     }
 
+    /// Whether a message to this session is being sent now. True when it cannot be read.
+    pub fn outbox_sends(&self, session_id: &str) -> bool {
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM outbox WHERE session_id = ?1 AND state = ?2)",
+                params![session_id, crate::outbox::SENDING],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
+    }
+
     /// Fail a message still being sent by `owner`, not one that another
     /// process has claimed since.
     pub fn outbox_fail_owned(&self, id: &str, owner: &str, error: &str) -> rusqlite::Result<()> {

@@ -221,6 +221,16 @@ impl DoneMember {
 /// (see `session::stop`).
 pub fn stop_member(sess: &mut Session, why: &str) -> bool {
     let stopped = session::stop(sess, StopReason::Finished, 0);
+    log_stopped(stopped, sess, why)
+}
+
+/// `stop_member` for the cleanup of a Done task (see `session::stop_for_cleanup`).
+fn stop_for_cleanup(sess: &mut Session, why: &str) -> bool {
+    let stopped = session::stop_for_cleanup(sess);
+    log_stopped(stopped, sess, why)
+}
+
+fn log_stopped(stopped: bool, sess: &Session, why: &str) -> bool {
     if stopped {
         log(&format!("stopped {} ({why})", sess.name));
     }
@@ -411,8 +421,21 @@ struct Wait {
     /// The first pass that saw each session busy and not open in tmux, by
     /// session id.
     busy: HashMap<String, u64>,
-    /// `TidyTask::held` as last logged.
+    /// Whom it waits for, as last logged.
     logged: String,
+}
+
+impl Wait {
+    /// The line to log when the task starts to wait for `held`, or waits for
+    /// others than the last time.
+    fn line(&mut self, task_id: &str, held: String) -> Option<String> {
+        if self.logged == held {
+            return None;
+        }
+        let line = format!("task {} is done; cleanup waits for {held}", short(task_id));
+        self.logged = held;
+        Some(line)
+    }
 }
 
 /// The waits by task id. In memory: a restart of the watcher gives every
@@ -440,15 +463,22 @@ fn note_waits(waits: &mut HashMap<String, Wait>, tasks: &mut [TidyTask], now: u6
             }
         }
         let held = t.held();
-        if !held.is_empty() && wait.logged != held {
-            lines.push(format!(
-                "task {} is done; cleanup waits for {held}",
-                short(&t.id)
-            ));
-            wait.logged = held;
+        if !held.is_empty() {
+            lines.extend(wait.line(&t.id, held));
         }
     }
     lines
+}
+
+/// Log once that the cleanup of a task waits for `held`. The caller must not
+/// hold `WAITS`.
+fn log_wait(task_id: &str, held: String) {
+    let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let waits = waits.get_or_insert_with(HashMap::new);
+    let wait = waits.entry(task_id.to_string()).or_default();
+    if let Some(line) = wait.line(task_id, held) {
+        log(&line);
+    }
 }
 
 /// Seconds between two passes of `tidy`.
@@ -577,13 +607,23 @@ fn wake_if_moved(db: &Db, task_id: &str) {
 }
 
 /// Read again just before a cleanup, which stops every session of the task
-/// whatever it does: the task is still Done, and none of its sessions is at
-/// work. False when that cannot be read; the next pass tries again.
+/// whatever it does: the task is still Done, none of its sessions is at work,
+/// and no message is on its way to them. False when that cannot be read; the
+/// next pass tries again.
 fn may_clean(db: &Db, task_id: &str, now: u64) -> bool {
     let live = session::tmux_sessions();
     !live.is_empty()
         && may_clean_with(db, task_id, &live, spawn::find_session, |s| {
-            look(s, &live, now)
+            let (mut stop, background) = look(s, &live, now);
+            // A message is on its way to it: the next pass, not one in an hour.
+            if crate::commands::try_stop_lock(&s.name).is_none() {
+                stop.pane = PaneState::Working;
+                log_wait(
+                    task_id,
+                    format!("{} (a message is on its way to it)", s.name),
+                );
+            }
+            (stop, background)
         })
 }
 
@@ -863,7 +903,7 @@ fn cleanup_with<L>(
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            if !stop_member(&mut sess, &format!("task {s} is done")) {
+            if !stop_for_cleanup(&mut sess, &format!("task {s} is done")) {
                 // Its agent may still work there; the next cleanup takes it.
                 r.kept.push(format!(
                     "{} ({}): a message is on its way to it, or another orchestra process is changing it",

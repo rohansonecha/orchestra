@@ -30,6 +30,9 @@ const END_RETRY: u64 = 600;
 /// A younger box may be one that is just being made.
 const YOUNG: u64 = 600;
 
+/// Held while `work` runs: `orchestra upgrade` waits for it before it restarts the watcher.
+pub const LOCK: &str = "upkeep";
+
 /// Time to fetch the last files of a box,
 const FETCH_LIMIT: Duration = Duration::from_secs(120);
 /// and the tries, one at each try to end it, before it ends without them.
@@ -314,17 +317,33 @@ pub fn tick(now: u64) {
         return;
     }
     std::thread::spawn(move || {
-        let mut times = TIMES
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-            .unwrap_or_default();
-        if let Err(e) = Db::open_default().and_then(|db| work(&db, &mut times, now)) {
-            super::log(&format!("upkeep: {e}"));
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                BUSY.store(0, Ordering::SeqCst);
+            }
         }
-        *TIMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(times);
-        BUSY.store(0, Ordering::SeqCst);
+        let _done = Done;
+        pass(now);
     });
+}
+
+fn pass(now: u64) {
+    let _lock = match crate::lead::try_lock(LOCK) {
+        Ok(Some(lock)) => lock,
+        // An upgrade restarts the watcher now.
+        Ok(None) => return,
+        Err(e) => return super::log(&format!("upkeep: {e}")),
+    };
+    let mut times = TIMES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_default();
+    if let Err(e) = Db::open_default().and_then(|db| work(&db, &mut times, now)) {
+        super::log(&format!("upkeep: {e}"));
+    }
+    *TIMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(times);
 }
 
 fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
