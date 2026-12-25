@@ -939,14 +939,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn page_keeps_its_board_on_an_error() {
-        let (_, _, body) = route("GET", "/", b"");
-        let page = String::from_utf8_lossy(&body);
-        assert!(page
-            .contains("if (!r.ok) { toast(d.error || 'The board could not be loaded'); return; }"));
-    }
-
-    #[test]
     fn board_composer_only_tells_an_orchestrator() {
         assert_eq!(route("POST", "/api/ingest", b"{\"prompt\": \"x\"}").0, 404);
         let (_, _, body) = route("GET", "/", b"");

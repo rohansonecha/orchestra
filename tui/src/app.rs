@@ -529,6 +529,8 @@ pub(crate) struct App {
     pub(crate) outbox: HashMap<String, Vec<OutRow>>,
     /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
+    /// No idle stops before this time: the database could not be opened.
+    pub(crate) idle_retry: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
     pub(crate) cleaning:
         Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
@@ -714,6 +716,7 @@ impl App {
             autopilot: Default::default(),
             task_models: Default::default(),
             tidied: None,
+            idle_retry: None,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
@@ -4620,6 +4623,9 @@ impl App {
     /// long. Their agent process ends; the conversation is kept and Enter
     /// resumes it.
     pub(crate) fn suspend_idle(&mut self) {
+        if self.idle_retry.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
         let Some(after) = self.config.suspend_after() else {
             return;
         };
@@ -4650,6 +4656,12 @@ impl App {
             let created = session::tmux_session_created(&self.sessions[i].name);
             if !session::idle_stop_due(created, used, after.as_secs(), now) {
                 continue;
+            }
+            // One try a minute: a locked database holds up the board.
+            if let Err(e) = Db::open_default() {
+                self.idle_retry = Some(Instant::now() + std::time::Duration::from_secs(60));
+                self.status_message = format!("Idle sessions not stopped: {e}");
+                return;
             }
             let age = created.map_or(used, |c| now.saturating_sub(c));
             if self.suspend_session(i, session::StopReason::Idle, used.min(age) / 60) {
