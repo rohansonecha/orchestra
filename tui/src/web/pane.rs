@@ -134,7 +134,8 @@ impl Pane {
                 let end = menu.flatten().map_or(self.plain.len(), |m| m.start);
                 self.codex_reply(end)
             }
-            // pi draws its text without any mark to know it by.
+            // Between turns its errors look like text.
+            (Backend::Pi, _) if state == PaneState::Working => self.pi_reply(),
             (Backend::Pi, _) => None,
         }?;
         (!reply.trim().is_empty()).then_some(reply)
@@ -142,6 +143,32 @@ impl Pane {
 
     fn lines(&self, end: usize) -> Vec<&str> {
         self.plain[..end].iter().map(String::as_str).collect()
+    }
+
+    /// pi draws its text one column in and tool output further in, and fills
+    /// the background of the user's messages.
+    fn pi_reply(&self) -> Option<String> {
+        let styles = styles(&self.ansi);
+        let is_edge = |l: &String| l.starts_with("──");
+        let bottom = self.plain.iter().rposition(is_edge)?;
+        let top = self.plain[..bottom].iter().rposition(is_edge)?;
+        let asked = styles[..top].iter().rposition(|s| s.filled)?;
+        let is_step = |i: &usize| {
+            let l = &self.plain[*i];
+            l.starts_with('●') || l.starts_with("  ⎿") || styles[*i].italic || styles[*i].filled
+        };
+        let step = (asked..top).rfind(is_step)?;
+        let is_text = |l: &String| l.starts_with(' ') && !l[1..].starts_with(' ') && l.len() > 1;
+        let from = step + 1 + self.plain[step + 1..top].iter().position(is_text)?;
+        let mut text: Vec<&str> = self.plain[from..top]
+            .iter()
+            .map(|l| l.strip_prefix(' ').unwrap_or(l).trim_end())
+            .take_while(|l| !l.starts_with("Steering: ") && !l.starts_with("Follow-up: "))
+            .collect();
+        while text.last().is_some_and(|l| l.is_empty()) {
+            text.pop();
+        }
+        Some(app::unwrap_pane_text(&text))
     }
 
     /// Codex starts each step with `•`, and its input box with `›`.
@@ -168,7 +195,7 @@ impl Pane {
             .iter()
             .any(|s| block[0]["• ".len()..].starts_with(s));
         // Its reasoning is in italics.
-        if is_tool || is_italic(&self.ansi[at]) {
+        if is_tool || styles(&self.ansi)[at].italic {
             return None;
         }
         let mut text = vec![block[0]["• ".len()..].trim_end()];
@@ -205,14 +232,61 @@ const CODEX_STEPS: &[&str] = &[
     "Context compacted",
 ];
 
-fn is_italic(ansi: &str) -> bool {
-    ansi.split("\x1b[").skip(1).any(|s| {
-        s.split_once('m').is_some_and(|(codes, _)| {
-            !codes.starts_with("38")
-                && !codes.starts_with("48")
-                && codes.split(';').any(|c| c == "3")
-        })
-    })
+/// How a line's first letter or digit is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Style {
+    italic: bool,
+    /// It has a background of its own.
+    filled: bool,
+}
+
+/// The style of each line; tmux writes only what changes, across lines too.
+fn styles(ansi: &[String]) -> Vec<Style> {
+    let mut now = Style::default();
+    let mut out = Vec::with_capacity(ansi.len());
+    for line in ansi {
+        let mut first = None;
+        let mut parts = line.split("\x1b[");
+        let mut see = |text: &str, now: Style| {
+            if first.is_none() && text.contains(char::is_alphanumeric) {
+                first = Some(now);
+            }
+        };
+        see(parts.next().unwrap_or(""), now);
+        for part in parts {
+            let Some(end) = part.find(|c: char| c.is_ascii_alphabetic()) else {
+                continue;
+            };
+            if part[end..].starts_with('m') {
+                now.apply(&part[..end]);
+            }
+            see(&part[end + 1..], now);
+        }
+        out.push(first.unwrap_or_default());
+    }
+    out
+}
+
+impl Style {
+    fn apply(&mut self, codes: &str) {
+        let codes: Vec<&str> = codes.split(';').collect();
+        let mut i = 0;
+        while i < codes.len() {
+            match codes[i] {
+                "" | "0" => *self = Style::default(),
+                "3" => self.italic = true,
+                "23" => self.italic = false,
+                "49" => self.filled = false,
+                // A colour's own numbers follow it.
+                c @ ("38" | "48") => {
+                    self.filled |= c == "48";
+                    i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
 }
 
 /// The rule above Claude Code's input box.
@@ -847,6 +921,27 @@ RULE
         assert_eq!(live("• Fine.\n\n• Ran ls\n  └ a"), None);
         assert_eq!(live("• \u{1b}[2;3mI think so\u{1b}[0m"), None);
         assert_eq!(live(""), None);
+    }
+
+    #[test]
+    fn pi_writes_a_reply() {
+        let live = |turn: &str| {
+            let p = pane(&format!(
+                " Warning: old tmux\n\n\u{1b}[48;2;240;240;240m\n tell me about rivers\n\n\u{1b}[49m \u{1b}[3mThinking...\u{1b}[0m\n\n{turn}\n\n── ⠧ Working ─────────────\n\u{1b}[7m \u{1b}[0m\nRULE\n /w\n 1.9%/100k (auto)\n"
+            ));
+            p.reply(Backend::Pi, p.state())
+        };
+        assert_eq!(live(""), None);
+        assert_eq!(live(" I will list the").as_deref(), Some("I will list the"));
+        let tool = " I will list.\n\n\u{1b}[32m●\u{1b}[39m \u{1b}[1mBash\u{1b}[0m(ls -a)\n  ⎿  .\n     ..\n";
+        assert_eq!(live(tool), None);
+        assert_eq!(
+            live(&format!(
+                "{tool}\n \u{1b}[1mResult\u{1b}[0m\n\n Rivers are the \u{1b}[3moldest\u{1b}[0m of\n them.\n\n Steering: hurry"
+            ))
+            .as_deref(),
+            Some("Result\n\nRivers are the oldest of them.")
+        );
     }
 
     #[test]
