@@ -110,7 +110,8 @@ function Stage({ before }) {
   const state = useStore(s => s.state);
   const openChat = useStore(s => s.openChat);
   const stage = useRef(null);
-  const split = useMedia('(min-width: 900px)');
+  const wide = useMedia('(min-width: 900px)');
+  const split = !usePhone() && wide;
   const [share, setShare] = useState(() => clamp(Number(local.get(SHARE, 0.5)) || 0.5, 0.2, 0.8));
   const { chat, panel, view } = plan(route, state, openChat);
   useEffect(() => { if (chat) followChat(chat); }, [chat]);

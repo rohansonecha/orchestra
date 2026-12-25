@@ -90,7 +90,8 @@ export function useMedia(query) {
   return on;
 }
 
-export const PHONE = '(max-width: 767px)';
+/** Also a phone on its side, which is as wide as a small laptop's window. */
+export const PHONE = '(max-width: 767px), (max-height: 500px) and (pointer: coarse)';
 export const usePhone = () => useMedia(PHONE);
 /** A finger, not a mouse: Enter breaks the line, nothing shows on hover. */
 export const isTouch = () => matchMedia('(pointer: coarse)').matches;

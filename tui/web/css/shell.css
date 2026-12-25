@@ -75,8 +75,8 @@
 .side-loading i, .thread-in.loading i { display: block; height: 13px; border-radius: 7px; background: var(--fill); animation: pulse 1.6s ease-in-out infinite; }
 
 /* ---- drawer (phone) ---- */
-.drawer { position: fixed; z-index: 60; top: 0; bottom: 0; left: 0; width: min(86vw, 340px); transform: translateX(-102%); transition: transform .24s cubic-bezier(.2, .8, .25, 1), visibility 0s .24s; visibility: hidden; background: var(--side); }
-.drawer .side { width: 100%; padding-top: var(--safe-t); }
+.drawer { position: fixed; z-index: 60; top: 0; bottom: 0; left: 0; width: calc(min(86vw, 340px) + var(--safe-l)); transform: translateX(-102%); transition: transform .24s cubic-bezier(.2, .8, .25, 1), visibility 0s .24s; visibility: hidden; background: var(--side); }
+.drawer .side { width: 100%; padding-top: var(--safe-t); padding-left: var(--safe-l); }
 .drawer-scrim { position: fixed; z-index: 59; inset: 0; background: var(--scrim); opacity: 0; pointer-events: none; transition: opacity .24s; }
 .drawer-open .drawer { transform: none; visibility: visible; box-shadow: var(--shadow-2); transition: transform .24s cubic-bezier(.2, .8, .25, 1); }
 .drawer-open .drawer-scrim { opacity: 1; pointer-events: auto; }
@@ -114,7 +114,7 @@
 .search-list { overflow: auto; overscroll-behavior: contain; padding: 6px; min-height: 200px; }
 .search-list .menu-item[aria-selected="true"] { background: var(--press); } .search-list .menu-item:hover:not([aria-selected="true"]) { background: none; }
 .search-list .row-lead { margin: 0; width: 16px; }
-@media (max-width: 767px) {
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .backdrop:has(> .search) { align-items: flex-end; padding: 0; }
   .modal.search { max-height: none; height: calc(100% - var(--safe-t) - 20px); }
   .search-list { flex: 1; } .search-list .menu-item { min-height: 52px; font-size: 16px; }

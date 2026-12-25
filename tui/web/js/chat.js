@@ -1,13 +1,13 @@
 // chat.js — One chat: its header, the messages, the bar for approvals and
 // questions, and the composer.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
-import { path, post, sendApproval } from './api.js';
-import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, useStore } from './store.js';
+import { path, post } from './api.js';
+import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, store, useStore } from './store.js';
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
 import { ComposerBox } from './composer.js';
 import { Item, Pending } from './thread.js';
-import { chatHref, chatMenu, interrupt, resumeChat, run, setModel, taskMenu } from './actions.js';
+import { chatHref, chatMenu, interrupt, resumeChat, run, setModel, taskMenu, useApproval } from './actions.js';
 import { Badge, Button, EmptyState, Icon, IconButton, Menu, Spinner, StatusDot, Toggle, cx, local, memo, toast, usePhone } from './ui.js';
 
 const enc = encodeURIComponent;
@@ -189,6 +189,7 @@ function Thread({ data, onSentRef }) {
   const mark = () => { touched.current = Date.now(); };
   const onScroll = () => {
     const el = box.current, a = at.current;
+    if (!el) return; // the chat was left meanwhile
     const end = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;
     if (end) { a.stick = true; setAway(false); setFresh(false); } else if (el.scrollTop < a.top - 1 || Date.now() - touched.current < 1500) {
       a.stick = false;
@@ -229,17 +230,10 @@ const NEED = { plan: 'The plan is ready for your approval', merge: 'Ready to mer
 
 function ApprovalBar({ task, state, onReply }) {
   const need = task.needs_rohan;
-  const key = `${task.id}/${need.gate}/${need.doc}`;
-  const [sent, setSent] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { sent, busy, approve } = useApproval(task);
   const doc = task.docs.find(d => d.key === need.doc);
-  const approve = async () => {
-    setBusy(true);
-    if (await run(() => sendApproval(task.id, need.gate), '')) setSent(key);
-    setBusy(false);
-  };
   const next = need.gate && state.phases.find(p => p.gate === need.gate);
-  if (sent === key) return html`<div class="bar done" role="status"><${Icon} name="check" /><div class="bar-text">Approved. The orchestrator goes on.</div></div>`;
+  if (sent) return html`<div class="bar done" role="status"><${Icon} name="check" /><div class="bar-text">Approved. The orchestrator goes on.</div></div>`;
   return html`<div class="bar" role="region" aria-label="Approval">
     <div class="bar-text"><b>${need.gate ? NEED[need.gate] || `Waiting for your ${need.gate} approval` : `${doc ? doc.label : 'A document'} waits for your answer`}</b>
       ${next && html`<small>Next: ${next.label}</small>`}</div>
@@ -366,7 +360,7 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
           if (command) toast(`Sent ${command[0]}. Its answer shows in the terminal.`, { action: { label: 'Open terminal', onClick: () => navigate(`#/terminal/${enc(id)}`) } });
           return r;
         }}
-        onSent=${() => { if (onSentRef.current) onSentRef.current(); refresh(); }} />
+        onSent=${() => { if (onSentRef.current && store.get().openChat === id) onSentRef.current(); refresh(); }} />
     </div></div>
   </div>`;
 }

@@ -220,7 +220,7 @@
   .bd-workers a:hover, .bd-meta a:hover, .doc-tabs a:hover, .art-group h2 a:hover { color: var(--text); }
 }
 
-@media (max-width: 767px) {
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .pn-head { padding: calc(6px + var(--safe-t)) 12px 6px 16px; }
   .pn-narrow, .pn-wide { padding: 8px 16px 48px; }
   .pn-row { min-height: 60px; }
@@ -250,3 +250,21 @@
   .term-screen { margin: 0; padding: 10px 8px; border-width: 1px 0; border-radius: 0; box-shadow: none !important; }
 }
 @media (prefers-reduced-motion: reduce) { .pn-skeleton span { animation: none; } }
+
+/* ---- fingers ---- */
+/* 44 px to press, also where the control looks smaller. */
+@media (pointer: coarse) {
+  .icon-btn, .model-btn, .chip, .tabs a, .btn, .cbox-send, .tools-head, .md-code-head button, .fold, .pn-chip, .pn-pick, .pn-segments button, .term-fit, .bd-workers a, .bd-need { position: relative; }
+  .icon-btn::after, .model-btn::after, .chip::after, .tabs a::after, .btn::after, .cbox-send::after, .tools-head::after, .md-code-head button::after, .fold::after,
+  .pn-chip::after, .pn-pick::after, .pn-segments button::after, .term-fit::after, .bd-workers a::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 44px; transform: translateY(-50%); }
+  .icon-btn::after, .cbox-send::after { left: 50%; right: auto; width: 44px; transform: translate(-50%, -50%); }
+  .head-tabs { padding-top: 6px; padding-bottom: 8px; margin-top: -6px; }
+  .head-title h1:has(.title-btn) { overflow: visible; }
+  .title-btn { padding-top: 11px; padding-bottom: 11px; margin: -11px 0; }
+  .head-sub { pointer-events: none; } .head-sub a { pointer-events: auto; }
+  .art-group h2 a { padding: 12px 0; margin: -12px 0; }
+  .term-pad .term-keys button, .cbox textarea { min-height: 44px; }
+  .title-input, .search-field input { font-size: 16px; }
+  .doc-tabs a { padding: 12px 0; }
+  .side .row > a, .side .row.worker > a, .group-toggle, .done-toggle, .call-head, .pn-choice, .ask-options button { min-height: 44px; }
+}

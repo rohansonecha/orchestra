@@ -2,7 +2,7 @@
 import { html, useEffect, useState } from '../vendor/preact-htm.js';
 import { post } from './api.js';
 import { navigate, refresh, useRoute, useStore } from './store.js';
-import { Icon, Menu, local } from './ui.js';
+import { Icon, Menu, local, toast } from './ui.js';
 import { ComposerBox, drafts } from './composer.js';
 import { messageId, startsAs } from './boardlogic.js';
 import { openNewProject } from './project.js';
@@ -56,6 +56,7 @@ function NewTask({ asked }) {
   const repo = picks.repo || project.repo;
 
   const send = async ({ text, parts, images }) => {
+    const here = location.hash;
     const body = { project: project.name, text, parts, images };
     if (!lead) {
       Object.assign(body, { phase: phase.key, mode });
@@ -70,7 +71,10 @@ function NewTask({ asked }) {
     set({ phase: null, repo: null, model: null, mode: null, lead: false });
     // The chat must be known before its page opens.
     await refresh();
-    navigate(`#/chat/${encodeURIComponent(r.chat_id)}`);
+    const chat = `#/chat/${encodeURIComponent(r.chat_id)}`;
+    // Not when Rohan reads or writes elsewhere by now.
+    if (location.hash === here) navigate(chat);
+    else toast(lead ? 'Sent to the orchestrator' : 'Task started', { action: { label: 'Open', onClick: () => navigate(chat) } });
   };
 
   // Choices that belong to a project do not go along to another one.

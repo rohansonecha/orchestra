@@ -1,8 +1,9 @@
 // actions.js — What the menus of a task, a chat and a project do. The sidebar
 // and the chat's header share it.
-import { del, path, post } from './api.js';
+import { del, path, post, sendApproval } from './api.js';
 import { gatesPassed } from './boardlogic.js';
-import { chatById, isDone, navigate, store } from './store.js';
+import { useState } from '../vendor/preact-htm.js';
+import { chatById, isDone, navigate, store, useStore } from './store.js';
 import { confirmDialog, openMenuAt, promptDialog, toast } from './ui.js';
 
 const enc = encodeURIComponent;
@@ -22,6 +23,37 @@ export async function run(job, done) {
     toast(e.message, { ms: 5000 });
     return false;
   }
+}
+
+// ---- approvals ----
+
+// Given here, and the state still says "waiting": {task id: {key, at}}. The chat
+// and the document share it, so that one approval is not given twice.
+const given = new Map();
+const GIVEN_MS = 180000; // then the agent did not take it: the button is back
+const needKey = need => JSON.stringify([need.doc, need.gate]);
+store.subscribe(() => {
+  const { state } = store.get();
+  for (const [id, g] of given) {
+    const task = state && state.tasks.find(t => t.id === id);
+    if (state && (!task || !task.needs_rohan || needKey(task.needs_rohan) !== g.key || Date.now() - g.at > GIVEN_MS)) given.delete(id);
+  }
+});
+
+/** {sent, busy, approve} of what `task` waits for. */
+export function useApproval(task) {
+  const need = task.needs_rohan;
+  const [busy, setBusy] = useState(false);
+  useStore(s => s.approvals);
+  const approve = async () => {
+    setBusy(true);
+    if (await run(() => sendApproval(task.id, need.gate), '')) {
+      given.set(task.id, { key: needKey(need), at: Date.now() });
+      store.set({ approvals: (store.get().approvals || 0) + 1 });
+    }
+    setBusy(false);
+  };
+  return { sent: !!need && given.has(task.id) && given.get(task.id).key === needKey(need), busy, approve };
 }
 
 const GATE = {

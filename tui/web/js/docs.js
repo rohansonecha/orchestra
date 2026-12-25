@@ -1,11 +1,11 @@
 // docs.js — A task's documents, for reading and approving.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
-import { get, path, sendApproval } from './api.js';
+import { get, path } from './api.js';
 import { navigate, taskById, useStore } from './store.js';
 import { Badge, Button, EmptyState, Icon, IconButton, isTouch, usePhone } from './ui.js';
 import { Markdown } from './md.js';
 import { docChips } from './boardlogic.js';
-import { run } from './actions.js';
+import { useApproval } from './actions.js';
 import { ChatBack, PageHead, Skeleton } from './widgets.js';
 
 const EVERY = 5000;
@@ -74,12 +74,9 @@ function useFitted(ref, body) {
 /// Approve, or go and say what to change.
 function ApproveBar({ task, doc, label }) {
   const need = task.needs_rohan;
-  const [sent, setSent] = useState(null);
-  const [busy, setBusy] = useState(false);
+  const { sent, busy, approve } = useApproval(task);
   const openChat = useStore(s => s.openChat);
   const chat = task.chats[0];
-  // The state can say "waiting" a little longer than the approval takes.
-  const key = need ? `${task.id}/${need.doc}/${need.gate}` : null;
   if (!need || need.doc !== doc) return null;
   // Beside the chat the document stays, to look at while writing.
   const write = () => {
@@ -89,12 +86,7 @@ function ApproveBar({ task, doc, label }) {
     if (!isTouch()) setTimeout(focus, 60);
   };
   const toChat = html`<${Button} onClick=${write} disabled=${!chat}>${need.gate ? 'Ask for changes' : 'Answer in the chat'}<//>`;
-  if (sent === key) return html`<div class="doc-bar"><span class="doc-bar-text">Approved. The orchestrator carries on.</span></div>`;
-  const approve = async () => {
-    setBusy(true);
-    if (await run(() => sendApproval(task.id, need.gate))) setSent(key);
-    setBusy(false);
-  };
+  if (sent) return html`<div class="doc-bar"><span class="doc-bar-text">Approved. The orchestrator carries on.</span></div>`;
   return html`<div class="doc-bar" role="region" aria-label="Approval">
     <span class="doc-bar-text">${need.gate === 'merge' ? 'Ready to merge when you approve.'
       : need.gate ? `The ${label.toLowerCase()} waits for your approval.` : 'This waits for your answer.'}</span>

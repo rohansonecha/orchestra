@@ -161,7 +161,7 @@ function Box({ draftKey, placeholder, autofocus, sendLabel, disabled, tools, onS
 }
 
 function grow(el) {
-  const max = Math.max(110, Math.min(innerHeight * 0.36, 340));
+  const max = Math.max(72, Math.min(document.getElementById('app').clientHeight * 0.36, 340)); // the part above the keyboard
   el.style.height = 'auto';
   const tall = el.scrollHeight;
   el.style.height = `${Math.min(tall, max)}px`;
