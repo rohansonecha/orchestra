@@ -72,6 +72,22 @@ def burst(tui, data, resize):
     return len(data)
 
 
+def wait_for(tui, want, seconds):
+    """Wait until status(tui) is want. Returns whether it was, and what the
+    TUI reported on the way: keys that are late still grow at the end, keys
+    that are lost do not."""
+    start, seen = time.monotonic(), []
+
+    def done():
+        now = status(tui)
+        if not seen or seen[-1][1] != now:
+            seen.append((time.monotonic() - start, now))
+        return now == want
+
+    ok = tui.pump(seconds, done)
+    return ok, ", ".join(f"{at:.1f} s: {counts}" for at, counts in seen)
+
+
 def stopped(tui):
     return os.waitpid(tui.pid, os.WUNTRACED | os.WNOHANG)[0] == tui.pid
 
@@ -117,11 +133,13 @@ def run(name, tui):
         left = burst(tui, data, how == "resize")
         if left:
             return name, f"the TUI stopped reading: {left} of {len(data)} bytes not taken; {status(tui)}"
-    if not tui.pump(30, lambda: status(tui) == (keys, chars)):
-        if took >= GIVE_UP:
-            return name, TOO_LATE
-        return name, f"(keys, prompt characters) are {status(tui)}, not {(keys, chars)}"
-    return name, ""
+    ok, seen = wait_for(tui, (keys, chars), 30)
+    if ok:
+        print(f"{name}: (keys, prompt characters) at {seen}")
+        return name, ""
+    if took >= GIVE_UP:
+        return name, TOO_LATE
+    return name, f"(keys, prompt characters) are not {(keys, chars)} after 30 s; at {seen}"
 
 
 def run_all(names):

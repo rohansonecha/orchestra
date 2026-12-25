@@ -58,6 +58,32 @@ fn run_inside(worktree: &Path, args: &[&str]) -> Result<String, String> {
     run_git(git.current_dir(worktree), args)
 }
 
+/// How often, and how long apart, git runs again while another worktree is
+/// half made or half removed.
+const HALF_MADE_TRIES: u32 = 10;
+const HALF_MADE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether git died because another process was just adding or removing a
+/// worktree. `git worktree add` creates `.git/worktrees/<name>/commondir`
+/// empty and fills it a moment later; `remove` can delete the folder after
+/// git listed it. Any git command that goes through the worktrees in between
+/// dies. Tasks started at once hit that.
+fn half_made(error: &str) -> bool {
+    error.contains("/worktrees/")
+        && (error.contains("/commondir") || error.contains("Invalid path '"))
+}
+
+/// Run `git` again while it fails for the reason `half_made` finds.
+fn past_half_made<T>(mut git: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    for _ in 1..HALF_MADE_TRIES {
+        match git() {
+            Err(e) if half_made(&e) => std::thread::sleep(HALF_MADE_PAUSE),
+            done => return done,
+        }
+    }
+    git()
+}
+
 fn run_git(git: &mut Command, args: &[&str]) -> Result<String, String> {
     // The subcommand, without `-c` settings before it, or its options and
     // what follows them, such as a long path.
@@ -67,18 +93,17 @@ fn run_git(git: &mut Command, args: &[&str]) -> Result<String, String> {
         let words = words.take_while(|a| !a.starts_with('-'));
         words.copied().collect::<Vec<_>>().join(" ")
     };
-    let out = git
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("git {}: {e}", name()))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let reason: Vec<&str> = stderr.split_whitespace().collect();
-        Err(format!("git {} failed: {}", name(), reason.join(" ")))
-    }
+    git.args(args).stdin(Stdio::null());
+    past_half_made(|| {
+        let out = git.output().map_err(|e| format!("git {}: {e}", name()))?;
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).to_string())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let reason: Vec<&str> = stderr.split_whitespace().collect();
+            Err(format!("git {} failed: {}", name(), reason.join(" ")))
+        }
+    })
 }
 
 /// How long the fetch before a new worktree may take.
@@ -96,17 +121,19 @@ pub fn fetch(
     cmd.args(["fetch", "--quiet", remote, branch])
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0");
-    let out = crate::proc::output_within(&mut cmd, limit).map_err(|e| match e.kind() {
-        std::io::ErrorKind::TimedOut => format!("git fetch {remote} {branch} timed out"),
-        _ => format!("git fetch: {e}"),
-    })?;
-    if out.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "git fetch {remote} {branch} failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    ))
+    past_half_made(|| {
+        let out = crate::proc::output_within(&mut cmd, limit).map_err(|e| match e.kind() {
+            std::io::ErrorKind::TimedOut => format!("git fetch {remote} {branch} timed out"),
+            _ => format!("git fetch: {e}"),
+        })?;
+        if out.status.success() {
+            return Ok(());
+        }
+        Err(format!(
+            "git fetch {remote} {branch} failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    })
 }
 
 /// Fetch the branch behind a remote-tracking `base_ref` (`origin/main` →
@@ -173,32 +200,18 @@ pub fn create_worktree_from(
 
     let path = parent.join(name);
     let path_s = path.to_string_lossy().to_string();
-    // `git worktree add` can fail (a hook, a filter) after it made the branch
-    // or the folder. Undo that, but never touch one that was here before.
-    let branch_ref = format!("refs/heads/{branch}");
-    let fresh = !path.exists()
-        && git(
-            &repo.root,
-            &["rev-parse", "--verify", "--quiet", &branch_ref],
-        )
-        .is_none();
-    let added = run(
+    if path.exists() {
+        return Err(format!("{} exists", path.display()));
+    }
+    // Not `git worktree add -b`: when that fails halfway it leaves the branch,
+    // and could not run again. This fails if the branch was here before.
+    run(&repo.root, &["branch", "--no-track", &branch, base_ref])?;
+    if let Err(e) = run(
         &repo.root,
-        &[
-            "worktree",
-            "add",
-            "--quiet",
-            "--no-track",
-            "-b",
-            &branch,
-            &path_s,
-            base_ref,
-        ],
-    );
-    if let Err(e) = added {
-        if fresh {
-            let _ = remove_worktree(&repo.root, &path, &branch);
-        }
+        &["worktree", "add", "--quiet", &path_s, &branch],
+    ) {
+        // It can also fail (a hook, a filter) after it made the folder.
+        let _ = remove_worktree(&repo.root, &path, &branch);
         return Err(e);
     }
 
@@ -350,7 +363,10 @@ pub fn make_again(
             branch: branch.to_string(),
             base: base.to_string(),
         };
-        (made, add(&["--no-track", "-b", branch, &path_s, base]))
+        // In two steps, as in `create_worktree_from`.
+        let new = ["branch", "--no-track", branch, base];
+        let added = run(root, &[hooks(received), &new].concat());
+        (made, added.and_then(|_| add(&[&path_s, branch])))
     };
     if let Err(e) = added {
         let _ = remove_worktree_keep_branch(root, path);
@@ -382,7 +398,8 @@ fn ensure_excluded(root: &Path) {
         next.push('\n');
     }
     next.push_str("# orchestra session worktrees\n/.orchestra/\n");
-    let _ = std::fs::write(&exclude, next);
+    // Two tasks may start at once: neither may read half of the file.
+    let _ = crate::paths::write_atomic(&exclude, &next);
 }
 
 /// Copy gitignored files matching `.worktreeinclude` (gitignore syntax) from
@@ -781,6 +798,64 @@ mod tests {
         assert!(!e.contains("--quiet"), "{e}");
         let e = run(tmp.path(), &["-c", "a.b=c", "commit", "-qm", "x"]).unwrap_err();
         assert!(e.starts_with("git commit failed: "), "{e}");
+    }
+
+    /// Another worktree of `clone` as `git worktree add` leaves it for a
+    /// moment: its `commondir` is still empty. Returns that file.
+    fn half_made_worktree(clone: &Path) -> PathBuf {
+        let dir = clone.join(".git/worktrees/other");
+        std::fs::create_dir_all(&dir).unwrap();
+        // git's own mark, so that nothing prunes it meanwhile.
+        std::fs::write(dir.join("locked"), "initializing").unwrap();
+        std::fs::write(dir.join("HEAD"), "ref: refs/heads/other\n").unwrap();
+        std::fs::write(dir.join("gitdir"), "/nowhere/other/.git\n").unwrap();
+        std::fs::write(dir.join("commondir"), "").unwrap();
+        dir.join("commondir")
+    }
+
+    #[test]
+    fn only_a_worktree_in_between_makes_git_run_again() {
+        for e in [
+            "fatal: failed to read .git/worktrees/a/commondir: Success",
+            "fatal: Invalid path '/r/.git/worktrees/a': No such file or directory",
+        ] {
+            assert!(half_made(e), "{e}");
+        }
+        let e = "fatal: '/r/.orchestra/worktrees/a' already exists";
+        assert!(!half_made(e), "{e}");
+    }
+
+    #[test]
+    fn a_worktree_is_made_while_another_is_half_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let commondir = half_made_worktree(&clone);
+        let e = run_git(
+            Command::new("git").current_dir(&clone),
+            &["worktree", "list"],
+        );
+        assert!(e.unwrap_err().contains("commondir"), "git reads the file");
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(3 * HALF_MADE_PAUSE);
+            std::fs::write(commondir, "../..\n").unwrap();
+        });
+        let wt = create_worktree(&repo, "a").unwrap();
+        other.join().unwrap();
+        assert!(wt.path.join("README").exists());
+        assert_eq!(wt.warnings, Vec::<String>::new());
+        assert_eq!(current_branch(&wt.path).as_deref(), Some("worktree-a"));
+    }
+
+    #[test]
+    fn a_worktree_that_stays_half_made_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        half_made_worktree(&clone);
+        let made = create_worktree(&detect(&clone).unwrap(), "a");
+        let e = made.err().expect("refused");
+        assert!(e.contains("commondir"), "{e}");
+        assert!(!clone.join(".orchestra/worktrees/a").exists());
     }
 
     #[test]
