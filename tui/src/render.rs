@@ -53,6 +53,15 @@ pub(crate) fn ago(ts: u64) -> String {
     }
 }
 
+/// The footer while an overlay is open: what its keys do.
+fn overlay_hint(o: &Overlay) -> &'static str {
+    match o {
+        Overlay::Picker(_) => "enter to select · 1–9 to pick · type to filter · esc to cancel",
+        Overlay::Bug { .. } => "enter to file this issue (public) · esc to cancel",
+        Overlay::Text { .. } | Overlay::Help => "any key to close",
+    }
+}
+
 fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
     match &app.overlay {
         None => None,
@@ -407,18 +416,17 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         ),
     };
     let overlay = build_overlay(app);
-    let renaming = app.rename_session.is_some() && app.input_mode == InputMode::Rename;
+    // An open overlay has the keys, so the footer names those.
+    let renaming = app.rename_session.is_some()
+        && app.input_mode == InputMode::Rename
+        && app.overlay.is_none();
     let footer_is_status = !app.status_message.is_empty() && !renaming;
     let footer = if renaming {
         "rename — enter to save · esc to cancel · empty resets to the default name".into()
     } else if footer_is_status {
         app.status_message.clone()
-    } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
-        "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
-    } else if matches!(app.overlay, Some(Overlay::Bug { .. })) {
-        "enter to file this issue (public) · esc to cancel".into()
-    } else if matches!(app.overlay, Some(Overlay::Text { .. })) {
-        "any key to close".into()
+    } else if let Some(o) = &app.overlay {
+        overlay_hint(o).into()
     } else {
         format!("⏵ {} · / for commands · ? for shortcuts", default.label())
     };
@@ -980,9 +988,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
     let footer = if !app.status_message.is_empty() {
         app.status_message.clone()
-    } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
-        // Also when `/switch` in the reply box opened it.
-        "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
+    } else if let Some(o) = &app.overlay {
+        overlay_hint(o).into()
     } else if app.input_mode == InputMode::Rename {
         "rename — enter to save · esc to cancel".into()
     } else if app.input_mode == InputMode::NewProject {
