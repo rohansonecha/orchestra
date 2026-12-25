@@ -41,6 +41,11 @@ impl SailError {
         Self { status, text }
     }
 
+    /// No answer came: no network, or Sail is down.
+    pub fn unreachable(&self) -> bool {
+        self.status == 0
+    }
+
     /// Sail does not know this box.
     pub fn not_found(&self) -> bool {
         self.status == 404
@@ -488,6 +493,24 @@ impl Sail {
     fn clean(&self, text: &str) -> String {
         text.replace(&self.key, "***")
     }
+}
+
+/// The body at `url` when it answers 200 within `secs` seconds. The address may
+/// hold a secret: it stays out of curl's arguments and out of every error.
+pub fn fetch(url: &str, secs: u64) -> Option<String> {
+    let mut child = Command::new("curl")
+        .args(["-q", "-s", "-f", "-K", "-"])
+        .env_remove("SAIL_API_KEY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(format!("url = {}\nmax-time = {secs}\n", quoted(url)).as_bytes());
+    }
+    let out = child.wait_with_output().ok()?;
+    (out.status.success()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The key as the env file has it now; a value that needs a shell comes from

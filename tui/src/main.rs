@@ -302,6 +302,15 @@ fn main() -> anyhow::Result<()> {
                 }
                 return Ok(());
             }
+            "artifact" => {
+                watch::ensure();
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = artifact::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             "phase" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = phases::run_cli(&a) {

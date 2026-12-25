@@ -6,7 +6,8 @@
 // A single-row lease in the DB keeps it to one process. Every 5 s it reads
 // every open task's documents, decides with docwatch::decide, and sends
 // (resuming a stopped session first). When the binary is rebuilt it
-// re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
+// re-execs itself. Once a day it also syncs Sail's model list (sail.rs), and
+// it ends the artifacts whose task is over (artifact.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -134,6 +135,7 @@ pub fn run() -> anyhow::Result<()> {
                 tick(&db, now);
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
+                crate::artifact::tick(&db, now);
             }
             Ok(false) => {
                 refused += 1;
