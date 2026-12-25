@@ -246,7 +246,8 @@ function ApprovalBar({ task, state, onReply }) {
 
 function PromptBar({ id, prompt }) {
   const [sent, setSent] = useState(null);
-  const say = prompt && JSON.stringify(prompt);
+  // Not the text: it can count down.
+  const say = prompt && prompt.id + JSON.stringify(prompt.options);
   // Refused, or the same menu is back: the buttons work again.
   useEffect(() => { if (!sent) return undefined; const t = setTimeout(() => setSent(null), 6000); return () => clearTimeout(t); }, [sent]);
   const terminal = html`<${Button} size="small" kind="quiet" icon="terminal" onClick=${() => navigate(`#/terminal/${enc(id)}`)}>Open terminal<//>`;

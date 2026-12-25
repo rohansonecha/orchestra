@@ -587,10 +587,11 @@ impl Menu {
         })
     }
 
-    /// Names the question, the same while its boxes are ticked.
+    /// Names the question, the same while its boxes are ticked and while it
+    /// counts down.
     pub fn id(&self) -> String {
         let mut h = DefaultHasher::new();
-        self.text.hash(&mut h);
+        without_countdown(&self.text).hash(&mut h);
         for o in &self.options {
             let label = o.label.strip_prefix('[').and_then(|l| l.split_once("] "));
             label.map_or(o.label.as_str(), |(_, l)| l).hash(&mut h);
@@ -605,6 +606,41 @@ impl Menu {
             .map(|o| json!({"key": o.key, "label": o.label, "description": o.description}))
             .collect();
         json!({"id": self.id(), "text": self.text, "options": options})
+    }
+}
+
+/// `text` without the time left in "Claude Code will automatically block this
+/// request in 1:02". Only that time: two commands can differ in another one.
+/// The lines wrap elsewhere when it gets shorter.
+fn without_countdown(text: &str) -> String {
+    let is_time = |w: &str| {
+        w.starts_with(|c: char| c.is_ascii_digit())
+            && w.chars()
+                .all(|c| c.is_ascii_digit() || ":hms,.".contains(c))
+    };
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    let says = ["will", "automatically", "block", "this", "request", "in"];
+    let at = words.windows(says.len()).position(|w| w == says);
+    if let Some(from) = at.map(|i| i + says.len()) {
+        let times = words[from..].iter().take_while(|w| is_time(w)).count();
+        words.drain(from..from + times);
+    }
+    words.join(" ")
+}
+
+/// A line that says how much of a long prompt is out of sight: "↑ 34 more
+/// lines".
+fn is_scroll_hint(l: &str) -> bool {
+    let rest = l.trim().strip_prefix(['↑', '↓']).unwrap_or("").trim_start();
+    let word = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+    word.len() < rest.len() && word.trim_start().starts_with("more line")
+}
+
+/// `label` without a scroll hint drawn at its end.
+fn without_scroll_hint(label: &str) -> &str {
+    match label.rfind(['↑', '↓']) {
+        Some(i) if is_scroll_hint(&label[i..]) => label[..i].trim_end(),
+        _ => label,
     }
 }
 
@@ -653,7 +689,8 @@ fn numbered_rows(lines: &[String], cursor: usize, end: usize) -> Option<(Vec<Row
             let stop = found.get(k + 1).copied().or(send).unwrap_or(end);
             Row {
                 line,
-                label: without_box(number(line).map_or("", |(_, _, l)| l)).to_string(),
+                label: without_scroll_hint(without_box(number(line).map_or("", |(_, _, l)| l)))
+                    .to_string(),
                 description: description(lines, line + 1, stop),
             }
         })
@@ -675,7 +712,7 @@ fn is_send(t: &str) -> bool {
 fn description(lines: &[String], from: usize, to: usize) -> Vec<String> {
     lines[from..to]
         .iter()
-        .take_while(|l| !is_line(l))
+        .take_while(|l| !is_line(l) && !is_scroll_hint(l))
         .map(|l| without_box(l.trim()).to_string())
         .take_while(|l| !l.is_empty() && !l.starts_with(['│', '┌', '└', '├']))
         .collect()
@@ -991,6 +1028,34 @@ RULE
         assert_eq!(live("• Fine.\n\n• Ran ls\n  └ a"), None);
         assert_eq!(live("• \u{1b}[2;3mI think so\u{1b}[0m"), None);
         assert_eq!(live(""), None);
+    }
+
+    #[test]
+    fn a_countdown_does_not_change_the_question() {
+        let menu = |command: &str, left: &str, no: &str| {
+            let screen = format!(
+                "RULE\n Bash command\n\n   {command}\n\n ⚠ Claude Code will automatically block this request in {left}, to avoid\n holding up an unattended session\n\n Do you want to proceed?\n ❯ 1. Yes\n   {no}\n\n Esc to cancel · Tab to amend\n"
+            );
+            pane(&screen).menu().unwrap()
+        };
+        let first = menu("sleep 1:02", "1:02", "2. No");
+        for left in ["10:00", "0:59", "59s", "1m 2s"] {
+            assert_eq!(menu("sleep 1:02", left, "2. No").id(), first.id(), "{left}");
+        }
+        // Wrapped before the time.
+        assert_eq!(menu("sleep 1:02", "\n 1:01", "2. No").id(), first.id());
+        assert_ne!(menu("sleep 1:03", "1:02", "2. No").id(), first.id());
+        // The hint below a long prompt is not part of its last option.
+        for no in [
+            "2. No\n   ↑ 34 more lines",
+            "2. No\n ↑ 34 more lines",
+            "2. No ↑ 34 more lines",
+            "2. No   ↓ 1 more line",
+        ] {
+            let m = menu("sleep 1:02", "1:02", no);
+            assert_eq!(m.options[1].label, "No", "{no}");
+            assert_eq!(m.id(), first.id());
+        }
     }
 
     #[test]
