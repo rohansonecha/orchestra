@@ -65,7 +65,8 @@ function NewTask({ asked }) {
     }
     const sent = messageId(local.get(SENT), JSON.stringify([lead, body]), uuid);
     local.set(SENT, sent);
-    const r = await post(lead ? 'lead' : 'tasks', { ...body, msg_id: sent.id });
+    // A slow git fetch can take 30 s before the task starts.
+    const r = await post(lead ? 'lead' : 'tasks', { ...body, msg_id: sent.id }, lead ? undefined : { ms: 60000 });
     local.set(SENT, null);
     // The next task is planned again, also after a question.
     set({ phase: null, repo: null, model: null, mode: null, lead: false });

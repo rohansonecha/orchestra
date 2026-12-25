@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::repo::{git, Repo};
+use crate::session::Session;
 
 pub struct Worktree {
     pub path: PathBuf,
@@ -106,14 +107,16 @@ pub fn fetch_base(
     fetch(repo_root, remote, branch, timeout)
 }
 
-/// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
-/// branched from the repo's default base (origin/<default>, fetched first).
+/// `create_worktree_from` the repo's default base.
+#[cfg(test)]
 pub fn create_worktree(repo: &Repo, name: &str) -> Result<Worktree, String> {
     create_worktree_from(repo, name, None)
 }
 
-/// Same, from an explicit commit/ref (no fetch). Used when forking a
-/// session so the copy starts from the code the conversation was about.
+/// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
+/// branched from the commit or ref `base` (no fetch; a fork starts from the
+/// code the conversation was about), else from the repo's default base
+/// (origin/<default>, fetched first).
 pub fn create_worktree_from(
     repo: &Repo,
     name: &str,
@@ -181,6 +184,20 @@ pub fn create_worktree_from(
         branch,
         warnings,
     })
+}
+
+/// Create a worktree for the new session `sess` and record it there. Returns warnings. Runs git, maybe over the network: never on the UI thread.
+pub fn give_worktree(
+    sess: &mut Session,
+    repo: &Repo,
+    base: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let wt = create_worktree_from(repo, &sess.name, base)?;
+    sess.worktree_path = wt.path.to_string_lossy().to_string();
+    sess.repo_root = Some(repo.root.to_string_lossy().to_string());
+    sess.base_ref = Some(base.unwrap_or(&repo.base_ref).to_string());
+    sess.branch = Some(wt.branch);
+    Ok(wt.warnings)
 }
 
 /// Add `/.orchestra/` to the repo's info/exclude once.
@@ -581,6 +598,29 @@ mod tests {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(create_worktree(&detect(&clone).unwrap(), "a").is_err());
         assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+    }
+
+    #[test]
+    fn give_worktree_records_it_on_the_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let head = git(&clone, &["rev-parse", "HEAD"]).unwrap();
+        for (name, base, want) in [
+            ("a", None, "origin/trunk"),
+            ("b", Some(head.as_str()), head.as_str()),
+        ] {
+            let backend = crate::session::Backend::Claude;
+            let mut sess = Session::new(name.into(), "p".into(), String::new(), backend);
+            let warnings = give_worktree(&mut sess, &repo, base).unwrap();
+            assert_eq!(warnings, Vec::<String>::new());
+            let path = repo.worktrees_dir().join(name);
+            assert!(path.join("README").exists());
+            assert_eq!(sess.worktree_path, path.to_string_lossy());
+            assert_eq!(sess.repo_root.as_deref(), repo.root.to_str());
+            assert_eq!(sess.base_ref.as_deref(), Some(want));
+            assert_eq!(sess.branch, Some(format!("worktree-{name}")));
+        }
     }
 
     #[test]

@@ -559,7 +559,9 @@ fn start_task(db: &mut Db, v: &Value, message: &Message) -> Result<Session, Resp
             request.project
         )));
     }
-    spawn::create(db, &request).map_err(|e| failed(format!("The task did not start: {e}")))
+    spawn::create(db, &request)
+        .map(|(s, _)| s)
+        .map_err(|e| failed(format!("The task did not start: {e}")))
 }
 
 /// What to start for a `POST tasks` body.

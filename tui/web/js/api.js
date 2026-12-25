@@ -33,7 +33,8 @@ export async function request(url, { method = 'GET', body, headers, ms = 15000 }
   return data;
 }
 
-const send = method => (path, body) => request(`api/v2/${path}`, {
+const send = method => (path, body, options) => request(`api/v2/${path}`, {
+  ...options,
   method,
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify(body === undefined ? {} : body),

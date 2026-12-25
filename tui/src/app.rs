@@ -30,6 +30,7 @@ use crate::rename;
 use crate::repo::{self, Repo};
 use crate::session::{self, Backend, Origin, Session, SessionState};
 use crate::spawn;
+use crate::starts::{self, Start, StartDone, Started, Starting, Typed};
 use crate::switch;
 use crate::task::{self, Caller, Role};
 use crate::worktree;
@@ -166,7 +167,7 @@ pub(crate) enum RowRef {
 }
 
 /// See `App::row_id`.
-enum RowId {
+pub(crate) enum RowId {
     Session(String),
     Other(RowRef),
 }
@@ -285,7 +286,7 @@ pub(crate) enum Overlay {
     Bug(commands::BugDraft),
 }
 
-/// A finished switch or fork, from its worker thread. Converting a long
+/// A finished switch, from its worker thread. Converting a long
 /// transcript can take seconds, so it never runs on the UI thread.
 pub(crate) struct SwitchDone {
     /// The name it has in `App::switching`; the session may have another now.
@@ -296,14 +297,6 @@ pub(crate) struct SwitchDone {
 }
 
 pub(crate) enum SwitchResult {
-    /// A new session, still to be started.
-    Fork {
-        result: Result<String, String>,
-        msg: String,
-        warnings: Vec<String>,
-        /// If the forked session is a task's orchestrator: (project, kind, phase).
-        kanban_meta: Option<(String, IngestKind, String)>,
-    },
     /// Switched, and its new agent runs.
     Switched(String),
     /// Switched and saved, but the new agent did not start.
@@ -456,6 +449,10 @@ pub(crate) struct App {
     /// Finished /issue filings, as status lines.
     pub(crate) filed_tx: std::sync::mpsc::Sender<String>,
     pub(crate) filed_rx: std::sync::mpsc::Receiver<String>,
+    /// Sessions being started, oldest first (starts.rs).
+    pub(crate) starting: Vec<Starting>,
+    pub(crate) starts_tx: std::sync::mpsc::Sender<StartDone>,
+    pub(crate) starts_rx: std::sync::mpsc::Receiver<StartDone>,
     /// Replies typed in the RHS that are still being delivered, by session
     /// name, each with its send state (`commands::SEND_PENDING` …); shown in
     /// the preview until the agent takes them.
@@ -582,9 +579,6 @@ pub(crate) struct App {
         Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
-    /// Async Haiku short-title updates: `(session_id, title)`.
-    pub(crate) title_tx: std::sync::mpsc::Sender<(String, String)>,
-    pub(crate) title_rx: std::sync::mpsc::Receiver<(String, String)>,
     /// Hidden phases (such as Done) are shown on the board (ctrl+o).
     pub(crate) show_hidden: bool,
     /// Project orchestrators: session id → project (db project_leads).
@@ -656,10 +650,10 @@ impl App {
     ) -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
-        let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
         let (filed_tx, filed_rx) = std::sync::mpsc::channel();
+        let (starts_tx, starts_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
         let (pulled_tx, pulled_rx) = std::sync::mpsc::channel();
         let (lead_route_tx, lead_route_rx) = std::sync::mpsc::channel();
@@ -710,6 +704,9 @@ impl App {
             spawn_rx,
             filed_tx,
             filed_rx,
+            starting: Vec::new(),
+            starts_tx,
+            starts_rx,
             sending: HashMap::new(),
             sending_rows: Vec::new(),
             pulling: None,
@@ -772,8 +769,6 @@ impl App {
             cleaning: None,
             classify_tx,
             classify_rx,
-            title_tx,
-            title_rx,
             show_hidden: false,
             leads,
             needs_rohan: HashSet::new(),
@@ -1256,7 +1251,7 @@ impl App {
 
     /// The selected row of the Sessions list, by what does not move when
     /// other rows come and go.
-    fn row_id(&self) -> Option<RowId> {
+    pub(crate) fn row_id(&self) -> Option<RowId> {
         Some(match self.selected_row()? {
             RowRef::Session(i) => RowId::Session(self.sessions[i].id.clone()),
             other => RowId::Other(other),
@@ -1264,7 +1259,7 @@ impl App {
     }
 
     /// Select that row again, if it is still listed.
-    fn select_row_id(&mut self, row: Option<RowId>) {
+    pub(crate) fn select_row_id(&mut self, row: Option<RowId>) {
         let row = match row {
             Some(RowId::Session(id)) => {
                 let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
@@ -2285,7 +2280,7 @@ impl App {
                 let prompt = format!("{bang}{model}{rest}");
                 let project = self.fallback_project();
                 let kind = self.phases.typed_kind(&phase);
-                if self.route_ingested(&prompt, kind, &phase, &project, None) {
+                if self.route_ingested(&prompt, kind, &phase, &project, None, self.typed_in_bar()) {
                     self.clear_input();
                 }
             }
@@ -2536,7 +2531,7 @@ impl App {
     }
 
     /// Put `message` back in the bottom input, before what is typed there.
-    fn keep_in_bar(&mut self, message: &Message) {
+    pub(crate) fn keep_in_bar(&mut self, message: &Message) {
         if self.input.trim().is_empty() {
             self.pastes.clear();
         }
@@ -2556,6 +2551,8 @@ impl App {
             return;
         }
         while let Ok(done) = self.classify_rx.try_recv() {
+            let typed = Message::typed(&format!("/task {}", done.prompt));
+            let give_back = Some(Typed::Bar(typed.clone()));
             match done.result {
                 Ok(c) => {
                     if !self.route_ingested(
@@ -2564,8 +2561,9 @@ impl App {
                         &c.phase,
                         &c.project,
                         Some(c.kind_confidence),
+                        give_back,
                     ) {
-                        self.keep_in_bar(&Message::typed(&format!("/task {}", done.prompt)));
+                        self.keep_in_bar(&typed);
                     }
                 }
                 Err(_) => {
@@ -2573,26 +2571,30 @@ impl App {
                         .project
                         .clone()
                         .unwrap_or_else(|| "default".to_string());
-                    if !self.route_ingested(
+                    if self.route_ingested(
                         &done.prompt,
                         IngestKind::Feature,
                         &done.fallback_phase,
                         &proj,
                         None,
+                        give_back,
                     ) {
-                        self.keep_in_bar(&Message::typed(&format!("/task {}", done.prompt)));
+                        self.status_message = "Classifier unavailable".into();
+                    } else {
+                        self.keep_in_bar(&typed);
+                        self.status_message =
+                            format!("Classifier unavailable → {}", self.status_message);
                     }
-                    self.status_message =
-                        format!("Classifier unavailable → {}", self.status_message);
                 }
             }
         }
     }
 
-    /// Create an ingested prompt's task in `phase` on the Kanban board.
-    /// Returns false when the task could not be started (the status line
-    /// says why), so a caller can keep the typed text. The bottom input is
-    /// left alone: it can hold another prompt that was refused.
+    /// Create an ingested prompt's task in `phase` on the Kanban board, on a
+    /// thread. Returns false when the task is refused (the status line says
+    /// why), so a caller can keep the typed text; `typed` goes back where it
+    /// came from when the start fails later. The bottom input is left alone:
+    /// it can hold another prompt that was refused.
     pub(crate) fn route_ingested(
         &mut self,
         prompt: &str,
@@ -2600,6 +2602,7 @@ impl App {
         phase: &str,
         project: &str,
         confidence: Option<f64>,
+        typed: Option<Typed>,
     ) -> bool {
         let (autopilot, model, prompt) = board_options(prompt);
         if lone_model(prompt) {
@@ -2618,120 +2621,59 @@ impl App {
             Some(_) => None,
             None => crate::lead::known_repo(&self.db, project),
         };
-        let repo = self
-            .repo
-            .clone()
-            .or_else(|| known.as_deref().and_then(repo::detect));
-        if repo.is_none() && kind != IngestKind::Qq {
+        let in_repo = self.repo.is_some() || known.as_deref().is_some_and(repo::is_inside_repo);
+        if !in_repo && kind != IngestKind::Qq {
             self.status_message = format!(
                 "Not started: no git repo for project {project}. Run orchestra project repo <dir> --project {project}, or start orchestra inside the repo"
             );
             return false;
         }
-        let target = switch::start_target(
-            None,
-            model.as_ref(),
-            Some(&self.phase_target(phase)),
-            &self.config,
-        );
-        let name = session::generate_name(prompt);
-        let mut sess = Session::new(
-            name.clone(),
-            prompt.to_string(),
-            String::new(),
-            target.backend,
-        );
-        sess.model = target.model.clone();
-        let mut warnings = Vec::new();
-        // QQs skip worktree creation so they start fast without branching git.
-        let need_worktree = kind != IngestKind::Qq;
-        match (&repo, need_worktree) {
-            (Some(repo), true) => match worktree::create_worktree(repo, &name) {
-                Ok(wt) => {
-                    sess.worktree_path = wt.path.to_string_lossy().to_string();
-                    sess.repo_root = Some(repo.root.to_string_lossy().to_string());
-                    sess.base_ref = Some(repo.base_ref.clone());
-                    sess.branch = Some(wt.branch);
-                    warnings = wt.warnings;
-                }
-                Err(e) => {
-                    self.status_message = format!("Worktree failed: {e}");
-                    return false;
-                }
-            },
-            (Some(repo), false) => {
-                sess.worktree_path = repo.root.to_string_lossy().to_string();
-            }
-            (None, _) => {
-                sess.worktree_path = self.launch_dir.to_string_lossy().to_string();
-            }
+        let mut repo_dirs: Vec<PathBuf> = self
+            .repo
+            .iter()
+            .map(|r| r.root.clone())
+            .chain(known)
+            .collect();
+        if kind == IngestKind::Qq {
+            repo_dirs.push(self.launch_dir.clone());
         }
-        let sess_id = sess.id.clone();
-        let label = target.label();
-        // The task exists before the agent starts, so the session's role is
-        // known when its system prompt is written.
-        let rec = match self
-            .db
-            .create_task(&sess_id, project, kind, phase, Some(&label))
-        {
-            Ok(rec) => rec,
-            Err(e) => {
-                self.status_message =
-                    sess.discard_new_worktree(format!("Task DB write failed: {e}"));
-                return false;
-            }
+        let start = Start {
+            name: uuid::Uuid::new_v4().to_string(),
+            what: format!("Starting “{}”", import::one_line(prompt, 40)),
+            typed,
+            to_board: true,
         };
-        if model.is_some() {
-            if let Err(e) = self.db.set_task_target(&rec.id, model.as_ref()) {
-                let _ = self.db.delete_task(&rec.id);
-                self.status_message =
-                    sess.discard_new_worktree(format!("Task DB write failed: {e}"));
-                return false;
-            }
-        }
-        if autopilot {
-            let _ = self.db.set_task_mode(
-                &rec.id,
-                crate::db::Mode::Autopilot,
-                "started with ! in the board prompt",
-            );
-        }
-        if let Err(e) = session::spawn(&sess) {
-            let _ = self.db.delete_task(&rec.id);
-            self.status_message =
-                sess.discard_new_worktree(format!("{} spawn failed: {e}", sess.backend.as_str()));
-            return false;
-        }
-        session::save_session(&sess);
-        self.reload_tasks();
-        self.projects = self.db.list_projects();
-        let sess_id_for_title = sess.id.clone();
-        let prompt_for_title = prompt.to_string();
-        let title_tx = self.title_tx.clone();
-        std::thread::spawn(move || {
-            if let Some(title) = classify::short_title(&prompt_for_title) {
-                let _ = title_tx.send((sess_id_for_title, title));
-            }
-        });
-        self.sessions.push(sess);
-        let new_idx = self.sessions.len() - 1;
-        self.activity_scanned = None;
-
-        self.mode = ViewMode::Kanban;
-        self.select_on_board(new_idx);
-        self.preview_scroll = 0;
-
-        let tag = format!("{} · ", classify::result_label(kind, confidence));
-        let warn = if warnings.is_empty() {
-            String::new()
-        } else {
-            format!(" — {}", warnings.join("; "))
-        };
-        self.status_message = format!(
-            "{tag}{project} · {} [{label}]{warn}",
+        let said = format!(
+            "{} · {project} · {}",
+            classify::result_label(kind, confidence),
             self.phases.label(phase)
         );
-        true
+        let request = spawn::Request {
+            prompt: prompt.to_string(),
+            project: project.to_string(),
+            kind,
+            phase: phase.to_string(),
+            parent_id: None,
+            spawned_from: None,
+            repo_dirs,
+            no_repo: None,
+            title: None,
+            mode: autopilot.then_some(crate::db::Mode::Autopilot),
+            said: autopilot.then(|| "started with ! in the board prompt".to_string()),
+            model,
+        };
+        self.start_on_thread(start, move || {
+            let (session, warnings) = Db::open_default()
+                .and_then(|mut db| spawn::create(&mut db, &request))
+                .map_err(|e| format!("Not started: {e}"))?;
+            let label = switch::Target {
+                backend: session.backend,
+                model: session.model.clone(),
+            }
+            .label();
+            let said = starts::with_warnings(format!("{said} [{label}]"), &warnings);
+            Ok(Started { session, said })
+        })
     }
 
     /// Run `f`, which takes session `idx` as another process saved it and
@@ -2745,20 +2687,6 @@ impl App {
             self.transcript_paths.remove(&s.id);
         }
         out
-    }
-
-    pub(crate) fn finish_titles(&mut self) {
-        while let Ok((sid, title)) = self.title_rx.try_recv() {
-            if let Some(i) = self.sessions.iter().position(|s| s.id == sid) {
-                self.change_session(i, |s| {
-                    session::update(s, |s| {
-                        // Never overwrite a title the user set manually with Ctrl+R.
-                        s.title.get_or_insert(title);
-                    })
-                });
-                self.reloaded_here = Some(Instant::now());
-            }
-        }
     }
 
     pub(crate) fn finish_previews(&mut self) {
@@ -3871,8 +3799,8 @@ impl App {
         crate::health::timed("poll_sent", || self.poll_sent());
         crate::health::timed("poll_pulled", || self.poll_pulled());
         crate::health::timed("finish_switches", || self.finish_switches());
+        crate::health::timed("finish_starts", || self.finish_starts());
         crate::health::timed("finish_classifications", || self.finish_classifications());
-        crate::health::timed("finish_titles", || self.finish_titles());
         crate::health::timed("finish_previews", || self.finish_previews());
         crate::health::timed("finish_import_scan", || self.finish_import_scan());
         if let Some(rx) = &self.pi_models_rx {
@@ -4140,7 +4068,9 @@ impl App {
                 self.cursor_pos = 0;
             }
             command::DispatchCommand::DispatchWith { backend, text } => {
-                self.dispatch_session(&text, backend);
+                if self.dispatch_session(&text, backend, self.typed_in_bar()) {
+                    self.clear_input();
+                }
             }
             command::DispatchCommand::SetBackend { backend } => {
                 self.update_config(|c| c.default_backend = backend);
@@ -4226,6 +4156,10 @@ impl App {
         origin: Option<ReplyOrigin>,
     ) -> bool {
         self.end_hold();
+        let typed = match &origin {
+            Some(o) => Some(Typed::Reply(o.clone())),
+            None => self.typed_in_bar(),
+        };
         let selected = target;
         let need = |app: &mut App| -> Option<usize> {
             if selected.is_none() {
@@ -4323,11 +4257,11 @@ impl App {
                     self.status_message = "Every orchestra session already runs in the background; /background <prompt> starts one".into();
                     return false;
                 }
-                self.dispatch_session(args.trim(), self.config.default_backend);
+                return self.dispatch_session(args.trim(), self.config.default_backend, typed);
             }
             "branch" => {
                 let Some(i) = need(self) else { return false };
-                self.status_message = self.branch_session(i, args.trim());
+                return self.branch_session(i, args.trim(), typed);
             }
             "btw" | "recap" => {
                 let Some(i) = need(self) else { return false };
@@ -4447,7 +4381,7 @@ impl App {
                         prompt.push_str(&spawn::origin_footer(&origin, sub));
                         let mut db = Db::open_default()?;
                         let known = crate::lead::known_repo(&db, &project);
-                        let sess = spawn::create(
+                        let (sess, warnings) = spawn::create(
                             &mut db,
                             &spawn::Request {
                                 prompt,
@@ -4470,11 +4404,12 @@ impl App {
                                 model: task_model,
                             },
                         )?;
-                        Ok(format!(
+                        let said = format!(
                             "Started {what} {} in {project} · {}",
                             sess.name,
                             phases.label(&phase)
-                        ))
+                        );
+                        Ok(starts::with_warnings(said, &warnings))
                     })();
                     let _ = tx.send(SpawnDone {
                         result: res,
@@ -4504,7 +4439,7 @@ impl App {
                     let kind = IngestKind::parse(name).unwrap_or(IngestKind::Feature);
                     (kind, self.phases.for_kind(kind).key.clone())
                 };
-                if !self.route_ingested(args.trim(), kind, &phase, &proj, None) {
+                if !self.route_ingested(args.trim(), kind, &phase, &proj, None, typed) {
                     return false;
                 }
             }
@@ -4562,8 +4497,9 @@ impl App {
     }
 
     /// /branch: a new session with a copy of this one's conversation and
-    /// work, so the two can go different ways.
-    pub(crate) fn branch_session(&mut self, i: usize, name: &str) -> String {
+    /// work, so the two can go different ways. Started on a thread; false
+    /// when it is refused.
+    pub(crate) fn branch_session(&mut self, i: usize, name: &str, typed: Option<Typed>) -> bool {
         let src = self.sessions[i].clone_for_read();
         let new_name = if name.is_empty() {
             format!(
@@ -4586,21 +4522,21 @@ impl App {
         } else {
             name.to_string()
         });
-        let carried = match Self::branch_worktree(&src, &mut dst) {
-            Ok(c) => c,
-            Err(e) => return format!("Branch failed: {e}"),
+        let start = Start {
+            name: new_name,
+            what: format!("Branching “{}”", src.display_title()),
+            typed,
+            to_board: false,
         };
-        match switch::branch_conversation(&src, &mut dst) {
-            Ok(_) => {
-                let msg = format!("Branched {} into {new_name}{carried}", src.name);
-                if self.start_session(dst, msg.clone(), Vec::new()) {
-                    msg
-                } else {
-                    self.status_message.clone()
-                }
-            }
-            Err(e) => dst.discard_new_worktree(format!("Branch failed: {e}")),
-        }
+        self.start_on_thread(start, move || {
+            let carried =
+                Self::branch_worktree(&src, &mut dst).map_err(|e| format!("Branch failed: {e}"))?;
+            switch::branch_conversation(&src, &mut dst)
+                .map_err(|e| dst.discard_new_worktree(format!("Branch failed: {e}")))?;
+            starts::launch(&dst)?;
+            let said = format!("Branched {} into {}{carried}", src.name, dst.name);
+            Ok(Started { session: dst, said })
+        })
     }
 
     /// Give `dst` its own worktree at `src`'s HEAD with `src`'s uncommitted
@@ -4659,7 +4595,8 @@ impl App {
         };
         let prefix = target.backend.as_str();
         let name = format!("{prefix}-{}", src.name.chars().take(28).collect::<String>());
-        let name = if self.sessions.iter().any(|s| s.name == name) {
+        let taken = self.sessions.iter().any(|s| s.name == name) || self.is_starting(&name);
+        let name = if taken {
             format!("{name}-{}", session::unix_now() % 1000)
         } else {
             name
@@ -4668,35 +4605,39 @@ impl App {
         dst.model = src.model.clone();
         dst.title = Some(format!("{} ({prefix})", src.display_title()));
         dst.segments = src.segments.clone();
-        let carried = match Self::branch_worktree(&src, &mut dst) {
-            Ok(c) => c,
-            Err(e) => {
-                self.status_message = format!("Fork failed: {e}");
-                return;
-            }
-        };
-        if let Err(e) = switch::branch_conversation(&src, &mut dst) {
-            self.status_message = dst.discard_new_worktree(format!("Fork failed: {e}"));
-            return;
-        }
         let target = target.clone();
         let label = target.label();
-        let msg = format!("Forked {} into {label}{carried}", src.display_title());
-        let tx = self.switch_tx.clone();
-        self.switching.insert(name.clone(), label.clone());
-        self.status_message = format!("Forking {} into {label}…", src.display_title());
-        std::thread::spawn(move || {
-            let result = switch::switch(&mut dst, &target);
-            let _ = tx.send(SwitchDone {
-                key: name,
-                session: dst,
-                result: SwitchResult::Fork {
-                    result,
-                    msg,
-                    warnings: Vec::new(),
-                    kanban_meta,
-                },
-            });
+        let start = Start {
+            name,
+            what: format!("Forking “{}” into {label}", src.display_title()),
+            typed: None,
+            to_board: false,
+        };
+        self.start_on_thread(start, move || {
+            let failed =
+                |dst: &Session, e: String| dst.discard_new_worktree(format!("Fork failed: {e}"));
+            let carried =
+                Self::branch_worktree(&src, &mut dst).map_err(|e| format!("Fork failed: {e}"))?;
+            switch::branch_conversation(&src, &mut dst).map_err(|e| failed(&dst, e))?;
+            let summary = switch::switch(&mut dst, &target).map_err(|e| failed(&dst, e))?;
+            // The task exists before the agent starts, so the session's role
+            // is known when its system prompt is written.
+            let mut task = None;
+            if let Some((project, kind, phase)) = kanban_meta {
+                let mut db = Db::open_default().map_err(|e| failed(&dst, e))?;
+                if let Ok(rec) = db.create_task(&dst.id, &project, kind, &phase, Some(&label)) {
+                    task = Some((db, rec.id));
+                }
+            }
+            if let Err(e) = starts::launch(&dst) {
+                if let Some((db, id)) = task {
+                    let _ = db.delete_task(&id);
+                }
+                return Err(e);
+            }
+            let title = src.display_title();
+            let said = format!("Forked {title} into {label}{carried}: {summary}");
+            Ok(Started { session: dst, said })
         });
     }
 
@@ -5139,44 +5080,13 @@ impl App {
         Some(idx)
     }
 
-    /// Apply finished switches and forks (called every frame).
+    /// Apply finished switches (called every frame).
     pub(crate) fn finish_switches(&mut self) {
         while let Ok(done) = self.switch_rx.try_recv() {
             self.reloaded_here = Some(Instant::now());
             self.switching.remove(&done.key);
             let session = done.session;
             match done.result {
-                SwitchResult::Fork {
-                    result: Ok(summary),
-                    msg,
-                    warnings,
-                    kanban_meta,
-                } => {
-                    let mut task_id = None;
-                    if let Some((project, kind, phase)) = kanban_meta {
-                        let label = switch::Target {
-                            backend: session.backend,
-                            model: session.model.clone(),
-                        }
-                        .label();
-                        if let Ok(rec) =
-                            self.db
-                                .create_task(&session.id, &project, kind, &phase, Some(&label))
-                        {
-                            task_id = Some(rec.id);
-                            self.reload_tasks();
-                        }
-                    }
-                    let started =
-                        self.start_session(session, format!("{msg}: {summary}"), warnings);
-                    if let (false, Some(id)) = (started, task_id) {
-                        let _ = self.db.delete_task(&id);
-                        self.reload_tasks();
-                    }
-                }
-                SwitchResult::Fork { result: Err(e), .. } => {
-                    self.status_message = session.discard_new_worktree(format!("Fork failed: {e}"));
-                }
                 SwitchResult::Switched(said) | SwitchResult::NotStarted(said) => {
                     let saved = spawn::find_session(&session.id);
                     if self.take_switched(session, saved).is_some() {
@@ -5291,63 +5201,62 @@ impl App {
     }
 
     /// New session for `prompt`: a fresh worktree when launched inside a
-    /// repo, otherwise the launch directory itself.
-    pub(crate) fn dispatch_session(&mut self, prompt: &str, backend: Backend) {
+    /// repo, otherwise the launch directory itself. Started on a thread;
+    /// false when it is refused.
+    pub(crate) fn dispatch_session(
+        &mut self,
+        prompt: &str,
+        backend: Backend,
+        typed: Option<Typed>,
+    ) -> bool {
         let name = session::generate_name(prompt);
-        let mut sess = Session::new(name.clone(), prompt.to_string(), String::new(), backend);
+        let folder = self.launch_dir.to_string_lossy().to_string();
+        let mut sess = Session::new(name.clone(), prompt.to_string(), folder, backend);
         sess.model = self.config.model_for(backend);
-        let mut warnings = Vec::new();
-        match &self.repo {
-            Some(repo) => match worktree::create_worktree(repo, &name) {
-                Ok(wt) => {
-                    sess.worktree_path = wt.path.to_string_lossy().to_string();
-                    sess.repo_root = Some(repo.root.to_string_lossy().to_string());
-                    sess.base_ref = Some(repo.base_ref.clone());
-                    sess.branch = Some(wt.branch);
-                    warnings = wt.warnings;
-                }
-                Err(e) => {
-                    self.status_message = format!("Worktree failed: {e}");
-                    return;
-                }
-            },
-            None => sess.worktree_path = self.launch_dir.to_string_lossy().to_string(),
-        }
-        let where_ = if sess.branch.is_some() {
-            "worktree"
-        } else {
-            "no repo, no worktree"
+        let repo = self.repo.clone();
+        let start = Start {
+            name,
+            what: format!("Starting “{}”", import::one_line(prompt, 40)),
+            typed,
+            to_board: false,
         };
-        let label = sess.tag();
-        self.start_session(
-            sess,
-            format!("Dispatched {name} [{label}, {where_}]"),
-            warnings,
-        );
+        self.start_on_thread(start, move || {
+            let warnings = match &repo {
+                Some(r) => worktree::give_worktree(&mut sess, r, None)
+                    .map_err(|e| format!("Worktree failed: {e}"))?,
+                None => Vec::new(),
+            };
+            starts::launch(&sess)?;
+            let where_ = if sess.branch.is_some() {
+                "worktree"
+            } else {
+                "no repo, no worktree"
+            };
+            let said = format!("Dispatched {} [{}, {where_}]", sess.name, sess.tag());
+            let said = starts::with_warnings(said, &warnings);
+            Ok(Started {
+                session: sess,
+                said,
+            })
+        })
     }
 
-    /// Spawn + persist + select a session. Shared by dispatch, forks and import.
-    /// On failure (false) the status line says why and a worktree made for it
-    /// is removed.
+    /// Spawn + persist + select a session in a folder that exists, so without
+    /// git: /code-review and import. On failure (false) the status line says
+    /// why.
     pub(crate) fn start_session(
         &mut self,
         sess: Session,
         ok_msg: String,
         warnings: Vec<String>,
     ) -> bool {
-        if let Err(e) = session::spawn(&sess) {
-            self.status_message =
-                sess.discard_new_worktree(format!("{} spawn failed: {e}", sess.backend.as_str()));
+        if let Err(e) = starts::launch(&sess) {
+            self.status_message = e;
             return false;
         }
-        session::save_session(&sess);
         self.sessions.push(sess);
         self.clear_input();
-        self.status_message = if warnings.is_empty() {
-            ok_msg
-        } else {
-            format!("{ok_msg} — {}", warnings.join("; "))
-        };
+        self.status_message = starts::with_warnings(ok_msg, &warnings);
         self.list_state.select(Some(self.sessions.len() - 1));
         self.select_session(self.sessions.len() - 1);
         self.activity_scanned = None;
@@ -5541,7 +5450,9 @@ impl App {
     pub(crate) fn import_fork(&mut self, ext: ExternalSession, target: &switch::Target) {
         let prefix = target.backend.as_str();
         let base_name = format!("{prefix}-{}", Self::imported_name(&ext));
-        let name = if self.sessions.iter().any(|s| s.name == base_name) {
+        let taken =
+            self.sessions.iter().any(|s| s.name == base_name) || self.is_starting(&base_name);
+        let name = if taken {
             format!("{base_name}-{}", session::unix_now() % 1000)
         } else {
             base_name
@@ -5550,43 +5461,31 @@ impl App {
         sess.title = Some(format!("{} ({prefix})", ext.title));
         sess.origin = Origin::Resumed;
         sess.external_id = Some(ext.id.clone());
-        // Fork into a worktree of the repo the session belonged to, so the
-        // copy can't step on the original's files. Sessions from outside
-        // any repo run in their original directory.
-        // Start from the commit the source session is on, so the code
-        // matches the conversation (uncommitted edits don't carry over).
-        let src_dir = std::path::Path::new(&ext.cwd);
-        let source_repo = repo::detect(src_dir);
-        let src_head = repo::git(src_dir, &["rev-parse", "HEAD"]);
-        let mut warnings = Vec::new();
-        match source_repo {
-            Some(r) => match worktree::create_worktree_from(&r, &name, src_head.as_deref()) {
-                Ok(wt) => {
-                    sess.worktree_path = wt.path.to_string_lossy().to_string();
-                    sess.repo_root = Some(r.root.to_string_lossy().to_string());
-                    sess.base_ref = Some(src_head.clone().unwrap_or_else(|| r.base_ref.clone()));
-                    sess.branch = Some(wt.branch);
-                    warnings = wt.warnings;
-                }
-                Err(e) => {
-                    self.status_message = format!("Worktree failed: {e}");
-                    return;
-                }
-            },
-            None => sess.worktree_path = ext.cwd.clone(),
-        }
         let target = target.clone();
         let label = target.label();
-        let from = match (&ext.git_branch, &src_head) {
-            (Some(b), Some(_)) if sess.branch.is_some() => format!(", worktree from {b} HEAD"),
-            _ => String::new(),
+        let start = Start {
+            name,
+            what: format!("Forking “{}” into {label}", ext.title),
+            typed: None,
+            to_board: false,
         };
-        let msg = format!("Forked \"{}\" into {label}{from}", ext.title);
-        let tx = self.switch_tx.clone();
-        self.switching.insert(name.clone(), label.clone());
-        self.status_message = format!("Forking \"{}\" into {label}…", ext.title);
-        std::thread::spawn(move || {
-            let result = if target.backend == ext.backend {
+        self.start_on_thread(start, move || {
+            // Fork into a worktree of the repo the session belonged to, so the
+            // copy can't step on the original's files. Sessions from outside
+            // any repo run in their original directory.
+            // Start from the commit the source session is on, so the code
+            // matches the conversation (uncommitted edits don't carry over).
+            let src_dir = std::path::Path::new(&ext.cwd);
+            let src_head = repo::git(src_dir, &["rev-parse", "HEAD"]);
+            let mut warnings = Vec::new();
+            match repo::detect(src_dir) {
+                Some(r) => {
+                    warnings = worktree::give_worktree(&mut sess, &r, src_head.as_deref())
+                        .map_err(|e| format!("Worktree failed: {e}"))?;
+                }
+                None => sess.worktree_path = ext.cwd.clone(),
+            }
+            let forked = if target.backend == ext.backend {
                 switch::branch_from_path(ext.backend, &ext.path, &mut sess).map(|_| {
                     sess.model = target.model.clone();
                     format!("forked into {label}")
@@ -5600,16 +5499,19 @@ impl App {
                 });
                 switch::switch(&mut sess, &target)
             };
-            let _ = tx.send(SwitchDone {
-                key: name,
+            let summary =
+                forked.map_err(|e| sess.discard_new_worktree(format!("Fork failed: {e}")))?;
+            starts::launch(&sess)?;
+            let from = match (&ext.git_branch, &src_head) {
+                (Some(b), Some(_)) if sess.branch.is_some() => format!(", worktree from {b} HEAD"),
+                _ => String::new(),
+            };
+            let said = format!("Forked \"{}\" into {label}{from}: {summary}", ext.title);
+            let said = starts::with_warnings(said, &warnings);
+            Ok(Started {
                 session: sess,
-                result: SwitchResult::Fork {
-                    result,
-                    msg,
-                    warnings,
-                    kanban_meta: None,
-                },
-            });
+                said,
+            })
         });
     }
 
@@ -6806,9 +6708,10 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::repo::tests::{clone_fixture, orchestra_worktrees, UNSTARTABLE};
+    use crate::starts::tests::settle;
 
     const PANE_TURN: &str = "❯ how do i delete a task\n\n● Bash(orchestra task --help)\n  ⎿  Usage: orchestra task <cmd>\n     … +12 lines\n\n● Bash(orchestra task delete --help)\n  ⎿  Usage: orchestra task delete <id>\n\n● To delete a task, select its card and press d.\n  The task's worktree is removed too.\n  - bullet\n\n✻ Cogitated for 12s · done 12:13 AM\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
 
@@ -6893,7 +6796,7 @@ mod tests {
 
     /// An App over an in-memory db with sessions a, b, c, each the
     /// orchestrator of a task in Plan. Returns the app and the task ids.
-    pub(super) fn board_app() -> (App, Vec<String>) {
+    pub(crate) fn board_app() -> (App, Vec<String>) {
         let mut db = Db::open_in_memory().unwrap();
         let sessions: Vec<Session> = ["a", "b", "c"]
             .iter()
@@ -6925,7 +6828,15 @@ mod tests {
     #[test]
     fn a_failed_task_start_leaves_no_worktree() {
         let (mut app, clone, _tmp) = repo_app();
-        assert!(!app.route_ingested(UNSTARTABLE, IngestKind::Feature, "plan", "default", None));
+        assert!(app.route_ingested(
+            UNSTARTABLE,
+            IngestKind::Feature,
+            "plan",
+            "default",
+            None,
+            None
+        ));
+        settle(&mut app);
         assert!(
             app.status_message.contains("spawn failed"),
             "{}",
@@ -6938,7 +6849,8 @@ mod tests {
     #[test]
     fn a_failed_dispatch_leaves_no_worktree() {
         let (mut app, clone, _tmp) = repo_app();
-        app.dispatch_session(UNSTARTABLE, Backend::Claude);
+        assert!(app.dispatch_session(UNSTARTABLE, Backend::Claude, None));
+        settle(&mut app);
         assert!(
             app.status_message.contains("spawn failed"),
             "{}",
@@ -6953,35 +6865,52 @@ mod tests {
         let (mut app, clone, _tmp) = repo_app();
         app.sessions[0].worktree_path = clone.to_string_lossy().into();
         app.sessions[0].prompt = UNSTARTABLE.into();
-        let msg = app.branch_session(0, "copy");
-        assert!(!msg.starts_with("Branched"), "{msg}");
+        assert!(app.branch_session(0, "copy", None));
+        settle(&mut app);
+        let msg = &app.status_message;
+        assert!(msg.starts_with("Branch failed"), "{msg}");
         assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
         assert_eq!(app.sessions.len(), 3);
     }
 
-    #[test]
-    fn a_branch_that_does_not_start_says_so_and_leaves_no_worktree() {
-        let (mut app, clone, _tmp) = repo_app();
-        let src = &mut app.sessions[0];
+    /// Make session `i` run in `clone` on a pi conversation of its own, with
+    /// a model whose agent cannot start (a branch's command has its model,
+    /// not its prompt). Returns the conversation's file name.
+    fn pi_conversation(app: &mut App, i: usize, clone: &std::path::Path) -> String {
+        let src = &mut app.sessions[i];
         src.worktree_path = clone.to_string_lossy().into();
-        // A branched session's command has its model, not its prompt.
-        src.model = Some("x\0y".into());
+        src.model = Some(UNSTARTABLE.into());
         let transcript = format!("{}.jsonl", src.id);
         std::fs::create_dir_all(src.pi_session_dir()).unwrap();
         std::fs::write(src.pi_session_dir().join(&transcript), "{}\n").unwrap();
-        let msg = app.branch_session(0, "copy");
-        // The source's folder and the branch's copy both hold the file.
+        transcript
+    }
+
+    /// Remove every session folder that holds `transcript`; returns how many.
+    fn remove_conversations(transcript: &str) -> usize {
         let mut removed = 0;
         for dir in std::fs::read_dir(paths::pi_sessions_dir())
             .unwrap()
             .flatten()
         {
-            if dir.path().join(&transcript).exists() {
+            if dir.path().join(transcript).exists() {
                 std::fs::remove_dir_all(dir.path()).unwrap();
                 removed += 1;
             }
         }
-        assert_eq!(removed, 2, "the conversation was copied");
+        removed
+    }
+
+    #[test]
+    fn a_branch_that_does_not_start_says_so_and_leaves_no_worktree() {
+        let (mut app, clone, _tmp) = repo_app();
+        let transcript = pi_conversation(&mut app, 0, &clone);
+        assert!(app.branch_session(0, "copy", None));
+        settle(&mut app);
+        // The source's folder and the branch's copy both hold the file.
+        let copies = remove_conversations(&transcript);
+        assert_eq!(copies, 2, "the conversation was copied");
+        let msg = &app.status_message;
         assert!(msg.contains("spawn failed"), "{msg}");
         assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
         assert_eq!(app.sessions.len(), 3);
@@ -6990,35 +6919,30 @@ mod tests {
     #[test]
     fn a_fork_that_does_not_start_leaves_no_worktree_or_card() {
         let (mut app, clone, _tmp) = repo_app();
-        let wt = worktree::create_worktree(app.repo.as_ref().unwrap(), "f").unwrap();
-        let mut session = Session::new(
-            "f".into(),
-            UNSTARTABLE.into(),
-            wt.path.to_string_lossy().into(),
-            Backend::Claude,
-        );
-        session.repo_root = Some(clone.to_string_lossy().into());
-        session.branch = Some(wt.branch);
-        app.switch_tx
-            .send(SwitchDone {
-                key: "f".into(),
-                session,
-                result: SwitchResult::Fork {
-                    result: Ok("ok".into()),
-                    msg: "m".into(),
-                    warnings: vec![],
-                    kanban_meta: Some(("default".into(), IngestKind::Feature, "plan".into())),
-                },
-            })
-            .unwrap();
-        app.finish_switches();
+        // The fork's card goes in the default database: a project of its own
+        // tells it from other tests' cards.
+        let project = "a-fork-that-does-not-start";
+        let task = app.task_of(&app.sessions[0]).unwrap().id.clone();
+        app.db.move_project(&task, project).unwrap();
+        app.reload_tasks();
+        let transcript = pi_conversation(&mut app, 0, &clone);
+        let target = switch::Target {
+            backend: Backend::Pi,
+            model: Some(UNSTARTABLE.into()),
+        };
+        app.fork_session(0, &target);
+        settle(&mut app);
+        let copies = remove_conversations(&transcript);
+        assert_eq!(copies, 2, "the conversation was copied");
         assert!(
             app.status_message.contains("spawn failed"),
             "{}",
             app.status_message
         );
         assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
-        assert_eq!(app.db.load_tasks().len(), 3);
+        assert_eq!(app.sessions.len(), 3);
+        let saved = Db::open_default().unwrap().load_tasks();
+        assert!(saved.values().all(|t| t.project != project));
     }
 
     #[test]
@@ -7081,7 +7005,7 @@ mod tests {
     #[test]
     fn a_task_without_a_repo_is_refused() {
         let (mut app, _) = board_app();
-        assert!(!app.route_ingested("fix it", IngestKind::Feature, "plan", "default", None));
+        assert!(!app.route_ingested("fix it", IngestKind::Feature, "plan", "default", None, None));
         assert!(
             app.status_message
                 .contains("no git repo for project default"),
@@ -7099,6 +7023,7 @@ mod tests {
             IngestKind::Feature,
             "plan",
             "default",
+            None,
             None
         ));
         assert!(
@@ -7677,7 +7602,7 @@ mod tests {
         &app.sessions[app.kanban_selected().unwrap()].name
     }
 
-    pub(super) fn select_in_plan(app: &mut App, pos: usize) {
+    pub(crate) fn select_in_plan(app: &mut App, pos: usize) {
         app.kanban_phase = "plan".into();
         app.set_col_sel("plan", pos);
     }
@@ -11294,8 +11219,9 @@ mod reply_command_tests {
     #[test]
     fn reply_box_feature_keeps_text_when_worktree_fails() {
         let (mut app, _) = reply_app();
-        // A symlinked .orchestra makes create_worktree refuse before git runs.
+        // A symlinked .orchestra makes the worktree's creation fail.
         let dir = tempfile::tempdir().unwrap();
+        crate::repo::tests::sh(dir.path(), &["init", "-q"]);
         std::os::unix::fs::symlink(dir.path(), dir.path().join(".orchestra")).unwrap();
         app.repo = Some(crate::repo::Repo {
             root: dir.path().to_path_buf(),
@@ -11303,9 +11229,11 @@ mod reply_command_tests {
         });
         app.rhs_input = "/feature do x".into();
         app.send_rhs_reply();
+        assert!(app.rhs_input.is_empty());
+        crate::starts::tests::settle(&mut app);
         assert_eq!(app.rhs_input, "/feature do x");
         assert!(
-            app.status_message.contains("Worktree failed"),
+            app.status_message.contains("worktree failed"),
             "{}",
             app.status_message
         );

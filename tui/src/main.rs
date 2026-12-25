@@ -65,6 +65,7 @@ mod selection;
 mod serve;
 mod session;
 mod spawn;
+mod starts;
 mod switch;
 mod task;
 mod term_frame;
@@ -634,6 +635,7 @@ fn main() -> anyhow::Result<()> {
     // The saver thread may not have written the last view yet.
     view_state::save_to(&view_state::file(), &app.view_state());
     session::save_sessions(&app.sessions);
+    app.wait_for_starts();
     Ok(())
 }
 

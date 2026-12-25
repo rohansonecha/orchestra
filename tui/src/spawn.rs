@@ -208,8 +208,9 @@ pub fn no_repo_error(project: &str, tried: &[PathBuf]) -> String {
     )
 }
 
-/// Create the session (worktree, tmux, agent) and its Kanban task.
-pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
+/// Create the session (worktree, tmux, agent) and its Kanban task. Also
+/// returns the worktree's warnings.
+pub fn create(db: &mut Db, req: &Request) -> Result<(Session, Vec<String>), String> {
     let prompt = req.prompt.trim();
     if prompt.is_empty() {
         return Err("empty prompt".into());
@@ -223,12 +224,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     );
     let title = req.title.clone().filter(|t| !t.trim().is_empty());
     let name = session::generate_name(title.as_deref().unwrap_or(prompt));
-    let mut sess = Session::new(
-        name.clone(),
-        prompt.to_string(),
-        String::new(),
-        target.backend,
-    );
+    let mut sess = Session::new(name, prompt.to_string(), String::new(), target.backend);
     sess.model = target.model.clone();
     sess.title = title;
 
@@ -238,14 +234,11 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
     };
     // Quick questions skip the worktree so they start fast.
     let quick = req.kind == IngestKind::Qq;
+    let mut warnings = Vec::new();
     match (repo, &req.no_repo) {
         (Some(r), _) if !quick => {
-            let wt = worktree::create_worktree(&r, &name)
+            warnings = worktree::give_worktree(&mut sess, &r, None)
                 .map_err(|e| format!("worktree failed: {e}"))?;
-            sess.worktree_path = wt.path.to_string_lossy().to_string();
-            sess.repo_root = Some(r.root.to_string_lossy().to_string());
-            sess.base_ref = Some(r.base_ref);
-            sess.branch = Some(wt.branch);
         }
         (Some(r), _) => sess.worktree_path = r.root.to_string_lossy().to_string(),
         (None, Some(dir)) => sess.worktree_path = dir.to_string_lossy().to_string(),
@@ -276,7 +269,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
             }
         });
     }
-    Ok(sess)
+    Ok((sess, warnings))
 }
 
 /// Create the task of `sess` and start its agent; no task is left on failure.
@@ -539,7 +532,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     let what = if a.sub { "sub-task" } else { "task" };
 
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
-    let sess = create(
+    let (sess, warnings) = create(
         &mut db,
         &Request {
             prompt,
@@ -556,6 +549,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             model,
         },
     )?;
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
     let mode = db
         .task_for_session(&sess.id)
         .map(|(t, _)| db.task_mode(&t.id).mode)

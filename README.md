@@ -387,6 +387,7 @@ orchestra/
 │   ├── commands.rs      # session commands (/btw, /loop, /code-review, /issue, …)
 │   ├── bugreport.rs     # /report: frame ring, redaction, bug bundle
 │   ├── spawn.rs         # orchestra spawn, /spawn, /subtask
+│   ├── starts.rs        # starts sessions on a thread: progress line, result, failures
 │   ├── task.rs          # Kanban tasks: roles, moves and approvals, workers, orchestra task
 │   ├── docs.rs          # task documents: templates and status lines
 │   ├── db.rs            # ~/.orchestra/orchestra.db: projects, tasks, task sessions, phase moves
