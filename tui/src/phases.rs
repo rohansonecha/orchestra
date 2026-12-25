@@ -732,7 +732,7 @@ pub fn exec(db: &Db, args: &[String]) -> Result<String, String> {
 
 /// `orchestra phase …`
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let db = Db::open_default();
+    let db = Db::open_default()?;
     let out = exec(&db, args)?;
     print!("{out}");
     if !out.ends_with('\n') {

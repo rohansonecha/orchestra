@@ -429,6 +429,10 @@ fn main() -> anyhow::Result<()> {
 
     std::fs::create_dir_all(paths::sessions_dir()).ok();
 
+    // Before the screen is taken over, so the error stays in the shell.
+    let open_db = || db::Db::open_default().map_err(anyhow::Error::msg);
+    let (board_db, poller_db) = (open_db()?, open_db()?);
+
     // Put the terminal back even if orchestra panics.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -450,10 +454,10 @@ fn main() -> anyhow::Result<()> {
     let backend = term_frame::FrameBackend::new(term_frame::unbuffered_stdout()?);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new();
+    let mut app = App::new(board_db);
     // File, tmux and sqlite reads run on the poller's threads; the loop
     // only applies their results, so a slow read never holds up a key.
-    app.poller = Some(poller::start());
+    app.poller = Some(poller::start(poller_db));
     app.view_saver = Some(view_state::spawn_saver(view_state::file()));
     health::start();
     selection::ensure_tmux_clipboard();

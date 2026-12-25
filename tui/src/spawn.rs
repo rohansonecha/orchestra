@@ -453,7 +453,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let mut db = Db::open_default();
+    let mut db = Db::open_default()?;
     let phases = db.phases();
     let a = parse_cli(args, &phases)?;
     let model = a.model.as_deref().map(switch::resolve_target).transpose()?;
