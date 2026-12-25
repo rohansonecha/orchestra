@@ -4,10 +4,9 @@
 // It runs in its own tmux session (`orchestra-watch`), started by the TUI,
 // `orchestra serve` and `orchestra task`, so it works with the TUI closed.
 // A single-row lease in the DB keeps it to one process. Every 5 s it reads
-// every open task's documents and its workers' briefs, decides with
-// docwatch::decide, and sends (resuming a stopped session first). When the
-// binary is rebuilt it re-execs itself. Once a day it also syncs Sail's
-// model list (sail.rs).
+// every open task's documents, decides with docwatch::decide, and sends
+// (resuming a stopped session first). When the binary is rebuilt it
+// re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;

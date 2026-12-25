@@ -156,11 +156,11 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let Some(task) = db.task(task_id) else {
         return stopped;
     };
+    let dir = paths::task_dir(task_id);
+    let briefs = db.worker_briefs(task_id);
     let s = short(task_id);
     let phases = db.phases();
     let done = phases.is_last(to);
-    let dir = paths::task_dir(task_id);
-    let briefs = db.worker_briefs(task_id);
     for m in db.members_of(task_id) {
         let finished = || {
             let docs = member_docs(&dir, &briefs, &m.session_id, m.role);
