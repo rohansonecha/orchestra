@@ -1,8 +1,648 @@
-// web/auth.rs — Who may use the server.
+// web/auth.rs — Who may use the server: the owner of this Tailscale node,
+// through `tailscale serve`, or whoever has the token in
+// ~/.orchestra/web-token. Everything else is refused.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
 
 use super::{Req, Resp};
+use crate::config::Config;
+use crate::paths;
+
+const COOKIE: &str = "orchestra_token";
+const COOKIE_SECS: u64 = 180 * 24 * 3600;
+const LOGIN_PATH: &str = "/api/v2/login";
+/// What `tailscale serve` calls the person at the other end.
+const TAILSCALE_LOGIN: &str = "tailscale-user-login";
+/// The port `orchestra serve` listens on unless told otherwise.
+const DEFAULT_PORT: u16 = 8420;
+
+/// Files anyone may read: the sign-in page and what a Home Screen icon needs.
+const PUBLIC: &[&str] = &[
+    "/js/login.js",
+    "/manifest.json",
+    "/manifest.webmanifest",
+    "/icon.svg",
+    "/favicon.ico",
+];
 
 /// `None` when `req` may go on; else the answer that refuses it.
-pub fn refuse(_req: &Req) -> Option<Resp> {
+pub fn refuse(req: &Req) -> Option<Resp> {
+    let reads = matches!(req.method.as_str(), "GET" | "HEAD");
+    let icon = req.path.starts_with("/icons/") && !req.path.contains("..");
+    if reads && (PUBLIC.contains(&req.path.as_str()) || icon) {
+        return None;
+    }
+    if req.method == "POST" && req.path == LOGIN_PATH {
+        return None;
+    }
+    match decide(req, &users, stored_token().as_deref()) {
+        Verdict::Allow => None,
+        Verdict::OtherOrigin => Some(Resp::err(
+            403,
+            "refused: this request did not come from the orchestra page",
+        )),
+        Verdict::Unknown => Some(sign_in(req)),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    Allow,
+    /// Known, but the request may come from another website.
+    OtherOrigin,
+    Unknown,
+}
+
+/// The rules, with who may come in passed in. `users` is asked only for a
+/// request that came through Tailscale.
+fn decide(req: &Req, users: &dyn Fn() -> Vec<String>, token: Option<&str>) -> Verdict {
+    let is_token = |given: Option<&str>| match (given, token) {
+        (Some(given), Some(token)) => same(given, token),
+        _ => false,
+    };
+    // A browser never adds this header by itself, so no Origin is needed.
+    if is_token(bearer(req)) {
+        return Verdict::Allow;
+    }
+    if !by_tailscale(req, users) && !is_token(cookie(req, COOKIE)) {
+        return Verdict::Unknown;
+    }
+    let reads = matches!(req.method.as_str(), "GET" | "HEAD");
+    if reads || same_origin(req) {
+        Verdict::Allow
+    } else {
+        Verdict::OtherOrigin
+    }
+}
+
+/// Only `tailscale serve`, on this machine, may say who is calling.
+fn by_tailscale(req: &Req, users: &dyn Fn() -> Vec<String>) -> bool {
+    if !req.peer.to_canonical().is_loopback() {
+        return false;
+    }
+    let Some(login) = req.header(TAILSCALE_LOGIN).filter(|l| !l.is_empty()) else {
+        return false;
+    };
+    users().iter().any(|u| u.eq_ignore_ascii_case(login))
+}
+
+fn bearer(req: &Req) -> Option<&str> {
+    let (scheme, token) = req.header("authorization")?.split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| token.trim())
+        .filter(|t| !t.is_empty())
+}
+
+fn cookie<'a>(req: &'a Req, name: &str) -> Option<&'a str> {
+    req.header("cookie")?
+        .split(';')
+        .filter_map(|c| c.trim().split_once('='))
+        .find(|(k, _)| *k == name)
+        .map(|(_, v)| v)
+}
+
+/// Whether the page that sent `req` is ours. Without an Origin, only the
+/// browser's own word (Sec-Fetch-Site) counts.
+fn same_origin(req: &Req) -> bool {
+    let Some(origin) = req.header("origin") else {
+        return req.header("sec-fetch-site") == Some("same-origin");
+    };
+    let Some((_, host)) = origin.split_once("://").filter(|(_, h)| !h.is_empty()) else {
+        return false;
+    };
+    ["host", "x-forwarded-host"]
+        .iter()
+        .filter_map(|h| req.header(h))
+        .any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// Equal, taking as long for a wrong guess as for a right one.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+/// The answer to someone unknown: JSON for the API, else the sign-in page.
+fn sign_in(req: &Req) -> Resp {
+    if req.path.starts_with("/api/") || !matches!(req.method.as_str(), "GET" | "HEAD") {
+        return Resp::err(401, "sign in first");
+    }
+    let Some(mut page) = super::file("login.html") else {
+        return Resp::err(401, "sign in first");
+    };
+    page.status = 401;
+    let link = base_url().map_or(String::new(), |url| {
+        let url = escape(&url);
+        format!("<p>Open it over Tailscale; no token is needed there:</p><a class=\"open\" href=\"{url}/\">{url}</a><p class=\"or\">or</p>")
+    });
+    page.body = String::from_utf8_lossy(&page.body)
+        .replace("<!--address-->", &link)
+        .into_bytes();
+    page
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// `POST /api/v2/login {token}`: the cookie, for the right token.
+pub fn login(req: &Req) -> Resp {
+    // One wrong token a second, for everyone together.
+    static WRONG: Mutex<()> = Mutex::new(());
+    if req.header("origin").is_some() && !same_origin(req) {
+        return Resp::err(
+            403,
+            "refused: this request did not come from the orchestra page",
+        );
+    }
+    let body = match req.json() {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let given = body
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if let Some(token) = stored_token().filter(|t| same(given, t)) {
+        return Resp::json(&json!({ "ok": true })).with("Set-Cookie", &set_cookie(req, &token));
+    }
+    let Ok(_one) = WRONG.try_lock() else {
+        return Resp::err(429, "too many wrong tokens; try again in a moment");
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    Resp::err(401, "That is not the token.")
+}
+
+fn set_cookie(req: &Req, token: &str) -> String {
+    let secure = match req.header("x-forwarded-proto") {
+        Some(p) if p.eq_ignore_ascii_case("https") => "; Secure",
+        _ => "",
+    };
+    format!("{COOKIE}={token}; Path=/; Max-Age={COOKIE_SECS}; HttpOnly; SameSite=Strict{secure}")
+}
+
+// ---------------------------------------------------------------------------
+// The token
+// ---------------------------------------------------------------------------
+
+fn token_file() -> PathBuf {
+    paths::state_dir().join("web-token")
+}
+
+/// The token, made on first need. None (nobody gets in with one) when the
+/// file cannot be read or written.
+fn stored_token() -> Option<String> {
+    match token_at(&token_file()) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            eprintln!("web-token: {e}");
+            None
+        }
+    }
+}
+
+fn read_token(path: &Path) -> std::io::Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    let token = std::fs::read_to_string(path)?.trim().to_string();
+    if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(token)
+    } else {
+        Err(std::io::Error::other(
+            "not a token; `orchestra web token --new` writes a new one",
+        ))
+    }
+}
+
+fn token_at(path: &Path) -> std::io::Result<String> {
+    match read_token(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        read => return read,
+    }
+    let tmp = write_token(path)?;
+    // Another process may have made one meanwhile: a link never replaces it.
+    let made = std::fs::hard_link(&tmp, path);
+    let _ = std::fs::remove_file(&tmp);
+    match made {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => read_token(path),
+    }
+}
+
+/// A new token, in place of the one at `path`.
+fn replace_token(path: &Path) -> std::io::Result<String> {
+    std::fs::rename(write_token(path)?, path)?;
+    read_token(path)
+}
+
+/// A new token in a file next to `path`, readable by this user only.
+fn write_token(path: &Path) -> std::io::Result<PathBuf> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut bytes = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(uuid::Uuid::new_v4().simple().to_string());
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    writeln!(f, "{hex}")?;
+    Ok(tmp)
+}
+
+// ---------------------------------------------------------------------------
+// Tailscale
+// ---------------------------------------------------------------------------
+
+/// A value read from another program, kept for a while.
+struct Kept<T> {
+    read_at: Instant,
+    value: Option<T>,
+}
+
+/// `cell`'s value while it is fresh, else what `read` gives. Nothing is kept
+/// for only 5 s, so a failure passes, but not every request runs a program.
+fn kept<T: Clone>(
+    cell: &Mutex<Option<Kept<T>>>,
+    fresh: Duration,
+    read: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    let mut cell = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(k) = cell.as_ref() {
+        let fresh = if k.value.is_some() {
+            fresh
+        } else {
+            Duration::from_secs(5)
+        };
+        if k.read_at.elapsed() < fresh {
+            return k.value.clone();
+        }
+    }
+    let value = read();
+    *cell = Some(Kept {
+        read_at: Instant::now(),
+        value: value.clone(),
+    });
+    value
+}
+
+/// The Tailscale logins that may use the GUI: `web_users` in config.json,
+/// else the owner of this node.
+fn users() -> Vec<String> {
+    match Config::load().web_users {
+        Some(users) => users,
+        None => owner().into_iter().collect(),
+    }
+}
+
+/// The Tailscale login this node belongs to.
+pub fn owner() -> Option<String> {
+    static OWNER: Mutex<Option<Kept<String>>> = Mutex::new(None);
+    kept(&OWNER, Duration::from_secs(600), || {
+        login_of(&tailscale(&["status", "--json"])?)
+    })
+}
+
+/// The login this node belongs to. A tagged node belongs to nobody.
+fn login_of(status: &Value) -> Option<String> {
+    let id = status.pointer("/Self/UserID")?.to_string();
+    let login = status.get("User")?.get(id)?.get("LoginName")?.as_str()?;
+    (login.contains('@')).then(|| login.to_string())
+}
+
+/// What `tailscale <args>` prints, as JSON. A hanging daemon must not hold
+/// every request, so it gets 5 seconds.
+fn tailscale(args: &[&str]) -> Option<Value> {
+    let mut c = Command::new("tailscale");
+    c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(c.output());
+    });
+    let out = rx.recv_timeout(Duration::from_secs(5)).ok()?.ok()?;
+    serde_json::from_slice(&out.stdout).ok()
+}
+
+fn port_file() -> PathBuf {
+    paths::state_dir().join("web-port")
+}
+
+/// Record where the server listens, for `base_url` in other processes.
+pub fn listening(port: u16) {
+    if let Err(e) = std::fs::write(port_file(), port.to_string()) {
+        eprintln!("web-port: {e}");
+    }
+}
+
+fn port() -> u16 {
+    std::fs::read_to_string(port_file())
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(DEFAULT_PORT)
+}
+
+/// The GUI's address on the tailnet, without a slash at the end: `web_url` in
+/// config.json, else what `tailscale serve` says.
+pub fn base_url() -> Option<String> {
+    static SERVED: Mutex<Option<Kept<String>>> = Mutex::new(None);
+    if let Some(url) = Config::load().web_url.filter(|u| !u.trim().is_empty()) {
+        return Some(url.trim().trim_end_matches('/').to_string());
+    }
+    kept(&SERVED, Duration::from_secs(60), || {
+        served_url(&tailscale(&["serve", "status", "--json"])?, port())
+    })
+}
+
+/// The address whose `/` `tailscale serve` passes on to local port `port`.
+fn served_url(serve: &Value, port: u16) -> Option<String> {
+    // `tailscale serve` without --bg puts its config under "Foreground".
+    let foreground = serve.get("Foreground").and_then(Value::as_object);
+    let configs = std::iter::once(serve).chain(foreground.into_iter().flat_map(|f| f.values()));
+    for c in configs {
+        for (host, site) in c
+            .get("Web")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let to_us = site
+                .get("Handlers")
+                .and_then(|h| h.get("/"))
+                .and_then(|h| h.get("Proxy"))
+                .and_then(Value::as_str)
+                .is_some_and(|p| {
+                    p.trim_end_matches('/').rsplit(':').next() == Some(&port.to_string())
+                });
+            if !to_us {
+                continue;
+            }
+            let (name, at) = host.rsplit_once(':').unwrap_or((host, "443"));
+            let https = c
+                .pointer(&format!("/TCP/{at}/HTTPS"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            return Some(match (https, at) {
+                (true, "443") => format!("https://{name}"),
+                (true, _) => format!("https://{name}:{at}"),
+                (false, "80") => format!("http://{name}"),
+                (false, _) => format!("http://{name}:{at}"),
+            });
+        }
+    }
     None
+}
+
+// ---------------------------------------------------------------------------
+// `orchestra web`
+// ---------------------------------------------------------------------------
+
+const USAGE: &str = "usage: orchestra web             where the GUI is and who may use it
+       orchestra web token       the token for signing in without Tailscale
+       orchestra web token --new a new token; the old one stops working";
+
+pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => println!("{}", about(base_url(), port(), &users())),
+        ["token"] => println!("{}", token_at(&token_file())?),
+        ["token", "--new"] => println!("{}", replace_token(&token_file())?),
+        ["help" | "--help" | "-h"] => println!("{USAGE}"),
+        _ => anyhow::bail!("{USAGE}"),
+    }
+    Ok(())
+}
+
+fn about(url: Option<String>, port: u16, users: &[String]) -> String {
+    let at = url.unwrap_or_else(|| {
+        format!("http://127.0.0.1:{port} (not on the tailnet: tailscale serve --bg {port})")
+    });
+    let who = if users.is_empty() {
+        "nobody through Tailscale".to_string()
+    } else {
+        format!("{} through Tailscale", users.join(", "))
+    };
+    format!("{at}\nAllowed: {who}, and anyone with the token (orchestra web token)")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: &str = "ab12";
+    const TAILNET: &str = "100.64.0.7";
+
+    fn req(method: &str, peer: &str, headers: &[(&str, &str)]) -> Req {
+        Req {
+            method: method.into(),
+            path: "/api/board".into(),
+            query: Default::default(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+            peer: peer.parse().unwrap(),
+        }
+    }
+
+    fn verdict(method: &str, peer: &str, headers: &[(&str, &str)]) -> Verdict {
+        let users = || vec!["me@example.com".to_string()];
+        decide(&req(method, peer, headers), &users, Some(TOKEN))
+    }
+
+    const ME: (&str, &str) = (TAILSCALE_LOGIN, "me@example.com");
+    const COOKIE_OK: (&str, &str) = ("cookie", "a=b; orchestra_token=ab12");
+    const HOST: (&str, &str) = ("host", "box.ts.net:8443");
+    const OURS: (&str, &str) = ("origin", "https://box.ts.net:8443");
+    const THEIRS: (&str, &str) = ("origin", "https://evil.example");
+
+    #[test]
+    fn nobody_gets_in_without_a_login_or_token() {
+        for peer in ["127.0.0.1", "::1", TAILNET] {
+            for method in ["GET", "HEAD", "POST", "DELETE", "OPTIONS"] {
+                assert_eq!(verdict(method, peer, &[HOST, OURS]), Verdict::Unknown);
+            }
+        }
+    }
+
+    #[test]
+    fn the_tailscale_header_counts_only_from_this_machine() {
+        for peer in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            assert_eq!(verdict("GET", peer, &[ME]), Verdict::Allow, "{peer}");
+        }
+        for peer in [TAILNET, "192.168.1.4", "::ffff:100.64.0.7", "fd7a::1"] {
+            assert_eq!(verdict("GET", peer, &[ME]), Verdict::Unknown, "{peer}");
+            assert_eq!(verdict("POST", peer, &[ME, HOST, OURS]), Verdict::Unknown);
+        }
+        for login in ["", "you@example.com", "me@example.com.evil", "me"] {
+            let given = [(TAILSCALE_LOGIN, login)];
+            assert_eq!(verdict("GET", "127.0.0.1", &given), Verdict::Unknown);
+        }
+    }
+
+    #[test]
+    fn no_known_user_lets_nobody_in() {
+        let r = req("GET", "127.0.0.1", &[ME]);
+        assert_eq!(decide(&r, &Vec::new, Some(TOKEN)), Verdict::Unknown);
+        // A token that could not be read matches nothing, not even nothing.
+        for h in [("cookie", "orchestra_token="), ("authorization", "Bearer ")] {
+            let r = req("GET", "127.0.0.1", &[h]);
+            assert_eq!(decide(&r, &Vec::new, None), Verdict::Unknown);
+            assert_eq!(decide(&r, &Vec::new, Some(TOKEN)), Verdict::Unknown);
+        }
+    }
+
+    #[test]
+    fn the_token_works_from_anywhere() {
+        for peer in ["127.0.0.1", TAILNET] {
+            assert_eq!(verdict("GET", peer, &[COOKIE_OK]), Verdict::Allow);
+            let bearer = [("authorization", "Bearer ab12")];
+            assert_eq!(verdict("GET", peer, &bearer), Verdict::Allow);
+            // Scripts send no Origin.
+            assert_eq!(verdict("POST", peer, &bearer), Verdict::Allow);
+        }
+        for h in [
+            ("cookie", "orchestra_token=ab13"),
+            ("cookie", "xorchestra_token=ab12"),
+            ("authorization", "Bearer ab1"),
+            ("authorization", "Basic ab12"),
+            ("authorization", "ab12"),
+        ] {
+            assert_eq!(verdict("GET", "127.0.0.1", &[h]), Verdict::Unknown, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn writes_need_our_own_page() {
+        for who in [ME, COOKIE_OK] {
+            let post = |h: &[(&str, &str)]| {
+                let all: Vec<_> = [who].iter().chain(h).copied().collect();
+                verdict("POST", "127.0.0.1", &all)
+            };
+            assert_eq!(post(&[HOST, OURS]), Verdict::Allow);
+            let behind_proxy = ("x-forwarded-host", "box.ts.net:8443");
+            let inner = ("host", "127.0.0.1:8420");
+            assert_eq!(post(&[inner, behind_proxy, OURS]), Verdict::Allow);
+            assert_eq!(
+                post(&[HOST, ("sec-fetch-site", "same-origin")]),
+                Verdict::Allow
+            );
+            for h in [
+                vec![HOST],
+                vec![HOST, THEIRS],
+                vec![HOST, ("origin", "null")],
+                vec![HOST, ("origin", "https://")],
+                // Another port of this host is another site.
+                vec![HOST, ("origin", "https://box.ts.net:9443")],
+                vec![HOST, ("origin", "https://box.ts.net")],
+                vec![HOST, ("sec-fetch-site", "same-site")],
+                vec![HOST, ("sec-fetch-site", "cross-site")],
+                // The Origin decides when both are there.
+                vec![HOST, THEIRS, ("sec-fetch-site", "same-origin")],
+            ] {
+                assert_eq!(post(&h), Verdict::OtherOrigin, "{h:?}");
+            }
+        }
+        for method in ["PUT", "PATCH", "DELETE", "OPTIONS", "get"] {
+            let h = [ME, HOST, THEIRS];
+            assert_eq!(verdict(method, "127.0.0.1", &h), Verdict::OtherOrigin);
+        }
+        // Another site cannot read an answer, so a GET needs no Origin.
+        assert_eq!(verdict("GET", "127.0.0.1", &[ME, THEIRS]), Verdict::Allow);
+    }
+
+    #[test]
+    fn the_cookie_is_secure_over_https() {
+        let plain = set_cookie(&req("POST", "127.0.0.1", &[]), TOKEN);
+        assert_eq!(
+            plain,
+            "orchestra_token=ab12; Path=/; Max-Age=15552000; HttpOnly; SameSite=Strict"
+        );
+        let https = [("x-forwarded-proto", "https")];
+        assert!(set_cookie(&req("POST", "127.0.0.1", &https), TOKEN).ends_with("; Secure"));
+    }
+
+    #[test]
+    fn the_token_is_made_once_and_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("state").join("web-token");
+        let first = token_at(&file).unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(token_at(&file).unwrap(), first);
+        let mode = || std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(token_at(&file).unwrap(), first);
+        assert_eq!(mode(), 0o600);
+        let second = replace_token(&file).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(token_at(&file).unwrap(), second);
+        // An empty or cut file lets nobody in.
+        std::fs::write(&file, "").unwrap();
+        assert!(token_at(&file).is_err());
+        let left = std::fs::read_dir(file.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "no temporary file stays");
+    }
+
+    #[test]
+    fn owner_of_the_node() {
+        let status = json!({
+            "Self": {"UserID": 7},
+            "User": {"7": {"LoginName": "me@example.com"}, "8": {"LoginName": "you@example.com"}},
+        });
+        assert_eq!(login_of(&status).as_deref(), Some("me@example.com"));
+        let tagged = json!({"Self": {"UserID": 9}, "User": {"9": {"LoginName": "tagged-devices"}}});
+        assert_eq!(login_of(&tagged), None);
+        assert_eq!(login_of(&json!({})), None);
+    }
+
+    #[test]
+    fn address_from_tailscale_serve() {
+        let site = |p: &str| json!({"Handlers": {"/": {"Proxy": p}}});
+        let serve = json!({
+            "TCP": {"443": {"HTTPS": true}, "8443": {"HTTPS": true}},
+            "Web": {
+                "box.ts.net:443": site("http://127.0.0.1:8787"),
+                "box.ts.net:8443": site("http://127.0.0.1:8420"),
+            },
+            "Foreground": {"x": {
+                "TCP": {"80": {"HTTP": true}}, "Web": {"box.ts.net:80": site("http://localhost:3000/")},
+            }},
+        });
+        let url = |port| served_url(&serve, port);
+        assert_eq!(url(8420).as_deref(), Some("https://box.ts.net:8443"));
+        assert_eq!(url(8787).as_deref(), Some("https://box.ts.net"));
+        assert_eq!(url(3000).as_deref(), Some("http://box.ts.net"));
+        assert_eq!(url(420), None);
+        assert_eq!(served_url(&json!({}), 8420), None);
+    }
+
+    #[test]
+    fn a_failed_read_is_tried_again_soon() {
+        let cell = Mutex::new(None);
+        let hour = Duration::from_secs(3600);
+        assert_eq!(kept(&cell, hour, || None::<u8>), None);
+        assert_eq!(kept(&cell, hour, || Some(1)), None);
+        cell.lock().unwrap().as_mut().unwrap().read_at -= Duration::from_secs(6);
+        assert_eq!(kept(&cell, hour, || Some(1)), Some(1));
+        assert_eq!(kept(&cell, hour, || Some(2)), Some(1));
+    }
 }

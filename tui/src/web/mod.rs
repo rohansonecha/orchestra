@@ -87,6 +87,7 @@ macro_rules! files {
 files![
     "index.html",
     "login.html",
+    "js/login.js",
     "vendor/preact-htm.js",
     "vendor/marked.js",
     "vendor/purify.js",
@@ -134,6 +135,7 @@ pub fn route(req: &Req, rest: &str) -> Resp {
     let parts: Vec<String> = rest.split('/').map(crate::serve::percent_decode).collect();
     let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
     match (req.method.as_str(), parts.as_slice()) {
+        ("POST", ["login"]) => auth::login(req),
         ("GET", ["state"]) => state::get(),
         ("GET", ["chats", id]) => chat::get(req, id),
         ("GET", ["chats", id, "screen"]) => chat::screen(id),

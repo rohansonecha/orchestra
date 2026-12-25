@@ -61,6 +61,7 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
+    web::auth::listening(listener.local_addr()?.port());
     crate::watch::ensure();
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -173,6 +174,7 @@ fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
         404 => "Not Found",
         409 => "Conflict",
         413 => "Content Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         _ => "OK",
     };

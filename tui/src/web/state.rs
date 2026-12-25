@@ -12,3 +12,6 @@ pub fn get() -> Resp {
 pub fn value() -> Value {
     json!({})
 }
+
+/// The next `value` is read afresh.
+pub fn invalidate() {}

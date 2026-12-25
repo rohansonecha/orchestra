@@ -221,6 +221,9 @@ fn main() -> anyhow::Result<()> {
                 }
                 return serve::run(&bind);
             }
+            "web" => {
+                return web::auth::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
+            }
             "version" | "--version" | "-V" => {
                 println!(
                     "orchestra {} ({})",
