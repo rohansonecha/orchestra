@@ -2138,13 +2138,52 @@ impl BugDraft {
     }
 }
 
-/// File the issue with gh. Returns its URL. The text stays on disk when
-/// that fails. Blocking; run it off the UI thread.
-pub fn file_bug(title: &str, body: &str) -> Result<String, String> {
-    let dir = paths::state_dir().join("tmp");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let body_file = dir.join(format!("bug-{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&body_file, body).map_err(|e| e.to_string())?;
+/// Where the text of a new issue is kept until it is filed.
+pub fn issue_file() -> PathBuf {
+    paths::state_dir()
+        .join("tmp")
+        .join(format!("bug-{}.md", uuid::Uuid::new_v4().simple()))
+}
+
+/// Write an issue's text to `file`. A failed write leaves the text that was
+/// there before.
+pub fn write_issue(file: &Path, body: &str) -> Result<(), String> {
+    let new = file.with_extension("new");
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&new, body))
+        .and_then(|()| std::fs::rename(&new, file));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        e.to_string()
+    })
+}
+
+/// The status line for an issue that was not filed. The path comes first:
+/// the line is cut at its end, and the path is the way back to the text.
+pub fn not_filed(file: &Path, error: &str) -> String {
+    let error = error.lines().find(|l| !l.trim().is_empty());
+    format!(
+        "not filed, text kept in {}: {}",
+        crate::app::tilde(file),
+        error.unwrap_or("no reason given").trim()
+    )
+}
+
+/// The status line when gh hung: the issue may be on GitHub.
+pub fn no_answer(file: &Path) -> String {
+    format!(
+        "no answer from gh in {} s, text kept in {}; check GitHub before filing again",
+        FILE_WAIT.as_secs(),
+        crate::app::tilde(file)
+    )
+}
+
+/// File the issue in `file` with gh. Returns its URL, or a status line. The
+/// file goes away only when the issue is filed. Blocking; run it off the UI
+/// thread.
+pub fn file_bug(title: &str, file: &Path) -> Result<String, String> {
     let mut cmd = Command::new("gh");
     cmd.args([
         "issue",
@@ -2155,20 +2194,16 @@ pub fn file_bug(title: &str, body: &str) -> Result<String, String> {
         title,
         "--body-file",
     ])
-    .arg(&body_file);
-    let error = match proc::output_within(&mut cmd, FILE_WAIT) {
+    .arg(file);
+    match proc::output_within(&mut cmd, FILE_WAIT) {
         Ok(out) if out.status.success() => {
-            let _ = std::fs::remove_file(&body_file);
-            return Ok(String::from_utf8_lossy(&out.stdout).trim().to_string());
+            let _ = std::fs::remove_file(file);
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
         }
-        Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        Err(e) if e.kind() == ErrorKind::TimedOut => format!(
-            "gh gave no answer in {} s; check on GitHub whether the issue was filed",
-            FILE_WAIT.as_secs()
-        ),
-        Err(e) => format!("gh: {e}"),
-    };
-    Err(format!("{error} — the text is in {}", body_file.display()))
+        Ok(out) => Err(not_filed(file, &String::from_utf8_lossy(&out.stderr))),
+        Err(e) if e.kind() == ErrorKind::TimedOut => Err(no_answer(file)),
+        Err(e) => Err(not_filed(file, &format!("gh: {e}"))),
+    }
 }
 
 #[cfg(test)]
@@ -2852,6 +2887,33 @@ mod tests {
         assert!(body.contains("## Environment") && body.contains("- tmux:"));
         assert!(!body.contains("checking…"), "{body}");
         assert!(!body.contains(&paths::home().display().to_string()));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_first_issue_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tmp/bug-1.md");
+        write_issue(&file, "first").unwrap();
+        // A folder in the place of the temporary file: the write fails.
+        std::fs::create_dir(file.with_extension("new")).unwrap();
+        assert!(write_issue(&file, "second").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+        std::fs::remove_dir(file.with_extension("new")).unwrap();
+        write_issue(&file, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+    }
+
+    #[test]
+    fn issue_errors_name_the_file_first() {
+        let file = paths::state_dir().join("tmp/bug-1.md");
+        assert_eq!(
+            not_filed(&file, "\nnot logged in\nrun gh auth login"),
+            "not filed, text kept in ~/.orchestra/tmp/bug-1.md: not logged in"
+        );
+        assert_eq!(
+            no_answer(&file),
+            "no answer from gh in 60 s, text kept in ~/.orchestra/tmp/bug-1.md; check GitHub before filing again"
+        );
     }
 
     #[test]
