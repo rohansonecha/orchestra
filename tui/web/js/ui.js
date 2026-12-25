@@ -281,6 +281,9 @@ function useFocusTrap(ref) {
     el.addEventListener('keydown', onKey);
     return () => {
       el.removeEventListener('keydown', onKey);
+      // A menu item can have opened a dialog, which has the focus by now.
+      const now = document.activeElement;
+      if (now && now !== document.body && !el.contains(now)) return;
       if (before && before.isConnected && !isTouch()) before.focus({ preventScroll: true });
     };
   }, []);

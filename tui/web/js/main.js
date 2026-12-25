@@ -20,9 +20,11 @@ function useModule(file) {
     modules.set(file, m);
     m.wait = import(`./${file}`).then(v => { m.value = v; }, e => { m.error = e; });
   }
+  const loaded = !!(m.value || m.error);
   useEffect(() => {
     let on = true;
-    if (!m.value && !m.error) m.wait.then(() => { if (on) redraw(n => n + 1); });
+    // `loaded` is what was drawn: the file can arrive between that and here.
+    if (!loaded) m.wait.then(() => { if (on) redraw(n => n + 1); });
     return () => { on = false; };
   }, [file]);
   return m;

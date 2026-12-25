@@ -63,7 +63,7 @@ export function SettingsView() {
         <//>`)}
       <//>
 
-      <${Section} title="Projects" action=${html`<${Button} size="small" onClick=${openNewProject}>New project<//>`}>
+      <${Section} title="Projects" action=${html`<${Button} size="small" onClick=${() => openNewProject()}>New project<//>`}>
         ${state.projects.map(p => {
           const open = state.tasks.filter(t => t.project === p.name && !hiddenPhase(state, t.phase)).length;
           return html`<a class="pn-row link" key=${p.name} href=${`#/project/${encodeURIComponent(p.name)}`}>

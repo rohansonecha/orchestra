@@ -147,6 +147,8 @@ export function Sidebar({ onClose, onSearch, phone }) {
         ${wants.map(n => html`<a key=${n.id} class=${cx('want', n.kind, n.chat && n.chat.id === chatId && 'active')} href=${n.href} title=${`${n.title}\n${n.why}`}>
           <span class="want-title">${n.title}</span><span class="want-why">${n.why}</span></a>`)}</section>`}
       ${state && state.projects.map(p => html`<${Project} key=${p.name} state=${state} project=${p} chatId=${chatId} folds=${folds} needs=${needs} />`)}
+      ${state && html`<button type="button" class="row quiet new-project" onClick=${() => import('./project.js').then(m => m.openNewProject())}>
+        <span class="row-lead"><${Icon} name="plus" size=${16} /></span><span class="row-title">New project</span></button>`}
       ${others.length > 0 && html`<section class="project others"><div class="group-head">
           <button type="button" class="group-toggle" aria-expanded=${String(othersOpen)} onClick=${() => folds.toggle('others', true)}>
             <${Icon} name="chevron-right" size=${13} class="turn" /><span>In no task</span>${!othersOpen && html`<span class="count">${others.length}</span>`}</button></div>

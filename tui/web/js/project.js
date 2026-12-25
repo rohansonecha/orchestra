@@ -1,7 +1,7 @@
 // project.js — One project: its folder, its mode, its orchestrator, its work.
 import { html, useState } from '../vendor/preact-htm.js';
 import { patch, path, post } from './api.js';
-import { artifactById, chatById, navigate, projectTasks, useStore } from './store.js';
+import { artifactById, chatById, navigate, projectTasks, refresh, useStore } from './store.js';
 import { Button, EmptyState, Icon, Modal, StatusDot, openLayer, timeAgo, toast } from './ui.js';
 import { deleteAsking, deleteChat, run } from './actions.js';
 import { MODES, PageHead, Row, Section, Skeleton, TextModal } from './widgets.js';
@@ -9,7 +9,7 @@ import { ArtifactCard } from './artifacts.js';
 
 const enc = encodeURIComponent;
 
-function NewProject({ onClose }) {
+function NewProject({ onClose, onMade }) {
   const [name, setName] = useState('');
   const [repo, setRepo] = useState('');
   const [error, setError] = useState(null);
@@ -23,7 +23,9 @@ function NewProject({ onClose }) {
       const r = await post('projects', { name: name.trim(), repo: repo.trim() || undefined });
       onClose();
       toast(`Project ${r.name} created`);
-      navigate(`#/project/${enc(r.name)}`);
+      await refresh();
+      if (onMade) onMade(r.name);
+      else navigate(`#/project/${enc(r.name)}`);
     } catch (err) {
       setError(err.message);
       setBusy(false);
@@ -46,9 +48,10 @@ function NewProject({ onClose }) {
   <//>`;
 }
 
-/// Ask for a new project, from anywhere on the page.
-export function openNewProject() {
-  openLayer(close => html`<${NewProject} onClose=${close} />`);
+/// Ask for a new project, from anywhere on the page. `onMade` gets its name;
+/// without it, the project's page opens.
+export function openNewProject(onMade) {
+  openLayer(close => html`<${NewProject} onClose=${close} onMade=${onMade} />`);
 }
 
 function TaskRow({ state, task }) {

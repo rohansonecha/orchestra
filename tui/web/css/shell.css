@@ -50,6 +50,7 @@
 .row.active { background: var(--press); } .row.active .row-title { font-weight: 560; }
 .row.worker .row-title, .row.quiet .row-title, .row.done .row-title { color: var(--muted); }
 .row.worker > a { min-height: 28px; }
+.new-project { width: 100%; min-height: 32px; padding: 0 10px; margin-top: 8px; font-size: inherit; text-align: left; }
 .done-toggle { width: 100%; min-height: 30px; padding: 0 10px; color: var(--muted); font-size: 12.5px; }
 .group-head .icon-btn, .row-more .icon-btn { width: 26px; height: 26px; border-radius: 7px; }
 @media (hover: hover) {
@@ -67,7 +68,7 @@
   .group-head .icon-btn { width: 40px; height: 40px; }
   .top-row { min-height: 44px; font-size: 16px; } .top-row > .icon { width: 20px; height: 20px; }
   .side { font-size: 15px; }
-  .row > a { min-height: 42px; } .row.worker > a { min-height: 38px; } .group-toggle, .done-toggle { min-height: 40px; font-size: 13.5px; }
+  .row > a, .new-project { min-height: 42px; } .row.worker > a { min-height: 38px; } .group-toggle, .done-toggle { min-height: 40px; font-size: 13.5px; }
   .row:has(.row-more) > a { padding-right: 0; }
 }
 .side-loading { padding: 12px 10px; display: grid; gap: 16px; }

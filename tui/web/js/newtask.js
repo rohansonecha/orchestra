@@ -5,6 +5,7 @@ import { navigate, refresh, useRoute, useStore } from './store.js';
 import { Icon, Menu, local } from './ui.js';
 import { ComposerBox, drafts } from './composer.js';
 import { messageId, startsAs } from './boardlogic.js';
+import { openNewProject } from './project.js';
 import { MODES, ModelButton, Skeleton, TextModal } from './widgets.js';
 
 const PICKS = 'new.picks';
@@ -76,6 +77,8 @@ function NewTask({ asked }) {
     label: p.name, note: p.repo, checked: p.name === project.name,
     onClick: () => set({ project: p.name, repo: null, mode: null }),
   }));
+  projects.push({ divider: true }, { label: 'New project…', icon: 'plus',
+    onClick: () => openNewProject(name => set({ project: name, repo: null, mode: null })) });
   const phases = state.phases.filter(p => !p.hidden).map(p => ({
     label: p.label, note: p.worker ? `Starts as the ${p.worker}` : null, checked: p.key === phase.key,
     onClick: () => set({ phase: p.key }),
