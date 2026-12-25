@@ -55,5 +55,10 @@
   the plan for the later phases.
 - You may get a new brief later in the same conversation (a new review
   round): read the named file again in full; it has changed.
+- A part of the work with its own scope becomes a sub-task
+  (`orchestra spawn --sub`) with its own card. Name it in your brief, so the
+  orchestrator knows. Work outside the task needs Rohan's request first.
+- Never use the agent program's own subagents (Claude Code's Agent tool, or
+  the like in Codex or pi): the board cannot show them.
 - Never run `orchestra task approve` or `orchestra task worker`, nor
   `orchestra task move` except to move your own test task to Done.

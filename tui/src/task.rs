@@ -2319,6 +2319,36 @@ mod tests {
     }
 
     #[test]
+    fn role_prompts_forbid_own_subagents() {
+        use crate::session::{system_prompt_text, PromptRole};
+        // The templates wrap lines, so compare with single spaces.
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        let seed = Phases::seed();
+        let sub_task = "A part of the work with its own scope becomes a sub-task (`orchestra spawn --sub`) with its own card.";
+        let never = "Never use the agent program's own subagents";
+
+        let orch = flat(&orchestrator_note(&seed));
+        assert!(orch.contains(sub_task));
+        assert!(orch.contains("are only for the roles within one task"));
+        assert!(orch.contains(never));
+
+        for role in [Role::Implementer, Role::Tester, Role::Reviewer] {
+            let note = flat(worker_note(role));
+            assert!(note.contains(sub_task), "{}", role.as_str());
+            assert!(note.contains(never), "{}", role.as_str());
+        }
+
+        let lead = flat(&system_prompt_text(
+            PromptRole::Lead("p".into()),
+            &[],
+            &seed,
+        ));
+        assert!(lead.contains(
+            "Helpers are tasks (`orchestra spawn`), never the agent program's own subagents"
+        ));
+    }
+
+    #[test]
     fn worker_message_names_brief() {
         let m = worker_message(Role::Reviewer, Path::new("/x/review.md"));
         assert!(m.contains("/x/review.md"), "{m}");
