@@ -56,6 +56,7 @@ mod rename;
 mod render;
 mod repo;
 mod sail;
+mod sailbox;
 mod selection;
 mod serve;
 mod session;
@@ -299,6 +300,15 @@ fn main() -> anyhow::Result<()> {
                 if let Err(e) = lead::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "artifact" => {
+                watch::ensure();
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = artifact::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
                 }
                 return Ok(());
             }

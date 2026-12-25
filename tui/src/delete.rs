@@ -6,6 +6,7 @@
 // Kept: the task's documents in ~/.orchestra/tasks/<id>/, every transcript,
 // and directories orchestra did not create.
 
+use crate::artifact;
 use crate::db::Db;
 use crate::paths;
 use crate::session::{self, Session};
@@ -83,7 +84,9 @@ pub fn delete_task(db: &Db, task_id: &str, all: &[Session]) -> Result<Deleted, S
 /// The end of a deleted task: every other row of it goes with its own.
 fn end_task(db: &Db, task_id: &str) -> Result<(), String> {
     db.delete_task(task_id)
-        .map_err(|e| format!("task not removed: {e}"))
+        .map_err(|e| format!("task not removed: {e}"))?;
+    artifact::end_of_task(db, task_id, "its task was deleted");
+    Ok(())
 }
 
 /// Delete one session and add what was done to `out`.
@@ -139,6 +142,7 @@ fn delete_one(db: &Db, s: &Session, out: &mut Deleted) {
         out.problems.push(e.clone());
         logs.push(e);
     }
+    artifact::end_of_session(db, &s.id, "its session was deleted");
     let _ = db.outbox_remove_session(&s.id);
     out.log = logs.join(", ");
     out.ids.push(s.id.clone());

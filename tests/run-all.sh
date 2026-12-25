@@ -45,6 +45,10 @@ echo "--- Sail model sync ---"
 bash "$SCRIPT_DIR/sail_models.sh"
 echo ""
 
+echo "--- Artifact gate ---"
+python3 "$SCRIPT_DIR/artifact_gate.py"
+echo ""
+
 echo "--- Low-priority commands ---"
 bash "$SCRIPT_DIR/low_priority.sh"
 echo ""

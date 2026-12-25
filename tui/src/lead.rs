@@ -115,7 +115,7 @@ pub(crate) fn lock(name: &str) -> Result<LockFile, String> {
 }
 
 /// `lock` without waiting: None when someone holds it.
-fn try_lock(name: &str) -> Result<Option<LockFile>, String> {
+pub(crate) fn try_lock(name: &str) -> Result<Option<LockFile>, String> {
     let f = open_lock(&locks_dir(), name)?;
     match f.0.try_lock() {
         Ok(()) => Ok(Some(f)),
@@ -984,6 +984,7 @@ pub(crate) fn forget(db: &Db, project: &str) -> Result<Option<PathBuf>, String> 
     let repo = db.lead(project).map(|r| r.repo).unwrap_or_default();
     db.set_lead(project, "", &repo)
         .map_err(|e| format!("lead DB write failed: {e}"))?;
+    crate::artifact::end_of_session(db, &s.id, "its orchestrator was forgotten");
     Ok(Some(moved_to))
 }
 
