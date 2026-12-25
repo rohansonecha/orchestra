@@ -1316,25 +1316,26 @@ fn type_and_enter(
     // arrives.
     let pause = Duration::from_millis(300);
     std::thread::sleep(pause);
-    let drawn = wait_until_drawn(name, before, typed_at);
+    let (drawn, screen) = wait_until_drawn(name, before, typed_at);
     if drawn != Drawn::AtOnce {
         delivery_log::step("drawn");
     }
-    let mut may_enter = true;
-    match drawn {
-        Drawn::AtOnce => {}
+    let screen = match drawn {
+        Drawn::AtOnce => screen,
+        // A question may have opened during the wait.
         Drawn::Later => {
             std::thread::sleep(pause);
-            // A question may have opened during the wait.
-            may_enter = !capture(name).is_some_and(|screen| may_hold_menu(&screen));
+            capture_e(name)
         }
         Drawn::Never => {
             delivery_log::note("enters", 0);
             return Err(not_taken(name));
         }
-    }
-    let enters = match may_enter {
-        true => press_enter(name, &message.plain()),
+    };
+    let text = message.plain();
+    let enters = match may_enter(drawn, screen.as_deref(), &text, backend) {
+        true => press_enter(name, &text),
+        // The caller finds out whether the agent took it all the same.
         false => 0,
     };
     delivery_log::note("enters", enters);
@@ -1342,11 +1343,46 @@ fn type_and_enter(
     Ok(())
 }
 
+/// Whether the first Enter after typing `text` is safe on `screen_e`
+/// (`capture_e`): never on one that could not be read or that asks something.
+fn may_enter(drawn: Drawn, screen_e: Option<&str>, text: &str, backend: Backend) -> bool {
+    let Some(screen_e) = screen_e else {
+        return false;
+    };
+    let screen = without_typed(&strip_codes(screen_e), text, backend);
+    match drawn {
+        // Not `may_hold_menu`: the list under a typed `/command` may match it.
+        Drawn::AtOnce => !matches!(
+            read_screen(&screen, backend),
+            Screen::Menu(_) | Screen::SummaryMenu | Screen::Offer(_)
+        ),
+        Drawn::Later => !may_hold_menu(&screen),
+        Drawn::Never => false,
+    }
+}
+
+/// `screen` with an empty input box where it holds the typed `text`: a message
+/// such as "1. yes" would look like a menu there.
+fn without_typed(screen: &str, text: &str, backend: Backend) -> String {
+    let lines: Vec<&str> = screen.lines().collect();
+    let rules: Vec<usize> = (0..lines.len()).filter(|i| is_rule(lines[*i])).collect();
+    let [.., a, b] = rules[..] else {
+        return screen.into();
+    };
+    let input = lines[a + 1..b].join("\n");
+    let is_box = backend == Backend::Pi || input.trim_start().starts_with(['❯', '>', '!']);
+    if !is_box || !box_holds(&input, text) {
+        return screen.into();
+    }
+    [&lines[..=a], &["❯ "], &lines[b..]].concat().join("\n")
+}
+
 /// When the agent's screen changed after a message was typed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Drawn {
     /// At the first look, or it is not known.
     AtOnce,
+    /// At a later look.
     Later,
     /// Not within `FROZEN_WAIT`.
     Never,
@@ -1354,19 +1390,26 @@ enum Drawn {
 
 /// Wait while `name` still shows exactly the screen `before`: its agent, e.g.
 /// one frozen by a slow disk, has not read anything yet. Text and Enter would
-/// then arrive in one read, which an agent may take as a paste.
-fn wait_until_drawn(name: &str, before: Option<&str>, typed_at: Instant) -> Drawn {
-    // The whole screen: the box may show the text in another form.
-    let same = || before.is_some() && capture_e(name).as_deref() == before;
+/// then arrive in one read, which an agent may take as a paste. Also the last
+/// screen (`capture_e`); None when it could not be read, which ends the wait.
+fn wait_until_drawn(
+    name: &str,
+    before: Option<&str>,
+    typed_at: Instant,
+) -> (Drawn, Option<String>) {
     let mut drawn = Drawn::AtOnce;
-    while same() {
+    loop {
+        let screen = capture_e(name);
+        // The whole screen: the box may show the text in another form.
+        if screen.is_none() || screen.as_deref() != before {
+            return (drawn, screen);
+        }
         if typed_at.elapsed() >= FROZEN_WAIT {
-            return Drawn::Never;
+            return (Drawn::Never, screen);
         }
         drawn = Drawn::Later;
         std::thread::sleep(Duration::from_millis(200));
     }
-    drawn
 }
 
 /// The Enters of `type_and_enter`, the first one at once; how many were
@@ -2787,6 +2830,54 @@ mod tests {
             "{rule}\n Clean up?\n{rule}\n{prompt}{hint}"
         )));
         assert!(!may_hold_menu(STUCK) && !may_hold_menu(WRAPPED));
+    }
+
+    #[test]
+    fn enter_needs_a_screen_that_asks_nothing() {
+        let claude =
+            |drawn, screen: &str, text: &str| may_enter(drawn, Some(screen), text, Backend::Claude);
+        let boxed =
+            |text: &str, below: &str| format!("⏺ done\n{RULE30}\n❯ {text}\n{RULE30}\n{below}\n");
+        let prompt = format!(
+            "⏺ Working…\n  ❯ clean up\n{RULE30}\n Bash command\n   rm -rf build\n \
+             Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n"
+        );
+        let status = "  ⏵⏵ auto mode on";
+        for drawn in [Drawn::AtOnce, Drawn::Later] {
+            assert!(!may_enter(drawn, None, "clean up", Backend::Claude));
+            assert!(!claude(drawn, &prompt, "clean up"), "{drawn:?}");
+            assert!(!claude(drawn, &resume_menu(1), "clean up"), "{drawn:?}");
+            assert!(claude(drawn, &boxed("clean up", status), "clean up"));
+            // Messages that look like a menu, or name a key.
+            for text in [
+                "1. yes",
+                "1. fix it\n  2. test it",
+                "press Enter to confirm",
+            ] {
+                assert!(
+                    claude(drawn, &boxed(text, status), text),
+                    "{drawn:?} {text}"
+                );
+            }
+            assert!(matches!(
+                read_screen(&boxed("1. yes", status), Backend::Claude),
+                Screen::Menu(_)
+            ));
+            // The box above does not hide a question below it.
+            let asks = boxed("1. yes", " Proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel");
+            assert!(!claude(drawn, &asks, "1. yes"), "{drawn:?}");
+        }
+        let list = "  /simplify   Review the changed code\n  /simplify-all   Every file";
+        assert!(claude(
+            Drawn::AtOnce,
+            &boxed("/simplify", list),
+            "/simplify"
+        ));
+        assert!(!claude(
+            Drawn::Never,
+            &boxed("clean up", status),
+            "clean up"
+        ));
     }
 
     #[test]

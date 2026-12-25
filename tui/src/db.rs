@@ -895,12 +895,18 @@ impl Db {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let added = self.outbox_insert(r)?;
         tx.commit()?;
-        if let Some(path) = self.path.as_ref().filter(|_| added) {
-            if let Err(e) = sync_wal(path) {
-                crate::watch::log(&format!("message {} not synced to disk: {e}", r.id));
-            }
+        if added {
+            self.sync(&format!("message {}", r.id));
         }
         Ok(added)
+    }
+
+    /// Put what was committed so far on the disk; commits alone do not wait
+    /// for it. An error is only logged, with `what` was to be synced.
+    pub fn sync(&self, what: &str) {
+        if let Some(Err(e)) = self.path.as_deref().map(sync_wal) {
+            crate::watch::log(&format!("{what} not synced to disk: {e}"));
+        }
     }
 
     /// `outbox_add` inside its transaction.

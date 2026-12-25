@@ -13,10 +13,11 @@
 //
 // Both chats (phone and TUI) show the rows of their session.
 
+use std::io::ErrorKind;
 use std::sync::atomic::AtomicU8;
 use std::time::Instant;
 
-use crate::app::{pane_state, PaneState};
+use crate::app::{try_pane_state, PaneState};
 use crate::commands::{self, SendError};
 use crate::db::Db;
 use crate::delivery_log;
@@ -290,10 +291,14 @@ pub fn settle_dead(db: &Db) {
 }
 
 /// Whether held notices may go to `sess` now: its agent runs and is not on a
-/// question, or it is a stopped project orchestrator, which this starts.
+/// question, or it is a stopped project orchestrator, which this starts. Not
+/// now when tmux does not answer.
 fn can_take(db: &Db, sess: &Session) -> bool {
     if commands::agent_alive(&sess.name) {
-        pane_state(&sess.name) != PaneState::Waiting
+        match try_pane_state(&sess.name) {
+            Ok(state) => state != PaneState::Waiting,
+            Err(e) => e.kind() != ErrorKind::TimedOut,
+        }
     } else {
         db.lead_of_session(&sess.id).is_some()
     }
@@ -329,14 +334,24 @@ pub fn tick(db: &Db, now: u64) {
             }
         }
     }
+    let mut claimed = Vec::new();
     for (session_id, mut rows) in held {
         let Some(sess) = spawn::find_session(&session_id).filter(|s| can_take(db, s)) else {
             continue;
         };
         rows.retain(|r| db.outbox_claim(&r.id, HELD, SENDING, now));
         if !rows.is_empty() {
-            std::thread::spawn(move || send_held(sess, rows));
+            claimed.push((sess, rows));
         }
+    }
+    if claimed.is_empty() {
+        return;
+    }
+    // Before they are typed: after a power loss, rows that are `held` again
+    // would be sent a second time.
+    db.sync("held notices");
+    for (sess, rows) in claimed {
+        std::thread::spawn(move || send_held(sess, rows));
     }
 }
 

@@ -15,19 +15,41 @@ const PIPE_WAIT: Duration = Duration::from_millis(200);
 /// group, so a timeout (`ErrorKind::TimedOut`) kills it and anything it
 /// started. What a program that exits in time leaves running is not killed.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
-    run_within(cmd, None, limit)
+    run(cmd, None, limit, |exited| exited + PIPE_WAIT).map(|(out, _)| out)
 }
 
-/// `output_within` for a program that reads `input` on its stdin.
-pub fn output_within_input(
+/// `output_within` for a program that leaves no helper running: the output is
+/// complete, or the result is `ErrorKind::TimedOut`, never a success with only
+/// a part. The program reads `input` on its stdin, when there is one.
+pub fn whole_output_within(
     cmd: &mut Command,
-    input: &[u8],
+    input: Option<&[u8]>,
     limit: Duration,
 ) -> std::io::Result<Output> {
-    run_within(cmd, Some(input), limit)
+    let end = Instant::now() + limit;
+    let (out, complete) = run(cmd, input, limit, |_| end)?;
+    match complete {
+        true => Ok(out),
+        false => Err(timed_out(limit)),
+    }
 }
 
-fn run_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> std::io::Result<Output> {
+fn timed_out(limit: Duration) -> Error {
+    Error::new(
+        ErrorKind::TimedOut,
+        format!("no answer in {} s", limit.as_secs()),
+    )
+}
+
+/// Run `cmd`, at most for `limit`, and read its output until its end or until
+/// `read_until`, given when the program exited. Also whether the end was
+/// reached.
+fn run(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    limit: Duration,
+    read_until: impl FnOnce(Instant) -> Instant,
+) -> std::io::Result<(Output, bool)> {
     let mut child = cmd
         .stdin(match input {
             Some(_) => Stdio::piped(),
@@ -65,28 +87,44 @@ fn run_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> std::
     });
     let Ok(status) = rx.recv_timeout(limit) else {
         unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
-        return Err(Error::new(
-            ErrorKind::TimedOut,
-            format!("no answer in {} s", limit.as_secs()),
-        ));
+        return Err(timed_out(limit));
     };
     let status = status?;
-    let mut text = [Vec::new(), Vec::new()];
-    let end = Instant::now() + PIPE_WAIT;
-    // Ends early when both readers are done.
-    while let Some(left) = end.checked_duration_since(Instant::now()) {
-        let Ok((i, chunk)) = chunks.recv_timeout(left) else {
-            break;
-        };
-        let chunk: Vec<u8> = chunk;
-        text[i].extend(chunk);
-    }
-    let [stdout, stderr] = text;
-    Ok(Output {
+    let ([stdout, stderr], complete) = collect(&chunks, read_until(Instant::now()));
+    let out = Output {
         status,
         stdout,
         stderr,
-    })
+    };
+    Ok((out, complete))
+}
+
+/// The most chunks `collect` takes after its time, so that a helper that
+/// writes without end cannot hold it.
+const LATE_CHUNKS: usize = 4096;
+
+/// The text of both pipes from `chunks`, until both readers are done (then
+/// true) or `end` has passed. What has arrived by then is taken in any case:
+/// this process itself may have been paused past `end`.
+fn collect(chunks: &mpsc::Receiver<(usize, Vec<u8>)>, end: Instant) -> ([Vec<u8>; 2], bool) {
+    let mut text = [Vec::new(), Vec::new()];
+    let mut late = 0;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            late += 1;
+        }
+        match chunks.recv_timeout(left) {
+            Ok((i, chunk)) => text[i].extend(chunk),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return (text, true),
+            // One more look when the wait ended just now.
+            Err(mpsc::RecvTimeoutError::Timeout) if late == 0 => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => return (text, false),
+        }
+        if late > LATE_CHUNKS {
+            return (text, false);
+        }
+    }
 }
 
 /// Send what `pipe` gives, as `(i, bytes)`, until its end. It reads on when
@@ -154,6 +192,34 @@ mod tests {
     }
 
     #[test]
+    fn late_output_is_complete_or_an_error() {
+        // The program exits at once; the rest of its output comes later.
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 0.6; echo late) & echo early"]);
+        let out = whole_output_within(&mut cmd, None, Duration::from_secs(20)).unwrap();
+        assert_eq!(out.stdout, b"early\nlate\n");
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "(sleep 3; echo late) & echo early"]);
+        let e = whole_output_within(&mut cmd, None, Duration::from_millis(500)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn output_that_arrived_is_taken_after_the_time() {
+        let past = Instant::now() - Duration::from_secs(1);
+        let (tx, rx) = mpsc::channel();
+        for i in 0..1000 {
+            tx.send((i % 2, vec![b'x'; 3])).unwrap();
+        }
+        let (text, complete) = collect(&rx, past);
+        assert_eq!((text[0].len(), text[1].len()), (1500, 1500));
+        assert!(!complete, "a writer is still there");
+        tx.send((0, vec![b'y'])).unwrap();
+        drop(tx);
+        assert_eq!(collect(&rx, past), ([vec![b'y'], vec![]], true));
+    }
+
+    #[test]
     fn long_output_is_read_in_full() {
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 3000000 /dev/zero"]);
@@ -165,7 +231,7 @@ mod tests {
     fn input_is_written_in_full() {
         let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
         let mut cmd = Command::new("cat");
-        let out = output_within_input(&mut cmd, &input, Duration::from_secs(20)).unwrap();
+        let out = whole_output_within(&mut cmd, Some(&input), Duration::from_secs(20)).unwrap();
         assert!(out.status.success());
         assert!(out.stdout == input, "{} bytes came back", out.stdout.len());
     }
@@ -176,7 +242,8 @@ mod tests {
         cmd.arg("30");
         let start = Instant::now();
         let input = vec![b'x'; 200_000];
-        let e = output_within_input(&mut cmd, &input, Duration::from_millis(200)).unwrap_err();
+        let e =
+            whole_output_within(&mut cmd, Some(&input), Duration::from_millis(200)).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::TimedOut);
         assert!(start.elapsed() < Duration::from_secs(5));
     }

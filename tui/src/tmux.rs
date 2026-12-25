@@ -92,8 +92,8 @@ where
     without(c, crate::repo::file_names())
 }
 
-/// Run `tmux <args>` and collect its output; `ErrorKind::TimedOut` when tmux
-/// does not answer within `limit()`. tmux may still run a command whose
+/// Run `tmux <args>` and collect its whole output; `ErrorKind::TimedOut` when
+/// tmux does not answer within `limit()`. tmux may still run a command whose
 /// caller was killed at the limit, so a timed-out call that types may have
 /// typed.
 pub fn output<I, S>(args: I) -> std::io::Result<Output>
@@ -101,7 +101,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    timed(args, |c| proc::output_within(c, limit()))
+    timed(args, |c| proc::whole_output_within(c, None, limit()))
 }
 
 /// `output` for a command that reads `input` on its stdin.
@@ -110,7 +110,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    timed(args, |c| proc::output_within_input(c, input, limit()))
+    timed(args, |c| proc::whole_output_within(c, Some(input), limit()))
 }
 
 /// `run` on `tmux <args>`, with its duration in the delivery log.

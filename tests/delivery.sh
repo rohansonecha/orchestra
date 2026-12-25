@@ -125,6 +125,9 @@ test_send() {
     send "a second one"
     check "running: exit 0" "$RC $OUT" "0 fake is already running."
     check "running: in the transcript once" "$(count "a second one" "$TRANSCRIPT")" 1
+    send "1. yes, 2. no"
+    check "looks like a menu: exit 0" "$RC $OUT" "0 fake is already running."
+    check "looks like a menu: in the transcript once" "$(count "1. yes, 2. no" "$TRANSCRIPT")" 1
     # Scrolled up, tmux takes typed letters as copy-mode keys. A newer session
     # must not get the keys that leave the mode.
     tmux new-session -d -s newer "sleep 60"

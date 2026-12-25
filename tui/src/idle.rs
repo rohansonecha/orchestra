@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::app::{background_work, pane_capture, PaneState};
+use crate::app::{has_background_work, PaneState};
 use crate::cleanup::{self, StopFacts};
 use crate::config::Config;
 use crate::db::Db;
@@ -107,7 +107,7 @@ fn look(
             waited_on: waited_on(db, &s.id),
             ..cleanup::stop_facts(s, live, now)
         },
-        background: pane_capture(&s.name, 12).is_some_and(|t| background_work(&t).is_some()),
+        background: has_background_work(&s.name),
         failing: switch::turn_error(s, procs).is_some(),
         last_write: cleanup::last_write(&session::followed(s, procs)),
         shown: modified(&open_dir().join(&s.id)),

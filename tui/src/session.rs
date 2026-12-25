@@ -2252,7 +2252,8 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
     )
 }
 
-/// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored.
+/// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored. In
+/// one write, so that the lines of two writers never mix.
 pub fn append_log(logs_dir: &Path, file: &str, text: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(logs_dir);
@@ -2261,7 +2262,7 @@ pub fn append_log(logs_dir: &Path, file: &str, text: &str) {
         .append(true)
         .open(logs_dir.join(file))
     {
-        let _ = writeln!(f, "{text}");
+        let _ = f.write_all(format!("{text}\n").as_bytes());
     }
 }
 
