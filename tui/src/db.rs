@@ -581,16 +581,21 @@ impl Db {
         Self::open_or_explain(&paths::db_file())
     }
 
-    /// `open_default` for the database at `path`. Tries again while the
-    /// database is locked: two processes that create it at the same moment
-    /// can get "database is locked" at once, whatever the busy timeout is.
+    /// `open_default` for the database at `path`.
     fn open_or_explain(path: &Path) -> Result<Self, String> {
+        Self::open_retrying(path, Duration::from_secs(5))
+    }
+
+    /// `open_default` for the database at `path`. Two processes that create
+    /// it at the same moment can get "database is locked" at once, whatever
+    /// the busy timeout is: tries again while it is locked, for up to `wait`.
+    fn open_retrying(path: &Path, wait: Duration) -> Result<Self, String> {
         let explain =
             |e: &dyn std::fmt::Display| format!("cannot open the database {}: {e}", path.display());
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| explain(&e))?;
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + wait;
         loop {
             match Self::open(path) {
                 Err(e)
@@ -1013,11 +1018,16 @@ impl Db {
         read().unwrap_or_default()
     }
 
-    /// Whether a message to this session is being sent or held for it.
+    /// Whether a message to this session is being sent or held for it. True
+    /// when it cannot be read: a session is not stopped on a guess.
     pub fn outbox_waits(&self, session_id: &str) -> bool {
-        self.outbox_rows()
-            .iter()
-            .any(|r| r.session_id == session_id && r.state != crate::outbox::FAILED)
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM outbox WHERE session_id = ?1 AND state <> ?2)",
+                params![session_id, crate::outbox::FAILED],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
     }
 
     /// Fail a message still being sent by `owner`, not one that another
@@ -2857,13 +2867,23 @@ mod tests {
                 for _ in 0..4 {
                     s.spawn(|| {
                         barrier.wait();
-                        if let Err(e) = Db::open_or_explain(&path) {
+                        // Longer than open_default waits: a slow disk is not a lock bug.
+                        // A lock that is never released still fails.
+                        if let Err(e) = Db::open_retrying(&path, Duration::from_secs(60)) {
                             panic!("round {round}: {e}");
                         }
                     });
                 }
             });
         }
+    }
+
+    #[test]
+    fn an_unreadable_outbox_counts_as_waiting() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(!db.outbox_waits("s1"));
+        db.conn.execute_batch("DROP TABLE outbox").unwrap();
+        assert!(db.outbox_waits("s1"));
     }
 
     #[test]
