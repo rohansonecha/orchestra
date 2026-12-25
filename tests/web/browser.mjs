@@ -1,0 +1,328 @@
+// The web GUI in a real browser: what Rohan does with it, step by step, on the
+// real server. Started by browser.sh, which makes the world for it.
+//   node tests/web/browser.mjs <chromium|webkit> <laptop|phone>
+// Steps wait for what the page shows, never for a time. Each starts where the
+// one before it ended.
+import assert from 'node:assert/strict';
+import { execFile, spawn } from 'node:child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { userInfo } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const { URL: BASE, TOKEN, BIN, HOME, SHOTS } = process.env;
+assert.notEqual(HOME, userInfo().homedir, 'only in a test HOME: start it with browser.sh');
+const playwright = createRequire(join(process.env.PLAYWRIGHT || process.cwd(), 'x.js'))('playwright');
+const [engine, size] = process.argv.slice(2);
+const phone = size === 'phone';
+const started = Date.now();
+
+const browser = await playwright[engine].launch();
+const { defaultBrowserType, ...iphone } = playwright.devices['iPhone 14'];
+const context = await browser.newContext(phone ? iphone : { viewport: { width: 1280, height: 800 } });
+const page = await context.newPage();
+page.setDefaultTimeout(15000);
+const errors = [];
+page.on('pageerror', e => errors.push(`error: ${e.message}`));
+page.on('console', m => {
+  // A refused or cut request is part of some steps; the browser reports each one.
+  if (m.type() === 'error' && !/Failed to load resource|network connection was lost|access control checks|ERR_FAILED|interactive-widget/.test(m.text())) errors.push(`console: ${m.text()}`);
+});
+
+let nr = 0, now = 'start', again = null; // the server started again
+async function shot(name) {
+  if (!SHOTS) return;
+  mkdirSync(SHOTS, { recursive: true });
+  await page.screenshot({ path: join(SHOTS, `${engine}-${size}-${String(++nr).padStart(2, '0')}-${name.replace(/\W+/g, '-')}.png`) }).catch(() => {});
+}
+async function step(name, f) {
+  const at = Date.now();
+  now = name;
+  await f();
+  await shot(name);
+  assert.deepEqual(errors, [], 'the page reported errors');
+  console.log(`  PASS: ${name} (${Date.now() - at} ms)`);
+}
+
+// ---- the page ----
+
+const show = l => l.waitFor({ state: 'visible' });
+const gone = l => l.waitFor({ state: 'detached' });
+const button = (name, root = page) => root.getByRole('button', { name, exact: true });
+const box = () => page.locator('.dock textarea');
+const newBox = () => page.locator('.new-in textarea');
+const send = () => page.locator('.dock .cbox-send').click();
+const mine = text => page.locator('.thread .msg.user', { hasText: text });
+const answer = text => page.locator('.thread .msg.agent', { hasText: `You said: ${text}` });
+const go = hash => page.evaluate(h => { location.hash = h; }, hash);
+/** Asks `f` again and again until it gives something true. */
+async function until(what, f, ms = 15000) {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = await f();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`not in ${ms} ms: ${what}`);
+    await new Promise(r => setTimeout(r, 100));
+  }
+}
+const boxIs = (l, text) => until(`the box holds "${text}"`, async () => await l.inputValue() === text);
+async function openChat(title) {
+  if (phone) {
+    await button('Menu').click();
+    await show(page.locator('.drawer-open .side'));
+  }
+  await page.locator('.side-list .project .row a', { hasText: title }).click();
+  await show(page.locator('.chat-head h1', { hasText: title }));
+  if (phone) await gone(page.locator('.drawer-open'));
+}
+async function pickModel(name) {
+  await page.getByLabel('Search models').fill(name);
+  await page.locator('.mp-list [role=option]', { hasText: name }).first().click();
+}
+
+// ---- the server, asked beside the page ----
+
+const api = async path => {
+  const r = await fetch(`${BASE}/api/v2/${path}`, { headers: { Authorization: `Bearer ${TOKEN}` } });
+  assert.equal(r.status, 200, path);
+  return r.json();
+};
+const tasks = async title => (await api('state')).tasks.filter(t => t.title.includes(title));
+const said = async (chat, text) => (await api(`chats/${chat}`)).items.filter(i => i.type === 'user' && i.text === text).length;
+
+// ---- the steps ----
+
+try {
+  await step('sign in', async () => {
+    await page.goto(`${BASE}/#/settings`);
+    await page.getByLabel('Token').fill('wrong');
+    await button('Sign in').click();
+    await show(page.getByText('That is not the token.'));
+    await page.getByLabel('Token').fill(TOKEN);
+    await button('Sign in').click();
+    await show(page.getByRole('heading', { name: 'Settings' })); // the address it was opened with
+  });
+
+  await step('settings and a new project', async () => {
+    await page.getByRole('radio', { name: 'Dark' }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark');
+    await page.getByRole('radio', { name: 'System' }).click();
+    const model = page.locator('.pn-row', { hasText: 'Used where nothing else is set' }).getByRole('button');
+    await model.click();
+    await pickModel('sonnet');
+    await show(model.filter({ hasText: 'sonnet' }));
+    assert.match((await api('state')).default_model, /sonnet/);
+    await button('New project', page.locator('.pn-page')).click();
+    await page.getByLabel('Name').fill('web');
+    await page.getByLabel('Repository').fill('~/repo');
+    await button('Create').click();
+    await show(page.locator('.pn-head h1', { hasText: 'web' }));
+    await show(page.getByText(`${HOME}/repo`));
+  });
+
+  await step('a task, Send pressed twice', async () => {
+    await button('New task', page.locator('.pn-head')).click();
+    await newBox().fill('Alpha task');
+    await page.locator('.new-in .cbox-send').dblclick();
+    await show(page.locator('.chat-head h1', { hasText: 'Alpha task' }));
+    assert.equal((await api('state')).tasks.length, 1);
+  });
+
+  await step('a task whose answer got lost, sent again', async () => {
+    await go('#/new?project=web');
+    await newBox().fill('Beta task');
+    await page.route('**/api/v2/tasks', async route => { await route.fetch(); await route.abort(); }, { times: 1 });
+    await page.locator('.new-in .cbox-send').click();
+    await show(page.locator('.toast', { hasText: 'Your text is kept' }));
+    await boxIs(newBox(), 'Beta task');
+    assert.equal((await tasks('Beta task')).length, 1); // it did arrive
+    await page.locator('.new-in .cbox-send').click();
+    await show(page.locator('.chat-head h1', { hasText: 'Beta task' }));
+    assert.equal((await api('state')).tasks.length, 2);
+  });
+
+  const [alpha] = await tasks('Alpha task'), [beta] = await tasks('Beta task');
+  const A = alpha.chats[0], B = beta.chats[0];
+
+  await step('the sidebar', async () => {
+    await openChat('Alpha task');
+    await openChat('Beta task');
+    if (phone) return;
+    await page.getByRole('button', { name: /^Hide the sidebar/ }).click();
+    await show(page.locator('.app.no-side'));
+    await page.getByRole('button', { name: /^Show the sidebar/ }).click();
+    await gone(page.locator('.app.no-side'));
+    await page.keyboard.press('Control+k');
+    await page.getByRole('combobox', { name: 'Search' }).fill('alpha');
+    await page.keyboard.press('Enter');
+    await show(page.locator('.chat-head h1', { hasText: 'Alpha task' }));
+  });
+
+  await step('send and reply', async () => {
+    await openChat('Alpha task');
+    await box().fill('hello there');
+    if (phone) await send(); else await box().press('Enter');
+    await boxIs(box(), '');
+    await show(answer('hello there'));
+    await gone(page.locator('.pendings .msg')); // it is in the conversation, and only there
+    assert.equal(await mine('hello there').count(), 1);
+  });
+
+  await step('each chat keeps its own draft', async () => {
+    await box().fill('draft for alpha');
+    await openChat('Beta task');
+    await boxIs(box(), '');
+    await box().fill('draft for beta');
+    await openChat('Alpha task');
+    await boxIs(box(), 'draft for alpha');
+    await page.reload();
+    await boxIs(box(), 'draft for alpha');
+    await openChat('Beta task');
+    await boxIs(box(), 'draft for beta');
+  });
+
+  await step('a slow send goes to the chat it was written in', async () => {
+    await openChat('Alpha task');
+    let release;
+    const held = new Promise(r => { release = r; });
+    await page.route('**/messages', async route => { await held; await route.continue(); }, { times: 1 });
+    await send();
+    await openChat('Beta task');
+    await boxIs(box(), 'draft for beta');
+    await box().fill('beta, written meanwhile');
+    release();
+    await until('alpha has it', () => said(A, 'draft for alpha'));
+    assert.equal(await box().inputValue(), 'beta, written meanwhile');
+    await openChat('Alpha task');
+    await boxIs(box(), '');
+    await show(answer('draft for alpha'));
+    assert.equal(await said(B, 'draft for alpha'), 0);
+  });
+
+  await step('not delivered: Resend and Discard', async () => {
+    // Orchestra gives up after some 15 s: both chats at the same time.
+    const drop = `${HOME}/fake-drop`, failed = page.locator('.pending.failed');
+    const lost = () => failed.getByText('Not delivered').waitFor({ timeout: 60000 });
+    writeFileSync(drop, '');
+    await box().fill('throw me away');
+    await send();
+    await openChat('Beta task');
+    await box().fill('send me again');
+    await send();
+    await lost();
+    await shot('not delivered');
+    await openChat('Alpha task');
+    await lost();
+    rmSync(drop);
+    await button('Discard', failed).click();
+    await gone(failed);
+    assert.equal(await said(A, 'throw me away'), 0);
+    await openChat('Beta task');
+    await button('Resend', failed).click();
+    await show(answer('send me again'));
+    await gone(page.locator('.pendings .msg'));
+    assert.equal(await said(B, 'send me again'), 1);
+  });
+
+  await step('approve a plan', async () => {
+    const dir = `${HOME}/.orchestra/tasks/${beta.id}`;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(`${dir}/plan.md`, '> status: ready; waiting_for: rohan; round: 1\n# The plan\n\nDo **this**.\n');
+    const bar = page.locator('.dock').getByRole('region', { name: 'Approval' });
+    await show(bar.getByText('The plan is ready for your approval'));
+    await button('Read', bar).click();
+    await show(page.locator('.stage-panel').getByRole('heading', { name: 'The plan' }));
+    await shot('a document');
+    await page.goBack();
+    await button('Approve', bar).click();
+    await show(answer('Approved: go ahead with the plan.'));
+  });
+
+  await step('the board asks before a move that approves', async () => {
+    await go('#/board/web');
+    const phase = async () => (await tasks('Alpha task'))[0].phase;
+    const move = async () => {
+      await page.locator('.bd-card', { hasText: 'Alpha task' }).getByRole('button', { name: /^More for/ }).click();
+      await page.getByRole('menuitem', { name: 'Move to…' }).click();
+      await page.getByRole('option', { name: /^Implement/ }).click();
+      await show(page.getByRole('dialog', { name: /^Move to Implement/ }));
+    };
+    await move();
+    await button('Cancel').click();
+    await gone(page.getByRole('dialog'));
+    assert.equal(await phase(), 'plan');
+    await move();
+    await button('Approve and move').click();
+    await until('it moved', async () => await phase() === 'implementation');
+    await page.locator('section[aria-label^="Implement"] .bd-card', { hasText: 'Alpha task' }).waitFor({ state: 'attached' });
+  });
+
+  await step('the server restarts', async () => {
+    await openChat('Beta task');
+    process.kill(Number(process.env.SERVE));
+    await page.locator('.link-state.off').waitFor({ state: 'attached' });
+    await box().fill('over the restart');
+    await send();
+    await show(page.locator('.toast', { hasText: 'Your text is kept' }));
+    again = spawn(BIN, ['serve', new URL(BASE).host], { stdio: 'ignore' });
+    await page.locator('.link-state:not(.off)').waitFor({ state: 'attached' });
+    await boxIs(box(), 'over the restart');
+    await send();
+    await show(answer('over the restart')); // by the new event stream
+    assert.equal(await said(B, 'over the restart'), 1);
+  });
+
+  await step('another model', async () => {
+    await openChat('Alpha task');
+    await page.locator('.model-btn').click();
+    await pickModel('haiku');
+    await page.locator('.model-btn:not([disabled])', { hasText: 'haiku' }).waitFor({ timeout: 40000 });
+    assert.match((await api(`chats/${A}`)).chat.model, /haiku/);
+    await show(answer('hello there')); // the conversation goes on
+    await box().fill('still there?');
+    await send();
+    await answer('still there?').waitFor({ timeout: 40000 });
+  });
+
+  await step('an artifact beside the chat', async () => {
+    writeFileSync(`${HOME}/page.html`, '<title>Sales</title><h1>Chart one</h1><button onclick="this.textContent=\'clicked\'">press</button>');
+    await promisify(execFile)(BIN, ['artifact', 'publish', `${HOME}/page.html`], { env: { ...process.env, CLAUDE_CODE_SESSION_ID: A } });
+    // The page may frame only https://*.sail.box: give the fake such an address.
+    let gate;
+    await page.route('**/api/v2/artifacts/*/open', async route => {
+      const response = await route.fetch(), body = await response.json(), url = new URL(body.url);
+      gate = url.origin;
+      await route.fulfill({ response, json: { ...body, url: `https://test.sail.box${url.pathname}` } });
+    });
+    await context.route('https://test.sail.box/**', async route => {
+      await route.fulfill({ response: await route.fetch({ url: gate + new URL(route.request().url()).pathname }) });
+    });
+    if (phone) {
+      await button('More', page.locator('.chat-head')).click();
+      await page.getByRole('menuitem', { name: 'Sales' }).click();
+    } else await page.locator('.chat-head .chip', { hasText: 'Sales' }).click();
+    const frame = page.locator('.art-frames iframe:not(.loading)').contentFrame();
+    await show(frame.getByRole('heading', { name: 'Chart one' }));
+    await frame.getByRole('button').click();
+    await show(frame.getByRole('button', { name: 'clicked' }));
+    await shot('an artifact open');
+    await button(phone ? 'Chat' : 'Close', page.locator('.art-head')).click();
+    await gone(page.locator('.art-panel'));
+    await show(answer('still there?'));
+  });
+
+  await step('the old page', async () => {
+    await page.goto(`${BASE}/classic`);
+    await show(page.getByText('Beta task').first());
+  });
+  console.log(`ok  ${engine} ${size}  ${Math.round((Date.now() - started) / 1000)} s`);
+} catch (e) {
+  console.log(`  FAIL: ${now}: ${e.stack}\n${errors.join('\n')}`);
+  console.log(await page.locator('body').innerText({ timeout: 2000 }).catch(() => '(no page)'));
+  await shot('FAILED');
+  process.exitCode = 1;
+} finally {
+  await browser.close();
+  if (again) again.kill();
+}

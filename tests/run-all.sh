@@ -67,6 +67,11 @@ node "$SCRIPT_DIR/pwa_images.mjs"
 node "$SCRIPT_DIR/pwa_send.mjs"
 echo ""
 
+echo "--- The web GUI in real browsers ---"
+if [ -n "${PLAYWRIGHT:-}" ]; then bash "$SCRIPT_DIR/web/browser.sh"
+else echo "skipped: set PLAYWRIGHT (tests/web/browser.sh)"; fi
+echo ""
+
 echo "--- Rust unit tests ---"
 cd "$SCRIPT_DIR/../tui" && env -u TMUX cargo test --quiet
 echo ""
