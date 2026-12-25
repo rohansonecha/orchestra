@@ -1,9 +1,9 @@
 // newtask.js — A new task, or a message to a project's orchestrator.
-import { html, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useState } from '../vendor/preact-htm.js';
 import { post } from './api.js';
 import { navigate, refresh, useRoute, useStore } from './store.js';
 import { Icon, Menu, local } from './ui.js';
-import { ComposerBox } from './composer.js';
+import { ComposerBox, drafts } from './composer.js';
 import { messageId, startsAs } from './boardlogic.js';
 import { MODES, ModelButton, Skeleton, TextModal } from './widgets.js';
 
@@ -15,7 +15,12 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
 /// What is chosen under the text. Kept like the draft; what the link to this
 /// page asks for goes first.
 function usePicks(state, asked) {
-  const [picks, setPicks] = useState(() => ({ ...local.get(PICKS), ...asked }));
+  // A text that was not sent stays addressed to whom it was written; without
+  // one, New task means a task.
+  const [picks, setPicks] = useState(() => ({
+    ...local.get(PICKS), ...(!drafts.has('new') && { lead: false }), ...asked,
+  }));
+  useEffect(() => local.set(PICKS, picks), []);
   const set = more => setPicks(old => {
     const next = { ...old, ...more };
     local.set(PICKS, next);
