@@ -255,7 +255,14 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - New worktrees branch from `origin/<default-branch>` (detected from the remote, not assumed) after a `git fetch`. Your main checkout is never pulled or switched, so it can be dirty or on a feature branch.
 - `.orchestra/` is added to the repo's `.git/info/exclude`, so worktrees never show up in `git status`.
 - Gitignored files listed in a `.worktreeinclude` file at the repo root (for example `.env`) are copied into each new worktree. The format is the same as Claude Code's.
-- Agent sessions in orchestra worktrees build with `CARGO_BUILD_BUILD_DIR=<repo>/.orchestra/cargo-build`, so compiled dependencies are shared across task worktrees; each worktree keeps its own binaries in `target/`. Done cleanup deletes the shared dir when it passes 4 GiB and no cargo is running.
+- Agent sessions in orchestra worktrees, a task's workers included, share compiled dependencies in `<repo>/.orchestra/cargo-shared`, so each is compiled once. The crates of the workspace itself get their own outputs per worktree, so a worktree never runs another's code.
+- `<repo>/.orchestra/bin/cargo`, first on the PATH of those sessions, keeps them apart. In a worktree, cargo run without it is refused: your own shell, a session started before the update, or a login shell (`bash -l`), which can drop it from PATH (Codex may run commands that way). Use `<repo>/.orchestra/bin/cargo` there.
+- Also refused: a path dependency or a workspace member outside the workspace's folder. Build with `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
+- A program started by cargo that runs the real cargo by its full path (`$CARGO`, `~/.cargo/bin/cargo`) on another workspace can get the first one's output: it must run `cargo` from PATH.
+- A cargo alias of your own that builds another workspace, or `cargo -Zscript` on another worktree's manifest, can get the wrong worktree's output: the launcher does not see what an alias stands for. Ordinary aliases such as `t = "test"` are fine.
+- A `rustc-wrapper` from a cargo config file is not used in worktrees: set `RUSTC_WRAPPER` in `~/.orchestra/env` to keep it.
+- `CARGO_TARGET_TMPDIR` is one folder for all worktrees: integration tests that write fixed file names there can clash.
+- Done cleanup deletes the shared folder when it passes 4 GiB and no cargo is running.
 - Deleting a session removes its worktree and branch, and the confirmation tells you first if it has uncommitted files or commits not on the base branch. Deleting an adopted session only stops it; its directory and its Claude Code or Codex transcript are left alone.
 
 ### Sessions from outside orchestra

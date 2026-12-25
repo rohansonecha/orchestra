@@ -497,18 +497,12 @@ pub struct Launch {
     pub restart: String,
 }
 
-/// Shell line exporting a per-repo shared cargo build dir (cargo's
-/// `build.build-dir`) for sessions in an orchestra-owned worktree, so
-/// compiled dependencies are shared across task worktrees while each
-/// worktree keeps its own final binaries in `target/`. Empty otherwise.
+/// Shell line that lets cargo share compiled dependencies between the repo's
+/// worktrees and keeps each worktree's own crates apart (see cargo_share),
+/// for every session in an orchestra worktree, workers included. Empty
+/// otherwise.
 pub fn cargo_env_line(sess: &Session) -> String {
-    match sess.owned_worktree() {
-        Some((repo_root, _, _)) => format!(
-            "export CARGO_BUILD_BUILD_DIR={}",
-            sq(&repo_root.join(".orchestra/cargo-build").to_string_lossy())
-        ),
-        None => String::new(),
-    }
+    crate::cargo_share::env_line(Path::new(&sess.worktree_path)).unwrap_or_default()
 }
 
 /// The longest prompt an agent can be started with: Linux refuses a single
@@ -1306,9 +1300,13 @@ fn wrapper_script(w: &Wrapper) -> String {
         first,
         restart,
     } = w;
+    // After the env file, which may set PATH: orchestra's cargo comes first.
+    let cargo_env = match *cargo_env {
+        "" => String::new(),
+        line => format!("{line}; "),
+    };
     format!(
         "export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1 CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
-        {cargo_env}
         (
             for i in $(seq 1 30); do
                 if {ready_check}; then break; fi
@@ -1320,7 +1318,7 @@ fn wrapper_script(w: &Wrapper) -> String {
         start_first() {{ {read_prompt} exec {first}; }}
         started=$(date +%s)
         delay=30
-        ( eval \"$({agent_env})\"; start_first )
+        ( eval \"$({agent_env})\"; {cargo_env}start_first )
         while true; do
             # An agent that exits right after starting would otherwise be
             # relaunched every second, flooding the pane with its error. Retry
@@ -1336,9 +1334,9 @@ fn wrapper_script(w: &Wrapper) -> String {
             if {unstarted}; then again=first; else again=restart; fi
             started=$(date +%s)
             if [ $again = first ]; then
-                ( eval \"$({agent_env})\"; start_first )
+                ( eval \"$({agent_env})\"; {cargo_env}start_first )
             else
-                ( eval \"$({agent_env})\"; exec {restart} )
+                ( eval \"$({agent_env})\"; {cargo_env}exec {restart} )
             fi
         done"
     )
@@ -1427,6 +1425,17 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
+    // Without its files PATH would name a folder that is missing.
+    let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
+        Some((repo, _)) => match crate::cargo_share::write_setup(&repo) {
+            Ok(()) => cargo_env_line(sess),
+            Err(e) => {
+                eprintln!("cargo setup for {}: {e}", repo.display());
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
     // `*`: a rename moves the folder while the wrapper runs.
     let read_prompt = match prompt {
         Some(_) => format!(
@@ -1444,7 +1453,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         agent_env: &agent_env_command(sess),
         ready_check: &ready_check,
         ready_marker: &ready_marker,
-        cargo_env: &cargo_env_line(sess),
+        cargo_env: &cargo_env,
         unstarted: &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
         read_prompt: &read_prompt,
         forget_prompt: &forget_prompt,
@@ -2716,6 +2725,7 @@ mod tests {
     fn the_wrapper_never_sources_the_env_file() {
         let s = wrapper_script(&Wrapper {
             agent_env: "ENV_CMD",
+            cargo_env: "",
             ..wrapper()
         });
         assert!(!s.contains("set -a"), "{s}");
@@ -3326,15 +3336,18 @@ mod tests {
     }
 
     #[test]
-    fn cargo_env_line_only_for_owned_worktrees() {
+    fn cargo_env_line_for_sessions_in_worktrees() {
         let mut s = sess(Backend::Pi, "p");
         assert_eq!(cargo_env_line(&s), "");
         s.repo_root = Some("/r".into());
         s.branch = Some("b".into());
-        assert_eq!(
-            cargo_env_line(&s),
-            "export CARGO_BUILD_BUILD_DIR='/r/.orchestra/cargo-build'"
-        );
+        assert_eq!(cargo_env_line(&s), "");
+
+        let mut worker = sess(Backend::Pi, "p");
+        worker.worktree_path = "/r/.orchestra/worktrees/n".into();
+        let line = cargo_env_line(&worker);
+        assert!(line.contains("PATH='/r/.orchestra/bin':"), "{line}");
+        assert!(worker.owned_worktree().is_none());
     }
 
     #[test]
