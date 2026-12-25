@@ -27,6 +27,7 @@ mod agent_view;
 mod app;
 mod bugreport;
 mod classify;
+mod claude_policy;
 mod cleanup;
 mod command;
 mod commands;
@@ -95,6 +96,19 @@ fn rename_cli() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `orchestra claude-new [claude args...]`: what an orchestra pane runs to
+/// start a new Claude Code session. The wrapper may run it again after a
+/// Claude Code update, so the policy is decided each time.
+fn claude_new_cli() -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let err = Command::new("claude")
+        .args(claude_policy::args())
+        .args(std::env::args().skip(2))
+        .exec();
+    // exec only returns on failure.
+    Err(anyhow::anyhow!("cannot run claude: {err}"))
+}
+
 /// `orchestra claude-open <session-id> [claude args...]` — what an
 /// orchestra tmux pane runs to reopen a Claude Code session. `claude
 /// --resume` refuses a session that is running as a Claude Code background
@@ -124,6 +138,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
         None => Command::new("claude")
             .arg("--resume")
             .arg(id)
+            .args(claude_policy::args())
             .args(extra)
             .exec(),
     };
@@ -231,7 +246,13 @@ fn main() -> anyhow::Result<()> {
     let subcommand = std::env::args().nth(1);
     // These become an agent, or print for one: with the whole env file loaded
     // they would hand it every credential.
-    let for_agent = ["agent-env", "pi-open", "claude-open", "codex-open"];
+    let for_agent = [
+        "agent-env",
+        "pi-open",
+        "claude-new",
+        "claude-open",
+        "codex-open",
+    ];
     if !subcommand
         .as_deref()
         .is_some_and(|c| for_agent.contains(&c))
@@ -283,6 +304,7 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(i32::from(!session::unstarted(&id)));
             }
             "pi-open" => return pi_open_cli(),
+            "claude-new" => return claude_new_cli(),
             "claude-open" => return claude_open_cli(),
             "codex-open" => return codex_open_cli(),
             "roi" => {

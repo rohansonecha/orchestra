@@ -81,7 +81,8 @@ stop_fake() {
 reset() {
     stop_fake
     echo "$1" > "$HOME/fake-mode"
-    rm -f "$HOME/menu-answered" "$HOME/fake-entered" "$HOME/fake-approved"
+    rm -f "$HOME/menu-answered" "$HOME/fake-entered" "$HOME/fake-approved" \
+        "$HOME/offer-closed" "$HOME/offer-installed"
     cat > "$STATE" <<EOF
 {"name":"fake","prompt":"old","worktree_path":"$WORK","created_at":1,"last_activity":1,"state":"Completed","id":"$ID","external_id":"$ID","backend":"claude"}
 EOF
@@ -151,6 +152,12 @@ test_refused() {
         check "$mode: text nowhere" \
             "$(count "not an answer" "$TRANSCRIPT")$(tmux capture-pane -p -t =fake: | grep -c "not an answer" || true)" 00
     done
+
+    reset offer; send "past the offer"
+    check "offer: exit 0" "$RC $OUT" "0 Resumed fake."
+    check "offer: declined, not installed" \
+        "$([ -e "$HOME/offer-closed" ] && echo closed) $([ -e "$HOME/offer-installed" ] && echo installed || echo no)" "closed no"
+    check "offer: in the transcript once" "$(count "past the offer" "$TRANSCRIPT")" 1
 
     reset asks; send "clean up the build, please"
     sleep 4
@@ -374,6 +381,11 @@ test_notices() {
     sleep 3
     check "running again: told once" "$(count "Rohan moved this task" "$TRANSCRIPT")" 1
     check "row gone" "$(outbox "select count(*) from outbox")" 0
+
+    # The watcher declines a plugin recommendation without a message to send.
+    reset offer; "$BIN" resume fake > /dev/null
+    until_true 20 test -e "$HOME/offer-closed" || true
+    check "offer: declined by the watcher" "$([ -e "$HOME/offer-closed" ] && echo yes || echo no)" yes
 
     reset box
     outbox "delete from task_sessions;

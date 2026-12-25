@@ -165,13 +165,38 @@ pub fn run() -> anyhow::Result<()> {
     }
 }
 
+/// How long Claude Code gets to redraw after a declined recommendation.
+const REDRAW_WAIT: Duration = Duration::from_secs(1);
+
+/// What `read` says the pane is doing. A plugin recommendation is no question
+/// for Rohan: `decline` closes it, and the pane is read again, as the prompt
+/// can open in the middle of a turn and hides that the agent is working.
+fn state_past_offer(
+    mut read: impl FnMut() -> PaneState,
+    decline: impl FnOnce() -> bool,
+) -> PaneState {
+    let state = read();
+    if state == PaneState::Waiting && decline() {
+        read()
+    } else {
+        state
+    }
+}
+
 /// What a role's session is doing.
 fn agent(s: Option<&Session>) -> Agent {
     let Some(s) = s else { return Agent::Missing };
     if !commands::agent_alive(&s.name) {
         return Agent::Stopped;
     }
-    match pane_state(&s.name) {
+    let decline = || {
+        let closed = s.backend == session::Backend::Claude && commands::dismiss_offer(&s.name);
+        if closed {
+            std::thread::sleep(REDRAW_WAIT);
+        }
+        closed
+    };
+    match state_past_offer(|| pane_state(&s.name), decline) {
         PaneState::Idle => Agent::Idle,
         PaneState::Working => Agent::Working,
         PaneState::Waiting => Agent::Asking,
@@ -704,6 +729,30 @@ pub(crate) fn log(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declined_offer_is_read_again() {
+        use PaneState::{Idle, Waiting, Working};
+        // The state, how often the pane was read, and whether `decline` ran.
+        let run = |states: &[PaneState], closes: bool| {
+            let (mut reads, mut asked) = (0, false);
+            let state = state_past_offer(
+                || {
+                    reads += 1;
+                    states[reads - 1]
+                },
+                || {
+                    asked = true;
+                    closes
+                },
+            );
+            (state, reads, asked)
+        };
+        assert_eq!(run(&[Waiting, Working], true), (Working, 2, true));
+        assert_eq!(run(&[Waiting, Idle], true), (Idle, 2, true));
+        assert_eq!(run(&[Waiting], false), (Waiting, 1, true));
+        assert_eq!(run(&[Working], true), (Working, 1, false));
+    }
 
     #[test]
     fn a_new_watcher_outlasts_the_lease_of_a_dead_one() {

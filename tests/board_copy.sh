@@ -6,7 +6,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
-export BIN="${BIN:-$DIR/../tui/target/release/orchestra}"
+export BIN="${BIN:-$DIR/../tui/target/debug/orchestra}"
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 tmux new-session -d -s board -x 120 -y 40 \
     "HOME=$HOME ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET=$ORCHESTRA_TMUX_SOCKET $BIN"
@@ -16,7 +16,10 @@ row=""; col=""; word=""
 for y in $(seq 0 38); do
     line="$(tmux capture-pane -p -t board -S "$y" -E "$y")"
     if [[ "$line" =~ ^(.*[^[:alnum:]])([[:alpha:]]{4,}) ]]; then
-        row=$y; col=${#BASH_REMATCH[1]}; word=${BASH_REMATCH[2]}; break
+        row=$y; word=${BASH_REMATCH[2]}
+        # Not ${#...}: without a UTF-8 locale bash counts bytes, not columns.
+        col="$(python3 -c 'import os, sys; print(len(os.fsencode(sys.argv[1]).decode()))' "${BASH_REMATCH[1]}")"
+        break
     fi
 done
 [ -n "$word" ] || { echo "FAIL: no word on screen"; tmux capture-pane -p -t board; exit 1; }

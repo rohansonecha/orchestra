@@ -6,7 +6,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
-BIN="${BIN:-$DIR/../tui/target/release/orchestra}"
+BIN="${BIN:-$DIR/../tui/target/debug/orchestra}"
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 NOTICE="new version installed, restart orchestra"
 APP="$HOME/app/orchestra"
