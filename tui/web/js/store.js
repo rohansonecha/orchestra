@@ -160,8 +160,15 @@ export function navigate(route, { replace = false } = {}) {
 
 export const useRoute = () => useStore(s => s.route);
 
-/** The chat whose events the page wants: that of the last chat route. */
+/** The last chat opened. Artifact and document pages show it beside them. */
 let openChat = null;
+/** The chat on screen: none on pages without one, such as the board. The
+ *  event stream asks for this one, and the server keeps its agent running. */
+const shownChat = () => (values.route && ['chat', 'artifact', 'doc'].includes(values.route.name) ? openChat : null);
+// What the event stream was opened for; undefined before the first one.
+let streamChat;
+/** After a change of page or chat: a new stream when it shows another chat. */
+function followShown() { if (shownChat() !== streamChat) connect(); }
 
 // The addresses visited on this page, to know what Back leads to.
 const trail = [];
@@ -180,6 +187,7 @@ function onRoute() {
   const patch = { route };
   if (route.name === 'chat') Object.assign(patch, select(route.args[0]));
   store.set(patch);
+  followShown();
 }
 
 // ---- the open chat ----
@@ -191,12 +199,11 @@ const KEPT_CHATS = 12;
 function select(id) {
   if (openChat === id) return {};
   openChat = id;
-  connect();
   return { openChat: id, chat: seenChats.get(id) || null, chatError: null };
 }
 
 /** Follow `id` without changing the route (an artifact opened by its link). */
-export function followChat(id) { store.set(select(id)); }
+export function followChat(id) { store.set(select(id)); followShown(); }
 
 /** Join a chat from the server to what is shown: items that fell out of the
  *  server's window stay on the page. */
@@ -310,7 +317,8 @@ function up() {
 function connect() {
   clearTimeout(retry);
   if (source) source.close();
-  sourceUrl = 'api/v2/events' + (openChat ? `?delta=1&chat=${encodeURIComponent(openChat)}` : '');
+  streamChat = shownChat();
+  sourceUrl = 'api/v2/events' + (streamChat ? `?delta=1&chat=${encodeURIComponent(streamChat)}` : '');
   const es = new EventSource(sourceUrl);
   source = es;
   const on = (name, f) => es.addEventListener(name, e => {
@@ -338,9 +346,9 @@ function connect() {
   };
 }
 
-/** Ask for the state and the open chat now, without the event stream. */
+/** Ask for the state and the chat on screen now, without the event stream. */
 export async function refresh() {
-  const id = openChat;
+  const id = shownChat();
   const before = events;
   const jobs = [apiGet('state').then(s => { if (events === before) gotState(s); })];
   if (id) {
@@ -403,4 +411,6 @@ export function start() {
     if (!source || Date.now() - lastEvent < 25000) return;
     probe();
   }, 10000);
+  // Loaded in a background tab: no visibilitychange comes.
+  if (document.visibilityState === 'hidden') hidden = setTimeout(sleep, 60000);
 }

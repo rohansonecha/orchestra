@@ -1,8 +1,8 @@
 #!/bin/bash
 # tests/db_locked.sh — another process that holds the database's write lock
 # holds up neither `orchestra watch` nor the board: the first stops a finished
-# worker during the lock, the second an idle one, and the board's main loop
-# never stalls. A Done task is cleaned up only after the lock.
+# worker during the lock and an idle one at the latest after it, and the
+# board's main loop never stalls. A Done task is cleaned up only after the lock.
 # Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -35,10 +35,10 @@ worker_gone() { ! tmux has-session -t =w1 2>/dev/null; }
 slow_frames() { awk 'match($0, /total [0-9]+ ms/) { split(substr($0, RSTART), w, " "); if (w[2] > 1000) print }' "$FRAMES"; }
 
 # scenario finished: the worker's document says done during the lock.
-# scenario idle: nobody uses the worker for 8 s.
+# scenario idle: nobody uses the worker for 8 s; the watcher stops it at the
+# latest once the lock is released.
 scenario() {
-    local name="$1" env="" locker locked slow
-    if [ "$name" = idle ]; then env="ORCHESTRA_TEST_SUSPEND_SECS=8"; fi
+    local name="$1" locker locked slow
 
     # A task in Testing whose implementer still runs; its document is not done yet.
     mkdir -p "$STATE/sessions/w1" "$(dirname "$DOC")"
@@ -51,7 +51,9 @@ JSON
     sqlite3 -cmd '.timeout 5000' "$DB" "INSERT INTO tasks (id, project, phase, created_at, updated_at) VALUES ('$TASK', 'default', 'testing', 1, 1);
         INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES ('$WORKER', '$TASK', 'implementer', 1);"
     tmux new-session -d -s w1 "sleep 600"
-    tmux new-session -d -s board -x 200 -y 40 "env $env ORCHESTRA_FRAME_LOG='$FRAMES' '$BIN'"
+    # For the watcher, which the board starts in tmux.
+    if [ "$name" = idle ]; then tmux set-environment -g ORCHESTRA_TEST_SUSPEND_SECS 8; fi
+    tmux new-session -d -s board -x 200 -y 40 "env ORCHESTRA_FRAME_LOG='$FRAMES' '$BIN'"
     within 20 shows "default" || { echo "the board did not start"; screen; exit 1; }
     sleep 3
 
@@ -78,7 +80,11 @@ PY
     if worker_gone; then echo "$name: the worker was stopped before the lock"; exit 1; fi
     if [ "$name" = finished ]; then echo "> status: done; waiting_for: none; round: 1" > "$DOC"; fi
 
-    if within 40 worker_gone; then ok "$name: the worker is stopped during the lock"; else bad "$name: the worker is stopped during the lock" "$(screen)"; fi
+    if [ "$name" = finished ]; then
+        if within 40 worker_gone; then ok "$name: the worker is stopped during the lock"; else bad "$name: the worker is stopped during the lock" "$(screen)"; fi
+    else
+        sleep 15 # past the limit, and a pass of the watcher
+    fi
     sleep 8 # more frames under the lock
     slow="$(slow_frames)"
     if ! grep -q 'total [0-9]* ms' "$FRAMES"; then bad "$name: the main loop never stalled" "no frame was logged"
@@ -95,6 +101,9 @@ PY
     if [ "$name" = finished ]; then
         if within 40 done_cleaned; then ok "$name: the Done task is cleaned up after the lock"
         else bad "$name: the Done task is cleaned up after the lock" "$(tail -20 "$STATE"/logs/{watch,cleanup}.log)"; fi
+    else
+        if within 90 worker_gone; then ok "$name: the worker is stopped, at the latest after the lock"
+        else bad "$name: the worker is stopped, at the latest after the lock" "$(tail -20 "$STATE/logs/watch.log")"; fi
     fi
 }
 

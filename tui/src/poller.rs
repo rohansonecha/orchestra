@@ -19,8 +19,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use crate::app::{self, PaneState};
-use crate::cleanup::{self, MemberDocs};
-use crate::db::{BoardRead, Db, TaskRecord, WorkerBrief};
+use crate::db::{BoardRead, Db, TaskRecord};
 use crate::outbox::OutRow;
 use crate::phases::Phases;
 use crate::session::{self, Backend, Session};
@@ -47,10 +46,8 @@ pub struct ActivityRequest {
     pub sessions: Vec<ScanSession>,
     /// The panel's session: its pane is read for a reply the transcript lacks.
     pub panel: Option<String>,
-    /// Open tasks, for needs-Rohan and the documents that wait on a role.
+    /// Open tasks, for needs-Rohan.
     pub tasks: Vec<TaskRecord>,
-    /// (task id, session id, role) of every member of an open task.
-    pub members: Vec<(String, String, Role)>,
     pub phases: Phases,
     pub tasks_dir: PathBuf,
     /// Transcripts of the adopted sessions the list shows, for summaries.
@@ -73,7 +70,6 @@ pub struct SessionScan {
     /// The API error its last turn ended on, while its agent runs and is idle.
     pub error: Option<String>,
     pub looping: bool,
-    pub attached: bool,
     pub codex_id: Option<String>,
     /// Claude: the session id Claude Code moved the session to.
     pub claude_id: Option<String>,
@@ -82,13 +78,9 @@ pub struct SessionScan {
 }
 
 pub struct ActivityScan {
-    /// tmux sessions (name → attached) when the scan ran.
-    pub live: HashMap<String, bool>,
     pub sessions: Vec<SessionScan>,
     pub panel: Option<String>,
     pub needs_rohan: HashSet<String>,
-    /// Session ids of open tasks' members that a document waits on.
-    pub waited_on: HashSet<String>,
     pub stuck: Option<HashMap<String, Vec<(String, Role)>>>,
     /// Messages that did not reach their agent yet, by session id.
     pub outbox: HashMap<String, Vec<OutRow>>,
@@ -294,27 +286,6 @@ pub fn activity(
         })
         .map(|t| t.id.clone())
         .collect();
-    let briefs: HashMap<&str, Vec<WorkerBrief>> = req
-        .tasks
-        .iter()
-        .map(|t| (t.id.as_str(), db.worker_briefs(&t.id)))
-        .collect();
-    // What the documents say about each of `req.members`, in their order.
-    let member_docs: Vec<MemberDocs> = req
-        .members
-        .iter()
-        .map(|(task, id, role)| {
-            let briefs = briefs.get(task.as_str()).map_or(&[][..], Vec::as_slice);
-            cleanup::member_docs(&req.tasks_dir.join(task), briefs, id, *role)
-        })
-        .collect();
-    let waited_on = req
-        .members
-        .iter()
-        .zip(&member_docs)
-        .filter(|(_, docs)| docs.waited_on)
-        .map(|((_, id, _), _)| id.clone())
-        .collect();
     let live = session::tmux_sessions();
     let mut out = Vec::with_capacity(req.sessions.len());
     // Claude Code's process records, read once for every Claude session.
@@ -402,7 +373,6 @@ pub fn activity(
             .and_then(|p| switch::turn_error_at(s.backend, p));
         out.push(SessionScan {
             looping: live.contains_key(&crate::commands::loop_tmux_name(&s.name)),
-            attached: live.get(&s.name).copied().unwrap_or(false),
             background: screen.as_deref().and_then(app::background_work),
             id: s.id,
             name: s.name,
@@ -432,11 +402,9 @@ pub fn activity(
         outbox.entry(row.session_id.clone()).or_default().push(row);
     }
     ActivityScan {
-        live,
         sessions: out,
         panel: req.panel,
         needs_rohan,
-        waited_on,
         stuck,
         outbox,
         summaries: summaries_out,

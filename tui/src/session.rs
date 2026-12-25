@@ -66,7 +66,7 @@ pub enum Origin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StopReason {
-    /// No use for Config::suspend_after (App::suspend_idle).
+    /// No use for Config::suspend_after (idle.rs).
     Idle,
     /// The /suspend command.
     Command,
@@ -74,7 +74,7 @@ pub enum StopReason {
     Finished,
 }
 
-/// When and why orchestra stopped a session (App::suspend_session).
+/// When and why orchestra stopped a session (session::stop).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
     /// Unix seconds.
@@ -327,6 +327,34 @@ pub fn tmux_session_created(name: &str) -> Option<u64> {
     .output()
     .ok()?;
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
+/// When tmux session `name` (exact name) was last started or opened in a
+/// terminal, in unix seconds. None while one has it open, or when tmux does
+/// not say.
+pub fn tmux_last_use(name: &str) -> Option<u64> {
+    let out = crate::tmux::cmd([
+        "display-message",
+        "-p",
+        "-t",
+        &format!("={name}:"),
+        "#{session_attached} #{session_created} #{session_last_attached}",
+    ])
+    .stderr(Stdio::null())
+    .output()
+    .ok()?;
+    parse_last_use(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn parse_last_use(out: &str) -> Option<u64> {
+    let mut parts = out.split_whitespace();
+    if parts.next()? != "0" {
+        return None;
+    }
+    let created: u64 = parts.next()?.parse().ok()?;
+    // Empty when no terminal ever had it open.
+    let opened = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    Some(created.max(opened))
 }
 
 /// A prompt's first line as a readable name: whitespace collapsed, first
@@ -2304,14 +2332,6 @@ pub fn stopped_label(stop: Option<&Stop>, now: u64) -> String {
     format!("Stopped {when}{by}{idle} · reply or Enter restarts it")
 }
 
-/// Whether a session unused for `last_used_secs` (as this window saw it) may
-/// be stopped as idle at `now`: its tmux session must be that old too, since
-/// another window or the phone may have resumed it meanwhile. An unknown
-/// creation time keeps it running.
-pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now: u64) -> bool {
-    last_used_secs >= after && created.is_some_and(|c| now.saturating_sub(c) >= after)
-}
-
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 /// False, with nothing changed, when orchestra stops it on its own (Idle,
@@ -2873,13 +2893,11 @@ mod tests {
     }
 
     #[test]
-    fn idle_clock_restarts_with_the_session() {
-        let (now, after) = (10_000, 1800);
-        // Unused here for an hour, but resumed elsewhere 10 s ago.
-        assert!(!idle_stop_due(Some(now - 10), 3600, after, now));
-        assert!(idle_stop_due(Some(now - 3600), 3600, after, now));
-        assert!(!idle_stop_due(Some(now - 3600), 60, after, now));
-        assert!(!idle_stop_due(None, 3600, after, now));
+    fn last_use_is_the_later_of_start_and_attach() {
+        assert_eq!(parse_last_use("0 100 \n"), Some(100));
+        assert_eq!(parse_last_use("0 100 250\n"), Some(250));
+        assert_eq!(parse_last_use("1 100 250\n"), None);
+        assert_eq!(parse_last_use(""), None);
     }
 
     #[test]

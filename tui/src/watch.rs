@@ -9,7 +9,8 @@
 // re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
 // Every tick it ends the artifacts whose task is over (artifact.rs) and
 // checks ~/.orchestra/env (env_backup.rs). Every 15 s it stops finished
-// workers and cleans up a Done task (cleanup.rs).
+// workers, cleans up a Done task (cleanup.rs) and stops idle sessions
+// (idle.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -162,8 +163,8 @@ pub fn run() -> anyhow::Result<()> {
                 log(&format!(
                     "could not take the lease ({e}); skipping this tick"
                 ));
-                // Finished workers are stopped all the same. A Done task
-                // waits: its cleanup could not be recorded.
+                // Finished workers and idle sessions are stopped all the
+                // same. A Done task waits: its cleanup could not be recorded.
                 crate::cleanup::tick(now, false);
             }
         }

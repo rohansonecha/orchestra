@@ -42,6 +42,7 @@ mod docwatch;
 mod env_backup;
 mod health;
 mod history;
+mod idle;
 mod import;
 mod kanban_view;
 mod keyboard;

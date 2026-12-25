@@ -205,8 +205,6 @@ pub(crate) struct Activity {
     /// transcript instead.
     pub(crate) queued: Vec<String>,
     pub(crate) looping: bool,
-    /// Rohan has its tmux session open.
-    pub(crate) attached: bool,
     pub(crate) summary: Option<String>,
     /// The API error its last turn ended on, while its agent is idle.
     pub(crate) error: Option<String>,
@@ -478,8 +476,6 @@ pub(crate) struct App {
     pub(crate) switch_rx: std::sync::mpsc::Receiver<SwitchDone>,
     /// Sessions being switched → what they are switching to.
     pub(crate) switching: HashMap<String, String>,
-    /// When each running session was last in use (open, working, looping).
-    pub(crate) last_used: HashMap<String, Instant>,
     // --- Kanban state (backed by SQLite ~/.orchestra/orchestra.db) ---
     pub(crate) db: Db,
     /// Kanban tasks by task id.
@@ -574,8 +570,6 @@ pub(crate) struct App {
     pub(crate) stuck: HashMap<String, Vec<(String, Role)>>,
     /// Messages that did not reach their agent yet, by session id.
     pub(crate) outbox: HashMap<String, Vec<OutRow>>,
-    /// No idle stops before this time: the database could not be opened.
-    pub(crate) idle_retry: Option<Instant>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Hidden phases (such as Done) are shown on the board (ctrl+o).
@@ -604,8 +598,6 @@ pub(crate) struct App {
     pub(crate) transcript_mtimes: HashMap<String, Option<SystemTime>>,
     /// The panel files the watcher follows.
     pub(crate) watch_target: Option<crate::poller::WatchTarget>,
-    /// Session ids of open tasks' members that a document waits on.
-    pub(crate) waited_on: HashSet<String>,
     /// Adopted sessions the list shows, for their summaries.
     pub(crate) externals_shown: Vec<(Backend, PathBuf)>,
     /// The thread that writes view.json (None in tests: written in place).
@@ -719,7 +711,6 @@ impl App {
             switch_tx,
             switch_rx,
             switching: HashMap::new(),
-            last_used: HashMap::new(),
             db,
             tasks,
             members,
@@ -761,7 +752,6 @@ impl App {
             rhs_hidden: false,
             autopilot: Default::default(),
             task_models: Default::default(),
-            idle_retry: None,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
@@ -781,7 +771,6 @@ impl App {
             activity_pending: false,
             transcript_mtimes: HashMap::new(),
             watch_target: None,
-            waited_on: HashSet::new(),
             externals_shown: Vec::new(),
             view_saver: None,
             frames: Default::default(),
@@ -3922,17 +3911,10 @@ impl App {
             .filter(|t| !self.phases.is_last(&t.phase))
             .cloned()
             .collect();
-        let members = self
-            .members
-            .values()
-            .filter(|m| open.iter().any(|t| t.id == m.task_id))
-            .map(|m| (m.task_id.clone(), m.session_id.clone(), m.role))
-            .collect();
         crate::poller::ActivityRequest {
             sessions,
             panel: self.rhs_session().map(|i| self.sessions[i].name.clone()),
             tasks: open,
-            members,
             phases: self.phases.clone(),
             tasks_dir: self.tasks_dir.clone(),
             externals: self.externals_shown.clone(),
@@ -3943,7 +3925,6 @@ impl App {
     /// Take an activity scan (see `refresh_activity`).
     pub(crate) fn apply_activity(&mut self, scan: crate::poller::ActivityScan) {
         self.needs_rohan = scan.needs_rohan;
-        self.waited_on = scan.waited_on;
         if let Some(stuck) = scan.stuck {
             self.stuck = stuck;
         }
@@ -4027,23 +4008,6 @@ impl App {
             }
             let working = s.state == PaneState::Working;
             let waiting = s.state == PaneState::Waiting;
-            // Background shells and monitors keep a session from being
-            // suspended as idle; suspending would kill them.
-            // A session stopped since the scan started gets no new clock: the
-            // old one would count against it once it is resumed.
-            let stopped = self.sessions.iter().any(|x| {
-                x.name == s.name
-                    && matches!(x.state, SessionState::Completed | SessionState::Failed)
-            });
-            let in_use = working
-                || s.background.is_some()
-                || s.looping
-                || s.attached
-                || self.switching.contains_key(&s.name)
-                || !self.last_used.contains_key(&s.name);
-            if in_use && !stopped {
-                self.last_used.insert(s.name.clone(), Instant::now());
-            }
             let last_active = s
                 .mtime
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -4056,7 +4020,6 @@ impl App {
                     menu: s.menu,
                     queued: s.queued,
                     looping: s.looping,
-                    attached: s.attached,
                     summary: s.summary,
                     error: s.error,
                     last_active,
@@ -4064,8 +4027,6 @@ impl App {
                 },
             );
         }
-        self.last_used
-            .retain(|name, _| scan.live.contains_key(name));
         if rhs_name.is_none()
             || self
                 .pane_reply
@@ -4084,7 +4045,6 @@ impl App {
         {
             self.rescan_import();
         }
-        self.suspend_idle();
     }
 
     pub(crate) fn dispatch_new(&mut self) {
@@ -4825,93 +4785,6 @@ impl App {
         }
     }
 
-    /// Move session `idx` to `target`, keeping its conversation, and
-    /// restart its tmux session on the new agent.
-    /// Stop sessions nobody is using (see Config::suspend_after): not open,
-    /// not working, no /loop, local, and no conversation writes for that
-    /// long. Their agent process ends; the conversation is kept and Enter
-    /// resumes it.
-    pub(crate) fn suspend_idle(&mut self) {
-        if self.idle_retry.is_some_and(|t| Instant::now() < t) {
-            return;
-        }
-        let Some(after) = self.config.suspend_after() else {
-            return;
-        };
-        let now = session::unix_now();
-        for i in self.idle_sessions(after, now) {
-            let used = self.idle_secs(i);
-            // Read fresh: another window, the phone or the watcher may have
-            // resumed it since the last scan.
-            let created = session::tmux_session_created(&self.sessions[i].name);
-            if !session::idle_stop_due(created, used, after.as_secs(), now) {
-                continue;
-            }
-            // One try a minute: a locked database holds up the board.
-            if let Err(e) = Db::open_default() {
-                self.idle_retry = Some(Instant::now() + std::time::Duration::from_secs(60));
-                self.status_message = format!("Idle sessions not stopped: {e}");
-                return;
-            }
-            let age = created.map_or(used, |c| now.saturating_sub(c));
-            if self.suspend_session(i, session::StopReason::Idle, used.min(age) / 60) {
-                self.status_message = format!(
-                    "Suspended {} after {} — Enter resumes it",
-                    self.sessions[i].display_title(),
-                    session::idle_minutes_text(after.as_secs() / 60)
-                );
-            }
-        }
-    }
-
-    /// The sessions `suspend_idle` may stop: unused for `after`.
-    fn idle_sessions(&self, after: std::time::Duration, now: u64) -> Vec<usize> {
-        (0..self.sessions.len())
-            .filter(|&i| {
-                let s = &self.sessions[i];
-                let recent_write = self
-                    .activity
-                    .get(&s.name)
-                    .and_then(|a| a.last_active)
-                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
-                matches!(
-                    s.state,
-                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
-                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
-                    // A failing session stays up, so that the board keeps showing it.
-                    && self.status_of(s) != agent_view::Status::Failing
-                    && !recent_write
-                    && self
-                        .last_used
-                        .get(&s.name)
-                        .is_some_and(|t| t.elapsed() >= after)
-            })
-            .collect()
-    }
-
-    /// What `cleanup::session_may_stop` needs to know about a session.
-    pub(crate) fn stop_facts(&self, s: &Session) -> crate::cleanup::StopFacts {
-        use crate::agent_view::Status;
-        let act = self.activity.get(&s.name);
-        let pane = match self.status_of(s) {
-            Status::Working | Status::Starting => PaneState::Working,
-            Status::Waiting => PaneState::Waiting,
-            _ => PaneState::Idle,
-        };
-        let waited_on = self.members.get(&s.id).is_some_and(|m| {
-            self.tasks
-                .get(&m.task_id)
-                .is_some_and(|t| !self.phases.is_last(&t.phase))
-                && self.waited_on.contains(&s.id)
-        });
-        crate::cleanup::StopFacts {
-            pane,
-            attached: act.is_some_and(|a| a.attached),
-            looping: act.is_some_and(|a| a.looping),
-            waited_on,
-        }
-    }
-
     /// Stop a session's agent to free its memory and CPU. It stays listed
     /// as Stopped; Enter resumes the same conversation. Records the stop in
     /// Session.stopped and ~/.orchestra/logs/suspend.log. False when this
@@ -4924,17 +4797,18 @@ impl App {
     ) -> bool {
         let stopped = self.change_session(idx, |s| session::stop(s, reason, idle_minutes));
         if stopped {
-            self.last_used.remove(&self.sessions[idx].name);
             self.reloaded_here = Some(Instant::now());
         }
         stopped
     }
 
-    /// Seconds since session `idx` was last in use, as far as this window saw.
+    /// Seconds since session `idx` last wrote to its conversation.
     fn idle_secs(&self, idx: usize) -> u64 {
-        self.last_used
+        self.activity
             .get(&self.sessions[idx].name)
-            .map_or(0, |t| t.elapsed().as_secs())
+            .filter(|a| !a.working)
+            .and_then(|a| a.last_active)
+            .map_or(0, |t| session::unix_now().saturating_sub(t))
     }
 
     /// Bring a stopped session back: start its agent again on its own
@@ -7125,22 +6999,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_failing_session_is_not_suspended() {
-        let (mut app, _) = board_app();
-        for name in ["a", "b"] {
-            app.last_used.insert(name.into(), Instant::now());
-        }
-        app.activity.insert("a".into(), failing());
-        app.activity.insert("b".into(), Activity::default());
-        let idle = app.idle_sessions(std::time::Duration::ZERO, session::unix_now());
-        let names: Vec<&str> = idle
-            .iter()
-            .map(|&i| app.sessions[i].name.as_str())
-            .collect();
-        assert_eq!(names, ["b"]);
-    }
-
-    #[test]
     fn a_project_orchestrator_at_a_prompt_is_shown() {
         let (mut app, _) = board_app();
         let lead = session("lead-default", SessionState::Idle);
@@ -7458,7 +7316,6 @@ pub(crate) mod tests {
         let id = app.sessions[0].id.clone();
         let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5000);
         let scan = crate::poller::ActivityScan {
-            live: HashMap::new(),
             sessions: vec![crate::poller::SessionScan {
                 id: id.clone(),
                 name: "a".into(),
@@ -7471,14 +7328,12 @@ pub(crate) mod tests {
                 summary: Some("did a thing".into()),
                 error: None,
                 looping: false,
-                attached: false,
                 codex_id: None,
                 claude_id: None,
                 pane_reply: None,
             }],
             panel: None,
             needs_rohan: HashSet::new(),
-            waited_on: HashSet::new(),
             stuck: None,
             outbox: HashMap::new(),
             summaries: Vec::new(),
@@ -7493,52 +7348,6 @@ pub(crate) mod tests {
         assert_eq!(act.summary.as_deref(), Some("did a thing"));
         assert_eq!(app.transcript_mtime(&id), Some(Some(at)));
         assert_eq!(app.transcript_paths[&id], PathBuf::from("/tmp/a.jsonl"));
-    }
-
-    /// An activity scan that saw session `name` idle and live.
-    fn idle_scan(id: &str, name: &str) -> crate::poller::ActivityScan {
-        crate::poller::ActivityScan {
-            live: HashMap::from([(name.to_string(), false)]),
-            sessions: vec![crate::poller::SessionScan {
-                id: id.into(),
-                name: name.into(),
-                path: None,
-                mtime: None,
-                state: PaneState::Idle,
-                queued: Vec::new(),
-                background: None,
-                menu: None,
-                summary: None,
-                error: None,
-                looping: false,
-                attached: false,
-                codex_id: None,
-                claude_id: None,
-                pane_reply: None,
-            }],
-            panel: None,
-            needs_rohan: HashSet::new(),
-            waited_on: HashSet::new(),
-            stuck: None,
-            outbox: HashMap::new(),
-            summaries: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn last_used_drops_sessions_that_stopped() {
-        let (mut app, _) = board_app();
-        let (id, name) = (app.sessions[0].id.clone(), app.sessions[0].name.clone());
-        app.sessions[0].state = SessionState::Working;
-        app.last_used.insert("gone".into(), Instant::now());
-        app.apply_activity(idle_scan(&id, &name));
-        assert!(app.last_used.contains_key(&name));
-        assert!(!app.last_used.contains_key("gone"), "not live any more");
-        // A scan started before a suspend must not put the clock back.
-        app.last_used.remove(&name);
-        app.sessions[0].state = SessionState::Completed;
-        app.apply_activity(idle_scan(&id, &name));
-        assert!(!app.last_used.contains_key(&name));
     }
 
     #[test]
@@ -7569,7 +7378,6 @@ pub(crate) mod tests {
         app.sessions[0].backend = Backend::Claude;
         let id = app.sessions[0].id.clone();
         let scan = crate::poller::ActivityScan {
-            live: HashMap::new(),
             sessions: vec![crate::poller::SessionScan {
                 id: id.clone(),
                 name: app.sessions[0].name.clone(),
@@ -7582,14 +7390,12 @@ pub(crate) mod tests {
                 summary: None,
                 error: None,
                 looping: false,
-                attached: false,
                 codex_id: None,
                 claude_id: Some("NEW".into()),
                 pane_reply: None,
             }],
             panel: None,
             needs_rohan: HashSet::new(),
-            waited_on: HashSet::new(),
             stuck: None,
             outbox: HashMap::new(),
             summaries: Vec::new(),
