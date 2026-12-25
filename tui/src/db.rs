@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::artifact::Artifact;
 use crate::classify::IngestKind;
 use crate::docwatch::{Wait, WaitState};
 use crate::outbox::OutRow;
@@ -59,6 +60,51 @@ CREATE TABLE IF NOT EXISTS outbox (
 -- Ids of delivered messages, so one sent again is not delivered again.
 CREATE TABLE IF NOT EXISTS outbox_done (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 ";
+
+/// Pages and apps the agents published (artifact.rs). A row is written before
+/// its Sailbox is made and stays after it ended, so no Sailbox is unknown.
+const ARTIFACTS_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS artifacts (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    session_id TEXT NOT NULL,           -- who published it
+    task_id    TEXT,                    -- that session's task
+    is_lead    INTEGER NOT NULL,        -- published by a project orchestrator
+    app        TEXT NOT NULL,           -- the start command; empty for a page
+    secret     TEXT NOT NULL,
+    status     TEXT NOT NULL,           -- publishing | live | error | ended
+    error      TEXT NOT NULL DEFAULT '',
+    version    INTEGER NOT NULL,
+    box_id     TEXT NOT NULL DEFAULT '',  -- its Sailbox; empty: none to end
+    url        TEXT NOT NULL DEFAULT '',  -- the Sailbox's address
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL         -- when the last publishing began
+);
+";
+
+const ARTIFACT_COLUMNS: &str = "id, title, session_id, task_id, is_lead, app, secret, status, \
+     error, version, box_id, url, created_at, updated_at, started_at";
+
+fn artifact_from_row(r: &rusqlite::Row) -> rusqlite::Result<Artifact> {
+    Ok(Artifact {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        session_id: r.get(2)?,
+        task_id: r.get(3)?,
+        is_lead: r.get(4)?,
+        app: r.get(5)?,
+        secret: r.get(6)?,
+        status: r.get(7)?,
+        error: r.get(8)?,
+        version: r.get(9)?,
+        box_id: r.get(10)?,
+        url: r.get(11)?,
+        created_at: r.get::<_, i64>(12)? as u64,
+        updated_at: r.get::<_, i64>(13)? as u64,
+        started_at: r.get::<_, i64>(14)? as u64,
+    })
+}
 
 const OUTBOX_COLUMNS: &str =
     "id, session_id, kind, text, state, error, created_at, tried_at, tries, owner";
@@ -137,8 +183,6 @@ CREATE TABLE IF NOT EXISTS session_log (
     transcript TEXT,
     added_at   INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at)
-    SELECT session_id, task_id, role, created_at FROM task_sessions;
 CREATE TABLE IF NOT EXISTS cleanups (
     task_id    TEXT PRIMARY KEY,
     checked_at INTEGER NOT NULL,
@@ -197,7 +241,30 @@ CREATE TABLE IF NOT EXISTS rohan_messages (
     used_for   TEXT NOT NULL DEFAULT '',
     outbox_id  TEXT NOT NULL DEFAULT ''
 );
+-- Requests of the web GUI to start a task, by the page's id for them, so one
+-- sent again starts nothing. session_id: the new task's orchestrator; empty
+-- while owner (session::this_process) still starts it.
+CREATE TABLE IF NOT EXISTS task_requests (
+    id         TEXT PRIMARY KEY,
+    owner      TEXT NOT NULL,
+    session_id TEXT NOT NULL DEFAULT '',
+    at         INTEGER NOT NULL
+);
 ";
+
+/// Days a `task_requests` row is kept.
+const KEEP_REQUEST_DAYS: u64 = 7;
+
+/// What `Db::claim_task_request` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TaskRequest {
+    /// The caller starts the task, then calls `end_task_request`.
+    New,
+    /// Another request with this id starts it now.
+    Starting,
+    /// It was started; its orchestrator's session id.
+    Started(String),
+}
 
 /// A message Rohan sent to a task (`rohan_messages`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,6 +623,9 @@ impl Db {
 
     /// Create tables and migrate an older layout. `path` is the database
     /// file, used to write `<path>.v1-backup` before a version 1 migration.
+    /// On an up-to-date file it only reads: it runs at every open, and must
+    /// not wait for another process that writes (CREATE ... IF NOT EXISTS
+    /// takes no write lock when the table is there).
     fn init(&mut self, path: Option<&Path>) -> rusqlite::Result<()> {
         self.conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
@@ -590,10 +660,11 @@ impl Db {
                 let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
             }
         }
-        {
+        if self.user_version()? < SCHEMA_VERSION {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Another process may have migrated it meanwhile.
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if version < 2 {
                 let has_v1: i64 = tx.query_row(
@@ -630,8 +701,22 @@ impl Db {
             self.conn.execute_batch("DROP TABLE cleanups")?;
         }
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
+        // Task sessions from before `session_log` was there.
+        let unlogged: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM task_sessions
+                 WHERE session_id NOT IN (SELECT session_id FROM session_log))",
+            [],
+            |r| r.get(0),
+        )?;
+        if unlogged {
+            self.conn.execute_batch(
+                "INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at)
+                     SELECT session_id, task_id, role, created_at FROM task_sessions",
+            )?;
+        }
         self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch(OUTBOX_TABLE)?;
+        self.conn.execute_batch(ARTIFACTS_TABLE)?;
         if !self.has_column("outbox", "owner")? {
             let added = self
                 .conn
@@ -643,6 +728,129 @@ impl Db {
         }
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
+        Ok(())
+    }
+
+    pub fn artifact_add(&self, a: &Artifact) -> rusqlite::Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO artifacts ({ARTIFACT_COLUMNS}) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+            ),
+            params![
+                a.id,
+                a.title,
+                a.session_id,
+                a.task_id,
+                a.is_lead,
+                a.app,
+                a.secret,
+                a.status,
+                a.error,
+                a.version,
+                a.box_id,
+                a.url,
+                a.created_at as i64,
+                a.updated_at as i64,
+                a.started_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every artifact, ended ones too, the latest first. Fails when SQLite
+    /// does: an empty list would read as "all are gone".
+    pub fn artifacts(&self) -> rusqlite::Result<Vec<Artifact>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM artifacts ORDER BY updated_at DESC, id"
+        ))?;
+        let rows = stmt.query_map([], artifact_from_row)?;
+        rows.collect()
+    }
+
+    pub fn artifact(&self, id: &str) -> rusqlite::Result<Option<Artifact>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id = ?1"),
+                params![id],
+                artifact_from_row,
+            )
+            .optional()
+    }
+
+    /// A new version is being published. False when the artifact has ended.
+    pub fn artifact_new_version(
+        &self,
+        id: &str,
+        title: &str,
+        app: &str,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET title = ?2, app = ?3, version = version + 1,
+                 status = 'publishing', error = '', started_at = ?4
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, title, app, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The same version is being put on a Sailbox again.
+    pub fn artifact_restart(&self, id: &str, now: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET status = 'publishing', error = '', started_at = ?2
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Record the artifact's Sailbox. False when the artifact has ended, and
+    /// the caller must end the Sailbox.
+    pub fn artifact_set_box(&self, id: &str, box_id: &str) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET box_id = ?2 WHERE id = ?1 AND status != 'ended'",
+            params![id, box_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn artifact_live(&self, id: &str, url: &str, now: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET status = 'live', error = '', url = ?2, updated_at = ?3
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, url, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn artifact_failed(&self, id: &str, error: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE artifacts SET status = 'error', error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, error, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// End the artifact; its Sailbox stays recorded until it is gone too.
+    /// False when it had ended already or is unknown.
+    pub fn artifact_end(&self, id: &str, now: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET status = 'ended', secret = '', url = '', error = '',
+                 updated_at = ?2
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The Sailbox `box_id` has ended.
+    pub fn artifact_box_gone(&self, id: &str, box_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE artifacts SET box_id = '' WHERE id = ?1 AND box_id = ?2",
+            params![id, box_id],
+        )?;
         Ok(())
     }
 
@@ -840,11 +1048,18 @@ impl Db {
     pub fn ensure_project(&self, name: &str) -> rusqlite::Result<String> {
         let n = name.trim();
         let n = if n.is_empty() { "default" } else { n };
-        let now = session::unix_now() as i64;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO projects (name, created_at) VALUES (?1, ?2)",
-            params![n, now],
+        // Even an insert that is ignored waits for the write lock.
+        let there: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE name = ?1)",
+            params![n],
+            |r| r.get(0),
         )?;
+        if !there {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO projects (name, created_at) VALUES (?1, ?2)",
+                params![n, session::unix_now() as i64],
+            )?;
+        }
         Ok(n.to_string())
     }
 
@@ -1218,6 +1433,66 @@ impl Db {
         move_session()?;
         tx.commit().map_err(db_err)?;
         Ok(moved)
+    }
+
+    /// Claim request `id` to start a task (see `task_requests`).
+    pub fn claim_task_request(&self, id: &str) -> rusqlite::Result<TaskRequest> {
+        let (me, now) = (session::this_process(), session::unix_now());
+        self.conn.execute(
+            "DELETE FROM task_requests WHERE at < ?1",
+            params![now.saturating_sub(KEEP_REQUEST_DAYS * 24 * 3600) as i64],
+        )?;
+        let added = self.conn.execute(
+            "INSERT OR IGNORE INTO task_requests (id, owner, at) VALUES (?1, ?2, ?3)",
+            params![id, me, now as i64],
+        )?;
+        if added > 0 {
+            return Ok(TaskRequest::New);
+        }
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT owner, session_id FROM task_requests WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((owner, session_id)) = row else {
+            // It failed just now; the page may send it again.
+            return Ok(TaskRequest::Starting);
+        };
+        if !session_id.is_empty() {
+            return Ok(TaskRequest::Started(session_id));
+        }
+        let alive = owner
+            .split_once(' ')
+            .is_some_and(|(pid, start)| pid.parse().is_ok_and(|p| session::pid_alive(p, start)));
+        // The server that started it is gone: one caller takes over.
+        let taken = !alive
+            && self.conn.execute(
+                "UPDATE task_requests SET owner = ?3 WHERE id = ?1 AND owner = ?2 AND session_id = ''",
+                params![id, owner, me],
+            )? > 0;
+        Ok(if taken {
+            TaskRequest::New
+        } else {
+            TaskRequest::Starting
+        })
+    }
+
+    /// Record how a claimed request ended: the new session, or None when it
+    /// failed and may be sent again.
+    pub fn end_task_request(&self, id: &str, session_id: Option<&str>) -> rusqlite::Result<()> {
+        match session_id {
+            Some(s) => self.conn.execute(
+                "UPDATE task_requests SET session_id = ?2 WHERE id = ?1",
+                params![id, s],
+            )?,
+            None => self
+                .conn
+                .execute("DELETE FROM task_requests WHERE id = ?1", params![id])?,
+        };
+        Ok(())
     }
 
     /// Move a task to another project (creating the project if needed).
@@ -2038,6 +2313,19 @@ mod tests {
     use rusqlite::Connection;
 
     #[test]
+    fn opening_does_not_wait_for_a_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("o.db");
+        Db::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Taking the write lock would fail after the 5 s of busy_timeout.
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.try_list_projects().unwrap(), ["default"]);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
     fn a_failed_board_read_is_an_error_not_an_empty_board() {
         let mut db = Db::open_in_memory().unwrap();
         let t = db
@@ -2540,6 +2828,25 @@ mod tests {
         let again = Db::open(&path).unwrap();
         assert_eq!(again.user_version().unwrap(), 4);
         assert!(again.phases().get("done").unwrap().hidden);
+    }
+
+    #[test]
+    fn a_task_request_starts_one_task() {
+        let db = Db::open_in_memory().unwrap();
+        let claim = || db.claim_task_request("m1").unwrap();
+        assert_eq!(claim(), TaskRequest::New);
+        assert_eq!(claim(), TaskRequest::Starting);
+        // It failed: the page may send it again.
+        db.end_task_request("m1", None).unwrap();
+        assert_eq!(claim(), TaskRequest::New);
+        // Its server died.
+        db.conn
+            .execute("UPDATE task_requests SET owner = '4294967295 1'", [])
+            .unwrap();
+        assert_eq!(claim(), TaskRequest::New);
+        assert_eq!(claim(), TaskRequest::Starting);
+        db.end_task_request("m1", Some("s1")).unwrap();
+        assert_eq!(claim(), TaskRequest::Started("s1".into()));
     }
 
     #[test]

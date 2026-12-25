@@ -46,16 +46,20 @@ refuses "phase list, existing database" full_disk "$BIN" phase list
 refuses "project status, existing database" full_disk "$BIN" project status
 
 echo "serve, database lost while it runs"
+TOKEN="$("$BIN" web token)"
+api() { curl -m 20 -H "Authorization: Bearer $TOKEN" "$@"; }
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
 SERVE=$!
-within 20 curl -sf -o /dev/null "$URL/api/board" || bad "serve answers" "$(cat "$HOME/serve.log")"
+within 20 api -sf -o /dev/null "$URL/api/board" || bad "serve answers" "$(cat "$HOME/serve.log")"
 mv "$DB" "$DB.kept"; mkdir "$DB"
-OUT="$(curl -s -w ' %{http_code}' "$URL/api/board")"
+OUT="$(api -s -w ' %{http_code}' "$URL/api/board")"
 if grep -qF "$WHY" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "the board request says why"; else bad "the board request says why" "$OUT"; fi
-OUT="$(curl -s -w ' %{http_code}' -d '{"name":"lost"}' "$URL/api/projects")"
+OUT="$(api -s -w ' %{http_code}' -d '{"name":"lost"}' "$URL/api/projects")"
 if grep -qF "$WHY" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "a write says why"; else bad "a write says why" "$OUT"; fi
+OUT="$(api -s -w ' %{http_code}' -H 'Content-Type: application/json' -d '{"name":"lost"}' "$URL/api/v2/projects")"
+if grep -qF "$WHY" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "a write in the web GUI says why"; else bad "a write in the web GUI says why" "$OUT"; fi
 rmdir "$DB"; mv "$DB.kept" "$DB"
-if curl -sf -o /dev/null "$URL/api/board"; then ok "serve works again with the database back"; else bad "serve works again with the database back" ""; fi
+if api -sf -o /dev/null "$URL/api/board"; then ok "serve works again with the database back"; else bad "serve works again with the database back" ""; fi
 kill "$SERVE"; wait "$SERVE" 2>/dev/null || true
 
 echo "a database that cannot be opened"

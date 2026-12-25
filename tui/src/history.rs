@@ -345,7 +345,7 @@ fn neutral_name(t: &Tool) -> String {
     }
 }
 
-fn cap(s: &str, max: usize) -> String {
+pub fn cap(s: &str, max: usize) -> String {
     let s = s.trim_end();
     if s.chars().count() <= max {
         return s.to_string();
@@ -653,136 +653,242 @@ pub fn read_claude(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
 }
 
 pub fn read_claude_for(path: &Path, from: usize, reader: Reader) -> std::io::Result<Vec<Msg>> {
-    let lines = read_lines(path)?;
-    let main: Vec<&Value> = lines
-        .iter()
-        .skip(from)
-        .filter(|e| match e.get("type").and_then(Value::as_str) {
-            Some("user" | "assistant") => true,
-            Some("attachment") => queued_prompt(e).is_some(),
-            _ => false,
-        })
-        .filter(|e| e.get("isSidechain").and_then(Value::as_bool) != Some(true))
-        .collect();
-    let start = match reader {
-        Reader::Agent => main
-            .iter()
-            .rposition(|e| e.get("isCompactSummary").and_then(Value::as_bool) == Some(true))
-            .unwrap_or(0),
-        Reader::Human => 0,
-    };
-    let mut msgs = Vec::new();
-    // Messages typed while the agent was mid-turn. Claude Code records them
-    // as attachments just before the tool result they rode in with; hold
-    // them until that result is placed so calls stay next to their results.
-    let mut queued: Vec<String> = Vec::new();
-    let flush = |msgs: &mut Vec<Msg>, queued: &mut Vec<String>| {
-        for t in queued.drain(..) {
-            push(msgs, Role::User, Block::Text(t));
+    let mut claude = ClaudeLog::new(reader, None);
+    for e in read_lines(path)?.iter().skip(from) {
+        claude.line(e, 0);
+    }
+    claude.log.take(&mut claude.held);
+    Ok(claude.log.msgs)
+}
+
+/// Where a block stands in its transcript.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mark {
+    /// What the caller passed with the line, such as where it starts.
+    pub line: u64,
+    /// When the line was written, unix seconds.
+    pub at: Option<u64>,
+}
+
+/// A conversation read line by line, so a reader that follows a growing
+/// transcript need not start over.
+#[derive(Default)]
+pub struct Log {
+    pub msgs: Vec<Msg>,
+    /// One for each block of `msgs`.
+    pub marks: Vec<Vec<Mark>>,
+    now: Mark,
+    /// The longest text kept of a call or its output; None keeps it all.
+    max: Option<usize>,
+}
+
+impl Log {
+    fn at_line(&mut self, e: &Value, line: u64) {
+        let at = e
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|d| d.timestamp().max(0) as u64);
+        self.now = Mark { line, at };
+    }
+
+    fn push(&mut self, role: Role, mut block: Block) {
+        if let Some(max) = self.max {
+            shorten(&mut block, max);
+        }
+        push(&mut self.msgs, role, block);
+        self.marks.resize(self.msgs.len(), Vec::new());
+        if let (Some(m), Some(marks)) = (self.msgs.last(), self.marks.last_mut()) {
+            marks.resize(m.blocks.len(), self.now);
+        }
+    }
+
+    /// The messages `held` back, now in their place.
+    fn take(&mut self, held: &mut Vec<(Mark, String)>) {
+        let now = self.now;
+        for (mark, text) in held.drain(..) {
+            self.now = mark;
+            self.push(Role::User, Block::Text(text));
+        }
+        self.now = now;
+    }
+
+    fn cut(&mut self, cut: Cut) {
+        cut_at(&mut self.msgs, cut);
+        self.marks.truncate(cut.0);
+        if let Some(m) = self.marks.last_mut() {
+            m.truncate(cut.1);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.cut((0, 0));
+    }
+}
+
+/// Cut the long texts of a call or a result to `max` characters.
+fn shorten(block: &mut Block, max: usize) {
+    let short = |t: &mut String| {
+        if t.len() > max {
+            *t = cap(t, max);
         }
     };
-    // Where each prompt's text began, keyed by its parent row. A second
-    // prompt with the same parent replaces the first: Esc before any reply
-    // (or /rewind) puts the prompt back in the box, and what is sent next
-    // forks from the same parent. Only the newest branch is the
-    // conversation, so the old one is cut.
-    let mut forks: HashMap<String, Cut> = HashMap::new();
-    for e in &main[start..] {
+    match block {
+        Block::Result { output, .. } => short(output),
+        Block::Call { tool, .. } => match tool {
+            Tool::Shell { command } => short(command),
+            Tool::Write { content, .. } => short(content),
+            Tool::Edit { edits, .. } => edits.iter_mut().for_each(|(old, new)| {
+                short(old);
+                short(new);
+            }),
+            Tool::Read { .. } | Tool::Other { .. } => {}
+        },
+        Block::Text(_) => {}
+    }
+}
+
+/// Reads a Claude Code transcript.
+pub struct ClaudeLog {
+    pub log: Log,
+    /// Messages typed while the agent was mid-turn. Claude Code records them
+    /// as attachments just before the tool result they rode in with; hold
+    /// them until that result is placed so calls stay next to their results.
+    pub held: Vec<(Mark, String)>,
+    /// Where each prompt's text began, keyed by its parent row. A second
+    /// prompt with the same parent replaces the first: Esc before any reply
+    /// (or /rewind) puts the prompt back in the box, and what is sent next
+    /// forks from the same parent. Only the newest branch is the
+    /// conversation, so the old one is cut.
+    forks: HashMap<String, Cut>,
+    reader: Reader,
+}
+
+impl ClaudeLog {
+    pub fn new(reader: Reader, max: Option<usize>) -> Self {
+        Self {
+            log: Log {
+                max,
+                ..Log::default()
+            },
+            held: Vec::new(),
+            forks: HashMap::new(),
+            reader,
+        }
+    }
+
+    /// The paste tags are for the model; a person sees the text.
+    fn user_text(&self, t: String) -> String {
+        match self.reader {
+            Reader::Agent => t,
+            Reader::Human => Message::from_transcript(&t).plain().trim().to_string(),
+        }
+    }
+
+    /// Take in the next line, `line` being its mark.
+    pub fn line(&mut self, e: &Value, line: u64) {
+        let kind = e.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("user" | "assistant" | "attachment"))
+            || e.get("isSidechain").and_then(Value::as_bool) == Some(true)
+        {
+            return;
+        }
+        self.log.at_line(e, line);
         let content = e.pointer("/message/content").unwrap_or(&Value::Null);
-        match e.get("type").and_then(Value::as_str) {
-            Some("attachment") => queued.extend(queued_prompt(e)),
-            Some("user") => {
-                if e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
-                    let text = match reader {
-                        Reader::Agent => result_text(content),
-                        Reader::Human => COMPACTED.to_string(),
-                    };
-                    push(&mut msgs, Role::User, Block::Text(text));
-                    continue;
-                }
-                if let Some(t) = claude_user_text(e) {
-                    let parent = e
-                        .get("parentUuid")
-                        .and_then(Value::as_str)
-                        .filter(|_| !has_tool_result(content));
-                    if let Some(parent) = parent {
-                        if let Some(&cut) = forks.get(parent) {
-                            cut_at(&mut msgs, cut);
-                            queued.clear();
-                            forks.retain(|_, c| *c <= cut);
-                        } else {
-                            forks.insert(parent.to_string(), cut_point(&msgs));
-                        }
-                    }
-                    push(&mut msgs, Role::User, Block::Text(t));
-                }
-                for p in content.as_array().into_iter().flatten() {
-                    match p.get("type").and_then(Value::as_str) {
-                        Some("tool_result") => {
-                            let output = strip_tagged(
-                                &result_text(p.get("content").unwrap_or(&Value::Null)),
-                                "system-reminder",
-                            );
-                            push(
-                                &mut msgs,
-                                Role::User,
-                                Block::Result {
-                                    id: s(p, "tool_use_id").unwrap_or_default(),
-                                    output,
-                                    is_error: p.get("is_error").and_then(Value::as_bool)
-                                        == Some(true),
-                                },
-                            );
-                        }
-                        Some("image") => {
-                            push(&mut msgs, Role::User, Block::Text("[image omitted]".into()))
-                        }
-                        _ => {}
-                    }
-                }
-                flush(&mut msgs, &mut queued);
-            }
-            Some("assistant") => {
-                flush(&mut msgs, &mut queued);
-                for p in content.as_array().into_iter().flatten() {
-                    match p.get("type").and_then(Value::as_str) {
-                        Some("text") => push(
-                            &mut msgs,
-                            Role::Assistant,
-                            Block::Text(s(p, "text").unwrap_or_default()),
-                        ),
-                        Some("tool_use") => {
-                            let name = s(p, "name").unwrap_or_default();
-                            let tool =
-                                from_claude_tool(&name, p.get("input").unwrap_or(&Value::Null));
-                            push(
-                                &mut msgs,
-                                Role::Assistant,
-                                Block::Call {
-                                    id: s(p, "id").unwrap_or_default(),
-                                    tool,
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
+        match kind {
+            Some("attachment") => {
+                if let Some(t) = queued_prompt(e) {
+                    self.held.push((self.log.now, self.user_text(t)));
                 }
             }
-            _ => {}
-        }
-    }
-    flush(&mut msgs, &mut queued);
-    if reader == Reader::Human {
-        // The paste tags are for the model; a person sees the text.
-        for m in msgs.iter_mut().filter(|m| m.role == Role::User) {
-            for b in &mut m.blocks {
-                if let Block::Text(t) = b {
-                    *t = Message::from_transcript(t).plain().trim().to_string();
-                }
+            Some("user") => self.user(e, content),
+            _ => {
+                self.log.take(&mut self.held);
+                self.assistant(content);
             }
         }
     }
-    Ok(msgs)
+
+    fn user(&mut self, e: &Value, content: &Value) {
+        if e.get("isCompactSummary").and_then(Value::as_bool) == Some(true) {
+            let text = match self.reader {
+                Reader::Agent => {
+                    // What came before is no longer in its context.
+                    self.log.clear();
+                    self.held.clear();
+                    self.forks.clear();
+                    result_text(content)
+                }
+                Reader::Human => COMPACTED.to_string(),
+            };
+            self.log.push(Role::User, Block::Text(text));
+            return;
+        }
+        if let Some(t) = claude_user_text(e) {
+            let parent = e
+                .get("parentUuid")
+                .and_then(Value::as_str)
+                .filter(|_| !has_tool_result(content));
+            if let Some(parent) = parent {
+                if let Some(&cut) = self.forks.get(parent) {
+                    self.log.cut(cut);
+                    self.held.clear();
+                    self.forks.retain(|_, c| *c <= cut);
+                } else {
+                    let cut = cut_point(&self.log.msgs);
+                    self.forks.insert(parent.to_string(), cut);
+                }
+            }
+            let t = self.user_text(t);
+            self.log.push(Role::User, Block::Text(t));
+        }
+        for p in content.as_array().into_iter().flatten() {
+            match p.get("type").and_then(Value::as_str) {
+                Some("tool_result") => {
+                    let output = strip_tagged(
+                        &result_text(p.get("content").unwrap_or(&Value::Null)),
+                        "system-reminder",
+                    );
+                    self.log.push(
+                        Role::User,
+                        Block::Result {
+                            id: s(p, "tool_use_id").unwrap_or_default(),
+                            output,
+                            is_error: p.get("is_error").and_then(Value::as_bool) == Some(true),
+                        },
+                    );
+                }
+                Some("image") => self
+                    .log
+                    .push(Role::User, Block::Text("[image omitted]".into())),
+                _ => {}
+            }
+        }
+        self.log.take(&mut self.held);
+    }
+
+    fn assistant(&mut self, content: &Value) {
+        for p in content.as_array().into_iter().flatten() {
+            match p.get("type").and_then(Value::as_str) {
+                Some("text") => self.log.push(
+                    Role::Assistant,
+                    Block::Text(s(p, "text").unwrap_or_default()),
+                ),
+                Some("tool_use") => {
+                    let name = s(p, "name").unwrap_or_default();
+                    let tool = from_claude_tool(&name, p.get("input").unwrap_or(&Value::Null));
+                    self.log.push(
+                        Role::Assistant,
+                        Block::Call {
+                            id: s(p, "id").unwrap_or_default(),
+                            tool,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A position in a message list: how many messages, and how many blocks
@@ -813,13 +919,24 @@ fn cut_at(msgs: &mut Vec<Msg>, (n, blocks): Cut) {
 /// it is sent and closes it with a `remove` (taken in, or taken back for
 /// editing), a `dequeue` (delivered as the next turn) or `popAll`.
 pub fn claude_pending(path: &Path) -> Vec<String> {
-    let Ok(lines) = read_lines(path) else {
-        return Vec::new();
-    };
-    let mut open: Vec<Option<String>> = Vec::new();
-    for e in &lines {
+    let mut queue = ClaudeQueue::default();
+    for e in read_lines(path).unwrap_or_default() {
+        queue.line(&e);
+    }
+    queue.pending()
+}
+
+/// `claude_pending`, line by line.
+#[derive(Default)]
+pub struct ClaudeQueue {
+    /// Empty for what the user did not type (task notifications).
+    open: Vec<String>,
+}
+
+impl ClaudeQueue {
+    pub fn line(&mut self, e: &Value) {
         if e.get("type").and_then(Value::as_str) != Some("queue-operation") {
-            continue;
+            return;
         }
         let content = e
             .get("content")
@@ -827,34 +944,28 @@ pub fn claude_pending(path: &Path) -> Vec<String> {
             .map(str::trim)
             .unwrap_or("");
         match e.get("operation").and_then(Value::as_str) {
-            Some("enqueue") => open.push(enqueued_prompt(e).or(Some(String::new()))),
+            Some("enqueue") => self.open.push(enqueued_prompt(e).unwrap_or_default()),
             Some("remove") => {
-                let hit = open.iter().position(|o| o.as_deref() == Some(content));
-                match hit {
-                    Some(p) => {
-                        open.remove(p);
-                    }
-                    // Non-user entries (task notifications) were stored empty.
-                    None => {
-                        if let Some(p) = open.iter().position(|o| o.as_deref() == Some("")) {
-                            open.remove(p);
-                        }
-                    }
+                let find = |text: &str| self.open.iter().position(|o| o == text);
+                if let Some(p) = find(content).or_else(|| find("")) {
+                    self.open.remove(p);
                 }
             }
-            Some("dequeue") => {
-                if !open.is_empty() {
-                    open.remove(0);
-                }
+            Some("dequeue") if !self.open.is_empty() => {
+                self.open.remove(0);
             }
-            Some("popAll") => open.clear(),
+            Some("popAll") => self.open.clear(),
             _ => {}
         }
     }
-    open.into_iter()
-        .flatten()
-        .filter(|t| !t.is_empty())
-        .collect()
+
+    pub fn pending(&self) -> Vec<String> {
+        self.open
+            .iter()
+            .filter(|t| !t.is_empty())
+            .cloned()
+            .collect()
+    }
 }
 
 /// The `operation` of the newest queue-operation entry in a Claude Code
@@ -904,71 +1015,47 @@ fn queued_prompt(e: &Value) -> Option<String> {
 }
 
 pub fn read_codex(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
-    let lines = read_lines(path)?;
-    let mut msgs = Vec::new();
-    let item = |msgs: &mut Vec<Msg>, p: &Value| {
-        let wrapper = json!({"type": "response_item", "payload": p});
-        match p.get("type").and_then(Value::as_str) {
-            Some("message") => match p.get("role").and_then(Value::as_str) {
-                Some("user") => {
-                    if let Some(t) = codex_user_text(&wrapper) {
-                        push(msgs, Role::User, Block::Text(t));
-                    }
-                }
-                Some("assistant") => {
-                    push(msgs, Role::Assistant, Block::Text(codex_content_text(p)))
-                }
-                _ => {}
+    let mut codex = CodexLog::new(false, None);
+    for e in read_lines(path)?.iter().skip(from) {
+        codex.line(e, 0);
+    }
+    Ok(codex.log.msgs)
+}
+
+/// Reads a Codex transcript.
+pub struct CodexLog {
+    pub log: Log,
+    /// Keep what came before a compaction, with `COMPACTED` where it was.
+    whole: bool,
+}
+
+impl CodexLog {
+    pub fn new(whole: bool, max: Option<usize>) -> Self {
+        Self {
+            log: Log {
+                max,
+                ..Log::default()
             },
-            Some("function_call") => {
-                let raw = s(p, "arguments").unwrap_or_default();
-                let tool = from_codex_call(&s(p, "name").unwrap_or_default(), &raw);
-                push(
-                    msgs,
-                    Role::Assistant,
-                    Block::Call {
-                        id: s(p, "call_id").unwrap_or_default(),
-                        tool,
-                    },
-                );
-            }
-            Some("custom_tool_call") => {
-                let raw = s(p, "input").unwrap_or_default();
-                let tool = from_codex_call(&s(p, "name").unwrap_or_default(), &raw);
-                push(
-                    msgs,
-                    Role::Assistant,
-                    Block::Call {
-                        id: s(p, "call_id").unwrap_or_default(),
-                        tool,
-                    },
-                );
-            }
-            Some("function_call_output" | "custom_tool_call_output") => {
-                let out = result_text(p.get("output").unwrap_or(&Value::Null));
-                push(
-                    msgs,
-                    Role::User,
-                    Block::Result {
-                        id: s(p, "call_id").unwrap_or_default(),
-                        output: out,
-                        is_error: false,
-                    },
-                );
-            }
-            _ => {}
+            whole,
         }
-    };
-    for e in lines.iter().skip(from) {
+    }
+
+    /// Take in the next line, `line` being its mark.
+    pub fn line(&mut self, e: &Value, line: u64) {
+        self.log.at_line(e, line);
         match e.get("type").and_then(Value::as_str) {
             Some("response_item") => {
                 if let Some(p) = e.get("payload") {
-                    item(&mut msgs, p);
+                    self.item(p);
                 }
             }
+            Some("compacted") if self.whole => {
+                self.log
+                    .push(Role::User, Block::Text(COMPACTED.to_string()));
+            }
             Some("compacted") => {
-                msgs.clear();
-                push(&mut msgs, Role::User, Block::Text(
+                self.log.clear();
+                self.log.push(Role::User, Block::Text(
                     "[Earlier conversation was compacted by Codex; its summary is not readable outside Codex.]".into(),
                 ));
                 for p in e
@@ -977,30 +1064,73 @@ pub fn read_codex(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
                     .into_iter()
                     .flatten()
                 {
-                    item(&mut msgs, p);
+                    self.item(p);
                 }
             }
             _ => {}
         }
     }
-    Ok(msgs)
+
+    fn item(&mut self, p: &Value) {
+        let wrapper = json!({"type": "response_item", "payload": p});
+        let id = s(p, "call_id").unwrap_or_default();
+        match p.get("type").and_then(Value::as_str) {
+            Some("message") => match p.get("role").and_then(Value::as_str) {
+                Some("user") => {
+                    if let Some(t) = codex_user_text(&wrapper) {
+                        self.log.push(Role::User, Block::Text(t));
+                    }
+                }
+                Some("assistant") => self
+                    .log
+                    .push(Role::Assistant, Block::Text(codex_content_text(p))),
+                _ => {}
+            },
+            Some(kind @ ("function_call" | "custom_tool_call")) => {
+                let raw = match kind {
+                    "function_call" => "arguments",
+                    _ => "input",
+                };
+                let tool = from_codex_call(
+                    &s(p, "name").unwrap_or_default(),
+                    &s(p, raw).unwrap_or_default(),
+                );
+                self.log.push(Role::Assistant, Block::Call { id, tool });
+            }
+            Some("function_call_output" | "custom_tool_call_output") => {
+                let output = result_text(p.get("output").unwrap_or(&Value::Null));
+                self.log.push(
+                    Role::User,
+                    Block::Result {
+                        id,
+                        output,
+                        is_error: false,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 /// The active branch of a pi session (pi sessions are trees: /tree can
-/// branch), as its message entries in order.
-fn pi_path(lines: &[Value]) -> Vec<&Value> {
-    let by_id: HashMap<&str, &Value> = lines
+/// branch): the indexes of its entries in `lines`, in order.
+fn pi_branch(lines: &[Value]) -> Vec<usize> {
+    let is_entry = |e: &Value| e.get("type").and_then(Value::as_str) != Some("session");
+    let by_id: HashMap<&str, usize> = lines
         .iter()
-        .filter_map(|e| Some((e.get("id")?.as_str()?, e)))
-        .filter(|(_, e)| e.get("type").and_then(Value::as_str) != Some("session"))
+        .enumerate()
+        .filter(|(_, e)| is_entry(e))
+        .filter_map(|(i, e)| Some((e.get("id")?.as_str()?, i)))
         .collect();
-    let Some(mut cur) = lines.iter().rev().find(|e| {
-        e.get("type").and_then(Value::as_str) != Some("session") && e.get("id").is_some()
-    }) else {
+    let Some(mut cur) = lines
+        .iter()
+        .rposition(|e| is_entry(e) && e.get("id").is_some())
+    else {
         return Vec::new();
     };
     let mut path = vec![cur];
-    while let Some(p) = cur
+    while let Some(&p) = lines[cur]
         .get("parentId")
         .and_then(Value::as_str)
         .and_then(|p| by_id.get(p))
@@ -1009,8 +1139,19 @@ fn pi_path(lines: &[Value]) -> Vec<&Value> {
         path.push(cur);
     }
     path.reverse();
-    path.into_iter()
-        .filter(|e| e.get("type").and_then(Value::as_str) == Some("message"))
+    path
+}
+
+fn is_pi_message(e: &Value) -> bool {
+    e.get("type").and_then(Value::as_str) == Some("message")
+}
+
+/// The message entries of `pi_branch`.
+fn pi_path(lines: &[Value]) -> Vec<&Value> {
+    pi_branch(lines)
+        .into_iter()
+        .map(|i| &lines[i])
+        .filter(|e| is_pi_message(e))
         .collect()
 }
 
@@ -1021,25 +1162,79 @@ pub fn pi_entry_count(path: &Path) -> usize {
 /// pi session file, skipping the first `from` messages of the active branch.
 pub fn read_pi(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
     let lines = read_lines(path)?;
-    let mut msgs = Vec::new();
-    for e in pi_path(&lines).into_iter().skip(from) {
+    let mut pi = PiLog::new(from, false, None);
+    pi.branch(&lines, |_| 0);
+    Ok(pi.log.msgs)
+}
+
+/// Reads a pi session.
+pub struct PiLog {
+    pub log: Log,
+    /// Messages still to skip.
+    skip: usize,
+    /// Show compactions, as `COMPACTED`.
+    whole: bool,
+    /// The entry the next one must follow.
+    leaf: Option<String>,
+}
+
+impl PiLog {
+    pub fn new(from: usize, whole: bool, max: Option<usize>) -> Self {
+        Self {
+            log: Log {
+                max,
+                ..Log::default()
+            },
+            skip: from,
+            whole,
+            leaf: None,
+        }
+    }
+
+    /// Take in the active branch of a whole file; `mark` gives a line's mark.
+    pub fn branch(&mut self, lines: &[Value], mark: impl Fn(usize) -> u64) {
+        for i in pi_branch(lines) {
+            self.entry(&lines[i], mark(i));
+        }
+    }
+
+    /// Take in the next line. False when it starts another branch: then the
+    /// file must be read again with a new `PiLog::branch`.
+    pub fn line(&mut self, e: &Value, line: u64) -> bool {
+        let is_session = e.get("type").and_then(Value::as_str) == Some("session");
+        if is_session || e.get("id").is_none() {
+            return true;
+        }
+        if s(e, "parentId") != self.leaf {
+            return false;
+        }
+        self.entry(e, line);
+        true
+    }
+
+    fn entry(&mut self, e: &Value, line: u64) {
+        self.leaf = s(e, "id");
+        self.log.at_line(e, line);
+        if !is_pi_message(e) {
+            let compacted = e.get("type").and_then(Value::as_str) == Some("compaction");
+            if compacted && self.whole && self.skip == 0 {
+                self.log
+                    .push(Role::User, Block::Text(COMPACTED.to_string()));
+            }
+            return;
+        }
+        if self.skip > 0 {
+            self.skip -= 1;
+            return;
+        }
         let m = &e["message"];
+        let content = m.get("content").unwrap_or(&Value::Null);
         match m.get("role").and_then(Value::as_str) {
-            Some("user") => push(
-                &mut msgs,
-                Role::User,
-                Block::Text(result_text(m.get("content").unwrap_or(&Value::Null))),
-            ),
+            Some("user") => self.log.push(Role::User, Block::Text(result_text(content))),
             Some("assistant") => {
-                for b in m
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
+                for b in content.as_array().into_iter().flatten() {
                     match b.get("type").and_then(Value::as_str) {
-                        Some("text") => push(
-                            &mut msgs,
+                        Some("text") => self.log.push(
                             Role::Assistant,
                             Block::Text(s(b, "text").unwrap_or_default()),
                         ),
@@ -1048,8 +1243,7 @@ pub fn read_pi(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
                                 &s(b, "name").unwrap_or_default(),
                                 b.get("arguments").unwrap_or(&Value::Null),
                             );
-                            push(
-                                &mut msgs,
+                            self.log.push(
                                 Role::Assistant,
                                 Block::Call {
                                     id: s(b, "id").unwrap_or_default(),
@@ -1061,19 +1255,17 @@ pub fn read_pi(path: &Path, from: usize) -> std::io::Result<Vec<Msg>> {
                     }
                 }
             }
-            Some("toolResult") => push(
-                &mut msgs,
+            Some("toolResult") => self.log.push(
                 Role::User,
                 Block::Result {
                     id: s(m, "toolCallId").unwrap_or_default(),
-                    output: result_text(m.get("content").unwrap_or(&Value::Null)),
+                    output: result_text(content),
                     is_error: m.get("isError").and_then(Value::as_bool) == Some(true),
                 },
             ),
             _ => {}
         }
     }
-    Ok(msgs)
 }
 
 /// The latest assistant text in a transcript, reading only its tail, for

@@ -325,34 +325,78 @@ pub fn carry_changes(src: &Path, dst: &Path) -> Result<usize, String> {
     Ok(n)
 }
 
-/// Uncommitted changes, or commits not on `base_ref`. Used to warn before
-/// deleting a session. Returns a short description, or None when clean.
-pub fn pending_changes(worktree: &Path, base_ref: &str) -> Option<String> {
-    if !worktree.exists() {
-        return None;
-    }
+/// What is lost when the worktree is removed and `branch` deleted, in a few
+/// words; None when nothing is. Lost are uncommitted files, and commits of
+/// the worktree's HEAD (it may be on another branch, or on none) or of
+/// `branch` that no remote, tag or other branch has. `going`: the branches
+/// deleted at the same time, which save nothing. A check git cannot make
+/// counts as lost work.
+pub fn lost_with(
+    repo_root: &Path,
+    worktree: &Path,
+    branch: &str,
+    going: &[&str],
+) -> Option<String> {
+    let unchecked = |what: &str, e: String| format!("could not check {what} ({e})");
     let mut parts = Vec::new();
-    if let Some(s) = git(worktree, &["status", "--porcelain"]) {
-        let n = s.lines().count();
-        if n > 0 {
-            parts.push(format!("{n} uncommitted file(s)"));
+    let mut tips = Vec::new();
+    if worktree.exists() {
+        // Also when the user's git config hides untracked files.
+        match run(
+            worktree,
+            &["status", "--porcelain", "--untracked-files=normal"],
+        ) {
+            Ok(s) if s.is_empty() => {}
+            Ok(s) => parts.push(format!("{} uncommitted file(s)", s.lines().count())),
+            Err(e) => parts.push(unchecked("for uncommitted files", e)),
+        }
+        match run(worktree, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            Ok(tip) => tips.push(tip.trim().to_string()),
+            Err(e) => parts.push(unchecked("the worktree's commits", e)),
         }
     }
-    if let Some(s) = git(
-        worktree,
-        &["rev-list", "--count", &format!("{base_ref}..HEAD")],
-    ) {
-        if let Ok(n) = s.parse::<u32>() {
-            if n > 0 {
-                parts.push(format!("{n} commit(s) not on {base_ref}"));
-            }
-        }
+    match branch_tip(repo_root, branch) {
+        Ok(tip) => tips.extend(tip),
+        Err(e) => parts.push(unchecked("the branch", e)),
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(", "))
+    let mut leaving = vec![branch];
+    leaving.extend(going);
+    match commits_only_on(repo_root, &tips, &leaving) {
+        Ok(0) => {}
+        Ok(n) => parts.push(format!("{n} commit(s) on no other branch")),
+        Err(e) => parts.push(unchecked("for unmerged commits", e)),
     }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// The commit `branch` is at; None when there is no such branch.
+fn branch_tip(repo_root: &Path, branch: &str) -> Result<Option<String>, String> {
+    // Unlike rev-parse, this succeeds for a branch that is not there.
+    let refname = format!("refs/heads/{branch}");
+    let out = run(
+        repo_root,
+        &["for-each-ref", "--format=%(objectname)", &refname],
+    )?;
+    Ok(out.lines().next().map(str::to_string))
+}
+
+/// How many commits of `tips` nothing else has once the branches `leaving`
+/// are gone: no other branch, remote or tag, nor the main checkout.
+fn commits_only_on(repo_root: &Path, tips: &[String], leaving: &[&str]) -> Result<u64, String> {
+    if tips.is_empty() {
+        return Ok(0);
+    }
+    let excludes: Vec<String> = leaving.iter().map(|b| format!("--exclude={b}")).collect();
+    let mut args = vec!["rev-list", "--count"];
+    args.extend(tips.iter().map(String::as_str));
+    args.push("--not");
+    args.extend(excludes.iter().map(String::as_str));
+    // The excludes are for --branches only.
+    args.extend(["--branches", "--remotes", "--tags", "HEAD"]);
+    let out = run(repo_root, &args)?;
+    out.trim()
+        .parse()
+        .map_err(|_| format!("git rev-list printed {out:?}"))
 }
 
 /// Remove a worktree and delete its branch.
@@ -643,17 +687,15 @@ mod tests {
     }
 
     #[test]
-    fn pending_changes_and_remove() {
+    fn lost_work_and_remove() {
         let tmp = tempfile::tempdir().unwrap();
         let clone = clone_fixture(tmp.path());
         let repo = detect(&clone).unwrap();
         let wt = create_worktree(&repo, "w").unwrap();
-        assert_eq!(pending_changes(&wt.path, &repo.base_ref), None);
+        let lost = || lost_with(&repo.root, &wt.path, &wt.branch, &[]);
+        assert_eq!(lost(), None);
         std::fs::write(wt.path.join("new"), "x").unwrap();
-        assert_eq!(
-            pending_changes(&wt.path, &repo.base_ref).as_deref(),
-            Some("1 uncommitted file(s)")
-        );
+        assert_eq!(lost().as_deref(), Some("1 uncommitted file(s)"));
         remove_worktree(&repo.root, &wt.path, &wt.branch).unwrap();
         assert!(!wt.path.exists());
         assert!(git(
