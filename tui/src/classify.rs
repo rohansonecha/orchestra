@@ -30,11 +30,7 @@ const REPLY_OPENERS: &[&str] = &[
     "i've",
     "i'd",
     "sorry",
-    "sure",
     "unfortunately",
-    "okay",
-    "ok",
-    "yes",
     "certainly",
     "here is",
     "here are",
@@ -47,7 +43,17 @@ const REPLY_OPENERS: &[&str] = &[
     "you can",
     "you need",
     "to answer",
+    "unable to",
+    "let me",
+    "we can't",
+    "we cannot",
+    "of course",
+    "my apologies",
+    "as an ai",
 ];
+/// Words that make a reply only when they stand alone or punctuation
+/// follows: "OK button does nothing" is a title, "OK, done" is not.
+const REPLY_WORDS: &[&str] = &["ok", "okay", "yes", "no", "sure", "hello", "done"];
 /// `post`'s error without a key: the normal case on hosts using Haiku only.
 const NO_SUBQ_KEY: &str = "SUBQ_API_KEY not set";
 
@@ -675,10 +681,13 @@ fn clean_title(raw: &str) -> Option<String> {
 /// Whether `title` starts like an answer ("I can't …", "Sure, …").
 fn reads_like_reply(title: &str) -> bool {
     let t = title.to_lowercase().replace('’', "'");
-    REPLY_OPENERS.iter().any(|o| {
-        t.strip_prefix(o)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', ',', '.', '!', ':']))
-    })
+    let starts = |words: &[&str], next: &[char]| {
+        words.iter().any(|w| {
+            t.strip_prefix(w)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(next))
+        })
+    };
+    starts(REPLY_OPENERS, &[' ', ',', '.', '!', ':']) || starts(REPLY_WORDS, &[',', '.', '!', ':'])
 }
 
 #[cfg(test)]
@@ -1101,6 +1110,16 @@ mod tests {
             "Sorry, no file access",
             "Here is the title",
             "calc.py is a small script that adds two numbers",
+            "Unable to access the file",
+            "No, it does not",
+            "Let me check the repo",
+            "We can't do that",
+            "Of course",
+            "My apologies",
+            "Hello! How can I help",
+            "As an AI, no access",
+            "DONE",
+            "Yes",
             &long_word,
         ] {
             assert_eq!(clean_title(t), None, "{t}");
@@ -1116,6 +1135,12 @@ mod tests {
             "Surface CI failures",
             "What calc.py does",
             "Fix Auth Race",
+            "OK button does nothing",
+            "Yes button misaligned",
+            "No sound on iPhone",
+            "Hello world page",
+            "Done column hides cards",
+            "Can't log in on Safari",
         ] {
             assert_eq!(clean_title(t).as_deref(), Some(t));
         }
