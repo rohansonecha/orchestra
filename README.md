@@ -288,7 +288,7 @@ Sessions are listed by a readable name: the title Claude Code or Codex gave an a
 
 `orchestra serve 127.0.0.1:8420` serves it; `tailscale serve --bg --https=8443 http://127.0.0.1:8420` puts it on your tailnet with HTTPS. Open the address `orchestra web` prints. On an iPhone: Safari, Share, **Add to Home Screen**.
 
-- **Who gets in:** the Tailscale account this machine belongs to, without a password. Anyone else, and any other way in, needs the token from `orchestra web token` (`--new` replaces it and signs everybody out). `web_users` in `~/.orchestra/config.json` names other Tailscale accounts instead.
+- **Who gets in:** the Tailscale account this machine belongs to, without a password. Anyone else, and any other way in, needs the token from `orchestra web token` (`--new` replaces it and ends every sign-in made with the old one; Tailscale accounts stay in, so remove a lost phone from your tailnet as well). `web_users` in `~/.orchestra/config.json` names other Tailscale accounts instead.
 - **Sidebar:** **Needs you** lists approvals and questions; below it every project with its orchestrator, tasks and workers. Ctrl+B or the button folds it; on the phone it is a drawer. Ctrl+K searches.
 - **Chat:** replies appear as they are written. Questions, permission prompts and approvals are answered with buttons. Each chat keeps its own draft. The terminal button shows the agent's real screen and takes keys.
 - **Models:** the button at the top of a chat switches that chat and keeps the conversation. **Settings** has the default and one model per phase.
