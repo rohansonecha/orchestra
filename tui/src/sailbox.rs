@@ -573,7 +573,7 @@ fn quoted(s: &str) -> String {
 }
 
 /// Percent-encode a query value or path segment.
-fn encode(s: &str) -> String {
+pub(crate) fn encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {

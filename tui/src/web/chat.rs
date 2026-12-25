@@ -18,8 +18,10 @@ use crate::history::{Block, Log, Mark, Role, Tool, COMPACTED};
 use crate::kanban_view::{current_activity, format_answers};
 use crate::message::Message;
 use crate::paths;
+use crate::sailbox::encode;
 use crate::serve;
 use crate::session::{self, Backend, Session, SessionState};
+use crate::uploads;
 
 /// Items sent when the page does not say how many.
 pub const LIMIT: usize = 150;
@@ -306,6 +308,8 @@ struct Thread {
     activity: Option<String>,
     /// The agent's last texts, newest first.
     replies: Vec<String>,
+    /// The ids of all images in the user's messages.
+    images: Vec<String>,
     /// The user's last message.
     asked: Option<String>,
     /// The agent's text is the last thing in it.
@@ -335,20 +339,23 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
         .map(|(i, d)| {
             // A call without an output runs only while nothing came after.
             let over = stopped || earlier + i < asked_at;
-            item(d, &results, over, &sess.worktree_path)
+            item(d, &results, over, sess)
         })
         .collect();
+    let mut images = Vec::new();
     let first = Message::decode(&sess.prompt).plain();
     if items.is_empty() && !first.trim().is_empty() {
-        items.push(written(
-            "prompt",
-            json!({"type": "user", "text": first.trim(), "at": null}),
-        ));
+        items.push(said_by_user("prompt", first.trim(), None, sess));
+        images = uploads::ids(&first);
     }
     let asked = drafts.iter().rev().find_map(|d| match d {
         Draft::User(_, _, t) => Some(t.to_string()),
         _ => None,
     });
+    images.extend(drafts.iter().flat_map(|d| match d {
+        Draft::User(_, _, t) => uploads::ids(t),
+        _ => Vec::new(),
+    }));
     let replies = drafts.iter().rev().filter_map(|d| match d {
         Draft::Reply(_, _, t) => Some(t.to_string()),
         _ => None,
@@ -359,6 +366,7 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
         activity: logs.last().and_then(|(l, _)| current_activity(&l.msgs)),
         replies: replies.take(LAST_REPLIES).collect(),
         asked,
+        images,
         ends_with_reply: matches!(drafts.last(), Some(Draft::Reply(..))),
     }
 }
@@ -437,9 +445,9 @@ fn question(tool: &Tool) -> Option<&Value> {
     }
 }
 
-fn item(draft: &Draft, results: &Results, over: bool, cwd: &str) -> Item {
+fn item(draft: &Draft, results: &Results, over: bool, sess: &Session) -> Item {
     match draft {
-        Draft::User(id, m, t) => written(id, json!({"type": "user", "text": t, "at": m.at})),
+        Draft::User(id, m, t) => said_by_user(id, t, m.at, sess),
         Draft::Reply(id, m, t) => written(id, json!({"type": "assistant", "text": t, "at": m.at})),
         Draft::Note(id, t) => written(id, json!({"type": "note", "text": t})),
         Draft::Question(id, call, args) => {
@@ -454,7 +462,7 @@ fn item(draft: &Draft, results: &Results, over: bool, cwd: &str) -> Item {
             let calls: Vec<Value> = calls
                 .iter()
                 .map(|(id, call, tool)| {
-                    let shown = tools::show(tool, cwd);
+                    let shown = tools::show(tool, &sess.worktree_path);
                     let result = results.get(call);
                     let output = result.map(|(out, _)| plain_output(out));
                     json!({
@@ -472,6 +480,19 @@ fn item(draft: &Draft, results: &Results, over: bool, cwd: &str) -> Item {
             written(&format!("t{id}"), json!({"type": "tools", "calls": calls}))
         }
     }
+}
+
+/// With the addresses of the images it carries (`image`).
+fn said_by_user(id: &str, text: &str, at: Option<u64>, sess: &Session) -> Item {
+    let mut fields = json!({"type": "user", "text": text, "at": at});
+    let images: Vec<String> = uploads::ids(text)
+        .iter()
+        .map(|i| format!("/api/v2/chats/{}/images/{i}", encode(&sess.id)))
+        .collect();
+    if !images.is_empty() {
+        fields["images"] = json!(images);
+    }
+    written(id, fields)
 }
 
 fn written(id: &str, fields: Value) -> Item {
@@ -643,6 +664,32 @@ fn is_key(k: &str) -> bool {
     NAMED.contains(&k)
         || one(k, u8::is_ascii_alphanumeric)
         || k.strip_prefix("C-").is_some_and(ctrl)
+}
+
+/// `GET chats/<id>/images/<image>`: an image one of the chat's messages
+/// carries. All chats' images are in one folder, so the message is what makes
+/// it this chat's.
+pub fn image(id: &str, image: &str) -> Resp {
+    let gone = || Resp::err(404, "This image is gone.");
+    // Reads the chat, if nobody did just now.
+    if body(id, LIMIT).is_none() {
+        return no_chat();
+    }
+    let kept = kept(id);
+    let is_carried = lock(&kept)
+        .thread
+        .as_ref()
+        .is_some_and(|(_, t)| t.images.iter().any(|i| i == image));
+    if !is_carried {
+        return gone();
+    }
+    // The name is made for one image and never used again.
+    match uploads::read(&paths::uploads_dir(), image) {
+        Some(jpeg) => Resp::new(200, "image/jpeg", jpeg)
+            .with("Cache-Control", "private, max-age=604800, immutable")
+            .with("Content-Security-Policy", "default-src 'none'"),
+        None => gone(),
+    }
 }
 
 /// `POST chats/<id>/interrupt`: Esc, which stops the turn. pi and Codex then

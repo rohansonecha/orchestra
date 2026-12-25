@@ -197,6 +197,21 @@ E
 )" "['chat', 'chat_delta', 'state'] 1
 All passed. ok"
 
+echo "--- images ---"
+printf '\xff\xd8\xff\xe0image' > "$HOME/i.jpg"
+upload() { api -H "X-Orchestra-Page: 1" --data-binary "@$HOME/i.jpg" "$URL/api/uploads" | python3 -c "import json, sys; print(json.load(sys.stdin)['id'])"; }
+SENT="$(upload)"; OTHER="$(upload)"; LINK="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+ln -s "$HOME/i.jpg" "$S/uploads/$LINK.jpg"
+row user "\"look\\n[Attached image: $S/uploads/$SENT.jpg]\\n[Attached image: $S/uploads/$LINK.jpg]\""
+IMAGES="/api/v2/chats/$ID/images"
+soon "a message names its images" "c['items'][-1].get('images')" "['$IMAGES/$SENT', '$IMAGES/$LINK']"
+HEAD="$(api -D - -o "$HOME/got.jpg" "$URL$IMAGES/$SENT" | tr -d '\r')"
+check "the image" "$(head -1 <<<"$HEAD") $(cmp "$HOME/i.jpg" "$HOME/got.jpg" && echo same)" "HTTP/1.1 200 OK same"
+check "is private and nothing but an image" "$(grep -ciE '^(content-type: image/jpeg|x-content-type-options: nosniff|cache-control: private, .*)$' <<<"$HEAD")" 3
+check "not without a login" "$(code "$URL$IMAGES/$SENT")" 401
+AUTH="Authorization: Bearer $TOKEN"
+check "not one that no message here carries, a link, or a path" "$(for i in "$OTHER" "$LINK" "..%2f..%2fweb-token" "$SENT.jpg" "x"; do code -H "$AUTH" "$URL$IMAGES/$i"; echo; done | xargs)" "404 404 404 404 404"
+
 echo "--- pi: stop with a message queued ---"
 mkdir -p "$S/sessions/fakepi" "$HOME/pi"
 cat > "$S/sessions/fakepi/state.json" <<E
@@ -228,7 +243,7 @@ tmux kill-session -t =fakepi
 
 echo "--- stopped ---"
 tmux kill-session -t =fake
-soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 6)"
+soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 7)"
 check "no keys" "$(code -H "Authorization: Bearer $TOKEN" -d '{"keys":["1"]}' "$KEYS") $(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID/screen")" "409 409"
 # A stream that always has something to send ends too, within about 15 s.
 timeout 30 curl -sN -H "Authorization: Bearer $TOKEN" "$URL/api/v2/events?chat=$ID&delta=1" > "$HOME/busy" &

@@ -96,6 +96,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
 | `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","BTab","Space","BSpace","C-c", …]}` or `{text}` | `{ok}` for questions and the terminal |
 | `GET /chats/<id>/screen` | | `{text: "<pane with ANSI colours>", cols, rows, cursor: [x,y]|null, status}` |
+| `GET /chats/<id>/images/<image>` | | the JPEG; 404 when no message of this chat carries it, or it was deleted (after 30 days) |
 | `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
 | `POST /chats/<id>/rename` | `{title}` | `{ok}` |
 | `POST /chats/<id>/stop`, `/resume` | | `{ok}` |
@@ -108,7 +109,8 @@ items of the chat, so what comes before your first one is `total` minus yours.
   "task": { …its state.tasks entry… } | null,
   "earlier": 0,                      // items left out before the first
   "items": [
-    {"id": "<stable>", "type": "user", "text", "at": 0|null},
+    {"id": "<stable>", "type": "user", "text", "at": 0|null,
+        "images": ["/api/v2/chats/<id>/images/<image>"]},  // only when it carries some; `text` keeps their lines
     {"id", "type": "assistant", "text", "at"},             // markdown
     {"id", "type": "tools", "calls": [{"id", "tool": "shell|read|write|edit|other",
         "title": "cargo test", "input": "<text>", "output": "<text>"|null,   // null: still running

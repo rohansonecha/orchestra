@@ -13,12 +13,14 @@ pub const MAX_PER_MESSAGE: usize = 10;
 /// An agent resumed days later may read an image again.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 3600);
 
+const JPEG_START: [u8; 3] = [0xFF, 0xD8, 0xFF];
+
 const LINE_START: &str = "[Attached image: ";
 const LINE_DIR: &str = "/.orchestra/uploads/";
 
 /// Store a JPEG in `dir` and return its id.
 pub fn save(dir: &Path, jpeg: &[u8]) -> Result<String, String> {
-    if !jpeg.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    if !jpeg.starts_with(&JPEG_START) {
         return Err("only JPEG images are accepted".into());
     }
     let id = uuid::Uuid::new_v4().to_string();
@@ -35,6 +37,31 @@ pub fn file(dir: &Path, id: &str) -> Option<PathBuf> {
         return None;
     }
     Some(dir.join(format!("{id}.jpg"))).filter(|p| p.is_file())
+}
+
+/// Image `id` in `dir`: a JPEG as `save` writes it, never what a link points
+/// to.
+pub fn read(dir: &Path, id: &str) -> Option<Vec<u8>> {
+    let path = file(dir, id)?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+        return None;
+    }
+    std::fs::read(path)
+        .ok()
+        .filter(|b| b.starts_with(&JPEG_START))
+}
+
+/// The ids of the images that the lines of `attach` in `text` name.
+pub fn ids(text: &str) -> Vec<String> {
+    text.split(LINE_START)
+        .skip(1)
+        .filter_map(|rest| {
+            let (_, name) = rest.split_once(']')?.0.rsplit_once(LINE_DIR)?;
+            let id = name.strip_suffix(".jpg")?;
+            (uuid::Uuid::parse_str(id).ok()?.to_string() == id).then(|| id.to_string())
+        })
+        .collect()
 }
 
 /// Delete the images in `dir` last written more than `KEEP` before `now`.
@@ -97,6 +124,27 @@ pub fn without_images(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_stored_images_are_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(".orchestra/uploads");
+        let id = save(&dir, &[0xFF, 0xD8, 0xFF, 1]).unwrap();
+        assert_eq!(read(&dir, &id), Some(vec![0xFF, 0xD8, 0xFF, 1]));
+        let text = attach(&Message::typed("look"), &[file(&dir, &id).unwrap()]).plain();
+        assert_eq!(ids(&text), [id.clone()]);
+        assert!(ids("[Attached image: /x/.orchestra/uploads/../../etc/passwd]").is_empty());
+        assert!(ids(&format!("[Attached image: /elsewhere/{id}.jpg]")).is_empty());
+
+        let secret = tmp.path().join("secret.jpg");
+        std::fs::write(&secret, [0xFF, 0xD8, 0xFF, 9]).unwrap();
+        let other = uuid::Uuid::new_v4().to_string();
+        std::os::unix::fs::symlink(&secret, dir.join(format!("{other}.jpg"))).unwrap();
+        assert_eq!(read(&dir, &other), None);
+        std::fs::write(dir.join(format!("{id}.jpg")), "<html>").unwrap();
+        assert_eq!(read(&dir, &id), None);
+        assert_eq!(read(&dir, "../../secret"), None);
+    }
 
     const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0x00];
 

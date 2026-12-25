@@ -176,6 +176,7 @@ pub fn route(req: &Req, rest: &str) -> Resp {
         ("GET", ["state"]) => state::get(),
         ("GET", ["chats", id]) => chat::get(req, id),
         ("GET", ["chats", id, "screen"]) => chat::screen(id),
+        ("GET", ["chats", id, "images", image]) => chat::image(id, image),
         ("POST", ["chats", id, "keys"]) => chat::keys(req, id),
         ("POST", ["chats", id, "interrupt"]) => chat::interrupt(id),
         _ => actions::route(req, &parts),

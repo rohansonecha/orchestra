@@ -209,7 +209,7 @@ fill('o-t-gui', [
   say('user', `this log looks wrong, can you check\n${LONG}`, 60),
   tools(), say('assistant', 'The retries come from the same worker. It has no backoff, so it asks again at once.', 58),
   note('Conversation compacted'),
-  say('user', '[Attached image: /root/.orchestra/uploads/0a1b2c.jpg]\nmake the sidebar look like this', 12),
+  Object.assign(say('user', '[Attached image: /root/.orchestra/uploads/0a1b2c.jpg]\nmake the sidebar look like this', 12), { images: ['/icons/icon-512.png'] }),
   say('assistant', 'Working on it now.', 11), tools(),
 ], { activity: 'cargo test · 4 steps', queued: ['and keep the old page at /classic'], long: true });
 fill('o-t-login', [

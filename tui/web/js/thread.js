@@ -2,7 +2,7 @@
 // changed: store.js keeps unchanged items the same object.
 import { html, useEffect, useState } from '../vendor/preact-htm.js';
 import { Markdown, docLink } from './md.js';
-import { Icon, IconButton, Spinner, copyText, cx, memo, toast } from './ui.js';
+import { Icon, IconButton, Modal, Spinner, copyText, cx, memo, toast } from './ui.js';
 import { outbox as outboxAct, path, post } from './api.js';
 import { navigate } from './store.js';
 import { run } from './actions.js';
@@ -31,14 +31,25 @@ export function folded(text) {
   return head.length <= FOLD_CHARS ? head : head.slice(0, FOLD_CHARS).replace(/\s+\S*$/, '');
 }
 
-export function UserText({ text }) {
+/** An image of a message, small; large on click. A tag when it is not there
+ *  (not sent yet, or deleted). */
+function Sent({ src }) {
+  const [open, setOpen] = useState(false);
+  const [gone, setGone] = useState(false);
+  if (!src || gone) return html`<span><${Icon} name="image" size=${15} />Image</span>`;
+  return html`<button type="button" class="user-image" aria-label="Open image" onClick=${() => setOpen(true)}>
+      <img src=${src} alt="" loading="lazy" onError=${() => setGone(true)} /></button>
+    ${open && html`<${Modal} title="Image" wide=${true} class="image-large" onClose=${() => setOpen(false)}><img src=${src} alt="The image in this message" /><//>`}`;
+}
+
+export function UserText({ text, images: sources = [] }) {
   const [open, setOpen] = useState(false);
   const images = (text.match(IMAGE) || []).length;
   const words = images ? text.replace(IMAGE, '').trim() : text;
   const head = folded(words);
   const lines = head === null ? 0 : words.split('\n').length;
   return html`
-    ${images > 0 && html`<div class="user-images">${Array.from({ length: images }, (_, i) => html`<span key=${i}><${Icon} name="image" size=${15} />Image</span>`)}</div>`}
+    ${images > 0 && html`<div class="user-images">${Array.from({ length: images }, (_, i) => html`<${Sent} key=${i} src=${sources[i]} />`)}</div>`}
     ${words && html`<div class=${cx('user-text', head !== null && !open && 'folded')}>${linked(head === null || open ? words : head)}</div>`}
     ${head !== null && html`<button type="button" class="fold" aria-expanded=${String(open)} onClick=${() => setOpen(!open)}>
       ${open ? 'Show less' : lines > FOLD_LINES ? `Show all ${lines} lines` : 'Show all'}</button>`}`;
@@ -137,7 +148,7 @@ function Question({ item }) {
 
 export const Item = memo(function Item({ item, end }) {
   switch (item.type) {
-    case 'user': return html`<div class="msg user"><div class="bubble"><${UserText} text=${item.text} /></div><${Under} text=${item.text} at=${item.at} /></div>`;
+    case 'user': return html`<div class="msg user"><div class="bubble"><${UserText} text=${item.text} images=${item.images} /></div><${Under} text=${item.text} at=${item.at} /></div>`;
     case 'assistant': return html`<div class=${cx('msg agent', end && 'end')}><${Markdown} text=${item.text} /><${Under} text=${item.text} at=${item.at} /></div>`;
     case 'tools': return html`<${Tools} item=${item} />`;
     case 'question': return html`<${Question} item=${item} />`;
