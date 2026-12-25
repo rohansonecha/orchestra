@@ -3,7 +3,7 @@ import { html } from '../vendor/preact-htm.js';
 import { Marked } from '../vendor/marked.js';
 import DOMPurify from '../vendor/purify.js';
 import hljs from '../vendor/highlight.js';
-import { navigate } from './store.js';
+import { navigate, store } from './store.js';
 import { copyText, memo } from './ui.js';
 
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -24,8 +24,11 @@ export function localHref(href, here = location.href) {
   const base = new URL('.', here.split('#')[0]);
   try { url = new URL(href, base); } catch (e) { return null; }
   const m = /^(.*\/)a\/([\w\-]+)\/?$/.exec(url.pathname);
-  // The GUI's own address, or a bare "/a/<id>".
-  if (m && (url.origin === base.origin || /^\.?\/?a\//.test(href))) return `#/artifact/${m[2]}`;
+  // The GUI's own address, or a bare "/a/<id>". Or another address of it: the
+  // agent knows only one, and "localhost" is not the machine of who reads.
+  const known = m && ((store.get().state || {}).artifacts || []).some(a => a.id === m[2]);
+  const other = m && /^[0-9a-f]{12}$/.test(m[2]) && /^(localhost|127\.0\.0\.1)$/.test(url.hostname);
+  if (m && (url.origin === base.origin || known || other || /^\.?\/?a\//.test(href))) return `#/artifact/${m[2]}`;
   if (url.origin === base.origin && url.pathname === base.pathname && url.hash.startsWith('#/')) return url.hash;
   return null;
 }
