@@ -608,7 +608,8 @@ fn stage_session(s: &Stage, sess: &Session) -> std::io::Result<()> {
     let state = paths::sessions_dir().join(&sess.name).join("state.json");
     s.text(&state, &serde_json::to_string_pretty(sess)?)?;
     s.copy(&paths::prompts_dir().join(format!("{}.md", sess.id)))?;
-    if let Some((t, _)) = Db::open_default().task_for_session(&sess.id) {
+    let db = Db::open_default().map_err(std::io::Error::other)?;
+    if let Some((t, _)) = db.task_for_session(&sess.id) {
         for (_, path, _) in host::documents(&paths::task_dir(&t.id)) {
             s.copy(&path)?;
         }

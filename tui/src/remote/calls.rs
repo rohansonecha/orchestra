@@ -138,7 +138,10 @@ pub fn run(sess: &Session, id: &str, args: &[String]) -> CallReply {
     if let Some(r) = before.and_then(|t| serde_json::from_str(&t).ok()) {
         return r;
     }
-    let db = Db::open_default();
+    let db = match Db::open_default() {
+        Ok(db) => db,
+        Err(e) => return reply(1, String::new(), format!("orchestra: {e}\n")),
+    };
     let own = db.task_for_session(&sess.id).map(|(t, _)| t);
     let docs = own.as_ref().map(|t| paths::task_dir(&t.id));
     let checked = check(

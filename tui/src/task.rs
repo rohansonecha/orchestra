@@ -896,7 +896,7 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                         .task_for_session(&s.id)
                         .filter(|(t, _)| t.id != task_id)
                         .map(|_| start_point(Some(&s), &orch));
-                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_ref())
+                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_ref(), s.remote)
                         .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
                     return Ok(Started::Replaced {
                         new,

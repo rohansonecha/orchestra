@@ -625,6 +625,7 @@ mod tests {
             mode: None,
             said: None,
             model: None,
+            remote: false,
         }
     }
 

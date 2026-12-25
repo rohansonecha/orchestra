@@ -300,7 +300,8 @@ pub fn activity(
         .sessions
         .iter()
         .any(|s| s.session.as_ref().is_some_and(|c| c.remote))
-        .then(crate::db::Db::open_default);
+        .then(crate::db::Db::open_default)
+        .and_then(Result::ok);
     for mut s in req.sessions {
         let is_live = live.contains_key(&s.name);
         // Claude Code may have moved the session to a new id: find its

@@ -144,13 +144,12 @@ pub fn tick(now: u64) {
         return;
     }
     std::thread::spawn(move || {
-        let db = Db::open_default();
         let mut times = TIMES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .unwrap_or_default();
-        if let Err(e) = work(&db, &mut times, now) {
+        if let Err(e) = Db::open_default().and_then(|db| work(&db, &mut times, now)) {
             super::log(&format!("upkeep: {e}"));
         }
         *TIMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(times);
@@ -276,7 +275,7 @@ Sessions that run on Sailboxes (orchestra spawn --remote).
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let db = Db::open_default();
+    let db = Db::open_default()?;
     let find = |key: &str| {
         let s = spawn::find_session(key).ok_or_else(|| format!("no orchestra session {key}"))?;
         if s.remote {

@@ -418,8 +418,9 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
     listener.set_nonblocking(true)?;
+    let db = Db::open_default().map_err(anyhow::Error::msg)?;
     let raw = Raw::new();
-    let mut link = Link::new(sess, spec, dir);
+    let mut link = Link::new(db, sess, spec, dir);
     link.run(wake, &listener);
     let _ = std::fs::remove_file(&sock);
     drop(raw);
@@ -445,12 +446,12 @@ fn hash(bytes: &[u8]) -> u64 {
 }
 
 impl Link {
-    fn new(sess: Session, spec: StartSpec, dir: PathBuf) -> Self {
+    fn new(db: Db, sess: Session, spec: StartSpec, dir: PathBuf) -> Self {
         let (tx, rx) = channel();
         let now = Instant::now();
         let pane = std::env::var("TMUX_PANE").unwrap_or_else(|_| sess.name.clone());
         Self {
-            db: Db::open_default(),
+            db,
             doc_base: read_json(&dir.join("docs.json")),
             logs: read_json(&dir.join("logs.json")),
             sess,
@@ -641,7 +642,10 @@ impl Link {
         let Some(row) = self.row.clone() else {
             let sess = self.sess.clone_for_read();
             return self.start_job(Job::Box, move |tx| {
-                let db = Db::open_default();
+                let db = match Db::open_default() {
+                    Ok(db) => db,
+                    Err(e) => return Event::Boxed(Err(e)),
+                };
                 let tx = tx.clone();
                 let say = move |line: &str| {
                     let _ = tx.send(Event::Say(line.to_string()));
@@ -686,7 +690,7 @@ impl Link {
         let sess = self.sess.clone_for_read();
         let started = Instant::now();
         self.start_job(Job::Save, move |_| {
-            Event::Saved(started, super::save(&Db::open_default(), &sess))
+            Event::Saved(started, Db::open_default().and_then(|db| super::save(&db, &sess)))
         });
     }
 
@@ -704,12 +708,14 @@ impl Link {
         self.start_job(Job::Sleep, move |_| {
             let slept = Sail::open().and_then(|s| s.sleep(&row.box_id));
             if slept.is_ok() {
-                let db = Db::open_default();
-                let _ = if saved {
-                    db.remote_slept(&row.external_id)
-                } else {
-                    db.remote_set_state(&row.external_id, super::SLEEPING, "")
-                };
+                // Without it the watcher sees the box asleep, with unsaved work.
+                if let Ok(db) = Db::open_default() {
+                    let _ = if saved {
+                        db.remote_slept(&row.external_id)
+                    } else {
+                        db.remote_set_state(&row.external_id, super::SLEEPING, "")
+                    };
+                }
             }
             Event::Slept(slept.map_err(setup::said))
         });
@@ -1097,7 +1103,8 @@ impl Link {
                 Event::Prepared(
                     Sail::open()
                         .map_err(setup::said)
-                        .and_then(|s| setup::prepare_restart(&s, &Db::open_default(), &sess, &row)),
+                        .and_then(|s| Ok((s, Db::open_default()?)))
+                        .and_then(|(s, db)| setup::prepare_restart(&s, &db, &sess, &row)),
                 )
             });
         }
@@ -1670,7 +1677,10 @@ fn reach(sess: &Session, box_id: &str, woken: bool) -> Reached {
         return Reached::Asleep;
     }
     if woken {
-        let db = Db::open_default();
+        let db = match Db::open_default() {
+            Ok(db) => db,
+            Err(e) => return Reached::Failed(e),
+        };
         if let Err(e) = setup::refresh_tokens(&db) {
             super::log(&format!("{}: tokens not renewed: {e}", sess.name));
         }
