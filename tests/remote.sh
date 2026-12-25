@@ -75,7 +75,8 @@ git init -q "$REPO"
   git remote add origin git@github.com:acme/proj.git; git update-ref refs/remotes/origin/main HEAD
   git symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main )
 
-FAKE_SAIL_KEY=$KEY python3 "$TESTS/lib/fake_sail.py" "$BOXES" "$TESTS/lib/fake_claude.py" > "$HOME/sail.port" 2> "$HOME/sail.err" &
+# In a session of its own: `timeout` ends the whole group of this script.
+FAKE_SAIL_KEY=$KEY setsid python3 "$TESTS/lib/fake_sail.py" "$BOXES" "$TESTS/lib/fake_claude.py" > "$HOME/sail.port" 2> "$HOME/sail.err" &
 SAIL_PID=$!
 for _ in $(seq 100); do [ ! -s "$HOME/sail.port" ] || break; sleep 0.1; done
 [ -s "$HOME/sail.port" ] || { cat "$HOME/sail.err"; exit 1; }
