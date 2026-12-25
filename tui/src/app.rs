@@ -2643,14 +2643,16 @@ impl App {
         {
             Ok(rec) => rec,
             Err(e) => {
-                self.status_message = format!("Task DB write failed: {e}");
+                self.status_message =
+                    sess.discard_new_worktree(format!("Task DB write failed: {e}"));
                 return false;
             }
         };
         if model.is_some() {
             if let Err(e) = self.db.set_task_target(&rec.id, model.as_ref()) {
                 let _ = self.db.delete_task(&rec.id);
-                self.status_message = format!("Task DB write failed: {e}");
+                self.status_message =
+                    sess.discard_new_worktree(format!("Task DB write failed: {e}"));
                 return false;
             }
         }
@@ -2663,7 +2665,8 @@ impl App {
         }
         if let Err(e) = session::spawn(&sess) {
             let _ = self.db.delete_task(&rec.id);
-            self.status_message = format!("{} spawn failed: {e}", sess.backend.as_str());
+            self.status_message =
+                sess.discard_new_worktree(format!("{} spawn failed: {e}", sess.backend.as_str()));
             return false;
         }
         session::save_session(&sess);
@@ -4530,15 +4533,13 @@ impl App {
         match switch::branch_conversation(&src, &mut dst) {
             Ok(_) => {
                 let msg = format!("Branched {} into {new_name}{carried}", src.name);
-                self.start_session(dst, msg.clone(), Vec::new());
-                msg
-            }
-            Err(e) => {
-                if let Some((repo, wt, branch)) = dst.owned_worktree() {
-                    let _ = worktree::remove_worktree(&repo, &wt, &branch);
+                if self.start_session(dst, msg.clone(), Vec::new()) {
+                    msg
+                } else {
+                    self.status_message.clone()
                 }
-                format!("Branch failed: {e}")
             }
+            Err(e) => dst.discard_new_worktree(format!("Branch failed: {e}")),
         }
     }
 
@@ -4615,10 +4616,7 @@ impl App {
             }
         };
         if let Err(e) = switch::branch_conversation(&src, &mut dst) {
-            if let Some((repo, wt, branch)) = dst.owned_worktree() {
-                let _ = worktree::remove_worktree(&repo, &wt, &branch);
-            }
-            self.status_message = format!("Fork failed: {e}");
+            self.status_message = dst.discard_new_worktree(format!("Fork failed: {e}"));
             return;
         }
         let target = target.clone();
@@ -5134,27 +5132,34 @@ impl App {
                     warnings,
                     kanban_meta,
                 } => {
+                    let mut task_id = None;
                     if let Some((project, kind, phase)) = kanban_meta {
                         let label = switch::Target {
                             backend: session.backend,
                             model: session.model.clone(),
                         }
                         .label();
-                        if self
-                            .db
-                            .create_task(&session.id, &project, kind, &phase, Some(&label))
-                            .is_ok()
-                        {
+                        if let Ok(rec) = self.db.create_task(
+                            &session.id,
+                            &project,
+                            kind,
+                            &phase,
+                            Some(&label),
+                        ) {
+                            task_id = Some(rec.id);
                             self.reload_tasks();
                         }
                     }
-                    self.start_session(session, format!("{msg}: {summary}"), warnings);
+                    let started =
+                        self.start_session(session, format!("{msg}: {summary}"), warnings);
+                    if let (false, Some(id)) = (started, task_id) {
+                        let _ = self.db.delete_task(&id);
+                        self.reload_tasks();
+                    }
                 }
                 SwitchResult::Fork { result: Err(e), .. } => {
-                    self.status_message = format!("Fork failed: {e}");
-                    if let Some((repo, wt, branch)) = session.owned_worktree() {
-                        let _ = worktree::remove_worktree(&repo, &wt, &branch);
-                    }
+                    self.status_message =
+                        session.discard_new_worktree(format!("Fork failed: {e}"));
                 }
                 SwitchResult::Switched(said) | SwitchResult::NotStarted(said) => {
                     let saved = spawn::find_session(&session.id);
@@ -5305,11 +5310,19 @@ impl App {
         );
     }
 
-    /// Spawn + persist + select a session. Shared by dispatch and import.
-    pub(crate) fn start_session(&mut self, sess: Session, ok_msg: String, warnings: Vec<String>) {
+    /// Spawn + persist + select a session. Shared by dispatch, forks and import.
+    /// On failure (false) the status line says why and a worktree made for it
+    /// is removed.
+    pub(crate) fn start_session(
+        &mut self,
+        sess: Session,
+        ok_msg: String,
+        warnings: Vec<String>,
+    ) -> bool {
         if let Err(e) = session::spawn(&sess) {
-            self.status_message = format!("{} spawn failed: {e}", sess.backend.as_str());
-            return;
+            self.status_message =
+                sess.discard_new_worktree(format!("{} spawn failed: {e}", sess.backend.as_str()));
+            return false;
         }
         session::save_session(&sess);
         self.sessions.push(sess);
@@ -5322,6 +5335,7 @@ impl App {
         self.list_state.select(Some(self.sessions.len() - 1));
         self.select_session(self.sessions.len() - 1);
         self.activity_scanned = None;
+        true
     }
 
     // --- Import View ---
@@ -6810,6 +6824,7 @@ pub(crate) const SLASH_COMMANDS: &[(&str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::tests::{clone_fixture, orchestra_worktrees, UNSTARTABLE};
 
     const PANE_TURN: &str = "❯ how do i delete a task\n\n● Bash(orchestra task --help)\n  ⎿  Usage: orchestra task <cmd>\n     … +12 lines\n\n● Bash(orchestra task delete --help)\n  ⎿  Usage: orchestra task delete <id>\n\n● To delete a task, select its card and press d.\n  The task's worktree is removed too.\n  - bullet\n\n✻ Cogitated for 12s · done 12:13 AM\n\n────────\n❯ \n────────\n  ⏵⏵ auto mode on (shift+tab to cycle)\n";
 
@@ -6912,6 +6927,100 @@ mod tests {
             App::from_parts(db, sessions, None, "/tmp".into(), Config::default()),
             ids,
         )
+    }
+
+    /// `board_app` on a fresh clone. Keep the TempDir while the clone is used.
+    fn repo_app() -> (App, PathBuf, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let (mut app, _) = board_app();
+        app.repo = repo::detect(&clone);
+        (app, clone, tmp)
+    }
+
+    #[test]
+    fn a_failed_task_start_leaves_no_worktree() {
+        let (mut app, clone, _tmp) = repo_app();
+        assert!(!app.route_ingested(UNSTARTABLE, IngestKind::Feature, "plan", "default", None));
+        assert!(
+            app.status_message.contains("spawn failed"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert_eq!(app.db.load_tasks().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_dispatch_leaves_no_worktree() {
+        let (mut app, clone, _tmp) = repo_app();
+        app.dispatch_session(UNSTARTABLE, Backend::Claude);
+        assert!(
+            app.status_message.contains("spawn failed"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert_eq!(app.sessions.len(), 3);
+    }
+
+    #[test]
+    fn a_failed_branch_says_so_and_leaves_no_worktree() {
+        let (mut app, clone, _tmp) = repo_app();
+        app.sessions[0].worktree_path = clone.to_string_lossy().into();
+        app.sessions[0].prompt = UNSTARTABLE.into();
+        let msg = app.branch_session(0, "copy");
+        assert!(!msg.starts_with("Branched"), "{msg}");
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert_eq!(app.sessions.len(), 3);
+    }
+
+    #[test]
+    fn a_fork_that_does_not_start_leaves_no_worktree_or_card() {
+        let (mut app, clone, _tmp) = repo_app();
+        let wt = worktree::create_worktree(app.repo.as_ref().unwrap(), "f").unwrap();
+        let mut session = Session::new(
+            "f".into(),
+            UNSTARTABLE.into(),
+            wt.path.to_string_lossy().into(),
+            Backend::Claude,
+        );
+        session.repo_root = Some(clone.to_string_lossy().into());
+        session.branch = Some(wt.branch);
+        app.switch_tx
+            .send(SwitchDone {
+                key: "f".into(),
+                session,
+                result: SwitchResult::Fork {
+                    result: Ok("ok".into()),
+                    msg: "m".into(),
+                    warnings: vec![],
+                    kanban_meta: Some(("default".into(), IngestKind::Feature, "plan".into())),
+                },
+            })
+            .unwrap();
+        app.finish_switches();
+        assert!(
+            app.status_message.contains("spawn failed"),
+            "{}",
+            app.status_message
+        );
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert_eq!(app.db.load_tasks().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_review_keeps_the_worktree_it_reviews() {
+        let (mut app, clone, _tmp) = repo_app();
+        let wt = worktree::create_worktree(app.repo.as_ref().unwrap(), "w").unwrap();
+        let review = Session::new(
+            "review-w".into(),
+            UNSTARTABLE.into(),
+            wt.path.to_string_lossy().into(),
+            Backend::Claude,
+        );
+        assert!(!app.start_session(review, "ok".into(), Vec::new()));
+        assert_eq!(orchestra_worktrees(&clone), ["worktree-w", "w"]);
     }
 
     #[test]

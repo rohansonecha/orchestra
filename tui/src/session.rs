@@ -223,6 +223,21 @@ impl Session {
         None
     }
 
+    /// For a new session that failed to start: remove the worktree and
+    /// branch made for it. Only a session given a new worktree records both
+    /// `repo_root` and `branch`; one that runs in an existing folder keeps it.
+    /// Returns `error`, with a note when the worktree could not be removed.
+    pub fn discard_new_worktree(&self, error: String) -> String {
+        let (Some(repo), Some(branch)) = (&self.repo_root, &self.branch) else {
+            return error;
+        };
+        let wt = Path::new(&self.worktree_path);
+        match crate::worktree::remove_worktree(Path::new(repo), wt, branch) {
+            Ok(()) => error,
+            Err(e) => format!("{error} (its new worktree was not removed: {e})"),
+        }
+    }
+
     pub fn pi_session_dir(&self) -> PathBuf {
         paths::pi_sessions_dir().join(&self.id)
     }
@@ -3025,6 +3040,22 @@ mod tests {
         assert!(legacy.owned_worktree().is_some());
         legacy.origin = Origin::Resumed;
         assert!(legacy.owned_worktree().is_none());
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_removed_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = sess(Backend::Pi, "p");
+        s.worktree_path = tmp.path().join("gone").to_string_lossy().into();
+        s.repo_root = Some(tmp.path().to_string_lossy().into());
+        s.branch = Some("worktree-n".into());
+        let msg = s.discard_new_worktree("boom".into());
+        assert!(
+            msg.starts_with("boom (its new worktree was not removed: "),
+            "{msg}"
+        );
+        s.branch = None;
+        assert_eq!(s.discard_new_worktree("boom".into()), "boom");
     }
 
     #[test]
