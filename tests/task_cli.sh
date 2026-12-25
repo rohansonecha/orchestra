@@ -95,4 +95,22 @@ printf '> status: done\n\n## Cases\n\n| Case | Status |\n|---|---|\n| a | pass |
 printf '> status: done\n\n**Reviewed commit:** %040d\n\n## Issues\n\nNone.\n' 1 > "$DOCS/review.md"
 check "merge refused at an unreviewed commit" "$(CLAUDE_CODE_SESSION_ID=aaaaaaaa-1111-2222-3333-444444444444 "$BIN" task merge 65 --head abc1234 2>&1 || true)" "not abc1234; have the reviewer review the new commit"
 check "merge never reached gh" "$(grep -c 'pr merge' "$T/gh.log" || true)" "0"
+# A task's orchestrator moves its own sub-task; an unrelated session does not.
+SUB=bbbbbbbb-1111-2222-3333-444444444444; OTHER=cccccccc-1111-2222-3333-444444444444
+sqlite3 "$DB" <<SQL
+INSERT INTO tasks (id, project, kind, phase, created_at, updated_at, parent_id) VALUES
+  ('$SUB', 'orchestra', 'feature', 'review', 1, 1, 'aaaaaaaa-1111-2222-3333-444444444444'),
+  ('$OTHER', 'orchestra', 'feature', 'review', 1, 1, NULL);
+INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES
+  ('$SUB', '$SUB', 'orchestrator', 1), ('$OTHER', '$OTHER', 'orchestrator', 1);
+SQL
+for i in "$SUB" "$OTHER"; do
+  mkdir -p "$T/.orchestra/sessions/${i%%-*}"
+  sed "s/orch-1/${i%%-*}/; s/aaaaaaaa-1111-2222-3333-444444444444/$i/" "$T/.orchestra/sessions/orch-1/state.json" > "$T/.orchestra/sessions/${i%%-*}/state.json"
+done
+check "unrelated session refused" "$(CLAUDE_CODE_SESSION_ID=$OTHER "$BIN" task move done --task $SUB 2>&1 || true)" "not part of task"
+check "parent refused in the loop" "$(as_orch task move done --task $SUB 2>&1 || true)" "has not approved the merge"
+check "parent cannot set the mode" "$(as_orch task mode autopilot --said go --task $SUB 2>&1 || true)" "only moves and approves its sub-tasks"
+"$BIN" task mode autopilot --task $SUB >/dev/null
+check "parent closes the sub-task on autopilot" "$(as_orch task move done --task $SUB 2>&1 || true)" "from Review to Done"
 echo "task_cli: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

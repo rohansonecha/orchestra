@@ -129,7 +129,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
             .exec(),
     };
     // exec only returns on failure.
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run claude: {err}"))
 }
 
 /// `orchestra pi-open <session-dir> [pi args...]` — what the pane runs to
@@ -152,7 +152,7 @@ fn pi_open_cli() -> anyhow::Result<()> {
         .args(extra)
         .exec();
     // exec only returns on failure.
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run pi: {err}"))
 }
 
 /// `orchestra codex-open <session> [codex args...]` — what the pane runs to
@@ -189,7 +189,7 @@ fn codex_open_cli() -> anyhow::Result<()> {
             Command::new("codex").args(extra).exec()
         }
     };
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run codex: {err}"))
 }
 
 /// Themes moved from skypilot/ to pi/themes/; repoint symlinks an older
@@ -259,6 +259,12 @@ fn main() -> anyhow::Result<()> {
             "agent-env" => {
                 agent_env::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
                 return Ok(());
+            }
+            // Exit status for the wrapper: 0 when the session must be
+            // started with its first command.
+            "unstarted" => {
+                let id = std::env::args().nth(2).unwrap_or_default();
+                std::process::exit(i32::from(!session::unstarted(&id)));
             }
             "pi-open" => return pi_open_cli(),
             "claude-open" => return claude_open_cli(),

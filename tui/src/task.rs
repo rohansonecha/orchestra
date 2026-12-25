@@ -141,6 +141,10 @@ pub enum Caller {
     Member(Role),
     /// A project orchestrator (lead.rs), of any project; the String is its own project.
     Lead(String),
+    /// The orchestrator of a task this one is a sub-task of, directly or
+    /// further up; the String is that task's id. It moves and approves this
+    /// task under the rules of its own card, and nothing else.
+    Parent(String),
     /// A session that is not part of the task.
     Outsider,
 }
@@ -165,12 +169,22 @@ pub struct Moved {
     pub note: Option<String>,
 }
 
+/// Who may move a task's card and approve its gates: whoever drives it, and
+/// the orchestrator of a task above it.
+fn may_move(caller: &Caller, task_id: &str) -> Result<(), String> {
+    match caller {
+        Caller::Parent(_) => Ok(()),
+        other => may_drive(other, task_id),
+    }
+}
+
 /// Only Rohan and the orchestrator drive a task.
 pub fn may_drive(caller: &Caller, task_id: &str) -> Result<(), String> {
     match caller {
         Caller::Human(_) | Caller::Member(Role::Orchestrator) => Ok(()),
         Caller::Member(r) => Err(format!("only the orchestrator can do that; this session is the task's {}", r.as_str())),
         Caller::Lead(_) => Err("the project orchestrator does not drive tasks; relay Rohan's words with: orchestra project tell <task> \"<his words>\"".into()),
+        Caller::Parent(_) => Err("a parent task's orchestrator only moves and approves its sub-tasks; the sub-task's own orchestrator does the rest".into()),
         Caller::Outsider => Err(format!("this session is not part of task {task_id}")),
     }
 }
@@ -179,12 +193,14 @@ pub fn may_drive(caller: &Caller, task_id: &str) -> Result<(), String> {
 pub fn is_member(caller: &Caller, task_id: &str) -> Result<(), String> {
     match caller {
         Caller::Human(_) | Caller::Member(_) | Caller::Lead(_) => Ok(()),
-        Caller::Outsider => Err(format!("this session is not part of task {task_id}")),
+        Caller::Parent(_) | Caller::Outsider => {
+            Err(format!("this session is not part of task {task_id}"))
+        }
     }
 }
 
-/// The message the orchestrator gets when Rohan moves its task, himself or
-/// through the project orchestrator.
+/// The message the orchestrator gets when someone else moves its task: Rohan,
+/// himself or through the project orchestrator, or a parent task's orchestrator.
 pub fn move_notice(
     from_label: &str,
     to_label: &str,
@@ -206,6 +222,13 @@ pub fn move_notice(
                 said.unwrap_or("")
             ),
         )),
+        (Caller::Parent(p), Some(o)) => Some((
+            o.clone_for_read(),
+            format!(
+                "[orchestra] The orchestrator of the parent task {} moved this task from {from_label} to {to_label}. Run orchestra task status, then carry on from the {to_label} phase.",
+                short_id(p)
+            ),
+        )),
         _ => None,
     }
 }
@@ -224,7 +247,9 @@ pub fn move_task(db: &mut Db, task_id: &str, to: &str, caller: &Caller) -> Resul
 /// the loop when `said` equals a message Rohan sent to the task
 /// (`rohans_words`). His words are recorded as the approval for every gate
 /// passed with them, like a card he moves himself, so no separate
-/// `orchestra task approve` is needed. Every gate is checked before the move.
+/// `orchestra task approve` is needed. The orchestrator of a parent task
+/// follows the same rules, under the mode of the sub-task it moves; it may
+/// also quote a message Rohan sent to its own task. Every gate is checked before the move.
 pub fn move_task_said(
     db: &mut Db,
     task_id: &str,
@@ -248,12 +273,15 @@ pub fn move_task_said(
             return Err("a project orchestrator moves a card only when Rohan asks: pass --said \"<his words, quoted exactly>\"".into())
         }
         Caller::Lead(_) => {}
-        other => may_drive(other, task_id)?,
+        other => may_move(other, task_id)?,
     }
     let gates = phases.gates(&task.phase, &to.key);
     let mut approvals = Vec::new();
     let mut quoted: Vec<(ApprovalPoint, RohanMessage)> = Vec::new();
-    if *caller == Caller::Member(Role::Orchestrator) {
+    if matches!(
+        caller,
+        Caller::Member(Role::Orchestrator) | Caller::Parent(_)
+    ) {
         let mode = db.task_mode(task_id);
         for g in &gates {
             if let Some(a) = db.unused_approval(task_id, g.as_str()) {
@@ -263,11 +291,11 @@ pub fn move_task_said(
                 // itself; the approval row records that, and the words that
                 // set autopilot.
                 let id = db
-                    .record_approval(task_id, g.as_str(), &autopilot_said(&mode), false)
+                    .record_approval(task_id, g.as_str(), &autopilot_said(&mode, caller), false)
                     .map_err(|e| format!("task DB write failed: {e}"))?;
                 approvals.push(id);
             } else if said.is_some() {
-                quoted.push((*g, rohans_words(db, task_id, *g, said)?));
+                quoted.push((*g, rohans_words(db, task_id, *g, said, caller)?));
             } else {
                 return Err(match g {
                     ApprovalPoint::Plan => "Rohan has not approved the plan. Ask him at approval point (a), then run: orchestra task approve plan --said \"<his words>\". If Rohan asked you to move the card, run: orchestra task move <phase> --said \"<his words, a whole message quoted exactly>\"".to_string(),
@@ -296,7 +324,11 @@ pub fn move_task_said(
         let _ = db.use_approval(id);
     }
     for (g, m) in &quoted {
-        let said = format!("{} (moved by the orchestrator)", words_said(m));
+        let by = match caller {
+            Caller::Parent(_) => "the parent task's orchestrator",
+            _ => "the orchestrator",
+        };
+        let said = format!("{} (moved by {by})", words_said(m));
         let _ = db.record_approval(task_id, g.as_str(), &said, true);
         let _ = db.use_rohan_message(m.id, g.as_str());
     }
@@ -385,14 +417,19 @@ fn same_words(a: &str, b: &str) -> bool {
 }
 
 /// The newest message Rohan sent to the task that reads `said` and was not
-/// used for `point` yet; else why the approval is refused.
+/// used for `point` yet; else why the approval is refused. A parent task's
+/// orchestrator may also quote a message Rohan sent to its own task.
 fn rohans_words(
     db: &Db,
     task_id: &str,
     point: ApprovalPoint,
     said: Option<&str>,
+    caller: &Caller,
 ) -> Result<RohanMessage, String> {
-    let messages = db.rohan_messages(task_id, point.as_str());
+    let mut messages = db.rohan_messages(task_id, point.as_str());
+    if let Caller::Parent(own) = caller {
+        messages.extend(db.rohan_messages(own, point.as_str()));
+    }
     said.and_then(|s| messages.iter().find(|m| same_words(&m.text, s)))
         .cloned()
         .ok_or_else(|| not_rohans_words(point, said, &messages))
@@ -434,7 +471,7 @@ fn words_said(m: &RohanMessage) -> String {
 /// Record an approval at `point`, for a later move to use. Rohan needs no
 /// `said`. For the task's orchestrator it must equal a message Rohan sent to
 /// the task; on autopilot it is ignored, and the words that set autopilot are
-/// recorded instead.
+/// recorded instead. A parent task's orchestrator approves in the same way.
 pub fn approve(
     db: &Db,
     task_id: &str,
@@ -442,7 +479,7 @@ pub fn approve(
     said: Option<&str>,
     caller: &Caller,
 ) -> Result<(), String> {
-    may_drive(caller, task_id)?;
+    may_move(caller, task_id)?;
     let said = said.map(str::trim).filter(|s| !s.is_empty());
     let record = |text: &str| {
         db.record_approval(task_id, point.as_str(), text, false)
@@ -460,22 +497,27 @@ pub fn approve(
         if db.unused_approval(task_id, point.as_str()).is_some() {
             return Ok(());
         }
-        return record(&autopilot_said(&mode));
+        return record(&autopilot_said(&mode, caller));
     }
-    let m = rohans_words(db, task_id, point, said)?;
+    let m = rohans_words(db, task_id, point, said, caller)?;
     record(&words_said(&m))?;
     db.use_rohan_message(m.id, point.as_str())
         .map_err(|e| format!("task DB write failed: {e}"))
 }
 
-/// The `said` of an approval the orchestrator gave itself on autopilot.
-pub(crate) fn autopilot_said(mode: &crate::db::ModeRow) -> String {
+/// The `said` of an approval given on autopilot by the task's orchestrator,
+/// or by a parent task's.
+pub(crate) fn autopilot_said(mode: &crate::db::ModeRow, caller: &Caller) -> String {
     let when = if mode.set_at > 0 {
         format!(" at {}", local_time(mode.set_at))
     } else {
         String::new()
     };
-    format!("autopilot (set{when}: \"{}\")", mode.said)
+    let by = match caller {
+        Caller::Parent(_) => ", passed by the parent task's orchestrator",
+        _ => "",
+    };
+    format!("autopilot (set{when}: \"{}\"){by}", mode.said)
 }
 
 /// Switch a task between in the loop and autopilot. Rohan may set either;
@@ -661,13 +703,20 @@ pub enum Started {
     Sent(Session),
     /// The role's stopped agent was resumed and sent the brief.
     Resumed(Session),
+    /// The role's stopped agent could not be resumed (`why`), so a new
+    /// session, without its conversation, was started with the brief.
+    Replaced {
+        new: Session,
+        old: String,
+        why: String,
+    },
 }
 
 impl Started {
     /// The worker's session.
     pub fn session(&self) -> &Session {
         match self {
-            Self::New(s) | Self::Sent(s) | Self::Resumed(s) => s,
+            Self::New(s) | Self::Sent(s) | Self::Resumed(s) | Self::Replaced { new: s, .. } => s,
         }
     }
 }
@@ -747,7 +796,8 @@ pub struct WorkerStart<'a> {
 
 /// Give a worker the brief. Unless `parallel`, the agent `worker_for` picks
 /// is sent it, resumed first when stopped; otherwise (or when resuming
-/// fails) a new session starts in the orchestrator's worktree.
+/// fails: `Started::Replaced`) a new session starts in the orchestrator's
+/// worktree.
 pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Started, String> {
     let role = w.role;
     if role == Role::Orchestrator {
@@ -786,7 +836,15 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                     commands::resume_and_send(&mut s, &message, &state)?;
                     return Ok(Started::Resumed(s));
                 }
-                Err(e) => print!("could not resume {} ({e}); ", s.name),
+                Err(why) => {
+                    let new = new_worker(db, task_id, w, &brief, &orch)
+                        .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
+                    return Ok(Started::Replaced {
+                        new,
+                        old: s.name,
+                        why,
+                    });
+                }
             }
         }
     }
@@ -1117,7 +1175,11 @@ Drive the Kanban task this session belongs to (or --task).
                                       counts as his approval for every gate it passes;
                                       from the task's orchestrator in the loop, --said must
                                       equal a message Rohan sent to the task;
-                                      the project orchestrator must pass --said
+                                      the project orchestrator must pass --said;
+                                      a task's orchestrator may move and approve its
+                                      sub-tasks (and theirs) with --task, by the same
+                                      rules under the sub-task's mode; there --said may
+                                      also quote a message Rohan sent to its own task
   approve <plan|merge> [--said <text>]
                                       record Rohan's approval; in the loop --said must
                                       equal a message he sent to this task; on autopilot
@@ -1435,13 +1497,15 @@ fn caller(db: &Db, task_id: &str) -> Caller {
 /// `caller` for the session `session_id` (None: Rohan's shell). A
 /// session of the task is a member; a project orchestrator of any
 /// project is `Lead` for every task (projects only group tasks for
-/// Rohan); any other session is an outsider.
+/// Rohan); the orchestrator of a task above this one is `Parent`; any other
+/// session is an outsider.
 pub(crate) fn caller_for(db: &Db, task_id: &str, session_id: Option<&str>) -> Caller {
     let Some(id) = session_id else {
         return Caller::Human("shell");
     };
     match db.task_for_session(id) {
         Some((t, role)) if t.id == task_id => Caller::Member(role),
+        Some((t, Role::Orchestrator)) if db.is_ancestor(&t.id, task_id) => Caller::Parent(t.id),
         _ => match db.lead_of_session(id) {
             Some(p) => Caller::Lead(p),
             None => Caller::Outsider,
@@ -1631,7 +1695,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
             match &started {
-                Started::New(_) => {
+                Started::New(_) | Started::Replaced { .. } => {
                     let target = Target {
                         backend: s.backend,
                         model: s.model.clone(),
@@ -1643,6 +1707,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         s.name,
                         brief.display()
                     );
+                    if let Started::Replaced { old, why, .. } = &started {
+                        println!(
+                            "It is a new agent without the conversation of {old}, which could not be resumed: {why}. Put what it needs from {old} in the brief."
+                        );
+                    }
                 }
                 Started::Sent(_) => println!("Sent the brief to {} {}.", role.as_str(), s.name),
                 Started::Resumed(_) => println!(
@@ -2213,6 +2282,123 @@ mod tests {
         let id = task_in(&mut db, "plan");
         let e = may_drive(&Caller::Lead("default".into()), &id).unwrap_err();
         assert!(e.contains("does not drive tasks"), "{e}");
+    }
+
+    /// Tasks top (o1) > sub (o2) > leaf (o3) in `phase`; top also has the
+    /// implementer w1.
+    fn family(db: &mut Db, phase: &str) -> (String, String, String) {
+        let top = task_in(db, phase);
+        db.add_member(&top, "w1", Role::Implementer).unwrap();
+        let mut child = |session: &str, parent: &str| {
+            let id = db
+                .create_task(session, "default", IngestKind::Feature, phase, None)
+                .unwrap()
+                .id;
+            db.set_lineage(&id, Some(parent), None).unwrap();
+            id
+        };
+        let sub = child("o2", &top);
+        let leaf = child("o3", &sub);
+        (top, sub, leaf)
+    }
+
+    #[test]
+    fn only_orchestrators_above_a_task_are_its_parent() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (top, sub, leaf) = family(&mut db, "review");
+        let sibling = db
+            .create_task("o4", "default", IngestKind::Feature, "review", None)
+            .unwrap()
+            .id;
+        db.set_lineage(&sibling, Some(&top), None).unwrap();
+        let who = |task: &str, session: &str| caller_for(&db, task, Some(session));
+        assert_eq!(who(&sub, "o1"), Caller::Parent(top.clone()));
+        assert_eq!(who(&leaf, "o1"), Caller::Parent(top.clone()));
+        assert_eq!(who(&leaf, "o2"), Caller::Parent(sub.clone()));
+        assert_eq!(who(&sub, "o2"), Caller::Member(Role::Orchestrator));
+        // Not a worker of the parent, a sub-task of the task, or a sibling.
+        assert_eq!(who(&sub, "w1"), Caller::Outsider);
+        assert_eq!(who(&top, "o2"), Caller::Outsider);
+        assert_eq!(who(&sub, "o4"), Caller::Outsider);
+        // A loop in the lineage ends the search.
+        db.set_lineage(&top, Some(&leaf), None).unwrap();
+        assert_eq!(caller_for(&db, &sub, Some("o4")), Caller::Outsider);
+    }
+
+    #[test]
+    fn a_parent_closes_a_sub_task_on_autopilot() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (top, _, leaf) = family(&mut db, "plan");
+        db.set_task_mode(&leaf, Mode::Autopilot, "run it").unwrap();
+        let parent = Caller::Parent(top.clone());
+        approve(&db, &leaf, ApprovalPoint::Plan, None, &parent).unwrap();
+        move_task(&mut db, &leaf, "implementation", &parent).unwrap();
+        move_task(&mut db, &leaf, "done", &parent).unwrap();
+        assert_eq!(db.task(&leaf).unwrap().phase, "done");
+        let a = db.approvals_for(&leaf);
+        assert_eq!(a.len(), 2);
+        for a in &a {
+            assert!(a.said.starts_with("autopilot"), "{}", a.said);
+            assert!(a.said.ends_with("by the parent task's orchestrator"));
+            assert!(a.used_at.is_some());
+        }
+        assert_eq!(db.task(&top).unwrap().phase, "plan");
+    }
+
+    #[test]
+    fn the_sub_tasks_mode_decides_not_the_parents() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (top, sub, _) = family(&mut db, "review");
+        db.set_task_mode(&top, Mode::Autopilot, "run it").unwrap();
+        let parent = Caller::Parent(top);
+        let e = move_task(&mut db, &sub, "done", &parent).unwrap_err();
+        assert!(e.contains("has not approved the merge"), "{e}");
+        assert!(approve(&db, &sub, ApprovalPoint::Merge, Some("ok"), &parent).is_err());
+        assert!(db.approvals_for(&sub).is_empty());
+        assert_eq!(db.task(&sub).unwrap().phase, "review");
+    }
+
+    #[test]
+    fn in_the_loop_a_parent_needs_rohans_words() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (top, sub, leaf) = family(&mut db, "review");
+        let parent = Caller::Parent(top.clone());
+        let close =
+            |db: &mut Db, id: &str, said: &str| move_task_said(db, id, "done", &parent, Some(said));
+        // A message to an unrelated task does not count.
+        let other = db
+            .create_task("o9", "default", IngestKind::Feature, "review", None)
+            .unwrap()
+            .id;
+        db.add_rohan_message(&other, "close it", "chat", "")
+            .unwrap();
+        assert!(close(&mut db, &sub, "close it").is_err());
+        // One to the parent does, once per approval point.
+        db.add_rohan_message(&top, "close it", "chat", "").unwrap();
+        close(&mut db, &sub, "close it").unwrap();
+        let a = db.approvals_for(&sub);
+        assert_eq!(a.len(), 1);
+        assert!(
+            a[0].said.contains("moved by the parent task's"),
+            "{}",
+            a[0].said
+        );
+        assert!(close(&mut db, &leaf, "close it").is_err());
+        // So does one to the sub-task itself.
+        db.add_rohan_message(&leaf, "done with this", "chat", "")
+            .unwrap();
+        close(&mut db, &leaf, "done with this").unwrap();
+    }
+
+    #[test]
+    fn a_parent_only_moves_and_approves() {
+        let mut db = Db::open_in_memory().unwrap();
+        let (top, sub, _) = family(&mut db, "review");
+        let parent = Caller::Parent(top);
+        assert!(may_drive(&parent, &sub).is_err());
+        assert!(may_set_model(&parent, &sub).is_err());
+        assert!(is_member(&parent, &sub).is_err());
+        assert!(set_mode(&db, &sub, Mode::Autopilot, Some("go"), &parent).is_err());
     }
 
     #[test]
