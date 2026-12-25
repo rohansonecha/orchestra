@@ -545,7 +545,7 @@ pub fn run(
     let url = merge_pr(&worktrees_of(db, &task.id), number, head, &run_gh)?;
     let point = ApprovalPoint::Merge.as_str();
     if db.unused_approval(&task.id, point).is_none() {
-        db.record_approval(&task.id, point, &task::autopilot_said(&mode), false)
+        db.record_approval(&task.id, point, &task::autopilot_said(&mode, caller), false)
             .map_err(|e| format!("merged {url}, but the approval was not recorded: {e}"))?;
     }
     Ok(format!("Merged {url}."))
@@ -609,6 +609,7 @@ mod tests {
             Caller::Member(Role::Implementer),
             Caller::Human("shell"),
             Caller::Lead("p".into()),
+            Caller::Parent("t".into()),
             Caller::Outsider,
         ] {
             let e = may_merge(&caller, Mode::Autopilot).unwrap_err();
