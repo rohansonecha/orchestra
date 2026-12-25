@@ -54,7 +54,6 @@ for c in local boxes; do
     check "$c: once, as one watcher" [ "$(watchers "$c") $(grep -c re-exec "$HOME/$c/.orchestra/logs/watch.log")" = "1 1" ]
 done
 
-if [ "${GITHUB_ACTIONS:-}" = true ]; then
 echo "--- orchestra upgrade waits for work on a Sailbox ---"
 U="$HOME/upgrade"; mkdir -p "$U/.orchestra" "$U/bin" "$U/.cargo" "$U/orchestra/tui"
 echo 0123456789abcdef0123456789abcdef > "$U/.orchestra/install-id"
@@ -82,8 +81,5 @@ kill "$SILENT"
 check "it ends once that work has" wait "$UPGRADE"
 check "and says so" grep -q "Restarted orchestra-watch" "$HOME/upgraded"
 check "the watcher was restarted" within 15 logged upgrade "started (pid" 2
-else
-    echo "  SKIP: orchestra upgrade: only on GitHub, it repoints /usr/local/bin/orchestra"
-fi
 
 echo "watch_reexec: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
