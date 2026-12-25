@@ -459,7 +459,8 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         MouseEventKind::Up(MouseButton::Left) => {
             if app.dragging_divider {
                 app.dragging_divider = false;
-                app.config.save();
+                let pct = app.config.kanban_rhs_pct;
+                app.update_config(|c| c.kanban_rhs_pct = pct);
             }
         }
         MouseEventKind::ScrollUp
