@@ -988,6 +988,15 @@ fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
         .and_then(|id| spawn::find_session(&id))
 }
 
+/// What a task is for, from its orchestrator's session: the first prompt. A
+/// promoted worker's prompt is its instructions, so its title and brief.
+fn goal_text(sess: &Session) -> String {
+    match crate::promote::brief_in_prompt(&sess.prompt) {
+        Some(brief) => format!("{}. Brief: {}", sess.display_title(), brief.display()),
+        None => sess.prompt.clone(),
+    }
+}
+
 /// The start of `prompt` for the status: its first line, up to 100
 /// characters, and where to read the rest if anything is left out.
 fn goal_line(prompt: &str, task_id: &str) -> Option<String> {
@@ -1031,7 +1040,10 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
         task.kind.label(),
         phases.label(phases.column_of(&task.phase))
     ));
-    if let Some(goal) = orch.as_ref().and_then(|s| goal_line(&s.prompt, &task.id)) {
+    if let Some(goal) = orch
+        .as_ref()
+        .and_then(|s| goal_line(&goal_text(s), &task.id))
+    {
         out.push_str(&format!("Goal: {goal}\n"));
     }
     if let Some(parent) = task.parent_id.as_deref().and_then(|id| db.task(id)) {
@@ -1649,7 +1661,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         Cmd::Goal => {
             let orch = orchestrator_session(&db, &task.id)
                 .ok_or("this task's orchestrator session was deleted, and its prompt with it")?;
-            println!("{}", orch.prompt.trim());
+            println!("{}", goal_text(&orch).trim());
         }
         Cmd::Move { to, said } => {
             let m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
@@ -2881,6 +2893,18 @@ mod tests {
         db.set_doc_wait(&t, &key, &stuck).unwrap();
         watch_again(&db, &t, dir.path(), Role::Reviewer, &other, 900);
         assert_eq!(db.doc_wait(&t, &key), Some(wait(WaitState::Told, 900)));
+    }
+
+    #[test]
+    fn goal_text_of_a_promoted_worker_is_its_title_and_brief() {
+        let session = |prompt: String| {
+            Session::new("w".into(), prompt, "/r".into(), session::Backend::Claude)
+        };
+        let brief = Path::new("/x/brief-chat.md");
+        let mut worker = session(worker_prompt(Role::Implementer, "GUI", "t1", brief));
+        worker.title = Some("chat".into());
+        assert_eq!(goal_text(&worker), "chat. Brief: /x/brief-chat.md");
+        assert_eq!(goal_text(&session("fix it\nnow".into())), "fix it\nnow");
     }
 
     #[test]

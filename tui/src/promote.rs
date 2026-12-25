@@ -2,7 +2,7 @@
 // sub-task with its own card. The session, and so the conversation, stays
 // the same; it moves to a worktree and branch of its own.
 //
-//   check ─▶ worktree ─▶ stop the agent ─▶ database ─▶ plan.md ─▶ resume
+//   check ─▶ stop the agent ─▶ worktree ─▶ database ─▶ plan.md ─▶ resume
 //
 // Until the database is written, a failure puts everything back.
 
@@ -13,7 +13,6 @@ use crate::app::{pane_state, PaneState};
 use crate::commands;
 use crate::db::{Db, TaskRecord};
 use crate::docs;
-use crate::history;
 use crate::lead;
 use crate::message::Message;
 use crate::paths;
@@ -91,64 +90,34 @@ pub fn promote(
     title: Option<&str>,
     worktree: Option<&Path>,
 ) -> Result<Promoted, String> {
-    let (mut sess, role) = check(db, parent, key)?;
-    let name = sess.name.clone();
-    let transcript = switch::native_transcript(&sess)
-        .ok_or_else(|| format!("{name} has no conversation yet; try again in a moment"))?;
-    let running = commands::agent_alive(&name);
-    let state = running.then(|| pane_state(&name));
-    if state == Some(PaneState::Waiting) {
-        return Err(format!(
-            "{name} is stopped at a prompt; answer it first, then promote it"
-        ));
-    }
-    let mut old = sess.clone_for_read();
-    let old_dir = PathBuf::from(&old.worktree_path);
-    let place = place(&sess, worktree, &session::load_sessions())?;
+    let seen =
+        spawn::find_session(key).ok_or_else(|| format!("no orchestra session named {key}"))?;
+    check(db, parent, &seen, worktree)?;
+    let name = &seen.name;
+    // Held until the agent runs in its new folder: a message sent meanwhile
+    // waits, so it cannot start the agent in the old one.
+    let lock = commands::try_stop_lock(name)
+        .ok_or_else(|| format!("a message is on its way to {name}; try again in a few seconds"))?;
+    // It may have changed until the lock was ours.
+    let mut sess = spawn::find_session(&seen.id)
+        .filter(|s| s.name == *name)
+        .ok_or_else(|| format!("{name} was renamed or deleted just now; try again"))?;
+    let Checked { role, state, place } = check(db, parent, &sess, worktree)?;
     let brief = brief_of(db, &parent.id, &sess);
     let parent_title = lead::task_title(db, parent);
     let parent_session = db.orchestrator_of(&parent.id).unwrap_or_default();
-    // Only a worker that gets a new worktree leaves edits behind.
-    let uncommitted = if place == Place::New {
-        uncommitted_files(&old_dir)
-    } else {
-        0
-    };
-    let folder = folder(&place, &old_dir, &name)?;
-    let undo_folder = || {
-        if let Some(f) = &folder {
-            f.undo();
-        }
-    };
-
-    let Some(lock) = commands::try_stop_lock(&name) else {
-        undo_folder();
-        return Err(format!(
-            "a message is on its way to {name}; try again in a few seconds"
-        ));
-    };
-    if running {
+    let mut old = sess.clone_for_read();
+    // Before its folder is looked at: what it commits or edits later would
+    // be left behind.
+    if state.is_some() {
         session::stop(&mut sess, StopReason::Command, 0);
     }
-    let settled = settle(
-        db,
-        parent,
-        role,
-        &mut sess,
-        folder.as_ref(),
-        title,
-        &transcript,
-    );
-    let task = match settled {
-        Ok(task) => task,
+    let (task, uncommitted) = match move_out(db, parent, role, &mut sess, &place, title) {
+        Ok(moved) => moved,
         Err(e) => {
-            if old.backend == Backend::Pi {
-                let _ = history::set_pi_cwd(&transcript, &old.worktree_path);
-            }
             session::save_session(&old);
             drop(lock);
-            undo_folder();
-            if running {
+            if state.is_some() {
                 if let Err(e) = commands::resume_ready(&mut old) {
                     eprintln!("{e}");
                 }
@@ -156,8 +125,6 @@ pub fn promote(
             return Err(e);
         }
     };
-    // `resume_and_send` takes the same lock and would wait for ever.
-    drop(lock);
 
     let title = sess.display_title();
     let plan = docs::path(&task.id, Role::Orchestrator.doc());
@@ -167,7 +134,7 @@ pub fn promote(
         parent_id: &parent.id,
         parent_session: &parent_session,
         place: &place,
-        old_dir: &old_dir,
+        old_dir: Path::new(&old.worktree_path),
         dir: Path::new(&sess.worktree_path),
         branch: sess.branch.as_deref().unwrap_or_default(),
         uncommitted,
@@ -178,6 +145,13 @@ pub fn promote(
     if let Err(e) = written {
         eprintln!("cannot write {}: {e}", plan.display());
     }
+    // Enter on the board resumes without the lock: an agent it started
+    // meanwhile runs in the old folder.
+    session::kill_tmux(name);
+    // An error is not final: `resume_and_send` tries again and reports it.
+    let _ = session::resume(&mut sess);
+    // `resume_and_send` takes the same lock and would wait for ever.
+    drop(lock);
     let was_working = state == Some(PaneState::Working);
     let told = commands::resume_and_send(
         &mut sess,
@@ -193,15 +167,66 @@ pub fn promote(
     })
 }
 
-/// The worker `key` of `parent` and its role, or why it cannot be promoted.
-fn check(db: &Db, parent: &TaskRecord, key: &str) -> Result<(Session, Role), String> {
-    let sess =
-        spawn::find_session(key).ok_or_else(|| format!("no orchestra session named {key}"))?;
-    let role = check_session(db, parent, &sess)?;
-    Ok((sess, role))
+/// What `check` found out about a worker.
+struct Checked {
+    role: Role,
+    /// None when its agent is stopped.
+    state: Option<PaneState>,
+    place: Place,
 }
 
-/// `check` for a session already read.
+/// Everything about the worker `sess` of `parent` that could refuse its
+/// promotion. Changes nothing.
+fn check(
+    db: &Db,
+    parent: &TaskRecord,
+    sess: &Session,
+    worktree: Option<&Path>,
+) -> Result<Checked, String> {
+    let name = &sess.name;
+    let role = check_session(db, parent, sess)?;
+    if switch::native_transcript(sess).is_none() {
+        return Err(format!(
+            "{name} has no conversation yet; try again in a moment"
+        ));
+    }
+    let state = commands::agent_alive(name).then(|| pane_state(name));
+    if state == Some(PaneState::Waiting) {
+        return Err(format!(
+            "{name} is stopped at a prompt; answer it first, then promote it"
+        ));
+    }
+    let place = place(sess, worktree, &session::load_sessions())?;
+    Ok(Checked { role, state, place })
+}
+
+/// Move the stopped `sess` to its folder and to a sub-task of its own.
+/// Returns the sub-task and how many uncommitted files stay in the folder it
+/// shared. An error leaves no new worktree and no new task.
+fn move_out(
+    db: &mut Db,
+    parent: &TaskRecord,
+    role: Role,
+    sess: &mut Session,
+    place: &Place,
+    title: Option<&str>,
+) -> Result<(TaskRecord, usize), String> {
+    let old_dir = PathBuf::from(&sess.worktree_path);
+    // Only a worker that gets a new worktree leaves edits behind.
+    let uncommitted = if *place == Place::New {
+        uncommitted_files(&old_dir)
+    } else {
+        0
+    };
+    let folder = folder(place, &old_dir, &sess.name)?;
+    let task = settle(db, parent, role, sess, folder.as_ref(), title);
+    if let (Err(_), Some(f)) = (&task, &folder) {
+        f.undo();
+    }
+    Ok((task?, uncommitted))
+}
+
+/// The role of `sess` in `parent`, or why it is no worker to promote.
 fn check_session(db: &Db, parent: &TaskRecord, sess: &Session) -> Result<Role, String> {
     let name = &sess.name;
     let role = match db.task_for_session(&sess.id) {
@@ -283,8 +308,22 @@ fn folder(place: &Place, old_dir: &Path, name: &str) -> Result<Option<Folder>, S
             old_dir.display()
         )
     })?;
-    let made = worktree::create_worktree_from(&repo, name, Some(&commit))
-        .map_err(|e| format!("worktree failed: {e}"))?;
+    let (path, branch) = (repo.worktrees_dir().join(name), worktree::branch_name(name));
+    let branch_ref = format!("refs/heads/{branch}");
+    let fresh = !path.exists()
+        && repo::git(
+            &repo.root,
+            &["rev-parse", "--verify", "--quiet", &branch_ref],
+        )
+        .is_none();
+    let made = worktree::create_worktree_from(&repo, name, Some(&commit)).map_err(|e| {
+        // git keeps both when a post-checkout hook fails. Never remove a
+        // branch or folder that was there before.
+        if fresh {
+            let _ = worktree::remove_worktree(&repo.root, &path, &branch);
+        }
+        format!("worktree failed: {e}")
+    })?;
     for w in &made.warnings {
         eprintln!("{w}");
     }
@@ -297,8 +336,8 @@ fn folder(place: &Place, old_dir: &Path, name: &str) -> Result<Option<Folder>, S
 }
 
 /// Point the stopped `sess` at its new folder and make it the orchestrator
-/// of a new sub-task. The database comes last, so an error before it leaves
-/// only `sess` and the pi conversation to put back.
+/// of a new sub-task. The database comes last, so an error leaves only `sess`
+/// to put back.
 fn settle(
     db: &mut Db,
     parent: &TaskRecord,
@@ -306,7 +345,6 @@ fn settle(
     sess: &mut Session,
     folder: Option<&Folder>,
     title: Option<&str>,
-    transcript: &Path,
 ) -> Result<TaskRecord, String> {
     let target = Target {
         backend: sess.backend,
@@ -320,10 +358,6 @@ fn settle(
         sess.repo_root = Some(f.repo.root.display().to_string());
         sess.base_ref = Some(f.repo.base_ref.clone());
         sess.branch = Some(f.branch.clone());
-        if sess.backend == Backend::Pi {
-            history::set_pi_cwd(transcript, &sess.worktree_path)
-                .map_err(|e| format!("cannot move the pi conversation: {e}"))?;
-        }
     }
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         sess.title = Some(t.to_string());
@@ -354,7 +388,7 @@ fn brief_of(db: &Db, task_id: &str, sess: &Session) -> Option<PathBuf> {
 }
 
 /// The brief a worker's first prompt names (`task::worker_prompt`).
-fn brief_in_prompt(prompt: &str) -> Option<PathBuf> {
+pub(crate) fn brief_in_prompt(prompt: &str) -> Option<PathBuf> {
     prompt
         .lines()
         .find_map(|l| l.strip_prefix("Your brief: "))

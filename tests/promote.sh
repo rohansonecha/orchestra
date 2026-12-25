@@ -93,8 +93,8 @@ mkdir -p "$(dirname "$BRIEF")"
 printf '> status: in_progress; waiting_for: none; round: 1\n\n# the brief\n' > "$BRIEF"
 CHAT="$(dirname "$BRIEF")/brief-chat.md"
 printf '> status: in_progress; waiting_for: none; round: 1\n\n# the chat\n' > "$CHAT"
-W1="$(worker)"; W2="$(worker)"; W3="$(worker)"; W4="$(worker "$CHAT")"
-for s in "$ORCH" "$W1" "$W2" "$W3" "$W4"; do transcript "$s"; wait_ready "$s"; done
+W1="$(worker)"; W2="$(worker)"; W3="$(worker)"; W4="$(worker "$CHAT")"; W5="$(worker)"
+for s in "$ORCH" "$W1" "$W2" "$W3" "$W4" "$W5"; do transcript "$s"; wait_ready "$s"; done
 echo two > "$SHARED/a.txt"
 echo new > "$SHARED/new.txt"
 
@@ -129,6 +129,8 @@ done
 check "plan.md: filled in" "$(grep -c '{{' <<<"$PLAN" || true)" 0
 STATUS="$("$BIN" task status --task "$PARENT")"
 check "parent's status: lists it" "$(has "Sub-tasks" "$STATUS") $(has '"chat"' "$STATUS")" "yes yes"
+check "sub-task's status: its goal" "$(has "Goal: chat. Brief: " "$("$BIN" task status --task "$SUB")")" yes
+check "sub-task's goal" "$("$BIN" task goal --task "$SUB")" "chat. Brief: $BRIEF"
 check "sub-task's status: names the parent" "$(has "Parent:" "$("$BIN" task status --task "$SUB")")" yes
 
 echo "--- refused ---"
@@ -171,6 +173,64 @@ check "undo: still a worker" "$(role_of "$W3")" implementer
 check "undo: no worktree" "$(git -C "$REPO" worktree list | grep -c "$W3" || true)" 0
 check "undo: no branch" "$(git -C "$REPO" branch --list "worktree-$W3")" ""
 check "undo: runs again" "$(tmux display-message -p -t "=$W3:" '#{pane_current_path}')" "$SHARED"
+
+runs_in() { tmux display-message -p -t "=$1:" '#{pane_current_path}'; }
+git -C "$REPO" branch "worktree-$W3"
+promote "$W3"; refused "no worktree" "worktree failed"
+check "no worktree: its old folder" "$(field "$W3" worktree_path) $(runs_in "$W3")" "$SHARED $SHARED"
+check "no worktree: the branch from before stays" "$(git -C "$REPO" branch --list --format='%(refname:short)' "worktree-$W3")" "worktree-$W3"
+git -C "$REPO" branch -q -D "worktree-$W3"
+HOOK="$REPO/.git/hooks/post-checkout"
+mkdir -p "$(dirname "$HOOK")"
+printf '#!/bin/sh\nexit 1\n' > "$HOOK"; chmod +x "$HOOK"
+promote "$W3"; refused "a failing hook" "worktree failed"
+check "a failing hook: no worktree, no branch" \
+    "$(git -C "$REPO" worktree list | grep -c "$W3" || true)$(git -C "$REPO" branch --list "worktree-$W3")" 0
+rm "$HOOK"
+
+echo "--- a slow promote of a worker that works and gets a message ---"
+# Making the worktree takes 3 s. As long as the agent runs, it goes on working.
+cat > "$HOOK" <<EOF
+#!/bin/bash
+touch "$HOME/hook-started"
+sleep 3
+unset \$(git rev-parse --local-env-vars)
+if command tmux -L "$ORCHESTRA_TMUX_SOCKET" has-session -t "=$W5" 2>/dev/null; then
+    cd "$SHARED" && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m late
+fi
+# Somebody resumes it on the board, which does not wait for the promote.
+command tmux -L "$ORCHESTRA_TMUX_SOCKET" new-session -d -s "$W5" -c "$SHARED" "sleep 60"
+EOF
+chmod +x "$HOOK"
+# hold_db <seconds>: nobody else can write to the database meanwhile.
+hold_db() { python3 -c '
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+db.execute("BEGIN IMMEDIATE")
+time.sleep(float(sys.argv[2]))
+db.execute("ROLLBACK")' "$DB" "$1"; }
+git -C "$SHARED" add a.txt
+commit "$SHARED" "just before"
+(
+    until_true 20 test -e "$HOME/hook-started"
+    "$BIN" resume "$W5" "hello meanwhile" > "$HOME/sender.out" 2>&1 & sender=$!
+    sleep 1
+    hold_db 2.7
+    wait "$sender" && echo 0 > "$HOME/sender.rc"
+) & SENDER=$!
+promote "$W5"
+wait "$SENDER" || true
+rm "$HOOK"
+NEW5="$REPO/.orchestra/worktrees/$W5"
+check "race: exit 0" "$RC $([ "$RC" = 0 ] || echo "$OUT")" "0 "
+check "race: runs in its own worktree" "$(runs_in "$W5")" "$NEW5"
+check "race: saved with it" "$(field "$W5" worktree_path) $(field "$W5" branch)" "$NEW5 worktree-$W5"
+check "race: the message arrives" "$(cat "$HOME/sender.rc" 2>/dev/null || cat "$HOME/sender.out") $(heard "$W5" "hello meanwhile" && echo yes)" "0 yes"
+check "race: told" "$(heard "$W5" "You are now a sub-task" && echo yes)" yes
+check "work: the last commit comes along" "$(git -C "$NEW5" log -1 --format='%H %s')" "$(git -C "$SHARED" log -1 --format='%H %s')"
+check "work: the agent was stopped first" "$(git -C "$SHARED" log -1 --format=%s)" "just before"
+check "work: its edits are counted" "$(has "1 uncommitted file(s) stay" "$OUT")" yes
+check "work: plan.md says to move them" "$(has "First: move your uncommitted edits" "$(cat "$HOME/.orchestra/tasks/$(task_of "$W5")/plan.md")")" yes
 
 echo "--- the parent hears of it ---"
 sed -i '1s/.*/> status: done; waiting_for: orchestrator; round: 1/' "$BRIEF"

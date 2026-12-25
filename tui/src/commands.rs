@@ -939,6 +939,23 @@ pub(crate) fn take_rename(sess: &mut Session, saved: Option<Session>) -> bool {
     true
 }
 
+/// Take the folder of `saved`, the session as it is on disk, when it was
+/// moved to another one since `sess` was read (`orchestra task worker
+/// promote`): resumed in the old one, it would work beside the others again.
+pub(crate) fn take_move(sess: &mut Session, saved: Option<&Session>) {
+    let Some(s) = saved
+        .filter(|s| (&s.worktree_path, &s.repo_root) != (&sess.worktree_path, &sess.repo_root))
+    else {
+        return;
+    };
+    sess.worktree_path = s.worktree_path.clone();
+    sess.repo_root = s.repo_root.clone();
+    sess.base_ref = s.base_ref.clone();
+    sess.branch = s.branch.clone();
+    sess.external_id = s.external_id.clone();
+    sess.origin = s.origin.clone();
+}
+
 /// Resume `sess` when it is stopped, then send it `message`. A session renamed
 /// since `sess` was read is followed to its new name. Orchestra does not
 /// stop the session in between; when something else did and nothing was
@@ -2622,6 +2639,30 @@ mod tests {
         assert_eq!(sess.branch.as_deref(), Some("worktree-lead-site"));
         assert_eq!(sess.external_id.as_deref(), Some("e1"));
         assert!(!take_rename(&mut sess, Some(saved)), "once");
+    }
+
+    #[test]
+    fn a_resume_follows_a_session_to_its_new_worktree() {
+        let mut sess = Session::new("w".into(), String::new(), "/r/a".into(), Backend::Claude);
+        let mut saved = sess.clone_for_read();
+        // Another title or id alone is no move.
+        saved.title = Some("chat".into());
+        saved.external_id = Some("e1".into());
+        take_move(&mut sess, None);
+        take_move(&mut sess, Some(&saved));
+        assert_eq!((&sess.title, &sess.external_id), (&None, &None));
+        saved.worktree_path = "/r/w".into();
+        saved.repo_root = Some("/r".into());
+        saved.base_ref = Some("origin/main".into());
+        saved.branch = Some("worktree-w".into());
+        saved.origin = crate::session::Origin::Resumed;
+        take_move(&mut sess, Some(&saved));
+        assert_eq!(sess.worktree_path, "/r/w");
+        assert_eq!(sess.repo_root.as_deref(), Some("/r"));
+        assert_eq!(sess.base_ref.as_deref(), Some("origin/main"));
+        assert_eq!(sess.branch.as_deref(), Some("worktree-w"));
+        assert_eq!(sess.external_id.as_deref(), Some("e1"));
+        assert_eq!(sess.origin, crate::session::Origin::Resumed);
     }
 
     #[test]
