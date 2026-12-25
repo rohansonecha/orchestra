@@ -107,6 +107,10 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | `POST /chats/<id>/stop`, `/resume` | | `{ok}` |
 | `DELETE /chats/<id>` | | `{ok, message}`; an orchestrator deletes its task and workers, a lead is forgotten; see "Deleting" |
 
+The page sends a chat message that got no answer again for up to 15 s, with the
+same `msg_id`. One that fails is marked in its box and in the sidebar until it is
+sent or edited.
+
 ```jsonc
 // Chat
 {

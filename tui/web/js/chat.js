@@ -1,7 +1,7 @@
 // chat.js — One chat: its header, the messages, the bar for approvals and
 // questions, and the composer.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
-import { path, post } from './api.js';
+import { path, post, retryLost } from './api.js';
 import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, store, useStore, undelivered } from './store.js';
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
@@ -422,7 +422,7 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
         placeholder=${chat.status === 'stopped' ? 'Stopped. Write to restart…' : `Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}
         onSend=${async msg => {
-          const r = await post(path('chats', id, 'messages'), msg);
+          const r = await retryLost(() => post(path('chats', id, 'messages'), msg));
           // The agent may draw a command's answer on its screen only, which the chat does not show.
           const command = /^\/[a-z][\w:-]*/.exec(msg.text.trim());
           if (command) toast(`Sent ${command[0]}. What it draws on the agent’s screen may show only in the TUI.`);

@@ -206,6 +206,51 @@ const fail = async () => { throw new Error('No answer'); };
   p.changedElsewhere('orchestra.theme', 'dark');
 }
 
+// A message that was not sent is marked, also after a reload, until it is
+// edited or sent again.
+{
+  const p = page();
+  const failed = async () => { p.edit('A', 'go'); await assert.rejects(p.send('A', fail)); };
+  await failed();
+  assert.equal(p.notSent('A'), 'No answer');
+  assert.equal(p.notSent('B'), '');
+  assert.equal(page({ disk: p.disk }).notSent('A'), 'No answer');
+  p.edit('A', 'go on');
+  assert.equal(p.notSent('A'), '');
+  assert.equal(page({ disk: p.disk }).notSent('A'), '');
+  await failed();
+  const net = gate();
+  const sending = p.send('A', () => net.wait);
+  assert.equal(p.notSent('A'), '');
+  net.open();
+  await sending;
+  assert.equal(p.notSent('A'), '');
+  assert.equal(page({ disk: p.disk }).notSent('A'), '');
+}
+
+// The page is closed while the request runs: nobody knows whether it arrived.
+{
+  const p = page();
+  p.edit('A', 'go');
+  p.send('A', () => new Promise(() => {}));
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(page({ disk: p.disk }).notSent('A'), 'No answer came');
+}
+
+// Another tab is sending the draft: not a failure.
+{
+  const p = page(), other = page();
+  p.edit('A', 'go');
+  other.edit('A', 'go');
+  other.send('A', () => new Promise(() => {}));
+  await new Promise(r => setTimeout(r, 0));
+  const raw = other.disk.getItem('orchestra.draft.A');
+  assert.ok(JSON.parse(raw).unsent);
+  p.changedElsewhere('orchestra.draft.A', raw);
+  assert.equal(p.get('A').text, 'go');
+  assert.equal(p.notSent('A'), '');
+}
+
 // Paste marking, as on the phone page (tests/pwa_paste.mjs has the rest).
 assert.deepEqual(editRanges([], 'aa', 'aaaa', 4, true), [[2, 4]]);
 assert.equal(isPaste('insertText', 'x'.repeat(801)), true);

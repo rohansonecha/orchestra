@@ -5,6 +5,7 @@ import { chatById, isDone, navigate, needsRohan, phaseOf, useRoute, useStore } f
 import { chatHref, chatMenu, holdMenu, leadHref, newTaskHref, projectMenu, taskMenu } from './actions.js';
 import { shownRows, taskRows } from './boardlogic.js';
 import { chatTitle } from './chat.js';
+import { UnsentMark } from './composer.js';
 import { Icon, IconButton, Menu, Modal, StatusDot, cx, isTouch, local, memo, timeAgo, useTick } from './ui.js';
 
 const enc = encodeURIComponent;
@@ -24,18 +25,19 @@ function useFolds() {
 
 const waitsFor = n => (n === 1 ? 'Waits for you' : `${n} wait for you`);
 
-const Row = memo(function Row({ href, active, depth = 0, status, icon, title, note, hint, mark, menu, menuTitle, cls }) {
+const Row = memo(function Row({ href, active, depth = 0, status, icon, title, note, hint, mark, menu, menuTitle, cls, chats = '' }) {
   const hold = useMemo(() => (menu ? holdMenu(menu, menuTitle) : {}), [menu, menuTitle]);
   return html`<div class=${cx('row', active && 'active', cls)} ...${hold}>
     <a href=${href} aria-current=${active ? 'page' : undefined} style=${`padding-left:${10 + depth * 14}px`} title=${hint ? `${title}\n${hint}` : title}>
       ${status ? html`<span class="row-lead"><${StatusDot} status=${status} /></span>` : icon && html`<span class="row-lead"><${Icon} name=${icon} size=${16} /></span>`}
       <span class="row-title ellipsis">${title}</span>
+      ${chats && html`<${UnsentMark} chats=${chats} />`}
       ${mark > 0 && html`<span class="row-waits" role="img" aria-label=${waitsFor(mark)} title=${waitsFor(mark)}>${mark}</span>`}
       ${note && html`<span class="row-note">${note}</span>`}
     </a>
     ${menu && html`<${Menu} class="row-more" title=${menuTitle} items=${menu} trigger=${html`<${IconButton} icon="more" label=${`More for ${title}`} size=${16} />`} />`}
   </div>`;
-}, (a, b) => ['href', 'active', 'depth', 'status', 'icon', 'title', 'note', 'hint', 'mark', 'cls', 'menuTitle', 'of'].every(k => a[k] === b[k]));
+}, (a, b) => ['href', 'active', 'depth', 'status', 'icon', 'title', 'note', 'hint', 'mark', 'cls', 'menuTitle', 'of', 'chats'].every(k => a[k] === b[k]));
 
 const ROLE = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', orchestrator: 'Orchestrator' };
 
@@ -46,9 +48,9 @@ function TaskRows({ state, task, depth, open, waits, chatId }) {
   const phase = phaseOf(state, task.phase);
   return html`
     <${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${!!first && chatId === first} depth=${depth}
-      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits}
+      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits} chats=${open ? first || '' : task.chats.join(' ')}
       menu=${() => taskMenu(state, task)} menuTitle=${task.title} />
-    ${workers.map(w => html`<${Row} key=${w.id} of=${w} href=${chatHref(w.id)} active=${chatId === w.id} depth=${depth + 1} cls="worker"
+    ${workers.map(w => html`<${Row} key=${w.id} of=${w} chats=${w.id} href=${chatHref(w.id)} active=${chatId === w.id} depth=${depth + 1} cls="worker"
       status=${w.status} title=${ROLE[w.role] || w.title || w.role} note=${w.model_label} menu=${() => chatMenu(state, w)} menuTitle=${`${ROLE[w.role] || w.role} · ${task.title}`} />`)}`;
 }
 
@@ -69,7 +71,7 @@ function Project({ state, project, chatId, folds, needs }) {
       <${IconButton} icon="plus" class="group-add" label=${`New task in ${project.name}`} size=${16} onClick=${() => navigate(newTaskHref(project.name))} />
     </div>
     ${open && html`<div class="rows">
-      ${lead ? html`<${Row} of=${lead} href=${chatHref(lead.id)} active=${chatId === lead.id} status=${lead.status} title="Orchestrator" note=${lead.model_label}
+      ${lead ? html`<${Row} of=${lead} chats=${lead.id} href=${chatHref(lead.id)} active=${chatId === lead.id} status=${lead.status} title="Orchestrator" note=${lead.model_label}
           cls="lead" menu=${() => chatMenu(state, lead)} menuTitle=${`${project.name} orchestrator`} />`
         : html`<${Row} href=${leadHref(project.name)} icon="chat" title="Message the orchestrator" cls="quiet" />`}
       ${shown.map(r => html`<${TaskRows} key=${r.task.id} ...${r} state=${state} chatId=${chatId} />`)}
@@ -137,7 +139,7 @@ export function Sidebar({ onClose, onSearch, phone }) {
       ${others.length > 0 && html`<section class="project others"><div class="group-head">
           <button type="button" class="group-toggle" aria-expanded=${String(othersOpen)} onClick=${() => folds.toggle('others', true)}>
             <${Icon} name="chevron-right" size=${13} class="turn" /><span>In no task</span>${!othersOpen && html`<span class="count">${others.length}</span>`}</button></div>
-        ${othersOpen && html`<div class="rows">${others.map(c => html`<${Row} key=${c.id} of=${c} href=${chatHref(c.id)} active=${chatId === c.id} status=${c.status}
+        ${othersOpen && html`<div class="rows">${others.map(c => html`<${Row} key=${c.id} of=${c} chats=${c.id} href=${chatHref(c.id)} active=${chatId === c.id} status=${c.status}
           title=${c.title || c.name} note=${timeAgo(c.last_activity)} menu=${() => chatMenu(state, c)} menuTitle=${c.title || c.name} />`)}</div>`}</section>`}
     </div>
     <div class="side-foot">

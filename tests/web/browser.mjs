@@ -33,6 +33,17 @@ page.on('console', m => {
 });
 
 let nr = 0, now = 'start', again = null; // the server started again
+// What became of the last requests that change something, for a failed step.
+// Never their bodies or headers: those hold the token.
+const requests = [];
+const note = (r, what) => {
+  if (r.method() === 'GET') return;
+  requests.push(`${Date.now() - started} ms  ${now}: ${r.method()} ${new URL(r.url()).pathname}${what}`);
+  if (requests.length > 30) requests.shift();
+};
+page.on('request', r => note(r, ''));
+page.on('response', r => note(r.request(), ` -> ${r.status()}`));
+page.on('requestfailed', r => note(r, ` -> requestfailed: ${r.failure()?.errorText}`));
 async function shot(name) {
   if (!SHOTS) return;
   mkdirSync(SHOTS, { recursive: true });
@@ -366,6 +377,55 @@ try {
     assert.equal(await said(B, 'draft for alpha'), 0);
   });
 
+  await step('a cut request is sent again', async () => {
+    await page.route('**/messages', r => r.abort('connectionreset'), { times: 1 });
+    await box().fill('cut on the way');
+    await send();
+    await show(answer('cut on the way'));
+    assert.equal(await said(A, 'cut on the way'), 1);
+    assert.equal(await kept().count(), 0);
+    // It arrived, and only the answer got lost.
+    const text = 'cut on the way back';
+    await page.route('**/messages', async r => { await r.fetch(); await r.abort('connectionreset'); }, { times: 1 });
+    await box().fill(text);
+    await send();
+    await boxIs(box(), '');
+    await until('alpha has it', () => said(A, text));
+    assert.equal(await said(A, text), 1);
+    await until('nothing is on its way', async () => !(await api(`chats/${A}`)).outbox.length);
+    assert.equal(await said(A, text), 1);
+    await show(answer(text));
+  });
+
+  await step('a message that was not sent stays marked', async () => {
+    const mark = title => page.locator('.side-list .project .row', { hasText: title }).locator('.row-unsent');
+    const line = page.locator('.dock .cbox-failed', { hasText: 'Not sent' });
+    await page.route('**/messages', r => r.abort('connectionreset'));
+    await box().fill('marked');
+    await send();
+    await openChat('Beta task');
+    await show(kept());
+    await gone(kept());
+    await openMenu();
+    await show(mark('Alpha task'));
+    assert.equal(await mark('Beta task').count(), 0);
+    await shot('marked in the sidebar');
+    if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
+    await openChat('Alpha task');
+    await show(line);
+    await page.reload();
+    await show(line);
+    await boxIs(box(), 'marked');
+    await shot('marked in its box');
+    await page.unroute('**/messages');
+    await send();
+    await show(answer('marked'));
+    assert.equal(await said(A, 'marked'), 1);
+    await gone(page.locator('.cbox-failed'));
+    await gone(page.locator('.row-unsent'));
+    await boxIs(box(), '');
+  });
+
   await step('not delivered: Resend and Discard', async () => {
     // Orchestra gives up after some 15 s: both chats at the same time.
     const drop = `${HOME}/fake-drop`, failed = page.locator('.pending.failed');
@@ -686,6 +746,7 @@ try {
   console.log(`ok  ${engine} ${size}  ${Math.round((Date.now() - started) / 1000)} s`);
 } catch (e) {
   console.log(`  FAIL: ${now}: ${e.stack}\n${errors.join('\n')}`);
+  console.log(`requests:\n${requests.join('\n')}`);
   console.log(await page.locator('body').innerText({ timeout: 2000 }).catch(() => '(no page)'));
   await shot('FAILED');
   // 3: the browser itself crashed, which says nothing about the page.

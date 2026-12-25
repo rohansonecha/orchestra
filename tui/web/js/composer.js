@@ -42,6 +42,19 @@ export function useDraft(owner) {
   return drafts.get(owner);
 }
 
+/** The sidebar's mark when a message of one of `chats` (ids joined by a space)
+ *  was not sent. */
+export function UnsentMark({ chats }) {
+  const [, redraw] = useState(0);
+  const ids = chats.split(' ').filter(Boolean);
+  useLayoutEffect(() => {
+    const ends = ids.map(id => drafts.subscribe(id, () => redraw(n => n + 1)));
+    return () => ends.forEach(end => end());
+  }, [chats]);
+  return ids.some(id => drafts.notSent(id))
+    ? html`<span class="row-unsent" role="img" aria-label="Message not sent" title="Message not sent">!</span>` : null;
+}
+
 const imagesOf = data => [...((data && data.files) || [])].filter(f => f.type.startsWith('image/'));
 
 // The note of a send that failed, by draft: what closes it. Not in the box,
@@ -143,6 +156,7 @@ function Box({ draftKey, placeholder, autofocus, disabled, onSend, onSent, onSto
   // close. The field itself needs the press, to place the caret. Safari moves
   // the focus of a tap on mousedown, Chromium already on pointerdown.
   const keep = e => { if (e.target !== el.current && document.activeElement === el.current) e.preventDefault(); };
+  const reason = drafts.notSent(draftKey).replace(/\.$/, '');
   const stopOnly = onStop && empty && !d.sending;
 
   return html`<div class=${cx('cbox', over && 'over')} ...${dropTarget} onPointerDown=${e => {
@@ -173,6 +187,7 @@ function Box({ draftKey, placeholder, autofocus, disabled, onSend, onSent, onSto
             disabled=${disabled || empty || d.sending} onClick=${submit}>
             ${d.sending ? html`<${Spinner} size=${17} />` : html`<${Icon} name="send" size=${20} />`}</button>`}
     </div>
+    ${reason && html`<div class="cbox-failed" role="status">Not sent: ${reason}</div>`}
   </div>`;
 }
 
