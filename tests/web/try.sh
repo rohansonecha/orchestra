@@ -41,7 +41,9 @@ start)
     (umask 077; mkdir -p "$home/.claude" "$home/.orchestra" "$home/.pi/agent" "$home/bin")
     ln -sf "$bin" "$home/bin/orchestra"
     ln -sfn "$root/skills" "$home/.orchestra/skills"
-    (umask 077; cp "$real/.orchestra/env" "$home/.orchestra/env"
+    (umask 077; # Only the keys the agents' models need; never the GitHub token.
+     grep -E '^export (SAIL_API_KEY|ORCHESTRA_API_KEY|ORCHESTRA_BASE_URL|ORCHESTRA_MODEL)=' \
+         "$real/.orchestra/env" > "$home/.orchestra/env"
      cp "$real"/.pi/agent/{models,settings}.json "$home/.pi/agent/" 2>/dev/null || true
      python3 - "$real" "$home" "$dir/repo" <<'PY'
 import json, os, sys
@@ -72,6 +74,6 @@ PY
     world "$bin" web token > /dev/null
     echo "http://127.0.0.1:$port  token in $home/.orchestra/web-token  repo $dir/repo";;
 run) cd "$dir/repo"; world "$@";;
-stop) end; rm -f "$home/.claude/.credentials.json" "$home/.orchestra/env";;
+stop) end; rm -f "$home/.claude/.credentials.json" "$home/.orchestra/env" "$home/.orchestra/env.bak";;
 *) echo "unknown command $cmd"; exit 2;;
 esac
