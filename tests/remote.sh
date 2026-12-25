@@ -147,6 +147,7 @@ field() { python3 -c "import json,sys; print(json.load(open('$O/sessions/$S/stat
 send() { timeout 40 "$BIN" send "$S" "$1" > "$HOME/sent" 2>&1; }
 says() { grep -qF -- "$1" "$LOG" 2>/dev/null; } # in the transcript here
 answers() { until_true "${2:-20}" says "$1"; }
+lose() { sail_do "lose/$1"; "$BIN" remote wake "$S" > /dev/null || true; } # one that sleeps is only missed when it is needed
 calls() { sail "len(s['calls'])"; }
 refused() { [ "$(sail "log.count('refused: $1')")" -gt 0 ]; }
 retry_now() { tmux send-keys -t "=$S:" Enter; } # the link waits 30 s after an error
@@ -283,7 +284,7 @@ test_lost() {
     sail_do reboot/sb_1
     ok "a box that started again without its processes answers" send "after a reboot"
     ok "with its conversation" answers "[3] you said: after a reboot" 40
-    sail_do lose/sb_1
+    lose sb_1
     ok "there is a new box" until_true 40 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"sb_2\"'"
     ok "which tells the agent" answers "Your Sailbox was lost and replaced" 40
     send "run: cat kept.txt loose.txt; git log -1 --format=%s"
@@ -327,12 +328,20 @@ import json, sys
 t = json.load(sys.stdin)['tasks'][0]
 assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/null"
     kill "$SERVE_PID"
+    # A worker with a box of its own.
+    mkdir -p "$O/tasks/$T"; echo "do it" > "$O/tasks/$T/brief.md"
+    "$BIN" task worker start --role tester --task "$T" --brief "$O/tasks/$T/brief.md" --remote > "$HOME/worker" 2>&1 || cat "$HOME/worker"
+    ok "a worker gets a box" until_true 40 sh -c "[ \"\$(sqlite3 '$DB' 'select count(*) from remote_boxes where ready_at > 0 and ended_at = 0')\" = 2 ]"
     "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
-    # The board cleans up two minutes after the move.
+    sleep 4
+    check "not right after the move" "$(box sb_1 | sed 's/sleeping/running/')" running
     sql "update phase_transitions set created_at = created_at - 130"
+    sql "update remote_boxes set created_at = created_at - 1000" # made before the move
+    ok "Done ends every box, with no board open" until_true 40 sh -c "[ \"\$('$BIN' remote list)\" = 'No session has a Sailbox.' ]"
+    check "at Sail too" "$(box sb_1) $(box sb_6)" "terminated terminated"
+    check "the commit and the file are here" "$(cat "$WT/c.txt") $(cat "$WT/late.txt")" "committed late"
     tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
-    ok "Done ends the box" until_true 40 is sb_1 terminated
-    ok "and removes the worktree" until_true 20 test ! -e "$WT"
+    ok "the board removes the worktree" until_true 40 test ! -e "$WT"
     local branch; branch="$(field branch)"
     check "the branch has the commit" "$(git -C "$REPO" show "$branch:c.txt" 2>&1)" committed
     check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
@@ -347,6 +356,7 @@ test_upgrade() {
     touch "$O/remote"
     ok "a start that fails says why" sh -c "! ( cd '$REPO' && '$BIN' spawn --remote --model claude:haiku --title Bad bad ) > '$HOME/bad' 2>&1 && grep -q 'spawn failed: ' '$HOME/bad'"
     check "and leaves no worktree" "$(ls "$REPO/.orchestra/worktrees" 2>/dev/null)" ""
+    check "and no session" "$(ls "$O/sessions" 2>/dev/null)" ""
     check "no box and no task" "$(sail "len(s['boxes'])") $(sql 'select count(*) from tasks')" "0 0"
     rm "$O/remote"
     # Each puts its own copy of orchestra in place, also under a link that runs.
@@ -362,8 +372,7 @@ test_upgrade() {
     cp "$BIN" "$O/bin/orchestra.new"; mv "$O/bin/orchestra.new" "$O/bin/orchestra"
     send "run: orchestra task status"
     ok "a call from a box works after an upgrade" answers "Sailbox running"
-    "$BIN" remote wake "$S" > /dev/null || true
-    sail_do "lose/$(sql "select box_id from remote_boxes where session_id='$ID'")"
+    lose "$(sql "select box_id from remote_boxes where session_id='$ID'")"
     ok "and a lost box is replaced" answers "Your Sailbox was lost and replaced" 40
     no_secrets
 }
@@ -433,7 +442,7 @@ test_heads() {
     ok "on the same branch" says "\nfeat-b\n1\""
     send "run: git checkout -q feat-a && echo a2 > a2.txt && git add . && git commit -qm A2 && git stash drop -q"
     ok "a commit on one moves it here" until_true 20 sh -c "git -C '$REPO' log -1 --format=%s feat-a | grep -qx A2"
-    sail_do lose/sb_2
+    lose sb_2
     ok "there is a third box" answers "Your Sailbox was lost and replaced" 60
     send "run: git log -1 --format=%s feat-b; git log -1 --format=%s; git branch --show-current; git stash list | wc -l"
     ok "it has them too" answers "exit 0: B\nA2\nfeat-a\n0" 30

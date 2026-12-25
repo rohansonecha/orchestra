@@ -16,7 +16,7 @@ use crate::docs::{self, DocStatus};
 use crate::docwatch;
 use crate::paths;
 use crate::phases::Phases;
-use crate::remote::Saved;
+use crate::remote::{self, Saved};
 use crate::session::{self, Session, StopReason};
 use crate::spawn;
 use crate::task::Role;
@@ -208,11 +208,23 @@ pub fn stop_member(sess: &mut Session, why: &str) -> bool {
 }
 
 /// After a task moved to `to` (CLI, PWA or TUI): stop its finished workers,
+<<<<<<< main
 /// or every worker when it moved to Done. Only running agents that are not at
 /// work are stopped (`session_may_stop`; for Done also `DoneMember::busy`).
 /// The orchestrator is left alone: a Done task is cleaned up later by
 /// `orchestra watch` (`tidy`), once the orchestrator has had its notice and
 /// gone idle. Returns the names stopped.
+||||||| base
+/// or every worker when it moved to Done. Only running agents whose
+/// pane is idle are stopped. The orchestrator is left alone: a Done task is
+/// cleaned up later by `orchestra watch` (`tidy`), once the orchestrator has
+/// had its notice and gone idle. Returns the names stopped.
+=======
+/// or every worker when it moved to Done. Only running agents whose
+/// pane is idle are stopped. The orchestrator is left alone: a Done task is
+/// cleaned up later by `orchestra watch` (`tidy`), once the orchestrator has
+/// had its notice and gone idle, and so are its Sailboxes (`end_done_boxes`). Returns the names stopped.
+>>>>>>> ours
 pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let mut stopped = Vec::new();
     let Some(task) = db.task(task_id) else {
@@ -441,7 +453,7 @@ pub fn stuck(now: u64) -> bool {
     overdue(STARTED.load(Ordering::SeqCst), now)
 }
 
-fn overdue(started: u64, now: u64) -> bool {
+pub(crate) fn overdue(started: u64, now: u64) -> bool {
     started != 0 && now.saturating_sub(started) > STUCK_SECS
 }
 
@@ -647,6 +659,80 @@ pub(crate) fn last_write(s: &Session) -> Option<u64> {
     at.duration_since(std::time::UNIX_EPOCH)
         .ok()
         .map(|d| d.as_secs())
+}
+
+/// A box made after the move to Done is a chat somebody took up again: it ends
+/// after it has slept this long.
+const TAKEN_UP_SECS: u64 = 3600;
+
+/// A Sailbox of a session of a Done task, as `box_may_end` sees it.
+#[derive(Debug, Clone, Copy)]
+struct DoneBox {
+    done_at: Option<u64>,
+    made_at: u64,
+    /// Since when it sleeps; None while it does not.
+    asleep_since: Option<u64>,
+    /// Its running agent; None when that is stopped.
+    stop: Option<StopFacts>,
+    /// A message for the session is on its way.
+    message: bool,
+    /// When ending it last failed.
+    failed_at: Option<u64>,
+}
+
+fn box_may_end(b: DoneBox, now: u64) -> bool {
+    let since = |at: u64| now.saturating_sub(at);
+    let Some(done) = b.done_at else { return false };
+    let unused = b.made_at <= done || b.asleep_since.is_some_and(|a| since(a) >= TAKEN_UP_SECS);
+    since(done) >= DONE_GRACE_SECS
+        && unused
+        && !b.message
+        && b.stop.is_none_or(session_may_stop)
+        && b.failed_at.is_none_or(|at| since(at) > RETRY_KEPT_SECS)
+}
+
+/// End the Sailboxes of Done tasks, their work saved first: also those that
+/// `tidy` does not see, of a chat taken up again after its cleanup. Worktrees
+/// and branches are left to `cleanup_done`. `failed`: external id of a box
+/// to when ending it failed.
+pub fn end_done_boxes(db: &Db, failed: &mut HashMap<String, u64>, now: u64) -> Result<(), String> {
+    let phases = db.phases();
+    let live = session::tmux_sessions();
+    // As in `tidy`: tmux could not be read.
+    if live.is_empty() {
+        return Ok(());
+    }
+    for row in db.remote_live()? {
+        let Some((task, _)) = db.task_for_session(&row.session_id) else {
+            continue;
+        };
+        if !phases.is_last(&task.phase) {
+            continue;
+        }
+        let Some(mut sess) = spawn::find_session(&row.session_id) else {
+            continue;
+        };
+        let runs = live.contains_key(&sess.name);
+        let facts = DoneBox {
+            done_at: db.transitions_for(&task.id).last().map(|t| t.created_at),
+            made_at: row.created_at,
+            asleep_since: (row.state == remote::SLEEPING).then(|| row.ran_at.max(row.saved_at)),
+            stop: runs.then(|| stop_facts(&sess, &live, now)),
+            message: db.outbox_waits(&sess.id),
+            failed_at: failed.get(&row.external_id).copied(),
+        };
+        if !box_may_end(facts, now)
+            || (runs && !stop_member(&mut sess, &format!("task {} is done", short(&task.id))))
+        {
+            continue;
+        }
+        if let Err(e) = remote::upkeep::end(db, &sess) {
+            remote::log(&format!("{} not ended: {e}", row.box_id));
+            let _ = db.remote_set_note(&row.external_id, &format!("not ended: {e}"));
+            failed.insert(row.external_id.clone(), now);
+        }
+    }
+    Ok(())
 }
 
 /// What `cleanup_done` did.
@@ -1085,6 +1171,116 @@ mod tests {
     }
 
     const NOW: u64 = 1_000_000;
+
+    #[test]
+    fn a_box_of_a_done_task_ends_when_nobody_uses_it() {
+        let done = NOW - DONE_GRACE_SECS;
+        let good = DoneBox {
+            done_at: Some(done),
+            made_at: done - 1000,
+            asleep_since: None,
+            stop: Some(idle()),
+            message: false,
+            failed_at: None,
+        };
+        let busy = |pane| Some(StopFacts { pane, ..idle() });
+        let later = DoneBox {
+            done_at: Some(NOW - 9000),
+            made_at: NOW - 8000,
+            asleep_since: Some(NOW - 3600),
+            ..good
+        };
+        for (what, b, want) in [
+            ("idle", good, true),
+            ("stopped", DoneBox { stop: None, ..good }, true),
+            (
+                "just moved",
+                DoneBox {
+                    done_at: Some(done + 1),
+                    ..good
+                },
+                false,
+            ),
+            (
+                "move unknown",
+                DoneBox {
+                    done_at: None,
+                    ..good
+                },
+                false,
+            ),
+            (
+                "working",
+                DoneBox {
+                    stop: busy(PaneState::Working),
+                    ..good
+                },
+                false,
+            ),
+            (
+                "asking",
+                DoneBox {
+                    stop: busy(PaneState::Waiting),
+                    ..good
+                },
+                false,
+            ),
+            (
+                "open",
+                DoneBox {
+                    stop: Some(StopFacts {
+                        attached: true,
+                        ..idle()
+                    }),
+                    ..good
+                },
+                false,
+            ),
+            (
+                "message",
+                DoneBox {
+                    message: true,
+                    ..good
+                },
+                false,
+            ),
+            (
+                "failed lately",
+                DoneBox {
+                    failed_at: Some(NOW - RETRY_KEPT_SECS),
+                    ..good
+                },
+                false,
+            ),
+            (
+                "failed long ago",
+                DoneBox {
+                    failed_at: Some(NOW - RETRY_KEPT_SECS - 1),
+                    ..good
+                },
+                true,
+            ),
+            ("taken up, asleep an hour", later, true),
+            (
+                "taken up, asleep less",
+                DoneBox {
+                    asleep_since: Some(NOW - 3599),
+                    ..later
+                },
+                false,
+            ),
+            (
+                "taken up, awake",
+                DoneBox {
+                    asleep_since: None,
+                    ..later
+                },
+                false,
+            ),
+        ] {
+            assert_eq!(box_may_end(b, NOW), want, "{what}");
+        }
+    }
 
     fn worker(id: &str) -> TidyMember {
         TidyMember {

@@ -39,9 +39,10 @@ fn policy_prefix(install: &str) -> String {
     format!("orchestra-{install}-")
 }
 
-/// Sail puts a box to sleep by itself after this long without traffic, should
-/// the link not do it.
-const BACKSTOP_SLEEP: u32 = 600;
+/// Asked of Sail: sleep after this long without traffic. A real box did not
+/// do it within 20 minutes, so do not count on it: the link puts a box to
+/// sleep, and the watcher one without a link (upkeep.rs).
+const AUTO_SLEEP: u32 = 600;
 /// Sail ends a box nobody used for this long; its work was saved here.
 const IDLE_END: u32 = 14 * 24 * 3600;
 const TEST_LIFETIME: u32 = 4 * 3600;
@@ -215,7 +216,7 @@ fn make(
     let mut new = NewBox::new(&app, &format!("orchestra-{}", sess.name), &row.external_id);
     new.image = "BASE_IMAGE_DEVBOX";
     (new.vcpus, new.memory_gib, new.disk_gib) = (c.vcpus, c.memory_gib, c.disk_gib);
-    new.sleep_after = Some(BACKSTOP_SLEEP);
+    new.sleep_after = Some(AUTO_SLEEP);
     new.terminate_after_idle = Some(IDLE_END);
     new.policy = Some(policy.clone());
     if crate::tmux::test_mode() {

@@ -34,12 +34,27 @@ const YOUNG: u64 = 600;
 pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
     match db.remote_of(&sess.id)? {
         Some(row) => end_box(db, &row, true),
-        None => Ok(Saved::Same),
+        None => Ok(ended_before(&sess.id)),
+    }
+}
+
+/// What the end of a box that another process ended came to.
+fn ended_before(session_id: &str) -> Saved {
+    if super::kept_aside(session_id) {
+        Saved::Aside
+    } else {
+        Saved::Same
     }
 }
 
 /// `end` for a box whose session may be gone. `apply` as in `save_box`.
 pub fn end_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
+    // The board and `orchestra watch` may both end the boxes of a Done task.
+    let _lock = crate::lead::lock(&format!("remote-end-{}", row.session_id))?;
+    let live = db.remote_of(&row.session_id)?;
+    if live.is_none_or(|r| r.external_id != row.external_id) {
+        return Ok(ended_before(&row.session_id));
+    }
     let mut saved = Saved::Same;
     if !row.box_id.is_empty() {
         let sail = Sail::open().map_err(setup::said)?;
@@ -164,6 +179,8 @@ struct Times {
     ends: HashMap<String, u64>,
     /// External id of a box that runs without a link to when it is asked.
     ask: HashMap<String, u64>,
+    /// As `ends`, for boxes of Done tasks.
+    done: HashMap<String, u64>,
 }
 
 static TIMES: Mutex<Option<Times>> = Mutex::new(None);
@@ -217,6 +234,7 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
         t.listed = now;
         let running = states(db, &live)?;
         unlinked(db, &mut t.ask, &running, now);
+        crate::cleanup::end_done_boxes(db, &mut t.done, now)?;
         if let Err(e) = setup::refresh_tokens(db) {
             super::log(&format!("tokens not renewed: {e}"));
         }
@@ -252,7 +270,8 @@ fn soon(secs: u64) -> u64 {
 }
 
 /// Put to sleep the boxes among `running` that have no link to do it: their
-/// pane ended without a stop. `ask`: when each is asked.
+/// pane ended without a stop. Nothing else stops what they cost: Sail's own
+/// sleep did not act within 20 minutes on a real box. `ask`: when each is asked.
 fn unlinked(db: &Db, ask: &mut HashMap<String, u64>, running: &[&RemoteBox], now: u64) {
     ask.retain(|x, _| running.iter().any(|r| r.external_id == *x));
     for row in running.iter().filter(|r| r.ready_at > 0) {
