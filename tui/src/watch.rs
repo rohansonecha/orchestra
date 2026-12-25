@@ -129,6 +129,10 @@ pub fn run() -> anyhow::Result<()> {
     let mut env_backup = crate::env_backup::EnvBackup::default();
     loop {
         let now = session::unix_now();
+        // Then no cleanup and no work on the Sailboxes starts in this pass:
+        // the restart waits for them, and work started in every pass would
+        // put it off for ever.
+        let changed = mtime(&exe) != built;
         match db.take_watcher_lease(std::process::id(), now) {
             Ok(true) => {
                 refused = 0;
@@ -148,8 +152,10 @@ pub fn run() -> anyhow::Result<()> {
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
-                crate::cleanup::tick(now, true);
-                crate::remote::upkeep::tick(now);
+                if !changed {
+                    crate::cleanup::tick(now, true);
+                    crate::remote::upkeep::tick(now);
+                }
                 env_backup.tick();
             }
             Ok(false) => {
@@ -169,7 +175,9 @@ pub fn run() -> anyhow::Result<()> {
                 ));
                 // Finished workers and idle sessions are stopped all the
                 // same. A Done task waits: its cleanup could not be recorded.
-                crate::cleanup::tick(now, false);
+                if !changed {
+                    crate::cleanup::tick(now, false);
+                }
             }
         }
         let stuck = crate::cleanup::stuck(now);
@@ -177,7 +185,7 @@ pub fn run() -> anyhow::Result<()> {
             log("a cleanup has run for over 10 minutes");
         }
         was_stuck = stuck;
-        if mtime(&exe) != built && !halfway(now) {
+        if changed && !halfway(now) {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
             let e = std::process::Command::new(&exe).arg("watch").exec();
