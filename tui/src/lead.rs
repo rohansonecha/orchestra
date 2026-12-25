@@ -13,7 +13,7 @@ use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::phases::Phases;
 use crate::repo;
-use crate::session::{self, Session};
+use crate::session::{self, ClaudeProc, Session};
 use crate::spawn;
 use crate::switch::Target;
 use crate::task::{self, ApprovalPoint, Role};
@@ -412,22 +412,24 @@ pub(crate) fn task_title(db: &Db, task: &TaskRecord) -> String {
 }
 
 /// One session's state for `orchestra project status`.
-fn live_state(s: &Session) -> &'static str {
+fn live_state(s: &Session, procs: &[ClaudeProc]) -> &'static str {
     if !commands::agent_alive(&s.name) {
         return "stopped";
     }
     match crate::app::pane_state(&s.name) {
         crate::app::PaneState::Working => "working",
         crate::app::PaneState::Waiting => "waiting",
+        crate::app::PaneState::Idle if crate::switch::turn_error(s, procs).is_some() => "failing",
         crate::app::PaneState::Idle => "idle",
     }
 }
 
 /// A task's state from all its sessions (role, state): `waiting (<roles>)`
-/// if any session asks, else `working (<roles>)` if any works, else its
+/// if any session asks, else `failing (<roles>)` if any one's last turn ended
+/// in an API error, else `working (<roles>)` if any works, else its
 /// orchestrator's own `idle` or `stopped`.
 pub(crate) fn task_state(sessions: &[(Role, &str)]) -> String {
-    for want in ["waiting", "working"] {
+    for want in ["waiting", "failing", "working"] {
         let mut roles: Vec<&str> = Vec::new();
         for (r, st) in sessions {
             if *st == want && !roles.contains(&r.as_str()) {
@@ -451,6 +453,12 @@ pub(crate) fn ask_line(role: Role, session: &str, prompt: &str) -> String {
         "⚠ {} {session} is stopped at a prompt: {prompt}",
         role.as_str()
     )
+}
+
+/// The line under a task, or the project, whose session's last turn ended in
+/// an API error.
+pub(crate) fn fail_line(role: Role, session: &str, error: &str) -> String {
+    format!("⚠ {} {session} is failing: {error}", role.as_str())
 }
 
 /// The `waits for` column: Rohan while a session is stopped at a prompt,
@@ -490,9 +498,18 @@ pub fn status_text(db: &Db, project: &str) -> String {
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "none".into());
     let mut out = format!("Project {project} · default mode: {mode} · lead: {lead_name}\n");
-    if let Some(s) = lead_sess.as_ref().filter(|s| live_state(s) == "waiting") {
-        let prompt = crate::app::pane_prompt(&s.name);
-        out.push_str(&ask_line(Role::Orchestrator, &s.name, &prompt));
+    let procs = session::claude_procs();
+    // The line for a session that needs someone, by its `live_state`.
+    let trouble = |role: Role, s: &Session, state: &str| match state {
+        "waiting" => Some(ask_line(role, &s.name, &crate::app::pane_prompt(&s.name))),
+        "failing" => crate::switch::turn_error(s, &procs).map(|e| fail_line(role, &s.name, &e)),
+        _ => None,
+    };
+    if let Some(line) = lead_sess
+        .as_ref()
+        .and_then(|s| trouble(Role::Orchestrator, s, live_state(s, &procs)))
+    {
+        out.push_str(&line);
         out.push('\n');
     }
     let mut tasks: Vec<TaskRecord> = db
@@ -534,16 +551,16 @@ pub fn status_text(db: &Db, project: &str) -> String {
             .collect();
         let states: Vec<(Role, &'static str)> = sessions
             .iter()
-            .map(|(role, s)| (*role, live_state(s)))
+            .map(|(role, s)| (*role, live_state(s, &procs)))
             .collect();
-        let asks: Vec<String> = sessions
+        let lines: Vec<String> = sessions
             .iter()
             .zip(&states)
-            .filter(|(_, (_, state))| *state == "waiting")
-            .map(|((role, s), _)| ask_line(*role, &s.name, &crate::app::pane_prompt(&s.name)))
+            .filter_map(|((role, s), (_, state))| trouble(*role, s, state))
             .collect();
+        let asking = states.iter().any(|(_, state)| *state == "waiting");
         let state = task_state(&states);
-        let waiting = waits_for(!asks.is_empty(), current_doc_status(&phases, t));
+        let waiting = waits_for(asking, current_doc_status(&phases, t));
         let star = if by_lead.contains(&t.id) { "*" } else { "" };
         let phase = match db.entered_at(&t.id, &t.phase) {
             Some(at) => format!("{} {}", phases.label(&t.phase), since(at, now)),
@@ -562,8 +579,8 @@ pub fn status_text(db: &Db, project: &str) -> String {
             waiting,
             task_title(db, t),
         ));
-        for ask in &asks {
-            out.push_str(&format!("{:15}{ask}\n", ""));
+        for line in &lines {
+            out.push_str(&format!("{:15}{line}\n", ""));
         }
     }
     let week_ago = session::unix_now().saturating_sub(7 * 24 * 3600);
@@ -1476,6 +1493,19 @@ mod tests {
             task_state(&[
                 (Orchestrator, "idle"),
                 (Tester, "working"),
+                (Reviewer, "waiting")
+            ]),
+            "waiting (reviewer)"
+        );
+        // Then one whose last turn failed.
+        assert_eq!(
+            task_state(&[(Orchestrator, "working"), (Tester, "failing")]),
+            "failing (tester)"
+        );
+        assert_eq!(
+            task_state(&[
+                (Orchestrator, "working"),
+                (Tester, "failing"),
                 (Reviewer, "waiting")
             ]),
             "waiting (reviewer)"

@@ -17,7 +17,7 @@ use crate::lead::LockFile;
 use crate::message::{without_tags, Message};
 use crate::paths;
 use crate::proc;
-use crate::session::{sq, Backend, Session};
+use crate::session::{self, sq, Backend, Session};
 use crate::switch;
 
 pub const CODE_REVIEW: &str = "\
@@ -767,9 +767,7 @@ pub struct Mark {
 /// The transcript of `sess` as it is now, at the id Claude Code may have
 /// moved it to (nothing is saved).
 fn current_transcript(sess: &Session) -> Option<PathBuf> {
-    let mut copy = sess.clone_for_read();
-    crate::session::follow_claude_rotation(&mut copy);
-    switch::native_transcript(&copy)
+    switch::native_transcript(&session::followed(sess, &session::claude_procs()))
 }
 
 fn mark(sess: &Session) -> Mark {

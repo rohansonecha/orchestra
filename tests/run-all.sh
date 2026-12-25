@@ -31,6 +31,10 @@ echo "--- Artifact gate ---"
 python3 "$SCRIPT_DIR/artifact_gate.py"
 echo ""
 
+echo "--- pi extension ---"
+node "$SCRIPT_DIR/image_limit.mjs"
+echo ""
+
 echo "--- Rust unit tests ---"
 cd "$SCRIPT_DIR/../tui" && env -u TMUX cargo test --quiet
 echo ""

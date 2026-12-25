@@ -134,6 +134,11 @@ pub(crate) fn delete_token(input: &mut String, cursor: &mut usize, pastes: &[Str
 }
 
 pub(crate) fn handle_rhs_reply_key(app: &mut App, key: event::KeyEvent) -> bool {
+    // The picker that `/switch` opened from this box.
+    if matches!(app.overlay, Some(Overlay::Picker(_))) {
+        handle_overlay_key(app, key);
+        return false;
+    }
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {

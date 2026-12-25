@@ -11,7 +11,8 @@
 //   /switch <target>              move the selected session to another
 //                                 agent/model, keeping the conversation
 //   /rename <name>
-//   (the RHS reply box runs only REPLY_BOX_COMMANDS; see parse_reply)
+//   (the RHS reply box runs only REPLY_BOX_COMMANDS and /switch; see
+//   parse_reply)
 //
 // Parsing is intentionally strict: a `/rename` command must have a name.
 // Anything else falls through to `Other` so the caller can show an error
@@ -132,13 +133,15 @@ pub const REPLY_BOX_COMMANDS: &[&str] = &[
     "report", "spawn", "subtask", "phase", "suspend", "issue", "feature", "qq",
 ];
 
-/// A reply-box line that is one of `REPLY_BOX_COMMANDS`: (name, args).
+/// A reply-box line that is one of `REPLY_BOX_COMMANDS`, or `/switch`, which
+/// no agent has as a built-in either: (name, args).
 /// None for anything else, which the caller sends to the agent.
 pub fn parse_reply(input: &str) -> Option<(String, String)> {
     match parse(input) {
         DispatchCommand::Session { name, args } if REPLY_BOX_COMMANDS.contains(&name.as_str()) => {
             Some((name, args))
         }
+        DispatchCommand::Switch { target } => Some(("switch".into(), target)),
         _ => None,
     }
 }
@@ -169,6 +172,8 @@ mod tests {
             ("/issue x", "issue", "x"),
             ("/feature x", "feature", "x"),
             ("/qq x", "qq", "x"),
+            ("/switch", "switch", ""),
+            ("/switch claude:opus", "switch", "claude:opus"),
         ] {
             assert_eq!(
                 parse_reply(input),

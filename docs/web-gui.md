@@ -48,10 +48,11 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
   "tasks": [{
     "id", "project", "kind": "feature|bug|review|qq", "title", "phase",
     "parent_id": null, "mode": "loop"|"autopilot", "model": "<spec>"|null,
-    "status": "working|waiting|ready|starting|stopped",   // over all its sessions
+    "status": "working|waiting|failing|ready|starting|stopped",   // over all its sessions
     "chats": ["<chat id>"],                                // its orchestrator first
     "needs_rohan": {"doc": "plan", "gate": "plan"|"merge"|null} | null,
     "asks": ["Which color?", "implementer asks: …"],       // its orchestrator's question has no name before it
+    "errors": ["failing: 400: …", "implementer failing: …"],   // its failing sessions, named like those in asks
     "stuck": "…"|null,
     "docs": [{"key", "label", "exists", "status": {"state","waiting_for","round"}|null}],
     "created_at", "updated_at"
@@ -61,7 +62,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "role": "lead|orchestrator|implementer|tester|reviewer|session",  // session: in no task
     "task_id": null, "project": "default"|null,
     "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
-    "status": "working|waiting|ready|starting|stopped", "switching": "<label>"|null,
+    "status": "working|waiting|failing|ready|starting|stopped", "switching": "<label>"|null,
+    "error": "400: too long"|null,                      // status failing: the API error its last turn ended on
     "switch_error": "<why the last switch failed>"|null,  // until the next one
     "last_activity", "cwd",                             // last_activity: to the minute
     "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",

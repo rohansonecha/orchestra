@@ -308,6 +308,7 @@ bash "$ORCHESTRA_HOME/setup/gh.sh" "$BIN_DIR" | while IFS= read -r line; do info
 # quiet startup. Existing pi settings are kept; only missing keys are added.
 mkdir -p "$HOME/.pi/agent/extensions" "$HOME/.pi/agent/themes"
 ln -sfn "$ORCHESTRA_HOME/pi/extensions/claude-look.ts" "$HOME/.pi/agent/extensions/claude-look.ts"
+ln -sfn "$ORCHESTRA_HOME/pi/extensions/image-limit.js" "$HOME/.pi/agent/extensions/image-limit.js"
 ln -sfn "$ORCHESTRA_HOME/pi/themes/orchestra-light.json" "$HOME/.pi/agent/themes/orchestra-light.json"
 ln -sfn "$ORCHESTRA_HOME/pi/themes/orchestra-dark.json" "$HOME/.pi/agent/themes/orchestra-dark.json"
 python3 - "$HOME/.pi/agent/settings.json" <<'PY' || warn "could not update pi settings"
@@ -318,7 +319,7 @@ for k, v in {"theme": "orchestra-light", "hideThinkingBlock": True, "quietStartu
     s.setdefault(k, v)
 json.dump(s, open(p, "w"), indent=2)
 PY
-ok "pi: claude-look extension, orchestra themes, quiet settings"
+ok "pi: claude-look and image-limit extensions, orchestra themes, quiet settings"
 
 # --------------------------------------------------------------------------
 # Done

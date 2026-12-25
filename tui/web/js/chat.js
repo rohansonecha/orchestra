@@ -216,7 +216,7 @@ function Thread({ data, onSentRef }) {
         ${list}
         ${live && html`<div class="msg agent live"><${Markdown} text=${live} /></div>`}
         <div class="activity" aria-live="polite">${busy && html`<span class="working-mark" /><span class="ellipsis">${chat.status === 'starting' ? 'Starting…' : activity || 'Working…'}</span>`}</div>
-        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${chat.status === 'ready' && !chat.switching} queued=${queued} outbox=${outbox} />`}
+        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${(chat.status === 'ready' || chat.status === 'failing') && !chat.switching} queued=${queued} outbox=${outbox} />`}
       </div>
     </div>
     ${away && html`<button type="button" class=${cx('to-end', fresh && 'fresh')} onClick=${() => toEnd(true)}>
@@ -306,7 +306,9 @@ function Bars({ data, state, onReply, docOpen }) {
   const { chat, task, prompt } = data;
   const own = task && chat.role === 'orchestrator' && !isDone(state, task);
   // Its own question is the bar with the buttons.
-  const workers = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(c => c && c.status === 'waiting') : [];
+  const others = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(Boolean) : [];
+  const workers = others.filter(c => c.status === 'waiting');
+  const failing = others.filter(c => c.status === 'failing');
   const says = w => (task.asks || []).find(a => a.startsWith(`${w.role} asks`)) || `${w.role} asks a question`;
   return html`
     <${SwitchError} chat=${chat} />
@@ -315,6 +317,9 @@ function Bars({ data, state, onReply, docOpen }) {
     ${own && task.stuck && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Stuck: ${task.stuck}</div></div>`}
     ${workers.map(w => html`<div class="bar slim blue" key=${w.id}><${Icon} name="question" /><div class="bar-text">The ${says(w)}</div>
       <${Button} size="small" onClick=${() => navigate(chatHref(w.id))}>Open<//></div>`)}
+    ${failing.map(w => html`<div class="bar slim warn" key=${w.id}><${Icon} name="warning" /><div class="bar-text">The ${w.role} is failing: ${w.error}</div>
+      <${Button} size="small" onClick=${() => navigate(chatHref(w.id))}>Open<//></div>`)}
+    ${chat.status === 'failing' && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Failing: ${chat.error}. A message tries again; another model may work.</div></div>`}
     ${chat.status === 'waiting' && html`<${PromptBar} key=${chat.id} id=${chat.id} prompt=${prompt} />`}
     ${own && task.needs_rohan && !(docOpen && docOpen === task.needs_rohan.doc) && html`<${ApprovalBar} key=${task.id} task=${task} state=${state} onReply=${onReply} />`}`;
 }

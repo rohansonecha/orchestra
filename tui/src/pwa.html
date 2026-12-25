@@ -87,12 +87,14 @@
   }
   .dot.working { background: var(--yellow); animation: pulse 1.2s infinite; }
   .dot.ready { background: var(--green); }
+  .dot.failing { background: var(--red); }
   .dot.waiting { background: var(--blue); animation: pulse 1.2s infinite; }
   .dot.starting { background: var(--accent); animation: pulse 1.2s infinite; }
   @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
   .card-title { font-weight: 600; font-size: 15px; line-height: 1.35; word-break: break-word; }
   .card-stuck { color: #e5484d; font-size: 13px; }
   .card-asks { color: var(--blue); font-size: 13px; }
+  .card-errors { color: var(--red); font-size: 13px; }
   .card-meta {
     margin-top: 6px; padding-left: 17px; font-size: 12px; color: var(--muted);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -201,6 +203,7 @@
     font-weight: 600; font-size: 14px; padding: 6px 0;
   }
   .working-bar.waiting { color: var(--blue); }
+  .working-bar.failing { color: var(--red); }
   .working-bar .dot { margin-top: 5.5px; }
   .queued-label { color: var(--muted); font-size: 12px; margin: 8px 0 4px; }
   .msg-user.queued { opacity: 0.55; font-style: italic; }
@@ -447,7 +450,7 @@ function filteredTasks(phase) {
   if (phase === ORCHESTRATE.id) {
     return state.leads
       .filter(l => !state.project || l.project === state.project)
-      .map(l => ({ id: l.id, title: l.project, status: l.status, project: l.project, note: l.note, asks: l.asks, lead: true }));
+      .map(l => ({ id: l.id, title: l.project, status: l.status, project: l.project, note: l.note, asks: l.asks, errors: l.errors, lead: true }));
   }
   return state.tasks.filter(t => t.phase === phase && (!state.project || t.project === state.project));
 }
@@ -508,6 +511,7 @@ function renderBoard() {
         ${c.stuck ? `<div class="card-stuck">⚠ stuck: ${esc(c.stuck)}</div>` : ''}
       </div>
       ${(c.asks || []).map(a => `<div class="card-asks">⚠ ${esc(a)}</div>`).join('')}
+      ${(c.errors || []).map(e => `<div class="card-errors">⚠ ${esc(e)}</div>`).join('')}
       <div class="card-meta"><span>${esc(c.note || 'project orchestrator')}</span></div>
     </div>
   ` : `
@@ -518,6 +522,7 @@ function renderBoard() {
         ${needs.has(c.task_id) ? `<span class="badge" ${state.needsRohanDoc[c.task_id] ? `data-task="${esc(c.task_id)}" data-doc="${esc(state.needsRohanDoc[c.task_id])}"` : ''} title="Open the document waiting for you">?</span>` : ''}
       </div>
       ${(c.asks || []).map(a => `<div class="card-asks">⚠ ${esc(a)}</div>`).join('')}
+      ${(c.errors || []).map(e => `<div class="card-errors">⚠ ${esc(e)}</div>`).join('')}
       <div class="card-meta">
         <span>${state.project ? '' : esc(c.project) + ' · '}${esc(c.model)} · ${esc(c.age)}</span>
         <span class="card-actions">
@@ -652,6 +657,8 @@ async function loadMessages(id, scrollToBottom) {
     html += `<div class="working-bar"><span class="dot ${esc(d.status)}"></span>${d.status === 'working' ? 'Working…' : 'Starting…'}</div>`;
   } else if (d.status === 'waiting') {
     html += `<div class="working-bar waiting"><span class="dot waiting"></span>Needs input: answer the question in the session</div>`;
+  } else if (d.status === 'failing') {
+    html += `<div class="working-bar failing"><span class="dot failing"></span>Failing: ${esc(d.error || '')}</div>`;
   }
   // Sent while the agent was busy and not taken in yet: pinned at the
   // bottom until the agent reads them, then they show in the thread.

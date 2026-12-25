@@ -973,13 +973,14 @@ fn local_time(unix: u64) -> String {
         .unwrap_or_default()
 }
 
-fn session_state(s: &Session) -> &'static str {
+fn session_state(s: &Session, procs: &[session::ClaudeProc]) -> &'static str {
     if !commands::agent_alive(&s.name) {
         return "stopped";
     }
     match pane_state(&s.name) {
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
+        PaneState::Idle if crate::switch::turn_error(s, procs).is_some() => "failing",
         PaneState::Idle => "ready",
     }
 }
@@ -1115,6 +1116,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     if log.is_empty() {
         out.push_str("  none\n");
     }
+    let procs = session::claude_procs();
     for (id, role, _) in &log {
         match spawn::find_session(id) {
             Some(s) => {
@@ -1123,7 +1125,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                     model: s.model.clone(),
                 }
                 .label();
-                let state = session_state(&s);
+                let state = session_state(&s, &procs);
                 out.push_str(&format!(
                     "  {:<14}{}  {}  {target}\n",
                     role.as_str(),
@@ -1136,6 +1138,11 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                         "",
                         crate::app::pane_prompt(&s.name)
                     ));
+                }
+                if state == "failing" {
+                    if let Some(error) = crate::switch::turn_error(&s, &procs) {
+                        out.push_str(&format!("{:17}⚠ its last turn failed: {error}\n", ""));
+                    }
                 }
                 if s.backend == session::Backend::Claude {
                     if let Some(u) = crate::switch::native_transcript(&s)
@@ -1157,7 +1164,9 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     }
     for t in &subtasks {
         let sess = orchestrator_session(db, &t.id);
-        let state = sess.as_ref().map_or("deleted", session_state);
+        let state = sess
+            .as_ref()
+            .map_or("deleted", |s| session_state(s, &procs));
         out.push_str(&format!(
             "  {}  {:<16}{state:<9}\"{}\"",
             short_id(&t.id),
