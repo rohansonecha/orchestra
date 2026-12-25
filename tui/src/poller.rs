@@ -192,14 +192,13 @@ pub fn start(db: Db) -> Poller {
     let build = RunningBuild::at_start();
     std::thread::spawn(move || {
         let mut summaries = HashMap::new();
-        let mut errors = HashMap::new();
         while let Ok(req) = req_rx.recv() {
             let reply = match req {
                 Request::Refresh(names) => {
                     Reply::Refresh(Box::new(refresh(&db, &names, build.as_ref())))
                 }
                 Request::Activity(r) => {
-                    Reply::Activity(Box::new(activity(&db, *r, &mut summaries, &mut errors)))
+                    Reply::Activity(Box::new(activity(&db, *r, &mut summaries)))
                 }
             };
             if tx.send(reply).is_err() {
@@ -284,7 +283,6 @@ pub fn activity(
     db: &Db,
     req: ActivityRequest,
     summaries: &mut HashMap<PathBuf, (SystemTime, Option<String>)>,
-    errors: &mut HashMap<PathBuf, (SystemTime, Option<String>)>,
 ) -> ActivityScan {
     let mut summary_of =
         |backend: Backend, p: &std::path::Path| -> Option<(SystemTime, Option<String>)> {
@@ -408,18 +406,11 @@ pub fn activity(
             None => (None, None),
         };
         // Only while idle: an agent that is retrying also has the error as
-        // its last line. An unchanged transcript is read once.
-        let error = match (&path, mtime) {
-            (Some(p), Some(m)) if is_live && state == PaneState::Idle => match errors.get(p) {
-                Some((t, e)) if *t == m => e.clone(),
-                _ => {
-                    let e = crate::history::turn_error(s.backend, p);
-                    errors.insert(p.clone(), (m, e.clone()));
-                    e
-                }
-            },
-            _ => None,
-        };
+        // its last line.
+        let error = path
+            .as_deref()
+            .filter(|_| is_live && state == PaneState::Idle)
+            .and_then(|p| switch::turn_error_at(s.backend, p));
         out.push(SessionScan {
             looping: live.contains_key(&crate::commands::loop_tmux_name(&s.name)),
             attached: live.get(&s.name).copied().unwrap_or(false),

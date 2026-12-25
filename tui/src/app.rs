@@ -3900,8 +3900,7 @@ impl App {
             }
             None => {
                 let mut summaries = std::mem::take(&mut self.summaries);
-                let scan =
-                    crate::poller::activity(&self.db, req, &mut summaries, &mut HashMap::new());
+                let scan = crate::poller::activity(&self.db, req, &mut summaries);
                 self.summaries = summaries;
                 self.apply_activity(scan);
             }
@@ -6283,11 +6282,18 @@ pub(crate) fn claude_spinner_line(line: &str) -> bool {
         && (after.strip_prefix(" (").is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) || after.trim().is_empty())
 }
 
-/// pi's line while it waits to repeat a failed request, e.g.
-/// "⠹ Retrying (1/3) in 4s... (esc to cancel)".
-fn pi_retry_line(l: &str) -> bool {
-    l.split_once("Retrying (")
-        .is_some_and(|(_, after)| after.contains(") in "))
+/// pi's line while it waits to repeat a failed request or makes room in the
+/// context, e.g. "⠹ Retrying (1/3) in 4s... (esc to cancel)" or
+/// "── ⠧ Context overflow detected, Auto-compacting... (escape to cancel) ──".
+/// Without the spinner at its start it is quoted text.
+fn pi_busy_line(l: &str) -> bool {
+    let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '─' || c == '━');
+    l.starts_with(['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'])
+        && (l
+            .split_once("Retrying (")
+            .is_some_and(|(_, after)| after.contains(") in "))
+            || l.contains("Auto-compacting...")
+            || l.contains("Compacting context..."))
 }
 
 /// Claude Code's line while a turn waits on background subagents,
@@ -6535,7 +6541,7 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(12)
-        .any(|l| claude_spinner_line(l) || pi_retry_line(l));
+        .any(|l| claude_spinner_line(l) || pi_busy_line(l));
     // Waiting on background subagents is still a running turn.
     // Claude leaves old waiting lines in the transcript, and prints agent
     // reports below a live one. So the waiting line counts only right above
@@ -10772,9 +10778,28 @@ mod pane_state_tests {
     }
 
     #[test]
-    fn a_pi_retry_is_working() {
-        let pane = " ⠹ Retrying (1/3) in 4s... (esc to cancel)\n────────\n\n────────\n";
-        assert_eq!(classify_pane(pane), PaneState::Working);
+    fn a_pi_that_recovers_by_itself_is_working() {
+        let rule = "─".repeat(75);
+        let screen =
+            |line: &str| format!("said\n\n{line}\n\n{rule}\n~/w\n1.9%/100k (auto)      m\n");
+        let overflow = "Context overflow detected, Auto-compacting... (escape to cancel)";
+        let manual = "Compacting context... (escape to cancel)";
+        let retry = "Retrying (1/3) in 4s... (escape to cancel)";
+        for busy in [
+            // As pi 1.10.0 drew it.
+            format!("── ⠧ {overflow} ─────"),
+            "── ⠋ Auto-compacting... (escape to cancel) ─────".to_string(),
+            format!("── ⠏ {manual} ─────"),
+            format!("━━ ⠹ {retry} ━━━━━"),
+            format!(" ⠹ {retry}"),
+        ] {
+            assert_eq!(classify_pane(&screen(&busy)), PaneState::Working, "{busy}");
+        }
+        for text in [overflow, manual, retry] {
+            for quoted in [format!("It said: {text}"), format!("── {text} ─────")] {
+                assert_eq!(classify_pane(&screen(&quoted)), PaneState::Idle, "{quoted}");
+            }
+        }
     }
 
     #[test]

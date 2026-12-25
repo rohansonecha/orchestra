@@ -207,6 +207,16 @@ both_are() { [ "$(in_state)" = "$1" ] && [ "$(in_chat)" = "$1" ]; }
 soon "failing, with the error" 10 both_are '[["failing", "API Error: 400 too long"]]'
 echo '{"type":"user","uuid":"u2","message":{"role":"user","content":"again"}}' >> "$SAID"
 soon "a newer message: ready" 10 both_are '[["ready", null]]'
+# Claude Code moves to a new id: the old transcript, which ends in the error,
+# no longer counts.
+mv "$SAID" "$SAID.fine"; head -1 "$SAID.fine" > "$SAID"
+soon "failing again" 10 both_are '[["failing", "API Error: 400 too long"]]'
+mkdir -p "$HOME/.claude/sessions"
+echo '{"type":"user","uuid":"u3","message":{"role":"user","content":"again"}}' > "${SAID%/*}/id-f1-new.jsonl"
+echo '{"pid":1,"sessionId":"id-f1-new","tmux":"f1:@1.%1","formerNames":[{"sessionId":"id-f1"}]}' > "$HOME/.claude/sessions/1.json"
+is_ready() { [ "$(in_state)" = '[["ready", null]]' ]; }
+soon "moved to a new id: ready, no chat opened" 10 is_ready
+rm "$HOME/.claude/sessions/1.json"
 tmux kill-session -t =f1
 rm -r "$HOME/.orchestra/sessions/f1" "$HOME/.orchestra/sessions/f1.ready"
 

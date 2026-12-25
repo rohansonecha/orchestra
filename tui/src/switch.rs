@@ -13,12 +13,15 @@
 //   since is appended — so switching Claude → pi → Claude gives Claude its
 //   own untouched history back, plus the pi turns translated.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use crate::config::{self, Config};
 use crate::history::{self, Msg, Reader};
 use crate::paths;
-use crate::session::{self, Backend, Origin, Segment, Session};
+use crate::session::{self, Backend, ClaudeProc, Origin, Segment, Session};
 
 /// What the user asked to switch to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,11 +201,67 @@ pub fn native_transcript(sess: &Session) -> Option<PathBuf> {
     }
 }
 
+/// Seconds before a transcript that was not found is looked for again.
+const LOOK_AGAIN_SECS: u64 = 30;
+
+/// Where a transcript was found, or when it was not.
+type Found = Result<PathBuf, u64>;
+
+/// `native_transcript`, remembered: Codex's needs a walk through all
+/// its files, and Claude Code's can need one through every project. A new
+/// transcript can be missed for `LOOK_AGAIN_SECS`.
+pub(crate) fn transcript(s: &Session) -> Option<PathBuf> {
+    if s.backend == Backend::Pi {
+        return native_transcript(s);
+    }
+    static FOUND: Mutex<Option<HashMap<String, Found>>> = Mutex::new(None);
+    let lock = || FOUND.lock().unwrap_or_else(|e| e.into_inner());
+    let key = format!(
+        "{} {} {}",
+        s.backend.as_str(),
+        s.id,
+        s.external_id.as_deref().unwrap_or("")
+    );
+    let now = session::unix_now();
+    match lock().get_or_insert_default().get(&key) {
+        Some(Ok(p)) if p.exists() => return Some(p.clone()),
+        Some(Err(at)) if now.saturating_sub(*at) < LOOK_AGAIN_SECS => return None,
+        _ => {}
+    }
+    let found = native_transcript(s);
+    lock()
+        .get_or_insert_default()
+        .insert(key, found.clone().ok_or(now));
+    found
+}
+
 /// The API error the session's last turn ended on. Only for a session whose
 /// agent runs and whose pane is idle: an agent that is retrying also has the
-/// error as its last line.
-pub fn turn_error(sess: &Session) -> Option<String> {
-    history::turn_error(sess.backend, &native_transcript(sess)?)
+/// error as its last line. `procs`: `session::claude_procs`, read once for
+/// all the sessions of a board.
+pub(crate) fn turn_error(sess: &Session, procs: &[ClaudeProc]) -> Option<String> {
+    turn_error_at(sess.backend, &transcript(&session::followed(sess, procs))?)
+}
+
+/// What `turn_error_at` read: each transcript's error, and its mtime then.
+type Errors = HashMap<PathBuf, (SystemTime, Option<String>)>;
+
+/// `history::turn_error`, remembered: a transcript that did not change is
+/// read once.
+pub(crate) fn turn_error_at(backend: Backend, path: &Path) -> Option<String> {
+    static ERRORS: Mutex<Option<Errors>> = Mutex::new(None);
+    let lock = || ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let written = std::fs::metadata(path).ok()?.modified().ok()?;
+    if let Some((at, error)) = lock().get_or_insert_default().get(path) {
+        if *at == written {
+            return error.clone();
+        }
+    }
+    let error = history::turn_error(backend, path);
+    lock()
+        .get_or_insert_default()
+        .insert(path.into(), (written, error.clone()));
+    error
 }
 
 fn codex_rollouts(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
@@ -642,6 +701,60 @@ mod tests {
         let mut s = Session::new("gone-2".into(), "p".into(), "/tmp".into(), Backend::Claude);
         assert_eq!(restart(&mut s), Err(RestartError::Deleted));
         assert!(!paths::sessions_dir().join("gone-2").exists());
+    }
+
+    const FAILED: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 400"}]}}"#;
+    const ASKED: &str = r#"{"type":"user","message":{"role":"user","content":"again"}}"#;
+
+    #[test]
+    fn a_moved_claude_session_is_judged_by_its_new_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder of its own under the tests' home.
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let dir = history::claude_project_dir(&cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Session::new("moved-1".into(), "p".into(), cwd, Backend::Claude);
+        std::fs::write(dir.join(format!("{}.jsonl", s.id)), FAILED).unwrap();
+        let new = format!("{}-new", s.id);
+        let record = serde_json::json!({
+            "pid": 1, "sessionId": new, "tmux": "moved-1:@1.%1",
+            "formerNames": [{"sessionId": s.id}],
+        });
+        std::fs::write(tmp.path().join("1.json"), record.to_string()).unwrap();
+        let procs = session::read_claude_procs(tmp.path());
+
+        let before = turn_error(&s, &procs);
+        std::fs::write(dir.join(format!("{new}.jsonl")), ASKED).unwrap();
+        let after = turn_error(&s, &procs);
+        let unmoved = turn_error(&s, &[]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The new id counts once it has a transcript.
+        assert_eq!(before.as_deref(), Some("API Error: 400"));
+        assert_eq!(after, None);
+        assert_eq!(unmoved.as_deref(), Some("API Error: 400"));
+        assert_eq!(s.external_id, None);
+    }
+
+    #[test]
+    fn a_transcript_is_read_again_only_when_it_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        let write = |text: &str, secs| {
+            let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            std::fs::write(&path, text).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let error = || turn_error_at(Backend::Claude, &path);
+        write(FAILED, 1000);
+        assert_eq!(error().as_deref(), Some("API Error: 400"));
+        // The same mtime: what was read before.
+        write(ASKED, 1000);
+        assert_eq!(error().as_deref(), Some("API Error: 400"));
+        write(ASKED, 1001);
+        assert_eq!(error(), None);
+        write(FAILED, 1002);
+        assert_eq!(error().as_deref(), Some("API Error: 400"));
     }
 
     #[test]

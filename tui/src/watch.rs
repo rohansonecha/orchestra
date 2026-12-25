@@ -607,6 +607,7 @@ fn tell_once(
 /// stopped at a prompt, which only Rohan can answer, or failing with an API
 /// error for `STOPPED_NOTICE_SECS`.
 fn stopped_sessions(db: &Db, phases: &crate::phases::Phases, now: u64) {
+    let procs = session::claude_procs();
     for t in db.load_tasks().values() {
         if phases.is_last(&t.phase) {
             continue;
@@ -627,7 +628,7 @@ fn stopped_sessions(db: &Db, phases: &crate::phases::Phases, now: u64) {
                 let _ = std::fs::remove_file(&asking);
             }
             let error = (state == Agent::Idle)
-                .then(|| switch::turn_error(&s))
+                .then(|| switch::turn_error(&s, &procs))
                 .flatten();
             if let Some(error) = error {
                 let what = failing_what(&error);
