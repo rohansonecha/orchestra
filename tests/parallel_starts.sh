@@ -39,8 +39,8 @@ git -C "$REPO" -c user.name=t -c user.email=t@example.com commit -q --allow-empt
 PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
 SERVE=$!
-api() { # api <method> <path> <body>
-    curl -sf -m 40 -X "$1" -H "Authorization: Bearer $TOKEN" -d "$3" "http://127.0.0.1:$PORT/api/v2/$2"
+api() { # api <method> <path> <body>: prints the answer, also of a refusal
+    curl -sS --fail-with-body -m 40 -X "$1" -H "Authorization: Bearer $TOKEN" -d "$3" "http://127.0.0.1:$PORT/api/v2/$2"
 }
 for _ in $(seq 50); do
     ! curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json" || break
@@ -55,10 +55,14 @@ for round in $(seq "$ROUNDS"); do
     rm -rf "$HOME/.orchestra/bin" "$HOME/started"; mkdir "$HOME/started"
     posts=()
     for i in $(seq "$N"); do
-        api POST tasks '{"project":"web","text":"t","title":"t'"$round-$i"'","msg_id":"start-'"$round-$i"'"}' > /dev/null &
+        api POST tasks '{"project":"web","text":"t","title":"t'"$round-$i"'","msg_id":"start-'"$round-$i"'"}' > "$HOME/answer-$i" 2>&1 &
         posts+=($!)
     done
-    for p in "${posts[@]}"; do wait "$p" || { echo "FAIL: a start was refused"; cat "$HOME/serve.log"; exit 1; }; done
+    refused=0
+    for i in $(seq "$N"); do
+        wait "${posts[i - 1]}" || { refused=1; echo "FAIL: round $round: start $i was refused: $(cat "$HOME/answer-$i")"; }
+    done
+    [ "$refused" = 0 ] || { cat "$HOME/serve.log"; exit 1; }
     # A failed agent starts again only after 30 s.
     for _ in $(seq 30); do
         [ "$(ls "$HOME/started" | wc -l)" -lt "$N" ] || break
