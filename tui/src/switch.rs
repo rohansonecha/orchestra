@@ -347,6 +347,12 @@ pub fn conversation_for_human(sess: &Session) -> std::io::Result<Vec<Msg>> {
 }
 
 fn conversation_for(sess: &Session, reader: Reader) -> std::io::Result<Vec<Msg>> {
+    gather(&transcripts(sess), reader)
+}
+
+/// The files the session's conversation is in, in order. The last one is
+/// its current agent's.
+pub fn transcripts(sess: &Session) -> Vec<Segment> {
     let mut segs = sess.segments.clone();
     match (native_transcript(sess), segs.last_mut()) {
         (Some(p), Some(last)) if last.backend == sess.backend => {
@@ -360,7 +366,7 @@ fn conversation_for(sess: &Session, reader: Reader) -> std::io::Result<Vec<Msg>>
         }),
         _ => {}
     }
-    gather(&segs, reader)
+    segs
 }
 
 /// Give `dst` (a new session on the same agent) a copy of `src`'s

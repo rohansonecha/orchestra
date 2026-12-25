@@ -1,0 +1,206 @@
+# The web GUI
+
+`orchestra serve` serves the GUI at `/`, the old phone page at `/classic`, the
+old API at `/api/` and the GUI's API at `/api/v2/`.
+
+## Code
+
+| Path | What |
+|---|---|
+| `tui/src/serve.rs` | the HTTP server and the old API |
+| `tui/src/web/mod.rs` | routes of `/api/v2`, the embedded files |
+| `tui/src/web/auth.rs` | who may use the server |
+| `tui/src/web/state.rs` | `GET state`: projects, tasks, chats |
+| `tui/src/web/chat.rs` | one chat: items, terminal, keys |
+| `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
+| `tui/src/web/pane.rs` | reads a terminal: state, menu, the reply being written |
+| `tui/src/web/tools.rs` | titles of tool calls |
+| `tui/src/web/events.rs` | the event stream |
+| `tui/src/web/actions.rs` | everything that changes something |
+| `tui/src/delete.rs` | where a deleted session or task ends, for the TUI and the GUI |
+| `tui/src/artifact.rs` | artifacts on Sailboxes, `orchestra artifact` |
+| `tui/src/artifact_gate.py` | the web server on an artifact's Sailbox |
+| `tui/src/sailbox.rs` | a client for Sail's Sailbox API |
+| `tui/web/` | the page: Preact + htm modules, no build step |
+
+A file added to `tui/web/` must be added to `FILES` in `web/mod.rs`. With
+`ORCHESTRA_WEB_DIR=<dir>` (test mode only) files are read from disk instead.
+
+## API
+
+All paths below are under `/api/v2`. Bodies and answers are JSON. An error is
+`{"error": "<text for Rohan>"}` with status 4xx or 5xx. Writes need the page's
+own `Origin`. Times are unix seconds. Unknown fields are ignored.
+
+### `GET /state`
+
+```jsonc
+{
+  "user": "rohan@…",
+  "host": "life",
+  "default_model": "claude:opus",       // what "Default" means, a spec
+  "pi_model": "sail/zai-org/GLM-5.3"|null,  // what the spec "pi" starts on now; null: not known
+  "repos": ["/path"],                   // git repositories of projects and sessions, to choose from
+  "phases": [{"key", "label", "hidden", "gate": "plan"|"merge"|null,   // approval needed to enter
+              "worker": "implementer"|null, "model": "claude:opus"|null}],
+  "projects": [{"name", "repo": "/path"|null, "mode": "loop"|"autopilot",
+                "lead": "<chat id>"|null}],            // default is always there, first
+  "tasks": [{
+    "id", "project", "kind": "feature|bug|review|qq", "title", "phase",
+    "parent_id": null, "mode": "loop"|"autopilot", "model": "<spec>"|null,
+    "status": "working|waiting|failing|ready|starting|stopped",   // over all its sessions
+    "chats": ["<chat id>"],                                // its orchestrator first
+    "needs_rohan": {"doc": "plan", "gate": "plan"|"merge"|null} | null,
+    "asks": ["Which color?", "implementer asks: …"],       // its orchestrator's question has no name before it
+    "errors": ["failing: 400: …", "implementer failing: …"],   // its failing sessions, named like those in asks
+    "stuck": "…"|null,
+    "docs": [{"key", "label", "exists", "status": {"state","waiting_for","round"}|null}],
+    "created_at", "updated_at"
+  }],
+  "chats": [{
+    "id", "name", "title",
+    "role": "lead|orchestrator|implementer|tester|reviewer|session",  // session: in no task
+    "task_id": null, "project": "default"|null,
+    "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
+    "status": "working|waiting|failing|ready|starting|stopped", "switching": "<label>"|null,
+    "error": "400: too long"|null,                      // status failing: the API error its last turn ended on
+    "switch_error": "<why the last switch failed>"|null,  // until the next one
+    "last_activity", "cwd",                             // last_activity: to the minute
+    "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",
+               "cost_usd": 0.12|null} | null            // the agent runs on a Sailbox
+  }],
+  "artifacts": [Artifact]
+}
+```
+
+A model spec is `claude`, `claude:opus`, `codex`, `codex:<model>`, `pi:<provider>/<model>`.
+
+`Artifact`: `{"id", "title", "kind": "page"|"app", "task_id": null, "chat_id",
+"project", "status": "publishing|live|error", "error": null, "version": 1,
+"created_at", "updated_at"}`. Artifacts that ended are not listed.
+
+### `GET /events?chat=<chat id>` (server-sent events)
+
+`event: state` with the `GET /state` body, and with `chat` also `event: chat`
+with the `GET /chats/<id>` body. Each is sent once at the start and then when it
+changed. A comment line every 15 s keeps the connection open. `limit` works as
+in `GET /chats/<id>`.
+
+With `delta=1` a chat that changed comes as `event: chat_delta` where possible
+(a long chat is hundreds of kB, and a reply being written changes it twice a
+second): the same body without `earlier`, and with `"after"`: keep your items up
+to and with this id, and put `items` in place of the rest. `"total"` counts all
+items of the chat, so what comes before your first one is `total` minus yours.
+
+### Chats
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /chats/<id>?limit=150` | | `Chat`, see below |
+| `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply` |
+| `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
+| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","BTab","Space","BSpace","C-c", …]}` or `{text}` | `{ok}` for questions and the terminal |
+| `GET /chats/<id>/screen` | | `{text: "<pane with ANSI colours>", cols, rows, cursor: [x,y]|null, status}` |
+| `GET /chats/<id>/images/<image>` | | the JPEG; 404 when no message of this chat carries it, or it was deleted (after 30 days) |
+| `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
+| `POST /chats/<id>/rename` | `{title}` | `{ok}` |
+| `POST /chats/<id>/stop`, `/resume` | | `{ok}` |
+| `DELETE /chats/<id>` | | `{ok, message}`; an orchestrator deletes its task and workers, a lead is forgotten; see "Deleting" |
+
+```jsonc
+// Chat
+{
+  "chat": { …one of state.chats… },
+  "task": { …its state.tasks entry… } | null,
+  "earlier": 0,                      // items left out before the first
+  "items": [
+    {"id": "<stable>", "type": "user", "text", "at": 0|null,
+        "images": ["/api/v2/chats/<id>/images/<image>"]},  // only when it carries some; `text` keeps their lines
+    {"id", "type": "assistant", "text", "at"},             // markdown
+    {"id", "type": "tools", "calls": [{"id", "tool": "shell|read|write|edit|other",
+        "title": "cargo test", "input": "<text>", "output": "<text>"|null,   // null: still running
+        "is_error": false}]},
+    {"id", "type": "question", "questions": [{"question", "options": [{"label","description"}]}],
+        "answer": "<text>"|null},
+    {"id", "type": "note", "text"}                          // e.g. conversation compacted
+  ],
+  "live": "text the agent is writing now, not yet in items"|null,
+  "activity": "cargo test · 4 steps"|null,
+  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // status waiting: a menu is open
+  "queued": ["text"],                                     // the agent takes these at its next step
+  "outbox": [{"id","kind","text","state":"sending|failed|held","error"}]
+}
+```
+
+**Deleting** a chat or a task removes its worktree and branch. When that loses
+uncommitted files, or commits that no other branch, remote or tag has, the
+answer is 409 with an `error` that names it; so it is when git cannot tell. The
+same request with `?force=1` deletes anyway. While a chat switches to
+another model, `stop`, `resume` and deleting it answer 409.
+
+`needs_rohan.gate` is null when the document asks something else than its
+approval: its state is not `ready`, or the task has passed that point. A task
+with no session left is not listed.
+
+A `prompt` option's `key` is what `POST keys` takes to pick it: `{"keys": [key],
+"prompt": id}`. It can hold several keys ("Down Down Enter"). With `prompt`, a
+409 says that the agent asks something else by now, and nothing was sent. An
+option `[ ] …` is ticked by its key; "Next" or "Submit" ends the question. For
+"Type something else" send its key, then `{text}`, then `Enter`. A question of
+Claude Code is in `items` only once it is answered; until then it is only here.
+
+`tools` items hold consecutive calls. `input` and `output` are cut at 4000
+characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:
+`POST /api/uploads` (JPEG body, header `X-Orchestra-Page: 1`) answers `{id}`.
+
+### Models
+
+`GET /models` answers `{"groups": [{"backend", "label", "models": [{"spec",
+"label", "note"}]}], "loading"}`; `loading`: pi's models are not known yet, ask
+again. `PUT /default-model {model}` sets what new work starts on
+when nothing else is set. `PUT /phases/<key>/model {model|null}`.
+
+### Tasks and projects
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /tasks` | `{project, phase, text, parts, images, title?, model?, mode?, repo?, msg_id?}` | `{ok, task_id, chat_id}`; `phase` null: `plan`. The same `msg_id` again answers the same and starts nothing; 409 while the first is still starting |
+| `POST /tasks/<id>/move` | `{phase}` | `{ok, message}` |
+| `POST /tasks/<id>/approve` | `{gate:"plan"|"merge"}` | `{ok}` sends "Approved: go ahead with the plan." or "Approved: merge it." to its orchestrator as Rohan; 409 when `needs_rohan.gate` is not that gate |
+| `POST /tasks/<id>/mode` | `{mode}` | `{ok, message}` |
+| `POST /tasks/<id>/model` | `{model|null}` | `{ok, message}`; for its later sessions |
+| `POST /tasks/<id>/project` | `{project}` | `{ok}` |
+| `DELETE /tasks/<id>` | | `{ok, message}`; see "Deleting" |
+| `GET /docs/<task id>/<key>` | | as the old `/api/docs/…` |
+| `POST /lead` | `{project, text, parts, images, msg_id}` | `{ok, chat_id, started}` to that project's orchestrator, started if needed; nothing is classified |
+| `POST /projects` | `{name, repo?}` | `{ok, name}` |
+| `PATCH /projects/<name>` | `{name?, repo?, mode?}` | `{ok, name}`; `repo` "" clears it. A running orchestrator stays in its directory until it is forgotten |
+| `DELETE /projects/<name>` | | `{ok, message}`; 409 while it has open tasks, `force` or not |
+
+### Artifacts
+
+| Request | Answer |
+|---|---|
+| `POST /artifacts/<id>/open` | `{url, status}`: the address to put in a frame, with its secret; starts the Sailbox again if Sail ended it. When that takes long: `{url: null, status: "publishing"}`; ask again once the state says `live`. Can take 20 s |
+| `DELETE /artifacts/<id>` | `{ok}` |
+
+`GET /a/<id>` (not under `/api`) redirects to that address: agents put
+`<GUI address>/a/<id>` in their replies, and the GUI opens such links in its viewer.
+
+An artifact ends when its task is Done or deleted, its session (when in no task)
+is deleted, or its project orchestrator is forgotten: `orchestra watch` checks
+every 5 s. A task moved back from Done does not bring it back; the agent
+publishes again. Each has its own Sailbox, whose web server
+(`tui/src/artifact_gate.py`) answers only requests with the artifact's secret.
+
+### Signing in
+
+Any path without permission answers 401; a page request gets `login.html`.
+`POST /api/v2/login {token}` sets the cookie. `orchestra web` prints the
+address and who may use it, `orchestra web token` the token (`--new` replaces
+it). Scripts send `Authorization: Bearer <token>`.
+
+Without a token only the owner of this Tailscale node gets in, through
+`tailscale serve`. In `~/.orchestra/config.json`, `web_users` (a list of
+Tailscale logins) names others instead, and `web_url` the address when
+`tailscale serve` does not tell it.

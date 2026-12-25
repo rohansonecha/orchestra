@@ -162,6 +162,9 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let s = short(task_id);
     let phases = db.phases();
     let done = phases.is_last(to);
+    if done {
+        crate::artifact::end_of_task(db, task_id, "its task is done");
+    }
     for m in db.members_of(task_id) {
         let finished = || {
             let docs = member_docs(&dir, &briefs, &m.session_id, m.role);

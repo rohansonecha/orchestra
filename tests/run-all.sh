@@ -22,7 +22,13 @@ bash "$SCRIPT_DIR/e2e.sh"
 echo ""
 
 echo "--- Phone page ---"
-for t in "$SCRIPT_DIR"/pwa_*.mjs; do node "$t"; done
+for t in "$SCRIPT_DIR"/pwa_*.mjs "$SCRIPT_DIR"/web/*.mjs; do
+    case "${t##*/}" in mock.mjs|browser.mjs) ;; *) node "$t" || exit 1 ;; esac
+done
+echo ""
+
+echo "--- Artifact gate ---"
+python3 "$SCRIPT_DIR/artifact_gate.py"
 echo ""
 
 echo "--- pi extension ---"

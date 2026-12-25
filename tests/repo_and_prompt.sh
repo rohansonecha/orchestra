@@ -152,10 +152,11 @@ PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0))
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
 SERVE=$!
 until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
-board_asks() { BOARD="$(curl -s -m 20 "http://127.0.0.1:$PORT/api/board")"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
+board() { curl -s -m 20 -H "Authorization: Bearer $("$BIN" web token)" "http://127.0.0.1:$PORT/api/board"; }
+board_asks() { BOARD="$(board)"; grep -qF "orchestrator asks: Trust this folder?" <<<"$BOARD"; }
 until_true 20 board_asks || true
 check "phone board: names the prompt" "$(has "orchestrator asks: Trust this folder?" "$BOARD")" yes
-phone_lead() { curl -s -m 20 "http://127.0.0.1:$PORT/api/board" | python3 -c '
+phone_lead() { board | python3 -c '
 import json, sys
 print([l["asks"] for l in json.load(sys.stdin)["leads"] if l["project"] == "web"])'; }
 phone_lead_asks() { PHONE_LEAD="$(phone_lead)"; grep -qF "orchestrator asks: Trust this folder?" <<<"$PHONE_LEAD"; }

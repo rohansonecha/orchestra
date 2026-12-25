@@ -15,6 +15,9 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  Enter $HOME/offer-installed; then `box`
   asks           `box`, but the first Enter also opens a permission prompt, with
                  the message above it; an Enter there goes in $HOME/fake-approved
+  chat           `box`, and it answers "You said: <text>", also to the prompt
+                 a new session starts with; while the file $HOME/fake-drop
+                 exists it is `drop`
   busy           `box`, but the row is a `queue-operation` enqueue
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
@@ -62,6 +65,23 @@ def write(sid, **row):
     row["sessionId"] = sid
     with open(path, "a") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def say(sid, text):
+    write(sid, type="user", uuid="u", message={"role": "user", "content": text})
+    answer = [{"type": "text", "text": f"You said: {text}"}]
+    write(sid, type="assistant", uuid="a", message={"role": "assistant", "content": answer})
+
+
+def start_chat(sid, argv):
+    """A new session's transcript."""
+    if glob.glob(f"{HOME}/.claude/projects/*/{sid}.jsonl"):
+        return
+    folder = f"{HOME}/.claude/projects/" + re.sub("[^A-Za-z0-9-]", "-", os.getcwd())
+    os.makedirs(folder, exist_ok=True)
+    open(f"{folder}/{sid}.jsonl", "w").close()
+    if "--" in argv:
+        say(sid, argv[-1])
 
 
 # An escape sequence: End, arrows, and the brackets around a paste.
@@ -175,6 +195,9 @@ def box(sid, mode, typed):
                 continue
             if mode == "busy":
                 write(sid, type="queue-operation", operation="enqueue", content=text)
+            elif mode == "chat":
+                if not os.path.exists(f"{HOME}/fake-drop"):
+                    say(sid, text)
             elif mode != "drop":
                 write(sid, type="user", uuid="u", message={"role": "user", "content": text})
             if mode == "asks":
@@ -201,6 +224,8 @@ def main():
     sid = session_id(sys.argv)
     with open(f"{HOME}/fake-mode") as f:
         mode, *arg = f.read().split()
+    if mode == "chat":
+        start_chat(sid, sys.argv)
     tty.setraw(0)
     # Ask for pastes between brackets.
     sys.stdout.write("\x1b[?2004h")
