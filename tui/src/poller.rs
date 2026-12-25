@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::{self, PaneState};
 use crate::cleanup::{self, MemberDocs};
-use crate::db::{BoardRead, CleanupRow, Db, TaskRecord, WorkerBrief};
+use crate::db::{BoardRead, Db, TaskRecord, WorkerBrief};
 use crate::outbox::OutRow;
 use crate::phases::Phases;
 use crate::session::{self, Backend, Session};
@@ -57,16 +57,6 @@ pub struct ActivityRequest {
     pub externals: Vec<(Backend, PathBuf)>,
     /// Read the stuck documents and keep the document watcher running.
     pub watch_docs: bool,
-    /// Read what `App::tidy_tasks` needs; the ids of the Done tasks.
-    pub tidy: Option<Vec<String>>,
-}
-
-/// What `App::tidy_tasks` reads.
-pub struct TidyFacts {
-    /// Session ids of open tasks' finished workers (`cleanup::member_finished`).
-    pub finished: HashSet<String>,
-    /// Done tasks: when each moved to Done, and its cleanup row.
-    pub done: HashMap<String, (Option<u64>, Option<CleanupRow>)>,
 }
 
 /// What the activity scan read for one session.
@@ -94,7 +84,6 @@ pub struct SessionScan {
 pub struct ActivityScan {
     /// tmux sessions (name → attached) when the scan ran.
     pub live: HashMap<String, bool>,
-    pub tidy: Option<TidyFacts>,
     pub sessions: Vec<SessionScan>,
     pub panel: Option<String>,
     pub needs_rohan: HashSet<String>,
@@ -434,28 +423,6 @@ pub fn activity(
         .iter()
         .filter_map(|(b, p)| summary_of(*b, p).map(|(m, s)| (p.clone(), m, s)))
         .collect();
-    let tidy = req.tidy.map(|done| TidyFacts {
-        finished: req
-            .members
-            .iter()
-            .zip(&member_docs)
-            .filter(|((task, _, role), docs)| {
-                req.tasks
-                    .iter()
-                    .find(|t| &t.id == task)
-                    .is_some_and(|t| cleanup::member_finished(&req.phases, t, *role, **docs))
-            })
-            .map(|((_, id, _), _)| id.clone())
-            .collect(),
-        done: done
-            .into_iter()
-            .map(|id| {
-                let at = db.transitions_for(&id).last().map(|t| t.created_at);
-                let row = db.cleanup_row(&id);
-                (id, (at, row))
-            })
-            .collect(),
-    });
     let stuck = req.watch_docs.then(|| {
         crate::watch::ensure();
         db.stuck_docs()
@@ -466,7 +433,6 @@ pub fn activity(
     }
     ActivityScan {
         live,
-        tidy,
         sessions: out,
         panel: req.panel,
         needs_rohan,

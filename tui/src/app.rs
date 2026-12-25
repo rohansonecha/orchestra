@@ -574,13 +574,8 @@ pub(crate) struct App {
     pub(crate) stuck: HashMap<String, Vec<(String, Role)>>,
     /// Messages that did not reach their agent yet, by session id.
     pub(crate) outbox: HashMap<String, Vec<OutRow>>,
-    /// When the activity scan last read what `tidy_tasks` needs.
-    pub(crate) tidied: Option<Instant>,
     /// No idle stops before this time: the database could not be opened.
     pub(crate) idle_retry: Option<Instant>,
-    /// A Done-task cleanup running on a worker thread: (title, report).
-    pub(crate) cleaning:
-        Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Hidden phases (such as Done) are shown on the board (ctrl+o).
@@ -766,12 +761,10 @@ impl App {
             rhs_hidden: false,
             autopilot: Default::default(),
             task_models: Default::default(),
-            tidied: None,
             idle_retry: None,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
-            cleaning: None,
             classify_tx,
             classify_rx,
             show_hidden: false,
@@ -3871,7 +3864,6 @@ impl App {
                 self.take_pi_models(m);
             }
         }
-        self.finish_cleanup();
         if self.activity_pending
             || self
                 .activity_scanned
@@ -3884,11 +3876,7 @@ impl App {
         if watch_docs {
             self.docs_watched = Some(Instant::now());
         }
-        let tidy = self.tidied.is_none_or(|t| t.elapsed().as_secs() >= 15);
-        if tidy {
-            self.tidied = Some(Instant::now());
-        }
-        let req = crate::health::timed("scan request", || self.activity_request(watch_docs, tidy));
+        let req = crate::health::timed("scan request", || self.activity_request(watch_docs));
         match &self.poller {
             Some(p) => {
                 if p.requests
@@ -3909,7 +3897,7 @@ impl App {
 
     /// What the activity scan reads: every session, the open tasks and
     /// the adopted sessions the list shows.
-    fn activity_request(&self, watch_docs: bool, tidy: bool) -> crate::poller::ActivityRequest {
+    fn activity_request(&self, watch_docs: bool) -> crate::poller::ActivityRequest {
         let sessions = self
             .sessions
             .iter()
@@ -3949,13 +3937,6 @@ impl App {
             tasks_dir: self.tasks_dir.clone(),
             externals: self.externals_shown.clone(),
             watch_docs,
-            tidy: tidy.then(|| {
-                self.tasks
-                    .values()
-                    .filter(|t| self.phases.is_last(&t.phase))
-                    .map(|t| t.id.clone())
-                    .collect()
-            }),
         }
     }
 
@@ -4104,9 +4085,6 @@ impl App {
             self.rescan_import();
         }
         self.suspend_idle();
-        if let Some(facts) = &scan.tidy {
-            self.tidy_tasks(facts, &scan.live);
-        }
     }
 
     pub(crate) fn dispatch_new(&mut self) {
@@ -4932,128 +4910,6 @@ impl App {
             looping: act.is_some_and(|a| a.looping),
             waited_on,
         }
-    }
-
-    /// Every 15 s: stop finished workers and start the cleanup of at most
-    /// one Done task on a worker thread. The decisions are
-    /// `cleanup::plan_tidy`'s; this gathers its input and carries them out.
-    pub(crate) fn tidy_tasks(
-        &mut self,
-        facts: &crate::poller::TidyFacts,
-        live: &HashMap<String, bool>,
-    ) {
-        use crate::agent_view::Status;
-        use crate::cleanup::{TidyMember, TidyTask};
-        let now = session::unix_now();
-        let mut input = Vec::new();
-        for task in self.tasks.values() {
-            let done = self.phases.is_last(&task.phase);
-            let mut members = Vec::new();
-            if !done {
-                for (sid, m) in self
-                    .members
-                    .iter()
-                    .filter(|(_, m)| m.task_id == task.id && m.role != Role::Orchestrator)
-                {
-                    let Some(s) = self.sessions.iter().find(|s| &s.id == sid) else {
-                        continue;
-                    };
-                    let is_live = live.contains_key(&s.name);
-                    members.push(TidyMember {
-                        session_id: sid.clone(),
-                        role: m.role,
-                        live: is_live,
-                        stop: self.stop_facts(s),
-                        finished: is_live && facts.finished.contains(sid),
-                        last_write: self.activity.get(&s.name).and_then(|a| a.last_active),
-                    });
-                }
-            }
-            let orchestrator = self
-                .orchestrator_index(&task.id)
-                .map(|i| &self.sessions[i])
-                .filter(|o| self.status_of(o) != Status::Stopped)
-                // Done tasks are cleaned up whatever their documents say.
-                .map(|o| crate::cleanup::StopFacts {
-                    waited_on: false,
-                    ..self.stop_facts(o)
-                });
-            input.push(TidyTask {
-                id: task.id.clone(),
-                done,
-                done_at: facts.done.get(&task.id).and_then(|d| d.0),
-                cleanup: facts.done.get(&task.id).and_then(|d| d.1.clone()),
-                orchestrator,
-                members,
-            });
-        }
-        let plan = crate::cleanup::plan_tidy(&input, now);
-        let mut stopped = Vec::new();
-        for id in &plan.stop {
-            let Some(i) = self.sessions.iter().position(|s| &s.id == id) else {
-                continue;
-            };
-            let Some(m) = self.members.get(id) else {
-                continue;
-            };
-            let Some(task) = self.tasks.get(&m.task_id) else {
-                continue;
-            };
-            let short = task.id.get(..8).unwrap_or(&task.id);
-            let why = format!(
-                "task {short} is in {}; {} done",
-                task.phase,
-                m.role.doc().file
-            );
-            if crate::cleanup::stop_member(&mut self.sessions[i], &why) {
-                self.last_used.remove(&self.sessions[i].name);
-                stopped.push(self.sessions[i].display_title());
-            }
-        }
-        if !stopped.is_empty() {
-            self.status_message = format!("Stopped finished agents: {}", stopped.join(", "));
-        }
-        if let (Some(task_id), None) = (plan.clean, &self.cleaning) {
-            let title = self
-                .orchestrator_index(&task_id)
-                .map(|i| self.sessions[i].display_title())
-                .unwrap_or_else(|| task_id.clone());
-            let (tx, rx) = std::sync::mpsc::channel();
-            self.cleaning = Some(rx);
-            std::thread::spawn(move || {
-                let r = Db::open_default().map(|db| crate::cleanup::cleanup_done(&db, &task_id));
-                let _ = tx.send((title, r));
-            });
-        }
-    }
-
-    /// Take the report of a finished background cleanup (`tidy_tasks`).
-    pub(crate) fn finish_cleanup(&mut self) {
-        let Some(rx) = &self.cleaning else { return };
-        let (title, r) = match rx.try_recv() {
-            Ok(v) => v,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.cleaning = None;
-                return;
-            }
-        };
-        self.cleaning = None;
-        let r = match r {
-            Ok(r) => r,
-            Err(e) => {
-                self.status_message = format!("{title} not cleaned up: {e}");
-                return;
-            }
-        };
-        self.status_message = format!(
-            "Cleaned up {title}: {} stopped, {} worktrees removed, {} kept, {} unmerged branches kept (see ~/.orchestra/logs/cleanup.log)",
-            r.stopped.len(),
-            r.removed.len(),
-            r.kept.len(),
-            r.branches_kept.len()
-        );
-        self.sync_external_state(&session::tmux_sessions());
     }
 
     /// Stop a session's agent to free its memory and CPU. It stays listed
@@ -7601,7 +7457,6 @@ pub(crate) mod tests {
         let at = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(5000);
         let scan = crate::poller::ActivityScan {
             live: HashMap::new(),
-            tidy: None,
             sessions: vec![crate::poller::SessionScan {
                 id: id.clone(),
                 name: "a".into(),
@@ -7642,7 +7497,6 @@ pub(crate) mod tests {
     fn idle_scan(id: &str, name: &str) -> crate::poller::ActivityScan {
         crate::poller::ActivityScan {
             live: HashMap::from([(name.to_string(), false)]),
-            tidy: None,
             sessions: vec![crate::poller::SessionScan {
                 id: id.into(),
                 name: name.into(),
@@ -7714,7 +7568,6 @@ pub(crate) mod tests {
         let id = app.sessions[0].id.clone();
         let scan = crate::poller::ActivityScan {
             live: HashMap::new(),
-            tidy: None,
             sessions: vec![crate::poller::SessionScan {
                 id: id.clone(),
                 name: app.sessions[0].name.clone(),

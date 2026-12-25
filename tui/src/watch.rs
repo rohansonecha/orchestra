@@ -8,7 +8,8 @@
 // (resuming a stopped session first). When the binary is rebuilt it
 // re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
 // Every tick it ends the artifacts whose task is over (artifact.rs) and
-// checks ~/.orchestra/env (env_backup.rs).
+// checks ~/.orchestra/env (env_backup.rs). Every 15 s it stops finished
+// workers and cleans up a Done task (cleanup.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -141,6 +142,7 @@ pub fn run() -> anyhow::Result<()> {
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
+                crate::cleanup::tick(now);
                 env_backup.tick();
             }
             Ok(false) => {
@@ -155,7 +157,8 @@ pub fn run() -> anyhow::Result<()> {
                 "could not take the lease ({e}); skipping this tick"
             )),
         }
-        if mtime(&exe) != built {
+        // Not in the middle of a cleanup: exec would end its thread.
+        if mtime(&exe) != built && !crate::cleanup::busy() {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
             let e = std::process::Command::new(&exe).arg("watch").exec();
