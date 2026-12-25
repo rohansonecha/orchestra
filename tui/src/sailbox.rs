@@ -475,21 +475,8 @@ impl Sail {
         Tunnel::open(self, &self.at(id, &format!("/tunnel?port={port}")))
     }
 
-    /// Publish `port` over HTTPS and wait at most `secs` for its address.
-    #[allow(dead_code)]
-    pub fn expose(&self, id: &str, port: u16, secs: u64) -> Result<String> {
-        let body = json!({"guest_port": port, "protocol": "http"});
-        let url = self.at(id, "/listeners");
-        let v = self.retried("POST", &url, &Body::Json(&body), None, QUICK)?;
-        match v["public_url"].as_str().filter(|u| !u.is_empty()) {
-            Some(u) => Ok(u.trim_end_matches('/').to_string()),
-            None => self.address(id, port, secs),
-        }
-    }
-
     /// The HTTPS address of a published port, waiting at most `secs` until
     /// Sail routes to it.
-    #[allow(dead_code)]
     pub fn address(&self, id: &str, port: u16, secs: u64) -> Result<String> {
         let until = Instant::now() + Duration::from_secs(secs);
         loop {
@@ -506,16 +493,8 @@ impl Sail {
         }
     }
 
-    /// What the box has cost this month, in billionths of a dollar. An
-    /// estimate that lags a few minutes.
-    #[allow(dead_code)]
-    pub fn cost_nanos(&self, id: &str) -> Result<u64> {
-        let url = format!("{}/sailboxes/spend?sailbox_id={id}&limit=0", self.boxes);
-        let v = self.retried("GET", &url, &Body::None, None, QUICK)?;
-        Ok(v["cost_usd_nanos"].as_u64().unwrap_or(0))
-    }
-
-    /// What the box has cost since `from` (unix seconds), as `cost_nanos`.
+    /// What the box has cost since `from` (unix seconds), in billionths of a
+    /// dollar. An estimate that lags a few minutes.
     pub fn cost_nanos_since(&self, id: &str, from: u64) -> Result<u64> {
         let from = chrono::DateTime::from_timestamp(from as i64, 0)
             .unwrap_or_default()

@@ -1144,7 +1144,6 @@ impl Db {
         Ok(())
     }
 
-    /// `PRAGMA user_version`: the schema version this file was written with.
     /// Record a box that is about to be made.
     pub fn remote_add(&self, b: &RemoteBox) -> rusqlite::Result<()> {
         self.conn.execute(
@@ -1358,6 +1357,7 @@ impl Db {
         Ok(())
     }
 
+    /// `PRAGMA user_version`: the schema version this file was written with.
     pub fn user_version(&self) -> rusqlite::Result<i64> {
         self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))
     }
