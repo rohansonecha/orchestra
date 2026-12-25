@@ -301,6 +301,28 @@ PATH="$HOME/wrap:$PATH" promote "$W8"
 stays_deleted "deleted after the database write" "$W8" "$ID8"
 rm "$HOOK"
 
+echo "--- a rename in a shell during a promote ---"
+RENAMING="$(dirname "$BRIEF")/brief-rename.md"
+printf '> status: in_progress; waiting_for: none; round: 1\n\n# rename\n' > "$RENAMING"
+WR="$(worker "$RENAMING")"; transcript "$WR"; wait_ready "$WR"
+cat > "$HOOK" <<EOF
+#!/bin/bash
+unset \$(git rev-parse --local-env-vars)
+"$BIN" rename "$WR" too-early > "$HOME/rename.out" 2>&1
+echo \$? > "$HOME/rename.rc"
+EOF
+chmod +x "$HOOK"
+promote "$WR"
+rm "$HOOK"
+NEWR="$REPO/.orchestra/worktrees/$WR"
+check "rename: refused during the promote" "$(cat "$HOME/rename.rc")" 1
+check "rename: says why" "$(has "try again in a few seconds" "$(cat "$HOME/rename.out")")" yes
+check "rename: the promote ends well" "$RC $([ "$RC" = 0 ] || echo "$OUT")" "0 "
+check "rename: no session under the new name" "$([ -e "$HOME/.orchestra/sessions/too-early" ] && echo yes || echo no)" no
+check "rename: in its own worktree" "$(field "$WR" worktree_path) $(runs_in "$WR")" "$NEWR $NEWR"
+run_in "$HOME" rename "$WR" later-name
+check "rename: works after the promote" "$RC $(field later-name worktree_path)" "0 $REPO/.orchestra/worktrees/later-name"
+
 echo "--- the parent hears of it ---"
 sed -i '1s/.*/> status: done; waiting_for: orchestrator; round: 1/' "$BRIEF"
 REPORT="impl-plan.md is done and waiting for you"
