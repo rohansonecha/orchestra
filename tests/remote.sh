@@ -346,6 +346,11 @@ test_lost() {
     "$BIN" remote sweep > "$HOME/swept" 2>&1
     check "a box whose row ended is ended too" "$(box sb_2)" terminated
     ok "and the access is taken back" grep -qxF "No token or egress policy of this machine is at Sail." "$HOME/swept"
+    # Nothing is noted here now, as when tokens.json is lost.
+    sail_do refuse/secret/3
+    sail_do refuse/secrets/1
+    "$BIN" remote sweep > "$HOME/swept2" 2>&1
+    ok "a sweep that could not check does not say so" sh -c "! grep -q 'No token or egress policy' '$HOME/swept2' && grep -q '_CLAUDE_TOKEN' '$HOME/swept2'"
     check "but not without its work: the session is still there" "$(git -C "$REPO" for-each-ref --format='%(refname)' "refs/orchestra/kept/${ID:0:8}/*/wip" | while read -r r; do git -C "$REPO" show "$r:loose.txt"; done)" loose
     no_secrets
 }

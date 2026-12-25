@@ -1135,6 +1135,8 @@ pub fn withdraw_access(sail: &Sail, db: &Db) -> Result<bool, String> {
     let mut why: Vec<String> = Vec::new();
     for name in SECRETS {
         if let Err(e) = sail.delete_secret(&secret_name(&install, name)) {
+            // Also one that was not noted: the list below may fail too.
+            stored.0.insert(name.into(), String::new());
             why.push(said(e));
         }
     }

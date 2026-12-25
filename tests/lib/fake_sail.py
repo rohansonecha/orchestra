@@ -33,7 +33,7 @@ LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
 CALLS = []  # method and path of every request but the tests' own
 STOPPING = False
-REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "wake": 0}  # how many of the next ones fail
+REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "secrets": 0, "wake": 0}  # how many of the next ones fail
 
 
 def unshare_command():
@@ -259,6 +259,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.fail(404, "the Sailbox has ended")
                 return self.box(x, method, rest[0], q, data)
             case ("GET", "user", "secrets"):
+                if refused("secrets"):
+                    return self.fail(400, "no list")
                 return self.answer(200, {"data": [{"name": n} for n in sorted(SECRETS)], "has_more": False})
             case ("PUT", "user", "secrets", name):
                 SECRETS[name] = body()["value"]
