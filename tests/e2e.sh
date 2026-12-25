@@ -1,7 +1,7 @@
 #!/bin/bash
-# tests/e2e.sh — the tests that start sessions, all at the same time. They
-# mostly wait, and each has its own temp HOME and tmux server
-# (tests/lib/tmux-isolation.sh). Uses the debug build, or BIN.
+# tests/e2e.sh — every shell test, all at the same time. They mostly wait, and
+# each has its own temp HOME and tmux server (tests/lib/tmux-isolation.sh).
+# Uses the debug build, or BIN.
 #   bash tests/e2e.sh
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -14,7 +14,13 @@ export BIN
 export ORCH_E2E_RUN="$$"
 source "$DIR/lib/kill-env.sh"
 
-TESTS=(basic upgrade repo_and_prompt project_rename rename_conversation task_cli agent_env)
+# Every tests/*.sh, so that a new test also runs in CI. delivery.sh runs as
+# its parts, below.
+TESTS=()
+for f in "$DIR"/*.sh; do
+    name="$(basename "$f" .sh)"
+    case "$name" in e2e|run-all|delivery) ;; *) TESTS+=("$name") ;; esac
+done
 parts="$(bash "$DIR/delivery.sh" --list)"
 [ -n "$parts" ] || { echo "delivery.sh lists no parts"; exit 1; }
 for part in $parts; do TESTS+=("delivery $part"); done

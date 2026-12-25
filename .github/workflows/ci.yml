@@ -38,10 +38,6 @@ jobs:
         run: cargo test
       - name: phone page
         run: for t in ../tests/pwa_*.mjs; do node "$t"; done
-      - name: gh and git credentials
-        run: bash ../tests/gh_credential.sh
-      - name: install.sh and the GitHub token
-        run: bash ../tests/install_token.sh
 
   sessions:
     runs-on: ubuntu-latest
@@ -58,5 +54,5 @@ jobs:
       - name: build
         run: cargo build
         working-directory: tui
-      - name: sessions and message delivery
+      - name: shell tests
         run: bash tests/e2e.sh
