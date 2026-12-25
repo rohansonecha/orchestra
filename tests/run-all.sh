@@ -17,60 +17,18 @@ echo "  Orchestra Test Suite"
 echo "============================================"
 echo ""
 
-# The suites use one build or the other.
-(cd "$SCRIPT_DIR/../tui" && cargo build --quiet && cargo build --release --quiet)
-
-echo "--- tmux isolation ---"
-bash "$SCRIPT_DIR/tmux_isolation.sh"
-echo ""
-
-echo "--- Sessions and message delivery (about 2 minutes) ---"
+echo "--- Shell tests (about 2 minutes) ---"
 bash "$SCRIPT_DIR/e2e.sh"
 echo ""
 
-echo "--- Typing: cursor and echo ---"
-bash "$SCRIPT_DIR/typing.sh"
-bash "$SCRIPT_DIR/board_copy.sh"
-echo ""
-
-echo "--- New version notice ---"
-bash "$SCRIPT_DIR/new_version_notice.sh"
-echo ""
-
-echo "--- Word delete keys (kitty protocol) ---"
-bash "$SCRIPT_DIR/word_delete.sh"
-echo ""
-
-echo "--- Sail model sync ---"
-bash "$SCRIPT_DIR/sail_models.sh"
+echo "--- Phone page ---"
+for t in "$SCRIPT_DIR"/pwa_*.mjs "$SCRIPT_DIR"/web/*.mjs; do
+    case "${t##*/}" in mock.mjs|browser.mjs) ;; *) node "$t" || exit 1 ;; esac
+done
 echo ""
 
 echo "--- Artifact gate ---"
 python3 "$SCRIPT_DIR/artifact_gate.py"
-echo ""
-
-echo "--- gh and git credentials ---"
-bash "$SCRIPT_DIR/gh_credential.sh"
-echo ""
-
-echo "--- install.sh and the GitHub token ---"
-bash "$SCRIPT_DIR/install_token.sh"
-echo ""
-
-echo "--- Low-priority commands ---"
-bash "$SCRIPT_DIR/low_priority.sh"
-echo ""
-
-echo "--- Phone page ---"
-node "$SCRIPT_DIR/pwa_paste.mjs"
-node "$SCRIPT_DIR/pwa_images.mjs"
-node "$SCRIPT_DIR/pwa_send.mjs"
-node "$SCRIPT_DIR/pwa_errors.mjs"
-echo ""
-
-echo "--- The web GUI in real browsers ---"
-if [ -n "${PLAYWRIGHT:-}" ]; then bash "$SCRIPT_DIR/web/browser.sh"
-else echo "skipped: set PLAYWRIGHT (tests/web/browser.sh)"; fi
 echo ""
 
 echo "--- Rust unit tests ---"

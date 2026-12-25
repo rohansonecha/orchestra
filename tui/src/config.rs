@@ -374,6 +374,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, r#"{"web_users": [], "web_url": "https://x"}"#).unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(&path, private).unwrap();
         let mut old = Config::default();
         old.update_at(dir.path(), |c| c.theme = Some("light".into()))
             .unwrap();
@@ -381,6 +383,11 @@ mod tests {
         assert_eq!(now.web_users, Some(vec![]));
         assert_eq!(now.web_url.as_deref(), Some("https://x"));
         assert_eq!(now.theme.as_deref(), Some("light"));
+        let mode = std::fs::metadata(&path).unwrap().permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o600
+        );
     }
 
     #[test]

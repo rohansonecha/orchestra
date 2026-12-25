@@ -105,10 +105,18 @@ pub fn codex_dir() -> PathBuf {
 }
 
 /// Write `text` to `path` through a temp file next to it, so another
-/// process never reads half of it.
+/// process never reads half of it. A file that exists keeps its mode.
 pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
-    let done = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+    let write = || {
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Ok(old) = std::fs::metadata(path) {
+            file.set_permissions(old.permissions())?;
+        }
+        std::io::Write::write_all(&mut file, text.as_bytes())?;
+        std::fs::rename(&tmp, path)
+    };
+    let done = write();
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }

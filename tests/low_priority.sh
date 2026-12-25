@@ -81,7 +81,8 @@ expect "pane's bash" "$PANE_PID" SCHED_OTHER
 expect "shell in a session that is not orchestra's" "$OTHER_SHELL" SCHED_OTHER
 
 # Lowered once only: a command put back to normal stays normal.
-chrt -o -p 0 "$SHELL_PID"
+# Leaving SCHED_IDLE needs root; the CI runner is not root but has sudo.
+chrt -o -p 0 "$SHELL_PID" 2>/dev/null || sudo -n chrt -o -p 0 "$SHELL_PID"
 sleep 3
 expect "shell put back to normal" "$SHELL_PID" SCHED_OTHER
 

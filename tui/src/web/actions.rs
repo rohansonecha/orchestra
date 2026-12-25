@@ -336,7 +336,8 @@ fn end_switch(id: &str, done: Result<(), String>) {
 
 fn switch_chat(id: &str, v: &Value) -> Answer {
     let target = model_of(v)?.ok_or_else(|| bad("model is missing"))?;
-    // From before the session is read: the board may be switching it.
+    chat(id)?; // An unknown id gets no lock file.
+               // From before the session is read: the board may be switching it.
     let Some(lock) = switch::try_lock(id).map_err(failed)? else {
         not_switching(id)?;
         return Err(Resp::err(

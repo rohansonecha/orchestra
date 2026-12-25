@@ -147,6 +147,8 @@ mkdir -p "$HOME/.orchestra/locks"
 exec 8> "$HOME/.orchestra/locks/switch-$CHAT.lock"; flock 8
 is "switch while the board switches" "$(code "$(api POST "chats/$CHAT/model" '{"model":"claude:haiku"}')")" 409
 exec 8>&-
+is "switch an unknown chat" "$(code "$(api POST chats/no-such-chat/model '{"model":"claude:haiku"}')")" 404
+is "no lock file for it" "$(ls "$HOME/.orchestra/locks" | grep -c no-such-chat)" 0
 is "switch" "$(code "$(api POST "chats/$CHAT/model" '{"model":"claude:haiku"}')")" 200
 soon "switched" 40 chat_is "$CHAT" model claude:haiku
 soon "the switch is over" 40 chat_is "$CHAT" switching null

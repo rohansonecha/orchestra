@@ -11,6 +11,8 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  appends a `compact_boundary` row, then `box`
   summary-moved  the resume menu with its second line highlighted
   menu           the trust question; Enter writes $HOME/menu-answered
+  offer          the LSP plugin recommendation; Esc writes $HOME/offer-closed,
+                 Enter $HOME/offer-installed; then `box`
   asks           `box`, but the first Enter also opens a permission prompt, with
                  the message above it; an Enter there goes in $HOME/fake-approved
   chat           `box`, and it answers "You said: <text>", also to the prompt
@@ -261,6 +263,24 @@ def main():
         )
         wait_for_enter(typed)
         open(f"{HOME}/menu-answered", "w").close()
+    elif mode == "offer":
+        draw(
+            "● All done.",
+            RULE,
+            "  LSP plugin recommendation",
+            "",
+            "  Plugin: rust-analyzer-lsp",
+            "  Install this LSP plugin?",
+            "  ❯ 1. Not now",
+            "    2. Yes, install",
+            "",
+            "  enter to confirm · esc to cancel",
+        )
+        # Not through `keys`, which holds a lone Esc back.
+        while (key := os.read(0, 64)) not in (b"\x1b", b"\r"):
+            pass
+        name = "offer-closed" if key == b"\x1b" else "offer-installed"
+        open(f"{HOME}/{name}", "w").close()
     box(sid, mode, typed)
 
 
