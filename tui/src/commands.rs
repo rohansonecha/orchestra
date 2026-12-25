@@ -2142,7 +2142,7 @@ impl BugDraft {
 pub fn issue_file() -> PathBuf {
     paths::state_dir()
         .join("tmp")
-        .join(format!("bug-{}.md", uuid::Uuid::new_v4()))
+        .join(format!("bug-{}.md", uuid::Uuid::new_v4().simple()))
 }
 
 /// Write an issue's text to `file`. A failed write leaves the text that was
@@ -2172,7 +2172,7 @@ pub fn not_filed(file: &Path, error: &str) -> String {
 }
 
 /// The status line when gh hung: the issue may be on GitHub.
-fn no_answer(file: &Path) -> String {
+pub fn no_answer(file: &Path) -> String {
     format!(
         "no answer from gh in {} s, text kept in {}; check GitHub before filing again",
         FILE_WAIT.as_secs(),

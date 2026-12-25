@@ -10543,16 +10543,19 @@ mod tests {
         let (mut app, _) = board_app();
         let file = commands::issue_file();
         let error = "To get started with GitHub CLI, please run:  gh auth login ".repeat(4);
-        app.filed_tx
-            .send(commands::not_filed(&file, &error))
-            .unwrap();
-        app.poll_filed();
-        let screen = draw_rows(&mut app, 100, 30);
-        assert!(
-            find_text(&screen, &tilde(&file)).is_some(),
-            "{}",
-            screen.join("\n")
-        );
+        for line in [
+            commands::not_filed(&file, &error),
+            commands::no_answer(&file),
+        ] {
+            app.filed_tx.send(line).unwrap();
+            app.poll_filed();
+            let screen = draw_rows(&mut app, 100, 30);
+            assert!(
+                find_text(&screen, &tilde(&file)).is_some(),
+                "{}",
+                screen.join("\n")
+            );
+        }
     }
 
     #[test]
