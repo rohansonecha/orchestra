@@ -24,28 +24,46 @@ case "${RUSTC_WRAPPER:-}" in
 esac
 unset ORCHESTRA_RUSTC_WRAPPER ORCHESTRA_CARGO_WORKSPACE
 
-# --path counts for `install` only, and -C before the subcommand only:
-# elsewhere they may belong to the program that `cargo run` starts.
-toolchain=""; manifest=""; path=""; dir="."; cmd=""; clippy=""; prev=""
+# Which workspace is built: --manifest-path or -m, `install --path`, or -C
+# before the subcommand. As in cargo, a value never starts with a dash.
+case "${1:-}" in +*) toolchain="$1" ;; *) toolchain="" ;; esac
+manifest=""; path=""; dir="."; cmd=""; clippy=""
+opt="" # the option that takes the next word
 for a in "$@"; do
     [ "$a" != "--" ] || break
-    case "$cmd $prev" in
-    *" --manifest-path") manifest="$a" ;;
-    "install --path") path="$a" ;;
-    " -C") dir="$a" ;;
-    esac
     case "$a" in
-    +*) [ -n "$prev" ] || toolchain="$a" ;;
-    --manifest-path=*) manifest="${a#*=}" ;;
-    --path=*) [ "$cmd" != install ] || path="${a#*=}" ;;
-    clippy) clippy=1 ;;
+    --*=*) name="${a%%=*}"; value="${a#*=}"; opt="" ;;
+    --*)
+        case "$a" in
+        --bin | --example | --package | --features | --jobs | --profile | --target | --target-dir | --manifest-path | \
+            --message-format | --color | --config | --lockfile-path | --artifact-dir | --path) opt="$a" ;;
+        *) opt="" ;;
+        esac
+        continue ;;
+    -?*) # short options, maybe several: the first that takes a value ends them
+        rest="${a#-}"; opt=""
+        while [ -n "$rest" ]; do
+            letter="${rest%"${rest#?}"}"; rest="${rest#?}"
+            case "$letter" in [CFZjmp]) opt="-$letter"; break ;; esac
+        done
+        [ -n "$rest" ] || continue
+        name="$opt"; value="${rest#=}"; opt="" ;;
+    *)
+        if [ -n "$opt" ]; then
+            name="$opt"; value="$a"; opt=""
+        else
+            # From its first plain word on, `cargo run` passes all to the program.
+            case "$cmd" in run | r) break ;; esac
+            [ "$a" != clippy ] || clippy=1
+            case "$cmd$a" in +*) ;; *) cmd="${cmd:-$a}" ;; esac
+            continue
+        fi ;;
     esac
-    # The subcommand: the first word that is no option and no option's value.
-    case "$cmd$a" in
-    -* | +*) ;;
-    *) case "$prev" in -C | -Z | --config | --color) ;; *) cmd="${cmd:-$a}" ;; esac ;;
+    case "$cmd $name" in
+    *" --manifest-path" | *" -m") manifest="$value" ;;
+    "install --path") path="$value" ;;
+    " -C") dir="$value" ;;
     esac
-    prev="$a"
 done
 [ -n "$manifest" ] || manifest="${path:+$path/Cargo.toml}"
 root="$(cd "$dir" && "$real" ${toolchain:+"$toolchain"} locate-project --workspace --message-format plain ${manifest:+--manifest-path "$manifest"} 2>/dev/null)"

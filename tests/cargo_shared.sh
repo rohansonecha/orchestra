@@ -156,14 +156,29 @@ run_at "$WT/b" a cargo test > "$HOME/cd.out" 2>&1 || true
 check "in b: runs b's test" "$(ran "$HOME/cd.out")" "t_b ok"
 run a cargo test --manifest-path "$WT/b/Cargo.toml" > "$HOME/manifest.out" 2>&1 || true
 check "b by --manifest-path: runs b's test" "$(ran "$HOME/manifest.out")" "t_b ok"
+M="$WT/b/Cargo.toml"
+for how in "-m $M" "-m$M" "-m=$M" "-vm $M" "-vm$M" "-vm=$M"; do
+    run a cargo test $how > "$HOME/m.out" 2>&1 || true
+    check "b by ${how%%"$WT"*}<b>: runs b's test" "$(ran "$HOME/m.out")" "t_b ok"
+done
+run b cargo build > "$HOME/build.out" 2>&1 || true
+make_old "$WT/a"
+runs() { # runs <arguments of cargo run in a>: what the program prints
+    run a cargo run "$@" > "$HOME/run.out" 2>&1 || true
+    tail -1 "$HOME/run.out"
+}
+check "run --bin app --manifest-path <b>: b's program" "$(runs --bin app --manifest-path "$M")" "b b 1"
+check "run -p app --manifest-path <b> serve: b's program" "$(runs -p app --manifest-path "$M" serve)" "b b 1"
+check "run -qm <b>: b's program" "$(runs -qm "$M")" "b b 1"
+check "run serve --manifest-path <b>: the program's option, a's program" "$(runs serve --manifest-path "$M")" "a a 1"
+check "run serve -m <b>: the program's option, a's program" "$(runs serve -m "$M")" "a a 1"
+check "run -v serve --manifest-path=<b>: the program's option, a's program" "$(runs -v serve "--manifest-path=$M")" "a a 1"
 for how in "--path $WT/b" "--path=$WT/b"; do
     rm -rf "$HOME/installed"
     run a cargo install $how --root "$HOME/installed" > "$HOME/install.out" 2>&1 || true
     check "cargo install ${how%%"$WT"*}<b>: installs b's program" "$("$HOME/installed/bin/app" 2>&1 || true)" "b b 1"
 done
-# These options belong to the program, not to cargo.
-run a cargo run serve --path "$WT/b" -C "$WT/b" > "$HOME/args.out" 2>&1 || true
-check "cargo run with a program's own --path and -C: runs a's program" "$(tail -1 "$HOME/args.out")" "a a 1"
+check "run serve --path <b> -C <b>: the program's options, a's program" "$(runs serve --path "$WT/b" -C "$WT/b")" "a a 1"
 copy() { # copy <from> <to>: a worktree's files, without its outputs
     mkdir "$2"
     tar -C "$1" --exclude=./target --exclude=./.git --exclude=./two -cf - . | tar -C "$2" -xf -
