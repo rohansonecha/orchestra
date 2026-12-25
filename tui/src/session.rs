@@ -224,13 +224,14 @@ impl Session {
     }
 
     /// For a new session that failed to start: remove the worktree and
-    /// branch made for it. Only a session given a new worktree records both
+    /// branch made for it, and its system prompt file. Only a session given a new worktree records both
     /// `repo_root` and `branch`; one that runs in an existing folder keeps it.
     /// Returns `error`, with a note when the worktree could not be removed.
     pub fn discard_new_worktree(&self, error: String) -> String {
         let (Some(repo), Some(branch)) = (&self.repo_root, &self.branch) else {
             return error;
         };
+        let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", self.id)));
         let wt = Path::new(&self.worktree_path);
         match crate::worktree::remove_worktree(Path::new(repo), wt, branch) {
             Ok(()) => error,
@@ -3040,6 +3041,23 @@ mod tests {
         assert!(legacy.owned_worktree().is_some());
         legacy.origin = Origin::Resumed;
         assert!(legacy.owned_worktree().is_none());
+    }
+
+    #[test]
+    fn a_failed_start_removes_the_prompt_file_of_a_new_worktree_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = sess(Backend::Pi, "p");
+        s.id = uuid::Uuid::new_v4().to_string();
+        s.worktree_path = tmp.path().join("gone").to_string_lossy().into();
+        let file = paths::prompts_dir().join(format!("{}.md", s.id));
+        std::fs::create_dir_all(paths::prompts_dir()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        s.discard_new_worktree("boom".into());
+        assert!(file.exists(), "a session in an existing folder keeps it");
+        s.repo_root = Some(tmp.path().to_string_lossy().into());
+        s.branch = Some("worktree-n".into());
+        s.discard_new_worktree("boom".into());
+        assert!(!file.exists());
     }
 
     #[test]

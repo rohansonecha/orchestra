@@ -5139,13 +5139,10 @@ impl App {
                             model: session.model.clone(),
                         }
                         .label();
-                        if let Ok(rec) = self.db.create_task(
-                            &session.id,
-                            &project,
-                            kind,
-                            &phase,
-                            Some(&label),
-                        ) {
+                        if let Ok(rec) =
+                            self.db
+                                .create_task(&session.id, &project, kind, &phase, Some(&label))
+                        {
                             task_id = Some(rec.id);
                             self.reload_tasks();
                         }
@@ -5158,8 +5155,7 @@ impl App {
                     }
                 }
                 SwitchResult::Fork { result: Err(e), .. } => {
-                    self.status_message =
-                        session.discard_new_worktree(format!("Fork failed: {e}"));
+                    self.status_message = session.discard_new_worktree(format!("Fork failed: {e}"));
                 }
                 SwitchResult::Switched(said) | SwitchResult::NotStarted(said) => {
                     let saved = spawn::find_session(&session.id);
@@ -6971,6 +6967,34 @@ mod tests {
         app.sessions[0].prompt = UNSTARTABLE.into();
         let msg = app.branch_session(0, "copy");
         assert!(!msg.starts_with("Branched"), "{msg}");
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert_eq!(app.sessions.len(), 3);
+    }
+
+    #[test]
+    fn a_branch_that_does_not_start_says_so_and_leaves_no_worktree() {
+        let (mut app, clone, _tmp) = repo_app();
+        let src = &mut app.sessions[0];
+        src.worktree_path = clone.to_string_lossy().into();
+        // A branched session's command has its model, not its prompt.
+        src.model = Some("x\0y".into());
+        let transcript = format!("{}.jsonl", src.id);
+        std::fs::create_dir_all(src.pi_session_dir()).unwrap();
+        std::fs::write(src.pi_session_dir().join(&transcript), "{}\n").unwrap();
+        let msg = app.branch_session(0, "copy");
+        // The source's folder and the branch's copy both hold the file.
+        let mut removed = 0;
+        for dir in std::fs::read_dir(paths::pi_sessions_dir())
+            .unwrap()
+            .flatten()
+        {
+            if dir.path().join(&transcript).exists() {
+                std::fs::remove_dir_all(dir.path()).unwrap();
+                removed += 1;
+            }
+        }
+        assert_eq!(removed, 2, "the conversation was copied");
+        assert!(msg.contains("spawn failed"), "{msg}");
         assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
         assert_eq!(app.sessions.len(), 3);
     }
