@@ -174,6 +174,12 @@ fn agent(s: Option<&Session>) -> Agent {
     match pane_state(&s.name) {
         PaneState::Idle => Agent::Idle,
         PaneState::Working => Agent::Working,
+        // A plugin recommendation is no question for Rohan: decline it.
+        PaneState::Waiting
+            if s.backend == session::Backend::Claude && commands::dismiss_offer(&s.name) =>
+        {
+            Agent::Idle
+        }
         PaneState::Waiting => Agent::Asking,
     }
 }

@@ -27,6 +27,7 @@ mod agent_view;
 mod app;
 mod bugreport;
 mod classify;
+mod claude_policy;
 mod cleanup;
 mod command;
 mod commands;
@@ -124,6 +125,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
         None => Command::new("claude")
             .arg("--resume")
             .arg(id)
+            .args(claude_policy::args())
             .args(extra)
             .exec(),
     };
