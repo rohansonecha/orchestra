@@ -163,6 +163,9 @@ pub struct Moved {
     /// (project orchestrator, text) to send when the task reached the last
     /// phase and its project has an orchestrator.
     pub lead_notice: Option<(Session, String)>,
+    /// (the parent task's orchestrator, text) to send when a sub-task
+    /// reached the last phase and its parent has not.
+    pub parent_notice: Option<(Session, String)>,
     /// tmux names of agents stopped because their work is done (cleanup.rs).
     pub stopped: Vec<String>,
     /// Something Rohan should know about the move (reopening a cleaned-up task).
@@ -387,6 +390,14 @@ pub fn move_task_said(
     } else {
         None
     };
+    let parent_notice = task
+        .parent_id
+        .as_deref()
+        .filter(|_| phases.is_last(&to.key))
+        .and_then(|id| db.task(id))
+        .filter(|parent| !phases.is_last(&parent.phase))
+        .and_then(|parent| orchestrator_session(db, &parent.id))
+        .map(|o| (o, subtask_done_text(&title, task_id)));
     Ok(Moved {
         to: to.key.clone(),
         from_label,
@@ -394,9 +405,18 @@ pub fn move_task_said(
         title,
         notice,
         lead_notice,
+        parent_notice,
         stopped,
         note,
     })
+}
+
+/// What a parent's orchestrator is told when a sub-task is done.
+fn subtask_done_text(title: &str, task_id: &str) -> String {
+    format!(
+        "[orchestra] Your sub-task \"{title}\" ({}) reached Done. Run orchestra task status to see the others.",
+        short_id(task_id)
+    )
 }
 
 /// Whether two texts say the same, ignoring case, spacing, the kind of
@@ -662,6 +682,18 @@ fn tell_project_orchestrator(db: &Db, project: &str, n: &(Session, String)) -> S
         Told::Held if commands::agent_alive(&n.0.name) => held_on_question(project),
         Told::Held => "Queued for the project orchestrator: orchestra is starting it.".into(),
         Told::Failed(e) => format!("Not confirmed by the project orchestrator: {e}"),
+    }
+}
+
+/// `tell_orchestrator` for the orchestrator of the parent task.
+fn tell_parent(db: &Db, n: &(Session, String)) -> String {
+    match outbox::notify(db, &n.0, &n.1) {
+        Told::Sent => "Told the parent task's orchestrator.".into(),
+        Told::Held => {
+            "Held for the parent task's orchestrator (not running): it gets this when it next runs."
+                .into()
+        }
+        Told::Failed(e) => format!("Not confirmed by the parent task's orchestrator: {e}"),
     }
 }
 
@@ -1002,6 +1034,13 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     if let Some(goal) = orch.as_ref().and_then(|s| goal_line(&s.prompt, &task.id)) {
         out.push_str(&format!("Goal: {goal}\n"));
     }
+    if let Some(parent) = task.parent_id.as_deref().and_then(|id| db.task(id)) {
+        out.push_str(&format!(
+            "Parent: {}  \"{}\"\n",
+            short_id(&parent.id),
+            crate::lead::task_title(db, &parent)
+        ));
+    }
     let mode = db.task_mode(&task.id);
     match mode.mode {
         Mode::Loop => {
@@ -1098,6 +1137,24 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
             }
             None => out.push_str(&format!("  {:<14}{id}  deleted\n", role.as_str())),
         }
+    }
+    let subtasks = db.subtasks_of(&task.id);
+    if !subtasks.is_empty() {
+        out.push_str("Sub-tasks\n");
+    }
+    for t in &subtasks {
+        let sess = orchestrator_session(db, &t.id);
+        let state = sess.as_ref().map_or("deleted", session_state);
+        out.push_str(&format!(
+            "  {}  {:<16}{state:<9}\"{}\"",
+            short_id(&t.id),
+            phases.label(phases.column_of(&t.phase)),
+            crate::lead::task_title(db, t)
+        ));
+        if let Some(branch) = sess.and_then(|s| s.branch) {
+            out.push_str(&format!(" · branch {branch}"));
+        }
+        out.push('\n');
     }
     out.push_str("Approvals\n");
     let approvals = db.approvals_for(&task.id);
@@ -1201,6 +1258,9 @@ Drive the Kanban task this session belongs to (or --task).
     hand the brief to the worker that has it, else to the role's agent (message it, or resume it if stopped);
     --parallel starts another; --title names a new worker on the board (default: the brief's name);
     --no-repo allows a worker outside a git repo
+  worker promote <session> [--title <text>] [--worktree <dir>]
+    turn a worker into a sub-task with its own card, worktree and branch; its conversation goes on;
+    --worktree takes over a worktree the worker made itself
   feedback add --kind <ci|test|template|instruction|design|none>
                --said <text> --proposal <text> [--phase <phase>]
                                       record feedback and how to make it the default;
@@ -1255,6 +1315,12 @@ pub enum Cmd {
         parallel: bool,
         no_repo: bool,
     },
+    /// Turn a worker into a sub-task (promote.rs).
+    WorkerPromote {
+        session: String,
+        title: Option<String>,
+        worktree: Option<PathBuf>,
+    },
     FeedbackAdd {
         phase: Option<String>,
         kind: FixKind,
@@ -1298,6 +1364,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             "--phase" => "--phase",
             "--limit" => "--limit",
             "--project" => "--project",
+            "--worktree" => "--worktree",
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => {
                 words.push(s.to_string());
@@ -1392,6 +1459,16 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 parallel,
                 no_repo,
             }
+        }
+        ["worker", "promote", s] => Cmd::WorkerPromote {
+            session: s.to_string(),
+            title: flags.get("--title").cloned(),
+            worktree: flags.get("--worktree").map(PathBuf::from),
+        },
+        ["worker", "promote"] => {
+            return Err(
+                "worker promote needs a session: its name or id (orchestra task status)".into(),
+            )
         }
         ["feedback", "add"] => {
             let k = need(&flags, "feedback add", "--kind")?;
@@ -1592,6 +1669,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if let Some(n) = &m.lead_notice {
                 println!("{}", tell_project_orchestrator(&db, &task.project, n));
             }
+            if let Some(n) = &m.parent_notice {
+                println!("{}", tell_parent(&db, n));
+            }
         }
         Cmd::Approve { point, said } => {
             approve(&db, &task.id, point, said.as_deref(), &who)?;
@@ -1719,6 +1799,45 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     role.as_str(),
                     s.name
                 ),
+            }
+        }
+        Cmd::WorkerPromote {
+            session,
+            title,
+            worktree,
+        } => {
+            may_drive(&who, &task.id)?;
+            let old_dir = spawn::find_session(&session).map(|s| s.worktree_path);
+            let p = crate::promote::promote(
+                &mut db,
+                &task,
+                &session,
+                title.as_deref(),
+                worktree.as_deref(),
+            )?;
+            let name = &p.session.name;
+            let place = match &p.session.branch {
+                Some(b) => format!("branch {b}"),
+                None => format!("runs in {}", p.session.worktree_path),
+            };
+            println!(
+                "Promoted {name} to sub-task \"{}\" ({}) in {} · {place}",
+                p.session.display_title(),
+                short_id(&p.task.id),
+                db.phases().label(&p.task.phase)
+            );
+            if p.uncommitted > 0 {
+                println!(
+                    "{} uncommitted file(s) stay in {}; it was told to move its own.",
+                    p.uncommitted,
+                    old_dir.unwrap_or_default()
+                );
+            }
+            if let Err(e) = &p.told {
+                return Err(format!(
+                    "the sub-task exists, but {name} was not told: {e}. Once it runs, send: orchestra resume {name} \"Read {} and carry on\"",
+                    docs::path(&p.task.id, Role::Orchestrator.doc()).display()
+                ));
             }
         }
         Cmd::FeedbackAdd {
@@ -2458,12 +2577,45 @@ mod tests {
     }
 
     #[test]
+    fn subtask_done_text_names_the_task() {
+        assert_eq!(
+            subtask_done_text("chat", "01a2aa81-a15a-71d3-832f-75dae90bf27a"),
+            "[orchestra] Your sub-task \"chat\" (01a2aa81-a15a) reached Done. Run orchestra task status to see the others."
+        );
+    }
+
+    #[test]
+    fn status_text_lists_subtasks() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "implementation");
+        let parent = db.task(&id).unwrap();
+        assert!(!status_text(&db, &parent).contains("Sub-tasks"));
+        db.add_member(&id, "w1", Role::Implementer).unwrap();
+        let sub = db
+            .promote_member("w1", &parent, "implementation", None)
+            .unwrap();
+        let text = status_text(&db, &parent);
+        let (_, list) = text.split_once("Sub-tasks\n").unwrap();
+        let line = list.lines().next().unwrap();
+        assert!(line.contains(&short_id(&sub.id)), "{line}");
+        assert!(line.contains("deleted"), "{line}");
+        assert!(!text.contains("Parent: "), "{text}");
+        let text = status_text(&db, &sub);
+        assert!(
+            text.contains(&format!("Parent: {}", short_id(&id))),
+            "{text}"
+        );
+        assert!(!text.contains("Sub-tasks"), "{text}");
+    }
+
+    #[test]
     fn move_to_done_notices_the_lead() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "review");
         // No lead for the project: no notice.
         let m = move_task(&mut db, &id, "done", &Caller::Human("TUI")).unwrap();
         assert!(m.lead_notice.is_none());
+        assert!(m.parent_notice.is_none());
         // A lead row whose session is not on disk is not running either.
         db.set_lead("default", "no-such-session", "/r").unwrap();
         move_task(&mut db, &id, "review", &Caller::Human("TUI")).unwrap();
@@ -2916,6 +3068,24 @@ mod tests {
                 ..
             } if t == "Chat"
         ));
+        assert!(matches!(
+            parse_cli(&args(&["worker", "promote", "w-1"]), &seed()).unwrap().0,
+            Cmd::WorkerPromote { session, title: None, worktree: None } if session == "w-1"
+        ));
+        let a = args(&[
+            "worker",
+            "promote",
+            "w-1",
+            "--title",
+            "GUI: chat",
+            "--worktree",
+            "../mine",
+        ]);
+        assert!(matches!(
+            parse_cli(&a, &seed()).unwrap().0,
+            Cmd::WorkerPromote { session, title: Some(t), worktree: Some(w) }
+                if session == "w-1" && t == "GUI: chat" && w == Path::new("../mine")
+        ));
         // The removed flag, spelled in two parts so no "--" + "replace" stays in this file.
         let removed = ["--", "replace"].concat();
         assert!(parse_cli(
@@ -2976,6 +3146,7 @@ mod tests {
             "b"
         ])
         .contains("unknown kind"));
+        assert!(err(&["worker", "promote"]).contains("needs a session"));
         assert!(err(&["frobnicate"]).contains("unknown command"));
         assert!(err(&["status", "--bogus"]).contains("unknown option"));
         assert!(err(&[]).starts_with("usage:"));

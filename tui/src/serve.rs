@@ -1021,7 +1021,10 @@ pub(crate) fn move_card(
     let to = phases.find(word).ok_or((400, "invalid phase".into()))?;
     let id = task_id.ok_or((404, "task not found".into()))?;
     let moved = task::move_task(db, id, &to.key, &Caller::Human(src)).map_err(|e| (400, e))?;
-    for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
+    for n in [moved.notice, moved.lead_notice, moved.parent_notice]
+        .into_iter()
+        .flatten()
+    {
         outbox::notify_on_thread(n);
     }
     let mut message = format!("Moved to {}", moved.to_label);

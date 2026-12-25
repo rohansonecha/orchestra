@@ -2112,7 +2112,10 @@ impl App {
             };
         self.reload_tasks();
         self.sync_external_state(&session::tmux_sessions());
-        for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
+        for n in [moved.notice, moved.lead_notice, moved.parent_notice]
+            .into_iter()
+            .flatten()
+        {
             crate::outbox::notify_on_thread(n);
         }
         // A move made here always follows, even with text in the prompt bar.
