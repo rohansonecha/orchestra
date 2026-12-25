@@ -165,6 +165,12 @@ pub(crate) enum RowRef {
     External(usize),
 }
 
+/// See `App::row_id`.
+enum RowId {
+    Session(String),
+    Other(RowRef),
+}
+
 /// The list's groups: pinned rows, orchestra's sessions, and one group per
 /// agent for sessions started outside orchestra.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -285,13 +291,53 @@ pub(crate) enum Overlay {
 /// A finished switch or fork, from its worker thread. Converting a long
 /// transcript can take seconds, so it never runs on the UI thread.
 pub(crate) struct SwitchDone {
+    /// The name it has in `App::switching`; the session may have another now.
+    pub(crate) key: String,
     /// The session with its new agent/transcript recorded.
     pub(crate) session: Session,
-    pub(crate) result: Result<String, String>,
-    /// A fork (new session to start) rather than a switch of an existing one.
-    pub(crate) fork: Option<(String, Vec<String>)>,
-    /// If the forked session is a task's orchestrator: (project, kind, phase).
-    pub(crate) kanban_meta: Option<(String, IngestKind, String)>,
+    pub(crate) result: SwitchResult,
+}
+
+pub(crate) enum SwitchResult {
+    /// A new session, still to be started.
+    Fork {
+        result: Result<String, String>,
+        msg: String,
+        warnings: Vec<String>,
+        /// If the forked session is a task's orchestrator: (project, kind, phase).
+        kanban_meta: Option<(String, IngestKind, String)>,
+    },
+    /// Switched, and its new agent runs.
+    Switched(String),
+    /// Switched and saved, but the new agent did not start.
+    NotStarted(String),
+    /// Not switched: the session is as it was.
+    Failed(String),
+    /// The session was deleted meanwhile.
+    Deleted,
+}
+
+/// Switch `sess` to `target` and restart its agent, all on this thread: the
+/// main loop stands still while a session is open.
+fn switch_and_restart(sess: &mut Session, target: &switch::Target) -> SwitchResult {
+    let summary = match switch::switch(sess, target) {
+        Ok(summary) => summary,
+        Err(e) => return SwitchResult::Failed(e),
+    };
+    let Some(now) = spawn::find_session(&sess.id) else {
+        return SwitchResult::Deleted;
+    };
+    switch::keep_name(sess, &now);
+    // `orchestra rename` moves the worktree and its branch too.
+    sess.worktree_path = now.worktree_path;
+    sess.branch = now.branch;
+    match switch::restart(sess) {
+        Ok(()) => SwitchResult::Switched(summary),
+        Err(switch::RestartError::Deleted) => SwitchResult::Deleted,
+        Err(switch::RestartError::NotStarted(e)) => {
+            SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}"))
+        }
+    }
 }
 
 /// Result of async prompt classification (SubQ Snap, else Haiku) for an ingested prompt.
@@ -987,6 +1033,11 @@ impl App {
 
     /// Take a reload read by the poller (see `refresh_sessions`).
     pub(crate) fn apply_refresh(&mut self, r: crate::poller::RefreshScan) {
+        let row = self.row_id();
+        self.drop_deleted(&r.gone, &r.disk);
+        if let Some(c) = r.config {
+            self.apply_config(c);
+        }
         // A failed read keeps the board as it is (see `Db::read_board`).
         if let Some(b) = r.board {
             self.follow_tab(&b);
@@ -1003,6 +1054,7 @@ impl App {
         }
         self.note_models_mtime(r.models_mtime);
         self.new_build = r.new_build;
+        self.select_row_id(row);
     }
 
     /// Take what the poller's threads read: reloads, activity scans and
@@ -1135,9 +1187,20 @@ impl App {
                 if existing.title != disk.title {
                     existing.title = disk.title;
                 }
-                if existing.backend != disk.backend || existing.model != disk.model {
+                // A switch outside the TUI, or a new conversation id.
+                if existing.backend != disk.backend
+                    || existing.model != disk.model
+                    || existing.external_id != disk.external_id
+                    || existing.segments != disk.segments
+                    || existing.worktree_path != disk.worktree_path
+                {
                     existing.backend = disk.backend;
                     existing.model = disk.model;
+                    existing.origin = disk.origin;
+                    existing.external_id = disk.external_id;
+                    existing.former_ids = disk.former_ids;
+                    existing.segments = disk.segments;
+                    self.transcript_paths.remove(&existing.id);
                 }
                 // Its worktree was moved outside the TUI (`orchestra rename`): a
                 // stale copy could not be resumed.
@@ -1146,8 +1209,6 @@ impl App {
                     existing.repo_root = disk.repo_root;
                     existing.base_ref = disk.base_ref;
                     existing.branch = disk.branch;
-                    existing.external_id = disk.external_id;
-                    existing.origin = disk.origin;
                 }
                 // A stop or resume done outside the TUI (cleanup by the CLI).
                 if existing.stopped != disk.stopped {
@@ -1156,6 +1217,107 @@ impl App {
                 }
             } else {
                 self.sessions.push(disk);
+            }
+        }
+    }
+
+    /// The selected row of the Sessions list, by what does not move when
+    /// other rows come and go.
+    fn row_id(&self) -> Option<RowId> {
+        Some(match self.selected_row()? {
+            RowRef::Session(i) => RowId::Session(self.sessions[i].id.clone()),
+            other => RowId::Other(other),
+        })
+    }
+
+    /// Select that row again, if it is still listed.
+    fn select_row_id(&mut self, row: Option<RowId>) {
+        let row = match row {
+            Some(RowId::Session(id)) => {
+                let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+                    return;
+                };
+                RowRef::Session(i)
+            }
+            Some(RowId::Other(r)) => r,
+            None => return,
+        };
+        if let Some(p) = self.rows().iter().position(|r| *r == row) {
+            self.sel = p;
+        }
+    }
+
+    /// Settings changed by another process.
+    fn apply_config(&mut self, config: Config) {
+        // The divider being dragged is not saved yet.
+        if self.dragging_divider || config == self.config {
+            return;
+        }
+        if config.light() != self.config.light() {
+            agent_view::set_light(config.light());
+        }
+        self.config = config;
+    }
+
+    /// Drop the sessions another process deleted (`gone`, by name). One
+    /// that is in `on_disk` was renamed, and one being switched is left to
+    /// `finish_switches`.
+    fn drop_deleted(&mut self, gone: &HashSet<String>, on_disk: &[Session]) {
+        let dropped: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| gone.contains(&s.name) && !self.switching.contains_key(&s.name))
+            .filter(|s| !on_disk.iter().any(|d| d.id == s.id))
+            .map(|s| s.id.clone())
+            .collect();
+        if !dropped.is_empty() {
+            self.forget_sessions(&dropped);
+        }
+    }
+
+    /// Take sessions deleted elsewhere off the lists. What was selected
+    /// stays selected; typing meant for one of them goes nowhere else.
+    fn forget_sessions(&mut self, ids: &[String]) {
+        let shown = self.rhs_session().map(|i| self.sessions[i].id.clone());
+        let card = self.kanban_selected().map(|i| self.sessions[i].id.clone());
+        let hold = self.rhs_hold.clone();
+        let renaming = self.rename_session.as_ref().is_some_and(|n| {
+            self.sessions
+                .iter()
+                .any(|s| &s.name == n && ids.contains(&s.id))
+        });
+        if renaming {
+            self.cancel_rename();
+        }
+        let lost = self.sessions.iter().find(|s| {
+            ids.contains(&s.id) && (Some(&s.id) == shown.as_ref() || Some(&s.id) == card.as_ref())
+        });
+        if let Some(s) = lost {
+            self.status_message =
+                format!("'{}' was deleted outside this window", s.display_title());
+        }
+        if shown.is_some_and(|id| ids.contains(&id))
+            && matches!(self.input_mode, InputMode::RhsReply | InputMode::DocFocus)
+        {
+            self.input_mode = InputMode::Dispatch;
+        }
+        // It holds an index into `sessions`.
+        self.pending_delete = None;
+        self.sessions.retain(|s| !ids.contains(&s.id));
+        for id in ids {
+            self.preview_cache.remove(id);
+            self.preview_stale.remove(id);
+        }
+        if self.follow_pending.is_none() {
+            if let Some(i) = card.and_then(|id| self.sessions.iter().position(|s| s.id == id)) {
+                self.select_on_board(i);
+            }
+        }
+        // Selecting ended the chat's hold on a card that left the board.
+        self.rhs_hold = hold.filter(|id| !ids.contains(id));
+        if let Some(i) = self.list_state.selected() {
+            if i >= self.sessions.len() {
+                self.list_state.select(self.sessions.len().checked_sub(1));
             }
         }
     }
@@ -2536,14 +2698,29 @@ impl App {
         true
     }
 
+    /// Run `f`, which takes session `idx` as another process saved it and
+    /// changes it. The transcript path is dropped when the session turns out
+    /// to have been switched elsewhere.
+    fn change_session<T>(&mut self, idx: usize, f: impl FnOnce(&mut Session) -> T) -> T {
+        let s = &mut self.sessions[idx];
+        let before = (s.backend, s.external_id.clone(), s.segments.clone());
+        let out = f(s);
+        if before != (s.backend, s.external_id.clone(), s.segments.clone()) {
+            self.transcript_paths.remove(&s.id);
+        }
+        out
+    }
+
     pub(crate) fn finish_titles(&mut self) {
         while let Ok((sid, title)) = self.title_rx.try_recv() {
-            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                // Never overwrite a title the user set manually with Ctrl+R.
-                if s.title.is_none() {
-                    s.title = Some(title);
-                    session::save_session(s);
-                }
+            if let Some(i) = self.sessions.iter().position(|s| s.id == sid) {
+                self.change_session(i, |s| {
+                    session::update(s, |s| {
+                        // Never overwrite a title the user set manually with Ctrl+R.
+                        s.title.get_or_insert(title);
+                    })
+                });
+                self.reloaded_here = Some(Instant::now());
             }
         }
     }
@@ -3382,12 +3559,18 @@ impl App {
         }
     }
 
+    /// Change a setting, here and in config.json.
+    pub(crate) fn update_config(&mut self, change: impl FnOnce(&mut Config)) {
+        self.config.update(change);
+        // A reload already running read the file before this change.
+        self.reloaded_here = Some(Instant::now());
+    }
+
     pub(crate) fn resize_kanban_rhs(&mut self, delta_pct: i16) {
         let cur = self.config.kanban_rhs_pct() as i16;
         let next = (cur + delta_pct).clamp(20, 75) as u16;
         if next != self.config.kanban_rhs_pct() {
-            self.config.kanban_rhs_pct = Some(next);
-            self.config.save();
+            self.update_config(|c| c.kanban_rhs_pct = Some(next));
         }
     }
 
@@ -3505,11 +3688,12 @@ impl App {
                 return;
             }
         };
-        self.config.pinned.retain(|k| !keys.contains(k));
-        if !pinned {
-            self.config.pinned.push(keys[0].clone());
-        }
-        self.config.save();
+        self.update_config(|c| {
+            c.pinned.retain(|k| !keys.contains(k));
+            if !pinned {
+                c.pinned.push(keys[0].clone());
+            }
+        });
         // Follow the row to its new place.
         if let Some(p) = self.rows().iter().position(|r| *r == row) {
             self.sel = p;
@@ -3527,11 +3711,12 @@ impl App {
 
     /// Fold or unfold a group (remembered in config).
     pub(crate) fn set_collapsed(&mut self, b: GroupKey, collapse: bool) {
-        self.config.collapsed.retain(|c| c != b.as_str());
-        if collapse {
-            self.config.collapsed.push(b.as_str().to_string());
-        }
-        self.config.save();
+        self.update_config(|c| {
+            c.collapsed.retain(|k| k != b.as_str());
+            if collapse {
+                c.collapsed.push(b.as_str().to_string());
+            }
+        });
         // Keep the selection on the group's header.
         if let Some(p) = self.rows().iter().position(|r| *r == RowRef::Group(b)) {
             self.sel = p;
@@ -3760,17 +3945,35 @@ impl App {
                     .iter_mut()
                     .find(|x| x.id == s.id && x.external_id.is_none())
                 {
-                    sess.external_id = Some(id);
-                    session::save_session(sess);
+                    let mut taken = false;
+                    session::update(sess, |x| {
+                        if x.backend == Backend::Codex && x.external_id.is_none() {
+                            x.external_id = Some(id);
+                            taken = true;
+                        }
+                    });
+                    if !taken {
+                        // Switched elsewhere: the path is the old agent's.
+                        self.transcript_paths.remove(&s.id);
+                    }
+                    self.reloaded_here = Some(Instant::now());
                 }
             }
             // Claude Code moved the session to a new id: follow it.
             if let Some(id) = s.claude_id {
                 let mut moved = false;
                 if let Some(sess) = self.sessions.iter_mut().find(|x| x.id == s.id) {
-                    session::adopt_claude_id(sess, &id);
-                    session::save_session(sess);
-                    moved = true;
+                    session::update(sess, |x| {
+                        if x.backend == Backend::Claude {
+                            session::adopt_claude_id(x, &id);
+                            moved = true;
+                        }
+                    });
+                    if !moved {
+                        // Switched elsewhere: the path is the old agent's.
+                        self.transcript_paths.remove(&s.id);
+                    }
+                    self.reloaded_here = Some(Instant::now());
                 }
                 if moved {
                     // The new transcript may have been written before we noticed the
@@ -3884,8 +4087,7 @@ impl App {
                 self.dispatch_session(&text, backend);
             }
             command::DispatchCommand::SetBackend { backend } => {
-                self.config.default_backend = backend;
-                self.config.save();
+                self.update_config(|c| c.default_backend = backend);
                 self.status_message = format!("Default backend: {}", self.backend_label(backend));
                 self.clear_input();
             }
@@ -3913,8 +4115,7 @@ impl App {
             }
             command::DispatchCommand::Theme { theme } => {
                 self.clear_input();
-                self.config.theme = Some(theme.clone());
-                self.config.save();
+                self.update_config(|c| c.theme = Some(theme.clone()));
                 agent_view::set_light(theme == "light");
                 set_pi_theme(&format!("orchestra-{theme}"));
                 self.status_message = format!(
@@ -4424,15 +4625,19 @@ impl App {
         let label = target.label();
         let msg = format!("Forked {} into {label}{carried}", src.display_title());
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, label.clone());
+        self.switching.insert(name.clone(), label.clone());
         self.status_message = format!("Forking {} into {label}…", src.display_title());
         std::thread::spawn(move || {
             let result = switch::switch(&mut dst, &target);
             let _ = tx.send(SwitchDone {
+                key: name,
                 session: dst,
-                result,
-                fork: Some((msg, Vec::new())),
-                kanban_meta,
+                result: SwitchResult::Fork {
+                    result,
+                    msg,
+                    warnings: Vec::new(),
+                    kanban_meta,
+                },
             });
         });
     }
@@ -4607,10 +4812,10 @@ impl App {
                 }
             }
             PickPurpose::Default => {
-                self.config.default_backend = opt.target.backend;
-                self.config
-                    .set_model(opt.target.backend, opt.target.model.clone());
-                self.config.save();
+                self.update_config(|c| {
+                    c.default_backend = opt.target.backend;
+                    c.set_model(opt.target.backend, opt.target.model.clone());
+                });
                 self.status_message = format!("New sessions will use {}", opt.target.label());
             }
         }
@@ -4852,10 +5057,10 @@ impl App {
         reason: session::StopReason,
         idle_minutes: u64,
     ) -> bool {
-        let s = &mut self.sessions[idx];
-        let stopped = session::stop(db, s, reason, idle_minutes);
+        let stopped = self.change_session(idx, |s| session::stop(db, s, reason, idle_minutes));
         if stopped {
-            self.last_used.remove(&s.name);
+            self.last_used.remove(&self.sessions[idx].name);
+            self.reloaded_here = Some(Instant::now());
         }
         stopped
     }
@@ -4871,11 +5076,11 @@ impl App {
     /// transcript (pi --continue, claude --resume, codex resume), in its
     /// directory, under the same name.
     pub(crate) fn resume_session(&mut self, idx: usize) -> String {
-        let sess = &mut self.sessions[idx];
-        match session::resume(sess) {
+        match self.change_session(idx, session::resume) {
             Ok(()) => {
-                let msg = format!("Resuming {}", sess.display_title());
+                let msg = format!("Resuming {}", self.sessions[idx].display_title());
                 self.activity_scanned = None;
+                self.reloaded_here = Some(Instant::now());
                 msg
             }
             Err(e) => e,
@@ -4884,8 +5089,8 @@ impl App {
 
     /// Starts the switch on a worker thread. The session keeps running on
     /// its current agent until the new transcript is fully written; only
-    /// then is it restarted (see `finish_switch`). A switch that fails or
-    /// is interrupted leaves the session as it was.
+    /// then is it restarted, on that thread too (see `switch_and_restart`).
+    /// A switch that fails or is interrupted leaves the session as it was.
     pub(crate) fn switch_session(&mut self, idx: usize, target: &switch::Target) -> String {
         let name = self.sessions[idx].name.clone();
         if let Some(t) = self.switching.get(&name) {
@@ -4894,17 +5099,30 @@ impl App {
                 self.sessions[idx].display_title()
             );
         }
-        let mut copy = self.sessions[idx].clone_for_read();
+        let id = self.sessions[idx].id.clone();
+        let lock = match switch::try_lock(&id) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                return format!(
+                "{} is already switching in another window or the web GUI; try again in a moment",
+                self.sessions[idx].display_title()
+            )
+            }
+            Err(e) => return format!("Switch failed, nothing changed: {e}"),
+        };
+        // As saved: another process may have switched it a moment ago.
+        let mut copy =
+            crate::spawn::find_session(&id).unwrap_or_else(|| self.sessions[idx].clone_for_read());
         let target = target.clone();
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, target.label());
+        self.switching.insert(name.clone(), target.label());
         std::thread::spawn(move || {
-            let result = switch::switch(&mut copy, &target);
+            let result = switch_and_restart(&mut copy, &target);
+            drop(lock);
             let _ = tx.send(SwitchDone {
+                key: name,
                 session: copy,
                 result,
-                fork: None,
-                kanban_meta: None,
             });
         });
         format!(
@@ -4921,8 +5139,7 @@ impl App {
     fn take_switched(&mut self, mut switched: Session, saved: Option<Session>) -> Option<usize> {
         let idx = self.sessions.iter().position(|s| s.id == switched.id)?;
         let now = saved.as_ref().unwrap_or(&self.sessions[idx]);
-        switched.name = now.name.clone();
-        switched.title = now.title.clone();
+        switch::keep_name(&mut switched, now);
         self.sessions[idx] = switched;
         Some(idx)
     }
@@ -4930,52 +5147,54 @@ impl App {
     /// Apply finished switches and forks (called every frame).
     pub(crate) fn finish_switches(&mut self) {
         while let Ok(done) = self.switch_rx.try_recv() {
-            let name = done.session.name.clone();
-            self.switching.remove(&name);
-            match (done.result, done.fork) {
-                (Ok(summary), Some((msg, warnings))) => {
-                    if let Some((project, kind, phase)) = done.kanban_meta {
+            self.reloaded_here = Some(Instant::now());
+            self.switching.remove(&done.key);
+            let session = done.session;
+            match done.result {
+                SwitchResult::Fork {
+                    result: Ok(summary),
+                    msg,
+                    warnings,
+                    kanban_meta,
+                } => {
+                    if let Some((project, kind, phase)) = kanban_meta {
                         let label = switch::Target {
-                            backend: done.session.backend,
-                            model: done.session.model.clone(),
+                            backend: session.backend,
+                            model: session.model.clone(),
                         }
                         .label();
                         if self
                             .db
-                            .create_task(&done.session.id, &project, kind, &phase, Some(&label))
+                            .create_task(&session.id, &project, kind, &phase, Some(&label))
                             .is_ok()
                         {
                             self.reload_tasks();
                         }
                     }
-                    self.start_session(done.session, format!("{msg}: {summary}"), warnings);
+                    self.start_session(session, format!("{msg}: {summary}"), warnings);
                 }
-                (Err(e), Some(_)) => {
+                SwitchResult::Fork { result: Err(e), .. } => {
                     self.status_message = format!("Fork failed: {e}");
-                    if let Some((repo, wt, branch)) = done.session.owned_worktree() {
+                    if let Some((repo, wt, branch)) = session.owned_worktree() {
                         let _ = worktree::remove_worktree(&repo, &wt, &branch);
                     }
                 }
-                (Ok(summary), None) => {
-                    let saved = crate::spawn::find_session(&done.session.id);
-                    let Some(idx) = self.take_switched(done.session, saved) else {
-                        continue;
-                    };
-                    let sess = &mut self.sessions[idx];
-                    let name = sess.name.clone();
-                    session::kill_tmux(&name);
-                    let _ =
-                        std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
-                    sess.state = SessionState::Initializing;
-                    self.status_message = match session::spawn(sess) {
-                        Ok(()) => summary,
-                        Err(e) => format!("{summary} — but restarting failed: {e}"),
-                    };
-                    session::save_session(sess);
-                    self.activity_scanned = None;
+                SwitchResult::Switched(said) | SwitchResult::NotStarted(said) => {
+                    let saved = spawn::find_session(&session.id);
+                    if self.take_switched(session, saved).is_some() {
+                        self.status_message = said;
+                        self.activity_scanned = None;
+                    }
                 }
-                (Err(e), None) => {
+                SwitchResult::Failed(e) => {
                     self.status_message = format!("Switch failed, nothing changed: {e}")
+                }
+                SwitchResult::Deleted => {
+                    self.forget_sessions(std::slice::from_ref(&session.id));
+                    self.status_message = format!(
+                        "'{}' was deleted during its switch",
+                        session.display_title()
+                    );
                 }
             }
         }
@@ -5045,22 +5264,17 @@ impl App {
             );
         };
         if model == "-" {
-            self.config.set_model(b, None);
-            self.config.save();
+            self.update_config(|c| c.set_model(b, None));
             return format!("{} model reset to its default", b.as_str());
         }
-        if b == Backend::Pi {
+        let model = if b == Backend::Pi {
             match config::pi_models_matching(&model) {
                 Ok(found) if found.is_empty() => {
                     return format!("pi knows no model matching '{model}' (see pi --list-models)");
                 }
                 // A unique fuzzy match is stored as its exact provider/id.
-                Ok(found) if found.len() == 1 => {
-                    self.config.set_model(b, Some(found[0].clone()));
-                }
-                Ok(found) if found.contains(&model) => {
-                    self.config.set_model(b, Some(model.clone()))
-                }
+                Ok(found) if found.len() == 1 => found[0].clone(),
+                Ok(found) if found.contains(&model) => model,
                 Ok(found) => {
                     return format!(
                         "'{model}' matches {} models: {}",
@@ -5069,12 +5283,12 @@ impl App {
                     );
                 }
                 // pi missing or broken: store as typed; pi reports errors.
-                Err(_) => self.config.set_model(b, Some(model.clone())),
+                Err(_) => model,
             }
         } else {
-            self.config.set_model(b, Some(model));
-        }
-        self.config.save();
+            model
+        };
+        self.update_config(|c| c.set_model(b, Some(model)));
         format!("Default: {}", self.backend_label(b))
     }
 
@@ -5362,7 +5576,7 @@ impl App {
         };
         let msg = format!("Forked \"{}\" into {label}{from}", ext.title);
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, label.clone());
+        self.switching.insert(name.clone(), label.clone());
         self.status_message = format!("Forking \"{}\" into {label}…", ext.title);
         std::thread::spawn(move || {
             let result = if target.backend == ext.backend {
@@ -5380,10 +5594,14 @@ impl App {
                 switch::switch(&mut sess, &target)
             };
             let _ = tx.send(SwitchDone {
+                key: name,
                 session: sess,
-                result,
-                fork: Some((msg, warnings)),
-                kanban_meta: None,
+                result: SwitchResult::Fork {
+                    result,
+                    msg,
+                    warnings,
+                    kanban_meta: None,
+                },
             });
         });
     }
@@ -5393,14 +5611,10 @@ impl App {
     /// while the agent is running.
     pub(crate) fn set_title(&mut self, idx: usize, title: &str) -> String {
         let title = title.trim();
-        let s = &mut self.sessions[idx];
-        let old = s.display_title();
-        s.title = if title.is_empty() {
-            None
-        } else {
-            Some(title.to_string())
-        };
-        session::save_session(s);
+        let old = self.sessions[idx].display_title();
+        let new = (!title.is_empty()).then(|| title.to_string());
+        self.change_session(idx, |s| session::update(s, |s| s.title = new));
+        self.reloaded_here = Some(Instant::now());
         let s = &self.sessions[idx];
         if title.is_empty() {
             format!("Name reset to '{}'", s.display_title())
@@ -7006,7 +7220,174 @@ mod tests {
             board: app.db.read_board().ok(),
             models_mtime: None,
             new_build: false,
+            gone: HashSet::new(),
+            config: None,
         }
+    }
+
+    /// Apply a reload that found the sessions `gone` deleted.
+    fn apply_gone(app: &mut App, gone: &[&str], disk: Vec<Session>) {
+        let mut scan = refresh_scan(app, disk);
+        scan.gone = gone.iter().map(|n| n.to_string()).collect();
+        app.apply_refresh(scan);
+    }
+
+    fn session_names(app: &App) -> Vec<&str> {
+        app.sessions.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_session_deleted_elsewhere_is_dropped() {
+        let (mut app, _) = board_app();
+        apply_gone(&mut app, &["a"], vec![]);
+        assert_eq!(session_names(&app), ["b", "c"]);
+    }
+
+    #[test]
+    fn a_renamed_or_switching_session_is_not_dropped() {
+        let (mut app, _) = board_app();
+        let mut renamed = app.sessions[0].clone_for_read();
+        renamed.name = "a2".into();
+        app.switching.insert("b".into(), "Codex".into());
+        apply_gone(&mut app, &["a", "b"], vec![renamed]);
+        assert_eq!(session_names(&app), ["a2", "b", "c"]);
+    }
+
+    #[test]
+    fn the_selection_survives_a_delete_elsewhere() {
+        let (mut app, _) = board_app();
+        app.select_on_board(1);
+        let first = app.kanban_column_indices("plan")[0];
+        assert_ne!(first, 1, "b is not the first card");
+        let gone = app.sessions[first].name.clone();
+        apply_gone(&mut app, &[&gone], vec![]);
+        let i = app.kanban_selected().unwrap();
+        assert_eq!(app.sessions[i].name, "b");
+
+        let sessions = ["x", "y", "z"].map(|n| session(n, SessionState::Idle));
+        let mut app = App::from_parts(
+            Db::open_in_memory().unwrap(),
+            sessions.into(),
+            None,
+            "/tmp".into(),
+            Config::default(),
+        );
+        app.mode = ViewMode::Agent;
+        app.select_session(1);
+        apply_gone(&mut app, &["x"], vec![]);
+        let i = app.selected().unwrap();
+        assert_eq!(app.sessions[i].name, "y");
+    }
+
+    #[test]
+    fn a_reply_does_not_move_to_the_next_agent() {
+        let (mut app, _) = board_app();
+        app.select_on_board(0);
+        app.sync_rhs_draft();
+        app.input_mode = InputMode::RhsReply;
+        app.rhs_input = "hi".into();
+        apply_gone(&mut app, &["a"], vec![]);
+        app.sync_rhs_draft();
+        assert_eq!(app.input_mode, InputMode::Dispatch);
+        assert!(app.rhs_input.is_empty());
+        assert!(
+            app.status_message
+                .contains("was deleted outside this window"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn a_delete_elsewhere_disarms_ctrl_x() {
+        let (mut app, _) = board_app();
+        app.pending_delete = Some(1);
+        apply_gone(&mut app, &["a"], vec![]);
+        assert_eq!(app.pending_delete, None);
+    }
+
+    #[test]
+    fn settings_changed_elsewhere_are_taken() {
+        let (mut app, _) = board_app();
+        let codex = Config {
+            default_backend: Backend::Codex,
+            ..Config::default()
+        };
+        app.dragging_divider = true;
+        let mut scan = refresh_scan(&app, vec![]);
+        scan.config = Some(codex.clone());
+        app.apply_refresh(scan);
+        assert_eq!(app.config, Config::default(), "the divider is dragged");
+        app.dragging_divider = false;
+        let mut scan = refresh_scan(&app, vec![]);
+        scan.config = Some(codex);
+        app.apply_refresh(scan);
+        assert_eq!(app.config.default_backend, Backend::Codex);
+    }
+
+    #[test]
+    fn a_switch_elsewhere_brings_its_conversation() {
+        let (mut app, _) = board_app();
+        let id = app.sessions[0].id.clone();
+        app.transcript_paths
+            .insert(id.clone(), "/tmp/old.jsonl".into());
+        let mut disk = app.sessions[0].clone_for_read();
+        disk.backend = Backend::Codex;
+        disk.external_id = Some("thread".into());
+        disk.segments = vec![session::Segment {
+            backend: Backend::Pi,
+            model: None,
+            path: "/tmp/old.jsonl".into(),
+            seed: 0,
+        }];
+        let segments = disk.segments.clone();
+        app.merge_disk_sessions(vec![disk]);
+        let s = &app.sessions[0];
+        assert_eq!(s.backend, Backend::Codex);
+        assert_eq!(s.external_id.as_deref(), Some("thread"));
+        assert_eq!(s.segments, segments);
+        assert!(!app.transcript_paths.contains_key(&id));
+    }
+
+    #[test]
+    fn a_session_deleted_during_its_switch_is_not_started() {
+        let (mut app, _) = board_app();
+        app.switching.insert("a".into(), "Codex".into());
+        app.switch_tx
+            .send(SwitchDone {
+                key: "a".into(),
+                session: app.sessions[0].clone_for_read(),
+                result: SwitchResult::Deleted,
+            })
+            .unwrap();
+        app.finish_switches();
+        assert_eq!(session_names(&app), ["b", "c"]);
+        assert!(app.switching.is_empty());
+        assert!(
+            app.status_message.contains("was deleted during its switch"),
+            "{}",
+            app.status_message
+        );
+    }
+
+    #[test]
+    fn a_session_renamed_before_its_switch_is_not_left_switching() {
+        let (mut app, _) = board_app();
+        app.switching.insert("a".into(), "Codex".into());
+        let mut session = app.sessions[0].clone_for_read();
+        session.name = "a2".into();
+        session.backend = Backend::Codex;
+        app.switch_tx
+            .send(SwitchDone {
+                key: "a".into(),
+                session,
+                result: SwitchResult::Switched("now on Codex".into()),
+            })
+            .unwrap();
+        app.finish_switches();
+        assert!(app.switching.is_empty());
+        assert_eq!(app.sessions[0].backend, Backend::Codex);
+        assert_eq!(app.status_message, "now on Codex");
     }
 
     #[test]
@@ -7155,10 +7536,7 @@ mod tests {
         let (p, tx) = crate::poller::tests::fake();
         app.poller = Some(p);
         app.activity_pending = true;
-        // save_session writes under sessions_dir()/<name>: an absolute name
-        // keeps the test out of the real ~/.orchestra.
-        let tmp = std::env::temp_dir().join(format!("orchestra-adopt-{}", std::process::id()));
-        app.sessions[0].name = tmp.to_string_lossy().into_owned();
+        app.sessions[0].backend = Backend::Claude;
         let id = app.sessions[0].id.clone();
         let scan = crate::poller::ActivityScan {
             live: HashMap::new(),
@@ -7189,7 +7567,6 @@ mod tests {
         tx.send(crate::poller::Reply::Activity(Box::new(scan)))
             .unwrap();
         app.poll_background();
-        let _ = std::fs::remove_dir_all(&tmp);
         let sess = &app.sessions[0];
         assert_eq!(sess.external_id.as_deref(), Some("NEW"));
         assert!(sess.former_ids.contains(&id));
@@ -9863,6 +10240,8 @@ mod tests {
             board: None,
             models_mtime: None,
             new_build: false,
+            gone: HashSet::new(),
+            config: None,
         }
     }
 
