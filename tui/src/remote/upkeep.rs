@@ -3,7 +3,7 @@
 // owns, and renews tokens. Also `orchestra remote`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -184,12 +184,26 @@ struct Times {
 }
 
 static TIMES: Mutex<Option<Times>> = Mutex::new(None);
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// When the running `work` started (unix seconds); 0: none runs.
+static BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// `work` is running, and does not hang.
+pub fn busy(now: u64) -> bool {
+    runs(BUSY.load(Ordering::SeqCst), now)
+}
+
+fn runs(started: u64, now: u64) -> bool {
+    started != 0 && !crate::cleanup::overdue(started, now)
+}
 
 /// Called by the watcher every 5 s. Works on a thread, one at a time.
 pub fn tick(now: u64) {
     // Without this file no box was ever made here: Sail is never asked.
-    if !paths::state_dir().join("install-id").exists() || BUSY.swap(true, Ordering::SeqCst) {
+    if !paths::state_dir().join("install-id").exists()
+        || BUSY
+            .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
         return;
     }
     std::thread::spawn(move || {
@@ -202,7 +216,7 @@ pub fn tick(now: u64) {
             super::log(&format!("upkeep: {e}"));
         }
         *TIMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(times);
-        BUSY.store(false, Ordering::SeqCst);
+        BUSY.store(0, Ordering::SeqCst);
     });
 }
 
@@ -507,6 +521,14 @@ fn list_text(db: &Db) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_watcher_waits_for_work_but_not_when_it_hangs() {
+        let now = 100_000;
+        assert!(!runs(0, now), "none runs");
+        assert!(runs(now, now) && runs(now - 600, now));
+        assert!(!runs(now - 601, now));
+    }
 
     #[test]
     fn only_our_boxes_without_a_session_end() {

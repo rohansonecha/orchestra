@@ -156,8 +156,7 @@ pub fn run() -> anyhow::Result<()> {
                 refused += 1;
                 if refused >= LEASE_TRIES {
                     log("another watcher holds the lease; exiting");
-                    // The exit would end a cleanup halfway.
-                    while crate::cleanup::busy() && !crate::cleanup::stuck(session::unix_now()) {
+                    while halfway(session::unix_now()) {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                     return Ok(());
@@ -178,8 +177,7 @@ pub fn run() -> anyhow::Result<()> {
             log("a cleanup has run for over 10 minutes");
         }
         was_stuck = stuck;
-        // Not in the middle of a cleanup, unless it hangs: exec ends its thread.
-        if mtime(&exe) != built && (stuck || !crate::cleanup::busy()) {
+        if mtime(&exe) != built && !halfway(now) {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
             let e = std::process::Command::new(&exe).arg("watch").exec();
@@ -189,6 +187,13 @@ pub fn run() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_secs(TICK_SECS));
     }
+}
+
+/// A cleanup, or work on the Sailboxes, is running and does not hang: an exit
+/// or exec would end its thread halfway.
+fn halfway(now: u64) -> bool {
+    let cleaning = crate::cleanup::busy() && !crate::cleanup::stuck(now);
+    cleaning || crate::remote::upkeep::busy(now)
 }
 
 /// How long Claude Code gets to redraw after a declined recommendation.
