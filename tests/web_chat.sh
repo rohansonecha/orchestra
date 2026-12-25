@@ -164,7 +164,8 @@ api -d "{\"keys\":[\"Down Enter\"],\"prompt\":\"$PROMPT\"}" "$KEYS" >/dev/null
 api -d '{"text":"it'"'"'s -x;"}' "$KEYS" >/dev/null
 api -d '{"text":"two\nlines"}' "$KEYS" >/dev/null
 api -X POST "$URL/api/v2/chats/$ID/interrupt" >/dev/null
-sleep 0.3
+esc_typed() { [[ "$(cat -v "$HOME/typed")" == *'^[[201~^[' ]]; }
+until_true 4 esc_typed || true
 check "keys as they arrive" "$(cat -v "$HOME/typed")" "^[[B^Mit's -x;^[[200~two
 lines^[[201~^["
 check "the screen is no longer served" "$(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID/screen")" 404

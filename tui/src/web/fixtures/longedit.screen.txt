@@ -1,0 +1,24 @@
+
+● Update(words.txt)
+
+────────────────────────────────────────────────────────────────────────────────
+ Edit file
+ words.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1  first line
+ 2  second line
+ 3 -The list of colours in this long line is red, orange, yellow, green, blue, i
+   -ndigo and violet, and after the colours come the seasons: spring, summer, au
+   -tumn and winter, and the last word here is finish.
+ 3 +The list of colours in this long line is red, orange, yellow, green, blue, i
+   +ndigo and violet, and after the colours come the seasons: spring, summer, ha
+   +rvest and winter, and the last word here is finish.
+ 4  fourth line
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to make this edit to words.txt?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file
+      commands) for this session (shift+tab)
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

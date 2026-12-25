@@ -1,0 +1,24 @@
+
+  ⎿  /plan to preview
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Ready to code?
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   The old harbour town wakes slowly under pale morning light, while gulls
+   circle above the stone quay and small boats knock gently against their
+   ropes. Fishermen haul damp nets across the worn steps, calling short
+   greetings that have passed between families for many years. The smell of
+   salt, tar and fresh bread drifts along the narrow lanes, where painted
+   doors open one after another. Nobody seems hurried, though there is plenty
+   to mend, sort and carry before the tide turns. From the chapel tower, the
+   bell marks seven with a dull, patient note, and the whole place appears
+   to stretch, yawn and settle into another day beside the grey, restless
+   water that first gave the town its purpose.
+                                                                               ↓
+  ────────────────────────────────────────────────────────────────────────────
+   Would you like to proceed?
+   ❯ 1. Yes, and use auto mode
+     2. Yes, manually approve edits
+     3. Tell Claude what to change
+        shift+tab to approve with this feedback
+
+   ctrl+g to edit in Vim · …39-8e9f-4972-ab89-f0c1907ccc3e.md · esc to cancel

@@ -1,0 +1,22 @@
+
+ ▐▛███▛█   Claude Code v2.1.358
+▝▜██████▀  Haiku 5.5 with medium effort · Claude Ultra
+ ▝▝   ▝▝   /tmp/claude-0/s/899664077297/scratchpad/probe/work
+
+  ✉ You've got mail · a letter from the Claude Code team · /letter to open
+
+❯ Use AskUserQuestion with two questions: 1) Which colour? (Red, Blue, with
+  descriptions) 2) Which toppings? multiSelect true (Cheese, Ham).
+
+────────────────────────────────────────────────────────────────────────────────
+  Ask  Colour ✔   Toppings ✔   Submit
+
+  Which toppings?
+  ❯ 1. [✔] Cheese
+           Melted cheese topping.
+    2. [ ] Ham
+           Sliced ham topping.
+    3. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel

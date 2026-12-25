@@ -19,7 +19,9 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  a new session starts with; while the file $HOME/fake-drop
                  exists it is `drop`. The text "open a panel" opens one
                  without options until a lone Esc closes it; what else is
-                 typed there goes in $HOME/fake-panel-keys
+                 typed there goes in $HOME/fake-panel-keys.
+                 The texts `ask run`, `ask bare` and `ask form` open a prompt
+                 with options (see `ask`)
   busy           `box`, but the row is a `queue-operation` enqueue
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
@@ -40,12 +42,14 @@ import json
 import os
 import re
 import select
+import subprocess
 import sys
 import time
 import tty
 
 HOME = os.path.expanduser("~")
 RULE = "─" * 60
+FIXTURES = f"{os.path.dirname(os.path.abspath(__file__))}/../../tui/src/web/fixtures"
 
 
 def session_id(argv):
@@ -69,10 +73,18 @@ def write(sid, **row):
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def say(sid, text):
+def write_user(sid, text):
     write(sid, type="user", uuid="u", message={"role": "user", "content": text})
-    answer = [{"type": "text", "text": f"You said: {text}"}]
+
+
+def write_answer(sid, text):
+    answer = [{"type": "text", "text": text}]
     write(sid, type="assistant", uuid="a", message={"role": "assistant", "content": answer})
+
+
+def say(sid, text):
+    write_user(sid, text)
+    write_answer(sid, f"You said: {text}")
 
 
 def start_chat(sid, argv):
@@ -173,14 +185,133 @@ def permission_prompt(message, typed):
 
 def chat_panel(sid, text):
     """A panel without options, open until a lone Esc."""
-    write(sid, type="user", uuid="u", message={"role": "user", "content": text})
+    write_user(sid, text)
     draw(f"❯ {text}", "", RULE, "  Usage", "  Total cost: $1.23", "  esc to cancel")
     # Not through `keys`, which holds a lone Esc back.
-    while (key := os.read(0, 64)) != b"\x1b":
+    # The Enter before it can come in the same read.
+    while not (key := os.read(0, 64)).endswith(b"\x1b"):
         with open(f"{HOME}/fake-panel-keys", "ab") as f:
             f.write(key)
-    answer = [{"type": "text", "text": "Panel closed"}]
-    write(sid, type="assistant", uuid="a", message={"role": "assistant", "content": answer})
+    write_answer(sid, "Panel closed")
+
+
+def fixture(name):
+    with open(f"{FIXTURES}/{name}") as f:
+        return f.read()
+
+
+def run_hook(argv, hook):
+    """The PermissionRequest hook of --settings, as Claude Code runs it."""
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    command = settings["hooks"]["PermissionRequest"][0]["hooks"][0]["command"]
+    subprocess.run(["sh", "-c", command], input=hook.encode(), stdout=subprocess.DEVNULL)
+
+
+def pressed(secs=None):
+    """The keys of the next read, by tmux's names; none after `secs`."""
+    if not select.select([0], [], [], secs)[0]:
+        return []
+    names = {"\r": "Enter", "\x1b[D": "Left", "\x1bOD": "Left"}
+    data = os.read(0, 1024).decode(errors="ignore")
+    keys = re.findall("\x1b[\\[O][A-Z]|.", data, re.DOTALL)
+    for key in (names.get(k, k) for k in keys):
+        if key in ("Enter", "Left") or key.isdigit():
+            with open(f"{HOME}/fake-answers", "a") as f:
+                f.write(key + "\n")
+            yield key
+
+
+def permission_screen(left):
+    lines = fixture("rm.screen.txt").split("\n")
+    top = next(i for i, l in enumerate(lines) if l.startswith(" Bash command"))
+    lines = lines[top - 1 :]
+    asks = lines.index(" Do you want to proceed?")
+    lines[asks - 1 : asks - 1] = [
+        " ⚠ Claude Code will automatically block this request in "
+        f"{left // 60}:{left % 60:02d}, to avoid holding",
+        " up an unattended session",
+    ]
+    return lines
+
+
+def ask_permission():
+    end = time.time() + 60
+    while True:
+        left = max(0, round(end - time.time()))
+        draw(*permission_screen(left))
+        for key in pressed(1):
+            if key in "12" or key == "Enter":
+                return key
+
+
+def own_answer():
+    """The text typed up to Enter."""
+    text = ""
+    while not text.endswith("\r"):
+        text += os.read(0, 1024).decode(errors="ignore")
+    with open(f"{HOME}/fake-answers", "a") as f:
+        f.write(ESCAPE.sub("", text).strip() + "\n")
+
+
+def ask_form():
+    """Two questions; Left in the second one goes back to the first."""
+    first = json.loads(fixture("ask.hook.json"))["tool_input"]["questions"][0]
+    lines = fixture("ask.screen.txt").rstrip("\n").split("\n")
+    second = lines[next(i for i, l in enumerate(lines) if l.startswith("  Ask  ")) - 1 :]
+    own = len(first["options"]) + 1
+
+    def draw_first(cursor):
+        options = []
+        for i, o in enumerate(first["options"], 1):
+            sign = "❯" if i == cursor else " "
+            options += [f"  {sign} {i}. {o['label']}", f"       {o['description']}"]
+        draw(
+            second[0],
+            "  Ask  Colour   Toppings   Submit",
+            "",
+            f"  {first['question']}",
+            *options,
+            f"  {'❯' if own == cursor else ' '} {own}. Type something else",
+            "",
+            "  ↑/↓ to navigate · enter to select · ←/→ to switch · esc to cancel",
+        )
+
+    at = 1
+    while True:
+        if at == 1:
+            draw_first(1)
+        else:
+            draw(*second)
+        for key in pressed():
+            if at == 1 and key != "Left":
+                if key == str(own):
+                    draw_first(own)
+                    own_answer()
+                at = 2
+            elif at == 2 and key == "Left":
+                at = 1
+            elif at == 2 and key == "Enter":
+                return key
+            elif at == 2:
+                row = next(i for i, l in enumerate(second) if f" {key}. [" in l)
+                on = "[✔]" in second[row]
+                second[row] = second[row].replace(*(("[✔]", "[ ]") if on else ("[ ]", "[✔]")))
+
+
+def ask(sid, text):
+    """Stops at a prompt of a real Claude Code, from tui/src/web/fixtures/:
+
+    ask run    a command, recorded by the hook, that is blocked in 1:00
+    ask bare   the same without the hook
+    ask form   two questions; the first takes a typed answer too
+
+    Each key goes in $HOME/fake-answers, and the reply is "answered <key>"."""
+    write_user(sid, text)
+    name = text.split()[1]
+    if name != "bare":
+        run_hook(sys.argv, fixture({"run": "rm", "form": "ask"}[name] + ".hook.json"))
+    key = ask_form() if name == "form" else ask_permission()
+    write_answer(sid, f"answered {key}")
 
 
 def box(sid, mode, typed):
@@ -212,7 +343,9 @@ def box(sid, mode, typed):
             elif mode == "chat" and text == "open a panel":
                 chat_panel(sid, text)
             elif mode == "chat":
-                if not os.path.exists(f"{HOME}/fake-drop"):
+                if text in ("ask run", "ask bare", "ask form"):
+                    ask(sid, text)
+                elif not os.path.exists(f"{HOME}/fake-drop"):
                     say(sid, text)
             elif mode != "drop":
                 write(sid, type="user", uuid="u", message={"role": "user", "content": text})

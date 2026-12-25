@@ -1,0 +1,24 @@
+
+  ⎿  /plan to preview
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   of cream and eggs, a quick joke, and news about the frost on the hill       ↑
+   road.
+
+   At last the loaves come out, crackling softly as they cool on the wire
+   racks. The baker sets them in rows behind the counter, fills the glass
+   case with buns, and wipes the last dusting of flour from the till. The sky
+   has turned pink, and the windows are fogged at the edges. A few early
+   faces are already waiting outside, hands deep in their coat pockets,
+   breath rising in little clouds. The sign is flipped, the latch is lifted,
+   and the bell above the door gives its bright ring. Warm air rolls out into
+   the street. The day has begun, and for a moment the baker simply stands
+   there, tired and glad.
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ ↓
+  ────────────────────────────────────────────────────────────────────────────
+   Would you like to proceed?
+   ❯ 1. Yes, and use auto mode
+     2. Yes, manually approve edits
+     3. Tell Claude what to change
+        shift+tab to approve with this feedback
+
+   ctrl+g to edit in Vim · …6f-57c7-41d7-8edd-c7e635e95a82.md · esc to cancel

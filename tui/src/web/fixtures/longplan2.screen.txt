@@ -1,0 +1,24 @@
+
+  ⎿  /plan to preview
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Ready to code?
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   The train leaves the town before the sun has fully risen, and the platform
+   slides away under pale frost. People settle into worn seats, stow their
+   bags, and cradle warm cups while the windows slowly clear. Houses give way
+   to sheds, then sheds give way to open fields where sheep stand very
+   still. The track begins its gentle climb almost without notice, and only
+   the deeper note from the engine tells you that the hills have started.
+   Someone near the door unfolds a paper map and traces the line with one
+   finger, naming each village softly, as though saying the names might help
+   the driver find them all again this cold morning.
+
+   Soon the fields tilt sharply and stone walls run upward beside the rails,   ↓
+  ────────────────────────────────────────────────────────────────────────────
+   Would you like to proceed?
+   ❯ 1. Yes, and use auto mode
+     2. Yes, manually approve edits
+     3. Tell Claude what to change
+        shift+tab to approve with this feedback
+
+   ctrl+g to edit in Vim · …a0-d145-47b8-8921-d7cfe464ab20.md · esc to cancel

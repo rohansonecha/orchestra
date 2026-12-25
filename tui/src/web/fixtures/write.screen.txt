@@ -1,0 +1,30 @@
+      place to study late into the evening.
+   3 Engineers replaced the old water pipes along Main Street, which should red
+     uce leaks and improve pressure for nearby homes.
+   4 The bakery on the corner sells fresh sourdough every morning, and it often
+      runs out before the lunch rush begins.
+   5 A new bike lane opened downtown last week, connecting the train station wi
+     th the university campus and several parks.
+   6 The orchestra will perform a full program of Beethoven symphonies at the c
+     ity hall on the first Saturday evening.
+   7 Volunteers planted nearly three hundred young trees along the riverbank, h
+     oping they will stabilize the soil within a few years.
+   8 The museum's new exhibit explores how early maps shaped the way travelers
+     understood distant continents and unfamiliar seas.
+   9 Farmers in the region reported a strong harvest this autumn, thanks to mil
+     d temperatures and well-timed seasonal rainfall.
+  10 The local school board approved a budget that adds two reading specialists
+      and expands the after-school tutoring program.
+  11 Researchers published a study showing that regular walking breaks can mean
+     ingfully improve focus during long office workdays.
+  12 The community garden now has forty raised beds, and a waiting list of resi
+     dents who hope to rent a plot next spring.
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to create notes.md?
+ ❯ 1. Yes
+   2. Yes, and switch to accept edits (auto-approve file edits and common file
+      commands) for this session (shift+tab)
+   3. No
+ ↑ 8 more lines
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel

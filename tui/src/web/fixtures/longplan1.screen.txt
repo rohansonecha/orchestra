@@ -1,0 +1,24 @@
+
+  ⎿  /plan to preview
+▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+   Ready to code?
+  ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+   Before the sun has cleared the roofs, the small bakery on the corner is
+   already awake. The baker turns the key, steps inside, and feels the cool
+   air that still smells faintly of rye and burnt sugar. One lamp goes on
+   above the long wooden table, then another near the oven. Outside, the
+   street is blue and empty, and a lone cat watches from the step across the
+   way. There is no rush yet, only the soft hum of the fridge and the tick of
+   the old clock. The baker ties an apron, rolls up both sleeves, washes
+   each hand with care, and looks over the notes left from the night before.
+
+   The dough has been resting in deep tubs since late last evening, slowly
+   rising in the cold. When the lids come off, a sour and gentle scent drifts  ↓
+  ────────────────────────────────────────────────────────────────────────────
+   Would you like to proceed?
+   ❯ 1. Yes, and use auto mode
+     2. Yes, manually approve edits
+     3. Tell Claude what to change
+        shift+tab to approve with this feedback
+
+   ctrl+g to edit in Vim · …6f-57c7-41d7-8edd-c7e635e95a82.md · esc to cancel

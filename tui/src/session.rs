@@ -591,6 +591,22 @@ fn forget_prompt_in(sessions: &Path, id: &str, started: bool) -> bool {
     }
 }
 
+/// Claude Code's --settings for the session `id`: the hook that records what
+/// it asks, for the web GUI, and for a task orchestrator the merge rule.
+fn claude_settings(id: &str, role: &PromptRole) -> String {
+    let mut settings = match role {
+        PromptRole::TaskOrchestrator => {
+            serde_json::from_str(crate::merge::CLAUDE_SETTINGS).unwrap_or_default()
+        }
+        _ => serde_json::json!({}),
+    };
+    let command = format!("{} ask-hook {}", sq(&orchestra_bin()), sq(id));
+    settings["hooks"] = serde_json::json!({"PermissionRequest": [
+        {"hooks": [{"type": "command", "command": command, "timeout": 5}]}
+    ]});
+    settings.to_string()
+}
+
 /// The commands that start `sess`. `claude_settings` is settings JSON for
 /// Claude Code's --settings; Pi and Codex ignore it.
 pub fn launch_commands(
@@ -1434,13 +1450,12 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
-    let claude_settings =
-        (role == PromptRole::TaskOrchestrator).then_some(crate::merge::CLAUDE_SETTINGS);
+    let settings = claude_settings(&sess.id, &role);
     let system_prompt = match sess.backend {
         Backend::Pi | Backend::Claude => write_system_prompt(&sess.id, role, &db.phases()),
         Backend::Codex => None,
     };
-    let launch = launch_commands(sess, system_prompt.as_deref(), claude_settings);
+    let launch = launch_commands(sess, system_prompt.as_deref(), Some(&settings));
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
     // Runs inside the tmux server, so bare tmux reaches that same server.
@@ -3153,6 +3168,25 @@ mod tests {
             for cmd in [&l.first, &l.restart] {
                 assert!(!cmd.contains("claude-new"), "{cmd}");
             }
+        }
+    }
+
+    #[test]
+    fn every_claude_session_records_what_it_asks() {
+        let read = |role: PromptRole| -> serde_json::Value {
+            serde_json::from_str(&claude_settings("abc", &role)).unwrap()
+        };
+        let own = read(PromptRole::TaskOrchestrator);
+        let rule: serde_json::Value = serde_json::from_str(crate::merge::CLAUDE_SETTINGS).unwrap();
+        assert_eq!(own["permissions"], rule["permissions"]);
+        let plain = read(PromptRole::Plain);
+        let keys: Vec<&String> = plain.as_object().unwrap().keys().collect();
+        assert_eq!(keys, ["hooks"]);
+        for settings in [own, plain] {
+            let hook = &settings["hooks"]["PermissionRequest"][0]["hooks"][0];
+            let command = hook["command"].as_str().unwrap();
+            assert!(command.ends_with(" ask-hook 'abc'"), "{command}");
+            assert_eq!(hook["type"], "command");
         }
     }
 

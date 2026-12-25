@@ -1,0 +1,24 @@
+  │ your intent before anything else happens.
+  ❯ 1. Initial commit with a.txt (Recommended)
+       Stage a.txt and create a single initial commit on master with the
+       message 'Initial commit'. This records the file in history so later
+       work has a clean baseline. No other files are added, and no branches or
+       remotes are touched.
+    2. Add .gitignore, then commit
+       Create a basic .gitignore covering common editor and OS junk files,
+       then commit it together with a.txt in one initial commit. This sets up
+       ignore rules before the project grows. Nothing is pushed to any remote,
+       and the file contents are reviewed before committing.
+    3. Leave everything uncommitted
+       Make no git changes at all. a.txt stays untracked and no commit is
+       created. Choose this if you plan to decide later or want to look at the
+       file first. I will only read and report on the repository state
+       without modifying it.
+    4. Inspect a.txt first
+       Print the contents and size of a.txt so you can judge whether it
+       belongs in the project. I will make no changes until you answer again.
+       This is useful if you are unsure what the file holds or whether it
+       should be kept at all.
+    5. Type something else
+ ↑ 13 more lines
+  ↑/↓ to navigate · enter to select · esc to cancel
