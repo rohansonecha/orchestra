@@ -96,7 +96,10 @@ impl UnixInternalEventSource {
 
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
-        self.parser.flush_stale();
+        // orchestra patch: not while the rest of the sequence is already waiting.
+        if !tty_readable(&self.tty_fd) {
+            self.parser.flush_stale();
+        }
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));
         }
@@ -104,8 +107,13 @@ impl EventSource for UnixInternalEventSource {
         let timeout = PollTimeout::new(timeout);
 
         loop {
+            // orchestra patch: mio reports the tty only when new bytes arrive,
+            // not for bytes an earlier call left there (it returns after one
+            // read). So ask the tty itself, and don't wait if it has some.
+            let tty_waiting = tty_readable(&self.tty_fd);
             // While a sequence is incomplete, wake up in time to give up on it.
             let wait = match (timeout.leftover(), self.parser.incomplete_deadline()) {
+                _ if tty_waiting => Some(Duration::ZERO),
                 (Some(t), Some(d)) => Some(t.min(d)),
                 (None, d) => d,
                 (t, None) => t,
@@ -121,7 +129,7 @@ impl EventSource for UnixInternalEventSource {
                 }
             };
 
-            if self.events.is_empty() {
+            if self.events.is_empty() && !tty_waiting {
                 self.parser.flush_stale();
                 if let Some(event) = self.parser.next() {
                     return Ok(Some(event));
@@ -133,7 +141,13 @@ impl EventSource for UnixInternalEventSource {
                 continue;
             }
 
-            for token in self.events.iter().map(|x| x.token()) {
+            // orchestra patch: the tty comes last. Returning early for another
+            // token is then safe, because the next call asks the tty again;
+            // the other tokens are reported only once.
+            let reported = |token| self.events.iter().any(|e| e.token() == token);
+            let tty = (tty_waiting || reported(TTY_TOKEN)).then_some(TTY_TOKEN);
+            let others = self.events.iter().map(|e| e.token()).filter(|t| *t != TTY_TOKEN);
+            for token in others.chain(tty) {
                 match token {
                     TTY_TOKEN => {
                         loop {
