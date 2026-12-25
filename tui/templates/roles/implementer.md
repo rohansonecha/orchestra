@@ -12,6 +12,9 @@
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
   test needs real sessions.
+- A shell command that writes test files or test scripts starts with
+  `set -euo pipefail; export HOME=<temp dir>`, so that a heredoc that ends
+  early cannot write to the real `~/.orchestra`.
 - Never run a bare `tmux kill-server`, and never kill a tmux session you did
   not create. Tests run tmux only on a private server named after your own
   session, fixed for the whole task: `S=test-<your tmux session name>`. Use

@@ -35,6 +35,7 @@ mod coverage;
 mod db;
 mod docs;
 mod docwatch;
+mod env_backup;
 mod health;
 mod history;
 mod import;
@@ -210,6 +211,10 @@ fn relink_pi_themes(themes_dir: &std::path::Path, checkout: &std::path::Path) {
 }
 
 fn main() -> anyhow::Result<()> {
+    if let Some(why) = paths::test_mode_refusal() {
+        eprintln!("{why}");
+        std::process::exit(2);
+    }
     let subcommand = std::env::args().nth(1);
     // These become an agent, or print for one: with the whole env file loaded
     // they would hand it every credential.

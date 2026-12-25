@@ -23,6 +23,7 @@ import argparse, fcntl, json, os, pty, random, re, select, signal, sqlite3
 import statistics, struct, subprocess, sys, termios, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "lib"))
+from guard import require_test_world
 from vt import ROWS, COLS, TOKEN, Screen, replay
 
 
@@ -230,6 +231,5 @@ def main():
 
 if __name__ == "__main__":
     BIN = os.environ["BIN"]
-    if os.environ.get("ORCHESTRA_TEST") != "1" or not os.environ.get("ORCHESTRA_TMUX_SOCKET"):
-        sys.exit("run it through tests/typing.sh (needs a private tmux server)")
+    require_test_world("tests/typing.sh")
     main()
