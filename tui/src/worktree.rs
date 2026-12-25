@@ -59,21 +59,25 @@ fn run_inside(worktree: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// How often, and how long apart, git runs again while another worktree is
-/// half made.
+/// half made or half removed.
 const HALF_MADE_TRIES: u32 = 10;
 const HALF_MADE_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Run `git` again while it fails because another process is just adding a
+/// Whether git died because another process was just adding or removing a
 /// worktree. `git worktree add` creates `.git/worktrees/<name>/commondir`
-/// empty and fills it a moment later; any git command that goes through the
-/// worktrees dies when it reads the file in between ("failed to read
-/// .git/worktrees/<name>/commondir"). Tasks started at once hit that.
+/// empty and fills it a moment later; `remove` can delete the folder after
+/// git listed it. Any git command that goes through the worktrees in between
+/// dies. Tasks started at once hit that.
+fn half_made(error: &str) -> bool {
+    error.contains("/worktrees/")
+        && (error.contains("/commondir") || error.contains("Invalid path '"))
+}
+
+/// Run `git` again while it fails for the reason `half_made` finds.
 fn past_half_made<T>(mut git: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     for _ in 1..HALF_MADE_TRIES {
         match git() {
-            Err(e) if e.contains("/worktrees/") && e.contains("/commondir") => {
-                std::thread::sleep(HALF_MADE_PAUSE)
-            }
+            Err(e) if half_made(&e) => std::thread::sleep(HALF_MADE_PAUSE),
             done => return done,
         }
     }
@@ -798,7 +802,7 @@ mod tests {
 
     /// Another worktree of `clone` as `git worktree add` leaves it for a
     /// moment: its `commondir` is still empty. Returns that file.
-    fn half_made(clone: &Path) -> PathBuf {
+    fn half_made_worktree(clone: &Path) -> PathBuf {
         let dir = clone.join(".git/worktrees/other");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("HEAD"), "ref: refs/heads/other\n").unwrap();
@@ -808,11 +812,23 @@ mod tests {
     }
 
     #[test]
+    fn only_a_worktree_in_between_makes_git_run_again() {
+        for e in [
+            "fatal: failed to read .git/worktrees/a/commondir: Success",
+            "fatal: Invalid path '/r/.git/worktrees/a': No such file or directory",
+        ] {
+            assert!(half_made(e), "{e}");
+        }
+        let e = "fatal: '/r/.orchestra/worktrees/a' already exists";
+        assert!(!half_made(e), "{e}");
+    }
+
+    #[test]
     fn a_worktree_is_made_while_another_is_half_made() {
         let tmp = tempfile::tempdir().unwrap();
         let clone = clone_fixture(tmp.path());
         let repo = detect(&clone).unwrap();
-        let commondir = half_made(&clone);
+        let commondir = half_made_worktree(&clone);
         let e = run_git(
             Command::new("git").current_dir(&clone),
             &["worktree", "list"],
@@ -833,7 +849,7 @@ mod tests {
     fn a_worktree_that_stays_half_made_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let clone = clone_fixture(tmp.path());
-        half_made(&clone);
+        half_made_worktree(&clone);
         let made = create_worktree(&detect(&clone).unwrap(), "a");
         let e = made.err().expect("refused");
         assert!(e.contains("commondir"), "{e}");
