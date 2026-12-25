@@ -521,10 +521,24 @@ pub enum Screen {
     Box,
     /// Claude Code's resume question, with the summary highlighted.
     SummaryMenu,
+    /// Claude Code recommends a plugin (see `dismiss_offer`), named by its title.
+    Offer(String),
     /// A question or permission menu, named by its first line.
     Menu(String),
     /// None of these: the agent is starting, or something else runs.
     NotReady,
+}
+
+/// The titles of Claude Code's plugin recommendations. Only these are
+/// declined for the user; every other question waits for an answer.
+const OFFERS: [&str; 2] = ["LSP plugin recommendation", "Plugin recommendation"];
+
+/// The title of the plugin recommendation `plain` shows, if it shows one.
+fn plugin_offer(plain: &str) -> Option<&'static str> {
+    let menu = after_last_rule(plain)?;
+    let title = menu.iter().map(|l| l.trim()).find(|l| !l.is_empty())?;
+    let offer = OFFERS.into_iter().find(|o| *o == title)?;
+    asks_to_confirm(plain).then_some(offer)
 }
 
 /// Read a screen captured with escape codes (`-e`).
@@ -532,6 +546,11 @@ pub fn read_screen(screen_e: &str, backend: Backend) -> Screen {
     let plain = strip_codes(screen_e);
     if backend == Backend::Claude && summary_highlighted(&plain) {
         return Screen::SummaryMenu;
+    }
+    if backend == Backend::Claude {
+        if let Some(title) = plugin_offer(&plain) {
+            return Screen::Offer(title.into());
+        }
     }
     if crate::app::classify_pane(&plain) == crate::app::PaneState::Waiting
         || asks_to_confirm(&plain)
@@ -948,6 +967,13 @@ fn wait_for_box(
         if screen == Screen::SummaryMenu && !may_accept {
             screen = Screen::Menu("resume from summary?".into());
         }
+        if let Screen::Offer(title) = screen {
+            // Only in a session orchestra knows: others are the user's own.
+            if sess.is_some() && dismiss_offer(name) {
+                continue;
+            }
+            screen = Screen::Menu(title);
+        }
         boxes = if screen == Screen::Box { boxes + 1 } else { 0 };
         summaries = if screen == Screen::SummaryMenu {
             summaries + 1
@@ -1006,6 +1032,29 @@ fn accept_summary(name: &str, sess: &Session, state: &AtomicU8) -> Result<bool, 
     Err(SendError::NotTyped(format!(
         "not sent: {name} is still preparing its summary"
     )))
+}
+
+/// How long a plugin recommendation may take to close after Esc.
+const OFFER_CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+/// Decline a plugin recommendation in `name`'s pane; true when one was open
+/// and has closed. Esc means "Not now" whichever option is highlighted. Left
+/// alone it closes after 30 s, but counts as ignored in ~/.claude.json, and
+/// five of those turn recommendations off for every session.
+pub fn dismiss_offer(name: &str) -> bool {
+    let _guard = send_lock(name);
+    let open = || capture_e(name).is_some_and(|s| plugin_offer(&strip_codes(&s)).is_some());
+    if !open() || !press(name, &["Escape"]) {
+        return false;
+    }
+    let pressed = Instant::now();
+    while pressed.elapsed() < OFFER_CLOSE_WAIT {
+        std::thread::sleep(Duration::from_millis(100));
+        if !open() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Run a tmux command that puts input into `name`'s pane; false when tmux
@@ -1491,7 +1540,7 @@ fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
 
 /// Whether the pane described by `procs` runs `sess`'s agent. Claude
 /// sessions: a `claude` process (argv[0]'s file name) or a process with a
-/// `claude-open` argument names the session's id (or an id it had before
+/// `claude-open` or `claude-new` argument names the session's id (or an id it had before
 /// Claude Code moved it: `former_ids`) right after `--resume`,
 /// `--session-id` or `claude-open`, or names at least its first 8
 /// characters right after `attach` (`claude attach <a>`). Other arguments,
@@ -1510,7 +1559,7 @@ pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
             let names_id = |argv: &Vec<String>| {
                 let is_claude = argv.first().is_some_and(|a0| {
                     Path::new(a0).file_name().and_then(|f| f.to_str()) == Some("claude")
-                }) || argv.iter().any(|a| a == "claude-open");
+                }) || argv.iter().any(|a| a == "claude-open" || a == "claude-new");
                 is_claude
                     && argv.windows(2).any(|w| match w[0].as_str() {
                         "--resume" | "--session-id" | "claude-open" => {
@@ -2156,6 +2205,17 @@ mod tests {
     }
 
     #[test]
+    fn pane_runs_claude_by_claude_new() {
+        let s = claude_sess();
+        let runs = |id: &str| {
+            let bin = "/root/.orchestra/bin/orchestra";
+            pane_runs(&s, &procs(&[&[bin, "claude-new", "--session-id", id]]))
+        };
+        assert_eq!(runs(&s.id), Ok(()));
+        assert!(runs("76569aae-ad9e-47fd-af04-119508e6c427").is_err());
+    }
+
+    #[test]
     fn pane_runs_ignores_a_bash_wrapper() {
         let s = claude_sess();
         let cmd = format!("claude --resume {}", s.id);
@@ -2338,6 +2398,49 @@ mod tests {
             "{}\n Accessing workspace:\n /tmp/x\n ❯ No, exit\n   Yes, I trust this folder\n enter to confirm · esc to cancel\n",
             "─".repeat(60)
         )
+    }
+
+    /// Claude Code's plugin recommendation, with `title` as its first line.
+    fn lsp_offer(title: &str) -> String {
+        format!(
+            "● All done.\n\n{}\n  {title}
+
+  LSP provides code intelligence like go-to-definition and error checking
+
+  Plugin: rust-analyzer-lsp
+  Marketplace: claude-plugins-official
+  Triggered by: .rs files
+
+  Install this LSP plugin?
+  ❯ 1. Not now
+    2. Yes, install
+    3. Never for this plugin
+    4. Disable all LSP recommendations
+
+  enter to confirm · esc to cancel\n",
+            "─".repeat(60)
+        )
+    }
+
+    #[test]
+    fn only_plugin_offers_are_declined() {
+        for title in OFFERS {
+            assert_eq!(
+                read_screen(&lsp_offer(title), Backend::Claude),
+                Screen::Offer(title.into())
+            );
+        }
+        assert_eq!(
+            read_screen(&lsp_offer("Bash command"), Backend::Claude),
+            Screen::Menu("Bash command".into())
+        );
+        let quoted = format!(
+            "{}{RULE30}\n❯ \n{RULE30}\n  auto mode on\n",
+            lsp_offer(OFFERS[0])
+        );
+        for other in [resume_menu(1), resume_menu(2), trust_question(), quoted] {
+            assert_eq!(plugin_offer(&other), None, "{other}");
+        }
     }
 
     #[test]

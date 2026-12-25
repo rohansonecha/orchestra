@@ -589,7 +589,8 @@ pub fn launch_commands(
                 },
                 None => Launch {
                     first: format!(
-                        "claude --session-id {}{model}{st}{sp}{prompt_arg}",
+                        "{} claude-new --session-id {}{model}{st}{sp}{prompt_arg}",
+                        sq(&orchestra_bin()),
                         sq(&sess.id)
                     ),
                     restart: open(&sess.id),
@@ -1200,6 +1201,9 @@ fn agent_env_command(sess: &Session) -> String {
 ///
 /// While `unstarted` succeeds, the agent has no conversation to reopen:
 /// `first`, which has the prompt, runs again instead of `restart`.
+///
+/// Claude Code's feedback survey is off: a message that starts with a digit
+/// could answer it.
 fn wrapper_script(
     agent_env: &str,
     ready_check: &str,
@@ -1210,7 +1214,7 @@ fn wrapper_script(
     restart: &str,
 ) -> String {
     format!(
-        "export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
+        "export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1 CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
         {cargo_env}
         (
             for i in $(seq 1 30); do
@@ -2541,6 +2545,7 @@ mod tests {
             .success();
         let _ = std::fs::remove_file(&path);
         assert!(ok, "{s}");
+        assert!(s.contains("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1"), "{s}");
     }
 
     fn ts(d: u32, h: u32, m: u32, sec: u32) -> u64 {
@@ -2825,7 +2830,10 @@ mod tests {
         );
         assert_eq!(
             l.first,
-            "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'"
+            format!(
+                "{} claude-new --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'",
+                sq(&orchestra_bin())
+            )
         );
         assert!(
             l.restart
@@ -2853,6 +2861,22 @@ mod tests {
                 ),
                 "{cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn a_new_claude_starts_through_claude_new() {
+        let l = launch_commands(&sess(Backend::Claude, "do x"), None, None);
+        assert!(l.first.contains(" claude-new --session-id "), "{}", l.first);
+        assert!(l.restart.contains(" claude-open "), "{}", l.restart);
+        for cmd in [&l.first, &l.restart] {
+            assert!(!cmd.contains("--managed-settings"), "{cmd}");
+        }
+        for backend in [Backend::Pi, Backend::Codex] {
+            let l = launch_commands(&sess(backend, "do x"), None, None);
+            for cmd in [&l.first, &l.restart] {
+                assert!(!cmd.contains("claude-new"), "{cmd}");
+            }
         }
     }
 
@@ -3012,7 +3036,10 @@ mod tests {
         let pi = launch_commands(&sess(Backend::Pi, p), None, None).first;
         assert!(pi.ends_with(" -- '- [ ] Open the repo'"), "{pi}");
         let claude = launch_commands(&sess(Backend::Claude, p), None, None).first;
-        assert_eq!(claude, "claude --session-id 'ID' -- '- [ ] Open the repo'");
+        assert!(
+            claude.ends_with(" claude-new --session-id 'ID' -- '- [ ] Open the repo'"),
+            "{claude}"
+        );
         let codex = launch_commands(&sess(Backend::Codex, p), None, None).first;
         assert_eq!(codex, "codex -- '- [ ] Open the repo'");
     }
