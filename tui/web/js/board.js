@@ -118,7 +118,7 @@ function Card({ state, task, showProject, move, drag }) {
       ${workers.map(w => html`<a key=${w.id} href=${chatHref(w.id)} title=${`${w.title || w.name}: ${STATUS[w.status] || w.status}`}>
         <${StatusDot} status=${w.status} />${ROLES[w.role] || w.role}</a>`)}</div>`}
     <div class="bd-meta">
-      ${showProject && html`<a class="bd-project" href=${`#/project/${enc(task.project)}`}>${task.project}</a>`}
+      ${showProject && !child && html`<a class="bd-project" href=${`#/project/${enc(task.project)}`}>${task.project}</a>`}
       ${task.kind !== 'feature' && html`<span>${kindLabel(task.kind)}</span>`}
       ${(switching || facts.model) && html`<span class="bd-model">${switching ? `→ ${switching}` : task.status === 'starting' && !chat ? modelLabel(facts.model) : facts.model}</span>`}
       ${task.mode === 'autopilot' && html`<span>Autopilot</span>`}
