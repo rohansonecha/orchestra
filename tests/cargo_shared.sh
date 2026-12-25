@@ -10,6 +10,7 @@ source "$TESTS/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 export CARGO_HOME="$HOME/cargo-home"
+export CARGO_TERM_COLOR=never # the checks read what cargo prints
 # This shell may itself be an agent's, in a worktree.
 unset CARGO_BUILD_BUILD_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR
 unset CARGO_PROFILE_DEV_CODEGEN_UNITS CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS
