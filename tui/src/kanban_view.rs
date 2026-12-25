@@ -5,6 +5,8 @@
 // plain `KanbanViewModel` so layout and hit-testing can be unit-tested
 // without a terminal.
 
+use std::collections::HashMap;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -287,6 +289,11 @@ pub struct KanbanViewModel {
     /// Key of the focused column.
     pub selected_phase: String,
     pub selected_index: usize,
+    /// First card drawn in each column, by phase key (missing = 0).
+    pub col_scroll: HashMap<String, usize>,
+    /// Keep the selected card in view. False after the wheel scrolled it
+    /// out, until the selection moves.
+    pub follow_selection: bool,
     /// RHS pane width as a percentage of total width (20..=75).
     pub rhs_pct: u16,
     pub dragging_divider: bool,
@@ -321,6 +328,8 @@ pub struct KanbanLayout {
     pub board_area: Rect,
     /// Each Kanban column on the board, header included.
     pub columns: Vec<Rect>,
+    /// What each drawn column shows (for the wheel and Shift+↑↓).
+    pub column_views: Vec<ColumnView>,
     pub rhs_area: Rect,
     pub project_tabs: Vec<(Rect, Option<String>)>,
     /// The hidden-column chips at the right end of the Projects row.
@@ -343,6 +352,22 @@ pub struct KanbanLayout {
     pub doc_area: Rect,
     /// Largest useful `doc_scroll` for the document drawn.
     pub doc_max_scroll: usize,
+}
+
+/// The cards a column shows, and where it can scroll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnView {
+    pub key: String,
+    pub rect: Rect,
+    /// Index of the first card drawn.
+    pub first: usize,
+    /// Number of cards drawn.
+    pub shown: usize,
+    /// Largest useful `first`.
+    pub max_first: usize,
+    /// False when this is the focused column and its selected card is
+    /// scrolled out of view.
+    pub selected_visible: bool,
 }
 
 /// Which part of the task a panel draws.
@@ -519,14 +544,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
         layout.divider_x = divider_x;
         layout.rhs_area = rhs_area;
 
-        render_board(
-            buf,
-            board_area,
-            vm,
-            &mut layout.columns,
-            &mut layout.cards,
-            &mut layout.column_models,
-        );
+        render_board(buf, board_area, vm, &mut layout);
 
         if let Some(dx) = divider_x {
             let div_style = if vm.dragging_divider || vm.rhs_focused {
@@ -596,14 +614,7 @@ pub fn render(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel) -> KanbanLayou
     layout
 }
 
-fn render_board(
-    buf: &mut Buffer,
-    area: Rect,
-    vm: &KanbanViewModel,
-    columns: &mut Vec<Rect>,
-    card_hits: &mut Vec<(Rect, String, usize)>,
-    model_hits: &mut Vec<(Rect, String)>,
-) {
+fn render_board(buf: &mut Buffer, area: Rect, vm: &KanbanViewModel, layout: &mut KanbanLayout) {
     if area.width < 12 || area.height < 3 {
         return;
     }
@@ -619,8 +630,8 @@ fn render_board(
         let col_w = base_w + if (ci as u16) < rem { 1 } else { 0 };
         let col_rect = Rect::new(cx, area.y, col_w, area.height);
         let is_active_col = col.key == vm.selected_phase;
-        columns.push(col_rect);
-        render_column(buf, col_rect, col, is_active_col, vm, card_hits, model_hits);
+        layout.columns.push(col_rect);
+        render_column(buf, col_rect, col, is_active_col, vm, layout);
         cx += col_w;
         if ci + 1 < vm.columns.len() && cx < area.right() {
             for dy in area.y..area.bottom() {
@@ -675,14 +686,71 @@ fn ask_lines(ask: &str, w: usize) -> Vec<String> {
     lines
 }
 
+/// Card rows a column needs before it gives up any to "↑ 3 more" lines.
+const MIN_ROWS_FOR_MARKS: u16 = 4;
+
+/// Which cards of a column to draw: `first..end`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ColumnWindow {
+    first: usize,
+    end: usize,
+    max_first: usize,
+    /// The top / bottom row says how many cards are hidden there.
+    mark_above: bool,
+    mark_below: bool,
+}
+
+/// The whole cards that fit in `rows` rows from card `first` on, moved so
+/// that card `keep` is among them. `heights` (not empty) include the blank
+/// row after each card. A card taller than the column is drawn alone, cut.
+fn column_window(heights: &[u16], rows: u16, first: usize, keep: Option<usize>) -> ColumnWindow {
+    let n = heights.len();
+    let marks = rows >= MIN_ROWS_FOR_MARKS;
+    // The blank row after the last card drawn may be cut.
+    let fits = |from: usize, to: usize, room: u16| {
+        let used: usize = heights[from..to].iter().map(|h| *h as usize).sum();
+        used.saturating_sub(1) <= room as usize
+    };
+    let end_of = |first: usize| {
+        let room = rows - u16::from(marks && first > 0);
+        if fits(first, n, room) {
+            return n;
+        }
+        let room = room - u16::from(marks);
+        let mut end = first + 1;
+        while end < n && fits(first, end + 1, room) {
+            end += 1;
+        }
+        end
+    };
+    let mut max_first = n - 1;
+    while max_first > 0 && end_of(max_first - 1) == n {
+        max_first -= 1;
+    }
+    let mut first = first.min(max_first);
+    if let Some(k) = keep {
+        first = first.min(k);
+        while end_of(first) <= k {
+            first += 1;
+        }
+    }
+    let end = end_of(first);
+    ColumnWindow {
+        first,
+        end,
+        max_first,
+        mark_above: marks && first > 0,
+        mark_below: marks && end < n,
+    }
+}
+
 fn render_column(
     buf: &mut Buffer,
     area: Rect,
     col: &Column,
     active_col: bool,
     vm: &KanbanViewModel,
-    card_hits: &mut Vec<(Rect, String, usize)>,
-    model_hits: &mut Vec<(Rect, String)>,
+    layout: &mut KanbanLayout,
 ) {
     let w = area.width as usize;
     if w < 4 || area.height < 3 {
@@ -714,7 +782,7 @@ fn render_column(
             Style::default().fg(grey()),
         )))
         .render(model_rect, buf);
-        model_hits.push((model_rect, col.key.clone()));
+        layout.column_models.push((model_rect, col.key.clone()));
     } else {
         let model_text = format!(" {}", col.default_model);
         Paragraph::new(Line::from(Span::styled(
@@ -734,6 +802,14 @@ fn render_column(
     y += 1;
 
     if col.cards.is_empty() {
+        layout.column_views.push(ColumnView {
+            key: col.key.clone(),
+            rect: area,
+            first: 0,
+            shown: 0,
+            max_first: 0,
+            selected_visible: true,
+        });
         if let Some(hint) = &col.empty_hint {
             for line in wrap_text(hint, w.saturating_sub(2).max(1)) {
                 if y >= area.bottom() {
@@ -794,25 +870,45 @@ fn render_column(
         })
         .collect();
 
-    let avail_h = area.bottom().saturating_sub(y);
-    let sel_idx = if active_col {
-        vm.selected_index.min(col.cards.len().saturating_sub(1))
-    } else {
-        0
+    let heights: Vec<u16> = wrapped_cards.iter().map(|(_, h)| *h).collect();
+    let sel_idx = active_col.then(|| vm.selected_index.min(col.cards.len() - 1));
+    let win = column_window(
+        &heights,
+        area.bottom().saturating_sub(y),
+        vm.col_scroll.get(&col.key).copied().unwrap_or(0),
+        sel_idx.filter(|_| vm.follow_selection),
+    );
+    let selected_above = sel_idx.is_some_and(|s| s < win.first);
+    let selected_below = sel_idx.is_some_and(|s| s >= win.end);
+    layout.column_views.push(ColumnView {
+        key: col.key.clone(),
+        rect: area,
+        first: win.first,
+        shown: win.end - win.first,
+        max_first: win.max_first,
+        selected_visible: !selected_above && !selected_below,
+    });
+    let mut mark = |y: u16, arrow: &str, hidden: usize, has_selected: bool| {
+        let (lead, color) = if has_selected {
+            ("▸", accent())
+        } else {
+            (" ", grey())
+        };
+        Paragraph::new(Line::from(Span::styled(
+            fit(&format!("{lead}{arrow} {hidden} more"), w),
+            Style::default().fg(color),
+        )))
+        .render(Rect::new(area.x, y, area.width, 1), buf);
     };
-    // Scroll down just enough so the selected card fits completely in `avail_h`.
-    let mut scroll = 0usize;
-    if active_col {
-        loop {
-            let used: u16 = wrapped_cards[scroll..=sel_idx]
-                .iter()
-                .map(|(_, h)| *h)
-                .sum();
-            if used <= avail_h || scroll >= sel_idx {
-                break;
-            }
-            scroll += 1;
-        }
+    // Cards are drawn above this row.
+    let mut bottom = area.bottom();
+    if win.mark_below {
+        bottom -= 1;
+        mark(bottom, "↓", col.cards.len() - win.end, selected_below);
+    }
+    if win.mark_above {
+        mark(y, "↑", win.first, selected_above);
+        y += 1;
     }
 
     for (idx, (card, (tlines, _))) in col
@@ -820,13 +916,14 @@ fn render_column(
         .iter()
         .zip(wrapped_cards.iter())
         .enumerate()
-        .skip(scroll)
+        .take(win.end)
+        .skip(win.first)
     {
-        if y >= area.bottom() {
+        if y >= bottom {
             break;
         }
         let card_top = y;
-        let selected = active_col && idx == sel_idx;
+        let selected = sel_idx == Some(idx);
         let bg = if selected {
             selected_bg()
         } else {
@@ -844,7 +941,7 @@ fn render_column(
             });
 
         for (li, tline) in tlines.iter().enumerate() {
-            if y >= area.bottom() {
+            if y >= bottom {
                 break;
             }
             let line = if li == 0 {
@@ -864,7 +961,7 @@ fn render_column(
             y += 1;
         }
 
-        if let (Some(parent), true) = (&card.parent, y < area.bottom()) {
+        if let (Some(parent), true) = (&card.parent, y < bottom) {
             let line = Line::from(Span::styled(
                 fit(&format!("   ↳ {parent}"), w),
                 Style::default().fg(dim()).bg(bg),
@@ -876,7 +973,7 @@ fn render_column(
 
         if let Some(note) = &card.note {
             for nl in note_lines(note, w) {
-                if y >= area.bottom() {
+                if y >= bottom {
                     break;
                 }
                 let line = Line::from(vec![
@@ -890,7 +987,7 @@ fn render_column(
                 Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
                 y += 1;
             }
-        } else if y < area.bottom() {
+        } else if y < bottom {
             let proj_part = if vm.active_project.is_none() {
                 format!("{} · ", card.project)
             } else {
@@ -937,7 +1034,7 @@ fn render_column(
         }
 
         for al in card.asks.iter().flat_map(|a| ask_lines(a, w)) {
-            if y >= area.bottom() {
+            if y >= bottom {
                 break;
             }
             let line = Line::from(Span::styled(
@@ -951,7 +1048,7 @@ fn render_column(
 
         let hit_h = y.saturating_sub(card_top);
         if hit_h > 0 {
-            card_hits.push((
+            layout.cards.push((
                 Rect::new(area.x, card_top, area.width, hit_h),
                 col.key.clone(),
                 idx,
@@ -2776,6 +2873,8 @@ mod tests {
             show_hidden: false,
             selected_phase: "plan".into(),
             selected_index: 0,
+            col_scroll: HashMap::new(),
+            follow_selection: true,
             rhs_pct: 40,
             rhs_hidden: false,
             dragging_divider: false,
@@ -3584,6 +3683,177 @@ mod tests {
             Status::Ready
         );
         assert_eq!(task_status(Status::Starting, &[]), Status::Starting);
+    }
+
+    #[test]
+    fn column_window_shows_whole_cards_and_counts_the_rest() {
+        let heights = [3u16; 10];
+        let win = column_window(&heights, 12, 0, None);
+        assert_eq!((win.first, win.end), (0, 4));
+        assert!(!win.mark_above && win.mark_below);
+        let win = column_window(&heights, 12, 2, None);
+        assert_eq!((win.first, win.end), (2, 5));
+        assert!(win.mark_above && win.mark_below);
+        let win = column_window(&heights, 12, 99, None);
+        assert_eq!((win.first, win.end), (win.max_first, 10));
+        assert!(win.mark_above && !win.mark_below);
+    }
+
+    #[test]
+    fn column_window_keeps_the_selected_card_in_view() {
+        let heights = [3u16, 7, 4, 13, 5, 3, 6, 4];
+        for rows in 0..40u16 {
+            for first in 0..8 {
+                for keep in 0..8 {
+                    let win = column_window(&heights, rows, first, Some(keep));
+                    let at = format!("rows {rows} first {first} keep {keep}: {win:?}");
+                    assert!(win.first <= keep && keep < win.end, "{at}");
+                    assert!(win.first <= win.max_first, "{at}");
+                    if win.end - win.first > 1 {
+                        let used = heights[win.first..win.end].iter().sum::<u16>() - 1
+                            + u16::from(win.mark_above)
+                            + u16::from(win.mark_below);
+                        assert!(used <= rows, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn column_window_without_overflow_has_no_marks() {
+        let win = column_window(&[3, 3], 5, 0, None);
+        assert_eq!((win.first, win.end, win.max_first), (0, 2, 0));
+        assert!(!win.mark_above && !win.mark_below);
+    }
+
+    /// `sample_vm` with `n` cards in both Plan and Implementation.
+    fn crowded_vm(n: usize) -> KanbanViewModel {
+        let mut vm = sample_vm();
+        let card = vm.columns.iter().find(|c| c.key == "plan").unwrap().cards[0].clone();
+        for (key, letter) in [("plan", "P"), ("implementation", "I")] {
+            let col = vm.columns.iter_mut().find(|c| c.key == key).unwrap();
+            col.cards = (0..n)
+                .map(|i| TaskCard {
+                    title: format!("{letter}{i}"),
+                    parent: (i % 2 == 1).then(|| "Open tickets".into()),
+                    ..card.clone()
+                })
+                .collect();
+        }
+        vm
+    }
+
+    fn draw_crowded(vm: &KanbanViewModel) -> (Buffer, KanbanLayout) {
+        let area = Rect::new(0, 0, 160, 40);
+        let mut buf = Buffer::empty(area);
+        let layout = render(&mut buf, area, vm);
+        (buf, layout)
+    }
+
+    fn view<'a>(layout: &'a KanbanLayout, key: &str) -> &'a ColumnView {
+        layout.column_views.iter().find(|v| v.key == key).unwrap()
+    }
+
+    /// The text of row `y` inside `rect`.
+    fn row_in(buf: &Buffer, rect: Rect, y: u16) -> String {
+        (rect.x..rect.right())
+            .map(|x| buf[(x, y)].symbol())
+            .collect()
+    }
+
+    fn card_rect(layout: &KanbanLayout, key: &str, idx: usize) -> Option<Rect> {
+        layout
+            .cards
+            .iter()
+            .find(|(_, k, i)| k == key && *i == idx)
+            .map(|(r, _, _)| *r)
+    }
+
+    #[test]
+    fn a_crowded_column_says_how_many_cards_are_below() {
+        let (buf, layout) = draw_crowded(&crowded_vm(30));
+        for key in ["plan", "implementation"] {
+            let v = view(&layout, key);
+            assert!(v.shown < 30);
+            let last = row_in(&buf, v.rect, v.rect.bottom() - 1);
+            assert!(
+                last.contains(&format!("↓ {} more", 30 - v.shown)),
+                "{key}: {last}"
+            );
+            let hits = layout.cards.iter().filter(|(_, k, _)| k == key).count();
+            assert_eq!(hits, v.shown);
+            for y in v.rect.y..v.rect.bottom() {
+                assert!(!row_in(&buf, v.rect, y).contains("↑ "), "{key} row {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unfocused_column_scrolls_on_its_own() {
+        let mut vm = crowded_vm(30);
+        vm.col_scroll.insert("implementation".into(), 3);
+        let (buf, layout) = draw_crowded(&vm);
+        let first = layout
+            .cards
+            .iter()
+            .find(|(_, k, _)| k == "implementation")
+            .unwrap();
+        assert_eq!(first.2, 3);
+        let rect = view(&layout, "implementation").rect;
+        // Under the title, the model line and the rule.
+        let top = row_in(&buf, rect, rect.y + 3);
+        assert!(top.contains("↑ 3 more"), "{top}");
+        assert_eq!(view(&layout, "plan").first, 0);
+    }
+
+    #[test]
+    fn the_selected_card_is_drawn_whole() {
+        let mut vm = crowded_vm(30);
+        let max_first = view(&draw_crowded(&vm).1, "plan").max_first;
+        for i in 0..30 {
+            vm.selected_index = i;
+            vm.follow_selection = true;
+            vm.col_scroll.clear();
+            let (_, layout) = draw_crowded(&vm);
+            assert!(view(&layout, "plan").selected_visible, "card {i}");
+            let drawn = card_rect(&layout, "plan", i).unwrap();
+            vm.follow_selection = false;
+            vm.col_scroll.insert("plan".into(), i.min(max_first));
+            let (_, layout) = draw_crowded(&vm);
+            let whole = card_rect(&layout, "plan", i).unwrap();
+            assert_eq!(drawn.height, whole.height, "card {i}");
+        }
+    }
+
+    #[test]
+    fn the_mark_points_to_a_selection_scrolled_away() {
+        let mut vm = crowded_vm(30);
+        vm.follow_selection = false;
+        vm.col_scroll.insert("plan".into(), 5);
+        let (buf, layout) = draw_crowded(&vm);
+        let v = view(&layout, "plan");
+        assert!(row_in(&buf, v.rect, v.rect.y + 3).contains("▸↑ 5 more"));
+        assert!(!v.selected_visible);
+    }
+
+    #[test]
+    fn small_boards_do_not_panic() {
+        let mut vm = crowded_vm(30);
+        for w in [20, 40, 80, 160] {
+            for h in 8..=40 {
+                for hidden in [false, true] {
+                    vm.rhs_hidden = hidden;
+                    let area = Rect::new(0, 0, w, h);
+                    let mut buf = Buffer::empty(area);
+                    let layout = render(&mut buf, area, &vm);
+                    for (r, key, i) in &layout.cards {
+                        let col = view(&layout, key).rect;
+                        assert_eq!(col.intersection(*r), *r, "{w}x{h} {key} {i}");
+                    }
+                }
+            }
+        }
     }
 }
 
