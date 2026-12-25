@@ -42,6 +42,8 @@ if STOP_LIB:
     CASES["a paste cut by a stall after a wait"] = (PASTE, 0, 40, "stall after a wait")
 STOP_FILE = f"{os.environ['HOME']}/stop-now"
 GIVE_UP = 0.5  # INCOMPLETE_TIMEOUT in mio.rs
+TRIES = 3  # of a case whose stall came too late to prove anything
+TOO_LATE = "the TUI rightly gave up on the paste: it was stopped too late"
 
 
 def status(tui):
@@ -102,9 +104,8 @@ def start(name):
     return Tui(os.environ["BIN"], env={"LD_PRELOAD": STOP_LIB, "STOP_FILE": STOP_FILE})
 
 
-def run(name):
+def run(name, tui):
     data, keys, chars, how = CASES[name]
-    tui = tuis[name]
     if not tui.pump(20, lambda: status(tui)):
         return name, "the TUI wrote no status"
     took = 0
@@ -117,21 +118,31 @@ def run(name):
         if left:
             return name, f"the TUI stopped reading: {left} of {len(data)} bytes not taken; {status(tui)}"
     if not tui.pump(30, lambda: status(tui) == (keys, chars)):
-        slow = f"; the runner is slow: the TUI stopped {took:.1f} s after the first half" if took >= GIVE_UP else ""
-        return name, f"(keys, prompt characters) are {status(tui)}, not {(keys, chars)}{slow}"
+        if took >= GIVE_UP:
+            return name, TOO_LATE
+        return name, f"(keys, prompt characters) are {status(tui)}, not {(keys, chars)}"
     return name, ""
+
+
+def run_all(names):
+    """{name: what is wrong, or ""}. Forks every TUI before any thread exists."""
+    tuis = {name: start(name) for name in names}
+    try:
+        with ThreadPoolExecutor(len(tuis)) as pool:
+            return dict(pool.map(run, tuis, tuis.values()))
+    finally:
+        for tui in tuis.values():
+            tui.close()
 
 
 if __name__ == "__main__":
     require_test_world("tests/key_burst.sh")
-    # Fork before any thread exists.
-    tuis = {name: start(name) for name in CASES}
-    try:
-        with ThreadPoolExecutor(len(CASES)) as pool:
-            results = list(pool.map(run, CASES))
-    finally:
-        for tui in tuis.values():
-            tui.close()
-    for name, problem in results:
+    results = run_all(CASES)
+    for _ in range(TRIES - 1):
+        late = [name for name, problem in results.items() if problem == TOO_LATE]
+        if late:
+            print(f"again, stopped too late: {', '.join(late)}")
+            results.update(run_all(late))
+    for name, problem in results.items():
         print(f"FAIL {name}: {problem}" if problem else f"ok {name}")
-    sys.exit(any(problem for _, problem in results))
+    sys.exit(any(results.values()))
