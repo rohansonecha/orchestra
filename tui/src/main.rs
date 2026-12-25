@@ -61,6 +61,7 @@ mod phases;
 mod poller;
 mod proc;
 mod promote;
+mod relink;
 mod remote;
 mod rename;
 mod render;
@@ -784,14 +785,6 @@ fn restore_terminal() {
     .ok();
 }
 
-/// Re-point the `orchestra` symlink on PATH at the freshly built binary.
-/// Installs from before the binary was renamed link to
-/// target/release/orchestra-tui, which a rebuild no longer updates.
-const RELINK: &str = "for L in \"${ORCHESTRA_BIN_DIR:-/nonexistent}/orchestra\" \
-    /usr/local/bin/orchestra /opt/homebrew/bin/orchestra \"$HOME/.local/bin/orchestra\"; do \
-    if [ -L \"$L\" ]; then ln -sf \"$PWD/target/release/orchestra\" \"$L\" 2>/dev/null \
-    || sudo -n ln -sf \"$PWD/target/release/orchestra\" \"$L\"; fi; done; true";
-
 /// Pull latest code and rebuild the binary, then restart `orchestra serve`
 /// and `orchestra watch` if they run in tmux. Agent sessions are separate
 /// tmux sessions and survive; the user restarts the TUI.
@@ -801,7 +794,7 @@ fn upgrade() -> anyhow::Result<()> {
     let status = Command::new("bash")
         .arg("-c")
         .arg(format!(
-            "cd {} && git pull origin main && cd tui && source ~/.cargo/env && cargo build --release && {RELINK}",
+            "cd {} && git pull origin main && cd tui && source ~/.cargo/env && cargo build --release",
             paths::orchestra_checkout().display()
         ))
         .status()?;
@@ -809,6 +802,15 @@ fn upgrade() -> anyhow::Result<()> {
     if !status.success() {
         eprintln!("\nUpgrade failed. Check errors above.");
         std::process::exit(1);
+    }
+
+    let (checkout, home) = (paths::orchestra_checkout(), paths::home());
+    // An install from before the binary was renamed links to
+    // target/release/orchestra-tui, which a build no longer updates.
+    let bin_dir = std::env::var_os("ORCHESTRA_BIN_DIR").filter(|d| !d.is_empty());
+    let links = relink::links(bin_dir.map(Into::into), &home, tmux::test_mode());
+    for line in relink::relink(&links, &checkout, &home) {
+        println!("{line}");
     }
 
     println!("\nOrchestra upgraded successfully.");

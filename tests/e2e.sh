@@ -68,10 +68,21 @@ run() { # run <script> [part]: its output and exit status go to $LOGS
     echo "$rc" > "$log.rc"
     echo "$([ "$rc" = 0 ] && echo ok || echo FAILED)  $*  $((SECONDS - start)) s"
 }
+
+# No test may repoint the machine's own `orchestra` command.
+real_links() {
+    local l
+    for l in /usr/local/bin/orchestra /opt/homebrew/bin/orchestra "$HOME/.local/bin/orchestra"; do
+        echo "$l -> $(readlink "$l" || true)"
+    done
+}
+LINKS="$(real_links)"
+
 for t in "${TESTS[@]}"; do run $t & done
 wait
 
 failed=0
+failed_links=0
 for t in "${TESTS[@]}"; do
     if [ "$(cat "$LOGS/$t.rc" 2>/dev/null)" = 0 ]; then
         # On GitHub, passing tests are folded; elsewhere they are left out.
@@ -82,5 +93,10 @@ for t in "${TESTS[@]}"; do
         echo "=== FAILED: $t ==="; cat "$LOGS/$t"
     fi
 done
+if [ "$(real_links)" != "$LINKS" ]; then
+    failed_links=1
+    echo "=== FAILED: a test changed the real orchestra command ==="
+    diff <(echo "$LINKS") <(real_links) || true
+fi
 echo "e2e: $((${#TESTS[@]} - failed)) of ${#TESTS[@]} passed in $SECONDS s"
-[ "$failed" -eq 0 ]
+[ "$failed" -eq 0 ] && [ "$failed_links" -eq 0 ]
