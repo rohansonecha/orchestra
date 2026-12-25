@@ -1487,7 +1487,30 @@ fn new_tmux_session(name: &str, dir: &str, script: &str) -> std::io::Result<()> 
 /// Left arrow (at column 0) and Ctrl+C are bound to detach-client so the
 /// user can return to the orchestra TUI without killing the agent. Use
 /// Escape to interrupt agent operations.
+///
+/// A new session on a Sailbox that does not start leaves nothing: its link
+/// needed its files before the start.
 pub fn spawn(sess: &Session) -> std::io::Result<()> {
+    let dir = paths::sessions_dir().join(&sess.name);
+    let new = sess.remote && !dir.join("state.json").exists();
+    let started = spawn_agent(sess);
+    if started.is_err() && new {
+        let ours = std::fs::read_to_string(dir.join("state.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Session>(&t).ok())
+            .is_some_and(|s| s.id == sess.id);
+        if ours {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = std::fs::remove_dir_all(crate::remote::dir(&sess.id));
+        if let Ok(db) = crate::db::Db::open_default() {
+            let _ = db.remote_want_end(&sess.id);
+        }
+    }
+    started
+}
+
+fn spawn_agent(sess: &Session) -> std::io::Result<()> {
     // tmux starts in another folder, without an error, when -c names a missing one.
     if !Path::new(&sess.worktree_path).is_dir() {
         return Err(std::io::Error::new(
