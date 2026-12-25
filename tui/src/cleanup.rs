@@ -728,7 +728,8 @@ fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf
 /// build dir is deleted when it passes `SHARED_BUILD_CAP` and no cargo runs,
 /// and the one older versions used (`cargo_share::OLD_DIR`) whatever its size.
 /// Session state files, transcripts, documents and DB rows are never touched.
-/// The caller holds `folder::lock_task`.
+/// A task that is moved out of Done meanwhile keeps what is not removed yet,
+/// and gets no row. The caller holds `folder::lock_task`.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session)
 }
@@ -739,7 +740,14 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
+    let still_done = || {
+        db.task(task_id)
+            .is_some_and(|t| db.try_phases().is_ok_and(|p| p.is_last(&t.phase)))
+    };
     for m in db.members_of(task_id) {
+        if !still_done() {
+            break;
+        }
         let Some(mut sess) = find(&m.session_id) else {
             continue;
         };
@@ -778,6 +786,10 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         }
         if !roots.contains(&repo_root) {
             roots.push(repo_root.clone());
+        }
+        // The fetch can take long.
+        if !still_done() {
+            break;
         }
         let short_id = short(task_id);
         // Build output is never worth saving: drop it before the WIP commit
@@ -819,6 +831,9 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         // checked out here (e.g. Rohan's own, or local main) is left alone.
         let owned = work == branch || work.starts_with(&format!("{branch}-saved"));
         let merged = worktree::is_merged(&repo_root, &work, &base);
+        if !still_done() {
+            break;
+        }
         let removed = if !owned {
             worktree::remove_worktree_keep_branch(&repo_root, &wt).map(|()| {
                 log(&format!(
@@ -863,7 +878,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             }
         }
     }
-    for root in &roots {
+    for root in roots.iter().filter(|_| still_done()) {
         for (dir, size) in remove_build_dirs(root, SHARED_BUILD_CAP, cargo_running()) {
             log(&format!(
                 "removed shared build dir {} ({:.1} GiB)",
@@ -882,13 +897,22 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
     }
     // Moved out of Done meanwhile: with a row, its next Done would not be
     // cleaned up.
-    let done = db
-        .task(task_id)
-        .is_some_and(|t| db.try_phases().is_ok_and(|p| p.is_last(&t.phase)));
+    let mut done = still_done();
+    if done {
+        if let Err(e) = db.record_cleanup(task_id, &kept) {
+            log(&format!("task {s}: the cleanup could not be recorded: {e}"));
+        }
+        // The move may have come between the check and the row.
+        done = still_done();
+        if !done {
+            let _ = db.clear_cleanup(task_id);
+        }
+    }
     if !done {
         log(&format!("task {s} left Done during its cleanup"));
-    } else if let Err(e) = db.record_cleanup(task_id, &kept) {
-        log(&format!("task {s}: the cleanup could not be recorded: {e}"));
+        if r.removed.is_empty() {
+            return r;
+        }
     }
     log(&format!(
         "task {s} cleaned: {} stopped, {} removed, {} kept, {} branches kept",
@@ -1624,12 +1648,21 @@ mod tests {
         clone: &std::path::Path,
         wts: &[(&str, PathBuf)],
     ) -> (String, Report) {
+        run_cleanup_in("done", db, clone, wts)
+    }
+
+    fn run_cleanup_in(
+        phase: &str,
+        db: &mut Db,
+        clone: &std::path::Path,
+        wts: &[(&str, PathBuf)],
+    ) -> (String, Report) {
         let t = db
             .create_task(
                 "cleanup-fixture-orch-x1",
                 "default",
                 IngestKind::Feature,
-                "done",
+                phase,
                 None,
             )
             .unwrap();
@@ -1776,13 +1809,18 @@ mod tests {
     }
 
     #[test]
-    fn a_task_that_left_done_gets_no_row() {
+    fn a_task_that_left_done_keeps_its_worktree_and_gets_no_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = crate::repo::tests::clone_fixture(tmp.path());
+        let wt = worktree_fixture(tmp.path(), &clone, "back");
+        std::fs::write(wt.join("unsaved"), "x").unwrap();
         let mut db = Db::open_in_memory().unwrap();
-        let t = db
-            .create_task("orch", "default", IngestKind::Feature, "review", None)
-            .unwrap();
-        cleanup_with(&db, &t.id, |_| None);
-        assert_eq!(db.cleanup_row(&t.id), None);
+        let wts = [("back", wt.clone())];
+        let (id, r) = run_cleanup_in("review", &mut db, &clone, &wts);
+        assert_eq!(r, Report::default());
+        assert!(wt.join("unsaved").exists());
+        assert!(!worktree::is_clean(&wt), "nothing is committed");
+        assert_eq!(db.cleanup_row(&id), None);
     }
 
     #[test]

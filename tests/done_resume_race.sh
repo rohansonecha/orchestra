@@ -2,9 +2,10 @@
 # tests/done_resume_race.sh — a message to the chat of a Done task while
 # orchestra cleans the task up, or while git still fills the folder it makes
 # again (tui/src/folder.rs): the agent always starts in a whole folder, the
-# folder is cleaned up again later, and the board never waits.
+# folder is cleaned up again later, and the board never waits. Also a change of
+# the model and a move out of Done during the cleanup.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
-# on a private tmux socket and a temp HOME. Takes about 90 seconds.
+# on a private tmux socket and a temp HOME. Takes about three minutes.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 export BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -108,6 +109,11 @@ finish() { # finish <task>: Done, and old enough to be cleaned up
 
 new_task fetching; ORCH1="$ORCH" TASK1="$TASK" WT1="$WT"
 new_task counting; ORCH2="$ORCH" TASK2="$TASK" WT2="$WT"
+new_task moved; ORCH4="$ORCH" TASK4="$TASK" WT4="$WT"
+new_task model; ORCH5="$ORCH" TASK5="$TASK" WT5="$WT"
+git -C "$WT5" checkout -q -b mine
+git -C "$WT5" add left.txt
+git -C "$WT5" -c user.name=t -c user.email=t@t commit -q -m left
 new_task filling; ORCH3="$ORCH" TASK3="$TASK" WT3="$WT"
 BRIEF="$HOME/.orchestra/tasks/$TASK3/impl-plan.md"
 mkdir -p "$(dirname "$BRIEF")"
@@ -133,6 +139,37 @@ until_true 30 has_row "$TASK1" || true # the end of the cleanup
 check "fetch: the agent runs in its folder" "$(yes_if in_folder "$ORCH1" "$WT1")" yes
 check "fetch: the work is there" "$(cd "$WT1" && ls | xargs)" "$ALL"
 check "fetch: the row names the folder" "$(kept "$TASK1")" "$WT1: made again for a chat"
+
+echo "--- moved out of Done while the cleanup fetches ---"
+slowly fetch 10
+finish "$TASK4"
+check "moved: the cleanup is at it" "$(yes_if until_true 40 test -e "$HOME/in-fetch")" yes
+check "moved: the agent is stopped" "$(yes_if runs "$ORCH4")" no
+"$BIN" task move review --task "$TASK4" >/dev/null
+quick fetch
+check "moved: the orchestrator runs again" "$(yes_if until_true 30 in_folder "$ORCH4" "$WT4")" yes
+left_done() { grep -q "task ${TASK4:0:8} left Done during its cleanup" "$HOME/.orchestra/logs/cleanup.log"; }
+check "moved: the cleanup has ended" "$(yes_if until_true 20 left_done)" yes
+check "moved: the folder was not made again" "$(field "$ORCH4" folder_note)" None
+check "moved: the uncommitted file stays so" "$(git -C "$WT4" status --porcelain)" "?? left.txt"
+check "moved: no row" "$(yes_if has_row "$TASK4")" no
+until_true 20 ready "$ORCH4" || true
+finish "$TASK4"
+check "moved: Done again removes the folder" "$(yes_if until_true 60 gone "$WT4")" yes
+until_true 10 has_row "$TASK4" || true
+check "moved: and writes one row" "$(sql "select count(*) || ':' || max(kept) from cleanups where task_id = '$TASK4'")" "1:"
+
+echo "--- another model while the cleanup fetches ---"
+slowly fetch 10
+finish "$TASK5"
+check "model: the cleanup is at it" "$(yes_if until_true 40 test -e "$HOME/in-fetch")" yes
+api "$(field "$ORCH5" id)/model" -d '{"model":"claude:haiku"}' >/dev/null
+until_true 30 has_row "$TASK5" || true
+quick fetch
+check "model: the agent runs in its folder" "$(yes_if until_true 30 in_folder "$ORCH5" "$WT5")" yes
+check "model: on the branch it was on" "$(git -C "$WT5" symbolic-ref --short HEAD)" mine
+check "model: with its work" "$(cd "$WT5" && ls | xargs)" "$ALL"
+check "model: it is the new one" "$(field "$ORCH5" model)" haiku
 
 echo "--- a message after the folder is removed, before the row ---"
 slowly pgrep 8
