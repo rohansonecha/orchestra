@@ -1,0 +1,914 @@
+// web/pane.rs — What an agent's terminal shows: its state, the menu it is
+// stopped at, and the reply it is writing, which its transcript gets only
+// when it is complete.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use serde_json::{json, Value};
+
+use crate::app::{self, PaneState};
+use crate::commands;
+use crate::session::Backend;
+
+/// Lines above the screen that are read with it, so a long reply is whole.
+const BACK: usize = 300;
+/// Lines above the screen that count for the agent's state, as in the TUI.
+const STATE_BACK: usize = 12;
+/// The longest text of a menu shown, in lines from its end.
+const MENU_LINES: usize = 80;
+
+/// A terminal as it is now.
+#[derive(Debug, Default, PartialEq)]
+pub struct Pane {
+    pub cols: usize,
+    pub rows: usize,
+    pub cursor: Option<(usize, usize)>,
+    /// With escape codes, one for each line of `plain`.
+    ansi: Vec<String>,
+    plain: Vec<String>,
+}
+
+impl Pane {
+    /// The pane of the session with exactly this name, in one tmux call.
+    /// None when there is none.
+    pub fn read(name: &str) -> Option<Pane> {
+        let target = app::exact_pane(name);
+        let size = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag}";
+        let back = format!("-{BACK}");
+        let out = crate::tmux::cmd([
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            size,
+            ";",
+            "capture-pane",
+            "-p",
+            "-e",
+            "-t",
+            &target,
+            "-S",
+            &back,
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Pane::parse(&String::from_utf8_lossy(&out.stdout))
+    }
+
+    fn parse(out: &str) -> Option<Pane> {
+        let (size, screen) = out.split_once('\n')?;
+        let n: Vec<usize> = size
+            .split(' ')
+            .map(str::parse)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let [cols, rows, x, y, shown] = n[..] else {
+            return None;
+        };
+        Some(Pane {
+            cols,
+            rows,
+            cursor: (shown == 1).then_some((x, y)),
+            ..Pane::of(screen)
+        })
+    }
+
+    fn of(screen: &str) -> Pane {
+        Pane {
+            ansi: screen.lines().map(str::to_string).collect(),
+            plain: commands::strip_codes(screen)
+                .lines()
+                .map(str::to_string)
+                .collect(),
+            ..Pane::default()
+        }
+    }
+
+    /// The last `rows` lines and `back` before them.
+    fn screen<'a>(&self, lines: &'a [String], back: usize) -> &'a [String] {
+        &lines[lines.len().saturating_sub(self.rows + back)..]
+    }
+
+    /// What is on the screen now, with its colours.
+    pub fn visible(&self) -> String {
+        self.screen(&self.ansi, 0).join("\n")
+    }
+
+    pub fn state(&self) -> PaneState {
+        app::classify_pane(&self.near())
+    }
+
+    /// Messages waiting in pi or Codex, which show them on the screen only.
+    pub fn queued(&self) -> Vec<String> {
+        app::screen_queue(&self.near())
+    }
+
+    fn near(&self) -> String {
+        self.screen(&self.plain, STATE_BACK).join("\n")
+    }
+
+    pub fn menu(&self) -> Option<Menu> {
+        Menu::read(&self.plain)
+    }
+
+    /// The text the agent wrote last, as far as the screen shows it. None
+    /// when its last step is not text, or it is not clear what is.
+    pub fn reply(&self, backend: Backend, state: PaneState) -> Option<String> {
+        let text = self.plain.join("\n");
+        // A menu takes the place of the input box.
+        let menu = (state == PaneState::Waiting).then(|| self.menu());
+        let reply = match (backend, menu) {
+            (_, Some(None)) => None,
+            (Backend::Claude, Some(Some(menu))) => {
+                claude_reply(&self.lines(menu.start.saturating_sub(1)))
+            }
+            (Backend::Claude, None) => {
+                let lines = app::split_agent_list(&text).0;
+                claude_reply(&lines[..input_rule(&lines)?])
+            }
+            (Backend::Codex, menu) => {
+                let end = menu.flatten().map_or(self.plain.len(), |m| m.start);
+                self.codex_reply(end)
+            }
+            // pi draws its text without any mark to know it by.
+            (Backend::Pi, _) => None,
+        }?;
+        (!reply.trim().is_empty()).then_some(reply)
+    }
+
+    fn lines(&self, end: usize) -> Vec<&str> {
+        self.plain[..end].iter().map(String::as_str).collect()
+    }
+
+    /// Codex starts each step with `•`, and its input box with `›`.
+    fn codex_reply(&self, end: usize) -> Option<String> {
+        let lines = self.lines(end);
+        let is_box = |l: &&str| l.starts_with('›');
+        let end = lines.iter().rposition(is_box).unwrap_or(end);
+        let from = lines[..end].iter().rposition(is_box).map_or(0, |i| i + 1);
+        let steps =
+            || (from..end).filter(|&i| lines[i].starts_with("• ") || lines[i].starts_with("◦ "));
+        let is_status = |i: &usize| {
+            let t = &lines[*i]["• ".len()..];
+            t.contains("esc to interrupt")
+                || t.starts_with("Queued follow-up")
+                || t.starts_with("Messages to be submitted")
+        };
+        let at = steps().filter(|i| !is_status(i)).last()?;
+        let stop = steps().find(|&i| i > at).unwrap_or(end);
+        let block = &lines[at..stop];
+        let is_tool = block[1..].iter().any(|l| {
+            let t = l.trim_start();
+            t.starts_with('└') || t.starts_with('│')
+        }) || CODEX_STEPS
+            .iter()
+            .any(|s| block[0]["• ".len()..].starts_with(s));
+        // Its reasoning is in italics.
+        if is_tool || is_italic(&self.ansi[at]) {
+            return None;
+        }
+        let mut text = vec![block[0]["• ".len()..].trim_end()];
+        for l in &block[1..] {
+            if l.starts_with('─') {
+                break;
+            }
+            text.push(l.strip_prefix("  ").unwrap_or(l).trim_end());
+        }
+        while text.last().is_some_and(|l| l.is_empty()) {
+            text.pop();
+        }
+        Some(app::unwrap_pane_text(&text))
+    }
+}
+
+/// How Codex names what is not text.
+const CODEX_STEPS: &[&str] = &[
+    "Ran ",
+    "Running ",
+    "Explored",
+    "Exploring",
+    "Edited ",
+    "Updated Plan",
+    "Proposed Plan",
+    "Called ",
+    "Calling ",
+    "Searched ",
+    "Searching ",
+    "Viewed Image",
+    "Waited for",
+    "Waiting for",
+    "Interacted with",
+    "Context compacted",
+];
+
+fn is_italic(ansi: &str) -> bool {
+    ansi.split("\x1b[").skip(1).any(|s| {
+        s.split_once('m').is_some_and(|(codes, _)| {
+            !codes.starts_with("38")
+                && !codes.starts_with("48")
+                && codes.split(';').any(|c| c == "3")
+        })
+    })
+}
+
+/// The rule above Claude Code's input box.
+fn input_rule(lines: &[&str]) -> Option<usize> {
+    (1..lines.len()).rev().find_map(|i| {
+        let above = lines[..i].iter().rposition(|l| !l.trim().is_empty())?;
+        (lines[i].starts_with('❯') && lines[above].starts_with('─')).then_some(above)
+    })
+}
+
+/// The text Claude Code ends `lines` with, which stop above its input box or
+/// menu.
+fn claude_reply(lines: &[&str]) -> Option<String> {
+    let from = lines
+        .iter()
+        .rposition(|l| l.starts_with("❯ "))
+        .map_or(0, |i| i + 1);
+    let turn = &lines[from..];
+    // What stands below the spinner is not part of the reply.
+    let end = turn
+        .iter()
+        .rposition(|l| app::claude_spinner_line(l))
+        .unwrap_or(turn.len());
+    let last = turn[..end].iter().rfind(|l| l.starts_with("● "))?;
+    if last.contains("(ctrl+o to expand)") {
+        return None;
+    }
+    app::last_text_block(&turn[..end])
+}
+
+// ---------------------------------------------------------------------------
+// What is said on the screen and in the transcript
+// ---------------------------------------------------------------------------
+
+/// Whether the transcript's `said` is the screen's `shown`, or its start or
+/// end. The screen leaves out Markdown's marks, so only letters and digits
+/// count. When in doubt, yes: a reply must not show twice.
+pub fn is_said(shown: &str, said: &str) -> bool {
+    let (a, b) = (letters(shown), letters(&without_links(said)));
+    if a.is_empty() {
+        return true;
+    }
+    let head = |s: &str| s.chars().take(40).collect::<String>();
+    if head(&b).starts_with(&head(&a)) || (!b.is_empty() && head(&a).starts_with(&head(&b))) {
+        return true;
+    }
+    // A table or a code block can come first and be drawn differently.
+    let said: std::collections::HashSet<String> = words(said).collect();
+    let (mut all, mut found) = (0, 0);
+    for w in words(shown) {
+        all += 1;
+        found += usize::from(said.contains(&w));
+    }
+    all >= 5 && found * 10 >= all * 8
+}
+
+fn letters(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn words(s: &str) -> impl Iterator<Item = String> + '_ {
+    s.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 2)
+        .map(str::to_lowercase)
+}
+
+/// Markdown without the addresses of its links and the names of its code
+/// blocks' languages.
+fn without_links(md: &str) -> String {
+    let mut out = String::new();
+    for line in md.lines() {
+        if line.trim_start().starts_with("```") {
+            continue;
+        }
+        let mut rest = line;
+        while let Some((before, after)) = rest.split_once("](") {
+            out.push_str(before);
+            rest = after.split_once(')').map_or("", |(_, r)| r);
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+/// A question or permission prompt, and how to pick each answer.
+#[derive(Debug, PartialEq)]
+pub struct Menu {
+    pub text: String,
+    pub options: Vec<Choice>,
+    /// The line it starts on.
+    start: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Choice {
+    /// Keys for `POST keys`, separated by spaces.
+    pub key: String,
+    pub label: String,
+    pub description: String,
+}
+
+/// An option's line: where its label starts, its number, and the label.
+struct Row {
+    line: usize,
+    label: String,
+    description: Vec<String>,
+}
+
+const CURSORS: [char; 3] = ['❯', '›', '→'];
+
+/// The text after the cursor of a menu, and the column it starts in.
+fn at_cursor(l: &str) -> Option<(usize, &str)> {
+    let t = l.trim_start();
+    let rest = t.strip_prefix(CURSORS)?;
+    let label = rest.trim_start();
+    let col = l.chars().count() - label.chars().count();
+    (rest.starts_with(' ') && !label.trim().is_empty()).then_some((col, label.trim_end()))
+}
+
+/// The column where `l`'s text starts, past the cursor, and the text.
+fn row_text(l: &str) -> (usize, &str) {
+    at_cursor(l).unwrap_or_else(|| {
+        let t = l.trim_start();
+        (l.chars().count() - t.chars().count(), t.trim_end())
+    })
+}
+
+/// `2. Label` as its number and label.
+fn numbered(t: &str) -> Option<(usize, &str)> {
+    let (n, label) = t.split_once(". ")?;
+    let ok = !n.is_empty() && n.len() < 3 && n.bytes().all(|b| b.is_ascii_digit());
+    ok.then(|| Some((n.parse().ok()?, label.trim())))?
+}
+
+/// A label without what a preview box beside it shows.
+fn without_box(label: &str) -> &str {
+    let end = ["  │", "  ┌", "  └", "  ├"]
+        .iter()
+        .filter_map(|b| label.find(b))
+        .min();
+    label[..end.unwrap_or(label.len())].trim_end()
+}
+
+fn is_line(l: &str) -> bool {
+    let t = l.trim();
+    !t.is_empty() && t.chars().all(|c| matches!(c, '─' | '━' | '╌' | '┄' | '═'))
+}
+
+/// Claude Code's row of tabs over a form with several questions.
+fn is_tabs(l: &str) -> bool {
+    let t = l.trim();
+    t.starts_with('←')
+        || t.starts_with("Ask · ")
+        || (t.starts_with("Ask ") && t.ends_with("Submit"))
+}
+
+fn is_hint(l: &str) -> bool {
+    let low = l.to_lowercase();
+    [
+        "esc to",
+        "enter to",
+        "enter select",
+        "to navigate",
+        "tab to",
+    ]
+    .iter()
+    .any(|h| low.contains(h))
+}
+
+impl Menu {
+    fn read(lines: &[String]) -> Option<Menu> {
+        let cursor = CURSORS.iter().find_map(|c| {
+            lines
+                .iter()
+                .rposition(|l| l.trim_start().starts_with(*c) && at_cursor(l).is_some())
+        })?;
+        let end = lines[cursor + 1..]
+            .iter()
+            .position(|l| is_hint(l))
+            .map_or(lines.len(), |i| cursor + 1 + i);
+        let hint = lines[end..].join(" ").to_lowercase();
+        let (rows, at) = numbered_rows(lines, cursor, end)
+            .or_else(|| plain_rows(lines, cursor, end))
+            .unwrap_or_default();
+        let first = rows.first().map_or(cursor, |r| r.line);
+        let start = menu_start(lines, first);
+        let asks = hint.contains("to select") || lines[start..first].iter().any(|l| is_tabs(l));
+        // With previews a digit only moves the cursor.
+        let digits = !hint.contains("to add notes");
+        let options: Vec<Choice> = rows
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let number = numbered(row_text(&lines[r.line]).1).map(|(n, _)| n);
+                let key = match number {
+                    Some(n) if n < 10 && digits => n.to_string(),
+                    _ => moves(at, i),
+                };
+                let more = r.description.join(" ");
+                // A permission has no descriptions: its long labels wrap.
+                let (label, description) = match asks || more.is_empty() {
+                    true => (r.label, more),
+                    false => (format!("{} {more}", r.label), String::new()),
+                };
+                Choice {
+                    key,
+                    label,
+                    description,
+                }
+            })
+            .collect();
+        let mut text = menu_text(&lines[start..first]);
+        // As in app::menu_text: a key must not leave the terminal.
+        if text.is_empty() || text.contains("API key") || text.contains("API_KEY") {
+            text = app::prompt_name(&lines[start..end]);
+        }
+        Some(Menu {
+            text,
+            options,
+            start,
+        })
+    }
+
+    /// Names the question, the same while its boxes are ticked.
+    pub fn id(&self) -> String {
+        let mut h = DefaultHasher::new();
+        self.text.hash(&mut h);
+        for o in &self.options {
+            let label = o.label.strip_prefix('[').and_then(|l| l.split_once("] "));
+            label.map_or(o.label.as_str(), |(_, l)| l).hash(&mut h);
+        }
+        format!("{:016x}", h.finish())
+    }
+
+    pub fn json(&self) -> Value {
+        let options: Vec<Value> = self
+            .options
+            .iter()
+            .map(|o| json!({"key": o.key, "label": o.label, "description": o.description}))
+            .collect();
+        json!({"id": self.id(), "text": self.text, "options": options})
+    }
+}
+
+/// The keys that move the cursor from option `at` to option `to` and pick it.
+fn moves(at: usize, to: usize) -> String {
+    let step = if to < at { "Up " } else { "Down " };
+    format!("{}Enter", step.repeat(to.abs_diff(at)))
+}
+
+/// The options `1.`, `2.`, … around the cursor, and which one it is on.
+fn numbered_rows(lines: &[String], cursor: usize, end: usize) -> Option<(Vec<Row>, usize)> {
+    let number = |i: usize| {
+        let (col, t) = row_text(&lines[i]);
+        numbered(t).map(|(n, label)| (n, col, label))
+    };
+    // The cursor can be on the row below the options ("Next", "Submit").
+    let on = (cursor.saturating_sub(4)..=cursor)
+        .rev()
+        .find(|&i| number(i).is_some())?;
+    if on != cursor && !is_send(row_text(&lines[cursor]).1) {
+        return None;
+    }
+    let (n, col, _) = number(on)?;
+    let mut found = vec![on];
+    let (mut want, mut i) = (n, on);
+    while want > 1 && i > 0 {
+        i -= 1;
+        if number(i).is_some_and(|(n, c, _)| n == want - 1 && c == col) {
+            want -= 1;
+            found.insert(0, i);
+        }
+    }
+    want = n;
+    for i in on + 1..end {
+        if number(i).is_some_and(|(n, c, _)| n == want + 1 && c == col) {
+            want += 1;
+            found.push(i);
+        }
+    }
+    let last = *found.last()?;
+    let send = (last + 1..end).find(|&i| is_send(row_text(&lines[i]).1));
+    let mut rows: Vec<Row> = found
+        .iter()
+        .enumerate()
+        .map(|(k, &line)| {
+            let stop = found.get(k + 1).copied().or(send).unwrap_or(end);
+            Row {
+                line,
+                label: without_box(number(line).map_or("", |(_, _, l)| l)).to_string(),
+                description: description(lines, line + 1, stop),
+            }
+        })
+        .collect();
+    rows.extend(send.map(|line| Row {
+        line,
+        label: row_text(&lines[line]).1.to_string(),
+        description: Vec::new(),
+    }));
+    let at = rows.iter().position(|r| r.line == cursor)?;
+    Some((rows, at))
+}
+
+/// The row that ends a question with several answers.
+fn is_send(t: &str) -> bool {
+    matches!(t, "Next" | "Submit")
+}
+
+fn description(lines: &[String], from: usize, to: usize) -> Vec<String> {
+    lines[from..to]
+        .iter()
+        .take_while(|l| !is_line(l))
+        .map(|l| without_box(l.trim()).to_string())
+        .take_while(|l| !l.is_empty() && !l.starts_with(['│', '┌', '└', '├']))
+        .collect()
+}
+
+/// Options without numbers: the lines around the cursor whose text starts in
+/// the same column.
+fn plain_rows(lines: &[String], cursor: usize, end: usize) -> Option<(Vec<Row>, usize)> {
+    let (mut col, label) = at_cursor(&lines[cursor])?;
+    // A tick before the chosen one moves its text.
+    if label.starts_with("✔ ") {
+        col += 2;
+    }
+    let is_row = |i: usize| i == cursor || row_text(&lines[i]).0 == col;
+    let deeper = |i: usize| !lines[i].trim().is_empty() && row_text(&lines[i]).0 > col;
+    let mut from = cursor;
+    while from > 0 && (is_row(from - 1) || deeper(from - 1)) && !lines[from - 1].trim().is_empty() {
+        from -= 1;
+    }
+    while !is_row(from) {
+        from += 1;
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for i in from..end {
+        if is_row(i) && !lines[i].trim().is_empty() {
+            rows.push(Row {
+                line: i,
+                label: row_text(&lines[i]).1.trim_start_matches("✔ ").to_string(),
+                description: Vec::new(),
+            });
+        } else if deeper(i) {
+            if let Some(r) = rows.last_mut() {
+                r.description.push(lines[i].trim().to_string());
+            }
+        } else {
+            break;
+        }
+    }
+    let at = rows.iter().position(|r| r.line == cursor)?;
+    Some((rows, at))
+}
+
+/// Where the menu with its first option on line `first` starts: under the
+/// rule above it, else after what the agent did last (Codex draws no rule).
+fn menu_start(lines: &[String], first: usize) -> usize {
+    let least = first.saturating_sub(MENU_LINES);
+    let rule = lines[least..first].iter().rposition(|l| app::is_rule(l));
+    let step = lines[least..first]
+        .iter()
+        .rposition(|l| l.starts_with(['•', '›', '●', '⎿']));
+    match (rule, step) {
+        (Some(r), _) => least + r + 1,
+        // The step's own lines end with an empty one.
+        (None, Some(s)) => lines[least + s..first]
+            .iter()
+            .position(|l| l.trim().is_empty())
+            .map_or(first, |i| least + s + i),
+        (None, None) => least,
+    }
+}
+
+/// The lines over the options as text, without tabs, rules and their margin.
+fn menu_text(lines: &[String]) -> String {
+    let lines: Vec<&str> = lines
+        .iter()
+        .map(|l| l.trim_end())
+        .filter(|l| !is_line(l) && !is_tabs(l))
+        .collect();
+    let margin = lines
+        .iter()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for l in lines {
+        let l = l.get(margin..).unwrap_or("");
+        if !(l.is_empty() && (out.is_empty() || out.ends_with("\n\n"))) {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RULE: &str = "────────────────────────────────────────────────────────────";
+
+    fn pane(screen: &str) -> Pane {
+        Pane {
+            cols: 100,
+            rows: 40,
+            ..Pane::of(&screen.replace("RULE", RULE))
+        }
+    }
+
+    /// Each option as `key label` or `key label | description`.
+    fn options(m: &Menu) -> Vec<String> {
+        let one = |c: &Choice| match c.description.as_str() {
+            "" => format!("{} {}", c.key, c.label),
+            d => format!("{} {} | {d}", c.key, c.label),
+        };
+        m.options.iter().map(one).collect()
+    }
+
+    fn menu(screen: &str) -> Menu {
+        let p = pane(screen);
+        assert_eq!(p.state(), PaneState::Waiting);
+        p.menu().unwrap()
+    }
+
+    // Screens of Claude Code 2.1.358.
+    const PERMISSION: &str = "● I will list the file.
+
+● Creating probe file in /tmp and listing it
+  ⎿  $ touch /tmp/x && ls /tmp/x
+
+RULE
+ Bash command
+ Create probe file in /tmp and list it
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch /tmp/x && ls /tmp/x
+ 1. not an option
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and allow access to /tmp and touch
+      commands
+   3. No
+
+ tab to amend · ctrl+x r to report unwanted prompt · esc to cancel
+";
+
+    const TOPPINGS: &str = "❯ Use AskUserQuestion
+
+RULE
+  Ask  Color ✔   Toppings   Submit
+
+  Which toppings?
+  ❯ 1. [ ] Cheese
+           Mozzarella cheese.
+    2. [ ] Ham
+    3. [ ] Type something else
+       Next
+
+  ↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel
+";
+
+    #[test]
+    fn permission_prompt() {
+        let m = menu(PERMISSION);
+        assert_eq!(
+            m.text,
+            "Bash command\nCreate probe file in /tmp and list it\ntouch /tmp/x && ls /tmp/x\n\
+             1. not an option\n\nDo you want to proceed?"
+        );
+        assert_eq!(
+            options(&m),
+            [
+                "1 Yes",
+                "2 Yes, and allow access to /tmp and touch commands",
+                "3 No"
+            ]
+        );
+    }
+
+    #[test]
+    fn question_with_several_answers() {
+        let m = menu(TOPPINGS);
+        assert_eq!(m.text, "Which toppings?");
+        assert_eq!(
+            options(&m),
+            [
+                "1 [ ] Cheese | Mozzarella cheese.",
+                "2 [ ] Ham",
+                "3 [ ] Type something else",
+                "Down Down Down Enter Next"
+            ]
+        );
+        // Ticked, and the cursor on the last row: the same question.
+        let ticked = TOPPINGS
+            .replace("❯ 1. [ ]", "  1. [✔]")
+            .replace("       Next", "  ❯    Next");
+        let t = menu(&ticked);
+        assert_eq!(t.id(), m.id());
+        assert_eq!(options(&t)[0], "1 [✔] Cheese | Mozzarella cheese.");
+        assert_eq!(options(&t)[3], "Enter Next");
+        let hint = "↑/↓ to navigate · enter to confirm · esc to cancel";
+        let confirm = ticked.replace(
+            "↑/↓ to navigate · ←/→ to switch · space to toggle · esc to cancel",
+            hint,
+        );
+        assert_eq!(menu(&confirm), t);
+        assert_ne!(menu(PERMISSION).id(), m.id());
+    }
+
+    #[test]
+    fn older_question_and_review() {
+        let m = menu("old\n❯ 1. stale\nRULE\n  ⎿  Allowed\nRULE\n←  ☒ A  ☐ B  ✔ Submit  →\nHow should it work?\n❯ 1. Prompt (Recommended)\n     detail\n  2. Link only\nRULE\n  3. Chat about this\n\nEnter to select · Esc to cancel\n\n");
+        assert_eq!(m.text, "How should it work?");
+        assert_eq!(
+            options(&m),
+            [
+                "1 Prompt (Recommended) | detail",
+                "2 Link only",
+                "3 Chat about this"
+            ]
+        );
+        let m = menu("RULE\n←  ☒ Color  ✔ Submit  →\nReview your answers\n ● Which color?\n   → blue\n❯ 1. Submit answers\n  2. Cancel\n\n");
+        assert_eq!(options(&m), ["1 Submit answers", "2 Cancel"]);
+        assert_eq!(m.text, "Review your answers\n ● Which color?\n   → blue");
+    }
+
+    #[test]
+    fn options_without_numbers_take_arrows() {
+        let m = menu("RULE\n Trust this folder?\n\n /root/x\n\n Files here can run code.\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n");
+        assert_eq!(
+            options(&m),
+            ["Enter No, exit", "Down Enter Yes, I trust this folder"]
+        );
+        assert_eq!(
+            m.text,
+            "Trust this folder?\n\n/root/x\n\nFiles here can run code."
+        );
+        let m = menu("RULE\n Trust project folder?\n /tmp/x\n   Trust\n → Trust parent folder (/tmp)\n   Do not trust\n ↑↓ navigate  enter select  escape/ctrl+c cancel\nRULE\n");
+        assert_eq!(
+            options(&m),
+            [
+                "Up Enter Trust",
+                "Enter Trust parent folder (/tmp)",
+                "Down Enter Do not trust"
+            ]
+        );
+        assert_eq!(m.text, "Trust project folder?\n/tmp/x");
+        let m = menu(" Choose the text style\n ❯ ✔ Auto (match terminal)\n     Dark mode\n\n ↑/↓ to navigate · enter to continue\n");
+        assert_eq!(
+            options(&m),
+            ["Enter Auto (match terminal)", "Down Enter Dark mode"]
+        );
+    }
+
+    #[test]
+    fn codex_approval() {
+        let m = menu("› do it\n\n• I'll run it.\n\n\n  Would you like to run the following command?\n\n  $ touch foo\n\n› 1. Yes, proceed (y)\n  2. Yes, and don't ask again for commands that start with `touch` (p)\n  3. No, and tell Codex what to do differently (esc)\n\n  Press enter to confirm or esc to cancel\n");
+        assert_eq!(
+            m.text,
+            "Would you like to run the following command?\n\n$ touch foo"
+        );
+        assert_eq!(m.options.len(), 3);
+        assert_eq!(m.options[2].key, "3");
+    }
+
+    #[test]
+    fn an_api_key_stays_in_the_terminal() {
+        let m = menu("RULE\n Detected a custom API key in your environment\n ANTHROPIC_API_KEY: sk-ant-...secret\n Do you want to use this API key?\n   1. Yes\n ❯ 2. No (recommended)\n Enter to confirm · Esc to cancel\n");
+        assert!(!m.json().to_string().contains("secret"));
+        assert_eq!(m.options[1].key, "2");
+    }
+
+    /// Claude Code's screen after a prompt, `turn` being what it drew.
+    fn claude(turn: &str) -> Pane {
+        pane(&format!(
+            "● Old answer.\n\n❯ my question\n  goes on\n\n{turn}\n\nRULE\n❯ \nRULE\n  ⏸ manual mode on · esc to interrupt\n"
+        ))
+    }
+
+    #[test]
+    fn claude_writes_a_reply() {
+        let live = |turn: &str| {
+            let p = claude(turn);
+            p.reply(Backend::Claude, p.state())
+        };
+        let writing = "● Rivers are among the oldest\n  features.\n\n  - one\n\n· Seasoning… (3s · ↓ 336 tokens)\n  ⎿  Tip: Run /x";
+        assert_eq!(
+            live(writing).as_deref(),
+            Some("Rivers are among the oldest features.\n\n- one")
+        );
+        for none in [
+            "",
+            "✻ Bootstrapping… (1s · ↓ 43 tokens · thinking)",
+            "● Text.\n\n● Bash(ls)\n  ⎿  Running…\n\n· Seasoning… (3s)",
+            "● Text.\n\n● Listing files\n  ⎿  $ ls",
+            "● Text.\n\n● Reading 2 files… (ctrl+o to expand)",
+        ] {
+            assert_eq!(live(none), None, "{none:?}");
+        }
+        // The words before a question are not in the transcript either.
+        let asks = pane("❯ go\n\n● Some thoughts first.\n\nRULE\n  Ask · Continue\n\n  Continue?\n  ❯ 1. Yes\n    2. No\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n");
+        assert_eq!(
+            asks.reply(Backend::Claude, asks.state()).as_deref(),
+            Some("Some thoughts first.")
+        );
+        assert_eq!(asks.menu().unwrap().text, "Continue?");
+    }
+
+    #[test]
+    fn codex_writes_a_reply() {
+        let live = |turn: &str| {
+            let p = pane(&format!(
+                "› do it\n\n{turn}\n\n• Working (7s • esc to interrupt)\n\n\n› Ask Codex to do anything\n\n  gpt · /w\n"
+            ));
+            p.reply(Backend::Codex, p.state())
+        };
+        assert_eq!(
+            live("• Ran ls\n  └ a\n\n• All is\n  well.").as_deref(),
+            Some("All is well.")
+        );
+        assert_eq!(live("• Fine.\n\n• Ran ls\n  └ a"), None);
+        assert_eq!(live("• \u{1b}[2;3mI think so\u{1b}[0m"), None);
+        assert_eq!(live(""), None);
+    }
+
+    #[test]
+    fn a_reply_in_the_transcript_is_known() {
+        let said = "## Result\n\nSee [the **docs**](https://x.y/z) for `more`.\n\n```rust\nfn main() {}\n```";
+        assert!(is_said(
+            "Result\n\nSee the docs for more.\n\nfn main() {}",
+            said
+        ));
+        assert!(is_said("Result\n\nSee", said), "its start");
+        assert!(is_said("", said));
+        assert!(!is_said("Now something else is written.", said));
+        let table = "| Name | Value |\n|---|---|\n| first one | alpha beta |\n| second | gamma |";
+        let drawn = "│ Name │ Value │\n│ first │ alpha │\n│ one │ beta │\n│ second │ gamma │";
+        assert!(is_said(drawn, table));
+    }
+
+    #[test]
+    fn a_pane_is_parsed() {
+        let p = Pane::parse("80 2 5 1 1\nold\n\u{1b}[31mred\u{1b}[0m\nlast\n").unwrap();
+        assert_eq!((p.cols, p.rows, p.cursor), (80, 2, Some((5, 1))));
+        assert_eq!(p.visible(), "\u{1b}[31mred\u{1b}[0m\nlast");
+        assert_eq!(p.plain, ["old", "red", "last"]);
+        assert_eq!(Pane::parse("80 2 5 1 0\n").unwrap().cursor, None);
+        assert!(Pane::parse("no pane\n").is_none());
+    }
+
+    /// Frames of a real session (`<name>.txt`, and its transcript then as
+    /// `<name>.jsonl`), in the directory `ORCHESTRA_FRAMES`.
+    #[test]
+    #[ignore]
+    fn real_frames() {
+        let dir = std::env::var("ORCHESTRA_FRAMES").unwrap();
+        let mut files: Vec<_> = crate::switch::jsonl_in(dir.as_ref()).collect();
+        files.sort();
+        for f in files {
+            let screen = std::fs::read_to_string(f.with_extension("txt")).unwrap();
+            let p = pane(&screen);
+            let msgs = crate::history::read(Backend::Claude, &f, 0, crate::history::Reader::Human)
+                .unwrap();
+            let said: Vec<String> = msgs
+                .iter()
+                .filter(|m| m.role == crate::history::Role::Assistant)
+                .flat_map(|m| &m.blocks)
+                .filter_map(|b| match b {
+                    crate::history::Block::Text(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            let reply = p.reply(Backend::Claude, p.state());
+            let known = reply
+                .as_ref()
+                .map(|r| said.iter().rev().take(8).any(|s| is_said(r, s)));
+            println!(
+                "{} {:?} reply {:?} known {known:?} options {:?}",
+                f.file_stem().unwrap().to_string_lossy(),
+                p.state(),
+                reply.map(|r| r.len()),
+                p.menu()
+                    .filter(|_| p.state() == PaneState::Waiting)
+                    .map(|m| options(&m)),
+            );
+        }
+    }
+}

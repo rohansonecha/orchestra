@@ -10,7 +10,10 @@ pub mod actions;
 pub mod auth;
 pub mod chat;
 pub mod events;
+mod pane;
 pub mod state;
+mod tools;
+mod transcript;
 
 /// One HTTP request, read in full.
 pub struct Req {
@@ -73,7 +76,7 @@ impl Resp {
     }
 }
 
-const JSON: &str = "application/json; charset=utf-8";
+pub(crate) const JSON: &str = "application/json; charset=utf-8";
 
 macro_rules! files {
     ($($path:literal),* $(,)?) => {

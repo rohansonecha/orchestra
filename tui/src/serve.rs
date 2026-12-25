@@ -683,7 +683,7 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
 }
 
 /// The session's messages that did not reach its agent yet.
-fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
+pub(crate) fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
     db.outbox_rows()
         .iter()
         .filter(|r| r.session_id == session_id)

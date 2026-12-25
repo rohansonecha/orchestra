@@ -2379,7 +2379,7 @@ fn format_questions(args: &serde_json::Value) -> String {
 
 /// The user's answers from an AskUserQuestion result
 /// (`... "question"="answer", "question"="answer". ...`).
-fn format_answers(output: &str) -> String {
+pub(crate) fn format_answers(output: &str) -> String {
     let mut pairs = Vec::new();
     let mut rest = output;
     while let Some(i) = rest.find("\"=\"") {

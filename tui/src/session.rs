@@ -1006,7 +1006,7 @@ pub fn at_input_start(line: &str, cursor_x: usize) -> bool {
 }
 
 /// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...\x07`/`\x1b\\`) escapes.
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
