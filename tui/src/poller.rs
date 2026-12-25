@@ -19,7 +19,8 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, SystemTime};
 
 use crate::app::{self, PaneState};
-use crate::db::{BoardRead, CleanupRow, Db, TaskRecord};
+use crate::cleanup::{self, MemberDocs};
+use crate::db::{BoardRead, CleanupRow, Db, TaskRecord, WorkerBrief};
 use crate::outbox::OutRow;
 use crate::phases::Phases;
 use crate::session::{self, Backend, Session};
@@ -48,8 +49,8 @@ pub struct ActivityRequest {
     pub panel: Option<String>,
     /// Open tasks, for needs-Rohan and the documents that wait on a role.
     pub tasks: Vec<TaskRecord>,
-    /// (task id, role) of every member of an open task.
-    pub members: Vec<(String, Role)>,
+    /// (task id, session id, role) of every member of an open task.
+    pub members: Vec<(String, String, Role)>,
     pub phases: Phases,
     pub tasks_dir: PathBuf,
     /// Transcripts of the adopted sessions the list shows, for summaries.
@@ -62,8 +63,8 @@ pub struct ActivityRequest {
 
 /// What `App::tidy_tasks` reads.
 pub struct TidyFacts {
-    /// (task id, role) of open tasks' workers whose document is finished.
-    pub finished: HashSet<(String, Role)>,
+    /// Session ids of open tasks' finished workers (`cleanup::member_finished`).
+    pub finished: HashSet<String>,
     /// Done tasks: when each moved to Done, and its cleanup row.
     pub done: HashMap<String, (Option<u64>, Option<CleanupRow>)>,
 }
@@ -95,7 +96,8 @@ pub struct ActivityScan {
     pub sessions: Vec<SessionScan>,
     pub panel: Option<String>,
     pub needs_rohan: HashSet<String>,
-    pub waited_on: HashSet<(String, Role)>,
+    /// Session ids of open tasks' members that a document waits on.
+    pub waited_on: HashSet<String>,
     pub stuck: Option<HashMap<String, Vec<(String, Role)>>>,
     /// Messages that did not reach their agent yet, by session id.
     pub outbox: HashMap<String, Vec<OutRow>>,
@@ -302,11 +304,26 @@ pub fn activity(
         })
         .map(|t| t.id.clone())
         .collect();
+    let briefs: HashMap<&str, Vec<WorkerBrief>> = req
+        .tasks
+        .iter()
+        .map(|t| (t.id.as_str(), db.worker_briefs(&t.id)))
+        .collect();
+    // What the documents say about each of `req.members`, in their order.
+    let member_docs: Vec<MemberDocs> = req
+        .members
+        .iter()
+        .map(|(task, id, role)| {
+            let briefs = briefs.get(task.as_str()).map_or(&[][..], Vec::as_slice);
+            cleanup::member_docs(&req.tasks_dir.join(task), briefs, id, *role)
+        })
+        .collect();
     let waited_on = req
         .members
         .iter()
-        .filter(|(task, role)| crate::cleanup::role_waited_on(&req.tasks_dir.join(task), *role))
-        .cloned()
+        .zip(&member_docs)
+        .filter(|(_, docs)| docs.waited_on)
+        .map(|((_, id, _), _)| id.clone())
         .collect();
     let live = session::tmux_sessions();
     let mut out = Vec::with_capacity(req.sessions.len());
@@ -413,14 +430,14 @@ pub fn activity(
         finished: req
             .members
             .iter()
-            .filter(|(_, role)| *role != Role::Orchestrator)
-            .filter(|(task, role)| {
+            .zip(&member_docs)
+            .filter(|((task, _, role), docs)| {
                 req.tasks
                     .iter()
                     .find(|t| &t.id == task)
-                    .is_some_and(|t| crate::cleanup::member_finished(&req.phases, t, *role))
+                    .is_some_and(|t| cleanup::member_finished(&req.phases, t, *role, **docs))
             })
-            .cloned()
+            .map(|((_, id, _), _)| id.clone())
             .collect(),
         done: done
             .into_iter()

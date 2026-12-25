@@ -4,11 +4,12 @@
 // merged branches (unmerged ones are kept), and an oversized shared cargo
 // build dir.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::app::{pane_state, PaneState};
-use crate::db::{CleanupRow, Db, TaskRecord};
-use crate::docs;
+use crate::db::{CleanupRow, Db, TaskRecord, WorkerBrief};
+use crate::docs::{self, DocStatus};
+use crate::docwatch;
 use crate::paths;
 use crate::phases::Phases;
 use crate::session::{self, Session, StopReason};
@@ -50,19 +51,57 @@ fn short(task_id: &str) -> &str {
     task_id.get(..8).unwrap_or(task_id)
 }
 
+/// What the documents of a task say about one of its sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemberDocs {
+    /// A document waits on it.
+    pub waited_on: bool,
+    /// Its own briefs all say done; without one, its role's document does.
+    pub done: bool,
+}
+
+/// `MemberDocs` of the session `id` with `role`, for the task whose directory is `dir`.
+///
+/// Whom a status line waits on is docwatch::waiting_role's rule (`blocked`
+/// waits on the orchestrator, `draft` on nobody). One of the four documents
+/// waits on every session of the role; a worker's own brief only on the
+/// session of the role it was handed to, or on all when none was. An own
+/// brief without a readable status line is not done; one that was deleted
+/// is ignored.
+pub fn member_docs(dir: &Path, briefs: &[WorkerBrief], id: &str, role: Role) -> MemberDocs {
+    let is_done = |st: Option<&DocStatus>| st.is_some_and(|st| st.state == "done");
+    let mut waited_on = false;
+    let mut own_done: Option<bool> = None;
+    for (i, doc) in docs::watched(dir, briefs).iter().enumerate() {
+        let st = docs::read_status(&doc.path);
+        let handed = || briefs.iter().filter(|b| b.path == doc.key);
+        if st.as_ref().and_then(docwatch::waiting_role) == Some(role) {
+            let mut holders = handed().filter(|b| b.role == role).peekable();
+            waited_on |= role == Role::Orchestrator
+                || holders.peek().is_none()
+                || holders.any(|b| b.session_id == id);
+        }
+        let own = i >= docs::DOCS.len() && handed().any(|b| b.session_id == id);
+        if own && doc.path.exists() {
+            own_done = Some(own_done.unwrap_or(true) && is_done(st.as_ref()));
+        }
+    }
+    let done =
+        own_done.unwrap_or_else(|| is_done(docs::read_status(&dir.join(role.doc().file)).as_ref()));
+    MemberDocs { waited_on, done }
+}
+
 /// A worker is finished when the task has moved past its role's phase
-/// (`Phases::of_role`, compared by position), its document says done, and
-/// no task document waits on its role (`waited_for`, docwatch::waiting_role:
-/// a review round sent to the implementer marks review.md
-/// `waiting_for: implementer`; blocked and draft lines wait on no worker). The
-/// orchestrator is never finished; an unknown phase or a role without a
-/// phase is not finished.
+/// (`Phases::of_role`, compared by position), its documents say done, and
+/// none waits on it (`member_docs`: a review round sent to the implementer
+/// marks review.md `waiting_for: implementer`). The orchestrator is never
+/// finished; an unknown phase or a role without a phase is not finished.
 pub fn worker_finished(
     phases: &Phases,
     role: Role,
     task_phase: &str,
-    doc_state: Option<&str>,
-    waited_for: bool,
+    doc_done: bool,
+    waited_on: bool,
 ) -> bool {
     let (Some(task_at), Some(role_at)) = (
         phases.index(task_phase),
@@ -70,38 +109,12 @@ pub fn worker_finished(
     ) else {
         return false;
     };
-    role != Role::Orchestrator && !waited_for && task_at > role_at && doc_state == Some("done")
+    role != Role::Orchestrator && !waited_on && task_at > role_at && doc_done
 }
 
-/// True when a document of the task waits on `role` (docwatch::waiting_role).
-pub fn waited_for(task_id: &str, role: Role) -> bool {
-    waited_for_in(&paths::task_dir(task_id), role)
-}
-
-/// `waited_for` over the documents in `dir`.
-fn waited_for_in(dir: &std::path::Path, role: Role) -> bool {
-    role_waited_on(dir, role)
-}
-
-/// True when any document in `dir` waits on `role` (docwatch::waiting_role:
-/// `blocked` waits on the orchestrator, `draft` on nobody).
-pub fn role_waited_on(dir: &std::path::Path, role: Role) -> bool {
-    docs::DOCS
-        .iter()
-        .filter_map(|d| docs::read_status(&dir.join(d.file)))
-        .any(|st| crate::docwatch::waiting_role(&st) == Some(role))
-}
-
-/// `worker_finished` for a task member, reading its documents.
-pub fn member_finished(phases: &Phases, task: &TaskRecord, role: Role) -> bool {
-    let st = docs::read_status(&docs::path(&task.id, role.doc()));
-    worker_finished(
-        phases,
-        role,
-        &task.phase,
-        st.as_ref().map(|s| s.state.as_str()),
-        waited_for(&task.id, role),
-    )
+/// `worker_finished` for a task member, given what its documents say.
+pub fn member_finished(phases: &Phases, task: &TaskRecord, role: Role, docs: MemberDocs) -> bool {
+    worker_finished(phases, role, &task.phase, docs.done, docs.waited_on)
 }
 
 /// What is known about a session when deciding whether orchestra may stop it.
@@ -112,7 +125,7 @@ pub struct StopFacts {
     pub attached: bool,
     /// It has a /loop.
     pub looping: bool,
-    /// A document of its open task waits on its role.
+    /// A document of its open task waits on it (`member_docs`).
     pub waited_on: bool,
 }
 
@@ -143,11 +156,17 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let Some(task) = db.task(task_id) else {
         return stopped;
     };
+    let dir = paths::task_dir(task_id);
+    let briefs = db.worker_briefs(task_id);
     let s = short(task_id);
     let phases = db.phases();
     let done = phases.is_last(to);
     for m in db.members_of(task_id) {
-        if m.role == Role::Orchestrator || (!done && !member_finished(&phases, &task, m.role)) {
+        let finished = || {
+            let docs = member_docs(&dir, &briefs, &m.session_id, m.role);
+            member_finished(&phases, &task, m.role, docs)
+        };
+        if m.role == Role::Orchestrator || (!done && !finished()) {
             continue;
         }
         let Some(mut sess) = spawn::find_session(&m.session_id) else {
@@ -458,53 +477,105 @@ mod tests {
     #[test]
     fn worker_finished_rule() {
         let cases = [
-            (Role::Implementer, "testing", Some("done"), false, true),
-            (
-                Role::Implementer,
-                "implementation",
-                Some("done"),
-                false,
-                false,
-            ),
-            (
-                Role::Implementer,
-                "review",
-                Some("in_progress"),
-                false,
-                false,
-            ),
-            (Role::Orchestrator, "done", Some("done"), false, false),
-            (Role::Tester, "review", None, false, false),
-            (Role::Implementer, "bogus", Some("done"), false, false),
+            (Role::Implementer, "testing", true, false, true),
+            (Role::Implementer, "implementation", true, false, false),
+            (Role::Implementer, "review", false, false, false),
+            (Role::Orchestrator, "done", true, false, false),
+            (Role::Tester, "review", false, false, false),
+            (Role::Implementer, "bogus", true, false, false),
             // R2: a review round sent to the implementer (review.md waiting_for: implementer).
-            (Role::Implementer, "review", Some("done"), true, false),
+            (Role::Implementer, "review", true, true, false),
         ];
         let seed = Phases::seed();
-        for (role, phase, state, waited, want) in cases {
+        for (role, phase, done, waited, want) in cases {
             assert_eq!(
-                worker_finished(&seed, role, phase, state, waited),
+                worker_finished(&seed, role, phase, done, waited),
                 want,
-                "{role:?} {phase} {state:?} {waited}"
+                "{role:?} {phase} {done} {waited}"
             );
         }
     }
 
+    fn write(dir: &Path, file: &str, status: &str) {
+        std::fs::write(dir.join(file), format!("> status: {status}; round: 1\n")).unwrap();
+    }
+
     #[test]
-    fn waited_for_reads_every_document() {
+    fn member_docs_reads_every_document() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::write(
-            dir.join("impl-plan.md"),
-            "> status: done; waiting_for: orchestrator; round: 1\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("review.md"),
-            "> status: ready; waiting_for: implementer; round: 1\n",
-        )
-        .unwrap();
-        assert!(waited_for_in(dir, Role::Implementer));
-        assert!(!waited_for_in(dir, Role::Tester));
+        write(dir, "impl-plan.md", "done; waiting_for: orchestrator");
+        write(dir, "review.md", "ready; waiting_for: implementer");
+        let docs = member_docs(dir, &[], "w1", Role::Implementer);
+        assert!(docs.waited_on && docs.done, "{docs:?}");
+        let docs = member_docs(dir, &[], "t1", Role::Tester);
+        assert!(!docs.waited_on && !docs.done, "{docs:?}");
+    }
+
+    #[test]
+    fn member_docs_reads_blocked_and_skips_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let waited_on = |role| member_docs(dir, &[], "s", role).waited_on;
+        write(dir, "plan.md", "draft; waiting_for: orchestrator");
+        assert!(!waited_on(Role::Orchestrator), "a draft waits on nobody");
+        write(dir, "test-plan.md", "blocked; waiting_for: tester");
+        assert!(
+            waited_on(Role::Orchestrator),
+            "blocked waits on the orchestrator"
+        );
+        assert!(!waited_on(Role::Tester));
+    }
+
+    #[test]
+    fn member_docs_reads_a_workers_own_brief() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let handed = |file: &str, id: &str| WorkerBrief {
+            path: dir.join(file).display().to_string(),
+            role: Role::Implementer,
+            session_id: id.into(),
+        };
+        let briefs = [handed("brief-chat.md", "w1")];
+        let of = |id, role| member_docs(&dir, &briefs, id, role);
+        let implementer = |id| of(id, Role::Implementer);
+        write(&dir, "impl-plan.md", "done; waiting_for: orchestrator");
+
+        write(&dir, "brief-chat.md", "in_progress; waiting_for: none");
+        assert!(!implementer("w1").done);
+        assert!(implementer("w2").done, "w2 has only impl-plan.md");
+
+        write(&dir, "brief-chat.md", "ready; waiting_for: implementer");
+        assert!(implementer("w1").waited_on);
+        assert!(!implementer("w2").waited_on);
+        // Handed to no implementer: it waits on all of them.
+        let docs = |id, role| {
+            let to_tester = [WorkerBrief {
+                role: Role::Tester,
+                ..handed("brief-chat.md", "t1")
+            }];
+            member_docs(&dir, &to_tester, id, role)
+        };
+        assert!(docs("w2", Role::Implementer).waited_on);
+        assert!(!docs("t1", Role::Tester).waited_on);
+
+        write(&dir, "brief-chat.md", "blocked; waiting_for: orchestrator");
+        assert!(of("o1", Role::Orchestrator).waited_on);
+        assert!(!implementer("w1").waited_on);
+
+        std::fs::write(dir.join("brief-chat.md"), "no status line\n").unwrap();
+        assert!(!implementer("w1").done);
+
+        write(&dir, "impl-plan.md", "in_progress; waiting_for: none");
+        write(&dir, "brief-chat.md", "done; waiting_for: orchestrator");
+        assert!(implementer("w1").done);
+        assert!(!implementer("w2").done);
+
+        // Its brief is deleted: back to the role's document.
+        std::fs::remove_file(dir.join("brief-chat.md")).unwrap();
+        assert!(!implementer("w1").done);
+        write(&dir, "impl-plan.md", "done; waiting_for: orchestrator");
+        assert!(implementer("w1").done);
     }
 
     fn idle() -> StopFacts {
@@ -539,30 +610,6 @@ mod tests {
             waited_on: true,
             ..idle()
         }));
-    }
-
-    #[test]
-    fn role_waited_on_reads_blocked_and_skips_draft() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(
-            d.path().join("plan.md"),
-            "> status: draft; waiting_for: orchestrator; round: 0\n",
-        )
-        .unwrap();
-        assert!(
-            !role_waited_on(d.path(), Role::Orchestrator),
-            "a draft waits on nobody"
-        );
-        std::fs::write(
-            d.path().join("test-plan.md"),
-            "> status: blocked; waiting_for: tester; round: 1\n",
-        )
-        .unwrap();
-        assert!(
-            role_waited_on(d.path(), Role::Orchestrator),
-            "blocked waits on the orchestrator"
-        );
-        assert!(!role_waited_on(d.path(), Role::Tester));
     }
 
     const NOW: u64 = 1_000_000;

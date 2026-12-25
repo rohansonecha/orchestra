@@ -563,8 +563,8 @@ pub(crate) struct App {
     pub(crate) transcript_mtimes: HashMap<String, Option<SystemTime>>,
     /// The panel files the watcher follows.
     pub(crate) watch_target: Option<crate::poller::WatchTarget>,
-    /// (task id, role) of open tasks whose documents wait on that role.
-    pub(crate) waited_on: HashSet<(String, Role)>,
+    /// Session ids of open tasks' members that a document waits on.
+    pub(crate) waited_on: HashSet<String>,
     /// Adopted sessions the list shows, for their summaries.
     pub(crate) externals_shown: Vec<(Backend, PathBuf)>,
     /// The thread that writes view.json (None in tests: written in place).
@@ -3732,14 +3732,12 @@ impl App {
             .filter(|t| !self.phases.is_last(&t.phase))
             .cloned()
             .collect();
-        let mut members: Vec<(String, Role)> = self
+        let members = self
             .members
             .values()
             .filter(|m| open.iter().any(|t| t.id == m.task_id))
-            .map(|m| (m.task_id.clone(), m.role))
+            .map(|m| (m.task_id.clone(), m.session_id.clone(), m.role))
             .collect();
-        members.sort_by(|a, b| (&a.0, a.1.as_str()).cmp(&(&b.0, b.1.as_str())));
-        members.dedup();
         crate::poller::ActivityRequest {
             sessions,
             panel: self.rhs_session().map(|i| self.sessions[i].name.clone()),
@@ -4710,7 +4708,7 @@ impl App {
             self.tasks
                 .get(&m.task_id)
                 .is_some_and(|t| !self.phases.is_last(&t.phase))
-                && self.waited_on.contains(&(m.task_id.clone(), m.role))
+                && self.waited_on.contains(&s.id)
         });
         crate::cleanup::StopFacts {
             pane,
@@ -4750,7 +4748,7 @@ impl App {
                         role: m.role,
                         live: is_live,
                         stop: self.stop_facts(s),
-                        finished: is_live && facts.finished.contains(&(task.id.clone(), m.role)),
+                        finished: is_live && facts.finished.contains(sid),
                         last_write: self.activity.get(&s.name).and_then(|a| a.last_active),
                     });
                 }
