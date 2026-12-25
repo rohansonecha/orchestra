@@ -4,8 +4,9 @@ You run on your own Sailbox, a cloud machine made for this session. Paths are
 the same as on Rohan's main machine: your repo, `~/.orchestra/tasks/`, and
 `~/.orchestra/skills/` are where you would expect them.
 
-- **Your work is saved to the main machine by itself**: commits, uncommitted
-  and untracked files, whenever you finish a turn. Ignored files stay here.
+- **Your work is saved to the main machine by itself**: commits on every
+  branch, stashes, uncommitted and untracked files, whenever you finish a turn.
+  Ignored files stay here.
   Files that change on the main machine arrive here before your next message;
   those that change while you work, with the first message after your turn.
 - **`orchestra task …` and `orchestra project notify "<text>"` work** and act
