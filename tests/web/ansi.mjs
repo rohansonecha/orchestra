@@ -1,7 +1,7 @@
 // The terminal view's reading of a captured screen (tui/web/js/ansi.js).
 //   node tests/web/ansi.mjs
 import assert from 'node:assert';
-import { applySgr, keyPress, paletteColor, parseAnsi, runCss, withCursor } from '../../tui/web/js/ansi.js';
+import { applySgr, contrast, readable, keyPress, paletteColor, parseAnsi, runCss, withCursor } from '../../tui/web/js/ansi.js';
 
 const E = '\x1b[';
 
@@ -48,6 +48,14 @@ assert.equal(parseAnsi(`${E}?25l${E}2Ka\x1b]8;;https://x\x1b\\link\x1b]8;;\x07\x
 // Inverse swaps, with the terminal's own colours when none are set.
 assert.deepEqual(runCss({ inverse: true }), { color: 'var(--term-bg)', backgroundColor: 'var(--term-fg)' });
 assert.deepEqual(runCss({ inverse: true, fg: '#111111' }), { color: 'var(--term-bg)', backgroundColor: '#111111' });
+// An exact colour is changed only for the theme it cannot be read on.
+assert.deepEqual(runCss({ fg: '#777777', bg: '#000000' }), { color: '#777777', backgroundColor: '#000000' });
+for (const c of ['#ffffff', '#ffd700', '#000000', '#0000d7', '#d77757']) {
+  assert.ok(contrast(readable(c, 'light'), '#fbfaf7') >= 4.5, c);
+  assert.ok(contrast(readable(c, 'dark'), '#171715') >= 4.5, c);
+}
+assert.match(runCss({ fg: '#ffffff' }).color, /^light-dark\(#[0-9a-f]{6}, #ffffff\)$/);
+assert.equal(runCss({ bg: '#373737' }).color, '#f3f1ea');
 assert.equal(runCss({ underline: true, strike: true }).textDecoration, 'underline line-through');
 
 // The cursor: inside a run, after the text, behind a wide character.

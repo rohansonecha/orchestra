@@ -258,6 +258,18 @@ export function useEscape(f, on = true) {
     return () => { escapes.splice(escapes.lastIndexOf(ref), 1); };
   }, [on]);
 }
+/** Calls `f` when the page moves on, as with Back: what was asked about is gone.
+ *  A dialog opened together with a move belongs to the new address and stays. */
+function useLeave(f) {
+  const ref = useRef(f);
+  ref.current = f;
+  const [at] = useState(() => location.hash);
+  useEffect(() => {
+    const onMove = () => { if (location.hash !== at) ref.current(); };
+    addEventListener('hashchange', onMove);
+    return () => removeEventListener('hashchange', onMove);
+  }, []);
+}
 /** Whether a menu or dialog is open, so that page shortcuts keep still. */
 export const layerOpen = () => !!document.querySelector('.layer .backdrop');
 
@@ -321,6 +333,7 @@ function ModalBox({ title, label, onClose, footer, children, wide, class: cls })
   const ref = useRef(null);
   const phone = usePhone();
   useEscape(onClose);
+  useLeave(onClose);
   useFocusTrap(ref);
   return html`<div class="backdrop" onPointerDown=${e => { if (e.target === e.currentTarget) { e.preventDefault(); onClose(); } }}>
     <div ref=${ref} class=${cx('modal', wide && 'wide', cls)} role="dialog" aria-modal="true" aria-label=${title || label} tabindex="-1">
@@ -397,7 +410,14 @@ export function openMenuAt(x, y, items, title) {
     align="start" onClose=${close} items=${items} />`);
 }
 
+// The open menus. Unlike a dialog, a menu holds nothing that closing could lose.
+const menus = new Set();
+export const closeMenus = () => [...menus].forEach(close => close());
+export const dialogOpen = () => !!document.querySelector('.layer .modal');
+
 function Popup({ anchor, title, align, width, onClose, items, children }) {
+  useLeave(onClose);
+  useEffect(() => { menus.add(onClose); return () => menus.delete(onClose); }, [onClose]);
   const ref = useRef(null);
   const phone = usePhone();
   useEscape(onClose);

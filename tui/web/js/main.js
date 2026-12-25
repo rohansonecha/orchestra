@@ -5,7 +5,7 @@ import { artifactById, chatById, followChat, navigate, needsRohan, previousRoute
 import { chatHref } from './actions.js';
 import { ChatView, chatTitle } from './chat.js';
 import { Search, Sidebar, keyName } from './sidebar.js';
-import { Button, EmptyState, IconButton, Spinner, cx, layerOpen, local, useMedia, usePhone } from './ui.js';
+import { Button, EmptyState, IconButton, Spinner, cx, closeMenus, dialogOpen, layerOpen, local, useMedia, usePhone } from './ui.js';
 
 const enc = encodeURIComponent;
 
@@ -262,7 +262,8 @@ function App() {
       // Ctrl+B and Ctrl+K typed into an agent's terminal belong to it.
       if (e.ctrlKey && e.target.closest && e.target.closest('[data-keys]')) return;
       e.preventDefault();
-      if (key === 'b') toggle(); else if (search || !layerOpen()) setSearch(o => !o);
+      if (key === 'b') toggle();
+      else if (search || !dialogOpen()) { closeMenus(); setSearch(o => !o); }
     };
     addEventListener('keydown', onKey);
     return () => removeEventListener('keydown', onKey);

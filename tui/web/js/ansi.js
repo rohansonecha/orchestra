@@ -133,9 +133,34 @@ export function withCursor(runs, x) {
   return out;
 }
 
+// Agents pick exact colours for a dark or a light terminal; ours is the page's.
+const GROUND = { light: '#fbfaf7', dark: '#171715' }; // --term-bg
+const rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const light = h => {
+  const [r, g, b] = rgb(h).map(n => n / 255).map(n => (n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+export const contrast = (a, b) => {
+  const [x, y] = [light(a), light(b)];
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+};
+
+/// `color` moved to black or white until it can be read on that theme.
+export function readable(color, theme) {
+  const end = theme === 'light' ? 0 : 255;
+  let c = color;
+  for (let k = 0.1; k < 1 && contrast(c, GROUND[theme]) < 4.5; k += 0.1) c = hex(...rgb(color).map(n => Math.round(n + (end - n) * k)));
+  return c;
+}
+
 /// The CSS of a run's style.
 export function runCss(style) {
   let { fg, bg } = style;
+  const exact = c => c && c[0] === '#';
+  if (!style.inverse && !bg && exact(fg)) {
+    const [l, d] = [readable(fg, 'light'), readable(fg, 'dark')];
+    if (l !== d) fg = `light-dark(${l}, ${d})`;
+  } else if (!style.inverse && !fg && exact(bg)) fg = light(bg) > 0.18 ? '#1b1b19' : '#f3f1ea';
   if (style.inverse) [fg, bg] = [bg || 'var(--term-bg)', fg || 'var(--term-fg)'];
   const css = {};
   if (fg) css.color = fg;
