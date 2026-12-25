@@ -159,6 +159,9 @@ project's orchestrator, not to you.
   sessions. Otherwise clean it up when the test is done, without asking:
   `orchestra task move done --task <id> --said "<Rohan's words asking for cleanup, or: test-cleanup rule>"`
   and `orchestra project delete <name>`. Tell Rohan what you created and removed.
+- A shell command that writes test files or test scripts starts with
+  `set -euo pipefail; export HOME=<temp dir>`, so that a heredoc that ends
+  early cannot write to the real `~/.orchestra`.
 - Never run a bare `tmux kill-server`, and never kill a tmux session you did
   not create. Tests run tmux only on a private server named after your own
   session, fixed for the whole task: `S=test-<your tmux session name>`. Use
