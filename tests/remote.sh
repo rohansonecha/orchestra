@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -102,15 +102,19 @@ ok() { local name="$1"; shift; if "$@"; then check "$name" yes yes; else check "
 trouble() {
     tmux capture-pane -p -t "=$S:" 2>/dev/null | grep -v '^\s*$' | tail -15 || true
     echo "  --- last send: $(tail -2 "$HOME/sent" 2>/dev/null)"
-    echo "  --- link: $(printf '{"cmd":"status"}\n' | python3 -c "
-import os, socket, sys
-os.chdir('$O/remote/$ID') # a socket's whole path may be too long
-s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('link.sock')
-s.sendall(sys.stdin.buffer.read()); print(s.makefile().readline().strip())" 2>&1 | tail -1)"
+    echo "  --- link: $(link_state)"
     echo "  --- outbox"; sql "select kind, state, error, tried_at, substr(text, 1, 60) from outbox"; tail -4 "$O/logs/watch.log" 2>/dev/null || true
     echo "  --- remote.log"; tail -15 "$O/logs/remote.log" 2>/dev/null || true
     echo "  --- sail"; tail -5 "$HOME/sail.err"; sail log | tail -8
 }
+link_state() { # what the link says of itself
+    printf '{"cmd":"status"}\n' | python3 -c "
+import os, socket, sys
+os.chdir('$O/remote/$ID') # a socket's whole path may be too long
+s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('link.sock')
+s.sendall(sys.stdin.buffer.read()); print(s.makefile().readline().strip())" 2>&1 | tail -1
+}
+saving() { link_state | grep -q '"job":"Save"'; }
 until_true() { # until_true <seconds> <command...>
     local end=$(($(date +%s) + $1)); shift
     until "$@"; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done
@@ -525,6 +529,27 @@ print(*(s['name'] for s in every if s['id'] != '$one'))")"
     for m in one two; do
         check "commit $m is here" "$(git -C "$WT" log --glob='refs/orchestra/*' --format=%s | grep -cx $m)" 1
     done
+}
+
+test_waking() {
+    echo "--- a message during the save before a sleep ---"
+    # Longer than the time between two looks: the save after the turn comes first.
+    export ORCHESTRA_TEST_SLEEP_SECS=6
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: echo up > up.txt; echo up"
+    ok "the turn is saved" until_true 20 test -f "$WT/up.txt"
+    sleep 1
+    # The next save waits for this lock.
+    exec 8>> "$O/locks/remote-save-$ID.lock"; flock 8
+    ok "the save before the sleep has begun" until_true 20 saving
+    send "run: echo at once" 8>&- &
+    local sending=$!
+    sleep 2
+    exec 8>&-
+    ok "the message is answered at once" answers "exit 0: at once" 15
+    wait "$sending" || true
+    ok "and the box sleeps after it" until_true 30 asleep sb_1
 }
 
 test_quiet() {

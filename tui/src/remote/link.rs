@@ -763,9 +763,10 @@ impl Link {
     fn start_sleep(&mut self) {
         let Some(row) = self.row.clone() else { return };
         // Something came in while the work was saved.
-        let forced = self.waiters.iter().any(|w| w.ask == Ask::Sleep);
+        let asked = |ask| self.waiters.iter().any(|w| w.ask == ask);
+        let (forced, wake) = (asked(Ask::Sleep), asked(Ask::Wake));
         let since = self.sleep_next.take().unwrap_or_else(Instant::now);
-        if !forced && (self.active > since || self.wanted || self.pending()) {
+        if !forced && (self.active > since || self.wanted || wake || self.pending()) {
             return;
         }
         let saved = self.save_failing.is_none();
