@@ -312,22 +312,8 @@ fn folder(place: &Place, old_dir: &Path, name: &str) -> Result<Option<Folder>, S
             old_dir.display()
         )
     })?;
-    let (path, branch) = (repo.worktrees_dir().join(name), worktree::branch_name(name));
-    let branch_ref = format!("refs/heads/{branch}");
-    let fresh = !path.exists()
-        && repo::git(
-            &repo.root,
-            &["rev-parse", "--verify", "--quiet", &branch_ref],
-        )
-        .is_none();
-    let made = worktree::create_worktree_from(&repo, name, Some(&commit)).map_err(|e| {
-        // git keeps both when a post-checkout hook fails. Never remove a
-        // branch or folder that was there before.
-        if fresh {
-            let _ = worktree::remove_worktree(&repo.root, &path, &branch);
-        }
-        format!("worktree failed: {e}")
-    })?;
+    let made = worktree::create_worktree_from(&repo, name, Some(&commit))
+        .map_err(|e| format!("worktree failed: {e}"))?;
     for w in &made.warnings {
         eprintln!("{w}");
     }
