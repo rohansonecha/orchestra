@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch tries branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch tries cleaned unfilled branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -621,6 +621,46 @@ test_fetch() {
     ok "no worktree was made" test ! -e "$WT"
 }
 
+test_cleaned() {
+    echo "--- a message during the cleanup of a Done task ---"
+    export ORCHESTRA_TEST_SLEEP_SECS=10 # as in test_busy
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    last_words 3
+    send "work 4"
+    tmux kill-session -t "=$S"
+    sleep 6
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    sql "update phase_transitions set created_at = created_at - 130"
+    ok "the fetch has a pane" until_true 60 tmux has-session -t "=$S"
+    timeout 60 "$BIN" send "$S" "still there?" > "$HOME/sent" 2>&1 || true
+    ok "the sender gets the reason" grep -q "its directory $WT is gone" "$HOME/sent"
+    ok "the worktree is gone" test ! -e "$WT"
+    sleep 3
+    check "no box is left" "$(sql "select count(*) from remote_boxes where ended_at=0") $(sail "[b['status'] for b in s['boxes'].values()]")" "0 ['terminated']"
+    check "nor a pane" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
+    check "its documents and its reply are here" "$(words_here)" "done new 1"
+}
+
+test_unfilled() {
+    echo "--- a box that cannot be filled sleeps between the tries ---"
+    sail_do refuse/file/1000
+    start "hello"
+    for i in 1 2; do
+        ok "try $i fails" until_true 25 tried "$i"
+        ok "and the box sleeps" until_true 10 asleep sb_1
+        ok "its row says why" test -n "$(sql "select error from remote_boxes where session_id='$ID'")"
+        sleep 2
+        check "it stays asleep" "$(box sb_1)" sleeping
+        [ "$i" = 2 ] || retry_now
+    done
+    sail_do refuse/file/0
+    retry_now
+    ok "once the file is taken the session starts" answers "[1] you said: hello" 40
+    check "in the same box" "$(sql "select count(*) from remote_boxes")" 1
+}
+tried() { [ "$(sail "sum(' sb_1 sleeps' in l for l in log)")" -ge "$1" ]; }
+
 test_tries() {
     echo "--- the last files cannot be fetched ---"
     export ORCHESTRA_TEST_SLEEP_SECS=10 # as in test_busy
@@ -631,11 +671,11 @@ test_tries() {
     tmux kill-session -t "=$S"
     sleep 3
     local n; n="$(sql "select box_id from remote_boxes where session_id='$ID'")"
-    exec 8>> "$O/locks/deliver-$S.lock"; flock -s 8 # as a message on its way
+    # The link that would fetch them cannot start.
+    local spec="$O/remote/$ID/start.json"; rm -f "$spec"; mkdir "$spec"
     for i in 1 2; do ok "try $i: the box stays" sh -c "! '$BIN' remote end '$S' 2>&1 | grep -q Ended"; done
     check "and was not ended" "$(box "$n" | sed 's/sleeping/running/')" running
     ok "the third time it ends" "$BIN" remote end "$S"
-    exec 8>&-
     check "at Sail" "$(box "$n")" terminated
     check "with its git work" "$(cat "$WT/last.txt")" last
     ok "and says what is missing" grep -q "$S: its last documents or messages could not be fetched" "$O/logs/remote.log"
