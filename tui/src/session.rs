@@ -511,6 +511,86 @@ pub fn cargo_env_line(sess: &Session) -> String {
     crate::cargo_share::env_line(Path::new(&sess.worktree_path)).unwrap_or_default()
 }
 
+/// The longest prompt an agent can be started with: Linux refuses a single
+/// argument of 128 KB or more, and every agent takes its prompt as one.
+const MAX_PROMPT_BYTES: usize = 128 * 1024 - 1;
+
+/// The prompt `sess`'s agent is first started with; None when it has none
+/// or continues a conversation.
+fn first_prompt(sess: &Session) -> Option<&str> {
+    // With an external id `launch_commands` only resumes.
+    let has =
+        !sess.prompt.trim().is_empty() && sess.origin == Origin::New && sess.external_id.is_none();
+    has.then_some(sess.prompt.as_str())
+}
+
+/// Why no agent can be started with `prompt`, if so.
+fn prompt_refusal(prompt: &str) -> Option<String> {
+    if prompt.len() > MAX_PROMPT_BYTES {
+        return Some(format!(
+            "the prompt is {} KB and an agent can start with at most 128 KB; \
+             save the text to a file and name that file in the prompt",
+            prompt.len().div_ceil(1024)
+        ));
+    }
+    prompt
+        .contains('\0')
+        .then(|| "the prompt contains a NUL byte".to_string())
+}
+
+/// The name of the file in a session's folder that holds its first prompt.
+/// It has the session's id, so that the wrapper finds it after a rename.
+pub(crate) fn prompt_file_name(id: &str) -> String {
+    format!("prompt-{id}")
+}
+
+/// Write `prompt` to `path`, readable by this user only.
+fn write_prompt(path: &Path, prompt: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // A leftover file keeps its own mode, so it is not reused.
+    let _ = std::fs::remove_file(path);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(prompt.as_bytes())
+}
+
+/// Remove the prompt file of a start that failed, and its folder.
+fn discard_prompt(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    // Only a folder made for the prompt is empty: a saved session's has state.json.
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Delete the first prompt of the session with this id once its agent has
+/// recorded a conversation: from then on the wrapper only resumes. True when
+/// no prompt file is left.
+pub fn forget_prompt(id: &str) -> bool {
+    let started = crate::spawn::find_session(id).is_some() && !unstarted(id);
+    forget_prompt_in(&paths::sessions_dir(), id, started)
+}
+
+fn forget_prompt_in(sessions: &Path, id: &str, started: bool) -> bool {
+    let file = std::fs::read_dir(sessions)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join(prompt_file_name(id)))
+        .find(|p| p.exists());
+    match file {
+        None => true,
+        Some(p) => started && std::fs::remove_file(p).is_ok(),
+    }
+}
+
 /// The commands that start `sess`. `claude_settings` is settings JSON for
 /// Claude Code's --settings; Pi and Codex ignore it.
 pub fn launch_commands(
@@ -520,10 +600,11 @@ pub fn launch_commands(
 ) -> Launch {
     // `--` ends the options, so a prompt that starts with a dash (a
     // pasted checklist: "- [ ] ...") is the prompt, not an unknown option.
-    let prompt_arg = if sess.prompt.trim().is_empty() || sess.origin != Origin::New {
-        String::new()
-    } else {
-        format!(" -- {}", sq(&sess.prompt))
+    // The wrapper's start_first reads the prompt from its file into
+    // orchestra_prompt: tmux refuses a command over about 16 KB.
+    let prompt_arg = match first_prompt(sess) {
+        Some(_) => " -- \"$orchestra_prompt\"",
+        None => "",
     };
     match sess.backend {
         Backend::Pi => {
@@ -1190,6 +1271,21 @@ fn agent_env_command(sess: &Session) -> String {
     out
 }
 
+/// The shell pieces `wrapper_script` puts together.
+struct Wrapper<'a> {
+    agent_env: &'a str,
+    ready_check: &'a str,
+    ready_marker: &'a str,
+    cargo_env: &'a str,
+    unstarted: &'a str,
+    /// Reads the first prompt into `orchestra_prompt`; empty without one.
+    read_prompt: &'a str,
+    /// Deletes the prompt file once it is not needed; fails until then.
+    forget_prompt: &'a str,
+    first: &'a str,
+    restart: &'a str,
+}
+
 /// The bash script tmux runs for a session: write the ready marker once
 /// `ready_check` passes, run `first`, then `restart` whenever the agent
 /// exits. An agent that exits right after starting is retried on a timer
@@ -1202,19 +1298,25 @@ fn agent_env_command(sess: &Session) -> String {
 /// While `unstarted` succeeds, the agent has no conversation to reopen:
 /// `first`, which has the prompt, runs again instead of `restart`.
 ///
+/// The first prompt is read from its file at each start of `first`, and the
+/// file is deleted in the background once the agent has a conversation.
+///
 /// Claude Code's feedback survey is off: a message that starts with a digit
 /// could answer it.
-fn wrapper_script(
-    agent_env: &str,
-    ready_check: &str,
-    ready_marker: &str,
-    cargo_env: &str,
-    unstarted: &str,
-    first: &str,
-    restart: &str,
-) -> String {
+fn wrapper_script(w: &Wrapper) -> String {
+    let Wrapper {
+        agent_env,
+        ready_check,
+        ready_marker,
+        cargo_env,
+        unstarted,
+        read_prompt,
+        forget_prompt,
+        first,
+        restart,
+    } = w;
     // After the env file, which may set PATH: orchestra's cargo comes first.
-    let cargo_env = match cargo_env {
+    let cargo_env = match *cargo_env {
         "" => String::new(),
         line => format!("{line}; "),
     };
@@ -1226,8 +1328,9 @@ fn wrapper_script(
                 sleep 0.5
             done
             touch {ready_marker}
+            until {forget_prompt}; do sleep 5; done
         ) &
-        start_first() {{ exec {first}; }}
+        start_first() {{ {read_prompt} exec {first}; }}
         started=$(date +%s)
         delay=30
         ( eval \"$({agent_env})\"; {cargo_env}start_first )
@@ -1254,6 +1357,32 @@ fn wrapper_script(
     )
 }
 
+/// Start `script` in a detached tmux session; the error has tmux's reason.
+fn new_tmux_session(name: &str, dir: &str, script: &str) -> std::io::Result<()> {
+    let out = crate::tmux::cmd([
+        "new-session",
+        "-d",
+        "-s",
+        name,
+        "-c",
+        dir,
+        "bash",
+        "-c",
+        script,
+    ])
+    .stdout(Stdio::null())
+    .output()?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let why = String::from_utf8_lossy(&out.stderr);
+    Err(std::io::Error::other(
+        format!("tmux new-session failed: {}", why.trim())
+            .trim_end_matches([':', ' '])
+            .to_string(),
+    ))
+}
+
 /// Spawn the session's agent inside a detached tmux session.
 ///
 /// A background subshell polls the pane until the agent UI has rendered,
@@ -1271,6 +1400,10 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
             std::io::ErrorKind::NotFound,
             format!("the directory {} does not exist", sess.worktree_path),
         ));
+    }
+    let prompt = first_prompt(sess);
+    if let Some(why) = prompt.and_then(prompt_refusal) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
     }
     // Without the database the agent would start without its role.
     let db = crate::db::Db::open_default().map_err(std::io::Error::other)?;
@@ -1318,15 +1451,30 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         },
         None => String::new(),
     };
-    let cmd_str = wrapper_script(
-        &agent_env_command(sess),
-        &ready_check,
-        &ready_marker,
-        &cargo_env,
-        &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
-        &launch.first,
-        &launch.restart,
-    );
+    // `*`: a rename moves the folder while the wrapper runs.
+    let read_prompt = match prompt {
+        Some(_) => format!(
+            "orchestra_prompt=\"$(cat {}/*/{})\" || exit 1;",
+            sq(&paths::sessions_dir().to_string_lossy()),
+            sq(&prompt_file_name(&sess.id))
+        ),
+        None => String::new(),
+    };
+    let forget_prompt = match prompt {
+        Some(_) => format!("{} forget-prompt {}", sq(&orchestra_bin()), sq(&sess.id)),
+        None => "true".to_string(),
+    };
+    let cmd_str = wrapper_script(&Wrapper {
+        agent_env: &agent_env_command(sess),
+        ready_check: &ready_check,
+        ready_marker: &ready_marker,
+        cargo_env: &cargo_env,
+        unstarted: &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
+        read_prompt: &read_prompt,
+        forget_prompt: &forget_prompt,
+        first: &launch.first,
+        restart: &launch.restart,
+    });
 
     // Write ~/.tmux.conf if it doesn't exist. The tmux server reads this
     // file on startup (before creating any sessions), so settings like
@@ -1355,28 +1503,31 @@ bind-key -n C-c detach-client
         )?;
     }
 
+    let prompt_file = paths::sessions_dir()
+        .join(name)
+        .join(prompt_file_name(&sess.id));
+    match prompt {
+        Some(text) => {
+            if let Err(e) = write_prompt(&prompt_file, text) {
+                discard_prompt(&prompt_file);
+                return Err(e);
+            }
+        }
+        // Left by a start that was stopped before the file was deleted.
+        None => {
+            let _ = std::fs::remove_file(&prompt_file);
+        }
+    }
+
     // Long scrollback, so the whole conversation stays scrollable. It
     // applies to panes created after it is set, hence before new-session.
     let _ = crate::tmux::cmd(["set-option", "-g", "history-limit", "50000"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    let status = crate::tmux::cmd([
-        "new-session",
-        "-d",
-        "-s",
-        name,
-        "-c",
-        &sess.worktree_path,
-        "bash",
-        "-c",
-        &cmd_str,
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null())
-    .status()?;
-    if !status.success() {
-        return Err(std::io::Error::other("tmux new-session failed"));
+    if let Err(e) = new_tmux_session(name, &sess.worktree_path, &cmd_str) {
+        discard_prompt(&prompt_file);
+        return Err(e);
     }
 
     // Like the agent alone: no tmux status bar (as in Claude Code's own
@@ -2489,16 +2640,111 @@ mod tests {
     }
 
     #[test]
-    fn wrapper_retries_on_a_timer() {
-        let s = wrapper_script(
-            "E",
-            "true",
-            "M",
-            "export CARGO_X=1",
-            "UNSTARTED",
-            "FIRST",
-            "RESTART",
+    fn spawn_refuses_a_prompt_no_agent_can_take() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Session::new(
+            "long-prompt".into(),
+            "x".repeat(200_000),
+            dir.path().to_string_lossy().to_string(),
+            Backend::Claude,
         );
+        let e = spawn(&s).unwrap_err().to_string();
+        assert!(e.contains("at most 128 KB"), "{e}");
+        assert!(
+            forget_prompt_in(&paths::sessions_dir(), &s.id, false),
+            "a prompt file was left"
+        );
+    }
+
+    #[test]
+    fn a_session_with_a_conversation_has_no_first_prompt() {
+        for backend in [Backend::Pi, Backend::Claude, Backend::Codex] {
+            let mut s = sess(backend, "do x");
+            assert_eq!(first_prompt(&s), Some("do x"));
+            s.external_id = Some("abc".into());
+            assert_eq!(first_prompt(&s), None);
+        }
+    }
+
+    #[test]
+    fn a_prompt_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("s").join(prompt_file_name("ID"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_prompt(&path, "new prompt").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new prompt");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_discarded_prompt_leaves_only_a_saved_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new = tmp.path().join("new").join("prompt-A");
+        let saved = tmp.path().join("saved").join("prompt-B");
+        write_prompt(&new, "p").unwrap();
+        write_prompt(&saved, "p").unwrap();
+        let state = saved.with_file_name("state.json");
+        std::fs::write(&state, "{}").unwrap();
+        discard_prompt(&new);
+        discard_prompt(&saved);
+        assert!(!new.parent().unwrap().exists());
+        assert!(!saved.exists());
+        assert!(state.exists());
+    }
+
+    #[test]
+    fn a_prompt_is_forgotten_once_the_agent_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("a").join("prompt-ID");
+        let other = tmp.path().join("b").join("prompt-OTHER");
+        write_prompt(&own, "p").unwrap();
+        write_prompt(&other, "p").unwrap();
+        assert!(!forget_prompt_in(tmp.path(), "ID", false));
+        assert!(own.exists());
+        assert!(forget_prompt_in(tmp.path(), "ID", true));
+        assert!(!own.exists());
+        assert!(other.exists());
+        assert!(forget_prompt_in(tmp.path(), "ID", false));
+    }
+
+    #[test]
+    fn prompts_no_agent_can_take_are_refused() {
+        assert_eq!(prompt_refusal(&"x".repeat(MAX_PROMPT_BYTES)), None);
+        let long = prompt_refusal(&"x".repeat(MAX_PROMPT_BYTES + 1)).unwrap();
+        assert!(long.contains("at most 128 KB"), "{long}");
+        let nul = prompt_refusal("a\0b").unwrap();
+        assert!(nul.contains("NUL byte"), "{nul}");
+    }
+
+    fn wrapper() -> Wrapper<'static> {
+        Wrapper {
+            agent_env: "E",
+            ready_check: "true",
+            ready_marker: "M",
+            cargo_env: "export CARGO_X=1",
+            unstarted: "UNSTARTED",
+            read_prompt: "READ_PROMPT;",
+            forget_prompt: "FORGET",
+            first: "FIRST",
+            restart: "RESTART",
+        }
+    }
+
+    #[test]
+    fn the_wrapper_forgets_the_prompt_after_the_ready_marker() {
+        let s = wrapper_script(&wrapper());
+        let ready = s.find("touch M").unwrap();
+        let forget = s.find("until FORGET; do sleep 5; done").unwrap();
+        assert!(ready < forget, "{s}");
+    }
+
+    #[test]
+    fn wrapper_retries_on_a_timer() {
+        let s = wrapper_script(&wrapper());
         assert!(s.contains("read -r -t \"$delay\" _"), "{s}");
         assert!(!s.contains("read -r _"), "{s}");
         assert!(s.contains("exited right after starting"), "{s}");
@@ -2509,14 +2755,20 @@ mod tests {
 
     #[test]
     fn the_wrapper_never_sources_the_env_file() {
-        let s = wrapper_script("ENV_CMD", "true", "M", "", "UNSTARTED", "FIRST", "RESTART");
+        let s = wrapper_script(&Wrapper {
+            agent_env: "ENV_CMD",
+            cargo_env: "",
+            ..wrapper()
+        });
         assert!(!s.contains("set -a"), "{s}");
         let first = "( eval \"$(ENV_CMD)\"; start_first )";
         assert_eq!(s.matches(first).count(), 2, "{s}");
         let restart = "( eval \"$(ENV_CMD)\"; exec RESTART )";
         assert_eq!(s.matches(restart).count(), 1, "{s}");
-        assert!(s.contains("start_first() { exec FIRST; }"), "{s}");
-        // A long prompt fits into tmux's command only once.
+        assert!(
+            s.contains("start_first() { READ_PROMPT; exec FIRST; }"),
+            "{s}"
+        );
         assert_eq!(s.matches("FIRST").count(), 1, "{s}");
         assert!(s.contains("if UNSTARTED; then again=first"), "{s}");
     }
@@ -2540,15 +2792,7 @@ mod tests {
 
     #[test]
     fn wrapper_script_is_valid_bash() {
-        let s = wrapper_script(
-            "E",
-            "true",
-            "M",
-            "export CARGO_X=1",
-            "UNSTARTED",
-            "FIRST",
-            "RESTART",
-        );
+        let s = wrapper_script(&wrapper());
         let path =
             std::env::temp_dir().join(format!("orchestra-wrapper-test-{}.sh", std::process::id()));
         std::fs::write(&path, &s).unwrap();
@@ -2800,7 +3044,12 @@ mod tests {
         );
         assert!(l.first.starts_with("pi --session-dir '"), "{}", l.first);
         assert!(l.first.contains("/pi-sessions/ID'"));
-        assert!(l.first.ends_with(" -- 'fix it'\\''s bug'"), "{}", l.first);
+        assert!(
+            l.first.ends_with(" -- \"$orchestra_prompt\""),
+            "{}",
+            l.first
+        );
+        assert!(!l.first.contains("fix it"), "{}", l.first);
         assert!(l.first.contains("--append-system-prompt '/sp.md'"));
         assert!(l.first.contains("ORCHESTRA_MODEL"));
         assert!(!l.first.contains("--continue"));
@@ -2846,7 +3095,7 @@ mod tests {
         assert_eq!(
             l.first,
             format!(
-                "{} claude-new --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- 'do x'",
+                "{} claude-new --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- \"$orchestra_prompt\"",
                 sq(&orchestra_bin())
             )
         );
@@ -3028,7 +3277,7 @@ mod tests {
         let mut s = sess(Backend::Codex, "do y");
         s.model = Some("gpt-6".into());
         let l = launch_commands(&s, None, None);
-        assert_eq!(l.first, "codex -m 'gpt-6' -- 'do y'");
+        assert_eq!(l.first, "codex -m 'gpt-6' -- \"$orchestra_prompt\"");
         assert!(
             l.restart.ends_with(" codex-open 'ID' -m 'gpt-6'"),
             "{}",
@@ -3049,14 +3298,14 @@ mod tests {
         // agent's CLI reads it as an unknown option and exits.
         let p = "- [ ] Open the repo";
         let pi = launch_commands(&sess(Backend::Pi, p), None, None).first;
-        assert!(pi.ends_with(" -- '- [ ] Open the repo'"), "{pi}");
+        assert!(pi.ends_with(" -- \"$orchestra_prompt\""), "{pi}");
         let claude = launch_commands(&sess(Backend::Claude, p), None, None).first;
         assert!(
-            claude.ends_with(" claude-new --session-id 'ID' -- '- [ ] Open the repo'"),
+            claude.ends_with(" claude-new --session-id 'ID' -- \"$orchestra_prompt\""),
             "{claude}"
         );
         let codex = launch_commands(&sess(Backend::Codex, p), None, None).first;
-        assert_eq!(codex, "codex -- '- [ ] Open the repo'");
+        assert_eq!(codex, "codex -- \"$orchestra_prompt\"");
     }
 
     #[test]
