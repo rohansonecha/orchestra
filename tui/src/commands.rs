@@ -190,34 +190,118 @@ pub fn wait_until_ready(name: &str) {
     }
 }
 
+/// How often, and how far apart, `resume_ready` starts an agent that exits
+/// right away. While Claude Code updates itself, `claude` is missing for
+/// some seconds.
+const RESUME_TRIES: u32 = 3;
+const RESUME_PAUSE: Duration = Duration::from_secs(10);
+
+/// What the wrapper prints when the agent exits at once (`wrapper_script`).
+const EXITED: &str = "exited right after starting";
+
+/// How one try to resume an agent ended.
+enum Resume {
+    Ready,
+    /// The agent exited; its last screen, if tmux still had it.
+    Exited(Option<String>),
+}
+
 /// Resume `sess` if its tmux session is gone and wait until its agent can
-/// take input. Errors when the agent could not start or exited right away
-/// (its tmux session is then killed, so the next try resumes it afresh).
+/// take input. An agent that exits right away is started again, up to
+/// `RESUME_TRIES` times; each failed try's screen goes to logs/resume.log.
+/// On an error the session is saved as stopped, so the next resume starts
+/// it afresh.
 pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
     let _delivery = delivery_lock(&sess.name);
     if agent_alive(&sess.name) {
         return Ok(());
     }
-    let started = std::time::Instant::now();
+    let stopped = sess.stopped.clone();
+    let result = resume_tries(sess);
+    // Alive: another process resumed it meanwhile. What is on disk wins: the
+    // session may have been deleted, stopped or renamed during the tries.
+    if result.is_err() && !agent_alive(&sess.name) {
+        if let Some(mut now) = crate::spawn::find_session(&sess.id) {
+            if now.stopped.is_none() {
+                now.state = crate::session::SessionState::Completed;
+                now.stopped = stopped;
+                crate::session::save_session(&now);
+            }
+            *sess = now;
+        }
+    }
+    result
+}
+
+fn resume_tries(sess: &mut Session) -> Result<(), String> {
+    let logs = paths::state_dir().join("logs");
+    let mut reason = String::new();
+    for attempt in 1..=RESUME_TRIES {
+        if attempt > 1 {
+            std::thread::sleep(RESUME_PAUSE);
+            // `resume` saved it without a stop record, so one that is there
+            // now is newer.
+            match crate::spawn::find_session(&sess.id) {
+                None => return Err(format!("{} was deleted meanwhile", sess.name)),
+                Some(s) if s.stopped.is_some() => {
+                    return Err(format!("{} was stopped meanwhile", s.name))
+                }
+                Some(s) => *sess = s,
+            }
+        }
+        let screen = match resume_once(sess)? {
+            Resume::Ready => return Ok(()),
+            Resume::Exited(screen) => screen,
+        };
+        let count = format!("{attempt}/{RESUME_TRIES}");
+        crate::session::append_resume_log(&logs, &sess.name, &count, screen.as_deref());
+        reason = exit_reason(screen.as_deref().unwrap_or_default());
+    }
+    Err(format!(
+        "resume failed: the agent of {} exited {RESUME_TRIES} times: {reason} (see {})",
+        sess.name,
+        logs.join("resume.log").display()
+    ))
+}
+
+/// Start the agent of `sess` and wait until it can take input or has exited
+/// (its tmux session is then killed).
+fn resume_once(sess: &mut Session) -> Result<Resume, String> {
+    let started = Instant::now();
     if let Err(e) = crate::session::resume(sess) {
         return Err(format!("could not resume {}: {e}", sess.name));
     }
     // An agent that exits within 5 s leaves the wrapper's "Press Enter"
     // prompt; typing there would restart it and drop the text.
     wait_until_ready(&sess.name);
-    std::thread::sleep(std::time::Duration::from_secs(6).saturating_sub(started.elapsed()));
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(started.elapsed()));
     let mut screen = capture(&sess.name);
     if screen.is_none() {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
         screen = capture(&sess.name);
     }
-    let exited = screen.is_some_and(|t| t.contains("exited right after starting"));
+    // A running agent may show these words in its conversation. Not
+    // `agent_alive`: it counts every young tmux session as alive.
+    let running = || {
+        let procs = pane_reply(&sess.name).and_then(|r| procs_from_reply(&r));
+        agent_state(procs.as_ref()) == Some(true)
+    };
+    let exited = screen.as_ref().is_some_and(|t| t.contains(EXITED)) && !running();
     if exited || !crate::session::tmux_alive(&sess.name) {
-        // Stopped again, so the next try resumes it afresh.
         crate::session::kill_tmux(&sess.name);
-        return Err(format!("resume failed: agent exited ({})", sess.name));
+        return Ok(Resume::Exited(screen));
     }
-    Ok(())
+    Ok(Resume::Ready)
+}
+
+/// The last line the agent printed before the wrapper said that it exited.
+fn exit_reason(screen: &str) -> String {
+    screen
+        .lines()
+        .take_while(|l| !l.contains(EXITED))
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .map_or_else(|| "it printed nothing".into(), |l| l.trim().to_string())
 }
 
 /// Whether `l` is a horizontal rule as the agents draw them.
@@ -2016,6 +2100,15 @@ mod tests {
         let mut p = procs(&[&["bash", "-c", "…"], &["claude", "--resume", "x"]]);
         p.dead = true;
         assert!(!runs_agent(&p));
+    }
+
+    #[test]
+    fn exit_reason_is_the_agents_last_line() {
+        let wrapper = "[orchestra] The agent exited right after starting. Retrying in 30s";
+        let screen = format!("starting\nError: cannot run claude\n\n{wrapper}\n\n");
+        assert_eq!(exit_reason(&screen), "Error: cannot run claude");
+        assert_eq!(exit_reason(wrapper), "it printed nothing");
+        assert_eq!(exit_reason(""), "it printed nothing");
     }
 
     #[test]
