@@ -210,4 +210,44 @@ becomes "enter: win-a drops eta" drops win-a eta
 check "enter: no agent was started" "$(tmux has-session -t =eta 2>/dev/null && echo yes || echo no)" no
 check "enter: no ready marker is left" "$(gone "$SESSIONS/eta.ready" && echo yes || echo no)" yes
 
+echo "--- both windows stop the same idle session ---"
+for w in win-a win-b win-c beta delta; do tmux kill-session -t "=$w" 2>/dev/null || true; done
+IOTA=99999999-1111-2222-3333-444444444444
+STOPS="$HOME/.orchestra/logs/suspend.log"
+stops() { grep -c "session=iota " "$STOPS" 2>/dev/null || true; }
+session iota "$IOTA" 7
+touch -d 2026-12-01 "$TRANSCRIPTS/$IOTA.jsonl"
+"$BIN" resume iota > /dev/null
+# Without its ready marker the boards ask for iota's age for another reason too.
+becomes "stop: iota is ready" test -e "$SESSIONS/iota.ready"
+# win-late's tmux: once iota is old enough to stop, its age is handed over only
+# after win-first has stopped iota. So win-late decides on an old answer.
+mkdir "$HOME/late"
+cat > "$HOME/late/tmux" <<EOS
+#!/bin/bash
+out="\$("$(type -P tmux)" "\$@")"; rc=\$?
+if [[ "\$*" == *"-t =iota: #{session_created}" && -n "\$out" ]] && [ \$((\$(date +%s) - out)) -ge 10 ]; then
+    for _ in {1..300}; do
+        jq -e .stopped "$SESSIONS/iota/state.json" > /dev/null 2>&1 && break
+        sleep 0.2
+    done
+    flock "$HOME/.orchestra/locks/deliver-iota.lock" true
+    touch "$HOME/late-answer"
+fi
+[ -z "\$out" ] || printf '%s\n' "\$out"
+exit \$rc
+EOS
+chmod +x "$HOME/late/tmux"
+# win-late opens first, so its idle clock is the older one.
+window win-late "PATH=$HOME/late:$PATH ORCHESTRA_TEST_SUSPEND_SECS=10 $BIN"
+sleep 2
+window win-first "ORCHESTRA_TEST_SUSPEND_SECS=10 $BIN"
+until_true 60 test -e "$HOME/late-answer" || true
+check "stop: win-late decided on an old answer" "$([ -e "$HOME/late-answer" ] && echo yes || echo no)" yes
+# It takes keys again once it is past the stop.
+key win-late C-x
+becomes "stop: win-late goes on" answered win-late
+check "stop: iota is stopped" "$(tmux has-session -t =iota 2>/dev/null && echo yes || echo no)" no
+check "stop: logged once" "$(stops)" 1
+
 echo "two_windows: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

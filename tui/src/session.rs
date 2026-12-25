@@ -2300,7 +2300,8 @@ pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now:
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 /// False, with nothing changed, when orchestra stops it on its own (Idle,
-/// Finished) while a message is on its way to it or held for it.
+/// Finished) while a message is on its way to it or held for it, or when it
+/// no longer runs.
 pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     let _lock = if reason == StopReason::Command {
         None
@@ -2321,7 +2322,10 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
             }
         }
     }
-    kill_tmux(&sess.name);
+    // Another board may have stopped it just before this one got the lock.
+    if !kill_tmux(&sess.name) && reason != StopReason::Command {
+        return false;
+    }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     let stop = Stop {
         at: unix_now(),
