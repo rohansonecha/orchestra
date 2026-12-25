@@ -43,21 +43,28 @@ pub fn enclosing(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     })
 }
 
+/// The error is one short line: it is shown in the TUI's footer.
 fn run(dir: &Path, args: &[&str]) -> Result<String, String> {
+    // The subcommand, without `-c` settings before it, or its options and
+    // what follows them, such as a long path.
+    let name = || {
+        let settings = args.chunks(2).take_while(|a| a[0] == "-c").count();
+        let words = args.iter().skip(2 * settings);
+        let words = words.take_while(|a| !a.starts_with('-'));
+        words.copied().collect::<Vec<_>>().join(" ")
+    };
     let out = Command::new("git")
         .args(args)
         .current_dir(dir)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+        .map_err(|e| format!("git {}: {e}", name()))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason: Vec<&str> = stderr.split_whitespace().collect();
+        Err(format!("git {} failed: {}", name(), reason.join(" ")))
     }
 }
 
@@ -585,6 +592,21 @@ mod tests {
         let e = fetch(tmp.path(), "origin", "main", limit).unwrap_err();
         assert!(e.contains("timed out"), "{e}");
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn an_error_starts_with_its_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::repo::tests::sh(tmp.path(), &["init", "-q"]);
+        let path = tmp.path().join("long".repeat(20));
+        let path = path.to_str().unwrap();
+        let args = ["worktree", "add", "--quiet", "-b", "x", path, "nowhere"];
+        let e = run(tmp.path(), &args).unwrap_err();
+        assert!(e.starts_with("git worktree add failed: "), "{e}");
+        assert!(!e.contains('\n'), "{e}");
+        assert!(!e.contains("--quiet"), "{e}");
+        let e = run(tmp.path(), &["-c", "a.b=c", "commit", "-qm", "x"]).unwrap_err();
+        assert!(e.starts_with("git commit failed: "), "{e}");
     }
 
     #[test]

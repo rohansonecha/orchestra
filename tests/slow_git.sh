@@ -22,12 +22,16 @@ for agent in claude codex pi; do
     chmod +x "$HOME/bin/$agent"
 done
 
+# A long path must not push the reason of a failure out of the footer.
+LONG="$(printf 'long-path-%.0s' 1 2 3 4 5 6)"
+REPO="$HOME/$LONG/repo"
+mkdir "$HOME/$LONG"
 git init -q --bare -b main "$HOME/origin.git"
-git clone -q "$HOME/origin.git" "$HOME/repo" 2>/dev/null
-git -C "$HOME/repo" checkout -q -B main
-git -C "$HOME/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
-git -C "$HOME/repo" push -q origin main
-git -C "$HOME/repo" remote set-head origin main
+git clone -q "$HOME/origin.git" "$REPO" 2>/dev/null
+git -C "$REPO" checkout -q -B main
+git -C "$REPO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
+git -C "$REPO" push -q origin main
+git -C "$REPO" remote set-head origin main
 
 # Slow while $HOME/slow holds a number of seconds; `worktree add` fails while
 # $HOME/fail exists.
@@ -48,7 +52,7 @@ chmod +x "$HOME/bin/git"
 export PATH="$HOME/bin:$PATH"
 printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
 
-cd "$HOME/repo"
+cd "$REPO"
 python3 "$DIR/slow_git.py" "$@"
 
 echo "--- the web GUI ---"
@@ -67,7 +71,7 @@ for _ in $(seq 40); do
     curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json" && break
     sleep 0.25
 done
-[ "$(api POST projects '%{http_code}' '{"name":"web","repo":"~/repo"}')" = 200 ] || fail "no project: $(cat "$HOME/answer-POST")"
+[ "$(api POST projects '%{http_code}' '{"name":"web","repo":"~/'"$LONG"'/repo"}')" = 200 ] || fail "no project: $(cat "$HOME/answer-POST")"
 rm -f "$HOME/slow-calls"
 echo 6 > "$HOME/slow"
 api POST tasks '%{http_code}' '{"project":"web","text":"echo five","title":"Echo five","msg_id":"slow-0001"}' > "$HOME/posted" &
