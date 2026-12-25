@@ -152,6 +152,12 @@ impl Drop for Temp {
 /// The work in the worktree `dir` now.
 pub fn snapshot(dir: &Path) -> Result<Snap, String> {
     let head = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    snapshot_on(dir, head)
+}
+
+/// `snapshot` with `head` as the commit checked out. HEAD is not read again:
+/// an agent may commit meanwhile.
+fn snapshot_on(dir: &Path, head: String) -> Result<Snap, String> {
     let branch = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let index = git(
         dir,
@@ -173,7 +179,7 @@ pub fn snapshot(dir: &Path) -> Result<Snap, String> {
     let env = [("GIT_INDEX_FILE", file.as_str())];
     git_env(dir, &["add", "-A"], &env)?;
     let tree = git_env(dir, &["write-tree"], &env)?;
-    let wip = if tree == git(dir, &["rev-parse", "HEAD^{tree}"])? {
+    let wip = if tree == git(dir, &["rev-parse", &format!("{head}^{{tree}}")])? {
         head.clone()
     } else {
         // A fixed author and time: the same files give the same commit.
@@ -496,6 +502,20 @@ mod tests {
         sh(&b, &["reset", "-q", "--hard", "HEAD~2"]);
         assert_eq!(carry(&b, &a, &two).1, Applied::Done);
         assert!(!a.join("x").exists());
+    }
+
+    #[test]
+    fn a_commit_during_a_snapshot_leaves_it_whole() {
+        let (_tmp, a, b) = two();
+        let before = snapshot(&a).unwrap();
+        std::fs::write(a.join("new"), "new").unwrap();
+        sh(&a, &["add", "."]);
+        sh(&a, &["commit", "-q", "-m", "two"]);
+        let snap = snapshot_on(&a, before.head.clone()).unwrap();
+        assert_ne!(snap.wip, before.head);
+        let f = Temp::new("bundle");
+        assert!(bundle(&a, &snap, &[before.head], &[], &f.0).unwrap());
+        import(&b, Some(&f.0), NS, &snap, None).unwrap();
     }
 
     #[test]

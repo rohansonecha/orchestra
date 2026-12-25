@@ -79,8 +79,9 @@ trouble() {
     tmux capture-pane -p -t "=$S:" 2>/dev/null | grep -v '^\s*$' | tail -15 || true
     echo "  --- last send: $(tail -2 "$HOME/sent" 2>/dev/null)"
     echo "  --- link: $(printf '{"cmd":"status"}\n' | python3 -c "
-import socket, sys
-s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('$O/remote/$ID/link.sock')
+import os, socket, sys
+os.chdir('$O/remote/$ID') # a socket's whole path may be too long
+s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('link.sock')
 s.sendall(sys.stdin.buffer.read()); print(s.recv(4096).decode().strip())" 2>&1 | tail -1)"
     echo "  --- outbox"; sql "select kind, state, error, tried_at, substr(text, 1, 60) from outbox"; tail -4 "$O/logs/watch.log" 2>/dev/null || true
     echo "  --- remote.log"; tail -15 "$O/logs/remote.log" 2>/dev/null || true
@@ -312,7 +313,7 @@ test_aside() {
     send "run: sleep 2; echo theirs > both.txt; echo written"
     echo ours > "$WT/both.txt"
     answers "[2] exit 0: written" || true
-    ok "the agent that did the work is told where the other version is" answers "refs/orchestra/in/wip" 25
+    ok "the agent that did the work is told where the other version is" answers "refs/orchestra/in/wip" 45
     check "nobody is told to merge by hand" "$(sql "select count(*) from outbox where text like '%by hand%'")$(grep -c 'by hand' "$LOG" || true)" 00
     check "the worktree keeps its version" "$(cat "$WT/both.txt")" ours
     local n

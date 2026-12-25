@@ -800,8 +800,11 @@ impl Db {
         }
         self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch(OUTBOX_TABLE)?;
-        self.conn.execute_batch(ARTIFACTS_TABLE)?;
-        self.conn.execute_batch(REMOTE_TABLE)?;
+        // Together: each write of a first start waits for the disk.
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(ARTIFACTS_TABLE)?;
+        tx.execute_batch(REMOTE_TABLE)?;
+        tx.commit()?;
         if !self.has_column("outbox", "owner")? {
             let added = self
                 .conn
