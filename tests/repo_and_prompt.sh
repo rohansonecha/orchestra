@@ -22,6 +22,8 @@ export LC_ALL=C.UTF-8
 unset CLAUDE_CODE_SESSION_ID
 # No classifier outside this machine, and no repo to fall back to.
 unset SUBQ_API_KEY ORCHESTRA_WORK_REPO
+# Codex threads are looked up in the temp HOME.
+unset CODEX_HOME
 
 DB="$HOME/.orchestra/orchestra.db"
 REPO="$HOME/repo"
@@ -308,30 +310,60 @@ check "cannot be resumed: says what is lost" \
 check "cannot be resumed: says why" "$(has "claude: being updated" "$OUT")" yes
 check "cannot be resumed: the old one is saved as stopped" "$(field "$STATE_WORKER" state)" Completed
 # A new session whose first start fails is started again with its prompt,
-# until the agent has recorded a conversation.
+# until the agent has recorded a conversation. The prompt is longer than a
+# tmux command can be, and is kept in a file until then.
+LONG="$(head -c 100000 /dev/zero | tr '\0' x)"
+PROMPT_FILES="$HOME/.orchestra/sessions/*/prompt-*"
+prompt_files() { { ls $PROMPT_FILES 2>/dev/null || true; } | wc -l; }
+# Sessions above whose fake agent recorded no transcript keep their file.
+BEFORE="$(prompt_files)"
 mv "$HOME/bin/claude" "$HOME/bin/claude.good"
 for agent in claude codex pi; do
     printf '#!/bin/bash\necho "%s: being updated" >&2\nexit 1\n' "$agent" > "$HOME/bin/$agent"
     chmod +x "$HOME/bin/$agent"
-    run_in "$REPO" spawn --from lead-default --title t --project web --model "$agent" "unstarted-$agent"
+    run_in "$REPO" spawn --from lead-default --title t --project web --model "$agent" "unstarted-$agent $LONG"
+    check "$agent: a 100 KB prompt starts" "$RC${OUT##Started*}" 0
     NAME="$(started)"; STARTS="$HOME/starts-$agent"
     pane_has() { tmux capture-pane -p -t "=$NAME:" | grep -qF "$1"; }
     until_true 20 pane_has "exited right after starting" || true
     check "$agent, first start fails: the pane says so" \
         "$(pane_has "exited right after starting" && echo yes || echo "no: $OUT")" yes
+    ID="$(field "$NAME" id)"
+    check "$agent: its prompt is in a file" "$(prompt_files)" "$((BEFORE + 1))"
+    check "$agent: only this user can read the file" \
+        "$(stat -c %a "$HOME/.orchestra/sessions/$NAME/prompt-$ID" 2>&1 || true)" 600
+    # The retry has to find the file after a rename.
+    run_in "$HOME" rename "$NAME" "renamed-$agent"
+    check "$agent: renamed" "$RC" 0
+    NAME="renamed-$agent"
     # From now on it works, notes how it was started, and ends on Enter.
     cat > "$HOME/bin/$agent" <<EOF
 #!/bin/bash
 case "\$1" in agents) echo "[]"; exit ;; -p) exit 1 ;; esac
-case "\$*" in *unstarted-$agent*|*"--resume $(field "$NAME" id)"*) echo "\$*" >> "$STARTS" ;; esac
+case "\$*" in *unstarted-$agent*) printf %s "\${!#}" > "\$HOME/prompt-$agent" ;; esac
+case "\$*" in *unstarted-$agent*|*"--resume $ID"*) echo "\$*" >> "$STARTS" ;; esac
 printf '%s\n' "fake $agent" "? for shortcuts" "0%/200k"
 read -r _
 EOF
     tmux send-keys -t "=$NAME:" Enter
     until_true 20 test -s "$STARTS" || true
     check "$agent, first start fails: started again with its prompt" "$(count "unstarted-$agent" "$STARTS")" 1
+    check "$agent: the whole prompt arrived" \
+        "$([ "$(head -1 "$HOME/prompt-$agent")" = "unstarted-$agent $LONG" ] && echo yes || echo no)" yes
+    check "$agent, no transcript yet: the prompt file stays" "$(prompt_files)" "$((BEFORE + 1))"
+    case "$agent" in
+        claude) transcript "$NAME" ;;
+        pi) mkdir -p "$HOME/.orchestra/pi-sessions/$ID"; touch "$HOME/.orchestra/pi-sessions/$ID/t.jsonl" ;;
+        codex)
+            mkdir -p "$HOME/.codex/sessions/2026/12/25"
+            printf '{"type":"session_meta","payload":{"id":"t","cwd":"%s","timestamp":"%s","source":"cli"}}\n' \
+                "$(field "$NAME" worktree_path)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+                > "$HOME/.codex/sessions/2026/12/25/rollout-t.jsonl" ;;
+    esac
+    prompt_file_gone() { [ "$(prompt_files)" = "$BEFORE" ]; }
+    until_true 30 prompt_file_gone || true
+    check "$agent, with a transcript: the prompt file is deleted" "$(prompt_files)" "$BEFORE"
     if [ "$agent" = claude ]; then
-        transcript "$NAME"
         resumed() { tmux send-keys -t "=$NAME:" Enter; grep -qs -e --resume "$STARTS"; }
         until_true 30 resumed || true
         check "claude, with a transcript: resumed" "$(grep -qs -e --resume "$STARTS" && echo yes || echo no)" yes
@@ -341,6 +373,11 @@ EOF
 done
 mv "$HOME/bin/claude.good" "$HOME/bin/claude"
 rm "$HOME/bin/codex" "$HOME/bin/pi"
+# The footer that `orchestra spawn` adds takes this one over the limit.
+run_in "$REPO" spawn --from lead-default --title t --project web --model claude \
+    "$(head -c 131050 /dev/zero | tr '\0' x)"
+check "a prompt over 128 KB: exit 2" "$RC" 2
+check "a prompt over 128 KB: says why" "$(has "at most 128 KB" "$OUT")" yes
 # A tmux that cannot start a session.
 mkdir -p "$HOME/shim"
 cat > "$HOME/shim/tmux" <<EOF
@@ -352,13 +389,14 @@ chmod +x "$HOME/shim/tmux"
 rows() { sql "select (select count(*) from session_log), (select count(*) from task_sessions)"; }
 ROWS="$(rows)"
 prompts() { ls "$HOME/.orchestra/prompts" | wc -l; }
-PROMPTS="$(prompts)"
+PROMPTS="$(prompts)"; BEFORE="$(prompt_files)"
 RC=0; OUT="$(PATH="$HOME/shim:$PATH" "$BIN" task worker start --task "$MODEL_TASK" \
     --role implementer --parallel --brief "$STATE" 2>&1)" || RC=$?
 check "failed start: non-zero exit" "$([ "$RC" -ne 0 ] && echo yes || echo no)" yes
 check "failed start: says so" "$(has "spawn failed" "$OUT")" yes
 check "failed start: no rows left" "$(rows)" "$ROWS"
 check "failed start: no prompt file left" "$(prompts)" "$PROMPTS"
+check "failed start: no first prompt left" "$(prompt_files)" "$BEFORE"
 STATUS="$("$BIN" task status --task "$MODEL_TASK")"
 check "failed start: not in task status" "$(grep -qF deleted <<<"$STATUS" && echo "$STATUS" || echo no)" no
 [ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
