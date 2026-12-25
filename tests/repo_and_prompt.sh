@@ -2,7 +2,7 @@
 # tests/repo_and_prompt.sh — a task or worker starts in a git repo or is
 # refused, and a session stopped at a prompt shows as waiting for Rohan.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
-# on a private tmux socket and a temp HOME. Takes about half a minute.
+# on a private tmux socket and a temp HOME. Takes about two minutes.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -294,6 +294,19 @@ run_in "$HOME" task move testing --task "$MODEL_TASK"
 check "the card moves to testing" "$(sql "select phase from tasks where id = '$MODEL_TASK'")" testing
 check "a worker with an unfinished brief keeps running" "$(runs "$CHAT_WORKER")" yes
 check "a worker with a finished brief is stopped" "$(runs "$STATE_WORKER")" no
+# A stopped worker whose agent exits each time it is resumed.
+mv "$HOME/bin/claude" "$HOME/bin/claude.good"
+printf '#!/bin/bash\necho "claude: being updated" >&2\nexit 1\n' > "$HOME/bin/claude"
+chmod +x "$HOME/bin/claude"
+start_worker --brief "$STATE"
+mv "$HOME/bin/claude.good" "$HOME/bin/claude"
+NEW_WORKER="$(started_worker)"
+check "cannot be resumed: another agent starts" \
+    "$([ -n "$NEW_WORKER" ] && [ "$NEW_WORKER" != "$STATE_WORKER" ] && echo yes || echo "$OUT")" yes
+check "cannot be resumed: says what is lost" \
+    "$(has "a new agent without the conversation of $STATE_WORKER" "$OUT")" yes
+check "cannot be resumed: says why" "$(has "claude: being updated" "$OUT")" yes
+check "cannot be resumed: the old one is saved as stopped" "$(field "$STATE_WORKER" state)" Completed
 # A tmux that cannot start a session.
 mkdir -p "$HOME/shim"
 cat > "$HOME/shim/tmux" <<EOF

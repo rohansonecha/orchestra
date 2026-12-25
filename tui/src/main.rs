@@ -127,7 +127,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
             .exec(),
     };
     // exec only returns on failure.
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run claude: {err}"))
 }
 
 /// `orchestra pi-open <session-dir> [pi args...]` — what the pane runs to
@@ -150,7 +150,7 @@ fn pi_open_cli() -> anyhow::Result<()> {
         .args(extra)
         .exec();
     // exec only returns on failure.
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run pi: {err}"))
 }
 
 /// `orchestra codex-open <session> [codex args...]` — what the pane runs to
@@ -187,7 +187,7 @@ fn codex_open_cli() -> anyhow::Result<()> {
             Command::new("codex").args(extra).exec()
         }
     };
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run codex: {err}"))
 }
 
 /// Themes moved from skypilot/ to pi/themes/; repoint symlinks an older

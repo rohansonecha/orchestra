@@ -1892,17 +1892,42 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
     )
 }
 
-/// Append a stop to `<logs_dir>/suspend.log`; errors are ignored.
-pub fn append_stop_log(logs_dir: &std::path::Path, name: &str, stop: &Stop) {
+/// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored.
+fn append_log(logs_dir: &Path, file: &str, text: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(logs_dir);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(logs_dir.join("suspend.log"))
+        .open(logs_dir.join(file))
     {
-        let _ = writeln!(f, "{}", stop_log_line(name, stop));
+        let _ = writeln!(f, "{text}");
     }
+}
+
+/// Append a stop to `<logs_dir>/suspend.log`; errors are ignored.
+pub fn append_stop_log(logs_dir: &Path, name: &str, stop: &Stop) {
+    append_log(logs_dir, "suspend.log", &stop_log_line(name, stop));
+}
+
+/// Lines of a failed resume's screen kept in resume.log.
+const RESUME_LOG_LINES: usize = 40;
+
+/// Append a failed resume of session `name` to `<logs_dir>/resume.log`: the
+/// time, which try it was ("1/3"), and the end of the agent's `screen`
+/// (None: its tmux session was gone). Errors are ignored.
+pub fn append_resume_log(logs_dir: &Path, name: &str, attempt: &str, screen: Option<&str>) {
+    let mut text = format!(
+        "{}  session={name}  try={attempt}  agent exited",
+        local(unix_now()).format("%Y-%m-%d %H:%M:%S")
+    );
+    let screen = screen.unwrap_or("(no screen: the tmux session was gone)");
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    for l in &lines[lines.len().saturating_sub(RESUME_LOG_LINES)..] {
+        text.push_str("\n    ");
+        text.push_str(l.trim_end());
+    }
+    append_log(logs_dir, "resume.log", &text);
 }
 
 /// "1 idle minute" or "<n> idle minutes".
@@ -2377,6 +2402,22 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("session=a  reason=idle"));
         assert!(lines[1].contains("session=b  reason=/suspend"));
+    }
+
+    #[test]
+    fn append_resume_log_keeps_the_end_of_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen: String = (1..=50).map(|i| format!("line {i}\n\n")).collect();
+        append_resume_log(dir.path(), "a", "1/3", Some(&screen));
+        append_resume_log(dir.path(), "b", "2/3", None);
+        let text = std::fs::read_to_string(dir.path().join("resume.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1 + 40 + 2);
+        assert!(lines[0].ends_with("session=a  try=1/3  agent exited"));
+        assert_eq!(lines[1], "    line 11");
+        assert_eq!(lines[40], "    line 50");
+        assert!(lines[41].ends_with("session=b  try=2/3  agent exited"));
+        assert!(lines[42].contains("no screen"));
     }
 
     #[test]

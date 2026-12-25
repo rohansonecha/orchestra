@@ -661,13 +661,20 @@ pub enum Started {
     Sent(Session),
     /// The role's stopped agent was resumed and sent the brief.
     Resumed(Session),
+    /// The role's stopped agent could not be resumed (`why`), so a new
+    /// session, without its conversation, was started with the brief.
+    Replaced {
+        new: Session,
+        old: String,
+        why: String,
+    },
 }
 
 impl Started {
     /// The worker's session.
     pub fn session(&self) -> &Session {
         match self {
-            Self::New(s) | Self::Sent(s) | Self::Resumed(s) => s,
+            Self::New(s) | Self::Sent(s) | Self::Resumed(s) | Self::Replaced { new: s, .. } => s,
         }
     }
 }
@@ -747,7 +754,8 @@ pub struct WorkerStart<'a> {
 
 /// Give a worker the brief. Unless `parallel`, the agent `worker_for` picks
 /// is sent it, resumed first when stopped; otherwise (or when resuming
-/// fails) a new session starts in the orchestrator's worktree.
+/// fails: `Started::Replaced`) a new session starts in the orchestrator's
+/// worktree.
 pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Started, String> {
     let role = w.role;
     if role == Role::Orchestrator {
@@ -786,7 +794,15 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                     commands::resume_and_send(&mut s, &message, &state)?;
                     return Ok(Started::Resumed(s));
                 }
-                Err(e) => print!("could not resume {} ({e}); ", s.name),
+                Err(why) => {
+                    let new = new_worker(db, task_id, w, &brief, &orch)
+                        .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
+                    return Ok(Started::Replaced {
+                        new,
+                        old: s.name,
+                        why,
+                    });
+                }
             }
         }
     }
@@ -1630,7 +1646,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
             match &started {
-                Started::New(_) => {
+                Started::New(_) | Started::Replaced { .. } => {
                     let target = Target {
                         backend: s.backend,
                         model: s.model.clone(),
@@ -1642,6 +1658,11 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         s.name,
                         brief.display()
                     );
+                    if let Started::Replaced { old, why, .. } = &started {
+                        println!(
+                            "It is a new agent without the conversation of {old}, which could not be resumed: {why}. Put what it needs from {old} in the brief."
+                        );
+                    }
                 }
                 Started::Sent(_) => println!("Sent the brief to {} {}.", role.as_str(), s.name),
                 Started::Resumed(_) => println!(
