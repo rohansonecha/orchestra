@@ -691,7 +691,7 @@ fn deliver(mut s: Session, pending: Vec<Pending>) {
             let state = AtomicU8::new(commands::SEND_PENDING);
             commands::resume_and_send(&mut s, &message, &state)
         } else {
-            commands::send_to_session(&s.name, &message)
+            commands::send_or_resume(&mut s, &message)
         };
         match sent {
             Ok(()) => {}

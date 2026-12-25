@@ -522,7 +522,11 @@ fn main() -> anyhow::Result<()> {
                     std::process::exit(2);
                 }
                 let message = spawn::cli_message(spawn::current_session().as_ref(), &a[1]);
-                if let Err(e) = commands::send_to_session(&a[0], &message) {
+                let sent = match spawn::find_session(&a[0]) {
+                    Some(mut s) if s.remote => commands::send_or_resume(&mut s, &message),
+                    _ => commands::send_to_session(&a[0], &message),
+                };
+                if let Err(e) = sent {
                     eprintln!("{e}");
                     std::process::exit(1);
                 }

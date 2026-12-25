@@ -882,7 +882,7 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
             let message =
                 Message::pasted(&worker_message(role, &brief, s.owned_worktree().is_some()));
             if commands::agent_alive(&s.name) {
-                commands::send_to_session(&s.name, &message)?;
+                commands::send_or_resume(&mut s, &message)?;
                 return Ok(Started::Sent(s));
             }
             match commands::resume_ready(&mut s) {

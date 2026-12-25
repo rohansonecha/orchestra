@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch tries branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -588,6 +588,26 @@ test_fetch() {
     check "no pane is left" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
     check "the session is as it was" "$(field state)" "$state"
     check "the agent got no message" "$(grep -c '"type": "user"' "$LOG")" 3
+    echo "--- a message during the fetch ---"
+    TITLE=Late start "begin"
+    answers "[1] you said: begin" 40 || true
+    local late="$S" old; old="$(sql "select box_id from remote_boxes where session_id='$ID'")"
+    last_words 3
+    send "work 4"
+    tmux kill-session -t "=$S"
+    sleep 6
+    "$BIN" remote end "$S" > "$HOME/ended" 2>&1 & local ending=$!
+    ok "the fetch has a pane" until_true 10 tmux has-session -t "=$S"
+    ok "a message is taken" send "still there?"
+    cat "$HOME/sent"
+    wait "$ending" || true
+    ok "and answered" answers "you said: still there?" 40
+    check "once" "$(grep -c "you said: still there?" "$LOG")" 1
+    check "it is in the transcript once" "$(grep '"type": "user"' "$LOG" | grep -c "still there?")" 1
+    check "the old box has ended" "$(box "$old")" terminated
+    check "it has a new one" "$(sql "select count(*) from remote_boxes where session_id='$ID' and ended_at=0 and box_id<>'$old'")" 1
+    check "with its documents and reply" "$(words_here)" "done new 1"
+    "$BIN" remote end "$late" > /dev/null 2>&1 || true
     echo "--- the same without the worktree ---"
     TITLE=Gone start "begin"
     answers "[1] you said: begin" 40 || true
@@ -599,7 +619,11 @@ test_fetch() {
     "$BIN" remote end "$S" > "$HOME/ended" 2>&1 || true
     check "documents and reply are here" "$(words_here)" "done new 1"
     ok "no worktree was made" test ! -e "$WT"
-    echo "--- when they cannot be fetched ---"
+}
+
+test_tries() {
+    echo "--- the last files cannot be fetched ---"
+    export ORCHESTRA_TEST_SLEEP_SECS=10 # as in test_busy
     TITLE=Held start "begin"
     answers "[1] you said: begin" 40 || true
     last_words 1

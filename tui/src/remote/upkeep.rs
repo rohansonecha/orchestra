@@ -43,8 +43,14 @@ pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
         return Ok(ended_before(&sess.id));
     };
     let missing = files_missing(&row)?;
+    // Until the box has ended: a message that waits then gets a new one.
+    let mut _quiet = None;
     let fetched = match missing.then(|| fetch_files(db, sess)) {
-        None | Some(Ok(())) => true,
+        None => true,
+        Some(Ok(lock)) => {
+            _quiet = Some(lock);
+            true
+        }
         Some(Err(e)) => {
             super::log(&format!("{}: files not fetched: {e}", sess.name));
             fetch_failed(db, &row, &e)?;
@@ -99,10 +105,11 @@ fn fetch_failed(db: &Db, row: &RemoteBox, why: &str) -> Result<(), String> {
 }
 
 /// Only a link brings the transcript and the documents of a box: start one for
-/// that long, and put the box to sleep through it.
-fn fetch_files(db: &Db, sess: &Session) -> Result<(), String> {
+/// that long, and put the box to sleep through it. Returns the lock that keeps
+/// messages away.
+fn fetch_files(db: &Db, sess: &Session) -> Result<crate::lead::LockFile, String> {
     // Nobody types into the pane meanwhile: it ends at once.
-    let _quiet =
+    let quiet =
         crate::commands::try_stop_lock(&sess.name).ok_or("a message is on its way to it")?;
     session::attach(sess).map_err(|e| e.to_string())?;
     let fetched = sleep_through_link(sess);
@@ -113,7 +120,7 @@ fn fetch_files(db: &Db, sess: &Session) -> Result<(), String> {
     if row.is_none_or(|r| r.files_at == 0) {
         return Err("not all of them came".into());
     }
-    Ok(())
+    Ok(quiet)
 }
 
 fn sleep_through_link(sess: &Session) -> Result<(), String> {
