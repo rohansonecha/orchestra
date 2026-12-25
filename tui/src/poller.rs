@@ -118,6 +118,11 @@ pub struct RefreshScan {
     pub models_mtime: Option<SystemTime>,
     /// The installed binary is newer than the one running.
     pub new_build: bool,
+    /// Of the sessions asked about, the names of those deleted: no
+    /// state.json, and not renamed.
+    pub gone: HashSet<String>,
+    /// config.json; None when it is missing or not valid.
+    pub config: Option<crate::config::Config>,
 }
 
 /// The binary the board was started from, to notice that `orchestra
@@ -214,10 +219,32 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
 
+/// The names in `names` whose state.json is gone from `dir`. A file that
+/// cannot be read is not gone, nor is anything while `dir` cannot be.
+fn missing(dir: &std::path::Path, names: &[String]) -> HashSet<String> {
+    if std::fs::read_dir(dir).is_err() {
+        return HashSet::new();
+    }
+    names
+        .iter()
+        .filter(|n| {
+            let file = dir.join(n).join("state.json");
+            std::fs::metadata(file).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Sessions, tasks, projects and phases as stored now.
 pub fn refresh(db: &Db, names: &[String], build: Option<&RunningBuild>) -> RefreshScan {
     let live = session::tmux_sessions();
-    let disk = session::load_sessions_with(&live);
+    let mut disk = session::load_sessions_with(&live);
+    let gone = missing(&crate::paths::sessions_dir(), names);
+    if !gone.is_empty() {
+        // Deleted, or renamed while `disk` was read: read it again, so a
+        // renamed session is found under its new name.
+        disk = session::load_sessions_with(&live);
+    }
     let mut all: HashSet<&str> = names.iter().map(String::as_str).collect();
     all.extend(disk.iter().map(|s| s.name.as_str()));
     let now = session::unix_now();
@@ -247,6 +274,8 @@ pub fn refresh(db: &Db, names: &[String], build: Option<&RunningBuild>) -> Refre
         board: db.read_board().ok(),
         models_mtime: mtime(&crate::config::pi_agent_dir().join("models.json")),
         new_build: build.is_some_and(RunningBuild::replaced),
+        gone,
+        config: crate::config::Config::read(&crate::paths::config_file()),
     }
 }
 
@@ -565,6 +594,22 @@ pub(crate) mod tests {
         assert_eq!(w.docs.len(), 1, "only the changed document is sent");
         assert_eq!(w.docs[0].0, plan);
         assert_eq!(w.docs[0].2.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn only_a_missing_state_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["kept", "broken", "empty"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let kept = Session::new("kept".into(), "p".into(), "/tmp".into(), Backend::Pi);
+        let json = serde_json::to_string(&kept).unwrap();
+        std::fs::write(dir.path().join("kept/state.json"), json).unwrap();
+        std::fs::write(dir.path().join("broken/state.json"), "{").unwrap();
+        let names = ["kept", "broken", "empty", "never"].map(String::from);
+        let want: HashSet<String> = ["empty", "never"].map(String::from).into();
+        assert_eq!(missing(dir.path(), &names), want);
+        assert!(missing(&dir.path().join("absent"), &names).is_empty());
     }
 
     #[test]

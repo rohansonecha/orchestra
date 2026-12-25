@@ -110,7 +110,7 @@ pub(crate) fn lock(name: &str) -> Result<LockFile, String> {
 }
 
 /// `lock` without waiting: None when someone holds it.
-fn try_lock(name: &str) -> Result<Option<LockFile>, String> {
+pub(crate) fn try_lock(name: &str) -> Result<Option<LockFile>, String> {
     let f = open_lock(&locks_dir(), name)?;
     match f.0.try_lock() {
         Ok(()) => Ok(Some(f)),
