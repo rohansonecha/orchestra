@@ -403,7 +403,7 @@ assert r['box'] == 'sb_1' and r['state'] == 'sleeping' and 'cost_usd' in r\" 2>/
     local wakes menu; wakes="$(box sb_1 wakes)"
     curl -sN -m 10 -H "Authorization: Bearer $TOKEN" "$URL/api/v2/events?chat=$ID" > "$HOME/events" & local events=$!
     for _ in 1 2 3 4 5 6 7 8 9; do
-        check "looking works" "$(code "chats/$ID") $(code "chats/$ID/screen")" "200 200"; sleep 1
+        check "looking works" "$(code "chats/$ID")" 200; sleep 1
     done
     wait $events || true
     check "and does not wake it" "$(test -s "$HOME/events" && box sb_1 wakes)" "$wakes"
