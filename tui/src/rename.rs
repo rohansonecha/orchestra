@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::paths;
+use crate::session::{Backend, Session};
 
 /// Filesystem locations a rename touches. Injected so tests can point at a temp dir.
 pub struct Paths {
@@ -36,7 +37,7 @@ pub fn paths_for_session(name: &str) -> Paths {
     let state = paths::sessions_dir().join(name).join("state.json");
     let sess = std::fs::read_to_string(state)
         .ok()
-        .and_then(|s| serde_json::from_str::<crate::session::Session>(&s).ok());
+        .and_then(|s| serde_json::from_str::<Session>(&s).ok());
     if let Some((repo, wt, _)) = sess.as_ref().and_then(|s| s.owned_worktree()) {
         p.repo = repo.to_string_lossy().to_string();
         p.worktrees = wt
@@ -130,9 +131,17 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
     let old_wt = format!("{}/{old}", p.worktrees);
     let new_wt = format!("{}/{new}", p.worktrees);
     let mut moved_wt = false;
+    let mut codex_thread = None;
     if p.repo.is_empty() {
         logs.push("worktree: not owned by orchestra (left in place)".to_string());
     } else if Path::new(&old_wt).exists() {
+        // Codex threads are found by folder: record this one before the folder moves.
+        codex_thread = std::fs::read_to_string(Path::new(&p.sessions).join(old).join("state.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Session>(&s).ok())
+            .filter(|s| s.backend == Backend::Codex && s.external_id.is_none())
+            .and_then(|s| crate::switch::discover_codex_thread(&s.worktree_path, s.created_at))
+            .map(|(id, _)| id);
         let moved = Command::new("git")
             .args(["worktree", "move", &old_wt, &new_wt])
             .current_dir(&p.repo)
@@ -174,6 +183,9 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
                     obj.insert("name".to_string(), serde_json::json!(new));
                     if moved_wt {
                         obj.insert("worktree_path".to_string(), serde_json::json!(new_wt));
+                        if let Some(id) = &codex_thread {
+                            obj.insert("external_id".to_string(), serde_json::json!(id));
+                        }
                         if obj.get("branch").is_some_and(|b| !b.is_null()) {
                             obj.insert(
                                 "branch".to_string(),
