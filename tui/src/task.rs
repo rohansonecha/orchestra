@@ -369,9 +369,7 @@ pub fn move_task_said(
         // orchestrator the cleanup stopped so the notice reaches it.
         let _ = db.clear_cleanup(task_id);
         if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
-            if !Path::new(&o.worktree_path).is_dir() {
-                note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());
-            } else if let Err(e) = session::resume(o) {
+            if let Err(e) = session::resume(o) {
                 note = Some(format!("the orchestrator is stopped ({e})"));
             }
         }
@@ -810,8 +808,8 @@ fn worker_dir(orch: &Session, no_repo: bool) -> Result<String, String> {
     let dir = Path::new(&orch.worktree_path);
     if !dir.is_dir() {
         return Err(format!(
-            "the orchestrator's directory {} is gone; start the task again with \
-             orchestra spawn --repo <dir>",
+            "the orchestrator's directory {} is gone; send the orchestrator a message, \
+             which makes it again, then start the worker",
             orch.worktree_path
         ));
     }

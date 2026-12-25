@@ -28,7 +28,7 @@ pub fn log_path() -> PathBuf {
 
 /// Append one line, prefixed with the local time, to cleanup.log. Errors
 /// are ignored; nothing is written from tests.
-fn log(line: &str) {
+pub(crate) fn log(line: &str) {
     use std::io::Write;
     if cfg!(test) {
         return;
@@ -308,7 +308,14 @@ impl TidyTask {
 
     /// Whom its cleanup waits for and why, for the log; empty: nobody.
     fn held(&self) -> String {
-        let held = |m: &DoneMember| m.holds().map(|why| format!("{} ({why})", m.name));
+        // It was cleaned before, so these were started since; the idle stop
+        // ends them.
+        let again = self.cleanup.as_ref().map(|_| "taken up again");
+        let held = |m: &DoneMember| {
+            again
+                .or_else(|| m.holds())
+                .map(|why| format!("{} ({why})", m.name))
+        };
         self.running
             .iter()
             .filter_map(held)
@@ -545,12 +552,14 @@ fn may_clean_with(
     ) else {
         return false;
     };
+    // Cleaned before: what runs now was started since (`TidyTask::held`).
+    let again = db.cleanup_row(task_id).is_some();
     phases.is_last(&task.phase)
         && members
             .iter()
             .filter_map(|m| Some((m, find(&m.session_id)?)))
             .filter(|(_, s)| live.contains_key(&s.name))
-            .all(|(m, s)| DoneMember::new(m, &s, look(&s)).busy().is_none())
+            .all(|(m, s)| !again && DoneMember::new(m, &s, look(&s)).busy().is_none())
 }
 
 /// What `plan_tidy` decides on: the open tasks with their running workers,
@@ -830,12 +839,14 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             })
         };
         match removed {
-            // The session switched branches: drop the recorded one too
-            // when it holds nothing unmerged.
-            Ok(()) if work != branch && worktree::is_merged(&repo_root, &branch, &base) => {
-                let _ = worktree::delete_branch(&repo_root, &branch);
+            Ok(()) => {
+                session::update(&mut sess, |s| s.left_branch = Some(work.clone()));
+                // The session switched branches: drop the recorded one too
+                // when it holds nothing unmerged.
+                if work != branch && worktree::is_merged(&repo_root, &branch, &base) {
+                    let _ = worktree::delete_branch(&repo_root, &branch);
+                }
             }
-            Ok(()) => {}
             Err(e) => {
                 r.kept.push(format!("{} ({work}): {e}", wt.display()));
                 worktree::remove_cargo_targets(&wt);
@@ -1375,6 +1386,28 @@ mod tests {
     }
 
     #[test]
+    fn a_task_taken_up_again_is_cleaned_once_nothing_runs() {
+        let with = |running| TidyTask {
+            cleanup: Some(CleanupRow {
+                checked_at: NOW - 3700,
+                kept: "/wt: made again for a chat".into(),
+            }),
+            running,
+            ..done_task("t", 7200)
+        };
+        let orch = running("orch", Role::Orchestrator, idle());
+        assert_eq!(plan_tidy(&[with(vec![orch])], NOW), TidyPlan::default());
+        // Nor is a worker stopped after the limit.
+        let worker = DoneMember {
+            waited: BUSY_WORKER_SECS,
+            ..running("impl", Role::Implementer, pane(PaneState::Working))
+        };
+        assert_eq!(plan_tidy(&[with(vec![worker])], NOW), TidyPlan::default());
+        let plan = plan_tidy(&[with(Vec::new())], NOW);
+        assert_eq!(plan.clean.as_deref(), Some("t"));
+    }
+
+    #[test]
     fn cleanup_done_records_once() {
         let mut db = Db::open_in_memory().unwrap();
         let t = db
@@ -1506,6 +1539,11 @@ mod tests {
             find,
             |_| (idle(), false)
         ));
+        db.record_cleanup(&t.id, "/wt: made again for a chat")
+            .unwrap();
+        assert!(!may(&db, "tmux-orch", PaneState::Idle), "taken up again");
+        assert!(may(&db, "tmux-other", PaneState::Idle), "nothing runs");
+        db.clear_cleanup(&t.id).unwrap();
         db.move_phase(&t.id, "done", "review", None).unwrap();
         assert!(!may(&db, "tmux-orch", PaneState::Idle), "moved back");
     }

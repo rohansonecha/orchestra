@@ -874,7 +874,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                 .and_then(|a| a.error.as_deref())
                 .map(|e| format!("Failing: {e} · a reply tries again, /switch changes the model"))
         } else {
-            None
+            s.folder_note.clone()
         };
         // Agents: orchestrator first, then workers in phase order,
         // numbered from the second agent of a role.

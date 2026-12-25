@@ -133,6 +133,14 @@ pub struct Session {
     /// Set when orchestra stopped the agent; cleared on resume.
     #[serde(default)]
     pub stopped: Option<Stop>,
+    /// The branch its worktree was on when the cleanup of its Done task
+    /// removed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_branch: Option<String>,
+    /// What was done to its missing folder at the last start, for the chat;
+    /// cleared when it is stopped (folder.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_note: Option<String>,
 }
 
 /// One stretch of a conversation in one agent's own transcript.
@@ -171,6 +179,8 @@ impl Session {
             segments: Vec::new(),
             title: None,
             stopped: None,
+            left_branch: None,
+            folder_note: None,
         }
     }
 
@@ -2386,24 +2396,25 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     update(sess, |s| {
         s.state = SessionState::Completed;
         s.stopped = Some(stop);
+        s.folder_note = None;
     });
     true
 }
 
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
-/// same name, and save it. A session renamed or switched since `sess` was
-/// read is started as it is saved; one deleted since is not started.
+/// same name, and save it. A missing directory is made again (folder.rs),
+/// which runs git: not on the UI thread then. A session renamed or switched
+/// since `sess` was read is started as it is saved; one deleted since is not
+/// started.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
+    // Typing a reply starts the agent, and Enter must not start it a second
+    // time.
+    let _one = crate::lead::lock(&format!("resume-{}", sess.id))?;
     let saved = saved_in(&paths::sessions_dir(), sess).ok_or_else(|| deleted_error(sess))?;
     take_saved(sess, saved);
-    if !Path::new(&sess.worktree_path).is_dir() {
-        return Err(format!(
-            "{} can't resume: its directory {} is gone",
-            sess.display_title(),
-            sess.worktree_path
-        ));
-    }
+    crate::folder::ensure(sess)
+        .map_err(|e| format!("{} can't resume: {e}", sess.display_title()))?;
     // Claude Code may have moved the session to a new id (a branch, e.g.
     // after an account change): resume that one, not the old copy.
     follow_claude_rotation(sess);

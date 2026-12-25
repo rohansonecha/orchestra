@@ -891,6 +891,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "model": s.tag(),
         "status": status,
         "error": (status == "failing").then(|| switch::turn_error(s, &procs)).flatten(),
+        "folder_note": s.folder_note,
         "lead": db.lead_of_session(&s.id),
         "task_id": t.map(|r| r.id.as_str()),
         "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),

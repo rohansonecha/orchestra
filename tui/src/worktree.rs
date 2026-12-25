@@ -133,6 +133,20 @@ pub fn create_worktree(repo: &Repo, name: &str) -> Result<Worktree, String> {
     create_worktree_from(repo, name, None)
 }
 
+/// A committed symlink at .orchestra or .orchestra/worktrees could point
+/// worktree creation outside the repo. Refuse, like Claude Code does.
+fn refuse_symlinks(root: &Path) -> Result<(), String> {
+    let dot = root.join(".orchestra");
+    for p in [&dot, &dot.join("worktrees")] {
+        if p.symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return Err(format!("{} is a symlink; remove it and retry", p.display()));
+        }
+    }
+    Ok(())
+}
+
 /// Create `<repo>/.orchestra/worktrees/<name>` on branch `worktree-<name>`,
 /// branched from the commit or ref `base` (no fetch; a fork starts from the
 /// code the conversation was about), else from the repo's default base
@@ -144,18 +158,8 @@ pub fn create_worktree_from(
 ) -> Result<Worktree, String> {
     let mut warnings = Vec::new();
     let branch = branch_name(name);
-    let dot = repo.root.join(".orchestra");
     let parent = repo.worktrees_dir();
-
-    // A committed symlink at .orchestra or .orchestra/worktrees could point
-    // worktree creation outside the repo. Refuse, like Claude Code does.
-    for p in [&dot, &parent] {
-        if p.symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-        {
-            return Err(format!("{} is a symlink; remove it and retry", p.display()));
-        }
-    }
+    refuse_symlinks(&repo.root)?;
     std::fs::create_dir_all(&parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     ensure_excluded(&repo.root);
 
@@ -218,6 +222,91 @@ pub fn give_worktree(
     sess.base_ref = Some(base.unwrap_or(&repo.base_ref).to_string());
     sess.branch = Some(wt.branch);
     Ok(wt.warnings)
+}
+
+/// How `make_again` made a worktree.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Made {
+    /// On this branch, which was kept.
+    On(String),
+    /// At this kept branch, but detached: it is checked out elsewhere.
+    Detached(String),
+    /// On `branch`, new, from `base`: no branch was left.
+    New { branch: String, base: String },
+}
+
+/// Make the removed worktree `path` of `root` again: on the first of
+/// `branches` that still exists, else on a new `branch` from `base`. Also
+/// returns warnings. Runs git, without the network: not on the UI thread.
+pub fn make_again(
+    root: &Path,
+    path: &Path,
+    branches: &[String],
+    branch: &str,
+    base: &str,
+) -> Result<(Made, Vec<String>), String> {
+    if path.exists() {
+        return Err(format!("{} exists", path.display()));
+    }
+    refuse_symlinks(root)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    ensure_excluded(root);
+    let path_s = path.to_string_lossy();
+    // Git still lists a folder that was deleted by hand, and then refuses to
+    // add it.
+    let _ = run(root, &["worktree", "remove", "--force", &path_s]);
+    let kept = branches
+        .iter()
+        .find(|b| matches!(branch_tip(root, b), Ok(Some(_))));
+    let made = if let Some(b) = kept {
+        let line = format!("branch refs/heads/{b}");
+        let elsewhere = run(root, &["worktree", "list", "--porcelain"])?
+            .lines()
+            .any(|l| l == line);
+        let added = if elsewhere {
+            let at = format!("refs/heads/{b}");
+            run(
+                root,
+                &["worktree", "add", "--quiet", "--detach", &path_s, &at],
+            )
+        } else {
+            run(root, &["worktree", "add", "--quiet", &path_s, b])
+        };
+        if let Err(e) = added {
+            let _ = remove_worktree_keep_branch(root, path);
+            return Err(e);
+        }
+        if elsewhere {
+            Made::Detached(b.clone())
+        } else {
+            Made::On(b.clone())
+        }
+    } else {
+        let commit = format!("{base}^{{commit}}");
+        let found = git(root, &["rev-parse", "--verify", "--quiet", &commit]);
+        let base = found.map_or("HEAD", |_| base);
+        let args = [
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-track",
+            "-b",
+            branch,
+            &path_s,
+            base,
+        ];
+        if let Err(e) = run(root, &args) {
+            let _ = remove_worktree(root, path, branch);
+            return Err(e);
+        }
+        Made::New {
+            branch: branch.to_string(),
+            base: base.to_string(),
+        }
+    };
+    Ok((made, copy_worktree_includes(root, path)))
 }
 
 /// Add `/.orchestra/` to the repo's info/exclude once.
@@ -793,6 +882,87 @@ mod tests {
         std::fs::write(dir.join(file), file).unwrap();
         crate::repo::tests::sh(dir, &["add", "."]);
         crate::repo::tests::sh(dir, &["commit", "-q", "-m", file]);
+    }
+
+    /// A worktree `w` with one commit, and `make_again` for it.
+    fn committed(clone: &Path) -> (Repo, Worktree, String) {
+        let repo = detect(clone).unwrap();
+        let wt = create_worktree(&repo, "w").unwrap();
+        commit(&wt.path, "one");
+        let tip = git(&wt.path, &["rev-parse", "HEAD"]).unwrap();
+        (repo, wt, tip)
+    }
+
+    fn again(repo: &Repo, wt: &Worktree) -> Result<(Made, Vec<String>), String> {
+        let branches = ["no-such-branch".to_string(), wt.branch.clone()];
+        make_again(&repo.root, &wt.path, &branches, &wt.branch, "origin/trunk")
+    }
+
+    #[test]
+    fn makes_a_worktree_again_on_its_kept_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, _) = committed(&clone_fixture(tmp.path()));
+        remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
+        assert!(!wt.path.exists());
+        let made = again(&repo, &wt).unwrap();
+        assert_eq!(made, (Made::On(wt.branch.clone()), Vec::new()));
+        assert!(wt.path.join("one").exists());
+        assert_eq!(current_branch(&wt.path), Some(wt.branch));
+    }
+
+    #[test]
+    fn makes_a_worktree_again_from_the_base_when_its_branch_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, _) = committed(&clone_fixture(tmp.path()));
+        for (base, want) in [("origin/trunk", "origin/trunk"), ("no-such-ref", "HEAD")] {
+            remove_worktree(&repo.root, &wt.path, &wt.branch).unwrap();
+            let branches = std::slice::from_ref(&wt.branch);
+            let (made, _) = make_again(&repo.root, &wt.path, branches, &wt.branch, base).unwrap();
+            let new = Made::New {
+                branch: wt.branch.clone(),
+                base: want.into(),
+            };
+            assert_eq!(made, new);
+            assert!(wt.path.join("README").exists());
+            assert!(!wt.path.join("one").exists());
+            assert_eq!(current_branch(&wt.path).as_ref(), Some(&wt.branch));
+        }
+    }
+
+    #[test]
+    fn a_kept_branch_that_is_checked_out_elsewhere_is_not_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let (repo, wt, tip) = committed(&clone);
+        remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
+        crate::repo::tests::sh(&clone, &["checkout", "-q", &wt.branch]);
+        let (made, _) = again(&repo, &wt).unwrap();
+        assert_eq!(made, Made::Detached(wt.branch.clone()));
+        assert_eq!(git(&wt.path, &["rev-parse", "HEAD"]), Some(tip));
+        assert_eq!(current_branch(&wt.path), None);
+        assert_eq!(current_branch(&clone), Some(wt.branch));
+    }
+
+    #[test]
+    fn a_worktree_deleted_by_hand_is_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, _) = committed(&clone_fixture(tmp.path()));
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        assert_eq!(again(&repo, &wt).unwrap().0, Made::On(wt.branch.clone()));
+        assert!(wt.path.join("one").exists());
+    }
+
+    #[test]
+    fn a_failed_try_keeps_the_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (repo, wt, tip) = committed(&clone_fixture(tmp.path()));
+        remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
+        std::fs::create_dir_all(&wt.path).unwrap();
+        std::fs::write(wt.path.join("mine"), "x").unwrap();
+        let e = again(&repo, &wt).unwrap_err();
+        assert_eq!(e, format!("{} exists", wt.path.display()));
+        assert!(wt.path.join("mine").exists());
+        assert_eq!(branch_tip(&repo.root, &wt.branch), Ok(Some(tip)));
     }
 
     #[test]

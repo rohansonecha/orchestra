@@ -508,6 +508,13 @@ pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
     if !session::save_agent(sess) {
         return Err(RestartError::Deleted);
     }
+    if let Err(e) = crate::folder::ensure(sess) {
+        sess.state = session::SessionState::Completed;
+        if !session::save_agent(sess) {
+            return Err(RestartError::Deleted);
+        }
+        return Err(RestartError::NotStarted(e));
+    }
     session::kill_tmux(&sess.name);
     let _ = std::fs::remove_file(session::ready_marker(&sess.name));
     let started = session::spawn(sess);
