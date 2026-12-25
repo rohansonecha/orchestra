@@ -614,6 +614,10 @@ impl Db {
         conn.busy_timeout(Duration::from_secs(5))?;
         let mut db = Self { conn };
         db.init(Some(path))?;
+        // A commit then does not wait for the disk while it holds the write
+        // lock. A power loss can undo the last commits, a crash of orchestra
+        // cannot.
+        db.conn.execute_batch("PRAGMA synchronous = NORMAL")?;
         Ok(db)
     }
 
@@ -860,8 +864,22 @@ impl Db {
     }
 
     /// Add a message. False when its id is known already, waiting or
-    /// delivered (nothing changed).
+    /// delivered (nothing changed). An accepted message is on the disk before
+    /// the sender is told so, in one commit.
     pub fn outbox_add(&self, r: &OutRow) -> rusqlite::Result<bool> {
+        self.conn.execute_batch("PRAGMA synchronous = FULL")?;
+        let added = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .and_then(|tx| {
+                let added = self.outbox_insert(r)?;
+                tx.commit()?;
+                Ok(added)
+            });
+        let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
+        added
+    }
+
+    /// `outbox_add` inside its transaction.
+    fn outbox_insert(&self, r: &OutRow) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO outbox ({OUTBOX_COLUMNS})
@@ -2543,6 +2561,33 @@ mod tests {
         db.use_rohan_message(id, "merge").unwrap();
         assert_eq!(texts("plan"), ["older"]);
         assert_eq!(texts("merge"), ["older"]);
+    }
+
+    #[test]
+    fn an_accepted_message_is_one_synced_commit() {
+        use crate::outbox::{REPLY, SENDING};
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Db::open(&dir.path().join("t.db")).unwrap();
+        let synchronous = |db: &Db| -> i64 {
+            db.conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(synchronous(&db), 1, "after open");
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let row = OutRow::new("m1".into(), "o1", REPLY, "go ahead", SENDING);
+        assert!(db.outbox_add(&row).unwrap());
+        assert_eq!(synchronous(&db), 1, "after a message");
+        assert_eq!(db.outbox_rows(), [row]);
+        assert_eq!(db.rohan_messages(&t.id, "plan").len(), 1);
+
+        db.conn.execute_batch("DROP TABLE outbox").unwrap();
+        let row = OutRow::new("m2".into(), "o1", REPLY, "again", SENDING);
+        assert!(db.outbox_add(&row).is_err());
+        assert_eq!(synchronous(&db), 1, "after a failed one");
+        assert!(db.conn.is_autocommit(), "the transaction ended");
     }
 
     #[test]

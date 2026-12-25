@@ -1,7 +1,7 @@
 // proc.rs — run a program with a time limit. Code on the UI thread must use
 // it for every program that can hang (an agent's CLI, `gh`, `git fetch`).
 
-use std::io::{Error, ErrorKind, Read};
+use std::io::{Error, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -15,13 +15,37 @@ const PIPE_WAIT: Duration = Duration::from_millis(200);
 /// group, so a timeout (`ErrorKind::TimedOut`) kills it and anything it
 /// started. What a program that exits in time leaves running is not killed.
 pub fn output_within(cmd: &mut Command, limit: Duration) -> std::io::Result<Output> {
+    run_within(cmd, None, limit)
+}
+
+/// `output_within` for a program that reads `input` on its stdin.
+pub fn output_within_input(
+    cmd: &mut Command,
+    input: &[u8],
+    limit: Duration,
+) -> std::io::Result<Output> {
+    run_within(cmd, Some(input), limit)
+}
+
+fn run_within(cmd: &mut Command, input: Option<&[u8]>, limit: Duration) -> std::io::Result<Output> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
     let pid = child.id();
+    if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+        let input = input.to_vec();
+        // On a thread: a program that does not read must not outlast `limit`.
+        // A write error is ignored: the exit status tells.
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
     // Both pipes are drained while waiting, so long output never blocks.
     let (chunk_tx, chunks) = mpsc::channel();
     let pipes: [Option<Box<dyn Read + Send>>; 2] = [
@@ -135,6 +159,26 @@ mod tests {
         cmd.args(["-c", "head -c 3000000 /dev/zero"]);
         let out = output_within(&mut cmd, Duration::from_secs(20)).unwrap();
         assert_eq!(out.stdout.len(), 3_000_000);
+    }
+
+    #[test]
+    fn input_is_written_in_full() {
+        let input: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        let mut cmd = Command::new("cat");
+        let out = output_within_input(&mut cmd, &input, Duration::from_secs(20)).unwrap();
+        assert!(out.status.success());
+        assert!(out.stdout == input, "{} bytes came back", out.stdout.len());
+    }
+
+    #[test]
+    fn a_program_that_does_not_read_its_input_times_out() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30");
+        let start = Instant::now();
+        let input = vec![b'x'; 200_000];
+        let e = output_within_input(&mut cmd, &input, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
