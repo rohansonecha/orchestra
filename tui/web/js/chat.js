@@ -270,7 +270,6 @@ function PromptBar({ id, prompt }) {
     <div class="ask-foot">${terminal}</div></div>`;
 }
 
-const asked = task => task.asks && task.asks.length > 0;
 
 /** Why the last switch of the model failed, until it is closed. */
 const closed = new Map();
@@ -284,15 +283,16 @@ function SwitchError({ chat }) {
 function Bars({ data, state, onReply, docOpen }) {
   const { chat, task, prompt } = data;
   const own = task && chat.role === 'orchestrator' && !isDone(state, task);
-  const worker = own && task.chats.slice(1).map(id => chatById(state, id)).find(c => c && c.status === 'waiting');
+  // Its own question is the bar with the buttons.
+  const workers = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(c => c && c.status === 'waiting') : [];
+  const says = w => (task.asks || []).find(a => a.startsWith(`${w.role} asks`)) || `${w.role} asks a question`;
   return html`
     <${SwitchError} chat=${chat} />
     ${chat.remote && BOX_NOTE[chat.remote.state] && html`<div class="bar slim"><${Icon} name="cloud" /><div class="bar-text">${BOX_NOTE[chat.remote.state]}</div>
       ${/lost|ended/.test(chat.remote.state) && html`<${Button} size="small" onClick=${() => resumeChat(chat)}>Start<//>`}</div>`}
     ${own && task.stuck && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Stuck: ${task.stuck}</div></div>`}
-    ${own && asked(task) && html`<div class="bar slim blue"><${Icon} name="question" /><div class="bar-text">${task.asks.map(a => html`<div key=${a}>${a}</div>`)}</div></div>`}
-    ${worker && html`<div class="bar slim blue"><${Icon} name="question" /><div class="bar-text">The ${worker.role} asks a question</div>
-      <${Button} size="small" onClick=${() => navigate(chatHref(worker.id))}>Open<//></div>`}
+    ${workers.map(w => html`<div class="bar slim blue" key=${w.id}><${Icon} name="question" /><div class="bar-text">The ${says(w)}</div>
+      <${Button} size="small" onClick=${() => navigate(chatHref(w.id))}>Open<//></div>`)}
     ${chat.status === 'waiting' && html`<${PromptBar} key=${chat.id} id=${chat.id} prompt=${prompt} />`}
     ${own && task.needs_rohan && !(docOpen && docOpen === task.needs_rohan.doc) && html`<${ApprovalBar} key=${task.id} task=${task} state=${state} onReply=${onReply} />`}`;
 }

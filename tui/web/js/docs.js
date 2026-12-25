@@ -2,7 +2,7 @@
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
 import { get, path, post } from './api.js';
 import { navigate, taskById, useStore } from './store.js';
-import { Badge, Button, EmptyState, Icon, IconButton, usePhone } from './ui.js';
+import { Badge, Button, EmptyState, Icon, IconButton, isTouch, usePhone } from './ui.js';
 import { Markdown } from './md.js';
 import { docChips } from './boardlogic.js';
 import { run } from './actions.js';
@@ -76,11 +76,19 @@ function ApproveBar({ task, doc, label }) {
   const need = task.needs_rohan;
   const [sent, setSent] = useState(null);
   const [busy, setBusy] = useState(false);
+  const openChat = useStore(s => s.openChat);
   const chat = task.chats[0];
   // The state can say "waiting" a little longer than the approval takes.
   const key = need ? `${task.id}/${need.doc}/${need.gate}` : null;
   if (!need || need.doc !== doc) return null;
-  const toChat = html`<${Button} onClick=${() => navigate(`#/chat/${enc(chat)}`)} disabled=${!chat}>${need.gate ? 'Ask for changes' : 'Answer in the chat'}<//>`;
+  // Beside the chat the document stays, to look at while writing.
+  const write = () => {
+    const focus = () => { const box = document.querySelector('.stage-chat textarea'); if (box) box.focus(); };
+    if (openChat === chat && document.querySelector('.stage.split')) { focus(); return; }
+    navigate(`#/chat/${enc(chat)}`);
+    if (!isTouch()) setTimeout(focus, 60);
+  };
+  const toChat = html`<${Button} onClick=${write} disabled=${!chat}>${need.gate ? 'Ask for changes' : 'Answer in the chat'}<//>`;
   if (sent === key) return html`<div class="doc-bar"><span class="doc-bar-text">Approved. The orchestrator carries on.</span></div>`;
   const approve = async () => {
     setBusy(true);
