@@ -4,7 +4,6 @@ import { html, useEffect, useState } from '../vendor/preact-htm.js';
 import { Markdown, docLink } from './md.js';
 import { Icon, IconButton, Modal, Spinner, copyText, cx, memo, toast } from './ui.js';
 import { outbox as outboxAct, path, post } from './api.js';
-import { navigate } from './store.js';
 import { run } from './actions.js';
 
 // ---- user messages ----
@@ -164,8 +163,7 @@ function Held({ id }) {
   useEffect(() => { const t = setTimeout(() => setLate(true), 8000); return () => clearTimeout(t); }, []);
   if (!late) return null;
   return html`<div class="failed-line held-line"><span>Not taken yet. Something may be open on the agent’s screen.</span>
-    <button type="button" onClick=${() => run(() => post(path('chats', id, 'keys'), { keys: ['Escape'] }), 'Pressed Esc')}>Press Esc</button>
-    <button type="button" onClick=${() => navigate(`#/terminal/${encodeURIComponent(id)}`)}>Open terminal</button></div>`;
+    <button type="button" onClick=${() => run(() => post(path('chats', id, 'keys'), { keys: ['Escape'] }), 'Pressed Esc')}>Press Esc</button></div>`;
 }
 
 /** Messages the agent has not taken yet: queued in it, or in orchestra's outbox. */

@@ -96,7 +96,6 @@ function plan(route, state, openChat) {
       const props = { file: 'docs.js', name: 'DocView', task: a, doc: b || 'plan', key: 'doc' };
       return chat ? { chat, panel: props } : { view: props };
     }
-    case 'terminal': return { view: { file: 'terminal.js', name: 'TerminalView', chat: a, key: `terminal-${a}` } };
     case 'board': return { view: { file: 'board.js', name: 'BoardView', project: a || null, key: 'board' } };
     case 'artifacts': return { view: { file: 'artifacts.js', name: 'ArtifactsView', key: 'artifacts' } };
     case 'settings': return { view: { file: 'settings.js', name: 'SettingsView', key: 'settings' } };
@@ -259,8 +258,6 @@ function App() {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       const key = e.key.toLowerCase();
       if (key !== 'k' && key !== 'b') return;
-      // Ctrl+B and Ctrl+K typed into an agent's terminal belong to it.
-      if (e.ctrlKey && e.target.closest && e.target.closest('[data-keys]')) return;
       e.preventDefault();
       if (key === 'b') toggle();
       else if (search || !dialogOpen()) { closeMenus(); setSearch(o => !o); }

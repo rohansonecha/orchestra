@@ -11,9 +11,9 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/mod.rs` | routes of `/api/v2`, the embedded files |
 | `tui/src/web/auth.rs` | who may use the server |
 | `tui/src/web/state.rs` | `GET state`: projects, tasks, chats |
-| `tui/src/web/chat.rs` | one chat: items, terminal, keys |
+| `tui/src/web/chat.rs` | one chat: items, keys |
 | `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
-| `tui/src/web/pane.rs` | reads a terminal: state, menu, the reply being written |
+| `tui/src/web/pane.rs` | reads an agent's screen: state, menu, the reply being written |
 | `tui/src/web/tools.rs` | titles of tool calls |
 | `tui/src/web/events.rs` | the event stream |
 | `tui/src/web/actions.rs` | everything that changes something |
@@ -99,8 +99,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | `GET /chats/<id>?limit=150` | | `Chat`, see below |
 | `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply` |
 | `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
-| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","BTab","Space","BSpace","C-c", …]}` or `{text}` | `{ok}` for questions and the terminal |
-| `GET /chats/<id>/screen` | | `{text: "<pane with ANSI colours>", cols, rows, cursor: [x,y]|null, status}` |
+| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","Space"]}`, also any single letter or digit, or `{text}` | `{ok}` for questions |
 | `GET /chats/<id>/images/<image>` | | the JPEG; 404 when no message of this chat carries it, or it was deleted (after 30 days) |
 | `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
 | `POST /chats/<id>/rename` | `{title}` | `{ok}` |
@@ -126,7 +125,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
   ],
   "live": "text the agent is writing now, not yet in items"|null,
   "activity": "cargo test · 4 steps"|null,
-  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // status waiting: a menu is open
+  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // never null while status is waiting
   "queued": ["text"],                                     // the agent takes these at its next step
   "outbox": [{"id","kind","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
 }
@@ -141,6 +140,9 @@ another model, `stop`, `resume` and deleting it answer 409.
 `needs_rohan.gate` is null when the document asks something else than its
 approval: its state is not `ready`, or the task has passed that point. A task
 with no session left is not listed.
+
+`options` is empty when the page cannot read the prompt; `text` is then what the
+screen shows.
 
 A `prompt` option's `key` is what `POST keys` takes to pick it: `{"keys": [key],
 "prompt": id}`. It can hold several keys ("Down Down Enter"). With `prompt`, a

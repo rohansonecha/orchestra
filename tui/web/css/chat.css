@@ -120,6 +120,9 @@
 .ask-tick { flex: none; display: grid; place-items: center; width: 18px; height: 18px; border: 1.5px solid var(--border-strong); border-radius: 5px; }
 [aria-checked="true"] > .ask-tick { background: var(--accent-strong); border-color: var(--accent-strong); color: var(--on-accent); }
 .ask-own { flex: none; display: flex; align-items: center; gap: 8px; } .ask-own .input { flex: 1; min-width: 0; }
+.ask-keys { flex: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.ask-keys button { min-width: 44px; height: 34px; padding: 0 9px; border: 1px solid var(--border-strong); border-radius: 8px; font: inherit; text-align: center; touch-action: manipulation; }
+@media (pointer: coarse) { .ask-keys button { height: 44px; } }
 .ask-foot { flex: none; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: -2px; }
 @media (hover: hover) { .ask-options button:hover:not(:disabled) { background: var(--hover); } }
 

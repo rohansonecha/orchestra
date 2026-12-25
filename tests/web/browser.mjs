@@ -5,7 +5,7 @@
 // one before it ended.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -214,6 +214,32 @@ try {
     assert.equal(await mine('hello there').count(), 2);
     await sql("DELETE FROM outbox WHERE id IN ('late-row', 'new-row')");
     await gone(page.locator('.pendings .msg'));
+  });
+
+  await step('a prompt without options', async () => {
+    const terminal = () => page.getByLabel('Terminal', { exact: true }).or(page.getByRole('button', { name: 'Terminal', exact: true }))
+      .or(page.getByRole('menuitem', { name: 'Terminal', exact: true }));
+    assert.equal(await terminal().count(), 0);
+    if (phone) {
+      await button('More', page.locator('.chat-head')).click();
+      await show(page.getByRole('menuitem').first());
+      assert.equal(await terminal().count(), 0);
+      await page.locator('.backdrop').click({ position: { x: 10, y: 10 } }); // beside the sheet
+      await gone(page.getByRole('menuitem').first());
+    }
+    await box().fill('open a panel');
+    await send();
+    const ask = page.getByRole('region', { name: 'Question' });
+    await show(ask.getByText('Total cost: $1.23'));
+    await shot('a panel');
+    await button('Down', ask).click();
+    await ask.getByLabel('Your answer').fill('abc');
+    await button('Answer', ask).click();
+    const typed = `${HOME}/fake-panel-keys`;
+    await until('the agent has the answer', () => existsSync(typed) && readFileSync(typed, 'utf8').includes('abc'));
+    await button('Esc', ask).click();
+    await gone(ask);
+    await show(page.locator('.thread .msg.agent', { hasText: 'Panel closed' }));
   });
 
   await step('each chat keeps its own draft', async () => {

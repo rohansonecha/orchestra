@@ -167,10 +167,15 @@ api -X POST "$URL/api/v2/chats/$ID/interrupt" >/dev/null
 sleep 0.3
 check "keys as they arrive" "$(cat -v "$HOME/typed")" "^[[B^Mit's -x;^[[200~two
 lines^[[201~^["
-check "the screen" "$(api "$URL/api/v2/chats/$ID/screen" | python3 -c "
-import json, sys
-s = json.load(sys.stdin)
-print(s['cols'], s['rows'], s['status'], 'rm -rf' in s['text'], len(s['text'].split('\n')))")" "100 30 waiting True 30"
+check "the screen is no longer served" "$(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID/screen")" 404
+menu "❯ /cost
+
+$RULE
+ Usage
+ Total cost: \$0.00
+
+ esc to cancel"
+soon "a panel without options" "'Total cost' in c['prompt']['text'], c['prompt']['options']" "(True, [])"
 
 echo "--- events ---"
 screen $'❯ and now?\n\n● I am writing a long answer that is done.' 'ready'
@@ -247,7 +252,7 @@ tmux kill-session -t =fakepi
 echo "--- stopped ---"
 tmux kill-session -t =fake
 soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 7)"
-check "no keys" "$(code -H "Authorization: Bearer $TOKEN" -d '{"keys":["1"]}' "$KEYS") $(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID/screen")" "409 409"
+check "no keys" "$(code -H "Authorization: Bearer $TOKEN" -d '{"keys":["1"]}' "$KEYS")" 409
 # A stream that always has something to send ends too, within about 15 s.
 timeout 30 curl -sN -H "Authorization: Bearer $TOKEN" "$URL/api/v2/events?chat=$ID&delta=1" > "$HOME/busy" &
 STREAM=$!

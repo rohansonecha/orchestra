@@ -17,12 +17,11 @@ const STATE_BACK: usize = 12;
 /// The longest text of a menu shown, in lines from its end.
 const MENU_LINES: usize = 80;
 
-/// A terminal as it is now.
+/// An agent's screen as it is now, and what scrolled off it last.
 #[derive(Debug, Default, PartialEq)]
 pub struct Pane {
-    pub cols: usize,
-    pub rows: usize,
-    pub cursor: Option<(usize, usize)>,
+    /// The height of the screen, in lines.
+    rows: usize,
     /// With escape codes, one for each line of `plain`.
     ansi: Vec<String>,
     plain: Vec<String>,
@@ -33,14 +32,13 @@ impl Pane {
     /// None when there is none.
     pub fn read(name: &str) -> Option<Pane> {
         let target = app::exact_pane(name);
-        let size = "#{pane_width} #{pane_height} #{cursor_x} #{cursor_y} #{cursor_flag}";
         let back = format!("-{BACK}");
         let out = crate::tmux::cmd([
             "display-message",
             "-p",
             "-t",
             &target,
-            size,
+            "#{pane_height}",
             ";",
             "capture-pane",
             "-p",
@@ -59,20 +57,11 @@ impl Pane {
         Pane::parse(&String::from_utf8_lossy(&out.stdout))
     }
 
+    /// `out` is the screen's height on a line of its own, then the lines.
     fn parse(out: &str) -> Option<Pane> {
-        let (size, screen) = out.split_once('\n')?;
-        let n: Vec<usize> = size
-            .split(' ')
-            .map(str::parse)
-            .collect::<Result<_, _>>()
-            .ok()?;
-        let [cols, rows, x, y, shown] = n[..] else {
-            return None;
-        };
+        let (rows, screen) = out.split_once('\n')?;
         Some(Pane {
-            cols,
-            rows,
-            cursor: (shown == 1).then_some((x, y)),
+            rows: rows.parse().ok()?,
             ..Pane::of(screen)
         })
     }
@@ -93,11 +82,6 @@ impl Pane {
         &lines[lines.len().saturating_sub(self.rows + back)..]
     }
 
-    /// What is on the screen now, with its colours.
-    pub fn visible(&self) -> String {
-        self.screen(&self.ansi, 0).join("\n")
-    }
-
     pub fn state(&self) -> PaneState {
         app::classify_pane(&self.near())
     }
@@ -113,6 +97,31 @@ impl Pane {
 
     pub fn menu(&self) -> Option<Menu> {
         Menu::read(&self.plain)
+    }
+
+    /// What a waiting agent asks: its menu, or the text on its screen, with
+    /// no options, when none can be read there.
+    pub fn asks(&self) -> Menu {
+        self.menu()
+            .filter(|m| !m.options.is_empty())
+            .unwrap_or_else(|| self.unread())
+    }
+
+    /// The screen as a menu without options: what stands under its last
+    /// rule, unless that is only a line, such as a key hint.
+    fn unread(&self) -> Menu {
+        let mut lines = self.screen(&self.plain, 0);
+        if let Some(rule) = lines.iter().rposition(|l| app::is_rule(l)) {
+            let below = &lines[rule + 1..];
+            if below.iter().filter(|l| !l.trim().is_empty()).count() >= 2 {
+                lines = below;
+            }
+        }
+        Menu {
+            text: safe_text(lines, lines),
+            options: Vec::new(),
+            start: 0,
+        }
     }
 
     /// The text the agent wrote last, as far as the screen shows it. None
@@ -595,7 +604,11 @@ impl Menu {
             .map_or(lines.len(), |i| cursor + 1 + i);
         let hint = lines[end..].join(" ").to_lowercase();
         let (rows, at) = numbered_rows(lines, cursor, end)
-            .or_else(|| plain_rows(lines, cursor, end))
+            .or_else(|| {
+                // At the edge it is a message that was typed, not an option.
+                let is_typed = lines[cursor].starts_with("❯ ");
+                (!is_typed).then(|| plain_rows(lines, cursor, end))?
+            })
             .unwrap_or_default();
         let first = rows.first().map_or(cursor, |r| r.line);
         let start = menu_start(lines, first);
@@ -624,13 +637,8 @@ impl Menu {
                 }
             })
             .collect();
-        let mut text = menu_text(&lines[start..first]);
-        // As in app::menu_text: a key must not leave the terminal.
-        if text.is_empty() || text.contains("API key") || text.contains("API_KEY") {
-            text = app::prompt_name(&lines[start..end]);
-        }
         Some(Menu {
-            text,
+            text: safe_text(&lines[start..first], &lines[start..end]),
             options,
             start,
         })
@@ -823,6 +831,16 @@ fn menu_start(lines: &[String], first: usize) -> usize {
     }
 }
 
+/// `lines` as text. Only the name of the prompt `all` when there is none or it
+/// shows an API key: as in app::menu_text, a key must not leave the terminal.
+fn safe_text(lines: &[String], all: &[String]) -> String {
+    let text = menu_text(lines);
+    if text.is_empty() || text.contains("API key") || text.contains("API_KEY") {
+        return app::prompt_name(all);
+    }
+    text
+}
+
 /// The lines over the options as text, without tabs, rules and their margin.
 fn menu_text(lines: &[String]) -> String {
     let lines: Vec<&str> = lines
@@ -855,7 +873,6 @@ mod tests {
 
     fn pane(screen: &str) -> Pane {
         Pane {
-            cols: 100,
             rows: 40,
             ..Pane::of(&screen.replace("RULE", RULE))
         }
@@ -1023,6 +1040,30 @@ RULE
         let m = menu("RULE\n Detected a custom API key in your environment\n ANTHROPIC_API_KEY: sk-ant-...secret\n Do you want to use this API key?\n   1. Yes\n ❯ 2. No (recommended)\n Enter to confirm · Esc to cancel\n");
         assert!(!m.json().to_string().contains("secret"));
         assert_eq!(m.options[1].key, "2");
+    }
+
+    #[test]
+    fn a_panel_without_options_is_shown_as_text() {
+        let p = pane("❯ /cost\n\nRULE\n  Usage\n  Total cost: $0.00\n  esc to cancel\n");
+        assert_eq!(p.state(), PaneState::Waiting);
+        let asks = p.asks();
+        assert!(asks.options.is_empty(), "{asks:?}");
+        assert!(asks.text.contains("Total cost: $0.00"), "{asks:?}");
+        assert!(!asks.text.contains("/cost"), "{asks:?}");
+    }
+
+    #[test]
+    fn a_menu_with_options_is_not_replaced() {
+        let p = pane(PERMISSION);
+        assert_eq!(p.asks(), p.menu().unwrap());
+    }
+
+    #[test]
+    fn an_unread_api_key_stays_in_the_terminal() {
+        let p = pane("❯ /config\n\nRULE\n  Settings\n  API key: sk-secret\n  esc to cancel\n");
+        let asks = p.asks();
+        assert!(asks.options.is_empty(), "{asks:?}");
+        assert!(!asks.text.contains("sk-secret"), "{asks:?}");
     }
 
     /// Claude Code's screen after a prompt, `turn` being what it drew.
@@ -1261,11 +1302,11 @@ RULE
 
     #[test]
     fn a_pane_is_parsed() {
-        let p = Pane::parse("80 2 5 1 1\nold\n\u{1b}[31mred\u{1b}[0m\nlast\n").unwrap();
-        assert_eq!((p.cols, p.rows, p.cursor), (80, 2, Some((5, 1))));
-        assert_eq!(p.visible(), "\u{1b}[31mred\u{1b}[0m\nlast");
+        let p = Pane::parse("2\nold\n\u{1b}[31mred\u{1b}[0m\nlast\n").unwrap();
+        assert_eq!(p.rows, 2);
+        assert_eq!(p.ansi, ["old", "\u{1b}[31mred\u{1b}[0m", "last"]);
         assert_eq!(p.plain, ["old", "red", "last"]);
-        assert_eq!(Pane::parse("80 2 5 1 0\n").unwrap().cursor, None);
+        assert_eq!(p.screen(&p.plain, 0), ["red", "last"]);
         assert!(Pane::parse("no pane\n").is_none());
     }
 
