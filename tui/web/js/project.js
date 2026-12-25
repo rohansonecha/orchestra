@@ -137,7 +137,7 @@ export function ProjectView({ name }) {
           <${Button} size="small" kind="danger" disabled=${open.length > 0} onClick=${remove}>Delete<//><//>
       <//>`}
     </div></div>
-    ${dialog === 'repo' && html`<${TextModal} title="Repository" label="Folder on this machine" value=${project.repo || ''}
+    ${dialog === 'repo' && html`<${TextModal} title="Repository" label=${state.repos?.length ? 'Or another folder on this machine' : 'Folder on this machine'} value=${project.repo || ''} choices=${state.repos}
       placeholder="~/code/website" note="Agents that already run stay where they are." onClose=${() => setDialog(null)}
       onSave=${async repo => { await patch(path('projects', name), { repo }); toast('Repository changed'); }} />`}
     ${dialog === 'name' && html`<${TextModal} title="Rename project" label="Name" value=${name} confirm="Rename" onClose=${() => setDialog(null)}

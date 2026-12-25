@@ -273,7 +273,8 @@ const docBody = (t, key) => `# ${DOCS.find(d => d[0] === key)[1]}: ${t.title}
 
 const taskOf = id => tasks.find(t => t.id === id);
 const chatOf = id => chats.find(c => c.id === id);
-const state = () => ({ user: 'rohan', host: 'mock', default_model: defaultModel, phases, projects, tasks, chats, artifacts });
+const state = () => ({ user: 'rohan', host: 'mock', default_model: defaultModel, pi_model: 'sail/open-model-1',
+  repos: projects.map(p => p.repo).filter(Boolean), phases, projects, tasks, chats, artifacts });
 
 function chatBody(id, limit = 150) {
   const c = chatOf(id);

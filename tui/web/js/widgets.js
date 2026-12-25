@@ -1,6 +1,6 @@
 // widgets.js — Pieces the board, documents, settings and projects share.
 import { html, useState } from '../vendor/preact-htm.js';
-import { navigate } from './store.js';
+import { navigate, store } from './store.js';
 import { Button, Icon, IconButton, Modal, copyText as copy, toast } from './ui.js';
 import { ModelPicker } from './modelpicker.js';
 
@@ -46,11 +46,14 @@ export const MODES = [
 
 // ---- models ----
 
-/// A spec in short: "claude:opus" is "opus", "pi:x/y/glm-5" is "glm-5".
+/// A spec in short: "claude:opus" is "opus", "pi:x/y/glm-5" is "glm-5", and
+/// "pi" is "pi · glm-5" when it is known what pi takes by itself.
 export function modelLabel(spec) {
   if (!spec) return 'Default';
   const [backend, model] = [spec.split(':')[0], spec.split(':').slice(1).join(':')];
   if (model) return model.split('/').pop();
+  const { pi_model: own } = store.get().state || {};
+  if (backend === 'pi' && own) return `pi · ${own.split('/').pop()}`;
   return { claude: 'Claude Code', codex: 'Codex', pi: 'pi' }[backend] || backend;
 }
 
@@ -88,18 +91,18 @@ export function ChoiceModal({ title, note, options, value, onPick, onClose }) {
   <//>`;
 }
 
-/// One line of text to give: a new title, a folder.
-export function TextModal({ title, label, note, value = '', placeholder, confirm = 'Save', onSave, onClose }) {
+/// One line of text to give: a new title, a folder. `choices`: values to take
+/// with one press instead.
+export function TextModal({ title, label, note, value = '', placeholder, confirm = 'Save', choices = [], onSave, onClose }) {
   const [text, setText] = useState(value);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(null);
-  const save = async e => {
-    e.preventDefault();
+  const save = async given => {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      await onSave(text.trim());
+      await onSave(given.trim());
       onClose();
     } catch (err) {
       setError(err.message);
@@ -107,9 +110,15 @@ export function TextModal({ title, label, note, value = '', placeholder, confirm
     }
   };
   return html`<${Modal} title=${title} onClose=${onClose}>
-    <form class="pn-form" onSubmit=${save}>
+    <form class="pn-form" onSubmit=${e => { e.preventDefault(); save(text); }}>
+      ${choices.length > 0 && html`<div class="pn-choices pn-known" role="group" aria-label="Known ones">
+        ${choices.map(c => html`<button type="button" class="pn-choice" key=${c} aria-current=${c === value ? 'true' : undefined}
+          disabled=${busy} onClick=${() => save(c)}>
+          <span class="pn-choice-text"><span>${c.split('/').filter(Boolean).pop()}</span><small>${c}</small></span>
+          ${c === value && html`<${Icon} name="check" />`}
+        </button>`)}</div>`}
       <label class="pn-field"><span>${label}</span>
-        <input class="input" data-autofocus value=${text} placeholder=${placeholder} onInput=${e => setText(e.target.value)}
+        <input class="input" data-autofocus=${choices.length ? undefined : true} value=${text} placeholder=${placeholder} onInput=${e => setText(e.target.value)}
           autocapitalize="off" autocorrect="off" spellcheck="false" />
         ${note && html`<small>${note}</small>`}</label>
       ${error && html`<p class="pn-error" role="alert">${error}</p>`}

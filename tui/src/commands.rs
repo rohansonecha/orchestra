@@ -1872,7 +1872,8 @@ pub fn side_model(configured: Option<String>) -> Option<String> {
     })
 }
 
-fn pi_settings_default() -> Option<String> {
+/// The model pi's own settings name, as `provider/id`.
+pub(crate) fn pi_settings_default() -> Option<String> {
     let v = crate::config::pi_settings()?;
     Some(format!(
         "{}/{}",

@@ -42,7 +42,7 @@ trap 'exit 143' INT TERM
 [ "$HOME" = "$ORCH_TEST_HOME" ] && [ "$HOME" != "$ORCH_REAL_HOME" ] || { echo "not in the real HOME"; exit 1; }
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 export LC_ALL=C.UTF-8
-unset CLAUDE_CODE_SESSION_ID SUBQ_API_KEY ORCHESTRA_WORK_REPO
+unset CLAUDE_CODE_SESSION_ID SUBQ_API_KEY ORCHESTRA_WORK_REPO ORCHESTRA_MODEL ORCHESTRA_PROVIDER
 
 mkdir -p "$HOME/bin" "$HOME/.orchestra" "$HOME/repo" "$HOME/sail"
 echo chat > "$HOME/fake-mode"
@@ -50,6 +50,8 @@ printf '#!/bin/bash\nexec -a claude python3 "%s/lib/fake-claude.py" "$@"\n' "$TE
 printf '#!/bin/bash\necho "{}"\n' > "$HOME/bin/tailscale" # never this machine's
 printf '#!/bin/bash\n' > "$HOME/bin/pi"
 chmod +x "$HOME/bin/"*
+mkdir -p "$HOME/.pi/agent"
+echo '{"defaultProvider":"sail","defaultModel":"zai-org/GLM-5.3"}' > "$HOME/.pi/agent/settings.json"
 export PATH="$HOME/bin:$PATH"
 git -C "$HOME/repo" init -q -b main
 git -C "$HOME/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
