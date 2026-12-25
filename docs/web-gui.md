@@ -84,7 +84,8 @@ A model spec is `claude`, `claude:opus`, `codex`, `codex:<model>`, `pi:<provider
 `event: state` with the `GET /state` body, and with `chat` also `event: chat`
 with the `GET /chats/<id>` body. Each is sent once at the start and then when it
 changed. A comment line every 15 s keeps the connection open. `limit` works as
-in `GET /chats/<id>`.
+in `GET /chats/<id>`. While the stream is open, the chat's agent is not stopped
+for being idle.
 
 With `delta=1` a chat that changed comes as `event: chat_delta` where possible
 (a long chat is hundreds of kB, and a reply being written changes it twice a

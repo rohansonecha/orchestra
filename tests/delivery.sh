@@ -514,27 +514,26 @@ print(json.dumps([["".join(f"{i:05d} words\n" for i in range(1500)).strip(), Fal
     outbox_empty "18,000 typed characters"
 }
 
-# Two windows and the phone: a window whose idle clock is old must not stop a
-# session that the phone resumed just now.
+# The watcher stops the idle session. One that the phone resumed just now is
+# not stopped by the clock from before its stop.
 # The idle limit is 30 s here (ORCHESTRA_TEST_SUSPEND_SECS), above the 12 s the
-# agent takes to load.
+# agent takes to load. The watcher gets it from tmux, so it is started again.
 test_suspend() {
     echo "--- idle suspend ---"
     reset box; start_serve
     rm -f "$LOG"
     echo '{"suspend_after_minutes":1}' > "$HOME/.orchestra/config.json"
+    # The tmux server ends with its last session.
+    tmux new-session -d -s keep "sleep 999"
+    tmux kill-session -t =orchestra-watch 2>/dev/null || true
+    tmux set-environment -g ORCHESTRA_TEST_SUSPEND_SECS 30
     "$BIN" resume fake > /dev/null
-    local i
-    for i in 1 2; do
-        tmux new-session -d -s "tui$i" -x 160 -y 45 "ORCHESTRA_TEST_SUSPEND_SECS=30 $BIN; sleep 999"
-        sleep 5
-    done
-    until_true 120 test -s "$LOG" || true
+    # `orchestra serve` starts the watcher within 60 s; it may then wait 35 s
+    # for the lease of the one before.
+    until_true 150 test -s "$LOG" || true
     check "idle: suspended once" "$(count session=fake "$LOG")" 1
     # Slow to load: with a fast agent the old clock does not matter.
     echo "late 12" > "$HOME/fake-mode"
-    # Both windows' clocks are now past the limit.
-    sleep 35
     reply "after the suspend" phone-msg-3 > /dev/null
     until_true 60 arrived "after the suspend" || true
     sleep 10
@@ -542,7 +541,9 @@ test_suspend() {
     check "resumed by the phone: not suspended again" "$(count session=fake "$LOG")" 1
     until_true 100 suspends 2 || true
     check "left alone: suspended again" "$(count session=fake "$LOG")" 2
-    for i in 1 2; do tmux kill-session -t "=tui$i"; done
+    tmux set-environment -gu ORCHESTRA_TEST_SUSPEND_SECS
+    tmux kill-session -t =orchestra-watch 2>/dev/null || true
+    tmux kill-session -t =keep
     rm "$HOME/.orchestra/config.json"
 }
 

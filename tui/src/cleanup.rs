@@ -296,7 +296,7 @@ fn overdue(started: u64, now: u64) -> bool {
 
 /// Called by the watcher every 5 s: runs `tidy` every `TIDY_SECS` on a thread
 /// of its own, since a cleanup can outlast the watcher's lease. Without
-/// `clean` it only stops finished workers.
+/// `clean` it only stops finished workers and idle sessions.
 pub fn tick(now: u64, clean: bool) {
     if now < NEXT.load(Ordering::SeqCst)
         || STARTED
@@ -315,13 +315,16 @@ pub fn tick(now: u64, clean: bool) {
         }
         let _done = Done;
         if let Err(e) = tidy(clean) {
-            crate::watch::log(&format!("Done tasks not cleaned up, trying again: {e}"));
+            crate::watch::log(&format!(
+                "sessions and Done tasks not tidied up, trying again: {e}"
+            ));
         }
     });
 }
 
-/// Stop the finished workers of open tasks and, with `clean`, clean up at
-/// most one Done task. The decisions are `plan_tidy`'s.
+/// Stop the finished workers of open tasks and the idle sessions (idle.rs)
+/// and, with `clean`, clean up at most one Done task. The decisions about
+/// tasks are `plan_tidy`'s.
 fn tidy(clean: bool) -> Result<(), String> {
     // A watcher that lost its lease may still be at it.
     let Some(_lock) = crate::lead::try_lock("tidy")? else {
@@ -363,6 +366,8 @@ fn tidy(clean: bool) -> Result<(), String> {
             stop_member(&mut s, &why);
         }
     }
+    // Before the cleanup, which can take a minute.
+    crate::idle::pass(&db, &sessions, &live, &procs);
     if let Some(id) = plan.clean.filter(|id| clean && may_clean(&db, id, now)) {
         cleanup_done(&db, &id);
     }
@@ -468,7 +473,7 @@ fn tidy_input(
 
 /// `StopFacts` of a running session, documents aside. One that is starting,
 /// is being switched to another agent or cannot be read counts as working.
-fn stop_facts(s: &Session, live: &HashMap<String, bool>, now: u64) -> StopFacts {
+pub(crate) fn stop_facts(s: &Session, live: &HashMap<String, bool>, now: u64) -> StopFacts {
     let starting = !session::ready_marker(&s.name).exists()
         && session::still_starting(session::tmux_session_created(&s.name), now);
     let switching = !matches!(crate::switch::try_lock(&s.id), Ok(Some(_)));
@@ -486,7 +491,7 @@ fn stop_facts(s: &Session, live: &HashMap<String, bool>, now: u64) -> StopFacts 
 }
 
 /// When a session's conversation was last written to (unix seconds).
-fn last_write(s: &Session) -> Option<u64> {
+pub(crate) fn last_write(s: &Session) -> Option<u64> {
     let path = crate::switch::native_transcript(s)?;
     let at = std::fs::metadata(path).and_then(|m| m.modified()).ok()?;
     at.duration_since(std::time::UNIX_EPOCH)

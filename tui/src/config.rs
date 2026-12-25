@@ -138,8 +138,10 @@ impl Config {
     }
 }
 
-/// tests/delivery.sh sets it: the idle limit in seconds, for a test that
-/// cannot wait a minute. Ignored outside test mode.
+/// The idle limit in seconds, for a test that cannot wait a minute.
+/// tests/idle_suspend.sh sets it for the watcher, with
+/// `tmux set-environment -g` before the watcher starts. Ignored outside
+/// test mode.
 const TEST_SUSPEND_ENV: &str = "ORCHESTRA_TEST_SUSPEND_SECS";
 
 fn test_suspend_secs(value: Option<&str>, test_mode: bool) -> Option<u64> {

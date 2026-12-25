@@ -83,7 +83,9 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
             state_at = Some(round);
             out.push_str(&page.state(state::value().to_string()));
         }
-        if let Some(body) = open_chat.and_then(|id| chat::body(id, page.limit)) {
+        if let Some((id, body)) = open_chat.and_then(|id| Some((id, chat::body(id, page.limit)?))) {
+            // Open in the GUI: not idle (idle.rs). The page ends the stream when hidden.
+            crate::idle::mark_open(id);
             out.push_str(&page.chat(body));
         }
         if out.is_empty() && sent_at.elapsed() >= ALIVE_EVERY {
