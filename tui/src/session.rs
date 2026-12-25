@@ -860,23 +860,38 @@ pub fn orchestra_bin() -> String {
     }
     let dst = paths::state_dir().join("bin").join("orchestra");
     if let Some(exe) = &exe {
-        let same = std::fs::metadata(exe)
-            .ok()
-            .zip(std::fs::metadata(&dst).ok())
-            .is_some_and(|(a, b)| a.len() == b.len() && a.modified().ok() <= b.modified().ok());
-        if !same {
-            let tmp = dst.with_extension(format!("tmp{}", std::process::id()));
-            let ok = std::fs::create_dir_all(dst.parent().unwrap_or(&dst))
-                .and_then(|_| std::fs::copy(exe, &tmp))
-                .and_then(|_| std::fs::rename(&tmp, &dst));
-            if ok.is_err() {
-                let _ = std::fs::remove_file(&tmp);
-                return exe.to_string_lossy().to_string();
-            }
-        }
-        return dst.to_string_lossy().to_string();
+        let bin = if install_copy(exe, &dst).is_ok() {
+            &dst
+        } else {
+            exe
+        };
+        return bin.to_string_lossy().to_string();
     }
     "orchestra".to_string()
+}
+
+/// Make `dst` a copy of `exe`, unless it already is. One thread at a time:
+/// two would write the same temp file, and one could still be writing it when
+/// the other has renamed it to `dst` and runs it ("Text file busy").
+fn install_copy(exe: &Path, dst: &Path) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let same = std::fs::metadata(exe)
+        .ok()
+        .zip(std::fs::metadata(dst).ok())
+        .is_some_and(|(a, b)| a.len() == b.len() && a.modified().ok() <= b.modified().ok());
+    if same {
+        return Ok(());
+    }
+    // Other processes have a temp file of their own.
+    let tmp = dst.with_extension(format!("tmp{}", std::process::id()));
+    let done = std::fs::create_dir_all(dst.parent().unwrap_or(dst))
+        .and_then(|()| std::fs::copy(exe, &tmp))
+        .and_then(|_| std::fs::rename(&tmp, dst));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
 }
 
 /// A Claude Code session that is currently running, per
@@ -2502,6 +2517,39 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threads_that_install_the_copy_at_once_write_it_once() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("exe");
+        let dst = tmp.path().join("bin/orchestra");
+        std::fs::write(&exe, vec![7; 4 << 20]).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let inodes: Vec<u64> = std::thread::scope(|s| {
+            let threads: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        install_copy(&exe, &dst).unwrap();
+                        std::fs::metadata(&dst).unwrap().ino()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(inodes.iter().all(|i| *i == inodes[0]), "{inodes:?}");
+        assert!(std::fs::read(&dst).unwrap() == std::fs::read(&exe).unwrap());
+        assert_eq!(
+            std::fs::read_dir(tmp.path().join("bin")).unwrap().count(),
+            1
+        );
+
+        // Another binary replaces it, in a new file.
+        std::fs::write(&exe, "newer").unwrap();
+        install_copy(&exe, &dst).unwrap();
+        assert_eq!(std::fs::read_to_string(&dst).unwrap(), "newer");
+    }
 
     #[test]
     fn an_update_keeps_a_switch_made_elsewhere() {
