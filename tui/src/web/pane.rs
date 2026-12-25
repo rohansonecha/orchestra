@@ -173,7 +173,11 @@ impl Pane {
         // Thinking, claude-look's tools, a message with a background.
         let is_step = |i: &usize| {
             let (l, s) = (&self.plain[*i], styles[*i]);
-            l.starts_with('●') || l.starts_with("  ⎿") || (s.italic && s.coloured) || s.filled
+            l.starts_with('●')
+                || l.starts_with("  ⎿")
+                || l.trim_end() == " Thinking..."
+                || (s.italic && s.coloured)
+                || s.filled
         };
         let step = (0..last).rfind(is_step).map(|i| i + 1);
         let gap = (step.unwrap_or(0) + 1..last)
@@ -269,7 +273,8 @@ const CODEX_STEPS: &[&str] = &[
     "Context compacted",
 ];
 
-/// How a line's first letter or digit is drawn.
+/// How a line's first letter or digit is drawn, or its first sign when it has
+/// none ("$ ...").
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Style {
     bold: bool,
@@ -285,11 +290,14 @@ fn styles(ansi: &[String]) -> Vec<Style> {
     let mut now = Style::default();
     let mut out = Vec::with_capacity(ansi.len());
     for line in ansi {
-        let mut first = None;
+        let (mut first, mut sign) = (None, None);
         let mut parts = line.split("\x1b[");
         let mut see = |text: &str, now: Style| {
             if first.is_none() && text.contains(char::is_alphanumeric) {
                 first = Some(now);
+            }
+            if sign.is_none() && !text.trim().is_empty() {
+                sign = Some(now);
             }
         };
         see(parts.next().unwrap_or(""), now);
@@ -302,7 +310,7 @@ fn styles(ansi: &[String]) -> Vec<Style> {
             }
             see(&part[end + 1..], now);
         }
-        out.push(first.unwrap_or_default());
+        out.push(first.or(sign).unwrap_or_default());
     }
     out
 }
@@ -320,6 +328,11 @@ impl Style {
                 "23" => self.italic = false,
                 "39" => self.coloured = false,
                 "49" => self.filled = false,
+                // The terminal's own 16 colours.
+                c if c.len() == 2 && c < "38" && c >= "30" => self.coloured = true,
+                c if c.len() == 2 && c < "98" && c >= "90" => self.coloured = true,
+                c if c.len() == 2 && c < "48" && c >= "40" => self.filled = true,
+                c if c.len() == 3 && c < "108" && c >= "100" => self.filled = true,
                 // A colour's own numbers follow it.
                 c @ ("38" | "48") => {
                     self.filled |= c == "48";
@@ -1138,6 +1151,18 @@ RULE
         let queue = " \u{1b}[38;5;244mSteering: and more\u{1b}[39m\n ↳ Alt+Up to edit all queued messages\n\n";
         assert_eq!(live(&format!("{user}{thinks}{says}{queue}"), 0), first);
         assert_eq!(live(&format!("{user}{thinks}{bash}{queue}"), 0), None);
+        // A command that has not arrived yet.
+        let title = "\n \u{1b}[1m$\u{1b}[0m \u{1b}[90m...\u{1b}[39m\n\n\n";
+        for fill in [0, 1, 5] {
+            assert_eq!(live(&format!("{user}{title}"), fill), None);
+            assert_eq!(live(&format!("{user}{thinks}{says}{title}"), fill), None);
+        }
+        // Thinking in other colours, and thinking that is shown.
+        for t in ["\u{1b}[3mThinking...", "\u{1b}[3m\u{1b}[90mI should look."] {
+            let screen = format!("{user} {t}\u{1b}[0m\n\n{says}");
+            assert_eq!(live(&screen, 0), first, "{t}");
+            assert_eq!(live(&screen, 5), first, "{t}");
+        }
         // Text that starts in italics is not thinking.
         let italic = format!("{user}{thinks}{says} \u{1b}[3mReally\u{1b}[0m, now.\n\n");
         assert_eq!(
