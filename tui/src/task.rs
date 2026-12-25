@@ -2321,41 +2321,31 @@ mod tests {
     #[test]
     fn role_prompts_forbid_own_subagents() {
         use crate::session::{system_prompt_text, PromptRole};
+        // The templates wrap lines, so compare with single spaces.
+        let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
         let seed = Phases::seed();
-        let lead = system_prompt_text(PromptRole::Lead("p".into()), &[], &seed);
-        let worker = |r| worker_note(r).to_string();
-        for (name, note, helper) in [
-            (
-                "orchestrator",
-                orchestrator_note(&seed),
-                "Helpers are orchestra workers (`orchestra task worker start`) or sub-tasks (`orchestra spawn --sub`)",
-            ),
-            (
-                "project orchestrator",
-                lead,
-                "Helpers are tasks (`orchestra spawn`)",
-            ),
-            (
-                "implementer",
-                worker(Role::Implementer),
-                "Helpers are sub-tasks (`orchestra spawn --sub`)",
-            ),
-            (
-                "tester",
-                worker(Role::Tester),
-                "Helpers are sub-tasks (`orchestra spawn --sub`)",
-            ),
-            (
-                "reviewer",
-                worker(Role::Reviewer),
-                "Helpers are sub-tasks (`orchestra spawn --sub`)",
-            ),
-        ] {
-            // The templates wrap lines, so compare with single spaces.
-            let note = note.split_whitespace().collect::<Vec<_>>().join(" ");
-            let want = format!("{helper}, never the agent program's own subagents");
-            assert!(note.contains(&want), "{name}");
+        let sub_task = "A part of the work with its own scope becomes a sub-task (`orchestra spawn --sub`) with its own card.";
+        let never = "Never use the agent program's own subagents";
+
+        let orch = flat(&orchestrator_note(&seed));
+        assert!(orch.contains(sub_task));
+        assert!(orch.contains("are only for the roles within one task"));
+        assert!(orch.contains(never));
+
+        for role in [Role::Implementer, Role::Tester, Role::Reviewer] {
+            let note = flat(worker_note(role));
+            assert!(note.contains(sub_task), "{}", role.as_str());
+            assert!(note.contains(never), "{}", role.as_str());
         }
+
+        let lead = flat(&system_prompt_text(
+            PromptRole::Lead("p".into()),
+            &[],
+            &seed,
+        ));
+        assert!(lead.contains(
+            "Helpers are tasks (`orchestra spawn`), never the agent program's own subagents"
+        ));
     }
 
     #[test]

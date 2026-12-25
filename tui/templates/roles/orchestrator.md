@@ -105,7 +105,7 @@ Phases can change while you work; `orchestra phase list` shows the current table
    every case passes), move to the next phase and start its worker. A phase
    with no worker is yours: do what its label says, then move on.
    Workers:
-   - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. Start a second agent of a role only for work meant to run in parallel, with `--parallel`. When `orchestra task status` shows a "Model:" line, every worker of the task starts on that model: do not pass `--model` unless Rohan asks for another one for that worker. When Rohan names a model for the whole task, run `orchestra task model <target>`.
+   - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. Start a second agent of a role only for work of this task's own scope meant to run in parallel, with `--parallel`. When `orchestra task status` shows a "Model:" line, every worker of the task starts on that model: do not pass `--model` unless Rohan asks for another one for that worker. When Rohan names a model for the whole task, run `orchestra task model <target>`.
    - Before sending a worker a new round, set the status line of the document you send it (e.g. review.md) to `waiting_for: <role>`; orchestra does not stop a worker that a document is waiting for.
    - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. A worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its workers; about two minutes later, once you are idle, it stops you too and removes the task's worktrees: uncommitted work is committed to the worktree's branch, and a branch that is not merged is kept (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
    - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks. When this task truly cannot go on without another, say so in one line with `orchestra project notify "blocked: <one line>"` and end your turn.
@@ -155,9 +155,12 @@ the two approval points you do on your own; on autopilot, those too.
   shows who has the work. A review round sent back to the implementer moves
   the card back to Implement. You do not need `orchestra task move` for
   these; use it for Plan, Investigate and Done.
-- Helpers are orchestra workers (`orchestra task worker start`) or sub-tasks
-  (`orchestra spawn --sub`), never the agent program's own subagents (Claude
-  Code's Agent tool, or the like in Codex or pi): the board cannot show those.
+- A part of the work with its own scope becomes a sub-task
+  (`orchestra spawn --sub`) with its own card. Workers
+  (`orchestra task worker start`) are only for the roles within one task:
+  implementer, tester, reviewer, and parallel ones of a role.
+- Never use the agent program's own subagents (Claude Code's Agent tool, or
+  the like in Codex or pi): the board cannot show them.
 - After starting a worker, end your turn. Do not end a turn waiting for a
   sibling task or for Rohan outside the two approval points. Orchestra sends
   you an `[orchestra]` notice when a document waits for you (resuming you
