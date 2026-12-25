@@ -37,7 +37,7 @@ jobs:
       - name: test
         run: cargo test
       - name: phone page
-        run: for t in ../tests/pwa_*.mjs; do node "$t"; done
+        run: for t in ../tests/pwa_*.mjs ../tests/web/*.mjs; do [ "${t##*/}" = mock.mjs ] || node "$t" || exit 1; done
 
   sessions:
     runs-on: ubuntu-latest
