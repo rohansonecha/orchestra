@@ -19,7 +19,9 @@ unset SUBQ_API_KEY ORCHESTRA_WORK_REPO
 
 DB="$HOME/.orchestra/orchestra.db"
 REPO="$HOME/repo"
-mkdir -p "$HOME/bin" "$REPO" "$HOME/.orchestra"
+# sessions/ too: without it the first session's ready marker can be lost, when
+# its agent draws before orchestra saves the session.
+mkdir -p "$HOME/bin" "$REPO" "$HOME/.orchestra/sessions"
 cat > "$HOME/bin/claude" <<EOF
 #!/bin/bash
 [ "\$1" != -p ] || exit 1
@@ -68,6 +70,13 @@ worker() { # worker: starts another implementer and prints its name
     sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT"
 }
 ready() { [ -e "$HOME/.orchestra/sessions/$1.ready" ]; }
+wait_ready() { # wait_ready <session>
+    until_true 20 ready "$1" && return
+    echo "$1 did not start; its screen:"
+    tmux capture-pane -p -t "=$1:" || true
+    ls -l --time-style=full-iso "$HOME/.orchestra/sessions"; df "$HOME"
+    exit 1
+}
 refused() { # refused <name> <reason>: the last command failed and made no task
     check "$1: refused" "$([ "$RC" -ne 0 ] && echo yes || echo "no: $OUT")" yes
     check "$1: says why" "$(has "$2" "$OUT")" yes
@@ -83,7 +92,7 @@ BRIEF="$HOME/.orchestra/tasks/$PARENT/impl-plan.md"
 mkdir -p "$(dirname "$BRIEF")"
 printf '> status: in_progress; waiting_for: none; round: 1\n\n# the brief\n' > "$BRIEF"
 W1="$(worker)"; W2="$(worker)"; W3="$(worker)"
-for s in "$ORCH" "$W1" "$W2" "$W3"; do transcript "$s"; until_true 20 ready "$s"; done
+for s in "$ORCH" "$W1" "$W2" "$W3"; do transcript "$s"; wait_ready "$s"; done
 echo two > "$SHARED/a.txt"
 echo new > "$SHARED/new.txt"
 
@@ -129,7 +138,7 @@ restart() { # restart <session> <mode>
     tmux kill-session -t "=$1"; rm -f "$HOME/.orchestra/sessions/$1.ready"
     echo "$2" > "$HOME/fake-mode"
     "$BIN" resume "$1" > /dev/null
-    until_true 20 ready "$1"
+    wait_ready "$1"
 }
 restart "$W2" menu
 at_menu() { tmux capture-pane -p -t "=$W2:" | grep -qF "Yes, I trust this folder"; }
