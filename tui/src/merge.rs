@@ -188,16 +188,6 @@ fn is_blank(cell: &str) -> bool {
     matches!(cell.to_lowercase().as_str(), "" | "-" | "—" | "none")
 }
 
-/// Whether a table cell is the id of an issue, such as "R1", "#2" or
-/// "Issue 3".
-fn is_issue_id(cell: &str) -> bool {
-    let cell = cell.trim_matches(['*', '`']).to_lowercase();
-    let (prefix, digits) = cell.split_at(cell.find(|c: char| c.is_ascii_digit()).unwrap_or(0));
-    let is_prefix =
-        prefix == "issue " || prefix.chars().all(|c| c == '#' || c.is_ascii_lowercase());
-    !prefix.is_empty() && is_prefix && digits.bytes().all(|b| b.is_ascii_digit())
-}
-
 /// The status in an issue's line "- **Status:** open", with or without the
 /// bold and the dash.
 fn status_line(line: &str) -> Option<&str> {
@@ -226,28 +216,35 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
             let is_name = |h: &String| h.trim_matches('*').eq_ignore_ascii_case(name);
             table.header.iter().position(is_name)
         };
-        let status = column("Status");
         let is_issues =
-            column("Severity").is_some() || (column("Id").is_some() && status.is_some());
+            table.header.is_empty() || column("Id").is_some() || column("Severity").is_some();
+        let status = column("Status").unwrap_or(2);
         for row in &table.rows {
-            let id = row[0].clone();
-            let status = row.get(status.unwrap_or(2));
-            if is_blank(&id) {
+            let mut id = row[0].clone();
+            let is_open = if is_issues {
+                let status = row.get(status);
                 // A review without issues fills the table with one blank row.
-                if is_issues && status.is_some_and(|s| !is_blank(s)) {
-                    open.push("an issue without an id".to_string());
+                if is_blank(&id) && status.is_none_or(|s| is_blank(s)) {
+                    continue;
                 }
-                continue;
+                !status.is_some_and(|s| settled(s))
+            } else {
+                // Another table, such as a list of checks: only a row that
+                // says so is an open issue.
+                row.iter().any(|c| {
+                    let cell = c.trim_matches(['*', '`']).to_lowercase();
+                    matches!(cell.as_str(), "open" | "needs-you")
+                })
+            };
+            if is_blank(&id) {
+                id = "an issue without an id".to_string();
             }
-            // In another table, a row counts when it has the id of an issue
-            // that no table before it lists.
-            if !is_issues && (!is_issue_id(&id) || ids.contains(&id)) {
-                continue;
-            }
-            if !status.is_some_and(|s| settled(s)) {
+            if is_open && !open.contains(&id) {
                 open.push(id.clone());
             }
-            ids.push(id);
+            if is_issues {
+                ids.push(id);
+            }
         }
     }
     // The part above the first heading, then one part for each heading: its
@@ -1002,6 +999,16 @@ mod tests {
                 "| Check | Result |\n|---|---|\n| t | pass |\n\n| R1 | low | open | a |",
                 "R1",
             ),
+            // No id and no severity column, or no header.
+            (
+                "| # | Issue | Status |\n|---|---|---|\n| 1 | Race in stop | open |",
+                "1",
+            ),
+            (
+                "| Issue | Status |\n|---|---|\n| Race in stop | open |",
+                "Race in stop",
+            ),
+            ("| Race in stop | high | open |", "Race in stop"),
             // Other spellings of the status line, or none.
             ("### Race in stop\n\n- **Status**: open", "Race"),
             ("### Race in stop\n\nStatus: open", "Race"),
@@ -1019,6 +1026,11 @@ mod tests {
         // of statuses, and a later table that names a settled issue.
         assert!(open(&format!(
             "{HEAD}| R1 | low | resolved | a |\n\n| Check | Status |\n|---|---|\n| t | pass |\n\nStatus: open, resolved, withdrawn, needs-you.\n\n### Fixed\n\n| Issue | Commit |\n|---|---|\n| R1 | abc |"
+        ))
+        .is_empty());
+        // A table of test cases inside a settled issue.
+        assert!(open(&format!(
+            "{HEAD}| R1 | low | resolved | a |\n\n### R1: a\n\n- **Status:** resolved\n\n| Case | Result |\n|---|---|\n| T1 | pass |"
         ))
         .is_empty());
     }
