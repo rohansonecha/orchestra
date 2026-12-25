@@ -5117,8 +5117,8 @@ impl App {
 
     /// Stop a session's agent to free its memory and CPU. It stays listed
     /// as Stopped; Enter resumes the same conversation. Records the stop in
-    /// Session.stopped and ~/.orchestra/logs/suspend.log. False when it was
-    /// left running (see `session::stop`).
+    /// Session.stopped and ~/.orchestra/logs/suspend.log. False when this
+    /// call did not stop it (see `session::stop`).
     pub(crate) fn suspend_session(
         &mut self,
         idx: usize,

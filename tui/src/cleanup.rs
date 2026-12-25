@@ -137,8 +137,8 @@ pub fn session_may_stop(f: StopFacts) -> bool {
     f.pane == PaneState::Idle && !f.attached && !f.looping && !f.waited_on
 }
 
-/// Stop a member's agent and log why. False when it was left running (see
-/// `session::stop`).
+/// Stop a member's agent and log why. False when this call did not stop it
+/// (see `session::stop`).
 pub fn stop_member(sess: &mut Session, why: &str) -> bool {
     let stopped = session::stop(sess, StopReason::Finished, 0);
     if stopped {
@@ -356,7 +356,9 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            if !stop_member(&mut sess, &format!("task {s} is done")) {
+            if stop_member(&mut sess, &format!("task {s} is done")) {
+                r.stopped.push(sess.name.clone());
+            } else if session::tmux_alive(&sess.name) {
                 // Its agent still works there; the next cleanup takes it.
                 r.kept.push(format!(
                     "{} ({}): a message is on its way to it",
@@ -364,7 +366,6 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
                 ));
                 continue;
             }
-            r.stopped.push(sess.name.clone());
         }
         let Some((repo_root, wt, branch)) = sess.owned_worktree() else {
             continue;
