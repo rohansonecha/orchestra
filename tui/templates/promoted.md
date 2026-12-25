@@ -4,9 +4,9 @@
 
 **Goal:** the work in your brief, now on its own card: a sub-task of "{{parent}}" (task {{parent_id}}).
 
-You were a worker of that task; orchestra made you a sub-task (`orchestra task worker promote`). Your conversation and your brief stay the same.
+{{origin}}
 
-## What changed
+## How you work
 
 - **Folder:** {{folder}}
 - **Brief:** {{brief}}

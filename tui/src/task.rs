@@ -13,6 +13,7 @@ use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
 use crate::phases::Phases;
+use crate::promote;
 use crate::repo;
 use crate::session::{self, Session};
 use crate::spawn;
@@ -727,11 +728,18 @@ pub fn worker_prompt(role: Role, title: &str, task_id: &str, brief: &Path) -> St
     )
 }
 
+/// A session that `start_worker` started, and its card when it has its own.
+#[derive(Debug)]
+pub struct Fresh {
+    pub session: Session,
+    pub card: Option<promote::Card>,
+}
+
 /// What `start_worker` did.
 #[derive(Debug)]
 pub enum Started {
     /// A new session was started with the brief in its first prompt.
-    New(Session),
+    New(Fresh),
     /// The role's running agent was sent the brief.
     Sent(Session),
     /// The role's stopped agent was resumed and sent the brief.
@@ -739,7 +747,7 @@ pub enum Started {
     /// The role's stopped agent could not be resumed (`why`), so a new
     /// session, without its conversation, was started with the brief.
     Replaced {
-        new: Session,
+        new: Fresh,
         old: String,
         why: String,
     },
@@ -749,7 +757,8 @@ impl Started {
     /// The worker's session.
     pub fn session(&self) -> &Session {
         match self {
-            Self::New(s) | Self::Sent(s) | Self::Resumed(s) | Self::Replaced { new: s, .. } => s,
+            Self::New(f) | Self::Replaced { new: f, .. } => &f.session,
+            Self::Sent(s) | Self::Resumed(s) => s,
         }
     }
 }
@@ -821,16 +830,21 @@ pub struct WorkerStart<'a> {
     pub title: Option<&'a str>,
     /// The model of a new worker; None: the task's, else the phase's.
     pub model: Option<&'a Target>,
-    /// Start a new worker even when the role has one.
+    /// Start a new worker even when the role has one: then the new one is a
+    /// sub-task with its own card.
     pub parallel: bool,
+    /// Keep an extra worker on the task's own card.
+    pub same_card: bool,
     /// Allow a new worker's directory to be outside a git repo.
     pub no_repo: bool,
 }
 
 /// Give a worker the brief. Unless `parallel`, the agent `worker_for` picks
 /// is sent it, resumed first when stopped; otherwise (or when resuming
-/// fails: `Started::Replaced`) a new session starts in the orchestrator's
-/// worktree.
+/// fails: `Started::Replaced`) a new session starts. The first of a role runs
+/// on the task's card, in the orchestrator's worktree. An extra one gets its
+/// own card and worktree, unless `same_card`; a replacement goes where the old
+/// one was.
 pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Started, String> {
     let role = w.role;
     if role == Role::Orchestrator {
@@ -870,7 +884,10 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                     return Ok(Started::Resumed(s));
                 }
                 Err(why) => {
-                    let new = new_worker(db, task_id, w, &brief, &orch)
+                    let apart = db
+                        .task_for_session(&s.id)
+                        .is_some_and(|(t, _)| t.id != task_id);
+                    let new = new_worker(db, task_id, w, &brief, &orch, apart)
                         .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
                     return Ok(Started::Replaced {
                         new,
@@ -881,7 +898,8 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
             }
         }
     }
-    new_worker(db, task_id, w, &brief, &orch).map(Started::New)
+    let apart = w.parallel && !w.same_card && pick_worker(db, task_id, role).is_some();
+    new_worker(db, task_id, w, &brief, &orch, apart).map(Started::New)
 }
 
 /// `brief`, a watched document of the task whose directory is `dir`, was
@@ -926,7 +944,8 @@ fn worker_title(task: &str, role: Role, brief: &Path, title: Option<&str>) -> St
     format!("{task} · {part}")
 }
 
-/// Start a new worker session in the orchestrator's worktree. `brief` is the
+/// Start a new worker session: in the orchestrator's worktree, or as a
+/// sub-task with its own card and worktree when `apart`. `brief` is the
 /// canonical path of `w.brief`.
 fn new_worker(
     db: &mut Db,
@@ -934,7 +953,8 @@ fn new_worker(
     w: &WorkerStart,
     brief: &Path,
     orch: &Session,
-) -> Result<Session, String> {
+    apart: bool,
+) -> Result<Fresh, String> {
     let role = w.role;
     let dir = worker_dir(orch, w.no_repo)?;
     let phases = db.phases();
@@ -952,6 +972,14 @@ fn new_worker(
     let mut sess = Session::new(name, prompt, dir, target.backend);
     sess.model = target.model.clone();
     sess.title = Some(worker_title(&title, role, brief, w.title));
+    if apart {
+        let task = db.task(task_id).ok_or("the task was deleted")?;
+        let card = promote::start_apart(db, &task, role, &mut sess, brief)?;
+        return Ok(Fresh {
+            session: sess,
+            card: Some(card),
+        });
+    }
     db.add_member(task_id, &sess.id, role)
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if let Err(e) = session::spawn(&sess) {
@@ -961,7 +989,25 @@ fn new_worker(
         return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
     }
     session::save_session(&sess);
-    Ok(sess)
+    Ok(Fresh {
+        session: sess,
+        card: None,
+    })
+}
+
+/// A session's own card, for a line of output: `sub-task "<title>" (<id>) in
+/// <phase> · branch <branch>`.
+fn card_line(db: &Db, task: &TaskRecord, sess: &Session) -> String {
+    let place = match &sess.branch {
+        Some(b) => format!("branch {b}"),
+        None => format!("runs in {}", sess.worktree_path),
+    };
+    format!(
+        "sub-task \"{}\" ({}) in {} · {place}",
+        sess.display_title(),
+        short_id(&task.id),
+        db.phases().label(&task.phase)
+    )
 }
 
 fn local_time(unix: u64) -> String {
@@ -1276,9 +1322,11 @@ Drive the Kanban task this session belongs to (or --task).
                                       none = each phase's model
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
-  worker start --role <implementer|tester|reviewer> --brief <file> [--title <text>] [--model <target>] [--parallel] [--no-repo]
+  worker start --role <implementer|tester|reviewer> --brief <file> [--title <text>] [--model <target>] [--parallel [--same-card]] [--no-repo]
     hand the brief to the worker that has it, else to the role's agent (message it, or resume it if stopped);
-    --parallel starts another; --title names a new worker on the board (default: the brief's name);
+    --parallel starts another one; when the role has a worker already, the new one is a sub-task with its own
+    card, worktree and branch (--same-card: a worker on this task's card, in its folder);
+    --title names a new worker on the board (default: the brief's name);
     --no-repo allows a worker outside a git repo
   worker promote <session> [--title <text>] [--worktree <dir>]
     turn a worker into a sub-task with its own card, worktree and branch; its conversation goes on;
@@ -1335,6 +1383,7 @@ pub enum Cmd {
         title: Option<String>,
         model: Option<String>,
         parallel: bool,
+        same_card: bool,
         no_repo: bool,
     },
     /// Turn a worker into a sub-task (promote.rs).
@@ -1361,6 +1410,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
     let mut flags: std::collections::HashMap<&'static str, String> =
         std::collections::HashMap::new();
     let mut parallel = false;
+    let mut same_card = false;
     let mut no_repo = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
@@ -1368,6 +1418,10 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             "-h" | "--help" => return Err(USAGE.into()),
             "--parallel" => {
                 parallel = true;
+                continue;
+            }
+            "--same-card" => {
+                same_card = true;
                 continue;
             }
             "--no-repo" => {
@@ -1473,12 +1527,16 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             let r = need(&flags, "worker start", "--role")?;
             let role = Role::parse(&r).ok_or_else(|| format!("unknown role: {r}"))?;
             let brief = PathBuf::from(need(&flags, "worker start", "--brief")?);
+            if same_card && !parallel {
+                return Err("--same-card needs --parallel".into());
+            }
             Cmd::WorkerStart {
                 role,
                 brief,
                 title: flags.get("--title").cloned(),
                 model: flags.get("--model").cloned(),
                 parallel,
+                same_card,
                 no_repo,
             }
         }
@@ -1760,6 +1818,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             title,
             model,
             parallel,
+            same_card,
             no_repo,
         } => {
             may_drive(&who, &task.id)?;
@@ -1787,6 +1846,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     title: title.as_deref(),
                     model: model.as_ref(),
                     parallel,
+                    same_card,
                     no_repo,
                 },
             )?;
@@ -1803,7 +1863,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
             match &started {
-                Started::New(_) | Started::Replaced { .. } => {
+                Started::New(f) | Started::Replaced { new: f, .. } => {
                     let target = Target {
                         backend: s.backend,
                         model: s.model.clone(),
@@ -1815,6 +1875,18 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         s.name,
                         brief.display()
                     );
+                    if let Some(card) = &f.card {
+                        println!("It has its own card: {}", card_line(&db, &card.task, s));
+                        if card.uncommitted > 0 {
+                            println!(
+                                "{} uncommitted file(s) in {} are not in its worktree; commit what it needs.",
+                                card.uncommitted,
+                                orchestrator_session(&db, &task.id)
+                                    .map(|o| o.worktree_path)
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
                     if let Started::Replaced { old, why, .. } = &started {
                         println!(
                             "It is a new agent without the conversation of {old}, which could not be resumed: {why}. Put what it needs from {old} in the brief."
@@ -1844,16 +1916,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 worktree.as_deref(),
             )?;
             let name = &p.session.name;
-            let place = match &p.session.branch {
-                Some(b) => format!("branch {b}"),
-                None => format!("runs in {}", p.session.worktree_path),
-            };
-            println!(
-                "Promoted {name} to sub-task \"{}\" ({}) in {} · {place}",
-                p.session.display_title(),
-                short_id(&p.task.id),
-                db.phases().label(&p.task.phase)
-            );
+            println!("Promoted {name} to {}", card_line(&db, &p.task, &p.session));
             if p.uncommitted > 0 {
                 println!(
                     "{} uncommitted file(s) stay in {}; it was told to move its own.",
@@ -2833,6 +2896,7 @@ mod tests {
             title: None,
             model: None,
             parallel: false,
+            same_card: false,
             no_repo: false,
         }
     }
@@ -3104,6 +3168,7 @@ mod tests {
                     "--title",
                     "Chat",
                     "--parallel",
+                    "--same-card",
                     "--no-repo"
                 ]),
                 &seed()
@@ -3114,10 +3179,32 @@ mod tests {
                 role: Role::Implementer,
                 title: Some(t),
                 parallel: true,
+                same_card: true,
                 no_repo: true,
                 ..
             } if t == "Chat"
         ));
+        let start = "worker start --role implementer --brief x";
+        let start = |more: &str| {
+            let a: Vec<String> = start
+                .split(' ')
+                .chain(more.split_whitespace())
+                .map(str::to_string)
+                .collect();
+            parse_cli(&a, &seed()).map(|(cmd, _)| cmd)
+        };
+        assert!(matches!(
+            start("--parallel").unwrap(),
+            Cmd::WorkerStart {
+                parallel: true,
+                same_card: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            start("--same-card").unwrap_err(),
+            "--same-card needs --parallel"
+        );
         assert!(matches!(
             parse_cli(&args(&["worker", "promote", "w-1"]), &seed()).unwrap().0,
             Cmd::WorkerPromote { session, title: None, worktree: None } if session == "w-1"

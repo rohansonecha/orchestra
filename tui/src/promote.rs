@@ -6,6 +6,9 @@
 //
 // Until the database is written, a failure puts everything back. A worker
 // deleted meanwhile stays deleted, and its new sub-task and worktree go too.
+//
+// `start_apart` starts a new worker as such a sub-task right away
+// (`orchestra task worker start --parallel`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
@@ -67,7 +70,7 @@ struct Folder {
     repo: Repo,
     path: PathBuf,
     branch: String,
-    /// Made by `promote`, so removed again when it fails.
+    /// Made here, so removed again on a failure.
     created: bool,
 }
 
@@ -165,24 +168,22 @@ pub fn promote(
     };
 
     let title = sess.display_title();
-    let plan = docs::path(&task.id, Role::Orchestrator.doc());
-    let text = plan_text(&Facts {
-        title: &title,
-        parent: &parent_title,
-        parent_id: &parent.id,
-        parent_session: &parent_session,
-        place: &place,
-        old_dir: Path::new(&old.worktree_path),
-        dir: Path::new(&sess.worktree_path),
-        branch: sess.branch.as_deref().unwrap_or_default(),
-        uncommitted,
-        brief: brief.as_deref(),
-    });
-    let written = std::fs::create_dir_all(paths::task_dir(&task.id))
-        .and_then(|()| std::fs::write(&plan, text));
-    if let Err(e) = written {
-        eprintln!("cannot write {}: {e}", plan.display());
-    }
+    let plan = write_plan(
+        &task.id,
+        &Facts {
+            title: &title,
+            parent: &parent_title,
+            parent_id: &parent.id,
+            parent_session: &parent_session,
+            place: &place,
+            old_dir: Path::new(&old.worktree_path),
+            dir: Path::new(&sess.worktree_path),
+            branch: sess.branch.as_deref().unwrap_or_default(),
+            uncommitted,
+            brief: brief.as_deref(),
+            started: false,
+        },
+    );
     // Another process may have started the agent in the old folder or saved
     // its old copy meanwhile, and `resume` takes the folder that is on disk.
     session::kill_tmux(name);
@@ -215,6 +216,121 @@ pub fn promote(
         uncommitted,
         told,
     })
+}
+
+/// A new worker that got its own card.
+#[derive(Debug)]
+pub struct Card {
+    pub task: TaskRecord,
+    /// Uncommitted files in the parent's folder: it does not see them.
+    pub uncommitted: usize,
+}
+
+/// Start `sess`, a new worker of `parent` that is not running yet, as a
+/// sub-task with its own card, worktree and branch. An error leaves nothing.
+pub(crate) fn start_apart(
+    db: &mut Db,
+    parent: &TaskRecord,
+    role: Role,
+    sess: &mut Session,
+    brief: &Path,
+) -> Result<Card, String> {
+    let old_dir = PathBuf::from(&sess.worktree_path);
+    let (place, uncommitted) = if repo::is_inside_repo(&old_dir) {
+        (Place::New, uncommitted_files(&old_dir))
+    } else {
+        (Place::Stay, 0)
+    };
+    let folder = folder(&place, &old_dir, &sess.name)?;
+    if let Some(f) = &folder {
+        move_to(sess, f);
+    }
+    let undo = |db: &mut Db, task: Option<&TaskRecord>, id: &str| {
+        if let Some(t) = task {
+            let _ = db.undo_promote_member(&t.id, &parent.id, role);
+        }
+        let _ = db.forget_member(id);
+        if let Some(t) = task {
+            let _ = std::fs::remove_dir_all(paths::task_dir(&t.id));
+        }
+        // Written by `session::spawn` before it starts tmux.
+        let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{id}.md")));
+        if let Some(f) = &folder {
+            f.undo();
+        }
+    };
+
+    let label = Target {
+        backend: sess.backend,
+        model: sess.model.clone(),
+    }
+    .label();
+    let phase = phase_of(db, parent, role);
+    let task = db
+        .add_member(&parent.id, &sess.id, role)
+        .and_then(|()| db.promote_member(&sess.id, parent, &phase, Some(&label)));
+    let task = match task {
+        Ok(task) => task,
+        Err(e) => {
+            undo(db, None, &sess.id);
+            return Err(format!("task DB write failed: {e}"));
+        }
+    };
+
+    let parent_title = lead::task_title(db, parent);
+    let plan = write_plan(
+        &task.id,
+        &Facts {
+            title: &sess.display_title(),
+            parent: &parent_title,
+            parent_id: &parent.id,
+            parent_session: &db.orchestrator_of(&parent.id).unwrap_or_default(),
+            place: &place,
+            old_dir: &old_dir,
+            dir: Path::new(&sess.worktree_path),
+            branch: sess.branch.as_deref().unwrap_or_default(),
+            // None of them are its own, so it has none to move.
+            uncommitted: 0,
+            brief: Some(brief),
+            started: true,
+        },
+    );
+    sess.prompt.push_str(&format!(
+        "You have a card of your own, a sub-task of \"{parent_title}\". Read {} too: it says which folder to work in and how to report.\n",
+        plan.display()
+    ));
+    if let Err(e) = session::spawn(sess) {
+        undo(db, Some(&task), &sess.id);
+        return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
+    }
+    session::save_session(sess);
+    Ok(Card { task, uncommitted })
+}
+
+/// Write the plan.md of the sub-task `task_id`. Returns its path.
+fn write_plan(task_id: &str, f: &Facts) -> PathBuf {
+    let plan = docs::path(task_id, Role::Orchestrator.doc());
+    let written = std::fs::create_dir_all(paths::task_dir(task_id))
+        .and_then(|()| std::fs::write(&plan, plan_text(f)));
+    if let Err(e) = written {
+        eprintln!("cannot write {}: {e}", plan.display());
+    }
+    plan
+}
+
+/// Make `f` the folder of `sess`.
+fn move_to(sess: &mut Session, f: &Folder) {
+    sess.worktree_path = f.path.display().to_string();
+    sess.repo_root = Some(f.repo.root.display().to_string());
+    sess.base_ref = Some(f.repo.base_ref.clone());
+    sess.branch = Some(f.branch.clone());
+}
+
+/// The phase a sub-task made for a worker of `role` starts in.
+fn phase_of(db: &Db, parent: &TaskRecord, role: Role) -> String {
+    db.phases()
+        .of_role(role)
+        .map_or_else(|| parent.phase.clone(), |p| p.key.clone())
 }
 
 /// What `check` found out about a worker.
@@ -393,18 +509,12 @@ fn settle(
     // marks the session as resumed and records the conversation's id.
     switch::switch(sess, &target)?;
     if let Some(f) = folder {
-        sess.worktree_path = f.path.display().to_string();
-        sess.repo_root = Some(f.repo.root.display().to_string());
-        sess.base_ref = Some(f.repo.base_ref.clone());
-        sess.branch = Some(f.branch.clone());
+        move_to(sess, f);
     }
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         sess.title = Some(t.to_string());
     }
-    let phase = db
-        .phases()
-        .of_role(role)
-        .map_or_else(|| parent.phase.clone(), |p| p.key.clone());
+    let phase = phase_of(db, parent, role);
     let task = db
         .promote_member(&sess.id, parent, &phase, Some(&target.label()))
         .map_err(|e| format!("task DB write failed: {e}"))?;
@@ -450,7 +560,13 @@ struct Facts<'a> {
     branch: &'a str,
     uncommitted: usize,
     brief: Option<&'a Path>,
+    /// Started as a sub-task (`start_apart`), not promoted to one.
+    started: bool,
 }
+
+/// How a promoted worker, and one started apart, got its card.
+const PROMOTED: &str = "You were a worker of that task; orchestra made you a sub-task (`orchestra task worker promote`). Your conversation and your brief stay the same.";
+const STARTED: &str = "The orchestrator of that task started you next to its other workers, so orchestra gave you a card of your own. Do what your brief says.";
 
 fn plan_text(f: &Facts) -> String {
     let (dir, old) = (f.dir.display().to_string(), f.old_dir.display().to_string());
@@ -458,6 +574,7 @@ fn plan_text(f: &Facts) -> String {
     let folder = match f.place {
         Place::New => format!("{dir}, your own worktree on branch `{branch}`. Work and commit only there; the parent merges that branch. It starts at the last commit of {old}."),
         Place::Adopt(..) => format!("{dir}, the worktree you made, on branch `{branch}`. Work and commit only there; the parent merges that branch."),
+        Place::Stay if f.started => format!("{dir}, the same as the parent's orchestrator."),
         Place::Stay => format!("{dir}, as before."),
     };
     let edits = if *f.place == Place::New && f.uncommitted > 0 {
@@ -473,11 +590,12 @@ fn plan_text(f: &Facts) -> String {
         |b| b.display().to_string(),
     );
     let report = if f.brief.is_some() {
-        "Through the status line of your brief, as before: \"waiting_for: orchestrator\" there still means the parent's orchestrator."
+        "Through the status line of your brief: \"waiting_for: orchestrator\" there still means the parent's orchestrator."
     } else {
         "With the command in the next line: say when you are done or blocked."
     };
     TEMPLATE
+        .replace("{{origin}}", if f.started { STARTED } else { PROMOTED })
         .replace("{{folder}}", &folder)
         .replace("{{brief}}", &brief)
         .replace("{{edits}}", &edits)
@@ -627,7 +745,7 @@ mod tests {
 
     #[test]
     fn plan_text_says_where_and_how() {
-        let text = |place: &Place, uncommitted: usize, brief: Option<&Path>| {
+        let plan = |started: bool, place: &Place, uncommitted: usize, brief: Option<&Path>| {
             let t = plan_text(&Facts {
                 title: "chat",
                 parent: "GUI",
@@ -639,11 +757,15 @@ mod tests {
                 branch: "worktree-w",
                 uncommitted,
                 brief,
+                started,
             });
             assert!(!t.contains("{{"), "{t}");
             assert_eq!(docs::parse_status(&t).unwrap().state, "in_progress");
             assert!(t.contains("orchestra resume s1 "), "{t}");
             t
+        };
+        let text = |place: &Place, uncommitted: usize, brief: Option<&Path>| {
+            plan(false, place, uncommitted, brief)
         };
         let brief = Some(Path::new("/x/brief.md"));
         let t = text(&Place::New, 2, brief);
@@ -659,5 +781,19 @@ mod tests {
         let t = text(&Place::New, 0, None);
         assert!(t.contains("none recorded"), "{t}");
         assert!(t.contains("With the command in the next line"), "{t}");
+        assert!(t.contains("You were a worker of that task"), "{t}");
+
+        let t = plan(true, &Place::New, 0, brief);
+        for want in [
+            "a sub-task of \"GUI\" (task p1)",
+            "started you next to its other workers",
+            "/new, your own worktree on branch `worktree-w`",
+            "**Brief:** /x/brief.md",
+        ] {
+            assert!(t.contains(want), "{want}: {t}");
+        }
+        assert!(!t.contains("promote"), "{t}");
+        let t = plan(true, &Place::Stay, 0, brief);
+        assert!(!t.contains("as before"), "{t}");
     }
 }

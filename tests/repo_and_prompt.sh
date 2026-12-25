@@ -286,8 +286,26 @@ start_worker --parallel --brief "$CHAT"
 CHAT_WORKER="$(started_worker)"
 check "parallel: named after its brief" "$(title_of "$CHAT_WORKER")" "t · brief-chat"
 transcript "$CHAT_WORKER"
-start_worker --parallel --brief "$STATE" --title State
-check "parallel: named by --title" "$(title_of "$(started_worker)")" "t · State"
+check "parallel: says that it has its own card" "$(has "It has its own card: sub-task \"t · brief-chat\"" "$OUT")" yes
+CHAT_TASK="$(task_of "$CHAT_WORKER")"
+role_of() { sql "select role from task_sessions where session_id = '$(field "$1" id)'"; }
+check "parallel: a sub-task of the task" "$(sql "select parent_id from tasks where id = '$CHAT_TASK'")" "$MODEL_TASK"
+check "parallel: its orchestrator" "$(role_of "$CHAT_WORKER")" orchestrator
+check "parallel: its own branch" "$(field "$CHAT_WORKER" branch)" "worktree-$CHAT_WORKER"
+check "parallel: its own worktree" "$(field "$CHAT_WORKER" worktree_path)" "$REPO/.orchestra/worktrees/$CHAT_WORKER"
+CHAT_PLAN="$HOME/.orchestra/tasks/$CHAT_TASK/plan.md"
+check "parallel: its plan.md names the brief" "$(has "$CHAT" "$(cat "$CHAT_PLAN" || true)")" yes
+check "parallel: its first prompt names the plan.md" "$(has "$CHAT_PLAN" "$(field "$CHAT_WORKER" prompt)")" yes
+start_worker --parallel --same-card --brief "$STATE" --title State
+SAME="$(started_worker)"
+check "parallel: named by --title" "$(title_of "$SAME")" "t · State"
+check "--same-card: on the task's card" "$(task_of "$SAME") $(role_of "$SAME")" "$MODEL_TASK implementer"
+check "--same-card: in the task's folder" "$(field "$SAME" worktree_path)" "$(field "$MODEL_ORCH" worktree_path)"
+spawn_in "$REPO" --project web
+FIRST_TASK="$(task_of "$(started)")"
+run_in "$HOME" task worker start --task "$FIRST_TASK" --role implementer --parallel --brief "$HOME/brief.md"
+FIRST="$(started_worker)"
+check "--parallel, first of its role: on the task's card" "$(task_of "$FIRST") $(role_of "$FIRST")" "$FIRST_TASK implementer"
 LINE="$("$BIN" task status --task "$MODEL_TASK" | grep -F brief-chat.md || true)"
 check "task status: the brief's state" "$(has "in_progress, waiting for none, round 1" "$LINE")" yes
 check "task status: the brief's worker" "$(has "$CHAT_WORKER" "$LINE")" yes
@@ -417,6 +435,9 @@ rows() { sql "select (select count(*) from session_log), (select count(*) from t
 ROWS="$(rows)"
 prompts() { ls "$HOME/.orchestra/prompts" | wc -l; }
 PROMPTS="$(prompts)"; BEFORE="$(prompt_files)"
+# How many tasks, task folders, worktrees and branches there are.
+made() { echo "$(sql "select count(*) from tasks") $(ls "$HOME/.orchestra/tasks" | wc -l) $(git -C "$REPO" worktree list | wc -l) $(git -C "$REPO" branch | wc -l)"; }
+MADE="$(made)"
 RC=0; OUT="$(PATH="$HOME/shim:$PATH" "$BIN" task worker start --task "$MODEL_TASK" \
     --role implementer --parallel --brief "$STATE" 2>&1)" || RC=$?
 check "failed start: non-zero exit" "$([ "$RC" -ne 0 ] && echo yes || echo no)" yes
@@ -424,6 +445,7 @@ check "failed start: says so" "$(has "spawn failed" "$OUT")" yes
 check "failed start: no rows left" "$(rows)" "$ROWS"
 check "failed start: no prompt file left" "$(prompts)" "$PROMPTS"
 check "failed start: no first prompt left" "$(prompt_files)" "$BEFORE"
+check "failed start: no task, folder, worktree or branch left" "$(made)" "$MADE"
 STATUS="$("$BIN" task status --task "$MODEL_TASK")"
 check "failed start: not in task status" "$(grep -qF deleted <<<"$STATUS" && echo "$STATUS" || echo no)" no
 [ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
