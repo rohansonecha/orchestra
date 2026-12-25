@@ -478,7 +478,8 @@ fn models_json(pi: &[(String, String, String)]) -> Value {
 
 fn set_default_model(v: &Value) -> Answer {
     let target = model_of(v)?.ok_or_else(|| bad("model is missing"))?;
-    let mut config = Config::load();
+    // Not saved over a file that cannot be read.
+    let mut config = Config::read().map_err(|e| bad(&e))?;
     config.default_backend = target.backend;
     config.set_model(target.backend, target.model);
     config.save();

@@ -335,11 +335,28 @@ impl<T: Clone + Send + 'static> Kept<T> {
 const TAILSCALE_WAIT: Duration = Duration::from_secs(6);
 
 /// The Tailscale logins that may use the GUI: `web_users` in config.json,
-/// else the owner of this node.
+/// else the owner of this node. Nobody when config.json cannot be read: it
+/// may say that the owner is not one of them.
 fn users() -> Vec<String> {
-    match Config::load().web_users {
-        Some(users) => users,
-        None => owner_within(TAILSCALE_WAIT).into_iter().collect(),
+    static LOGGED: Mutex<String> = Mutex::new(String::new());
+    let config = Config::read();
+    let error = config.as_ref().err().cloned().unwrap_or_default();
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if *logged != error {
+        if !error.is_empty() {
+            eprintln!("nobody may sign in through Tailscale: {error}");
+        }
+        *logged = error;
+    }
+    drop(logged);
+    users_in(config, || owner_within(TAILSCALE_WAIT))
+}
+
+fn users_in(config: Result<Config, String>, owner: impl Fn() -> Option<String>) -> Vec<String> {
+    match config.map(|c| c.web_users) {
+        Ok(Some(users)) => users,
+        Ok(None) => owner().into_iter().collect(),
+        Err(_) => Vec::new(),
     }
 }
 
@@ -675,6 +692,18 @@ mod tests {
         assert_eq!(url(3000).as_deref(), Some("http://box.ts.net"));
         assert_eq!(url(420), None);
         assert_eq!(served_url(&json!({}), 8420), None);
+    }
+
+    #[test]
+    fn an_unreadable_config_lets_nobody_in() {
+        let owner = || Some("me@example.com".to_string());
+        let config = |web_users| Config {
+            web_users,
+            ..Config::default()
+        };
+        assert_eq!(users_in(Ok(config(None)), owner), ["me@example.com"]);
+        assert!(users_in(Ok(config(Some(vec![]))), owner).is_empty());
+        assert!(users_in(Err("cut short".into()), owner).is_empty());
     }
 
     #[test]

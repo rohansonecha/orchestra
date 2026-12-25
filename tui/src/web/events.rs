@@ -16,6 +16,8 @@ const STATE_EVERY: Duration = Duration::from_millis(1500);
 /// Something is sent at least this often, so that both ends notice a dead
 /// connection.
 const ALIVE_EVERY: Duration = Duration::from_secs(15);
+/// How often to ask whether the page may still have this.
+const ASK_EVERY: Duration = Duration::from_secs(15);
 /// A phone that is gone takes nothing: give its thread back.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Streams at the same time.
@@ -65,8 +67,17 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
         chat: None,
     };
     let (mut state_at, mut sent_at) = (None::<Instant>, Instant::now());
+    let mut asked_at = Instant::now();
     loop {
         let round = Instant::now();
+        // The token can be replaced while a page is open. On a clock of its
+        // own: a busy board always has something to send.
+        if asked_at.elapsed() >= ASK_EVERY {
+            if auth::refuse(req).is_some() {
+                return Ok(());
+            }
+            asked_at = Instant::now();
+        }
         let mut out = String::new();
         if state_at.is_none_or(|t| t.elapsed() >= STATE_EVERY) {
             state_at = Some(round);
@@ -76,10 +87,6 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
             out.push_str(&page.chat(body));
         }
         if out.is_empty() && sent_at.elapsed() >= ALIVE_EVERY {
-            // The token can be replaced while a page is open.
-            if auth::refuse(req).is_some() {
-                return Ok(());
-            }
             out.push_str(": alive\n\n");
         }
         if !out.is_empty() {

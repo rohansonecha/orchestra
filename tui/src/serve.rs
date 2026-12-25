@@ -32,6 +32,16 @@ const PWA_HTML: &str = include_str!("pwa.html");
 
 /// The largest JSON body taken.
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// The request line and all headers.
+const MAX_HEAD: u64 = 64 * 1024;
+/// For answers that do not set their own. No other site may frame a page:
+/// through Tailscale it would be signed in, and take the user's clicks.
+const DEFAULT_HEADERS: [(&str, &str); 4] = [
+    ("Cache-Control", "no-store"),
+    ("X-Frame-Options", "DENY"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+];
 /// More than this of a refused body is not read.
 const MAX_DRAIN: u64 = 16 * 1024 * 1024;
 const UPLOAD_PATH: &str = "/api/uploads";
@@ -88,37 +98,19 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .ok();
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return write_resp(&mut stream, &Resp::new(400, "text/plain", "Bad Request"));
-    }
-    let (path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
-    let mut req = Req {
-        method: parts[0].to_string(),
-        path: path.to_string(),
-        query: query
-            .split('&')
-            .filter_map(|kv| kv.split_once('='))
-            .map(|(k, v)| (percent_decode(k), percent_decode(v)))
-            .collect(),
-        headers: Default::default(),
-        body: Vec::new(),
-        peer: stream.peer_addr()?.ip(),
+    let mut req = match read_head(&mut reader, stream.peer_addr()?.ip())? {
+        Head::Req(req) => req,
+        Head::Nothing => return Ok(()),
+        Head::Bad(answer) => {
+            write_resp(&mut stream, &answer)?;
+            // Read on, so the client gets the answer and not a closed connection.
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let _ = std::io::copy(&mut reader.take(MAX_DRAIN), &mut std::io::sink());
+            return Ok(());
+        }
     };
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
-            req.headers
-                .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
+    let path = req.path.clone();
+    let path = path.as_str();
     let content_len: usize = req
         .header("content-length")
         .and_then(|v| v.parse().ok())
@@ -147,6 +139,62 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         return web::events::stream(&req, stream);
     }
     write_resp(&mut stream, &answer(&req))
+}
+
+enum Head {
+    Req(Req),
+    Bad(Resp),
+    Nothing,
+}
+
+/// The request line and headers. Anyone can send them, so at most `MAX_HEAD`
+/// bytes are kept.
+fn read_head(reader: impl BufRead, peer: std::net::IpAddr) -> std::io::Result<Head> {
+    let mut reader = reader.take(MAX_HEAD);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(Head::Nothing);
+    }
+    let too_large = || Head::Bad(json_err(431, "the headers are too large").into());
+    if reader.limit() == 0 {
+        return Ok(too_large());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        let answer = Resp::new(400, "text/plain", "Bad Request");
+        return Ok(Head::Bad(answer));
+    }
+    let (path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
+    let mut req = Req {
+        method: parts[0].to_string(),
+        path: path.to_string(),
+        query: query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+            .collect(),
+        headers: Default::default(),
+        body: Vec::new(),
+        peer,
+    };
+    loop {
+        let mut h = String::new();
+        let n = reader.read_line(&mut h)?;
+        if h == "\r\n" || h == "\n" {
+            break;
+        }
+        if reader.limit() == 0 {
+            return Ok(too_large());
+        }
+        if n == 0 {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            req.headers
+                .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    Ok(Head::Req(req))
 }
 
 /// The answer to a request that may be answered.
@@ -182,6 +230,7 @@ fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
         409 => "Conflict",
         413 => "Content Too Large",
         429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "OK",
     };
@@ -191,8 +240,10 @@ fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
         resp.content_type,
         resp.body.len()
     );
-    if !resp.headers.iter().any(|(k, _)| k == "Cache-Control") {
-        head.push_str("Cache-Control: no-store\r\n");
+    for (k, v) in DEFAULT_HEADERS {
+        if !resp.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
     }
     for (k, v) in &resp.headers {
         head.push_str(&format!("{k}: {v}\r\n"));
@@ -277,9 +328,11 @@ pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(hex) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(hex);
+        // Bytes, not `s[..]`: the next two may be half a character.
+        if let [b'%', hi, lo, ..] = b[i..] {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(hi), hex(lo)) {
+                out.push((hi * 16 + lo) as u8);
                 i += 3;
                 continue;
             }
@@ -1072,6 +1125,67 @@ mod tests {
         ] {
             assert_eq!(posted(json!({ "images": images })).unwrap_err(), error);
         }
+    }
+
+    /// What the server answers to `sent`, over a real connection.
+    fn exchange(sent: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let server = std::thread::spawn(move || handle_conn(stream));
+        client.write_all(sent).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        server.join().unwrap().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_large_head_is_refused_and_not_kept() {
+        let peer = [127, 0, 0, 1].into();
+        let endless = |start: &'static str| {
+            let mut reader = BufReader::new(start.as_bytes().chain(std::io::repeat(b'a')));
+            matches!(read_head(&mut reader, peer), Ok(Head::Bad(r)) if r.status == 431)
+        };
+        assert!(endless("GET /"));
+        assert!(endless("GET / HTTP/1.1\r\nX: "));
+        let many = format!("GET / HTTP/1.1\r\n{}\r\n", "X: a\r\n".repeat(20_000));
+        let answer = exchange(many.as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+        // Cookies and a long address fit.
+        let long = format!("GET /x HTTP/1.1\r\nCookie: {}\r\n\r\n", "a".repeat(32_000));
+        assert!(matches!(
+            read_head(long.as_bytes(), peer),
+            Ok(Head::Req(r)) if r.headers["cookie"].len() == 32_000
+        ));
+    }
+
+    #[test]
+    fn no_answer_can_be_framed() {
+        // Before sign-in, and for a request that is not one.
+        for sent in ["GET /classic HTTP/1.1\r\n\r\n", "GET\r\n\r\n"] {
+            let answer = exchange(sent.as_bytes());
+            for (k, v) in DEFAULT_HEADERS {
+                assert_eq!(answer.matches(&format!("{k}: {v}\r\n")).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn percent_decode_takes_any_text() {
+        for (from, to) in [
+            ("%41b%2fc", "Ab/c"),
+            ("%C3%A9", "é"),
+            ("%aé", "%aé"),
+            ("%é", "%é"),
+            ("%+1%4", "%+1%4"),
+            ("%", "%"),
+        ] {
+            assert_eq!(percent_decode(from), to);
+        }
+        let answer = exchange("GET /x?a=%aé HTTP/1.1\r\n\r\n".as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
     }
 
     #[test]

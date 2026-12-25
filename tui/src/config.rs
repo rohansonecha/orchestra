@@ -2,6 +2,7 @@
 // persisted to ~/.orchestra/config.json.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -48,17 +49,52 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        std::fs::read_to_string(paths::config_file())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::read().unwrap_or_default()
+    }
+
+    /// The defaults when there is no file; an error when there is one that
+    /// cannot be read. Who may use the web GUI must not fall back to defaults.
+    pub fn read() -> Result<Self, String> {
+        Self::read_at(&paths::config_file())
+    }
+
+    fn read_at(path: &Path) -> Result<Self, String> {
+        let failed = |e: String| format!("{}: {e}", path.display());
+        match std::fs::read_to_string(path) {
+            Ok(s) => serde_json::from_str(&s).map_err(|e| failed(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(failed(e.to_string())),
+        }
     }
 
     pub fn save(&self) {
         let _ = std::fs::create_dir_all(paths::state_dir());
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(paths::config_file(), s);
-        }
+        let _ = self.save_at(&paths::config_file());
+    }
+
+    /// Leaves a file that cannot be read alone. `web_users` and `web_url` are
+    /// only set by hand, so the file's are kept: `self` may be older than them.
+    fn save_at(&self, path: &Path) -> Result<(), String> {
+        let now = Self::read_at(path)?;
+        let config = Self {
+            web_users: now.web_users,
+            web_url: now.web_url,
+            ..self.clone()
+        };
+        let text = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
+        // Through a link to the file itself. Nobody reads half a file.
+        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let tmp = path.with_extension(uuid::Uuid::new_v4().simple().to_string());
+        let written = std::fs::write(&tmp, text).and_then(|()| {
+            if let Ok(m) = std::fs::metadata(&path) {
+                std::fs::set_permissions(&tmp, m.permissions())?;
+            }
+            std::fs::rename(&tmp, &path)
+        });
+        written.map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
     }
 
     pub fn suspend_after(&self) -> Option<std::time::Duration> {
@@ -281,6 +317,41 @@ mod tests {
             "google-vertex",
             "gemini-4-neon"
         ));
+    }
+
+    #[test]
+    fn a_broken_file_is_an_error_and_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert_eq!(Config::read_at(&path), Ok(Config::default()));
+        for broken in [
+            "",
+            r#"{"web_users": ["#,
+            r#"{"web_users": ["a@b.c"], "kanban_rhs_pct": "x"}"#,
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(Config::read_at(&path).is_err(), "{broken}");
+            assert!(Config::default().save_at(&path).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn saving_keeps_who_may_use_the_web_gui() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let old = Config {
+            theme: Some("light".into()),
+            ..Config::default()
+        };
+        old.save_at(&path).unwrap();
+        std::fs::write(&path, r#"{"web_users": [], "web_url": "https://x"}"#).unwrap();
+        old.save_at(&path).unwrap();
+        let now = Config::read_at(&path).unwrap();
+        assert_eq!(now.web_users, Some(vec![]));
+        assert_eq!(now.web_url.as_deref(), Some("https://x"));
+        assert_eq!(now.theme.as_deref(), Some("light"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
