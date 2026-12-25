@@ -98,7 +98,8 @@ fn rename_cli() -> anyhow::Result<()> {
 /// orchestra tmux pane runs to reopen a Claude Code session. `claude
 /// --resume` refuses a session that is running as a Claude Code background
 /// session, so attach to those instead; a session open in another terminal
-/// is reported rather than resumed twice.
+/// is reported rather than resumed twice. A session without a transcript,
+/// whose first start failed, is started again with its prompt.
 fn claude_open_cli() -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let args: Vec<String> = std::env::args().skip(2).collect();
@@ -120,11 +121,20 @@ fn claude_open_cli() -> anyhow::Result<()> {
             );
             std::process::exit(1);
         }
-        None => Command::new("claude")
-            .arg("--resume")
-            .arg(id)
-            .args(extra)
-            .exec(),
+        None => {
+            let sess = spawn::find_session(id);
+            let recorded = sess
+                .as_ref()
+                .is_some_and(|s| switch::native_transcript(s).is_some());
+            Command::new("claude")
+                .args(session::claude_open_args(
+                    sess.as_ref(),
+                    recorded,
+                    id,
+                    extra,
+                ))
+                .exec()
+        }
     };
     // exec only returns on failure.
     Err(anyhow::anyhow!("cannot run claude: {err}"))

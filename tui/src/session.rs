@@ -983,6 +983,31 @@ pub fn current_claude_id(id: &str) -> String {
     sess.external_id.clone().unwrap_or_else(|| sess.id.clone())
 }
 
+/// The arguments with which `claude` opens conversation `id`: `--resume`,
+/// or, when `sess` is a session whose first start failed (`recorded`: it has
+/// a transcript), its first start again, with its prompt.
+pub fn claude_open_args(
+    sess: Option<&Session>,
+    recorded: bool,
+    id: &str,
+    extra: &[String],
+) -> Vec<String> {
+    let unstarted = sess.filter(|s| !recorded && s.external_id.is_none() && s.id == id);
+    let flag = if unstarted.is_some() {
+        "--session-id"
+    } else {
+        "--resume"
+    };
+    let mut args = vec![flag.to_string(), id.to_string()];
+    args.extend_from_slice(extra);
+    if let Some(s) = unstarted {
+        if s.origin == Origin::New && !s.prompt.trim().is_empty() {
+            args.extend(["--".to_string(), s.prompt.clone()]);
+        }
+    }
+    args
+}
+
 /// The Claude session whose id, external id or former id is `id`.
 pub(crate) fn claimant<'a>(sessions: &'a mut [Session], id: &str) -> Option<&'a mut Session> {
     sessions.iter_mut().find(|s| {
@@ -2705,6 +2730,23 @@ mod tests {
         );
         assert_eq!(find_running(json, "nope"), None);
         assert_eq!(find_running("not json", "x"), None);
+    }
+
+    #[test]
+    fn claude_open_restarts_a_session_that_never_started() {
+        let extra = ["--model".to_string(), "opus".to_string()];
+        let s = sess(Backend::Claude, "- do x");
+        let open = |s: Option<&Session>, recorded| claude_open_args(s, recorded, "ID", &extra);
+        let first = ["--session-id", "ID", "--model", "opus", "--", "- do x"];
+        let resume = ["--resume", "ID", "--model", "opus"];
+        assert_eq!(open(Some(&s), false), first);
+        assert_eq!(open(Some(&s), true), resume);
+        assert_eq!(open(None, false), resume);
+        let empty = sess(Backend::Claude, " ");
+        assert_eq!(open(Some(&empty), false), first[..4]);
+        let mut moved = sess(Backend::Claude, "do x");
+        moved.external_id = Some("ID".into());
+        assert_eq!(open(Some(&moved), false), resume);
     }
 
     #[test]

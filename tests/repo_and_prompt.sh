@@ -307,6 +307,25 @@ check "cannot be resumed: says what is lost" \
     "$(has "a new agent without the conversation of $STATE_WORKER" "$OUT")" yes
 check "cannot be resumed: says why" "$(has "claude: being updated" "$OUT")" yes
 check "cannot be resumed: the old one is saved as stopped" "$(field "$STATE_WORKER" state)" Completed
+# A new session whose first start fails gets its prompt when it is restarted.
+mv "$HOME/bin/claude" "$HOME/bin/claude.good"
+printf '#!/bin/bash\necho "claude: being updated" >&2\nexit 1\n' > "$HOME/bin/claude"
+chmod +x "$HOME/bin/claude"
+spawn_in "$REPO" --project web
+UNSTARTED="$(started)"; ARGS="$HOME/args-$(field "$UNSTARTED" id)"
+pane_has() { tmux capture-pane -p -t "=$UNSTARTED:" | grep -qF "$1"; }
+until_true 20 pane_has "exited right after starting" || true
+check "first start fails: the pane says so" "$(pane_has "exited right after starting" && echo yes || echo no)" yes
+# From now on `claude` works, and notes the arguments of each new session.
+cat > "$HOME/bin/claude" <<'EOF'
+#!/bin/bash
+[ "$1" != --session-id ] || printf '%s\n' "$@" > "$HOME/args-$2"
+exec "$HOME/bin/claude.good" "$@"
+EOF
+tmux send-keys -t "=$UNSTARTED:" Enter
+until_true 20 test -s "$ARGS" || true
+check "first start fails: the restart has the prompt" "$(has "number$N" "$(cat "$ARGS" 2>/dev/null)")" yes
+mv "$HOME/bin/claude.good" "$HOME/bin/claude"
 # A tmux that cannot start a session.
 mkdir -p "$HOME/shim"
 cat > "$HOME/shim/tmux" <<EOF
