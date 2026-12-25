@@ -148,35 +148,44 @@ fn delete_one(db: &Db, s: &Session, out: &mut Deleted) {
     out.ids.push(s.id.clone());
 }
 
-/// The work that is lost when `sess` is deleted: uncommitted files and
-/// commits in its worktree, or its unmerged branch when only that is left.
-pub fn unsaved_work(sess: &Session) -> Option<String> {
-    let (repo, wt, branch) = sess.owned_worktree()?;
-    let base = sess.base_ref.as_deref().unwrap_or("HEAD");
-    if wt.exists() {
-        return worktree::pending_changes(&wt, base);
-    }
-    // The cleanup of a Done task keeps the branch when it is not merged.
-    let there = crate::repo::git(
-        &repo,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ],
-    );
-    (there.is_some() && !worktree::is_merged(&repo, &branch, base))
-        .then(|| format!("branch {branch}, not merged into {base}"))
-}
-
-/// `unsaved_work` of several sessions as one text; None when nothing is lost.
-pub fn unsaved_text(sessions: &[&Session]) -> Option<String> {
-    let lost: Vec<String> = sessions
+/// The work that is lost when `going` is deleted (see `with_workers`), as one
+/// text naming the sessions; None when nothing is lost.
+pub fn unsaved_text(going: &[&Session]) -> Option<String> {
+    let lost: Vec<String> = going
         .iter()
-        .filter_map(|s| Some(format!("“{}”: {}", s.display_title(), unsaved_work(s)?)))
+        .filter_map(|s| {
+            Some(format!(
+                "“{}”: {}",
+                s.display_title(),
+                unsaved_work(s, going)?
+            ))
+        })
         .collect();
     (!lost.is_empty()).then(|| lost.join("; "))
+}
+
+/// The part of it in `sess`: files and commits of its worktree, and commits
+/// of its branch.
+fn unsaved_work(sess: &Session, going: &[&Session]) -> Option<String> {
+    let (repo, wt, branch) = sess.owned_worktree()?;
+    if !wt.exists() {
+        // The cleanup of a Done task keeps the branch when it is not merged;
+        // it counts a squash merge too.
+        let base = sess.base_ref.as_deref().unwrap_or("HEAD");
+        if !repo.exists() || worktree::is_merged(&repo, &branch, base) {
+            return None;
+        }
+    }
+    // Two sessions of a task may have the same commits: neither saves the
+    // other's, since both go.
+    let branches: Vec<String> = going
+        .iter()
+        .filter_map(|s| s.owned_worktree())
+        .filter(|(r, _, _)| *r == repo)
+        .map(|(_, _, b)| b)
+        .collect();
+    let branches: Vec<&str> = branches.iter().map(String::as_str).collect();
+    worktree::lost_with(&repo, &wt, &branch, &branches)
 }
 
 #[cfg(test)]
@@ -221,45 +230,129 @@ mod tests {
         assert!(db.members_of(&t.id).is_empty());
     }
 
+    /// A session with a worktree of its own in `repo`.
+    fn working_in(repo: &crate::repo::Repo, name: &str) -> Session {
+        let wt = worktree::create_worktree(repo, name).unwrap();
+        let mut s = session(name);
+        s.worktree_path = wt.path.to_string_lossy().into();
+        s.repo_root = Some(repo.root.to_string_lossy().into());
+        s.base_ref = Some(repo.base_ref.clone());
+        s.branch = Some(wt.branch);
+        s
+    }
+
+    fn git(dir: impl AsRef<std::path::Path>, args: &[&str]) {
+        testutil::sh(dir.as_ref(), args);
+    }
+
+    fn commit(s: &Session, file: &str) {
+        std::fs::write(std::path::Path::new(&s.worktree_path).join(file), file).unwrap();
+        git(&s.worktree_path, &["add", "."]);
+        git(&s.worktree_path, &["commit", "-qm", file]);
+    }
+
+    fn lost(s: &Session) -> Option<String> {
+        unsaved_work(s, &[s])
+    }
+
     #[test]
     fn unsaved_work_names_what_is_lost() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::repo::detect(&testutil::clone_fixture(tmp.path())).unwrap();
-        let wt = worktree::create_worktree(&repo, "job").unwrap();
-        let mut s = session("job");
-        s.worktree_path = wt.path.to_string_lossy().into();
-        s.repo_root = Some(repo.root.to_string_lossy().into());
-        s.base_ref = Some(repo.base_ref.clone());
-        s.branch = Some(wt.branch.clone());
-        assert_eq!(unsaved_work(&s), None);
-        std::fs::write(wt.path.join("new.txt"), "x").unwrap();
-        assert_eq!(unsaved_work(&s).unwrap(), "1 uncommitted file(s)");
+        let s = working_in(&repo, "job");
+        assert_eq!(lost(&s), None);
+        let wt = std::path::PathBuf::from(&s.worktree_path);
+        std::fs::write(wt.join("new.txt"), "x").unwrap();
+        assert_eq!(lost(&s).unwrap(), "1 uncommitted file(s)");
         assert_eq!(
             unsaved_text(&[&s, &session("b")]).unwrap(),
             "“Job”: 1 uncommitted file(s)"
         );
-        testutil::sh(&wt.path, &["add", "."]);
-        testutil::sh(
-            &wt.path,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-qm",
-                "x",
-            ],
-        );
-        assert!(unsaved_work(&s).unwrap().contains("1 commit(s) not on"));
+        commit(&s, "new.txt");
+        assert_eq!(lost(&s).unwrap(), "1 commit(s) on no other branch");
+        // Another branch or a remote has it: nothing is lost.
+        git(&wt, &["branch", "copy"]);
+        assert_eq!(lost(&s), None);
+        git(&wt, &["branch", "-D", "copy"]);
+        git(&wt, &["push", "-q", "origin", "HEAD:refs/heads/pushed"]);
+        assert_eq!(lost(&s), None);
         // Done: the cleanup removed the worktree and kept the branch.
-        worktree::remove_worktree_keep_branch(&repo.root, &wt.path).unwrap();
-        let left = unsaved_work(&s).unwrap();
-        assert!(
-            left.starts_with("branch worktree-job, not merged"),
-            "{left}"
+        commit(&s, "more.txt");
+        worktree::remove_worktree_keep_branch(&repo.root, &wt).unwrap();
+        assert_eq!(lost(&s).unwrap(), "1 commit(s) on no other branch");
+        worktree::delete_branch(&repo.root, s.branch.as_deref().unwrap()).unwrap();
+        assert_eq!(lost(&s), None);
+    }
+
+    #[test]
+    fn commits_are_unsaved_in_a_repo_without_a_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        git(tmp.path(), &["init", "-q", "-b", "main"]);
+        git(tmp.path(), &["commit", "-q", "--allow-empty", "-m", "one"]);
+        let repo = crate::repo::detect(tmp.path()).unwrap();
+        assert_eq!(repo.base_ref, "HEAD");
+        let s = working_in(&repo, "job");
+        assert_eq!(lost(&s), None);
+        commit(&s, "a");
+        assert_eq!(lost(&s).unwrap(), "1 commit(s) on no other branch");
+        git(tmp.path(), &["merge", "-q", s.branch.as_deref().unwrap()]);
+        assert_eq!(lost(&s), None);
+    }
+
+    #[test]
+    fn commits_are_unsaved_when_the_base_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::repo::detect(&testutil::clone_fixture(tmp.path())).unwrap();
+        let mut s = working_in(&repo, "job");
+        s.base_ref = Some("origin/pruned".into());
+        assert_eq!(lost(&s), None);
+        commit(&s, "a");
+        assert_eq!(lost(&s).unwrap(), "1 commit(s) on no other branch");
+    }
+
+    #[test]
+    fn commits_are_unsaved_when_the_worktree_left_its_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::repo::detect(&testutil::clone_fixture(tmp.path())).unwrap();
+        let s = working_in(&repo, "job");
+        commit(&s, "a");
+        git(
+            &s.worktree_path,
+            &["switch", "-q", "--detach", "origin/trunk"],
         );
-        worktree::delete_branch(&repo.root, &wt.branch).unwrap();
-        assert_eq!(unsaved_work(&s), None);
+        assert_eq!(lost(&s).unwrap(), "1 commit(s) on no other branch");
+        // And one on no branch at all.
+        commit(&s, "b");
+        assert_eq!(lost(&s).unwrap(), "2 commit(s) on no other branch");
+        // A branch that is not the session's stays.
+        git(&s.worktree_path, &["switch", "-q", "-c", "mine"]);
+        assert_eq!(lost(&s).unwrap(), "1 commit(s) on no other branch");
+    }
+
+    #[test]
+    fn sessions_that_go_together_do_not_save_each_others_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::repo::detect(&testutil::clone_fixture(tmp.path())).unwrap();
+        let (a, b) = (working_in(&repo, "a"), working_in(&repo, "b"));
+        commit(&a, "x");
+        git(
+            &b.worktree_path,
+            &["merge", "-q", a.branch.as_deref().unwrap()],
+        );
+        assert_eq!(unsaved_text(&[&a]), None);
+        assert_eq!(
+            unsaved_text(&[&a, &b]).unwrap(),
+            "“A”: 1 commit(s) on no other branch; “B”: 1 commit(s) on no other branch"
+        );
+    }
+
+    #[test]
+    fn a_failing_check_counts_as_unsaved_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = crate::repo::detect(&testutil::clone_fixture(tmp.path())).unwrap();
+        let s = working_in(&repo, "job");
+        std::fs::write(repo.root.join(".git/HEAD"), "broken").unwrap();
+        let text = lost(&s).unwrap();
+        assert!(text.contains("could not check"), "{text}");
     }
 }

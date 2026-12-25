@@ -126,8 +126,9 @@ items of the chat, so what comes before your first one is `total` minus yours.
 ```
 
 **Deleting** a chat or a task removes its worktree and branch. When that loses
-uncommitted or unmerged work, the answer is 409 with an `error` that names it;
-the same request with `?force=1` deletes anyway. While a chat switches to
+uncommitted files, or commits that no other branch, remote or tag has, the
+answer is 409 with an `error` that names it; so it is when git cannot tell. The
+same request with `?force=1` deletes anyway. While a chat switches to
 another model, `stop`, `resume` and deleting it answer 409.
 
 `needs_rohan.gate` is null when the document asks something else than its

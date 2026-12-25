@@ -171,6 +171,10 @@ R="$(api DELETE "tasks/$TASK")"
 is "unsaved work: refused" "$(code "$R")" 409
 has "unsaved work: named" "$R" "“Login”: 1 uncommitted file(s)"
 is "unsaved work: kept" "$([ -e "$CWD/unsaved" ] && echo kept || echo gone)" kept
+git -C "$CWD" add . && git -C "$CWD" -c user.name=t -c user.email=t@t commit -qm work
+R="$(api DELETE "tasks/$TASK")"
+is "a commit, no remote: refused" "$(code "$R")" 409
+has "a commit, no remote: named" "$R" "1 commit(s) on no other branch"
 is "forced" "$(json "$(api DELETE "tasks/$TASK?force=1")" "v['message']")" "Deleted “Login”"
 is "its worktree" "$([ -e "$CWD" ] && echo there || echo gone)" gone
 is "its tmux session" "$(tmux has-session -t "=$NAME" 2>/dev/null && echo there || echo gone)" gone

@@ -5357,15 +5357,11 @@ impl App {
             _ => {
                 // First press — arm. Say what would be lost.
                 let s = &self.sessions[idx];
-                let what = match s.owned_worktree() {
-                    Some((_, wt, _)) => {
-                        let base = s.base_ref.as_deref().unwrap_or("HEAD");
-                        match worktree::pending_changes(&wt, base) {
-                            Some(changes) => format!("tmux + worktree with {changes} + state"),
-                            None => "tmux + worktree + state".to_string(),
-                        }
-                    }
-                    None => "tmux + state; directory kept".to_string(),
+                let going = crate::delete::with_workers(&self.db, s, &self.sessions);
+                let what = match (crate::delete::unsaved_text(&going), s.owned_worktree()) {
+                    (Some(lost), _) => format!("tmux + worktree + state; LOSES {lost}"),
+                    (None, Some(_)) => "tmux + worktree + state".to_string(),
+                    (None, None) => "tmux + state; directory kept".to_string(),
                 };
                 self.pending_delete = Some(idx);
                 self.status_message = format!(
