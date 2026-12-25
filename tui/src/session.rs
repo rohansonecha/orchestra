@@ -518,7 +518,9 @@ const MAX_PROMPT_BYTES: usize = 128 * 1024 - 1;
 /// The prompt `sess`'s agent is first started with; None when it has none
 /// or continues a conversation.
 fn first_prompt(sess: &Session) -> Option<&str> {
-    let has = !sess.prompt.trim().is_empty() && sess.origin == Origin::New;
+    // With an external id `launch_commands` only resumes.
+    let has =
+        !sess.prompt.trim().is_empty() && sess.origin == Origin::New && sess.external_id.is_none();
     has.then_some(sess.prompt.as_str())
 }
 
@@ -2627,6 +2629,16 @@ mod tests {
             forget_prompt_in(&paths::sessions_dir(), &s.id, false),
             "a prompt file was left"
         );
+    }
+
+    #[test]
+    fn a_session_with_a_conversation_has_no_first_prompt() {
+        for backend in [Backend::Pi, Backend::Claude, Backend::Codex] {
+            let mut s = sess(backend, "do x");
+            assert_eq!(first_prompt(&s), Some("do x"));
+            s.external_id = Some("abc".into());
+            assert_eq!(first_prompt(&s), None);
+        }
     }
 
     #[test]
