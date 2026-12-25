@@ -17,6 +17,9 @@ DB="$HOME/.orchestra/orchestra.db"
 REPO="$HOME/repo"
 mkdir -p "$HOME/bin" "$HOME/.orchestra" "$REPO"
 echo box > "$HOME/fake-mode"
+# A token for this server alone (web/auth.rs).
+TOKEN="$(printf '0123456789abcdef%.0s' 1 2 3 4)"
+(umask 077; echo "$TOKEN" > "$HOME/.orchestra/web-token")
 # The fake adds rows to a transcript that exists: make a new session's.
 cat > "$HOME/bin/claude" <<EOF
 #!/bin/bash
@@ -63,7 +66,7 @@ soon() { # soon <name> <seconds> <command...>: it succeeds in that time
 }
 # api <method> <path> [body]: the answer, then its status on a line of its own.
 api() {
-    curl -s -m 40 -X "$1" -H "Origin: http://127.0.0.1:$PORT" ${3:+-d "$3"} -w '\n%{http_code}' \
+    curl -s -m 40 -X "$1" -H "Authorization: Bearer $TOKEN" ${3:+-d "$3"} -w '\n%{http_code}' \
         "http://127.0.0.1:$PORT/api/v2/$2"
 }
 code() { tail -1 <<<"$1"; }
@@ -186,7 +189,7 @@ for i in $(seq 20); do
     tmux new-session -d -s "s$i" "sleep 300"
 done
 sleep 1.1
-SECS="$(curl -s -o "$HOME/state.json" -w '%{time_total}' "http://127.0.0.1:$PORT/api/v2/state")"
+SECS="$(curl -s -o "$HOME/state.json" -w '%{time_total}' -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/v2/state")"
 is "all are there" "$(python3 -c "import json; print(sum(c['status']=='ready' for c in json.load(open('$HOME/state.json'))['chats']))")" 20
 is "state in $SECS s" "$(python3 -c "print($SECS < 1)")" True
 
