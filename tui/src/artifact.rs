@@ -265,11 +265,54 @@ fn lock_name(id: &str) -> String {
 
 /// What the names of this machine's Sailboxes start with.
 fn prefix() -> Result<String, String> {
-    let own = std::env::var("SAILBOX_ID").unwrap_or_default();
+    let own = own_box()?;
     Ok(format!(
         "{}-artifact-",
         machine_id(&paths::state_dir(), &own)?
     ))
+}
+
+/// Where Sail writes a box's own id.
+const IDENTITY: &[&str] = &[
+    "/run/sailbox/identity.env",
+    "/run/sailbox/identity-public.env",
+];
+
+/// The Sailbox this runs on; empty when it is none. Read each time: a copy of
+/// this box goes on with this process and its environment, where SAILBOX_ID is
+/// still the original's.
+fn own_box() -> Result<String, String> {
+    let env = std::env::var("SAILBOX_ID").unwrap_or_default();
+    let test = std::env::var("ORCHESTRA_SAIL_IDENTITY").ok();
+    match test.filter(|_| crate::tmux::test_mode()) {
+        Some(file) => own_box_in(&[&file], &env),
+        None => own_box_in(IDENTITY, &env),
+    }
+}
+
+/// `env` counts only when no file is there. A file that does not tell is an
+/// error: with a wrong id the original's artifacts could be ended.
+fn own_box_in(files: &[&str], env: &str) -> Result<String, String> {
+    let mut there = false;
+    for f in files {
+        match std::fs::read_to_string(f) {
+            Ok(text) => {
+                there = true;
+                let id = repo::env_file_entries(&text)
+                    .into_iter()
+                    .find(|(k, _)| k == "SAILBOX_ID");
+                if let Some((_, id)) = id {
+                    return Ok(id);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => there = true,
+        }
+    }
+    if there {
+        return Err(format!("cannot read this Sailbox's id in {}", files[0]));
+    }
+    Ok(env.to_string())
 }
 
 /// An id for this machine's ~/.orchestra, kept in a file. `own_box`: the
@@ -281,7 +324,13 @@ fn machine_id(state_dir: &Path, own_box: &str) -> Result<String, String> {
     let mut words = kept.split_whitespace();
     if let Some(id) = words.next() {
         let made_on = words.next().unwrap_or_default();
-        if own_box.is_empty() || made_on.is_empty() || made_on == own_box {
+        if own_box.is_empty() || made_on == own_box {
+            return Ok(id.to_string());
+        }
+        if made_on.is_empty() {
+            // Note where it belongs, so that a later copy differs.
+            std::fs::write(&path, format!("{id} {own_box}\n"))
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             return Ok(id.to_string());
         }
     }
@@ -545,12 +594,91 @@ fn is_secret_name(name: &str) -> bool {
             "web-token",
             "credentials",
             "credentials.json",
+            ".credentials.json",
+            "auth.json",
+            "hosts.yml",
+            ".claude",
+            ".codex",
+            ".config",
+            ".docker",
             "service-account.json",
         ]
         .contains(&n.as_str())
         || [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks"]
             .iter()
             .any(|e| n.ends_with(e))
+}
+
+/// Credentials of this machine that no published file may hold: where each is
+/// from (the only part an error may name) and its value.
+fn machine_secrets() -> Vec<(String, String)> {
+    let read = |p: &Path| std::fs::read_to_string(p).unwrap_or_default();
+    let gh = std::env::var_os("GH_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| Some(PathBuf::from(std::env::var_os("XDG_CONFIG_HOME")?).join("gh")))
+        .unwrap_or_else(|| paths::home().join(".config/gh"));
+    let mut all = known_secrets(&read(&paths::env_file()));
+    all.extend(long_enough(
+        "~/.orchestra/web-token",
+        vec![read(&paths::state_dir().join("web-token"))],
+    ));
+    let claude = read(&paths::home().join(".claude/.credentials.json"));
+    all.extend(long_enough("Claude Code's sign-in", json_tokens(&claude)));
+    let codex = read(&paths::codex_dir().join("auth.json"));
+    all.extend(long_enough("Codex's sign-in", json_tokens(&codex)));
+    let gh = read(&gh.join("hosts.yml"));
+    all.extend(long_enough("gh's sign-in", yaml_tokens(&gh)));
+    all
+}
+
+/// Shorter values could be ordinary words.
+const SECRET_LEN: usize = 12;
+
+fn long_enough(name: &str, values: Vec<String>) -> Vec<(String, String)> {
+    values
+        .iter()
+        .map(|v| v.trim())
+        .filter(|v| v.len() >= SECRET_LEN)
+        .map(|v| (name.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Whether a field called `key` holds a credential.
+fn is_token_field(key: &str) -> bool {
+    let k = key.to_lowercase();
+    ["token", "secret", "key", "password"]
+        .iter()
+        .any(|e| k.ends_with(e))
+}
+
+/// The credentials anywhere in a JSON file, such as `accessToken`.
+fn json_tokens(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut left = vec![serde_json::from_str::<Value>(text).unwrap_or_default()];
+    while let Some(v) = left.pop() {
+        match v {
+            Value::Array(items) => left.extend(items),
+            Value::Object(fields) => {
+                for (k, v) in fields {
+                    match v {
+                        Value::String(s) if is_token_field(&k) => found.push(s),
+                        v => left.push(v),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The credentials in gh's hosts.yml: lines like `oauth_token: gho_…`.
+fn yaml_tokens(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|l| l.split_once(':'))
+        .filter(|(k, _)| is_token_field(k.trim()))
+        .map(|(_, v)| v.trim().trim_matches(['"', '\'']).to_string())
+        .collect()
 }
 
 /// The credentials of ~/.orchestra/env: name and value.
@@ -566,7 +694,7 @@ fn known_secrets(env: &str) -> Vec<(String, String)> {
     ];
     repo::env_file_entries(env)
         .into_iter()
-        .filter(|(k, v)| v.len() >= 12 && k.split('_').any(|p| PARTS.contains(&p)))
+        .filter(|(k, v)| v.len() >= SECRET_LEN && k.split('_').any(|p| PARTS.contains(&p)))
         .collect()
 }
 
@@ -915,7 +1043,7 @@ fn clean_up(db: &Db, list: bool) -> Result<(), String> {
     let ours = Ours {
         app_id: sail.app_id(APP)?,
         prefix: prefix()?,
-        own_box: std::env::var("SAILBOX_ID").unwrap_or_default(),
+        own_box: own_box()?,
     };
     let mut failed = None;
     for a in rows.iter().filter(|a| a.ended() && !a.box_id.is_empty()) {
@@ -1163,8 +1291,7 @@ fn publish(
     let dir = dir(&a.id);
     let staged = dir.join("files.new");
     let _ = std::fs::remove_dir_all(&staged);
-    let env = std::fs::read_to_string(paths::env_file()).unwrap_or_default();
-    let copied = copy_files(from, &staged, &paths::state_dir(), &known_secrets(&env));
+    let copied = copy_files(from, &staged, &paths::state_dir(), &machine_secrets());
     if let Err(e) = copied {
         let _ = std::fs::remove_dir_all(if update.is_some() { &staged } else { &dir });
         return Err(format!("not published: {e}"));
@@ -1483,6 +1610,60 @@ mod tests {
     }
 
     #[test]
+    fn an_id_without_a_machine_is_noted_down() {
+        let t = tempfile::tempdir().unwrap();
+        let id = |own: &str| machine_id(t.path(), own).unwrap();
+        let first = id("");
+        assert_eq!(id("sb_1"), first);
+        assert_ne!(id("sb_2"), first);
+    }
+
+    #[test]
+    fn the_box_is_what_sail_wrote_not_the_environment() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("identity.env");
+        let own = || own_box_in(&[path.to_str().unwrap()], "sb_original");
+        assert_eq!(
+            own().unwrap(),
+            "sb_original",
+            "no file: not on Sail, or old"
+        );
+        std::fs::write(&path, "SAILBOX_ID=sb_original\nX=1\n").unwrap();
+        assert_eq!(own().unwrap(), "sb_original");
+        // The same process goes on in a copy of the box.
+        std::fs::write(&path, "X=1\nSAILBOX_ID=\"sb_copy\"\n").unwrap();
+        assert_eq!(own().unwrap(), "sb_copy");
+        std::fs::write(&path, "X=1\n").unwrap();
+        assert!(own().is_err());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(own().is_err(), "there, but unreadable");
+        let second = t.path().join("public.env");
+        std::fs::write(&second, "SAILBOX_ID=sb_copy\n").unwrap();
+        let both = [path.to_str().unwrap(), second.to_str().unwrap()];
+        assert_eq!(own_box_in(&both, "sb_original").unwrap(), "sb_copy");
+    }
+
+    #[test]
+    fn sign_ins_are_found_in_their_files() {
+        let claude = r#"{"claudeAiOauth": {"accessToken": "sk-ant-1", "refreshToken": "sk-ant-2",
+            "expiresAt": 1, "scopes": ["user"]}, "mcpOAuth": {"x|1": {"serverUrl": "https://x", "accessToken": "m"}}}"#;
+        let mut t = json_tokens(claude);
+        t.sort();
+        assert_eq!(t, ["m", "sk-ant-1", "sk-ant-2"]);
+        let codex = r#"{"OPENAI_API_KEY": null, "tokens": {"id_token": "a", "account_id": "no"}}"#;
+        assert_eq!(json_tokens(codex), ["a"]);
+        assert!(json_tokens("not json").is_empty());
+        let gh = "github.com:\n    users:\n        me:\n            oauth_token: gho_1\n    user: me\n    oauth_token: \"gho_2\"\n";
+        assert_eq!(yaml_tokens(gh), ["gho_1", "gho_2"]);
+        assert!(long_enough("n", vec!["short".into(), " ".into()]).is_empty());
+        assert_eq!(
+            long_enough("n", vec!["long enough 1\n".into()])[0].1,
+            "long enough 1"
+        );
+    }
+
+    #[test]
     fn secrets_are_random() {
         let (a, b) = (random_hex(64), random_hex(64));
         assert_eq!(a.len(), 64);
@@ -1542,6 +1723,17 @@ mod tests {
             (".env", "A=1", ".env looks like a secret"),
             ("sub/server.pem", "x", "server.pem looks like a secret"),
             (".ssh/config", "x", ".ssh looks like a secret"),
+            (
+                ".credentials.json",
+                "{}",
+                ".credentials.json looks like a secret",
+            ),
+            ("a/auth.json", "{}", "auth.json looks like a secret"),
+            ("gh/hosts.yml", "x", "hosts.yml looks like a secret"),
+            (".claude/x", "x", ".claude looks like a secret"),
+            (".codex/x", "x", ".codex looks like a secret"),
+            (".config/x", "x", ".config looks like a secret"),
+            (".docker/x", "x", ".docker looks like a secret"),
             (
                 "key.txt",
                 concat!("-----BEGIN RSA PRIVATE", " KEY-----"),

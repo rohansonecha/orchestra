@@ -17,7 +17,10 @@ mkdir -p "$O/sessions" "$S"
 echo "SAIL_API_KEY=$KEY" > "$O/env"
 python3 "$HERE/lib/fake-sail.py" "$S" "$KEY" & STUB=$!
 for _ in $(seq 100); do [ -s "$S/port" ] && break; sleep 0.1; done
-export ORCHESTRA_SAIL_API="http://127.0.0.1:$(cat "$S/port")" SAILBOX_ID=sb_self
+export ORCHESTRA_SAIL_API="http://127.0.0.1:$(cat "$S/port")" SAILBOX_ID=sb_stale
+# This box's id is what Sail wrote, not what the environment says.
+export ORCHESTRA_SAIL_IDENTITY="$HOME/identity.env"; echo "SAILBOX_ID=sb_self" > "$ORCHESTRA_SAIL_IDENTITY"
+unset GH_CONFIG_DIR XDG_CONFIG_HOME CODEX_HOME
 fake() { curl -s "$ORCHESTRA_SAIL_API/test/$1"; }
 
 PASS=0; FAIL=0; OUT=""; RC=0
@@ -91,6 +94,16 @@ as one-id publish "$W/bad"; check "a secret file" "$OUT" ".env looks like a secr
 rm "$W/bad/.env"; echo "key = '$KEY'" > "$W/bad/x.js"
 as one-id publish "$W/bad"; check "a key in a file" "$OUT" "x.js holds the value of SAIL_API_KEY"
 hasnt "the key is not printed" "$OUT" "$KEY"
+mkdir -p "$HOME/.claude" "$HOME/.codex" "$HOME/.config/gh"
+echo web-token-0123456789 > "$O/web-token"
+echo '{"claudeAiOauth":{"accessToken":"claude-0123456789"}}' > "$HOME/.claude/.credentials.json"
+echo '{"tokens":{"access_token":"codex-0123456789"}}' > "$HOME/.codex/auth.json"
+printf 'github.com:\n    oauth_token: gho_0123456789\n' > "$HOME/.config/gh/hosts.yml"
+for t in "web-token-0123456789=~/.orchestra/web-token" "claude-0123456789=Claude Code's sign-in" "codex-0123456789=Codex's sign-in" "gho_0123456789=gh's sign-in"; do
+    echo "a ${t%%=*} b" > "$W/bad/x.js"
+    as one-id publish "$W/bad"; check "the value of ${t#*=}" "$OUT" "x.js holds the value of ${t#*=}"
+    hasnt "which is not printed" "$OUT" "${t%%=*}"
+done
 as two-id publish "$W/page.html" --update "$PAGE"; check "another task's artifact" "$OUT" "belongs to another task"
 as two-id delete "$PAGE"; check "nor deleted" "$OUT" "belongs to another task"
 same "no row for what was refused" "$(sql 'select count(*) from artifacts')" 4
@@ -155,6 +168,14 @@ fake "add?id=sb_self&name=$MACHINE-artifact-self&age=5000" >/dev/null
 tmux kill-session -t =orchestra-watch; sql "delete from watcher_lease"; "$BIN" task list >/dev/null
 until_is "an old unknown one is ended" "fake list | grep -c 'sb_old .* terminated'" 1
 same "all others stay" "$(fake list | grep running | cut -d' ' -f1 | xargs)" "sb_young sb_other sb_app sb_self"
+
+echo "--- a copy of this box ---"
+# The watcher that already runs goes on in the copy, with its old environment.
+echo "SAILBOX_ID=sb_copy" > "$ORCHESTRA_SAIL_IDENTITY"
+sql "update artifacts set box_id = 'sb_young' where id = '$PAGE'"
+until_is "the watcher looked at the original's Sailbox" "field $PAGE box_id" ""
+check "and left it alone" "$(fake list)" "sb_young $MACHINE-artifact-young running"
+hasnt "the copy has a prefix of its own" "$(cat "$O/machine-id")" "$MACHINE"
 
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ]
