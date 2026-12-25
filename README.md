@@ -292,6 +292,8 @@ Claude Code and Codex use their own logins and models (for example `/switch clau
 
 The models of a provider named `sail` in that file are kept up to date: `orchestra watch` asks Sail once a day, `orchestra models refresh [--dry-run]` does it at once, and `orchestra models` shows the last check. `maxTokens` is capped at 131072 and at a quarter of the context window, because Sail refuses a request whose input and output together reach the window. Fields you edited and models you deleted by hand stay as you left them; delete `~/.orchestra/sail-models.json` to have deleted ones added again. The previous file is kept as `models.json.orchestra-backup`. A model Sail withdraws goes away once nothing uses it, and comes back with your edits if Sail offers it again. Your default project's orchestrator tells you what changed, which new models lack data and so were not added, and when the sync has failed for more than 3 days. A key changed in `~/.orchestra/env` is used at the next sync.
 
+Some models accept only a few images per request (GLM-5.3-Flash: 8), counting those of earlier turns. `pi/extensions/image-limit.js` leaves the oldest ones out of the request, so the conversation goes on; the conversation itself keeps them. For a model whose limit it does not know, one turn fails and the next message goes through.
+
 A new pi session starts on the model set with `/model`, or else `ORCHESTRA_PROVIDER` / `ORCHESTRA_MODEL` from `~/.orchestra/env`, or else pi's own default. You can also switch inside a pi session with pi's `/model`, and the change survives restarts.
 
 Global instructions can be shared across agents: pi reads `~/.pi/agent/AGENTS.md` and Codex reads `~/.codex/AGENTS.md`. Make both symlinks to your `~/.claude/CLAUDE.md` and every agent follows the same rules.
@@ -380,6 +382,7 @@ orchestra/
 ├── tui/templates/       # task document templates and role notes (built into the binary)
 ├── pi/
 │   ├── extensions/claude-look.ts   # Claude Code-style tool rendering for pi
+│   ├── extensions/image-limit.js   # leaves old images out for models that limit them
 │   ├── themes/                     # orchestra-dark and orchestra-light pi themes
 │   └── models.json.example         # OpenAI-compatible provider template
 ├── docs/switching-agents.md        # what carries over in a switch, and why

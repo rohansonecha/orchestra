@@ -863,7 +863,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             app.activity
                 .get(&s.name)
                 .and_then(|a| a.error.as_deref())
-                .map(|e| format!("Failing: {e} · a reply starts a new turn"))
+                .map(|e| format!("Failing: {e} · a reply tries again, /switch changes the model"))
         } else {
             None
         };

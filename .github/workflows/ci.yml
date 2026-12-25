@@ -38,6 +38,8 @@ jobs:
         run: cargo test
       - name: phone page
         run: for t in ../tests/pwa_*.mjs; do node "$t"; done
+      - name: pi extension
+        run: node ../tests/image_limit.mjs
       - name: gh and git credentials
         run: bash ../tests/gh_credential.sh
       - name: install.sh and the GitHub token
