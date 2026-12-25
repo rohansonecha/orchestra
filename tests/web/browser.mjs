@@ -68,6 +68,8 @@ async function until(what, f, ms = 15000) {
     await new Promise(r => setTimeout(r, 100));
   }
 }
+/** A press on a button of the box must leave the focus in the field, or the phone's keyboard closes. */
+const focusKept = async after => assert.ok(await box().evaluate(el => document.activeElement === el), `the field has the focus after ${after}`);
 const boxIs = (l, text) => until(`the box holds "${text}"`, async () => await l.inputValue() === text);
 async function openMenu() {
   if (phone) {
@@ -228,7 +230,16 @@ try {
     if (phone) await box().tap(press); else await box().click(press);
     await until('the caret is in the first line', () => box().evaluate(el => el.selectionStart <= 3));
 
+    const chooser = page.waitForEvent('filechooser');
+    const add = button('Add images', page.locator('.dock'));
+    if (phone) await add.tap(); else await add.click();
+    await chooser;
+    await focusKept('a press on Add images');
+
     if (phone) {
+      await box().evaluate(el => el.blur());
+      await page.locator('.dock .cbox-row').tap({ position: { x: 20, y: 10 } }); // above the image button
+      await focusKept('a tap beside the tall text');
       assert.ok(await box().evaluate(el => parseFloat(getComputedStyle(el).fontSize)) >= 16, 'iOS does not zoom in');
       const missed = await page.evaluate(() => ['[aria-label="Add images"]', '.cbox-send'].filter(s => {
         const b = document.querySelector(`.dock ${s}`), r = b.getBoundingClientRect();
@@ -269,7 +280,10 @@ try {
   await step('send and reply', async () => {
     await openChat('Alpha task');
     await box().fill('hello there');
-    if (phone) await send(); else await box().press('Enter');
+    if (phone) {
+      await page.locator('.dock .cbox-send').tap();
+      await focusKept('Send');
+    } else await box().press('Enter');
     await boxIs(box(), '');
     await show(answer('hello there'));
     await gone(page.locator('.pendings .msg')); // it is in the conversation, and only there

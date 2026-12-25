@@ -153,7 +153,10 @@ function Box({ draftKey, placeholder, autofocus, disabled, onSend, onSent, onSto
       ${!img.id && !img.failed && html`<${Spinner} />`}
       <button type="button" aria-label="Remove image" onPointerDown=${keep} onClick=${() => drafts.removeImages(draftKey, [img])}><${Icon} name="close" size=${13} /></button>
     </div>`)}</div>`}
-    <div class="cbox-row" onPointerDown=${keep}>
+    <div class="cbox-row" onPointerDown=${keep} onClick=${e => {
+      // The space beside a tall text. A click: iOS may not open the keyboard for a focus on pointerdown.
+      if (e.target === e.currentTarget) el.current.focus();
+    }}>
       <${IconButton} icon="image" label="Add images" size=${20} onClick=${() => picker.current.click()} />
       <input ref=${picker} type="file" accept="image/*" multiple hidden onChange=${e => {
         add([...e.currentTarget.files]);
