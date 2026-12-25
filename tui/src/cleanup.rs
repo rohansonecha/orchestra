@@ -138,8 +138,8 @@ pub fn session_may_stop(f: StopFacts) -> bool {
 
 /// Stop a member's agent and log why. False when it was left running (see
 /// `session::stop`).
-pub fn stop_member(sess: &mut Session, why: &str) -> bool {
-    let stopped = session::stop(sess, StopReason::Finished, 0);
+pub fn stop_member(db: &Db, sess: &mut Session, why: &str) -> bool {
+    let stopped = session::stop(Some(db), sess, StopReason::Finished, 0);
     if stopped {
         log(&format!("stopped {} ({why})", sess.name));
     }
@@ -180,7 +180,7 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
         } else {
             format!("task {s} moved to {to}; {} done", m.role.doc().file)
         };
-        if stop_member(&mut sess, &why) {
+        if stop_member(db, &mut sess, &why) {
             stopped.push(sess.name.clone());
         }
     }
@@ -332,7 +332,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             continue;
         };
         if session::tmux_alive(&sess.name) {
-            if !stop_member(&mut sess, &format!("task {s} is done")) {
+            if !stop_member(db, &mut sess, &format!("task {s} is done")) {
                 // Its agent still works there; the next cleanup takes it.
                 r.kept.push(format!(
                     "{} ({}): a message is on its way to it",

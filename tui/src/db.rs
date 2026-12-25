@@ -514,6 +514,17 @@ impl Db {
         Self::open_or_explain(&paths::db_file())
     }
 
+    /// `open_default` for the board's main loop: one try that gives up after
+    /// about 100 ms while another process holds the write lock.
+    pub fn open_now() -> Result<Self, String> {
+        Self::open_now_at(&paths::db_file())
+    }
+
+    fn open_now_at(path: &Path) -> Result<Self, String> {
+        Self::open_waiting(path, Duration::from_millis(100))
+            .map_err(|e| format!("cannot open the database {}: {e}", path.display()))
+    }
+
     /// `open_default` for the database at `path`. Tries again while the
     /// database is locked: two processes that create it at the same moment
     /// can get "database is locked" at once, whatever the busy timeout is.
@@ -538,8 +549,13 @@ impl Db {
     }
 
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        Self::open_waiting(path, Duration::from_secs(5))
+    }
+
+    /// `open`, waiting at most `busy` for each lock another process holds.
+    fn open_waiting(path: &Path, busy: Duration) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
-        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.busy_timeout(busy)?;
         let mut db = Self { conn };
         db.init(Some(path))?;
         Ok(db)
@@ -805,11 +821,16 @@ impl Db {
         read().unwrap_or_default()
     }
 
-    /// Whether a message to this session is being sent or held for it.
+    /// Whether a message to this session is being sent or held for it. True
+    /// when it cannot be read: a session is not stopped on a guess.
     pub fn outbox_waits(&self, session_id: &str) -> bool {
-        self.outbox_rows()
-            .iter()
-            .any(|r| r.session_id == session_id && r.state != crate::outbox::FAILED)
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM outbox WHERE session_id = ?1 AND state <> ?2)",
+                params![session_id, crate::outbox::FAILED],
+                |r| r.get(0),
+            )
+            .unwrap_or(true)
     }
 
     /// Fail a message still being sent by `owner`, not one that another
@@ -2423,6 +2444,32 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn open_now_gives_up_on_a_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        let other = Db::open(&path).unwrap();
+        other.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let start = Instant::now();
+        let e = Db::open_now_at(&path).err().expect("an error");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(e.contains("locked"), "{e}");
+        other.conn.execute_batch("COMMIT").unwrap();
+        assert!(Db::open_now_at(&path).is_ok());
+    }
+
+    #[test]
+    fn an_unreadable_outbox_counts_as_waiting() {
+        let db = Db::open_in_memory().unwrap();
+        assert!(!db.outbox_waits("s1"));
+        db.conn.execute_batch("DROP TABLE outbox").unwrap();
+        assert!(db.outbox_waits("s1"));
     }
 
     #[test]

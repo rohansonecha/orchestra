@@ -2019,26 +2019,26 @@ pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now:
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 /// False, with nothing changed, when orchestra stops it on its own (Idle,
 /// Finished) while a message is on its way to it or held for it.
-pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
+/// `db` is needed for those two reasons only; the caller opens it, since the
+/// board must not wait for a lock.
+pub fn stop(
+    db: Option<&crate::db::Db>,
+    sess: &mut Session,
+    reason: StopReason,
+    idle_minutes: u64,
+) -> bool {
     let _lock = if reason == StopReason::Command {
         None
     } else {
-        match crate::commands::try_stop_lock(&sess.name) {
-            Some(lock) => Some(lock),
-            None => return false,
+        let Some(lock) = crate::commands::try_stop_lock(&sess.name) else {
+            return false;
+        };
+        // Read under the lock: a message may have come since `db` was opened.
+        if db.is_none_or(|db| db.outbox_waits(&sess.id)) {
+            return false;
         }
+        Some(lock)
     };
-    if reason != StopReason::Command {
-        match crate::db::Db::open_default() {
-            Ok(db) if !db.outbox_waits(&sess.id) => {}
-            Ok(_) => return false,
-            // A message may be waiting for it.
-            Err(e) => {
-                crate::watch::log(&format!("{} not stopped: {e}", sess.name));
-                return false;
-            }
-        }
-    }
     kill_tmux(&sess.name);
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Completed;

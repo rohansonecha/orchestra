@@ -529,8 +529,8 @@ pub(crate) struct App {
     pub(crate) outbox: HashMap<String, Vec<OutRow>>,
     /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
-    /// No idle stops before this time: the database could not be opened.
-    pub(crate) idle_retry: Option<Instant>,
+    /// No stops by orchestra before this time: the database could not be opened.
+    pub(crate) stop_retry: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
     pub(crate) cleaning:
         Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
@@ -716,7 +716,7 @@ impl App {
             autopilot: Default::default(),
             task_models: Default::default(),
             tidied: None,
-            idle_retry: None,
+            stop_retry: None,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
@@ -4286,7 +4286,7 @@ impl App {
                     commands::stop_loop(&self.sessions[i].name);
                 }
                 let idle = self.idle_secs(i) / 60;
-                self.suspend_session(i, session::StopReason::Command, idle);
+                self.suspend_session(None, i, session::StopReason::Command, idle);
                 self.status_message = format!(
                     "Suspended {} — its conversation is kept; Enter resumes it",
                     self.sessions[i].display_title()
@@ -4616,14 +4616,31 @@ impl App {
         }
     }
 
-    /// Move session `idx` to `target`, keeping its conversation, and
-    /// restart its tmux session on the new agent.
+    /// The database for stopping agents from the main loop, or None to skip
+    /// this round: a locked database must not hold up the board.
+    fn db_for_stops(&mut self, what: &str) -> Option<Db> {
+        if self.stop_retry.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        match Db::open_now() {
+            Ok(db) => {
+                self.stop_retry = None;
+                Some(db)
+            }
+            Err(e) => {
+                self.stop_retry = Some(Instant::now() + std::time::Duration::from_secs(10));
+                self.status_message = format!("{what} not stopped: {e}");
+                None
+            }
+        }
+    }
+
     /// Stop sessions nobody is using (see Config::suspend_after): not open,
     /// not working, no /loop, local, and no conversation writes for that
     /// long. Their agent process ends; the conversation is kept and Enter
     /// resumes it.
     pub(crate) fn suspend_idle(&mut self) {
-        if self.idle_retry.is_some_and(|t| Instant::now() < t) {
+        if self.stop_retry.is_some_and(|t| Instant::now() < t) {
             return;
         }
         let Some(after) = self.config.suspend_after() else {
@@ -4649,6 +4666,7 @@ impl App {
                         .is_some_and(|t| t.elapsed() >= after)
             })
             .collect();
+        let mut db = None;
         for i in idle {
             let used = self.idle_secs(i);
             // Read fresh: another window, the phone or the watcher may have
@@ -4657,14 +4675,12 @@ impl App {
             if !session::idle_stop_due(created, used, after.as_secs(), now) {
                 continue;
             }
-            // One try a minute: a locked database holds up the board.
-            if let Err(e) = Db::open_default() {
-                self.idle_retry = Some(Instant::now() + std::time::Duration::from_secs(60));
-                self.status_message = format!("Idle sessions not stopped: {e}");
-                return;
+            if db.is_none() {
+                db = self.db_for_stops("Idle sessions");
             }
+            let Some(db) = &db else { return };
             let age = created.map_or(used, |c| now.saturating_sub(c));
-            if self.suspend_session(i, session::StopReason::Idle, used.min(age) / 60) {
+            if self.suspend_session(Some(db), i, session::StopReason::Idle, used.min(age) / 60) {
                 self.status_message = format!(
                     "Suspended {} after {} — Enter resumes it",
                     self.sessions[i].display_title(),
@@ -4752,7 +4768,13 @@ impl App {
         }
         let plan = crate::cleanup::plan_tidy(&input, now);
         let mut stopped = Vec::new();
+        let db = if plan.stop.is_empty() {
+            None
+        } else {
+            self.db_for_stops("Finished agents")
+        };
         for id in &plan.stop {
+            let Some(db) = &db else { break };
             let Some(i) = self.sessions.iter().position(|s| &s.id == id) else {
                 continue;
             };
@@ -4768,7 +4790,7 @@ impl App {
                 task.phase,
                 m.role.doc().file
             );
-            if crate::cleanup::stop_member(&mut self.sessions[i], &why) {
+            if crate::cleanup::stop_member(db, &mut self.sessions[i], &why) {
                 self.last_used.remove(&self.sessions[i].name);
                 stopped.push(self.sessions[i].display_title());
             }
@@ -4825,12 +4847,13 @@ impl App {
     /// left running (see `session::stop`).
     pub(crate) fn suspend_session(
         &mut self,
+        db: Option<&Db>,
         idx: usize,
         reason: session::StopReason,
         idle_minutes: u64,
     ) -> bool {
         let s = &mut self.sessions[idx];
-        let stopped = session::stop(s, reason, idle_minutes);
+        let stopped = session::stop(db, s, reason, idle_minutes);
         if stopped {
             self.last_used.remove(&s.name);
         }
