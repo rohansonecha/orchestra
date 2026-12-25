@@ -158,6 +158,8 @@ pub struct DoneMember {
     pub background: bool,
     /// Seconds the cleanup has waited for it so far (`note_waits`).
     pub waited: u64,
+    /// It has no pane, but its Sailbox is awake: its agent may be at work.
+    pub box_only: bool,
 }
 
 impl DoneMember {
@@ -169,12 +171,32 @@ impl DoneMember {
             stop,
             background,
             waited: 0,
+            box_only: false,
+        }
+    }
+
+    /// A session without a pane whose Sailbox is awake.
+    fn on_box(m: &Member, s: &Session) -> Self {
+        let stop = StopFacts {
+            pane: PaneState::Idle,
+            attached: false,
+            looping: false,
+            waited_on: false,
+        };
+        DoneMember {
+            box_only: true,
+            ..DoneMember::new(m, s, (stop, false))
         }
     }
 
     /// Why it should not be stopped now; None when it may be. Background work
     /// counts only for workers: an orchestrator may leave a server running.
+    /// Without a pane there is nothing to stop: after the wait the cleanup
+    /// itself ends the box.
     fn busy(&self) -> Option<&'static str> {
+        if self.box_only {
+            return (self.waited < BUSY_WORKER_SECS).then_some("its Sailbox still works");
+        }
         let background = self.background && self.role != Role::Orchestrator;
         if session_may_stop(self.stop) && !background {
             return None;
@@ -208,23 +230,11 @@ pub fn stop_member(sess: &mut Session, why: &str) -> bool {
 }
 
 /// After a task moved to `to` (CLI, PWA or TUI): stop its finished workers,
-<<<<<<< main
 /// or every worker when it moved to Done. Only running agents that are not at
 /// work are stopped (`session_may_stop`; for Done also `DoneMember::busy`).
 /// The orchestrator is left alone: a Done task is cleaned up later by
-/// `orchestra watch` (`tidy`), once the orchestrator has had its notice and
-/// gone idle. Returns the names stopped.
-||||||| base
-/// or every worker when it moved to Done. Only running agents whose
-/// pane is idle are stopped. The orchestrator is left alone: a Done task is
-/// cleaned up later by `orchestra watch` (`tidy`), once the orchestrator has
-/// had its notice and gone idle. Returns the names stopped.
-=======
-/// or every worker when it moved to Done. Only running agents whose
-/// pane is idle are stopped. The orchestrator is left alone: a Done task is
-/// cleaned up later by `orchestra watch` (`tidy`), once the orchestrator has
-/// had its notice and gone idle, and so are its Sailboxes (`end_done_boxes`). Returns the names stopped.
->>>>>>> ours
+/// `orchestra watch` (`tidy`), its Sailboxes too, once the orchestrator has had
+/// its notice and gone idle and no worker is at work. Returns the names stopped.
 pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let mut stopped = Vec::new();
     let Some(task) = db.task(task_id) else {
@@ -567,7 +577,8 @@ fn may_clean_with(
 }
 
 /// What `plan_tidy` decides on: the open tasks with their running workers,
-/// and the Done tasks that need cleaning with all their running sessions.
+/// and the Done tasks that need cleaning with all their running sessions, and
+/// those without a pane whose Sailbox is awake.
 fn tidy_input(
     db: &Db,
     tasks_dir: &Path,
@@ -578,6 +589,7 @@ fn tidy_input(
     last_write: impl Fn(&Session) -> Option<u64>,
 ) -> Vec<TidyTask> {
     let phases = db.phases();
+    let boxes = db.remote_live();
     let running = |m: &Member| {
         sessions
             .iter()
@@ -600,9 +612,23 @@ fn tidy_input(
                 continue;
             }
             tidy.done_at = db.transitions_for(&t.id).last().map(|t| t.created_at);
+            // Unread, a box at work would look like none.
+            let Ok(boxes) = &boxes else { continue };
+            let awake = |m: &Member| {
+                boxes.iter().any(|b| {
+                    b.session_id == m.session_id && b.ready_at > 0 && b.state != remote::SLEEPING
+                })
+            };
+            let on_box = |m: &Member| {
+                let s = sessions.iter().find(|s| s.id == m.session_id)?;
+                awake(m).then(|| DoneMember::on_box(m, s))
+            };
             tidy.running = members
                 .iter()
-                .filter_map(|m| running(m).map(|s| DoneMember::new(m, s, look(s))))
+                .filter_map(|m| match running(m) {
+                    Some(s) => Some(DoneMember::new(m, s, look(s))),
+                    None => on_box(m),
+                })
                 .collect();
         } else {
             let briefs = db.worker_briefs(&t.id);
@@ -661,15 +687,15 @@ pub(crate) fn last_write(s: &Session) -> Option<u64> {
         .map(|d| d.as_secs())
 }
 
-/// A box made after the move to Done is a chat somebody took up again: it ends
-/// after it has slept this long.
+/// The box of a chat taken up again after its task's cleanup ends after it has
+/// slept this long.
 const TAKEN_UP_SECS: u64 = 3600;
 
 /// A Sailbox of a session of a Done task, as `box_may_end` sees it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct DoneBox {
-    done_at: Option<u64>,
-    made_at: u64,
+    /// Its task's cleanup.
+    cleanup: Option<CleanupRow>,
     /// Since when it sleeps; None while it does not.
     asleep_since: Option<u64>,
     /// Its running agent; None when that is stopped.
@@ -680,21 +706,21 @@ struct DoneBox {
     failed_at: Option<u64>,
 }
 
-fn box_may_end(b: DoneBox, now: u64) -> bool {
+fn box_may_end(b: &DoneBox, now: u64) -> bool {
     let since = |at: u64| now.saturating_sub(at);
-    let Some(done) = b.done_at else { return false };
-    let unused = b.made_at <= done || b.asleep_since.is_some_and(|a| since(a) >= TAKEN_UP_SECS);
-    since(done) >= DONE_GRACE_SECS
-        && unused
+    // Until then `cleanup_done` ends it, and again when it kept something.
+    let cleaned = b.cleanup.as_ref().is_some_and(|c| c.kept.is_empty());
+    cleaned
+        && b.asleep_since.is_some_and(|a| since(a) >= TAKEN_UP_SECS)
         && !b.message
         && b.stop.is_none_or(session_may_stop)
         && b.failed_at.is_none_or(|at| since(at) > RETRY_KEPT_SECS)
 }
 
-/// End the Sailboxes of Done tasks, their work saved first: also those that
-/// `tidy` does not see, of a chat taken up again after its cleanup. Worktrees
-/// and branches are left to `cleanup_done`. `failed`: external id of a box
-/// to when ending it failed.
+/// End the Sailboxes of chats that were taken up again after the cleanup of
+/// their Done task, which is not repeated, their work saved first. All other
+/// boxes of Done tasks are `cleanup_done`'s. `failed`: external id of a box to
+/// when ending it failed.
 pub fn end_done_boxes(db: &Db, failed: &mut HashMap<String, u64>, now: u64) -> Result<(), String> {
     let phases = db.phases();
     let live = session::tmux_sessions();
@@ -714,14 +740,13 @@ pub fn end_done_boxes(db: &Db, failed: &mut HashMap<String, u64>, now: u64) -> R
         };
         let runs = live.contains_key(&sess.name);
         let facts = DoneBox {
-            done_at: db.transitions_for(&task.id).last().map(|t| t.created_at),
-            made_at: row.created_at,
+            cleanup: db.cleanup_row(&task.id),
             asleep_since: (row.state == remote::SLEEPING).then(|| row.ran_at.max(row.saved_at)),
             stop: runs.then(|| stop_facts(&sess, &live, now)),
             message: db.outbox_waits(&sess.id),
             failed_at: failed.get(&row.external_id).copied(),
         };
-        if !box_may_end(facts, now)
+        if !box_may_end(&facts, now)
             || (runs && !stop_member(&mut sess, &format!("task {} is done", short(&task.id))))
         {
             continue;
@@ -1173,113 +1198,129 @@ mod tests {
     const NOW: u64 = 1_000_000;
 
     #[test]
-    fn a_box_of_a_done_task_ends_when_nobody_uses_it() {
-        let done = NOW - DONE_GRACE_SECS;
-        let good = DoneBox {
-            done_at: Some(done),
-            made_at: done - 1000,
-            asleep_since: None,
+    fn a_box_of_a_chat_taken_up_after_the_cleanup_ends_when_it_slept() {
+        let row = |kept: &str| {
+            Some(CleanupRow {
+                checked_at: NOW - 2 * RETRY_KEPT_SECS,
+                kept: kept.into(),
+            })
+        };
+        let good = || DoneBox {
+            cleanup: row(""),
+            asleep_since: Some(NOW - TAKEN_UP_SECS),
             stop: Some(idle()),
             message: false,
             failed_at: None,
         };
-        let busy = |pane| Some(StopFacts { pane, ..idle() });
-        let later = DoneBox {
-            done_at: Some(NOW - 9000),
-            made_at: NOW - 8000,
-            asleep_since: Some(NOW - 3600),
-            ..good
-        };
-        for (what, b, want) in [
-            ("idle", good, true),
-            ("stopped", DoneBox { stop: None, ..good }, true),
-            (
-                "just moved",
-                DoneBox {
-                    done_at: Some(done + 1),
-                    ..good
-                },
-                false,
-            ),
-            (
-                "move unknown",
-                DoneBox {
-                    done_at: None,
-                    ..good
-                },
-                false,
-            ),
-            (
-                "working",
-                DoneBox {
-                    stop: busy(PaneState::Working),
-                    ..good
-                },
-                false,
-            ),
-            (
-                "asking",
-                DoneBox {
-                    stop: busy(PaneState::Waiting),
-                    ..good
-                },
-                false,
-            ),
-            (
-                "open",
-                DoneBox {
-                    stop: Some(StopFacts {
-                        attached: true,
-                        ..idle()
-                    }),
-                    ..good
-                },
-                false,
-            ),
-            (
-                "message",
-                DoneBox {
-                    message: true,
-                    ..good
-                },
-                false,
-            ),
-            (
-                "failed lately",
-                DoneBox {
-                    failed_at: Some(NOW - RETRY_KEPT_SECS),
-                    ..good
-                },
-                false,
-            ),
-            (
-                "failed long ago",
-                DoneBox {
-                    failed_at: Some(NOW - RETRY_KEPT_SECS - 1),
-                    ..good
-                },
-                true,
-            ),
-            ("taken up, asleep an hour", later, true),
-            (
-                "taken up, asleep less",
-                DoneBox {
-                    asleep_since: Some(NOW - 3599),
-                    ..later
-                },
-                false,
-            ),
-            (
-                "taken up, awake",
-                DoneBox {
-                    asleep_since: None,
-                    ..later
-                },
-                false,
-            ),
-        ] {
-            assert_eq!(box_may_end(b, NOW), want, "{what}");
+        assert!(box_may_end(&good(), NOW));
+        type Change = fn(&mut DoneBox);
+        let cases: [(&str, bool, Change); 9] = [
+            ("its agent is stopped", true, |b| b.stop = None),
+            ("not cleaned up yet", false, |b| b.cleanup = None),
+            ("cleaned up again later", false, |b| {
+                b.cleanup.as_mut().unwrap().kept = "wt".into()
+            }),
+            ("awake", false, |b| b.asleep_since = None),
+            ("asleep for less", false, |b| {
+                b.asleep_since = Some(NOW - TAKEN_UP_SECS + 1)
+            }),
+            ("on a question", false, |b| {
+                b.stop = Some(pane(PaneState::Waiting))
+            }),
+            ("a message comes", false, |b| b.message = true),
+            ("failed lately", false, |b| {
+                b.failed_at = Some(NOW - RETRY_KEPT_SECS)
+            }),
+            ("failed long ago", true, |b| {
+                b.failed_at = Some(NOW - RETRY_KEPT_SECS - 1)
+            }),
+        ];
+        for (what, want, change) in cases {
+            let mut b = good();
+            change(&mut b);
+            assert_eq!(box_may_end(&b, NOW), want, "{what}");
         }
+    }
+
+    #[test]
+    fn a_done_task_waits_for_a_box_at_work_without_a_pane() {
+        for role in [Role::Orchestrator, Role::Implementer] {
+            let t = || TidyTask {
+                running: vec![DoneMember {
+                    box_only: true,
+                    ..running("b", role, idle())
+                }],
+                ..done_task("t", 600)
+            };
+            let mut waits = HashMap::new();
+            // As in `tidy`, the tasks are read anew in each pass.
+            let mut pass = |now| {
+                let mut tasks = [t()];
+                let lines = note_waits(&mut waits, &mut tasks, now);
+                (lines, plan_tidy(&tasks, now))
+            };
+            let (lines, plan) = pass(NOW);
+            assert_eq!(
+                lines,
+                ["task t is done; cleanup waits for b (its Sailbox still works)"]
+            );
+            assert_eq!(plan, TidyPlan::default());
+            assert_eq!(pass(NOW + BUSY_WORKER_SECS - 1).1, TidyPlan::default());
+            // Nothing to stop: the cleanup ends the box, also when it is tried again.
+            for later in [0, 15] {
+                let (_, plan) = pass(NOW + BUSY_WORKER_SECS + later);
+                assert_eq!(plan.clean.as_deref(), Some("t"), "{role:?}");
+                assert!(plan.stop.is_empty(), "{plan:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_box_awake_without_a_pane_counts_as_running() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("orch", "default", IngestKind::Feature, "review", None)
+            .unwrap();
+        db.add_member(&t.id, "impl", Role::Implementer).unwrap();
+        db.move_phase(&t.id, "review", "done", None).unwrap();
+        let session = |id: &str| {
+            let mut s = Session::new(
+                format!("tmux-{id}"),
+                String::new(),
+                "/nowhere".into(),
+                crate::session::Backend::Claude,
+            );
+            s.id = id.into();
+            s
+        };
+        let sessions = [session("orch"), session("impl")];
+        let boxes = |db: &Db, live: &HashMap<String, bool>| {
+            let look = |_: &Session| (idle(), false);
+            let got = tidy_input(db, Path::new("/none"), &sessions, live, NOW, look, |_| None);
+            let of = |m: &DoneMember| (m.session_id.clone(), m.box_only);
+            got[0].running.iter().map(of).collect::<Vec<_>>()
+        };
+        let none = HashMap::new();
+        db.remote_add(&remote::RemoteBox {
+            external_id: "x".into(),
+            session_id: "impl".into(),
+            box_id: "sb".into(),
+            state: remote::STARTING.into(),
+            created_at: NOW,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(boxes(&db, &none), [], "never filled");
+        db.remote_set_ready("x", NOW).unwrap();
+        assert_eq!(boxes(&db, &none), [("impl".to_string(), true)]);
+        let pane = HashMap::from([("tmux-impl".to_string(), false)]);
+        assert_eq!(boxes(&db, &pane), [("impl".to_string(), false)]);
+        // `plan_tidy` decided on it: it does not hold up the cleanup again.
+        let orch = HashMap::from([("tmux-orch".to_string(), false)]);
+        let find = |id: &str| Some(session(id));
+        assert!(may_clean_with(&db, &t.id, &orch, find, |_| (idle(), false)));
+        db.remote_set_state("x", remote::SLEEPING, "").unwrap();
+        assert_eq!(boxes(&db, &none), []);
     }
 
     fn worker(id: &str) -> TidyMember {
@@ -1318,6 +1359,7 @@ mod tests {
             stop,
             background: false,
             waited: 0,
+            box_only: false,
         }
     }
 

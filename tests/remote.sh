@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -371,6 +371,8 @@ test_done() {
     ok "remote list shows the box" sh -c "'$BIN' remote list | grep -qE 'sb_1  (running|sleeping)'"
     send "run: echo late > late.txt"
     answers "[3] exit 0" || true
+    # Else the worker, in the same worktree, starts without it.
+    ok "the file is here" until_true 20 test -f "$WT/late.txt"
     # The phone page's board.
     serve
     ok "the phone page shows the box" until_true 10 sh -c "curl -s -H 'Authorization: Bearer $TOKEN' $URL/api/board | python3 -c \"
@@ -382,17 +384,21 @@ assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/
     mkdir -p "$O/tasks/$T"; echo "do it" > "$O/tasks/$T/brief.md"
     "$BIN" task worker start --role tester --task "$T" --brief "$O/tasks/$T/brief.md" --remote > "$HOME/worker" 2>&1 || cat "$HOME/worker"
     ok "a worker gets a box" until_true 40 sh -c "[ \"\$(sqlite3 '$DB' 'select count(*) from remote_boxes where ready_at > 0 and ended_at = 0')\" = 2 ]"
+    local worker; worker="$(sed -n 's/^Started tester \([^ ]*\) .*/\1/p' "$HOME/worker")"
+    ok "which works" timeout 60 "$BIN" send "$worker" "run: sleep 25; echo last > last.txt"
     "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
     sleep 4
     check "not right after the move" "$(box sb_1 | sed 's/sleeping/running/')" running
     sql "update phase_transitions set created_at = created_at - 130"
-    sql "update remote_boxes set created_at = created_at - 1000" # made before the move
+    ok "nor while the worker works" until_true 20 grep -qs "cleanup waits for $worker (mid-turn)" "$O/logs/cleanup.log"
+    check "its box runs" "$(box sb_6)" running
     ok "Done ends every box, with no board open" until_true 40 sh -c "[ \"\$('$BIN' remote list)\" = 'No session has a Sailbox.' ]"
     check "at Sail too" "$(box sb_1) $(box sb_6)" "terminated terminated"
     ok "and the worktree goes" until_true 40 test ! -e "$WT"
     local branch; branch="$(field branch)"
     check "the branch has the commit" "$(git -C "$REPO" show "$branch:c.txt" 2>&1)" committed
     check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
+    check "and what the worker wrote last" "$(git -C "$REPO" show "$branch:last.txt" 2>&1)" last
     check "remote list is empty" "$("$BIN" remote list)" "No session has a Sailbox."
     until_true 30 sh -c "! curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q 'ORCHESTRA_${mine:0:8}'" || true
     check "the secrets are taken back, not those of another installation" "$(sail "s['secrets'], s['policies']")" "['ORCHESTRA_00000000_CLAUDE_TOKEN'] ['orchestra-00000000-0123456789ab']"
@@ -529,6 +535,27 @@ print(*(s['name'] for s in every if s['id'] != '$one'))")"
     for m in one two; do
         check "commit $m is here" "$(git -C "$WT" log --glob='refs/orchestra/*' --format=%s | grep -cx $m)" 1
     done
+}
+
+test_busy() {
+    echo "--- Done, while an agent works whose pane is gone ---"
+    # Longer than the time between two notes of the box on its agent.
+    export ORCHESTRA_TEST_SLEEP_SECS=10
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    # `work` draws all the time, as a real agent does; `run` is quiet.
+    send "run: (sleep 22; echo last > last.txt) > /dev/null 2>&1 &"
+    send "work 26"
+    sleep 1
+    local branch; branch="$(field branch)"
+    tmux kill-session -t "=$S"
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    sql "update phase_transitions set created_at = created_at - 130"
+    ok "the cleanup waits for its box" until_true 20 grep -qs "cleanup waits for $S (its Sailbox still works)" "$O/logs/cleanup.log"
+    check "which runs" "$(box sb_1)" running
+    ok "then the box ends" until_true 60 is sb_1 terminated
+    ok "and the worktree goes" until_true 30 test ! -e "$WT"
+    check "the last of its work is on the branch" "$(git -C "$REPO" show "$branch:last.txt" 2>&1)" last
 }
 
 test_waking() {
