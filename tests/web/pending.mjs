@@ -25,6 +25,16 @@ assert.deepEqual(ids(undelivered([row('e', 'first')], [user('1', 'first')])), []
 undelivered([row('f', 'x')], old);
 assert.deepEqual(ids(undelivered([row('f', 'x')], [user('9', 'x')])), ['f'], 'the item it was seen at is gone');
 
+const timed = [...old, { ...user('3', 'yes'), at: 100 }];
+const at = (id, text, time, state) => ({ ...row(id, text, state), at: time });
+assert.deepEqual(ids(undelivered([at('g', 'yes', 100)], timed)), [], 'seen together with its item');
+assert.deepEqual(ids(undelivered([at('h', 'yes', 101)], timed)), ['h'], 'an equal text from before, by its time');
+assert.deepEqual(ids(undelivered([at('i', 'yes', 100, 'failed')], timed)), ['i'], 'a failed one stays, whatever the time');
+undelivered([at('j', 'x', 100)], old);
+assert.deepEqual(ids(undelivered([at('j', 'x', 100)], [{ ...user('9', 'x'), at: 100 }])), [], 'its mark is gone, the time tells');
+assert.deepEqual(ids(undelivered([row('k', 'go on')], old, ['go on'])), [], 'the agent has it in its queue');
+assert.deepEqual(ids(undelivered([row('l', 'go on'), row('m', 'go on')], old, ['go on'])), ['m'], 'one queued text is one message');
+
 const groups = [
   { label: 'Claude Code', models: [{ spec: 'claude', label: 'Default' }, { spec: 'claude:opus', label: 'opus' }] },
   { label: 'Codex', models: [{ spec: 'codex', label: 'Default' }] },
