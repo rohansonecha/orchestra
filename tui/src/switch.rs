@@ -223,6 +223,9 @@ fn discover_codex_thread_in(
     cwd: &str,
     created_at: u64,
 ) -> Option<(String, PathBuf)> {
+    // Codex may record the real path of a folder reached through a symlink.
+    let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+    let real_cwd = real(cwd);
     let mut files = Vec::new();
     codex_rollouts(&codex_home.join("sessions"), 4, &mut files);
     files
@@ -235,7 +238,8 @@ fn discover_codex_thread_in(
                 .ok()?;
             let v: serde_json::Value = serde_json::from_str(&line).ok()?;
             let m = v.get("payload")?;
-            if m.get("cwd")?.as_str()? != cwd
+            let recorded = m.get("cwd")?.as_str()?;
+            if (recorded != cwd && real(recorded) != real_cwd)
                 || m.get("parent_thread_id").is_some_and(|x| !x.is_null())
                 || m.get("source").is_some_and(|x| x.is_object())
             {
@@ -721,6 +725,23 @@ mod tests {
         meta("elsewhere", "/r", "2026-09-29T17:00:01Z", false);
         let found = discover_codex_thread_in(tmp.path(), "/home/u", created).map(|(id, _)| id);
         assert_eq!(found.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_codex_thread_is_found_through_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(tmp.path()).unwrap().join("real");
+        let link = tmp.path().join("link");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let day = tmp.path().join("sessions/2026/09/29");
+        std::fs::create_dir_all(&day).unwrap();
+        let row = serde_json::json!({"type": "session_meta", "payload": {
+            "id": "t", "cwd": real, "timestamp": "2026-09-29T17:00:02Z", "source": "cli"
+        }});
+        std::fs::write(day.join("rollout-t.jsonl"), format!("{row}\n")).unwrap();
+        let found = discover_codex_thread_in(tmp.path(), &link.to_string_lossy(), 0);
+        assert_eq!(found.map(|(id, _)| id).as_deref(), Some("t"));
     }
 
     #[test]

@@ -111,7 +111,10 @@ const LEASE_TRIES: u64 = 8;
 pub fn run() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let built = mtime(&exe);
-    let db = Db::open_default();
+    let db = Db::open_default().map_err(|e| {
+        log(&format!("{e}; exiting"));
+        anyhow::Error::msg(e)
+    })?;
     log(&format!("started (pid {})", std::process::id()));
     // Refused leases in a row.
     let mut refused = 0;
@@ -582,7 +585,10 @@ fn deliver(mut s: Session, pending: Vec<Pending>) {
 /// second.
 fn failed(pending: &[Pending], why: &str) {
     log(why);
-    let db = Db::open_default();
+    let db = match Db::open_default() {
+        Ok(db) => db,
+        Err(e) => return log(&format!("failed delivery not recorded: {e}")),
+    };
     let now = session::unix_now();
     for p in pending {
         let Some(w) = db.doc_wait(&p.task_id, &p.doc) else {

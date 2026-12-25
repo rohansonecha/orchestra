@@ -148,8 +148,12 @@ pub fn open(db: &Db, id: &str) -> Result<Value, String> {
         let id = id.to_string();
         std::thread::spawn(move || {
             let _lock = lock;
-            if let Err(Failure::Unreachable(e)) = start(&Db::open_default(), &id) {
-                let _ = Db::open_default().artifact_failed(&id, &e, unix_now());
+            let db = match Db::open_default() {
+                Ok(db) => db,
+                Err(e) => return log(&format!("artifact {id}: not started: {e}")),
+            };
+            if let Err(Failure::Unreachable(e)) = start(&db, &id) {
+                let _ = db.artifact_failed(&id, &e, unix_now());
             }
         });
     }
@@ -173,8 +177,7 @@ pub fn delete(db: &Db, id: &str) -> Result<(), String> {
 
 /// `GET /a/<id>`: on to the artifact, or a page that says why not.
 pub fn page(id: &str) -> Resp {
-    let db = Db::open_default();
-    match open(&db, id) {
+    match Db::open_default().and_then(|db| open(&db, id)) {
         Ok(v) => match v["url"].as_str() {
             Some(url) => Resp::redirect(url).with("Referrer-Policy", "no-referrer"),
             None => note(200, "Starting…", "This takes a few seconds.", true),
@@ -991,7 +994,14 @@ pub fn tick(db: &Db, now: u64) {
             }
         }
         let _done = Done;
-        let db = Db::open_default();
+        let db = match Db::open_default() {
+            Ok(db) => db,
+            Err(e) => {
+                log(&format!("artifacts: cleaning up failed, trying again: {e}"));
+                NEXT_TRY.store(unix_now() + RETRY_SECS, Ordering::SeqCst);
+                return;
+            }
+        };
         finish_publishing(&db);
         match clean_up(&db, list) {
             Ok(_) if list => NEXT_LIST.store(now + LIST_SECS, Ordering::SeqCst),

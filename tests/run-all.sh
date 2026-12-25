@@ -65,6 +65,7 @@ echo "--- Phone page ---"
 node "$SCRIPT_DIR/pwa_paste.mjs"
 node "$SCRIPT_DIR/pwa_images.mjs"
 node "$SCRIPT_DIR/pwa_send.mjs"
+node "$SCRIPT_DIR/pwa_errors.mjs"
 echo ""
 
 echo "--- The web GUI in real browsers ---"

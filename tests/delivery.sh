@@ -7,11 +7,11 @@
 #   bash tests/delivery.sh            every part
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
-#                                     marks, suspend)
+#                                     marks, suspend, broken)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -532,6 +532,69 @@ test_suspend() {
     check "left alone: suspended again" "$(count session=fake "$LOG")" 2
     for i in 1 2; do tmux kill-session -t "=tui$i"; done
     rm "$HOME/.orchestra/config.json"
+}
+
+# `claude` fails, as while Claude Code updates itself.
+break_claude() {
+    mv "$HOME/bin/claude" "$HOME/bin/claude.good"
+    printf '#!/bin/bash\necho "claude: being updated" >&2\nexit 1\n' > "$HOME/bin/claude.bad"
+    chmod +x "$HOME/bin/claude.bad"
+    mv "$HOME/bin/claude.bad" "$HOME/bin/claude"
+}
+mend_claude() { mv "$HOME/bin/claude.good" "$HOME/bin/claude"; }
+
+test_broken() {
+    echo "--- an agent that exits when it is resumed ---"
+    local log="$HOME/.orchestra/logs/resume.log"
+    reset box; break_claude
+    (until [ -s "$log" ]; do sleep 0.2; done; mend_claude) &
+    send "after the update"
+    wait $!
+    check "mended: exit 0" "$RC $OUT" "0 Resumed fake."
+    check "mended: in the transcript once" "$(count "after the update" "$TRANSCRIPT")" 1
+    check "mended: one failed try in the log" "$(count "session=fake  try=1/3" "$log") $(count session=fake "$log")" "1 1"
+    check "mended: the log has the agent's output" "$(count "claude: being updated" "$log")" 1
+
+    reset box; break_claude; rm "$log"
+    python3 - "$STATE" <<'EOF'
+import json, sys
+state = json.load(open(sys.argv[1]))
+state["stopped"] = {"at": 5, "reason": "finished", "idle_minutes": 0}
+json.dump(state, open(sys.argv[1], "w"))
+EOF
+    send "never typed"
+    mend_claude
+    check "broken: exit 1" "$RC" 1
+    check "broken: says why" "$(has "exited 3 times: claude: being updated" "$OUT")" yes
+    check "broken: three tries in the log" "$(count session=fake "$log")" 3
+    check "broken: still saved as stopped" \
+        "$(python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["state"], s["stopped"]["at"])' "$STATE")" "Completed 5"
+    check "broken: no tmux session left" "$(tmux has-session -t =fake 2>/dev/null && echo yes || echo no)" no
+    check "broken: text nowhere" "$(count "never typed" "$TRANSCRIPT")" 0
+
+    # Rohan suspends or deletes the session between two tries.
+    reset box; break_claude; rm "$log"
+    (until [ -s "$log" ]; do sleep 0.2; done; mend_claude
+     sed -i 's/"stopped": null/"stopped": {"at": 7, "reason": "command", "idle_minutes": 0}/' "$STATE") &
+    send "not after a suspend"
+    wait $!
+    check "suspended meanwhile: exit 1, says so" "$RC $(has "was stopped meanwhile" "$OUT")" "1 yes"
+    check "suspended meanwhile: the stop is kept" \
+        "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["stopped"]["at"])' "$STATE")" 7
+    check "suspended meanwhile: not started" "$(tmux has-session -t =fake 2>/dev/null && echo yes || echo no)" no
+
+    reset box; break_claude; rm "$log"
+    (until [ -s "$log" ]; do sleep 0.2; done; mend_claude; rm -r "$(dirname "$STATE")") &
+    send "not after a delete"
+    wait $!
+    check "deleted meanwhile: exit 1, says so" "$RC $(has "was deleted meanwhile" "$OUT")" "1 yes"
+    check "deleted meanwhile: stays deleted" "$([ -e "$(dirname "$STATE")" ] && echo there || echo gone)" gone
+    mkdir -p "$(dirname "$STATE")"
+
+    # A healthy agent whose conversation has the wrapper's words in it.
+    reset quotes; send "to a healthy agent"
+    check "quotes the message: exit 0" "$RC $OUT" "0 Resumed fake."
+    check "quotes the message: in the transcript once" "$(count "to a healthy agent" "$TRANSCRIPT")" 1
 }
 
 [ $# -gt 0 ] || set -- $PARTS

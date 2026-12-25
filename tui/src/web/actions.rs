@@ -104,10 +104,8 @@ fn refuse((status, why): (u16, String)) -> Resp {
     Resp::err(status, &why)
 }
 
-/// Not `Db::open_default`: a change to its in-memory fallback would be lost.
 fn db() -> Result<Db, Resp> {
-    Db::open(&crate::paths::db_file())
-        .map_err(|e| failed(format!("The database is not available: {e}")))
+    Db::open_default().map_err(failed)
 }
 
 fn body(req: &Req) -> Answer {

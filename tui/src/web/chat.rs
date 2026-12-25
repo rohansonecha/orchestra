@@ -241,7 +241,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
         "activity": thread.activity.as_ref().filter(|_| working),
         "prompt": menu.map(|m| m.json()),
         "queued": queued,
-        "outbox": serve::outbox_json(&Db::open_default(), &sess.id),
+        "outbox": Db::open_default().map_or_else(|_| vec![], |db| serve::outbox_json(&db, &sess.id)),
     });
     Body {
         head: head.to_string(),

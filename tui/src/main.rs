@@ -132,7 +132,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
             .exec(),
     };
     // exec only returns on failure.
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run claude: {err}"))
 }
 
 /// `orchestra pi-open <session-dir> [pi args...]` — what the pane runs to
@@ -155,7 +155,7 @@ fn pi_open_cli() -> anyhow::Result<()> {
         .args(extra)
         .exec();
     // exec only returns on failure.
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run pi: {err}"))
 }
 
 /// `orchestra codex-open <session> [codex args...]` — what the pane runs to
@@ -192,7 +192,7 @@ fn codex_open_cli() -> anyhow::Result<()> {
             Command::new("codex").args(extra).exec()
         }
     };
-    Err(err.into())
+    Err(anyhow::anyhow!("cannot run codex: {err}"))
 }
 
 /// Themes moved from skypilot/ to pi/themes/; repoint symlinks an older
@@ -265,6 +265,12 @@ fn main() -> anyhow::Result<()> {
             "agent-env" => {
                 agent_env::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
                 return Ok(());
+            }
+            // Exit status for the wrapper: 0 when the session must be
+            // started with its first command.
+            "unstarted" => {
+                let id = std::env::args().nth(2).unwrap_or_default();
+                std::process::exit(i32::from(!session::unstarted(&id)));
             }
             "pi-open" => return pi_open_cli(),
             "claude-open" => return claude_open_cli(),
@@ -439,6 +445,10 @@ fn main() -> anyhow::Result<()> {
 
     std::fs::create_dir_all(paths::sessions_dir()).ok();
 
+    // Before the screen is taken over, so the error stays in the shell.
+    let open_db = || db::Db::open_default().map_err(anyhow::Error::msg);
+    let (board_db, poller_db) = (open_db()?, open_db()?);
+
     // Put the terminal back even if orchestra panics.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -460,10 +470,10 @@ fn main() -> anyhow::Result<()> {
     let backend = term_frame::FrameBackend::new(term_frame::unbuffered_stdout()?);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new();
+    let mut app = App::new(board_db);
     // File, tmux and sqlite reads run on the poller's threads; the loop
     // only applies their results, so a slow read never holds up a key.
-    app.poller = Some(poller::start());
+    app.poller = Some(poller::start(poller_db));
     app.view_saver = Some(view_state::spawn_saver(view_state::file()));
     health::start();
     selection::ensure_tmux_clipboard();

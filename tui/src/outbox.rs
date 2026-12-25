@@ -82,12 +82,11 @@ impl OutRow {
     }
 }
 
-/// `f` on the real database, tried for a few seconds and logged when it
-/// fails. Not `open_default`: its empty in-memory fallback would leave a row
-/// `sending` with nobody sending it.
+/// `f` on the database, tried for a few seconds and logged when it fails: a
+/// row left `sending` would have nobody sending it.
 fn with_db<T>(what: &str, f: impl Fn(&Db) -> rusqlite::Result<T>) -> Option<T> {
     for attempt in 1..=5 {
-        match Db::open(&crate::paths::db_file()).and_then(|db| f(&db)) {
+        match Db::open_default().and_then(|db| f(&db).map_err(|e| e.to_string())) {
             Ok(v) => return Some(v),
             Err(e) => crate::watch::log(&format!("outbox: {what}, try {attempt}: {e}")),
         }

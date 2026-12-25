@@ -4,6 +4,7 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
 `$HOME/fake-mode` says (read once, at the start):
 
   box            an input box; Enter appends a `user` row and clears the box
+  quotes         `box`, with the wrapper's "exited" message on the screen
   late [secs]    blank for 4 s, or text that changes for `secs`; then `box`
   wait           blank until $HOME/agent-go exists; then `box`
   summary        the resume menu; typed text is dropped; Enter waits 3 s,
@@ -172,7 +173,8 @@ def box(sid, mode, typed):
 
     def show():
         first, *rest = shown.split("\n")
-        draw("hello", "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on")
+        top = "The agent exited right after starting." if mode == "quotes" else "hello"
+        draw(top, "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on")
 
     show()
     if mode == "stalled":
