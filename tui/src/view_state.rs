@@ -56,10 +56,7 @@ pub fn save_to(path: &Path, v: &ViewState) {
     let Ok(s) = serde_json::to_string_pretty(v) else {
         return;
     };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, s).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    let _ = paths::write_atomic(path, &s);
 }
 
 /// Start a thread that writes each view it is sent to `path`, skipping
