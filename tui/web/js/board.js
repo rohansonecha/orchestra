@@ -4,7 +4,7 @@ import { path, post } from './api.js';
 import { navigate, useStore } from './store.js';
 import { Button, Icon, IconButton, Menu, StatusDot, local, timeAgo, usePhone } from './ui.js';
 import { LEADS, boxLabel, cardFacts, columns, count, kindLabel } from './boardlogic.js';
-import { ChoiceModal, ModelModal, PageHead, Skeleton, deleteTask, forgetLead, modelLabel, moveTask, run } from './widgets.js';
+import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, deleteTask, forgetLead, modelLabel, moveTask, run } from './widgets.js';
 
 const FOLDED = 'board.folded';
 const enc = encodeURIComponent;
@@ -48,7 +48,7 @@ function useMoves(tasks) {
 const Need = ({ task }) => {
   const n = task.needs_rohan;
   const doc = n.doc && (task.docs.find(d => d.key === n.doc) || { label: n.doc }).label;
-  const text = n.gate === 'merge' ? 'Approve the merge' : n.gate ? `Approve: ${doc || n.gate}` : doc ? `Read: ${doc}` : 'Waiting for you';
+  const text = n.gate === 'merge' ? 'Approve the merge' : n.gate ? `Approve the ${(doc || n.gate).toLowerCase()}` : doc ? `Read the ${doc.toLowerCase()}` : 'Waiting for you';
   const href = n.doc ? `#/doc/${enc(task.id)}/${enc(n.doc)}` : task.chats[0] ? chatHref(task.chats[0]) : null;
   return html`<a class="bd-need" href=${href}><${Icon} name=${n.gate ? 'check' : 'doc'} />${text}</a>`;
 };
@@ -79,11 +79,6 @@ function CardDialog({ kind, state, task, facts, move, onClose }) {
     onPick=${model => run(() => post(`${path('tasks', task.id)}/model`, { model }), r => r.message || 'Model changed')} />`;
 }
 
-export const MODES = [
-  { value: 'loop', label: 'In the loop', note: 'Asks you to approve the plan and the merge' },
-  { value: 'autopilot', label: 'Autopilot', note: 'Passes the approvals by itself and tells you' },
-];
-
 function Card({ state, task, showProject, move, drag }) {
   const [dialog, setDialog] = useState(null);
   const facts = useMemo(() => cardFacts(state, task), [state, task]);
@@ -95,14 +90,16 @@ function Card({ state, task, showProject, move, drag }) {
     ...doc.map(d => ({ label: d.label, icon: 'doc', onClick: () => navigate(`#/doc/${enc(task.id)}/${enc(d.key)}`) })),
     { divider: true },
     { label: 'Move to…', icon: 'board', onClick: () => setDialog('move') },
-    chat && { label: 'Model of this chat…', icon: 'spark', note: chat.model_label, onClick: () => setDialog('chat-model') },
-    { label: 'Model for next agents…', icon: 'spark', note: modelLabel(task.model), onClick: () => setDialog('task-model') },
-    { label: 'Mode…', icon: 'play', note: task.mode === 'autopilot' ? 'Autopilot' : 'In the loop', onClick: () => setDialog('mode') },
+    chat && { label: 'Model of this chat…', icon: 'model', note: chat.model_label, onClick: () => setDialog('chat-model') },
+    { label: 'Model for next agents…', icon: 'model', note: modelLabel(task.model), onClick: () => setDialog('task-model') },
+    { label: 'Mode…', icon: 'mode', note: task.mode === 'autopilot' ? 'Autopilot' : 'In the loop', onClick: () => setDialog('mode') },
     { label: 'Project…', icon: 'folder', note: task.project, onClick: () => setDialog('project') },
     { divider: true },
     { label: 'Delete', icon: 'trash', danger: true, onClick: () => deleteTask(task) },
   ].filter(Boolean);
   const switching = chat && chat.switching;
+  // Sub-tasks in this column show right under it.
+  const apart = subtasks.filter(s => s.phase !== task.phase || s.project !== task.project).length;
   const child = parent && parent.phase === task.phase && parent.project === task.project;
 
   return html`<article class=${`bd-card ${child ? 'child' : ''} ${drag.id === task.id ? 'dragged' : ''} ${task.needs_rohan ? 'needs' : ''}`}
@@ -115,7 +112,7 @@ function Card({ state, task, showProject, move, drag }) {
     ${task.needs_rohan && html`<${Need} task=${task} />`}
     ${task.stuck && html`<p class="bd-stuck"><${Icon} name="warning" /><span>${task.stuck}</span></p>`}
     ${(task.asks || []).map((a, i) => html`<p class="bd-ask" key=${i}>${a}</p>`)}
-    ${parent && html`<p class="bd-sub">Sub-task of ${parent.chats[0] ? html`<a href=${chatHref(parent.chats[0])}>${parent.title}</a>` : parent.title}</p>`}
+    ${parent && !child && html`<p class="bd-sub">Sub-task of ${parent.chats[0] ? html`<a href=${chatHref(parent.chats[0])}>${parent.title}</a>` : parent.title}</p>`}
     ${workers.length > 0 && html`<div class="bd-workers">
       ${workers.map(w => html`<a key=${w.id} href=${chatHref(w.id)} title=${`${w.title || w.name}: ${STATUS[w.status] || w.status}`}>
         <${StatusDot} status=${w.status} />${ROLES[w.role] || w.role}</a>`)}</div>`}
@@ -124,8 +121,8 @@ function Card({ state, task, showProject, move, drag }) {
       ${task.kind !== 'feature' && html`<span>${kindLabel(task.kind)}</span>`}
       ${(switching || facts.model) && html`<span class="bd-model">${switching ? `→ ${switching}` : task.status === 'starting' && !chat ? modelLabel(facts.model) : facts.model}</span>`}
       ${task.mode === 'autopilot' && html`<span>Autopilot</span>`}
-      ${subtasks.length > 0 && html`<span>${subtasks.length} sub-task${subtasks.length > 1 ? 's' : ''}</span>`}
-      ${boxes.map(c => html`<span key=${c.id} class=${`bd-box ${c.remote.state}`} title=${c.remote.box}><${Icon} name="box" />${boxLabel(c.remote)}</span>`)}
+      ${apart > 0 && html`<span>${apart} sub-task${apart > 1 ? 's' : ''}</span>`}
+      ${boxes.map(c => html`<span key=${c.id} class=${`bd-box ${c.remote.state}`} title=${c.remote.box}><${Icon} name="cloud" />${boxLabel(c.remote)}</span>`)}
       ${artifacts.length > 0 && html`<a class="bd-arts" href=${artifacts.length === 1 ? `#/artifact/${enc(artifacts[0].id)}` : '#/artifacts'}
         title=${artifacts.map(a => a.title).join(', ')}><${Icon} name="artifact" />${artifacts.length}</a>`}
       <time>${timeAgo((chat && chat.last_activity) || task.updated_at)}</time>
@@ -205,7 +202,7 @@ function Laptop({ cols, state, showProject, move }) {
           <${Icon} name="chevron-right" /><span>${col.label}</span><span class="bd-count">${count(col)}</span></button>`
       : html`<section key=${col.key || 'other'} class=${`bd-col ${drag.over === col.key ? 'over' : ''}`} aria-label=${col.label} ...${drag.column(col)}>
           <header><h2>${col.label}</h2><span class="bd-count">${count(col)}</span>
-            <${IconButton} icon="minus" label=${`Fold ${col.label}`} onClick=${() => toggle(col.key)} />
+            <${IconButton} icon="fold" label=${`Fold ${col.label}`} onClick=${() => toggle(col.key)} />
             ${col.key && col.key !== LEADS && !col.hidden && html`<${IconButton} icon="plus" label=${`New task in ${col.label}`}
               onClick=${() => navigate(`#/new?phase=${enc(col.key)}${state.only ? `&project=${enc(state.only)}` : ''}`)} />`}</header>
           <div class="bd-list"><${Cards} col=${col} state=${state} showProject=${showProject} move=${move} drag=${drag} /></div>

@@ -3,7 +3,7 @@ import { html, useState } from '../vendor/preact-htm.js';
 import { patch, path, post } from './api.js';
 import { artifactById, chatById, navigate, projectTasks, useStore } from './store.js';
 import { Button, EmptyState, Icon, Modal, StatusDot, openLayer, timeAgo, toast } from './ui.js';
-import { PageHead, Row, Section, Skeleton, TextModal, deleteAsking, forgetLead, run } from './widgets.js';
+import { MODES, PageHead, Row, Section, Skeleton, TextModal, deleteAsking, forgetLead, run } from './widgets.js';
 import { ArtifactCard } from './artifacts.js';
 
 const enc = encodeURIComponent;
@@ -49,8 +49,6 @@ function NewProject({ onClose }) {
 export function openNewProject() {
   openLayer(close => html`<${NewProject} onClose=${close} />`);
 }
-
-const MODES = [['loop', 'In the loop'], ['autopilot', 'Autopilot']];
 
 function TaskRow({ state, task }) {
   const phase = state.phases.find(p => p.key === task.phase);
@@ -109,10 +107,10 @@ export function ProjectView({ name }) {
       <${Section} title="Settings">
         <${Row} label="Repository" note=${html`<span class="pn-break">${project.repo || 'None: its agents work in the home folder'}</span>`}>
           <${Button} size="small" onClick=${() => setDialog('repo')}>${project.repo ? 'Change' : 'Set'}<//><//>
-        <${Row} label="Mode of new tasks" note=${project.mode === 'autopilot'
+        <${Row} stack label="Mode of new tasks" note=${project.mode === 'autopilot'
           ? 'Agents pass the approvals by themselves and tell you.' : 'You approve the plan and the merge.'}>
           <div class="pn-segments" role="radiogroup" aria-label="Mode of new tasks">
-            ${MODES.map(([mode, label]) => html`<button type="button" role="radio" key=${mode} aria-checked=${project.mode === mode}
+            ${MODES.map(({ value: mode, label }) => html`<button type="button" role="radio" key=${mode} aria-checked=${project.mode === mode}
               onClick=${() => project.mode !== mode && save({ mode }, 'Mode changed')}>${label}</button>`)}
           </div><//>
         ${!fixed && html`<${Row} label="Name" note=${name}><${Button} size="small" onClick=${() => setDialog('name')}>Rename<//><//>`}

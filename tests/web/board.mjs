@@ -1,7 +1,7 @@
 // What the board shows (tui/web/js/boardlogic.js).
 //   node tests/web/board.mjs
 import assert from 'node:assert';
-import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId } from '../../tui/web/js/boardlogic.js';
+import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId, startsAs } from '../../tui/web/js/boardlogic.js';
 
 const phases = [
   { key: 'investigate', label: 'Investigate', gate: null },
@@ -77,5 +77,10 @@ const fresh = () => `id-${++n}`;
 const first = messageId(null, 'hello', fresh);
 assert.equal(messageId(first, 'hello', fresh).id, first.id);
 assert.notEqual(messageId(first, 'hello!', fresh).id, first.id);
+
+// What the new task page promises.
+assert.match(startsAs(phases[1], 'loop'), /asks you before/);
+assert.match(startsAs(phases[1], 'autopilot'), /by itself/);
+assert.equal(startsAs(phases[2], 'loop'), 'An agent starts on it in Implementation.');
 
 console.log('board: ok');

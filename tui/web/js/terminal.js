@@ -2,7 +2,7 @@
 import { html, useState, useEffect, useLayoutEffect, useRef, useCallback } from '../vendor/preact-htm.js';
 import { get, post, path } from './api.js';
 import { chatById, useStore } from './store.js';
-import { Button, EmptyState, IconButton, PHONE, Spinner, StatusDot, toast, useMedia } from './ui.js';
+import { Button, EmptyState, IconButton, PHONE, Spinner, StatusDot, local, toast, useMedia } from './ui.js';
 import { keyPress, parseAnsi, runCss, withCursor } from './ansi.js';
 import { ChatBack, PageHead } from './widgets.js';
 
@@ -90,9 +90,10 @@ function useScreen(chat) {
   return { screen, error, refresh: () => ask.current() };
 }
 
+// What answers a question comes first: a phone shows about seven.
 const KEYS = [
-  ['Esc', 'Escape'], ['Tab', 'Tab'], ['⇧Tab', 'BTab'], ['←', 'Left'], ['↑', 'Up'], ['↓', 'Down'], ['→', 'Right'],
-  ['Enter', 'Enter', 'Enter'], ['Ctrl+C', 'C-c'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'],
+  ['Esc', 'Escape'], ['↑', 'Up'], ['↓', 'Down'], ['←', 'Left'], ['→', 'Right'], ['Enter', 'Enter', 'Enter'],
+  ['Tab', 'Tab'], ['⇧Tab', 'BTab'], ['Ctrl+C', 'C-c'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'],
   ['Space', 'Space'], ['⌫', 'BSpace'],
 ];
 const SPOKEN = { '←': 'Left', '↑': 'Up', '↓': 'Down', '→': 'Right', '⌫': 'Backspace', '⇧Tab': 'Shift Tab' };
@@ -103,7 +104,8 @@ export function TerminalView({ chat: id }) {
   const phone = useMedia(`${PHONE}, (pointer: coarse)`);
   const { screen, error, refresh } = useScreen(id);
   const send = useKeys(id, refresh);
-  const [font, setFont] = useState(null); // null: fitted to the width
+  const [font, keepFont] = useState(() => local.get('terminal.font')); // null: fitted to the width
+  const setFont = size => { keepFont(size); local.set('terminal.font', size); };
   const [fit, setFit] = useState(12);
   const [focused, setFocused] = useState(false);
   const [line, setLine] = useState('');
@@ -161,7 +163,7 @@ export function TerminalView({ chat: id }) {
     };
   }, [!!screen]);
 
-  const zoom = by => setFont(Math.min(MAX_FONT, Math.max(MIN_FONT, Math.round(size) + by)));
+  const zoom = by => setFont(Math.min(MAX_FONT, Math.max(MIN_FONT, by > 0 ? Math.ceil(size * 1.2) : Math.floor(size / 1.2))));
   const onKey = e => {
     const what = keyPress(e);
     if (!what) return;

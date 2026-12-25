@@ -92,7 +92,7 @@ function NewTask({ asked }) {
         <${ModelButton} chip value=${picks.model || null} fallback=${phase.model || state.default_model} allowDefault
           title="Model of this task" note="Default is the model set for its phase."
           onPick=${model => set({ model })} />
-        <${Chip} icon=${mode === 'autopilot' ? 'play' : 'user'} title="Mode" label=${MODES.find(m => m.value === mode).label} items=${modes} />
+        <${Chip} icon="mode" title="Mode" label=${MODES.find(m => m.value === mode).label} items=${modes} />
         <button type="button" class="pn-chip" title=${repo || 'No repository'} onClick=${() => setAskRepo(true)}>
           <${Icon} name="terminal" size=${15} /><span>${repo ? repo.split('/').filter(Boolean).pop() : 'No repository'}</span></button>`}
     </div>

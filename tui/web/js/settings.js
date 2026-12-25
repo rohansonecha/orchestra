@@ -2,7 +2,7 @@
 import { html, useState } from '../vendor/preact-htm.js';
 import { path, put } from './api.js';
 import { useStore } from './store.js';
-import { Button, Icon, Toggle } from './ui.js';
+import { Button, Icon, Toggle, isTouch } from './ui.js';
 import { ModelButton, PageHead, Row, Section, Skeleton, run } from './widgets.js';
 import { notifyOn, notifyState, setNotify, setTheme, theme } from './prefs.js';
 import { openNewProject } from './project.js';
@@ -77,10 +77,10 @@ export function SettingsView() {
         <${Notifications} />
       <//>
 
-      <${Section} title="Keyboard">
+      ${!isTouch() && html`<${Section} title="Keyboard">
         ${SHORTCUTS.map(([keys, what]) => html`<${Row} key=${what} label=${what}>
           <span class="pn-keys">${keys.map(k => html`<kbd key=${k}>${k}</kbd>`)}</span><//>`)}
-      <//>
+      <//>`}
 
       <${Section} title="Account">
         <${Row} label="Signed in as"><span class="pn-quiet pn-break">${state.user || 'this browser’s token'}</span><//>

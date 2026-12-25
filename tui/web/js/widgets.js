@@ -54,6 +54,11 @@ export const Section = ({ title, note, action, children }) => html`<section clas
   <div class="pn-box">${children}</div>
 </section>`;
 
+export const MODES = [
+  { value: 'loop', label: 'In the loop', note: 'Asks you to approve the plan and the merge' },
+  { value: 'autopilot', label: 'Autopilot', note: 'Passes the approvals by itself and tells you' },
+];
+
 // ---- models ----
 
 /// A spec in short: "claude:opus" is "opus", "pi:x/y/glm-5" is "glm-5".
@@ -75,10 +80,10 @@ export function ModelModal({ title, note, value, allowDefault, onPick, onClose }
 export function ModelButton({ value, title, note, allowDefault, fallback, onPick, chip }) {
   const [open, setOpen] = useState(false);
   return html`<button type="button" class=${chip ? 'pn-chip' : 'pn-pick'} onClick=${() => setOpen(true)} title=${value || ''}>
-      ${chip && html`<${Icon} name="spark" />`}
+      ${chip && html`<${Icon} name="model" size=${15} />`}
       <span>${value ? modelLabel(value) : 'Default'}</span>
       ${!value && fallback && html`<span class="pn-quiet">${modelLabel(fallback)}</span>`}
-      <${Icon} name="chevron-down" />
+      <${Icon} name="chevron-down" size=${chip ? 13 : 16} />
     </button>
     ${open && html`<${ModelModal} title=${title} note=${note} value=${value} allowDefault=${allowDefault}
       onPick=${onPick} onClose=${() => setOpen(false)} />`}`;

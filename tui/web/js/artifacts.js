@@ -134,7 +134,7 @@ export function ArtifactPanel({ id, onClose }) {
       ${live && live.status === 'error' && shown && html`<div class="art-stale">The last publish failed. This is the version before it.</div>`}
       <div class="art-frames">
         ${frames.map(f => html`<iframe key=${f.key} src=${f.url} title=${title} sandbox=${SANDBOX}
-          allow="fullscreen; clipboard-write" allowfullscreen referrerpolicy="no-referrer"
+          allow="fullscreen; clipboard-write" referrerpolicy="no-referrer"
           class=${f.ready ? '' : 'loading'} onLoad=${() => frameLoaded(f.key)}></iframe>`)}
         ${notice}
       </div>
