@@ -65,7 +65,7 @@ until_true() { # until_true <seconds> <command...>
 sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
 # run_in <dir> <orchestra arguments...>: sets RC and OUT.
 run_in() { local dir="$1"; shift; RC=0; OUT="$(cd "$dir" && "$BIN" "$@" 2>&1)" || RC=$?; }
-# Each prompt differs: a session is named after it.
+# Each prompt differs, so a session can be told apart by it.
 N=0
 spawn_in() { local dir="$1"; shift; N=$((N+1)); run_in "$dir" spawn --from lead-default --title t "$@" "number$N"; }
 # The session orchestra said it started, its task, and one of its fields.
@@ -101,6 +101,7 @@ spawn_in "$REPO" --project web
 check "started inside the repo: exit 0" "$RC" 0
 check "started inside the repo: has a branch" "$(has "branch worktree-" "$OUT")" yes
 ASKER="$(started)"; TASK="$(task_of "$ASKER")"
+check "the session is named after --title, not the prompt" "${ASKER%-*}" t
 case "$(field "$ASKER" worktree_path)" in "$REPO/.orchestra/worktrees/"*) in=yes ;; *) in=no ;; esac
 check "started inside the repo: runs in a worktree" "$in" yes
 

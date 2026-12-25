@@ -328,6 +328,9 @@ fn switch_and_restart(sess: &mut Session, target: &switch::Target) -> SwitchResu
         return SwitchResult::Deleted;
     };
     switch::keep_name(sess, &now);
+    // `orchestra rename` moves the worktree and its branch too.
+    sess.worktree_path = now.worktree_path;
+    sess.branch = now.branch;
     match switch::restart(sess) {
         Ok(()) => SwitchResult::Switched(summary),
         Err(e) => SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}")),
@@ -1169,6 +1172,7 @@ impl App {
                     || existing.model != disk.model
                     || existing.external_id != disk.external_id
                     || existing.segments != disk.segments
+                    || existing.worktree_path != disk.worktree_path
                 {
                     existing.backend = disk.backend;
                     existing.model = disk.model;
@@ -1177,6 +1181,14 @@ impl App {
                     existing.former_ids = disk.former_ids;
                     existing.segments = disk.segments;
                     self.transcript_paths.remove(&existing.id);
+                }
+                // Its worktree was moved outside the TUI (`orchestra rename`): a
+                // stale copy could not be resumed.
+                if existing.worktree_path != disk.worktree_path {
+                    existing.worktree_path = disk.worktree_path;
+                    existing.repo_root = disk.repo_root;
+                    existing.base_ref = disk.base_ref;
+                    existing.branch = disk.branch;
                 }
                 // A stop or resume done outside the TUI (cleanup by the CLI).
                 if existing.stopped != disk.stopped {
@@ -9719,6 +9731,24 @@ mod tests {
             app.sessions.iter().find(|s| s.id == id).unwrap().name,
             "a-0123abcd"
         );
+    }
+
+    #[test]
+    fn a_worktree_moved_outside_the_board_is_taken_over() {
+        let (mut app, _) = board_app();
+        let id = app.sessions[0].id.clone();
+        let mut disk = session("a2", SessionState::Idle);
+        disk.id = id.clone();
+        disk.worktree_path = "/r/.orchestra/worktrees/a2".into();
+        disk.repo_root = Some("/r".into());
+        disk.base_ref = Some("origin/main".into());
+        disk.branch = Some("worktree-a2".into());
+        app.merge_disk_sessions(vec![disk]);
+        let s = app.sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.worktree_path, "/r/.orchestra/worktrees/a2");
+        assert_eq!(s.repo_root.as_deref(), Some("/r"));
+        assert_eq!(s.base_ref.as_deref(), Some("origin/main"));
+        assert_eq!(s.branch.as_deref(), Some("worktree-a2"));
     }
 
     #[test]

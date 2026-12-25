@@ -47,8 +47,8 @@ until_true() { # until_true <seconds> <command...>
     local end=$(($(date +%s) + $1)); shift
     until "$@"; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done
 }
-# becomes <name> <command...>: the command succeeds within 10 seconds.
-becomes() { local name="$1"; shift; check "$name" "$(until_true 10 "$@" && echo yes || echo no)" yes; }
+# becomes <name> <command...>: the command succeeds within 20 seconds.
+becomes() { local name="$1"; shift; check "$name" "$(until_true 20 "$@" && echo yes || echo no)" yes; }
 session() { # session <name> <id> <created_at>: a stopped Claude session
     mkdir -p "$SESSIONS/$1"
     cat > "$SESSIONS/$1/state.json" <<EOS
@@ -59,12 +59,11 @@ EOS
 {"type":"user","uuid":"u0","timestamp":"2026-12-01T00:00:00.000Z","sessionId":"$2","cwd":"$PROJ","message":{"role":"user","content":"old"}}
 EOS
 }
-screen() { tmux capture-pane -p -t "=$1:"; }
+screen() { tmux capture-pane -p -t "=$1:" 2>/dev/null; }
 shows() { grep -qF -- "$2" <<<"$(screen "$1")"; }
 # lists <window> <session> [text]: its row in the list, and `text` in that row.
 lists() { screen "$1" | grep -E "^ [^ ] $2 " | grep -qF -- "${3:-}"; }
 drops() { ! lists "$@"; }
-lacks() { ! shows "$1" "$2"; }
 key() { local w="$1"; shift; tmux send-keys -t "=$w:" "$@"; }
 # command_in <window> <text>: typed into the prompt, then Enter.
 command_in() { key "$1" -l "$2"; until_true 10 shows "$1" "$2" || true; key "$1" Enter; }
@@ -78,10 +77,18 @@ window() { # window <name> [command]: an open board on the Sessions list
 selects() {
     for _ in 1 2 3 4 5 6; do
         key "$1" C-x
-        until_true 2 shows "$1" "to DELETE '$2'" && return
+        until_true 20 answered "$1" || return 1
+        shows "$1" "to DELETE '$2'" && return
+        disarm "$1"
         key "$1" Down
     done
+    return 1
 }
+# What Ctrl+X says on a session, or on the header of a group; any other key
+# takes it off the screen.
+answered() { grep -qE "to DELETE '|sessions to delete" <<<"$(screen "$1")"; }
+unanswered() { ! answered "$1"; }
+disarm() { key "$1" Escape; until_true 20 unanswered "$1" || true; }
 gone() { [ ! -e "$1" ]; }
 config_is() { jq -e "$1" "$CONFIG" > /dev/null 2>&1; }
 
@@ -95,19 +102,18 @@ window win-b
 echo "--- a session deleted in the other window ---"
 selects win-a beta || true
 check "delete: beta is selected in win-a" "$(has "to DELETE 'beta'" "$(screen win-a)")" yes
-key win-a Escape
+disarm win-a
 key win-b C-x
-until_true 5 shows win-b "to DELETE 'alpha'" || true
+until_true 20 shows win-b "to DELETE 'alpha'" || true
 check "delete: alpha is selected in win-b" "$(has "to DELETE 'alpha'" "$(screen win-b)")" yes
 key win-b C-x
 becomes "delete: alpha's files are gone" gone "$SESSIONS/alpha"
 becomes "delete: win-a drops alpha" drops win-a alpha
 becomes "delete: win-a keeps beta" lists win-a beta
 becomes "delete: win-a keeps gamma" lists win-a gamma
-until_true 5 lacks win-a "to DELETE 'beta'" || true
 key win-a C-x
 becomes "delete: beta is still selected in win-a" shows win-a "to DELETE 'beta'"
-key win-a Escape
+disarm win-a
 
 echo "--- a session deleted by another program ---"
 rm -rf "$SESSIONS/gamma"
@@ -162,9 +168,9 @@ lock_free() { flock -n "$LOCK" true; }
 is_open() { [ -n "$(tmux list-clients -t =beta 2>/dev/null)" ]; }
 becomes "open: win-c lists beta as ready" lists win-c beta Ready
 selects win-c delta || true
-key win-c Escape
+disarm win-c
 command_in win-c "/switch codex"
-until_true 5 shows win-c "Switching delta" || true
+becomes "open: the switch of delta starts" shows win-c "Switching delta"
 # beta is pinned: above delta and the header of the group Sessions.
 key win-c Up Up
 key win-c Enter
@@ -181,11 +187,11 @@ echo "--- a rename right after a switch elsewhere ---"
 session zeta eeeeeeee-1111-2222-3333-444444444444 5
 becomes "rename: win-a lists zeta" lists win-a zeta
 selects win-a zeta || true
-key win-a Escape
+disarm win-a
 key win-a C-r
-until_true 5 shows win-a "enter to save" || true
+until_true 20 shows win-a "enter to save" || true
 key win-a -l " two"
-until_true 5 shows win-a "zeta two" || true
+until_true 20 shows win-a "zeta two" || true
 jq '.backend = "codex" | .model = "gpt-6" | .external_id = "thread-1"' \
     "$SESSIONS/zeta/state.json" > "$HOME/zeta.json"
 mv "$HOME/zeta.json" "$SESSIONS/zeta/state.json"

@@ -221,7 +221,8 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         db.phase_target(&req.phase).as_ref(),
         &config,
     );
-    let name = session::generate_name(prompt);
+    let title = req.title.clone().filter(|t| !t.trim().is_empty());
+    let name = session::generate_name(title.as_deref().unwrap_or(prompt));
     let mut sess = Session::new(
         name.clone(),
         prompt.to_string(),
@@ -229,7 +230,7 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         target.backend,
     );
     sess.model = target.model.clone();
-    sess.title = req.title.clone().filter(|t| !t.trim().is_empty());
+    sess.title = title;
 
     let repo = match &req.no_repo {
         Some(_) => None,
@@ -352,7 +353,8 @@ Start a Kanban task from the current orchestra session (or --from).
                       the origin's repo comes last)
   --no-repo           run in the current directory without a repo or
                       worktree; without it, a task with no repo is refused
-  --title <title>     card title (default: generated)
+  --title <title>     card title, and the session's name from its first words
+                      (default: generated; the name from the prompt)
   --autopilot         the orchestrator passes the approval points itself
   --loop              the orchestrator waits for Rohan at the approval points
                       (default for both: the project's mode; orchestra task mode)
