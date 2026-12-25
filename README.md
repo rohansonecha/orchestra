@@ -326,6 +326,7 @@ orchestra runs on one machine and orchestrates many agents there. A typical setu
    - A session that is already running changes at its next start.
    - This is not a sandbox: agents run as root and can still read the file.
    - Inside pi, `/model` to another provider lacks that provider's key when the key is only in this file. Switch with orchestra's `/model` instead, which restarts pi with it.
+   - `orchestra watch` keeps the last good copy as `~/.orchestra/env.bak`. When the file loses a variable, the copy stays as it is and `~/.orchestra/logs/watch.log` names what is missing. Restore: `cp -p ~/.orchestra/env.bak ~/.orchestra/env`. If you removed it on purpose: `cp -p ~/.orchestra/env ~/.orchestra/env.bak`.
 3. SSH in, start or attach a tmux session, and run `orchestra`. Agent sessions keep running in their own tmux sessions when you disconnect; run `orchestra` again to pick them up.
 
 Remote agents (the OpenClaw gateway, SkyPilot sub-agent boxes and main box, and `/teleport`) were removed in the commit "Remove /teleport" and the three after it. The parent of "Remove /teleport" (`git log --grep="Remove /teleport"`) still has them.
@@ -376,6 +377,7 @@ orchestra/
 │   ├── selection.rs     # drag-to-copy in the TUI: highlight, OSC 52
 │   ├── uploads.rs       # images sent from the phone page
 │   ├── view_state.rs    # ~/.orchestra/view.json: the view, board project, selection, focus and panel tab, restored on start
+│   ├── env_backup.rs    # ~/.orchestra/env.bak, and the warning when env loses a variable
 │   └── …                # rename, paths, cleanup, serve
 ├── tui/templates/       # task document templates and role notes (built into the binary)
 ├── pi/

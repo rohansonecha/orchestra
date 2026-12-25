@@ -5,8 +5,10 @@ copied. Run it through tests/board_copy.sh (private tmux server, temp HOME).
 """
 import importlib.util, os, re, subprocess, sys, time
 
-if os.environ.get("ORCHESTRA_TEST") != "1" or not os.environ.get("ORCHESTRA_TMUX_SOCKET"):
-    sys.exit("run it through tests/board_copy.sh (needs a private tmux server)")
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from guard import require_test_world
+
+require_test_world("tests/board_copy.sh")
 # By path: a plain `import typing` is the standard library's.
 spec = importlib.util.spec_from_file_location(
     "orch_typing", os.path.join(os.path.dirname(os.path.abspath(__file__)), "typing.py"))
