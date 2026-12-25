@@ -4,7 +4,7 @@
 // test plans, review notes) stay separate.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -542,6 +542,8 @@ fn lead_from_row(r: &rusqlite::Row) -> rusqlite::Result<LeadRow> {
 
 pub struct Db {
     conn: Connection,
+    /// The database file; None in memory.
+    path: Option<PathBuf>,
 }
 
 /// Everything the board shows, as `Db::read_board` read it.
@@ -570,6 +572,19 @@ fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> rusqlite:
         }
     }
     Ok(out)
+}
+
+/// Sync the write-ahead log of the database at `path` to the disk. Without
+/// one there is nothing to do: SQLite wrote it into the database, and synced
+/// that itself.
+fn sync_wal(path: &Path) -> std::io::Result<()> {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    match std::fs::File::open(wal) {
+        Ok(file) => file.sync_data(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 impl Db {
@@ -612,7 +627,10 @@ impl Db {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            path: Some(path.into()),
+        };
         db.init(Some(path))?;
         // A commit then does not wait for the disk while it holds the write
         // lock. A power loss can undo the last commits, a crash of orchestra
@@ -625,7 +643,7 @@ impl Db {
     #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut db = Self { conn };
+        let mut db = Self { conn, path: None };
         db.init(None)?;
         Ok(db)
     }
@@ -864,18 +882,25 @@ impl Db {
     }
 
     /// Add a message. False when its id is known already, waiting or
-    /// delivered (nothing changed). An accepted message is on the disk before
-    /// the sender is told so, in one commit.
+    /// delivered (nothing changed).
+    ///
+    /// An accepted message is on the disk before the sender is told so: one
+    /// commit, then a sync of the write-ahead log. The sync comes after the
+    /// commit, so that others can write during it. A checkpoint in between is
+    /// safe: SQLite syncs the log before it copies it.
+    ///
+    /// A failed sync is only logged. The message is stored and will be typed;
+    /// after an error the page would send it again, and find its id known.
     pub fn outbox_add(&self, r: &OutRow) -> rusqlite::Result<bool> {
-        self.conn.execute_batch("PRAGMA synchronous = FULL")?;
-        let added = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
-            .and_then(|tx| {
-                let added = self.outbox_insert(r)?;
-                tx.commit()?;
-                Ok(added)
-            });
-        let _ = self.conn.execute_batch("PRAGMA synchronous = NORMAL");
-        added
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let added = self.outbox_insert(r)?;
+        tx.commit()?;
+        if let Some(path) = self.path.as_ref().filter(|_| added) {
+            if let Err(e) = sync_wal(path) {
+                crate::watch::log(&format!("message {} not synced to disk: {e}", r.id));
+            }
+        }
+        Ok(added)
     }
 
     /// `outbox_add` inside its transaction.
@@ -2564,10 +2589,11 @@ mod tests {
     }
 
     #[test]
-    fn an_accepted_message_is_one_synced_commit() {
+    fn an_accepted_message_is_one_commit_and_a_sync() {
         use crate::outbox::{REPLY, SENDING};
         let dir = tempfile::tempdir().unwrap();
-        let mut db = Db::open(&dir.path().join("t.db")).unwrap();
+        let path = dir.path().join("t.db");
+        let mut db = Db::open(&path).unwrap();
         let synchronous = |db: &Db| -> i64 {
             db.conn
                 .query_row("PRAGMA synchronous", [], |r| r.get(0))
@@ -2582,6 +2608,14 @@ mod tests {
         assert_eq!(synchronous(&db), 1, "after a message");
         assert_eq!(db.outbox_rows(), [row]);
         assert_eq!(db.rohan_messages(&t.id, "plan").len(), 1);
+        assert!(dir.path().join("t.db-wal").exists());
+        sync_wal(&path).unwrap();
+        sync_wal(&dir.path().join("no-log.db")).unwrap();
+        // The log cannot be synced: the message is still accepted.
+        db.path = Some(dir.path().join("t.db/no-folder"));
+        assert!(sync_wal(db.path.as_ref().unwrap()).is_err());
+        let row = OutRow::new("m3".into(), "s1", REPLY, "hello", SENDING);
+        assert!(db.outbox_add(&row).unwrap());
 
         db.conn.execute_batch("DROP TABLE outbox").unwrap();
         let row = OutRow::new("m2".into(), "o1", REPLY, "again", SENDING);
