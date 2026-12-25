@@ -183,9 +183,18 @@ test_life() {
     ok "an uncommitted change too" grep -q more "$WT/file"
     ok "and an untracked file" test -f "$WT/loose.txt"
     ok "but no ignored one" test ! -e "$WT/ignored"
-    local n; for n in 1 2 3; do echo "awake $n" > "$WT/while-awake.txt"; send "run: cat while-awake.txt"; answers "exit 0: awake $n" || true; done
-    ok "a message brings what changed here to a box that is awake" says "[6] exit 0: awake 3"
-    check "which it was" "$(box sb_1 wakes)" 0
+    # Only a message that found the box awake counts: a slow machine lets it sleep in between.
+    local n was wrong="" awake=0
+    for n in 1 2 3 4 5 6; do
+        was="$(box sb_1 wakes)"
+        echo "awake $n" > "$WT/while-awake.txt"
+        send "run: cat while-awake.txt"
+        answers "exit 0: awake $n" || wrong="$wrong $n"
+        [ "$(box sb_1 wakes)" != "$was" ] || awake=$((awake + 1))
+        [ "$awake" -lt 3 ] || break
+    done
+    check "a message brings what changed here" "$wrong" ""
+    ok "also to a box that is awake" test "$awake" -gt 0
     ok "it falls asleep" until_true 25 asleep sb_1
     local wakes; wakes="$(box sb_1 wakes)"
     for _ in 1 2 3 4 5; do "$BIN" task status --task "$T" > "$HOME/status"; tmux resize-window -t "=$S:" -x 130 -y 45; sleep 1; done
