@@ -374,8 +374,14 @@ mod tests {
         let (snap, applied) = carry(&b, &a, &start);
         assert_eq!(applied, Applied::Changed);
         assert_eq!(std::fs::read_to_string(a.join("edit")).unwrap(), "ours");
-        assert_eq!(git(&a, &["show", &format!("{NS}/wip:edit")]).unwrap(), "theirs");
-        assert_eq!(git(&a, &["rev-parse", &format!("{NS}/head")]).unwrap(), snap.head);
+        assert_eq!(
+            git(&a, &["show", &format!("{NS}/wip:edit")]).unwrap(),
+            "theirs"
+        );
+        assert_eq!(
+            git(&a, &["rev-parse", &format!("{NS}/head")]).unwrap(),
+            snap.head
+        );
     }
 
     #[test]
@@ -394,7 +400,10 @@ mod tests {
         let (two, applied) = carry(&b, &a, &one);
         assert_eq!(applied, Applied::Done);
         let here = snapshot(&a).unwrap();
-        assert_eq!((&here.head, here.branch.as_deref()), (&two.head, Some("main")));
+        assert_eq!(
+            (&here.head, here.branch.as_deref()),
+            (&two.head, Some("main"))
+        );
         // A branch moved back has nothing new to send, and still moves.
         sh(&b, &["reset", "-q", "--hard", "HEAD~2"]);
         assert_eq!(carry(&b, &a, &two).1, Applied::Done);
@@ -409,7 +418,11 @@ mod tests {
         sh(&a, &["config", "core.hooksPath", "hooks"]);
         std::fs::create_dir(b.join("hooks")).unwrap();
         let ran = tmp.path().join("ran");
-        for hook in ["post-checkout", "reference-transaction", "post-index-change"] {
+        for hook in [
+            "post-checkout",
+            "reference-transaction",
+            "post-index-change",
+        ] {
             let h = b.join("hooks").join(hook);
             std::fs::write(&h, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
             std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o755)).unwrap();

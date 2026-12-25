@@ -758,9 +758,7 @@ impl Tunnel {
     /// Send `data`, or queue what the socket does not take now.
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
         for part in data.chunks(MESSAGE) {
-            let sent = self
-                .ws
-                .write(tungstenite::Message::Binary(part.to_vec()));
+            let sent = self.ws.write(tungstenite::Message::Binary(part.to_vec()));
             self.sent(sent)?;
         }
         self.flush()
@@ -846,7 +844,7 @@ fn connect(host: &str, port: u16) -> std::io::Result<std::net::TcpStream> {
 
 /// The key as the env file has it now; a value that needs a shell comes from
 /// this process, which loaded the file at its start.
-fn api_key() -> Option<String> {
+pub(crate) fn api_key() -> Option<String> {
     let text = std::fs::read_to_string(paths::env_file()).unwrap_or_default();
     repo::env_file_entries(&text)
         .into_iter()

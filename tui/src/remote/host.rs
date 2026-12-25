@@ -1175,7 +1175,10 @@ mod tests {
     fn the_agent_outlives_its_link() {
         let mut p = Pair::new();
         assert_eq!(p.connect(0).run, None);
-        p.start("a", "printf 'one\\n'; read -r x; printf \"got $x\\n\"; exec cat");
+        p.start(
+            "a",
+            "printf 'one\\n'; read -r x; printf \"got $x\\n\"; exec cat",
+        );
         p.shows("one");
         p.link = None;
         for _ in 0..20 {
@@ -1237,7 +1240,11 @@ mod tests {
         let mut p = Pair::new();
         p.connect(0);
         p.start("a", "echo bye");
-        p.until(|got| got.iter().any(|f| matches!(f, Frame::Exit(_))).then_some(()));
+        p.until(|got| {
+            got.iter()
+                .any(|f| matches!(f, Frame::Exit(_)))
+                .then_some(())
+        });
         assert!(output(&p.got).contains("bye"));
         assert_eq!(p.connect(0).run, None);
     }

@@ -8,6 +8,7 @@
 
 pub mod host;
 pub mod proto;
+pub mod setup;
 pub mod work;
 
 use std::path::PathBuf;
@@ -120,6 +121,25 @@ fn install_id_in(dir: &std::path::Path) -> Result<String, String> {
 /// ~/.orchestra/remote/<session id> — the link's files of one session.
 pub fn dir(session_id: &str) -> PathBuf {
     paths::state_dir().join("remote").join(session_id)
+}
+
+/// Where the work of a session's box is kept in the repo here.
+pub fn namespace(session_id: &str) -> String {
+    let short: String = session_id.chars().take(8).collect();
+    format!("refs/orchestra/remote/{short}")
+}
+
+/// Whether the last work saved for a session is only under its `namespace`,
+/// because its worktree had changed.
+pub fn kept_aside(session_id: &str) -> bool {
+    dir(session_id).join("kept-aside").exists()
+}
+
+/// A box is gone and orchestra did not end it.
+pub fn lost(db: &Db, row: &RemoteBox, why: &str) {
+    log(&format!("{} {} lost: {why}", row.session_id, row.box_id));
+    let _ = db.remote_set_state(&row.external_id, LOST, why);
+    let _ = db.remote_ended(&row.external_id, crate::session::unix_now());
 }
 
 /// Append a line to ~/.orchestra/logs/remote.log; errors are ignored.
