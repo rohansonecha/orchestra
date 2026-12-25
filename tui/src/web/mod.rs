@@ -87,11 +87,13 @@ macro_rules! files {
 files![
     "index.html",
     "login.html",
+    "css/panels.css",
     "js/ansi.js",
     "js/artifacts.js",
     "js/board.js",
     "js/boardlogic.js",
     "js/docs.js",
+    "js/newtask.js",
     "js/prefs.js",
     "js/project.js",
     "js/settings.js",

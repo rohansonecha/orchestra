@@ -3,7 +3,7 @@
 import { html, useState, useEffect, useRef } from '../vendor/preact-htm.js';
 import { del, path, post } from './api.js';
 import { artifactById, chatById, navigate, taskById, useStore } from './store.js';
-import { Button, EmptyState, Icon, IconButton, Menu, Spinner, confirmDialog, timeAgo, toast, useMedia } from './ui.js';
+import { Button, EmptyState, Icon, IconButton, Menu, Spinner, confirmDialog, timeAgo, usePhone } from './ui.js';
 import { PageHead, Skeleton, copyText, run } from './widgets.js';
 
 const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups '
@@ -74,7 +74,7 @@ export function ArtifactPanel({ id, onClose }) {
   const live = useStore(s => artifactById(s.state, id));
   const chat = useStore(s => live && chatById(s.state, live.chat_id));
   const task = useStore(s => live && taskById(s.state, live.task_id));
-  const phone = useMedia('(max-width: 760px)');
+  const phone = usePhone();
   // An ended artifact leaves the state; its title stays on the panel.
   const last = useRef(null);
   if (live) last.current = live;

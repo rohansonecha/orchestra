@@ -76,8 +76,8 @@ export function docChips(status) {
   if (!status) return [];
   const words = String(status.state || '').replace(/_/g, ' ');
   const who = status.waiting_for;
-  const out = [{ text: words.charAt(0).toUpperCase() + words.slice(1), tone: status.state === 'done' ? 'good' : '' }];
-  if (who === 'rohan') out.push({ text: 'Waiting for you', tone: 'you' });
+  const out = [{ text: words.charAt(0).toUpperCase() + words.slice(1), tone: status.state === 'done' ? 'green' : '' }];
+  if (who === 'rohan') out.push({ text: 'Waiting for you', tone: 'accent' });
   else if (who && who !== 'none') out.push({ text: `Waiting for ${who}`, tone: '' });
   if (status.round > 1) out.push({ text: `Round ${status.round}`, tone: '' });
   return out;
@@ -88,4 +88,14 @@ export function docChips(status) {
 /// `{sig, id}` or null; `sig` stands for what is sent.
 export function messageId(kept, sig, fresh) {
   return kept && kept.sig === sig ? kept : { sig, id: fresh() };
+}
+
+/// What happens after a task is sent, in one sentence.
+export function startsAs(phase, mode) {
+  const alone = mode === 'autopilot';
+  if (phase.key === 'plan') {
+    return alone ? 'An agent plans it, then carries on by itself and tells you.'
+      : 'An agent plans it first and asks you before any code is written.';
+  }
+  return `An agent starts on it in ${phase.label}${alone ? ', and carries on by itself.' : '.'}`;
 }

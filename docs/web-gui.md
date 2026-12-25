@@ -125,7 +125,7 @@ when nothing else is set. `PUT /phases/<key>/model {model|null}`.
 
 | Request | Body | Answer |
 |---|---|---|
-| `POST /tasks` | `{project, phase, text, parts, images, title?, model?, mode?, repo?}` | `{ok, task_id, chat_id}`; `phase` null: `plan` |
+| `POST /tasks` | `{project, phase, text, parts, images, msg_id?, title?, model?, mode?, repo?}` | `{ok, task_id, chat_id}`; `phase` null: `plan`. The same `msg_id` again answers the first call's task; 409 while that one still starts |
 | `POST /tasks/<id>/move` | `{phase}` | `{ok, message}` |
 | `POST /tasks/<id>/approve` | `{gate:"plan"|"merge"}` | `{ok}` sends "Approved: go ahead with the plan." or "Approved: merge it." to its orchestrator as Rohan |
 | `POST /tasks/<id>/mode` | `{mode}` | `{ok, message}` |
@@ -137,6 +137,10 @@ when nothing else is set. `PUT /phases/<key>/model {model|null}`.
 | `POST /projects` | `{name, repo?}` | `{ok, name}` |
 | `PATCH /projects/<name>` | `{name?, repo?, mode?}` | `{ok, name}` |
 | `DELETE /projects/<name>` | | `{ok, message}` |
+
+A `DELETE` of a task, chat or project that would lose unsaved work answers 409 with
+what would be lost; `?force=1` deletes anyway. A project with open tasks is
+always refused.
 
 ### Artifacts
 

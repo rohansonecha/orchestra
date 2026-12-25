@@ -2,7 +2,7 @@
 import { html, useState, useEffect, useLayoutEffect, useRef, useCallback } from '../vendor/preact-htm.js';
 import { get, post, path } from './api.js';
 import { chatById, useStore } from './store.js';
-import { Button, EmptyState, IconButton, Spinner, StatusDot, toast, useMedia } from './ui.js';
+import { Button, EmptyState, IconButton, PHONE, Spinner, StatusDot, toast, useMedia } from './ui.js';
 import { keyPress, parseAnsi, runCss, withCursor } from './ansi.js';
 import { ChatBack, PageHead } from './widgets.js';
 
@@ -100,7 +100,7 @@ const SPOKEN = { '←': 'Left', '↑': 'Up', '↓': 'Down', '→': 'Right', '⌫
 export function TerminalView({ chat: id }) {
   const chat = useStore(s => chatById(s.state, id));
   const loaded = useStore(s => !!s.state);
-  const phone = useMedia('(max-width: 760px), (pointer: coarse)');
+  const phone = useMedia(`${PHONE}, (pointer: coarse)`);
   const { screen, error, refresh } = useScreen(id);
   const send = useKeys(id, refresh);
   const [font, setFont] = useState(null); // null: fitted to the width

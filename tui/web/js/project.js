@@ -1,8 +1,8 @@
 // project.js — One project: its folder, its mode, its orchestrator, its work.
-import { html, render, useState } from '../vendor/preact-htm.js';
+import { html, useState } from '../vendor/preact-htm.js';
 import { patch, path, post } from './api.js';
 import { artifactById, chatById, navigate, projectTasks, useStore } from './store.js';
-import { Button, EmptyState, Icon, Modal, StatusDot, timeAgo, toast } from './ui.js';
+import { Button, EmptyState, Icon, Modal, StatusDot, openLayer, timeAgo, toast } from './ui.js';
 import { PageHead, Row, Section, Skeleton, TextModal, deleteAsking, forgetLead, run } from './widgets.js';
 import { ArtifactCard } from './artifacts.js';
 
@@ -32,9 +32,9 @@ function NewProject({ onClose }) {
   return html`<${Modal} title="New project" onClose=${onClose}>
     <form class="pn-form" onSubmit=${save}>
       <label class="pn-field"><span>Name</span>
-        <input class="pn-input" autofocus ...${plain} value=${name} placeholder="website" onInput=${e => setName(e.target.value)} /></label>
+        <input class="input" data-autofocus ...${plain} value=${name} placeholder="website" onInput=${e => setName(e.target.value)} /></label>
       <label class="pn-field"><span>Repository <em>optional</em></span>
-        <input class="pn-input mono" ...${plain} value=${repo} placeholder="~/code/website" onInput=${e => setRepo(e.target.value)} />
+        <input class="input mono" ...${plain} value=${repo} placeholder="~/code/website" onInput=${e => setRepo(e.target.value)} />
         <small>The folder on this machine where its agents work.</small></label>
       ${error && html`<p class="pn-error" role="alert">${error}</p>`}
       <div class="pn-form-end">
@@ -47,10 +47,7 @@ function NewProject({ onClose }) {
 
 /// Ask for a new project, from anywhere on the page.
 export function openNewProject() {
-  const host = document.createElement('div');
-  document.body.appendChild(host);
-  const close = () => { render(null, host); host.remove(); };
-  render(html`<${NewProject} onClose=${close} />`, host);
+  openLayer(close => html`<${NewProject} onClose=${close} />`);
 }
 
 const MODES = [['loop', 'In the loop'], ['autopilot', 'Autopilot']];
@@ -126,7 +123,7 @@ export function ProjectView({ name }) {
           : html`<p class="pn-none">Nothing open</p>`}
         ${done.length > 0 && html`<button type="button" class="pn-row link" aria-expanded=${all} onClick=${() => setAll(!all)}>
           <div class="pn-row-text pn-quiet">${all ? 'Hide' : 'Show'} ${done.length} finished</div>
-          <div class="pn-row-control pn-quiet"><${Icon} name=${all ? 'chevron-up' : 'chevron-down'} /></div></button>
+          <div class="pn-row-control pn-quiet"><${Icon} name="chevron-down" class=${all ? 'pn-up' : ''} /></div></button>
           ${all && done.map(t => html`<${TaskRow} key=${t.id} state=${state} task=${t} />`)}`}
       <//>
 

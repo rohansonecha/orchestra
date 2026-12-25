@@ -2,11 +2,11 @@
 import { html, useState, useEffect, useRef, useMemo, useCallback } from '../vendor/preact-htm.js';
 import { path, post } from './api.js';
 import { navigate, useStore } from './store.js';
-import { Button, Icon, IconButton, Menu, StatusDot, timeAgo, useMedia } from './ui.js';
+import { Button, Icon, IconButton, Menu, StatusDot, local, timeAgo, usePhone } from './ui.js';
 import { LEADS, boxLabel, cardFacts, columns, count, kindLabel } from './boardlogic.js';
 import { ChoiceModal, ModelModal, PageHead, Skeleton, deleteTask, forgetLead, modelLabel, moveTask, run } from './widgets.js';
 
-const FOLDED = 'orchestra-board-folded';
+const FOLDED = 'board.folded';
 const enc = encodeURIComponent;
 const chatHref = id => `#/chat/${enc(id)}`;
 const ROLES = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', session: 'Session' };
@@ -14,12 +14,13 @@ const STATUS = { working: 'Working', waiting: 'Asks you', ready: 'Ready', starti
 
 function useFolded(phases) {
   const [set, setSet] = useState(() => {
-    try { return JSON.parse(localStorage.getItem(FOLDED)) || {}; } catch (e) { return {}; }
+    const kept = local.get(FOLDED);
+    return kept && typeof kept === 'object' ? kept : {};
   });
   const folded = key => (key in set ? set[key] : !!(phases.find(p => p.key === key) || {}).hidden);
   const toggle = key => setSet(old => {
     const next = { ...old, [key]: !folded(key) };
-    try { localStorage.setItem(FOLDED, JSON.stringify(next)); } catch (e) { /* private window */ }
+    local.set(FOLDED, next);
     return next;
   });
   return [folded, toggle];
@@ -94,9 +95,9 @@ function Card({ state, task, showProject, move, drag }) {
     ...doc.map(d => ({ label: d.label, icon: 'doc', onClick: () => navigate(`#/doc/${enc(task.id)}/${enc(d.key)}`) })),
     { divider: true },
     { label: 'Move to…', icon: 'board', onClick: () => setDialog('move') },
-    chat && { label: 'Model of this chat…', icon: 'model', note: chat.model_label, onClick: () => setDialog('chat-model') },
-    { label: 'Model for next agents…', icon: 'model', note: modelLabel(task.model), onClick: () => setDialog('task-model') },
-    { label: 'Mode…', icon: 'mode', note: task.mode === 'autopilot' ? 'Autopilot' : 'In the loop', onClick: () => setDialog('mode') },
+    chat && { label: 'Model of this chat…', icon: 'spark', note: chat.model_label, onClick: () => setDialog('chat-model') },
+    { label: 'Model for next agents…', icon: 'spark', note: modelLabel(task.model), onClick: () => setDialog('task-model') },
+    { label: 'Mode…', icon: 'play', note: task.mode === 'autopilot' ? 'Autopilot' : 'In the loop', onClick: () => setDialog('mode') },
     { label: 'Project…', icon: 'folder', note: task.project, onClick: () => setDialog('project') },
     { divider: true },
     { label: 'Delete', icon: 'trash', danger: true, onClick: () => deleteTask(task) },
@@ -124,7 +125,7 @@ function Card({ state, task, showProject, move, drag }) {
       ${(switching || facts.model) && html`<span class="bd-model">${switching ? `→ ${switching}` : task.status === 'starting' && !chat ? modelLabel(facts.model) : facts.model}</span>`}
       ${task.mode === 'autopilot' && html`<span>Autopilot</span>`}
       ${subtasks.length > 0 && html`<span>${subtasks.length} sub-task${subtasks.length > 1 ? 's' : ''}</span>`}
-      ${boxes.map(c => html`<span key=${c.id} class=${`bd-box ${c.remote.state}`} title=${c.remote.box}><${Icon} name="cloud" />${boxLabel(c.remote)}</span>`)}
+      ${boxes.map(c => html`<span key=${c.id} class=${`bd-box ${c.remote.state}`} title=${c.remote.box}><${Icon} name="box" />${boxLabel(c.remote)}</span>`)}
       ${artifacts.length > 0 && html`<a class="bd-arts" href=${artifacts.length === 1 ? `#/artifact/${enc(artifacts[0].id)}` : '#/artifacts'}
         title=${artifacts.map(a => a.title).join(', ')}><${Icon} name="artifact" />${artifacts.length}</a>`}
       <time>${timeAgo((chat && chat.last_activity) || task.updated_at)}</time>
@@ -204,7 +205,7 @@ function Laptop({ cols, state, showProject, move }) {
           <${Icon} name="chevron-right" /><span>${col.label}</span><span class="bd-count">${count(col)}</span></button>`
       : html`<section key=${col.key || 'other'} class=${`bd-col ${drag.over === col.key ? 'over' : ''}`} aria-label=${col.label} ...${drag.column(col)}>
           <header><h2>${col.label}</h2><span class="bd-count">${count(col)}</span>
-            <${IconButton} icon="fold" label=${`Fold ${col.label}`} onClick=${() => toggle(col.key)} />
+            <${IconButton} icon="minus" label=${`Fold ${col.label}`} onClick=${() => toggle(col.key)} />
             ${col.key && col.key !== LEADS && !col.hidden && html`<${IconButton} icon="plus" label=${`New task in ${col.label}`}
               onClick=${() => navigate(`#/new?phase=${enc(col.key)}${state.only ? `&project=${enc(state.only)}` : ''}`)} />`}</header>
           <div class="bd-list"><${Cards} col=${col} state=${state} showProject=${showProject} move=${move} drag=${drag} /></div>
@@ -252,7 +253,7 @@ function Phone({ cols, state, showProject, move }) {
 
 export function BoardView({ project }) {
   const state = useStore(s => s.state);
-  const phone = useMedia('(max-width: 760px)');
+  const phone = usePhone();
   const [placed, move] = useMoves(state ? state.tasks : []);
   const shown = useMemo(() => state && { ...state, tasks: placed, only: project }, [state, placed, project]);
   const cols = useMemo(() => (shown ? columns(shown, project) : []), [shown, project]);

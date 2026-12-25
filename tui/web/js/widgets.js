@@ -2,7 +2,7 @@
 import { html, useState } from '../vendor/preact-htm.js';
 import { del, path, post } from './api.js';
 import { chatById, navigate, useStore } from './store.js';
-import { Button, Icon, IconButton, Modal, confirmDialog, toast } from './ui.js';
+import { Button, Icon, IconButton, Modal, confirmDialog, copyText as copy, toast } from './ui.js';
 import { ModelPicker } from './modelpicker.js';
 import { gatesPassed } from './boardlogic.js';
 
@@ -20,20 +20,7 @@ export async function run(job, done) {
 }
 
 export async function copyText(text, done = 'Copied') {
-  try {
-    await navigator.clipboard.writeText(text);
-  } catch (e) {
-    // No clipboard without https: the old way.
-    const box = document.createElement('textarea');
-    box.value = text;
-    box.style.cssText = 'position:fixed;opacity:0';
-    document.body.appendChild(box);
-    box.select();
-    const ok = document.execCommand('copy');
-    box.remove();
-    if (!ok) return toast('Could not copy');
-  }
-  toast(done);
+  toast(await copy(text) ? done : 'Could not copy');
 }
 
 /// The top of a page. `lead` comes before the title, `sub` under it, the
@@ -88,7 +75,7 @@ export function ModelModal({ title, note, value, allowDefault, onPick, onClose }
 export function ModelButton({ value, title, note, allowDefault, fallback, onPick, chip }) {
   const [open, setOpen] = useState(false);
   return html`<button type="button" class=${chip ? 'pn-chip' : 'pn-pick'} onClick=${() => setOpen(true)} title=${value || ''}>
-      ${chip && html`<${Icon} name="model" />`}
+      ${chip && html`<${Icon} name="spark" />`}
       <span>${value ? modelLabel(value) : 'Default'}</span>
       ${!value && fallback && html`<span class="pn-quiet">${modelLabel(fallback)}</span>`}
       <${Icon} name="chevron-down" />
@@ -132,7 +119,7 @@ export function TextModal({ title, label, note, value = '', placeholder, confirm
   return html`<${Modal} title=${title} onClose=${onClose}>
     <form class="pn-form" onSubmit=${save}>
       <label class="pn-field"><span>${label}</span>
-        <input class="pn-input" autofocus value=${text} placeholder=${placeholder} onInput=${e => setText(e.target.value)}
+        <input class="input" data-autofocus value=${text} placeholder=${placeholder} onInput=${e => setText(e.target.value)}
           autocapitalize="off" autocorrect="off" spellcheck="false" />
         ${note && html`<small>${note}</small>`}</label>
       ${error && html`<p class="pn-error" role="alert">${error}</p>`}
