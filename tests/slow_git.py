@@ -95,6 +95,41 @@ def tmux_sessions():
     return out.stdout.split()
 
 
+def quit_while_starting(what):
+    """Quit while `what` starts: the TUI waits for it, then exits."""
+    before = len(tui.out)
+    send(CTRL_C)
+    check("quitting waits for the start", tui.pump(5, lambda: b"Waiting for 1 session" in tui.out[before:]))
+    tui.pump(25, lambda: False)
+    check("the TUI quits after it", tui.closed)
+    _, status = os.waitpid(tui.pid, 0)
+    tui.pid = 0
+    check("with exit code 0", status == 0)
+    path = task_worktree(what)
+    check("the task is there", path is not None)
+    check("its worktree exists", os.path.isdir(path) and "/.orchestra/worktrees/" in path)
+
+
+def hang():
+    """In a repo without origin/HEAD, whose remote stops answering after the
+    TUI has started."""
+    check("the board is drawn", tui.pump(20, lambda: "Projects:" in tui.screen.text()))
+    write(f"{HOME}/hang", "")
+    send("/task plan hotel five")
+    tui.pump(1, lambda: prompt() == "/task plan hotel five")
+    send(ENTER)
+    check("a task's start shows within 1 s", tui.pump(1, lambda: seconds("hotel five") is not None))
+    check("it starts all the same", tui.pump(25, lambda: "Starting “" not in footer())
+          and task_worktree("hotel five") is not None)
+    with open(f"{HOME}/hung-calls") as f:
+        check("git ls-remote hung", "ls-remote" in f.read())
+    send("/task plan foxtrot six")
+    tui.pump(1, lambda: prompt() == "/task plan foxtrot six")
+    send(ENTER)
+    check("a start to quit during", tui.pump(1, lambda: seconds("foxtrot six") is not None))
+    quit_while_starting("foxtrot six")
+
+
 def main():
     check("the board is drawn", tui.pump(20, lambda: "Projects:" in tui.screen.text()))
 
@@ -138,18 +173,7 @@ def main():
     # In one write they would be a pasted line break and Ctrl+C.
     send(ENTER)
     check("a start to quit during", tui.pump(1, lambda: seconds("delta four") is not None))
-    before = len(tui.out)
-    send(CTRL_C)
-    waits = lambda: b"Waiting for 1 session" in tui.out[before:]
-    check("quitting waits for the start", tui.pump(5, waits))
-    tui.pump(25, lambda: False)
-    check("the TUI quits after it", tui.closed)
-    _, status = os.waitpid(tui.pid, 0)
-    tui.pid = 0
-    check("with exit code 0", status == 0)
-    path = task_worktree("delta four")
-    check("the task is there", path is not None)
-    check("its worktree exists", os.path.isdir(path) and "/.orchestra/worktrees/" in path)
+    quit_while_starting("delta four")
     os.remove(SLOW)
 
 
@@ -157,6 +181,6 @@ if __name__ == "__main__":
     require_test_world("tests/slow_git.sh")
     tui = Tui(os.environ["BIN"])
     try:
-        main()
+        hang() if sys.argv[1:] == ["hang"] else main()
     finally:
         tui.close()

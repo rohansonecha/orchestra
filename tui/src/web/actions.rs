@@ -31,7 +31,7 @@ use crate::task::{self, ApprovalPoint, Caller};
 const SOURCE: &str = "web GUI";
 const ROHAN: Caller = Caller::Human(SOURCE);
 /// How long a repeated `POST tasks` waits for the first one. The page gives
-/// up after 15 s.
+/// up after 60 s.
 const START_WAIT: Duration = Duration::from_secs(8);
 /// How long `GET models` waits for the first list from pi.
 const MODELS_WAIT: Duration = Duration::from_secs(8);

@@ -54,6 +54,18 @@ pub fn phase(p: usize) {
     PHASE_SINCE.store(now_ms(), Ordering::Relaxed);
 }
 
+/// For the panic hook: on any thread but `ui`, append the panic `text` to
+/// `<logs>/panics.log` and return true. False on `ui`, whose panic ends
+/// orchestra.
+pub fn log_thread_panic(ui: std::thread::ThreadId, logs: &std::path::Path, text: &str) -> bool {
+    if std::thread::current().id() == ui {
+        return false;
+    }
+    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    crate::session::append_log(logs, "panics.log", &format!("{now} {text}"));
+    true
+}
+
 /// One pass of the main loop finished; `view` describes what is shown.
 pub fn loop_done(view: String) {
     LOOP_AT.store(now_ms(), Ordering::Relaxed);
@@ -234,4 +246,22 @@ pub fn timed<T>(step: &'static str, f: impl FnOnce() -> T) -> T {
     let out = f();
     profile(step, t);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_panic_off_the_ui_thread_is_logged() {
+        let dir = tempfile::tempdir().unwrap();
+        let ui = std::thread::current().id();
+        assert!(!log_thread_panic(ui, dir.path(), "boom"));
+        assert!(!dir.path().join("panics.log").exists());
+        let logs = dir.path().to_path_buf();
+        let logged = std::thread::spawn(move || log_thread_panic(ui, &logs, "boom"));
+        assert!(logged.join().unwrap());
+        let text = std::fs::read_to_string(dir.path().join("panics.log")).unwrap();
+        assert!(text.ends_with(" boom\n"), "{text}");
+    }
 }

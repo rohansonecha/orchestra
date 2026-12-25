@@ -32,6 +32,9 @@ pub(crate) struct Starting {
     what: String,
     since: Instant,
     place: Place,
+    /// The prompt bar's and the reply box's text once the command that asked
+    /// for the start is cleared; None until then.
+    boxes: Option<(String, String)>,
     typed: Option<Typed>,
     to_board: bool,
 }
@@ -115,6 +118,7 @@ impl App {
             what: start.what,
             since: Instant::now(),
             place: self.place(),
+            boxes: None,
             typed: start.typed,
             to_board: start.to_board,
         });
@@ -138,6 +142,9 @@ impl App {
         // The bottom input holds a name being edited: wait until it is free.
         if matches!(self.input_mode, InputMode::Rename | InputMode::NewProject) {
             return;
+        }
+        for s in self.starting.iter_mut().filter(|s| s.boxes.is_none()) {
+            s.boxes = Some((self.input.clone(), self.rhs_input.clone()));
         }
         while let Ok(done) = self.starts_rx.try_recv() {
             let Some(starting) = self.take_starting(&done.name) else {
@@ -185,17 +192,17 @@ impl App {
     }
 
     /// Select the started session `idx`, unless the user went elsewhere or
-    /// types something by now.
+    /// typed something meanwhile.
     fn follow_started(&mut self, idx: usize, starting: &Starting, mut place: Place) {
         // In an empty list the poller's new entry is selected by itself.
         if place.selected.as_ref() == Some(&self.sessions[idx].id) {
             place.selected = starting.place.selected.clone();
         }
-        if place == starting.place
-            && self.input.is_empty()
-            && self.rhs_input.is_empty()
-            && self.overlay.is_none()
-        {
+        let same_boxes = starting
+            .boxes
+            .as_ref()
+            .is_some_and(|(bar, reply)| *bar == self.input && *reply == self.rhs_input);
+        if place == starting.place && same_boxes && self.overlay.is_none() {
             self.show_started(idx, starting.to_board);
         }
     }
@@ -218,6 +225,10 @@ impl App {
             Some(Typed::Bar(m)) => {
                 self.keep_in_bar(&m);
                 self.status_message.push_str(" — it is back in the prompt");
+            }
+            // Without its session no reply box would show the text.
+            Some(Typed::Reply(o)) if !self.sessions.iter().any(|s| s.id == o.sid) => {
+                self.give_back(Some(Typed::Bar(o.text)));
             }
             Some(Typed::Reply(o)) => {
                 self.restore_rhs_text(o.sid, &o.text);
@@ -386,7 +397,18 @@ pub(crate) mod tests {
         let text = Message::typed("/feature x");
         fail(&mut app, Typed::Reply(ReplyOrigin { sid, text }));
         assert_eq!(app.rhs_input, "/feature x");
+        assert!(app.input.is_empty());
         assert_eq!(app.status_message, "no luck — it is back in the reply box");
+    }
+
+    #[test]
+    fn a_failed_start_of_a_deleted_session_gives_the_text_to_the_prompt() {
+        let (mut app, _) = board_app();
+        let sid = app.sessions.remove(0).id;
+        let text = Message::typed("/feature x");
+        fail(&mut app, Typed::Reply(ReplyOrigin { sid, text }));
+        assert_eq!(app.input, "/feature x");
+        assert_eq!(app.status_message, "no luck — it is back in the prompt");
     }
 
     #[test]
@@ -431,12 +453,26 @@ pub(crate) mod tests {
         let saved = Saved::new("only-when-nothing-moved");
         // What happens while it starts, and whether it is then selected.
         type Meanwhile = fn(&mut App);
-        let cases: [(&str, Meanwhile, bool); 3] = [
-            ("nothing", |_| {}, true),
-            ("another card", |app| select_in_plan(app, 1), false),
-            ("typing", |app| app.input = "abc".into(), false),
+        let nothing: Meanwhile = |_| {};
+        let cases: [(&str, (&str, &str), Meanwhile, bool); 6] = [
+            ("nothing", ("", ""), nothing, true),
+            (
+                "another card",
+                ("", ""),
+                |app| select_in_plan(app, 1),
+                false,
+            ),
+            ("typing", ("", ""), |app| app.input = "abc".into(), false),
+            ("a draft in the bar", ("draft", ""), nothing, true),
+            ("a draft in the reply box", ("", "draft"), nothing, true),
+            (
+                "typing after a draft",
+                ("", "draft"),
+                |app| app.rhs_input.push('s'),
+                false,
+            ),
         ];
-        for (what, meanwhile, selected) in cases {
+        for (what, (bar, reply), meanwhile, selected) in cases {
             let (mut app, _) = board_app();
             // Its card, so that the board can select it.
             app.db
@@ -449,9 +485,16 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             select_in_plan(&mut app, 0);
+            (app.input, app.rhs_input) = (bar.into(), reply.into());
             let started = saved.started();
-            assert!(app.start_on_thread(start("x", None), move || started));
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            assert!(app.start_on_thread(start("x", None), move || {
+                rx.recv().unwrap();
+                started
+            }));
+            app.finish_starts();
             meanwhile(&mut app);
+            tx.send(()).unwrap();
             settle(&mut app);
             assert_eq!(app.sessions.len(), 4, "{what}");
             assert_eq!(app.status_message, "Started it", "{what}");
@@ -511,6 +554,7 @@ pub(crate) mod tests {
             what: format!("Starting “{name}”"),
             since: Instant::now() - Duration::from_secs(secs),
             place: board_app().0.place(),
+            boxes: None,
             typed: None,
             to_board: false,
         };

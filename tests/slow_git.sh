@@ -32,12 +32,21 @@ git -C "$REPO" checkout -q -B main
 git -C "$REPO" -c user.name=t -c user.email=t@t commit -q --allow-empty -m one
 git -C "$REPO" push -q origin main
 git -C "$REPO" remote set-head origin main
+# Without origin/HEAD orchestra asks the remote for its default branch.
+REPO2="$HOME/no-head"
+git clone -q "$HOME/origin.git" "$REPO2"
+git -C "$REPO2" remote set-head origin -d
 
-# Slow while $HOME/slow holds a number of seconds; `worktree add` fails while
-# $HOME/fail exists.
+# In $REPO, slow while $HOME/slow holds a number of seconds, and `worktree add`
+# fails while $HOME/fail exists. `ls-remote` hangs while $HOME/hang exists.
 cat > "$HOME/bin/git" <<EOF
 #!/bin/bash
 args=" \$* "
+if [ -e "$HOME/hang" ] && [[ "\$args" == *" ls-remote "* ]]; then
+    echo "\$*" >> "$HOME/hung-calls"
+    exec sleep 600
+fi
+[[ "\$PWD" == "$REPO"* ]] || exec "$(command -v git)" "\$@"
 if [ -e "$HOME/slow" ] && [[ "\$args" == *" fetch "* || "\$args" == *" worktree add "* ]]; then
     echo "\$*" >> "$HOME/slow-calls"
     sleep "\$(cat "$HOME/slow")"
@@ -52,8 +61,14 @@ chmod +x "$HOME/bin/git"
 export PATH="$HOME/bin:$PATH"
 printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
 
+# Both at once, each with its own board.
+(cd "$REPO2" && exec python3 "$DIR/slow_git.py" hang) > "$HOME/hang.log" 2>&1 &
+HANG=$!
 cd "$REPO"
-python3 "$DIR/slow_git.py" "$@"
+python3 "$DIR/slow_git.py"
+echo "--- a remote that never answers ---"
+wait "$HANG" || { cat "$HOME/hang.log"; exit 1; }
+cat "$HOME/hang.log"
 
 echo "--- the web GUI ---"
 fail() { echo "FAIL $1"; tail -20 "$HOME/serve.log"; exit 1; }

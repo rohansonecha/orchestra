@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+/// How long the remote may take to name its default branch.
+const LS_REMOTE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
     /// Main checkout root.
@@ -76,10 +79,8 @@ fn default_base_ref(root: &Path) -> String {
     if git(root, &["remote", "get-url", "origin"]).is_some() {
         // origin/HEAD unset (common on clones made with --single-branch or
         // by older tooling). Ask the remote once.
-        if let Some(out) = git(root, &["ls-remote", "--symref", "origin", "HEAD"]) {
-            if let Some(branch) = parse_ls_remote_head(&out) {
-                return format!("origin/{branch}");
-            }
+        if let Some(branch) = remote_head(root) {
+            return format!("origin/{branch}");
         }
         for b in ["main", "master"] {
             if git(
@@ -98,6 +99,17 @@ fn default_base_ref(root: &Path) -> String {
         }
     }
     "HEAD".to_string()
+}
+
+/// The remote's default branch, asked over the network; None when it does not
+/// answer in time.
+fn remote_head(root: &Path) -> Option<String> {
+    let mut cmd = Command::new("git");
+    cmd.args(["ls-remote", "--symref", "origin", "HEAD"])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let out = crate::proc::output_within(&mut cmd, LS_REMOTE_WAIT).ok()?;
+    parse_ls_remote_head(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The repo for new worktrees: the one containing `launch_dir`, or else
