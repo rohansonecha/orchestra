@@ -849,7 +849,7 @@ fn daily(
 fn run(now: u64) -> Result<(), String> {
     let files = Files::real();
     let lock = lead::lock("sail-models")?;
-    let db = Db::open_default();
+    let db = Db::open_default()?;
     let last_try = LAST_TRY.load(Ordering::SeqCst);
     if start_sync(&load_state(&files.state), last_try, now) {
         LAST_TRY.store(now, Ordering::SeqCst);
@@ -945,7 +945,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         _ => return Err(USAGE.into()),
     };
     let _lock = lead::lock("sail-models")?;
-    let users = users_of(&Db::open_default(), &files.read_env());
+    let users = users_of(&Db::open_default()?, &files.read_env());
     match refresh(&files, session::unix_now(), dry_run, &fetch, &users)? {
         Some(outcome) => println!("{}", report(&outcome, dry_run)),
         None => println!("No sail provider in {}.", files.models.display()),

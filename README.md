@@ -308,6 +308,8 @@ This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/
 
 `orchestra upgrade` restarts `orchestra serve` and `orchestra watch` on the new build when they run in their tmux sessions (`orchestra-serve`, `orchestra-watch`), with the command each was started with. An open board keeps running the old build and says so in its header (`new version installed, restart orchestra`): press Ctrl+C and run `orchestra` again. After an upgrade that changes the database, an older TUI still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`.
 
+When `~/.orchestra/orchestra.db` cannot be opened (a full disk, for example), every command, `orchestra serve`, `orchestra watch` and the board say why and exit with an error. A running `serve` answers requests with the error until the database opens again.
+
 ## Running on a devbox
 
 orchestra runs on one machine and orchestrates many agents there. A typical setup is a remote devbox you SSH into:

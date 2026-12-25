@@ -179,14 +179,13 @@ pub struct Poller {
 }
 
 /// Start the scanner and the watcher.
-pub fn start() -> Poller {
+pub fn start(db: Db) -> Poller {
     let (req_tx, req_rx) = channel::<Request>();
     let (watch_tx, watch_rx) = channel::<WatchTarget>();
     let (reply_tx, reply_rx) = channel::<Reply>();
     let tx = reply_tx.clone();
     let build = RunningBuild::at_start();
     std::thread::spawn(move || {
-        let db = Db::open_default();
         let mut summaries = HashMap::new();
         let mut errors = HashMap::new();
         while let Ok(req) = req_rx.recv() {

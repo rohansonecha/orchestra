@@ -57,6 +57,7 @@ const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 </svg>"##;
 
 pub fn run(bind: &str) -> anyhow::Result<()> {
+    let db = Db::open_default().map_err(anyhow::Error::msg)?;
     let listener = TcpListener::bind(bind)?;
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
@@ -66,7 +67,6 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
         crate::watch::ensure();
     });
     // Rows of no session: the page got no answer and still has the text.
-    let db = Db::open_default();
     if let Err(e) = db.outbox_remove_session("") {
         eprintln!("outbox: {e}");
     }
@@ -177,6 +177,11 @@ fn json_err(status: u16, msg: &str) -> (u16, &'static str, Vec<u8>) {
     )
 }
 
+/// The database, or the answer that says why it cannot be opened.
+fn open_db() -> Result<Db, Response> {
+    Db::open_default().map_err(|e| json_err(500, &e))
+}
+
 fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => (
@@ -216,7 +221,11 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
             }
             if let (Some(rest), "POST") = (path.strip_prefix("/api/outbox/"), method) {
                 if let Some((id, action)) = rest.split_once('/') {
-                    return api_outbox(&Db::open_default(), &percent_decode(id), action);
+                    let db = match open_db() {
+                        Ok(db) => db,
+                        Err(answer) => return answer,
+                    };
+                    return api_outbox(&db, &percent_decode(id), action);
                 }
             }
             json_err(404, "not found")
@@ -346,7 +355,10 @@ fn docs_list(dir: &Path, phases: &Phases) -> Vec<Value> {
 }
 
 fn api_board() -> (u16, &'static str, Vec<u8>) {
-    let db = Db::open_default();
+    let db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
     let projects = db.list_projects();
     let phases = db.phases();
     let tasks_map = db.load_tasks();
@@ -581,7 +593,10 @@ fn api_lead(body: &[u8]) -> Response {
 /// `api_lead` once the message is checked. An orchestrator that exists gets
 /// it through the outbox; one that does not is started with it.
 fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
-    let mut db = Db::open_default();
+    let mut db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
     let text = uploads::without_images(&message.plain());
     let classified = if text.is_empty() {
         Err("no text".to_string())
@@ -679,7 +694,10 @@ fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
 }
 
 fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
-    let db = Db::open_default();
+    let db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
     let mut sessions = session::load_sessions();
     let live = session::tmux_sessions();
     let Some(s) = sessions.iter_mut().find(|s| s.id == id) else {
@@ -754,12 +772,11 @@ fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
     if !valid_task_id(task_id) {
         return json_err(404, "task not found");
     }
-    api_doc_in(
-        &Db::open_default(),
-        &crate::paths::task_dir(task_id),
-        task_id,
-        spec,
-    )
+    let db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
+    api_doc_in(&db, &crate::paths::task_dir(task_id), task_id, spec)
 }
 
 /// `api_doc` once the key and id are checked: the task `task_id` from `db`
@@ -807,8 +824,7 @@ fn message_id(v: &Value) -> Result<String, String> {
 /// Put a phone message for `session_id` in the outbox and send it from a
 /// thread. An id the outbox knows is not sent again.
 fn send_from_outbox(id: &str, session_id: &str, message: &Message) -> Result<(), String> {
-    // Not `open_default`: its in-memory fallback would lose the message.
-    let added = Db::open(&crate::paths::db_file()).and_then(|db| {
+    let added = Db::open_default().and_then(|db| {
         db.outbox_add(&OutRow::new(
             id.into(),
             session_id,
@@ -816,8 +832,9 @@ fn send_from_outbox(id: &str, session_id: &str, message: &Message) -> Result<(),
             &message.encode(),
             outbox::SENDING,
         ))
+        .map_err(|e| e.to_string())
     });
-    if added.map_err(|e| format!("not sent: the database is not available ({e})"))? {
+    if added.map_err(|e| format!("not sent: {e}"))? {
         deliver_on_thread(id);
     }
     Ok(())
@@ -878,7 +895,10 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
-    let mut db = Db::open_default();
+    let mut db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
     let phases = db.phases();
     let Some(to_phase) = v
         .get("phase")
@@ -912,7 +932,10 @@ fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         .get("project")
         .and_then(Value::as_str)
         .unwrap_or("default");
-    let db = Db::open_default();
+    let db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
     let Some((task, _)) = db.task_for_session(id) else {
         return json_err(404, "task not found");
     };
@@ -930,7 +953,10 @@ fn api_create_project(body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     if name.is_empty() {
         return json_err(400, "empty project name");
     }
-    let db = Db::open_default();
+    let db = match open_db() {
+        Ok(db) => db,
+        Err(answer) => return answer,
+    };
     match db.ensure_project(name) {
         Ok(p) => json_ok(json!({ "ok": true, "project": p })),
         Err(e) => json_err(500, &e.to_string()),
