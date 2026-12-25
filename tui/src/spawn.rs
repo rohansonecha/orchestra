@@ -66,6 +66,10 @@ pub fn origin_footer(origin: &Session, sub: bool) -> String {
 
 /// Load an orchestra session by tmux name or by id.
 pub fn find_session(key: &str) -> Option<Session> {
+    find_session_in(&paths::sessions_dir(), key)
+}
+
+pub(crate) fn find_session_in(dir: &Path, key: &str) -> Option<Session> {
     let key = key.trim();
     if key.is_empty() {
         return None;
@@ -75,10 +79,10 @@ pub fn find_session(key: &str) -> Option<Session> {
             .ok()
             .and_then(|c| serde_json::from_str::<Session>(&c).ok())
     };
-    if let Some(s) = read(&paths::sessions_dir().join(key).join("state.json")) {
+    if let Some(s) = read(&dir.join(key).join("state.json")) {
         return Some(s);
     }
-    std::fs::read_dir(paths::sessions_dir())
+    std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .filter_map(|e| read(&e.path().join("state.json")))

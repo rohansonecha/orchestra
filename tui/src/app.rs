@@ -291,15 +291,47 @@ pub(crate) enum Overlay {
 /// A finished switch or fork, from its worker thread. Converting a long
 /// transcript can take seconds, so it never runs on the UI thread.
 pub(crate) struct SwitchDone {
+    /// The name it has in `App::switching`; the session may have another now.
+    pub(crate) key: String,
     /// The session with its new agent/transcript recorded.
     pub(crate) session: Session,
-    pub(crate) result: Result<String, String>,
-    /// A fork (new session to start) rather than a switch of an existing one.
-    pub(crate) fork: Option<(String, Vec<String>)>,
-    /// If the forked session is a task's orchestrator: (project, kind, phase).
-    pub(crate) kanban_meta: Option<(String, IngestKind, String)>,
-    /// Held until the switch is applied (None for a fork: a new session).
-    pub(crate) lock: Option<crate::lead::LockFile>,
+    pub(crate) result: SwitchResult,
+}
+
+pub(crate) enum SwitchResult {
+    /// A new session, still to be started.
+    Fork {
+        result: Result<String, String>,
+        msg: String,
+        warnings: Vec<String>,
+        /// If the forked session is a task's orchestrator: (project, kind, phase).
+        kanban_meta: Option<(String, IngestKind, String)>,
+    },
+    /// Switched, and its new agent runs.
+    Switched(String),
+    /// Switched and saved, but the new agent did not start.
+    NotStarted(String),
+    /// Not switched: the session is as it was.
+    Failed(String),
+    /// The session was deleted meanwhile.
+    Deleted,
+}
+
+/// Switch `sess` to `target` and restart its agent, all on this thread: the
+/// main loop stands still while a session is open.
+fn switch_and_restart(sess: &mut Session, target: &switch::Target) -> SwitchResult {
+    let summary = match switch::switch(sess, target) {
+        Ok(summary) => summary,
+        Err(e) => return SwitchResult::Failed(e),
+    };
+    let Some(now) = spawn::find_session(&sess.id) else {
+        return SwitchResult::Deleted;
+    };
+    switch::keep_name(sess, &now);
+    match switch::restart(sess) {
+        Ok(()) => SwitchResult::Switched(summary),
+        Err(e) => SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}")),
+    }
 }
 
 /// Result of async prompt classification (SubQ Snap, else Haiku) for an ingested prompt.
@@ -2557,14 +2589,29 @@ impl App {
         true
     }
 
+    /// Run `f`, which takes session `idx` as another process saved it and
+    /// changes it. The transcript path is dropped when the session turns out
+    /// to have been switched elsewhere.
+    fn change_session<T>(&mut self, idx: usize, f: impl FnOnce(&mut Session) -> T) -> T {
+        let s = &mut self.sessions[idx];
+        let before = (s.backend, s.external_id.clone(), s.segments.clone());
+        let out = f(s);
+        if before != (s.backend, s.external_id.clone(), s.segments.clone()) {
+            self.transcript_paths.remove(&s.id);
+        }
+        out
+    }
+
     pub(crate) fn finish_titles(&mut self) {
         while let Ok((sid, title)) = self.title_rx.try_recv() {
-            if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
-                // Never overwrite a title the user set manually with Ctrl+R.
-                if s.title.is_none() {
-                    s.title = Some(title);
-                    session::save_session(s);
-                }
+            if let Some(i) = self.sessions.iter().position(|s| s.id == sid) {
+                self.change_session(i, |s| {
+                    session::update(s, |s| {
+                        // Never overwrite a title the user set manually with Ctrl+R.
+                        s.title.get_or_insert(title);
+                    })
+                });
+                self.reloaded_here = Some(Instant::now());
             }
         }
     }
@@ -3789,8 +3836,17 @@ impl App {
                     .iter_mut()
                     .find(|x| x.id == s.id && x.external_id.is_none())
                 {
-                    sess.external_id = Some(id);
-                    session::save_session(sess);
+                    let mut taken = false;
+                    session::update(sess, |x| {
+                        if x.backend == Backend::Codex && x.external_id.is_none() {
+                            x.external_id = Some(id);
+                            taken = true;
+                        }
+                    });
+                    if !taken {
+                        // Switched elsewhere: the path is the old agent's.
+                        self.transcript_paths.remove(&s.id);
+                    }
                     self.reloaded_here = Some(Instant::now());
                 }
             }
@@ -3798,12 +3854,19 @@ impl App {
             if let Some(id) = s.claude_id {
                 let mut moved = false;
                 if let Some(sess) = self.sessions.iter_mut().find(|x| x.id == s.id) {
-                    session::adopt_claude_id(sess, &id);
-                    session::save_session(sess);
-                    moved = true;
+                    session::update(sess, |x| {
+                        if x.backend == Backend::Claude {
+                            session::adopt_claude_id(x, &id);
+                            moved = true;
+                        }
+                    });
+                    if !moved {
+                        // Switched elsewhere: the path is the old agent's.
+                        self.transcript_paths.remove(&s.id);
+                    }
+                    self.reloaded_here = Some(Instant::now());
                 }
                 if moved {
-                    self.reloaded_here = Some(Instant::now());
                     // The new transcript may have been written before we noticed the
                     // move: reload the panel now instead of waiting for its next write.
                     self.transcript_mtimes.remove(&s.id);
@@ -4453,16 +4516,19 @@ impl App {
         let label = target.label();
         let msg = format!("Forked {} into {label}{carried}", src.display_title());
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, label.clone());
+        self.switching.insert(name.clone(), label.clone());
         self.status_message = format!("Forking {} into {label}…", src.display_title());
         std::thread::spawn(move || {
             let result = switch::switch(&mut dst, &target);
             let _ = tx.send(SwitchDone {
+                key: name,
                 session: dst,
-                result,
-                fork: Some((msg, Vec::new())),
-                kanban_meta,
-                lock: None,
+                result: SwitchResult::Fork {
+                    result,
+                    msg,
+                    warnings: Vec::new(),
+                    kanban_meta,
+                },
             });
         });
     }
@@ -4843,10 +4909,10 @@ impl App {
         reason: session::StopReason,
         idle_minutes: u64,
     ) -> bool {
-        let s = &mut self.sessions[idx];
-        let stopped = session::stop(s, reason, idle_minutes);
+        let stopped = self.change_session(idx, |s| session::stop(s, reason, idle_minutes));
         if stopped {
-            self.last_used.remove(&s.name);
+            self.last_used.remove(&self.sessions[idx].name);
+            self.reloaded_here = Some(Instant::now());
         }
         stopped
     }
@@ -4862,11 +4928,11 @@ impl App {
     /// transcript (pi --continue, claude --resume, codex resume), in its
     /// directory, under the same name.
     pub(crate) fn resume_session(&mut self, idx: usize) -> String {
-        let sess = &mut self.sessions[idx];
-        match session::resume(sess) {
+        match self.change_session(idx, session::resume) {
             Ok(()) => {
-                let msg = format!("Resuming {}", sess.display_title());
+                let msg = format!("Resuming {}", self.sessions[idx].display_title());
                 self.activity_scanned = None;
+                self.reloaded_here = Some(Instant::now());
                 msg
             }
             Err(e) => e,
@@ -4875,8 +4941,8 @@ impl App {
 
     /// Starts the switch on a worker thread. The session keeps running on
     /// its current agent until the new transcript is fully written; only
-    /// then is it restarted (see `finish_switch`). A switch that fails or
-    /// is interrupted leaves the session as it was.
+    /// then is it restarted, on that thread too (see `switch_and_restart`).
+    /// A switch that fails or is interrupted leaves the session as it was.
     pub(crate) fn switch_session(&mut self, idx: usize, target: &switch::Target) -> String {
         let name = self.sessions[idx].name.clone();
         if let Some(t) = self.switching.get(&name) {
@@ -4901,15 +4967,14 @@ impl App {
             crate::spawn::find_session(&id).unwrap_or_else(|| self.sessions[idx].clone_for_read());
         let target = target.clone();
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, target.label());
+        self.switching.insert(name.clone(), target.label());
         std::thread::spawn(move || {
-            let result = switch::switch(&mut copy, &target);
+            let result = switch_and_restart(&mut copy, &target);
+            drop(lock);
             let _ = tx.send(SwitchDone {
+                key: name,
                 session: copy,
                 result,
-                fork: None,
-                kanban_meta: None,
-                lock: Some(lock),
             });
         });
         format!(
@@ -4926,8 +4991,7 @@ impl App {
     fn take_switched(&mut self, mut switched: Session, saved: Option<Session>) -> Option<usize> {
         let idx = self.sessions.iter().position(|s| s.id == switched.id)?;
         let now = saved.as_ref().unwrap_or(&self.sessions[idx]);
-        switched.name = now.name.clone();
-        switched.title = now.title.clone();
+        switch::keep_name(&mut switched, now);
         self.sessions[idx] = switched;
         Some(idx)
     }
@@ -4935,61 +4999,54 @@ impl App {
     /// Apply finished switches and forks (called every frame).
     pub(crate) fn finish_switches(&mut self) {
         while let Ok(done) = self.switch_rx.try_recv() {
-            let _lock = done.lock;
             self.reloaded_here = Some(Instant::now());
-            let name = done.session.name.clone();
-            self.switching.remove(&name);
-            match (done.result, done.fork) {
-                (Ok(summary), Some((msg, warnings))) => {
-                    if let Some((project, kind, phase)) = done.kanban_meta {
+            self.switching.remove(&done.key);
+            let session = done.session;
+            match done.result {
+                SwitchResult::Fork {
+                    result: Ok(summary),
+                    msg,
+                    warnings,
+                    kanban_meta,
+                } => {
+                    if let Some((project, kind, phase)) = kanban_meta {
                         let label = switch::Target {
-                            backend: done.session.backend,
-                            model: done.session.model.clone(),
+                            backend: session.backend,
+                            model: session.model.clone(),
                         }
                         .label();
                         if self
                             .db
-                            .create_task(&done.session.id, &project, kind, &phase, Some(&label))
+                            .create_task(&session.id, &project, kind, &phase, Some(&label))
                             .is_ok()
                         {
                             self.reload_tasks();
                         }
                     }
-                    self.start_session(done.session, format!("{msg}: {summary}"), warnings);
+                    self.start_session(session, format!("{msg}: {summary}"), warnings);
                 }
-                (Err(e), Some(_)) => {
+                SwitchResult::Fork { result: Err(e), .. } => {
                     self.status_message = format!("Fork failed: {e}");
-                    if let Some((repo, wt, branch)) = done.session.owned_worktree() {
+                    if let Some((repo, wt, branch)) = session.owned_worktree() {
                         let _ = worktree::remove_worktree(&repo, &wt, &branch);
                     }
                 }
-                (Ok(summary), None) => {
-                    let Some(saved) = crate::spawn::find_session(&done.session.id) else {
-                        self.forget_sessions(std::slice::from_ref(&done.session.id));
-                        self.status_message = format!(
-                            "'{}' was deleted during its switch",
-                            done.session.display_title()
-                        );
-                        continue;
-                    };
-                    let Some(idx) = self.take_switched(done.session, Some(saved)) else {
-                        continue;
-                    };
-                    let sess = &mut self.sessions[idx];
-                    let name = sess.name.clone();
-                    session::kill_tmux(&name);
-                    let _ =
-                        std::fs::remove_file(paths::sessions_dir().join(format!("{name}.ready")));
-                    sess.state = SessionState::Initializing;
-                    self.status_message = match session::spawn(sess) {
-                        Ok(()) => summary,
-                        Err(e) => format!("{summary} — but restarting failed: {e}"),
-                    };
-                    session::save_session(sess);
-                    self.activity_scanned = None;
+                SwitchResult::Switched(said) | SwitchResult::NotStarted(said) => {
+                    let saved = spawn::find_session(&session.id);
+                    if self.take_switched(session, saved).is_some() {
+                        self.status_message = said;
+                        self.activity_scanned = None;
+                    }
                 }
-                (Err(e), None) => {
+                SwitchResult::Failed(e) => {
                     self.status_message = format!("Switch failed, nothing changed: {e}")
+                }
+                SwitchResult::Deleted => {
+                    self.forget_sessions(std::slice::from_ref(&session.id));
+                    self.status_message = format!(
+                        "'{}' was deleted during its switch",
+                        session.display_title()
+                    );
                 }
             }
         }
@@ -5371,7 +5428,7 @@ impl App {
         };
         let msg = format!("Forked \"{}\" into {label}{from}", ext.title);
         let tx = self.switch_tx.clone();
-        self.switching.insert(name, label.clone());
+        self.switching.insert(name.clone(), label.clone());
         self.status_message = format!("Forking \"{}\" into {label}…", ext.title);
         std::thread::spawn(move || {
             let result = if target.backend == ext.backend {
@@ -5389,11 +5446,14 @@ impl App {
                 switch::switch(&mut sess, &target)
             };
             let _ = tx.send(SwitchDone {
+                key: name,
                 session: sess,
-                result,
-                fork: Some((msg, warnings)),
-                kanban_meta: None,
-                lock: None,
+                result: SwitchResult::Fork {
+                    result,
+                    msg,
+                    warnings,
+                    kanban_meta: None,
+                },
             });
         });
     }
@@ -5403,14 +5463,10 @@ impl App {
     /// while the agent is running.
     pub(crate) fn set_title(&mut self, idx: usize, title: &str) -> String {
         let title = title.trim();
-        let s = &mut self.sessions[idx];
-        let old = s.display_title();
-        s.title = if title.is_empty() {
-            None
-        } else {
-            Some(title.to_string())
-        };
-        session::save_session(s);
+        let old = self.sessions[idx].display_title();
+        let new = (!title.is_empty()).then(|| title.to_string());
+        self.change_session(idx, |s| session::update(s, |s| s.title = new));
+        self.reloaded_here = Some(Instant::now());
         let s = &self.sessions[idx];
         if title.is_empty() {
             format!("Name reset to '{}'", s.display_title())
@@ -7151,11 +7207,9 @@ mod tests {
         app.switching.insert("a".into(), "Codex".into());
         app.switch_tx
             .send(SwitchDone {
+                key: "a".into(),
                 session: app.sessions[0].clone_for_read(),
-                result: Ok("x".into()),
-                fork: None,
-                kanban_meta: None,
-                lock: None,
+                result: SwitchResult::Deleted,
             })
             .unwrap();
         app.finish_switches();
@@ -7166,6 +7220,26 @@ mod tests {
             "{}",
             app.status_message
         );
+    }
+
+    #[test]
+    fn a_session_renamed_before_its_switch_is_not_left_switching() {
+        let (mut app, _) = board_app();
+        app.switching.insert("a".into(), "Codex".into());
+        let mut session = app.sessions[0].clone_for_read();
+        session.name = "a2".into();
+        session.backend = Backend::Codex;
+        app.switch_tx
+            .send(SwitchDone {
+                key: "a".into(),
+                session,
+                result: SwitchResult::Switched("now on Codex".into()),
+            })
+            .unwrap();
+        app.finish_switches();
+        assert!(app.switching.is_empty());
+        assert_eq!(app.sessions[0].backend, Backend::Codex);
+        assert_eq!(app.status_message, "now on Codex");
     }
 
     #[test]
@@ -7314,10 +7388,7 @@ mod tests {
         let (p, tx) = crate::poller::tests::fake();
         app.poller = Some(p);
         app.activity_pending = true;
-        // save_session writes under sessions_dir()/<name>: an absolute name
-        // keeps the test out of the real ~/.orchestra.
-        let tmp = std::env::temp_dir().join(format!("orchestra-adopt-{}", std::process::id()));
-        app.sessions[0].name = tmp.to_string_lossy().into_owned();
+        app.sessions[0].backend = Backend::Claude;
         let id = app.sessions[0].id.clone();
         let scan = crate::poller::ActivityScan {
             live: HashMap::new(),
@@ -7348,7 +7419,6 @@ mod tests {
         tx.send(crate::poller::Reply::Activity(Box::new(scan)))
             .unwrap();
         app.poll_background();
-        let _ = std::fs::remove_dir_all(&tmp);
         let sess = &app.sessions[0];
         assert_eq!(sess.external_id.as_deref(), Some("NEW"));
         assert!(sess.former_ids.contains(&id));

@@ -1854,12 +1854,68 @@ pub fn tmux_alive(name: &str) -> bool {
 /// dispatch so that the session survives TUI crashes/upgrades — the
 /// TUI process is the control plane and can be killed at any time,
 /// but the session state must persist so a restarted TUI can find it.
+/// It writes the whole session; use `update` to change one that is saved.
 pub fn save_session(sess: &Session) {
-    let dir = paths::sessions_dir().join(&sess.name);
-    std::fs::create_dir_all(&dir).ok();
+    let _lock = state_lock(&crate::lead::locks_dir(), &sess.id);
+    let dir = paths::sessions_dir();
+    std::fs::create_dir_all(dir.join(&sess.name)).ok();
+    write_state(&dir, sess);
+}
+
+/// Held while a session's state.json is read, changed and written, or
+/// written whole. Never hold it during a tmux call.
+fn state_lock(locks: &Path, id: &str) -> Option<crate::lead::LockFile> {
+    let lock = crate::lead::open_lock(locks, &format!("state-{id}")).ok()?;
+    lock.0.lock().ok()?;
+    Some(lock)
+}
+
+/// The caller holds `state_lock`.
+fn write_state(sessions: &Path, sess: &Session) {
     if let Ok(json) = serde_json::to_string_pretty(sess) {
-        paths::write_atomic(&dir.join("state.json"), &json).ok();
+        paths::write_atomic(&sessions.join(&sess.name).join("state.json"), &json).ok();
     }
+}
+
+/// Make `change` to the session as it is saved now, and take the rest from
+/// there: another process may have switched or renamed it since `sess` was
+/// read. Only `state` stays as `sess` has it. False when the session was
+/// deleted: then `sess` alone changes and nothing is written.
+pub fn update(sess: &mut Session, change: impl FnOnce(&mut Session)) -> bool {
+    update_in(
+        &paths::sessions_dir(),
+        &crate::lead::locks_dir(),
+        sess,
+        change,
+    )
+}
+
+fn update_in(
+    sessions: &Path,
+    locks: &Path,
+    sess: &mut Session,
+    change: impl FnOnce(&mut Session),
+) -> bool {
+    let _lock = state_lock(locks, &sess.id);
+    let saved = crate::spawn::find_session_in(sessions, &sess.name)
+        .filter(|s| s.id == sess.id)
+        .or_else(|| crate::spawn::find_session_in(sessions, &sess.id));
+    let found = saved.is_some();
+    if let Some(saved) = saved {
+        take_saved(sess, saved);
+    }
+    change(sess);
+    if found {
+        write_state(sessions, sess);
+    }
+    found
+}
+
+/// Replace `sess` with `saved`, except its `state`, which comes from tmux.
+fn take_saved(sess: &mut Session, saved: Session) {
+    let state = sess.state;
+    *sess = saved;
+    sess.state = state;
 }
 
 fn local(at: u64) -> chrono::DateTime<chrono::Local> {
@@ -1958,24 +2014,27 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     }
     kill_tmux(&sess.name);
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
-    sess.state = SessionState::Completed;
     let stop = Stop {
         at: unix_now(),
         reason,
         idle_minutes,
     };
     append_stop_log(&paths::state_dir().join("logs"), &sess.name, &stop);
-    sess.stopped = Some(stop);
-    save_session(sess);
+    update(sess, |s| {
+        s.state = SessionState::Completed;
+        s.stopped = Some(stop);
+    });
     true
 }
 
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
-/// same name, and save it. A session renamed since `sess` was read is
-/// started under its new name.
+/// same name, and save it. A session renamed or switched since `sess` was
+/// read is started as it is saved.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
-    crate::commands::take_rename(sess, crate::spawn::find_session(&sess.id));
+    if let Some(saved) = crate::spawn::find_session(&sess.id) {
+        take_saved(sess, saved);
+    }
     if !Path::new(&sess.worktree_path).is_dir() {
         return Err(format!(
             "{} can't resume: its directory {} is gone",
@@ -2052,6 +2111,47 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_a_switch_made_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, locks) = (dir.path().join("sessions"), dir.path().join("locks"));
+        let mut mine = Session::new("a".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        mine.state = SessionState::Working;
+        let mut other = mine.clone_for_read();
+        other.name = "a2".into();
+        other.backend = Backend::Codex;
+        other.model = Some("gpt-6".into());
+        other.external_id = Some("thread-1".into());
+        other.state = SessionState::Completed;
+        std::fs::create_dir_all(sessions.join("a2")).unwrap();
+        write_state(&sessions, &other);
+
+        let title = |s: &mut Session| s.title = Some("new".into());
+        assert!(update_in(&sessions, &locks, &mut mine, title));
+        let saved = crate::spawn::find_session_in(&sessions, "a2").unwrap();
+        for s in [&mine, &saved] {
+            assert_eq!(s.name, "a2");
+            assert_eq!(s.title.as_deref(), Some("new"));
+            assert_eq!(s.backend, Backend::Codex);
+            assert_eq!(s.model.as_deref(), Some("gpt-6"));
+            assert_eq!(s.external_id.as_deref(), Some("thread-1"));
+            assert_eq!(s.state, SessionState::Working);
+        }
+        assert!(!sessions.join("a").exists());
+    }
+
+    #[test]
+    fn an_update_does_not_bring_back_a_deleted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, locks) = (dir.path().join("sessions"), dir.path().join("locks"));
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut mine = Session::new("a".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        let title = |s: &mut Session| s.title = Some("new".into());
+        assert!(!update_in(&sessions, &locks, &mut mine, title));
+        assert_eq!(mine.title.as_deref(), Some("new"));
+        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    }
 
     #[test]
     fn names_made_in_the_same_second_differ() {

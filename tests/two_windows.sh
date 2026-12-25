@@ -24,11 +24,18 @@ cat > "$HOME/bin/claude" <<EOS
 #!/bin/bash
 exec -a claude python3 "$TESTS/lib/fake-claude.py" "\$@"
 EOS
-chmod +x "$HOME/bin/claude"
+cat > "$HOME/bin/codex" <<'EOS'
+#!/bin/bash
+printf 'fake codex\n%s\nready\n' "$*"
+exec sleep 600
+EOS
+chmod +x "$HOME/bin/claude" "$HOME/bin/codex"
 export PATH="$HOME/bin:$PATH"
 printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
 echo '{"default_backend":"claude"}' > "$CONFIG"
 echo box > "$HOME/fake-mode"
+
+TRANSCRIPTS="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$PROJ")"
 
 PASS=0; FAIL=0
 check() { # check <name> <got> <want>
@@ -47,9 +54,8 @@ session() { # session <name> <id> <created_at>: a stopped Claude session
     cat > "$SESSIONS/$1/state.json" <<EOS
 {"name":"$1","title":"$1","prompt":"old","worktree_path":"$PROJ","created_at":$3,"last_activity":$3,"state":"Completed","id":"$2","external_id":"$2","backend":"claude"}
 EOS
-    local transcript="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$PROJ")/$2.jsonl"
-    mkdir -p "$(dirname "$transcript")"
-    cat > "$transcript" <<EOS
+    mkdir -p "$TRANSCRIPTS"
+    cat > "$TRANSCRIPTS/$2.jsonl" <<EOS
 {"type":"user","uuid":"u0","timestamp":"2026-12-01T00:00:00.000Z","sessionId":"$2","cwd":"$PROJ","message":{"role":"user","content":"old"}}
 EOS
 }
@@ -62,11 +68,19 @@ lacks() { ! shows "$1" "$2"; }
 key() { local w="$1"; shift; tmux send-keys -t "=$w:" "$@"; }
 # command_in <window> <text>: typed into the prompt, then Enter.
 command_in() { key "$1" -l "$2"; until_true 10 shows "$1" "$2" || true; key "$1" Enter; }
-window() { # window <name>: an open board on the Sessions list
-    tmux new-session -d -s "$1" -x 160 -y 40 -c "$PROJ" "$BIN"
+window() { # window <name> [command]: an open board on the Sessions list
+    tmux new-session -d -s "$1" -x 160 -y 40 -c "$PROJ" "${2:-$BIN}"
     until_true 20 shows "$1" "orchestra · kanban" || true
     key "$1" Tab
-    until_true 20 shows "$1" gamma || true
+    until_true 20 shows "$1" beta || true
+}
+# selects <window> <session>: move down to it; Ctrl+X once names the selected one.
+selects() {
+    for _ in 1 2 3 4 5 6; do
+        key "$1" C-x
+        until_true 2 shows "$1" "to DELETE '$2'" && return
+        key "$1" Down
+    done
 }
 gone() { [ ! -e "$1" ]; }
 config_is() { jq -e "$1" "$CONFIG" > /dev/null 2>&1; }
@@ -79,11 +93,7 @@ window win-a
 window win-b
 
 echo "--- a session deleted in the other window ---"
-for _ in 1 2 3 4; do
-    key win-a C-x
-    until_true 2 shows win-a "to DELETE 'beta'" && break
-    key win-a Down
-done
+selects win-a beta || true
 check "delete: beta is selected in win-a" "$(has "to DELETE 'beta'" "$(screen win-a)")" yes
 key win-a Escape
 key win-b C-x
@@ -116,18 +126,71 @@ check "settings: codex is still saved" "$(jq -r .default_backend "$CONFIG")" cod
 
 echo "--- a session another process is switching ---"
 LOCK="$HOME/.orchestra/locks/switch-$BETA.lock"
-STATE="$SESSIONS/beta/state.json"
-model_is() { [ "$(jq -r .model "$STATE" 2>/dev/null)" = "$1" ]; }
+saved() { jq -r "$2" "$SESSIONS/$1/state.json" 2>/dev/null; } # saved <session> <filter>
+saved_is() { [ "$(saved "$1" "$2")" = "$3" ]; }
 exec 9>"$LOCK"
 flock -n 9
 command_in win-a "/switch claude:opus"
 becomes "switch: win-a refuses" shows win-a "already switching in another window"
-check "switch: the model is unchanged" "$(jq -r .model "$STATE")" null
+check "switch: the model is unchanged" "$(saved beta .model)" null
 flock -u 9; exec 9>&-
 command_in win-a "/switch claude:opus"
-becomes "switch: the model is saved" model_is opus
+becomes "switch: the model is saved" saved_is beta .model opus
 becomes "switch: beta runs" tmux has-session -t =beta
 becomes "switch: win-b shows the model" lists win-b beta opus
 becomes "switch: the lock is free again" flock -n "$LOCK" true
+
+echo "--- a session is open while another one is switched ---"
+DELTA=dddddddd-1111-2222-3333-444444444444
+session delta "$DELTA" 4
+# Long, so the switch is still running when beta is opened.
+python3 - "$TRANSCRIPTS/$DELTA.jsonl" "$DELTA" "$PROJ" <<'EOS'
+import json, sys
+path, sid, cwd = sys.argv[1:]
+with open(path, "a") as f:
+    for i in range(1, 60001):
+        role = "user" if i % 2 == 0 else "assistant"
+        content = f"message {i}" if role == "user" else [{"type": "text", "text": f"message {i}"}]
+        f.write(json.dumps({"type": role, "uuid": f"u{i}", "parentUuid": f"u{i-1}",
+            "timestamp": "2026-12-01T00:00:00.000Z", "sessionId": sid, "cwd": cwd,
+            "message": {"role": role, "content": content}}) + "\n")
+EOS
+# Without TMUX, or `tmux attach` refuses to run inside the test's own tmux.
+window win-c "env -u TMUX $BIN"
+LOCK="$HOME/.orchestra/locks/switch-$DELTA.lock"
+lock_free() { flock -n "$LOCK" true; }
+is_open() { [ -n "$(tmux list-clients -t =beta 2>/dev/null)" ]; }
+becomes "open: win-c lists beta as ready" lists win-c beta Ready
+selects win-c delta || true
+key win-c Escape
+command_in win-c "/switch codex"
+until_true 5 shows win-c "Switching delta" || true
+# beta is pinned: above delta and the header of the group Sessions.
+key win-c Up Up
+key win-c Enter
+becomes "open: beta is open in win-c" is_open
+check "open: delta is still being switched" "$(lock_free && echo no || echo yes)" yes
+becomes "open: the lock becomes free" lock_free
+check "open: delta is saved on codex" "$(saved delta .backend)" codex
+becomes "open: delta runs codex" shows delta "fake codex"
+check "open: beta is still open" "$(is_open && echo yes || echo no)" yes
+tmux detach-client -s =beta || true
+becomes "open: win-c shows codex" lists win-c delta Codex
+
+echo "--- a rename right after a switch elsewhere ---"
+session zeta eeeeeeee-1111-2222-3333-444444444444 5
+becomes "rename: win-a lists zeta" lists win-a zeta
+selects win-a zeta || true
+key win-a Escape
+key win-a C-r
+until_true 5 shows win-a "enter to save" || true
+key win-a -l " two"
+until_true 5 shows win-a "zeta two" || true
+jq '.backend = "codex" | .model = "gpt-6" | .external_id = "thread-1"' \
+    "$SESSIONS/zeta/state.json" > "$HOME/zeta.json"
+mv "$HOME/zeta.json" "$SESSIONS/zeta/state.json"
+key win-a Enter
+becomes "rename: the title is saved" saved_is zeta .title "zeta two"
+check "rename: the switch is kept" "$(saved zeta '"\(.backend) \(.model) \(.external_id)"')" "codex gpt-6 thread-1"
 
 echo "two_windows: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
