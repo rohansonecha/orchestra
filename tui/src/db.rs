@@ -805,15 +805,8 @@ impl Db {
         tx.execute_batch(ARTIFACTS_TABLE)?;
         tx.execute_batch(REMOTE_TABLE)?;
         tx.commit()?;
-        if !self.has_column("outbox", "owner")? {
-            let added = self
-                .conn
-                .execute_batch("ALTER TABLE outbox ADD COLUMN owner TEXT NOT NULL DEFAULT ''");
-            // Another process may have added it at the same moment.
-            if !self.has_column("outbox", "owner")? {
-                added?;
-            }
-        }
+        self.add_column("outbox", "owner", "TEXT NOT NULL DEFAULT ''")?;
+        self.add_remote_columns()?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
         Ok(())
@@ -1174,23 +1167,26 @@ impl Db {
         Ok(())
     }
 
-    fn remote_rows(&self, rest: &str, args: impl rusqlite::Params) -> Vec<RemoteBox> {
+    /// An error is never "no box": a box nobody seems to use is ended.
+    fn remote_rows(
+        &self,
+        rest: &str,
+        args: impl rusqlite::Params,
+    ) -> Result<Vec<RemoteBox>, String> {
         self.conn
             .prepare(&format!("SELECT {REMOTE_COLUMNS} FROM remote_boxes {rest}"))
             .and_then(|mut q| q.query_map(args, remote_from_row)?.collect())
-            .unwrap_or_default()
+            .map_err(|e| format!("cannot read the list of Sailboxes: {e}"))
     }
 
     /// The live box of a session.
-    pub fn remote_of(&self, session_id: &str) -> Option<RemoteBox> {
-        self.remote_all_of(session_id)
-            .into_iter()
-            .rev()
-            .find(|b| b.ended_at == 0)
+    pub fn remote_of(&self, session_id: &str) -> Result<Option<RemoteBox>, String> {
+        let all = self.remote_all_of(session_id)?;
+        Ok(all.into_iter().rev().find(|b| b.ended_at == 0))
     }
 
     /// Every box a session has had, oldest first.
-    pub fn remote_all_of(&self, session_id: &str) -> Vec<RemoteBox> {
+    pub fn remote_all_of(&self, session_id: &str) -> Result<Vec<RemoteBox>, String> {
         self.remote_rows(
             "WHERE session_id = ?1 ORDER BY created_at, rowid",
             params![session_id],
@@ -1198,20 +1194,20 @@ impl Db {
     }
 
     /// Every box, ended ones too, oldest first.
-    pub fn remote_all(&self) -> Vec<RemoteBox> {
+    pub fn remote_all(&self) -> Result<Vec<RemoteBox>, String> {
         self.remote_rows("ORDER BY created_at, rowid", [])
     }
 
-    fn remote_by_session(&self) -> HashMap<String, Vec<RemoteBox>> {
+    fn remote_by_session(&self) -> Result<HashMap<String, Vec<RemoteBox>>, String> {
         let mut all: HashMap<String, Vec<RemoteBox>> = HashMap::new();
-        for b in self.remote_all() {
+        for b in self.remote_all()? {
             all.entry(b.session_id.clone()).or_default().push(b);
         }
-        all
+        Ok(all)
     }
 
     /// Every box that has not ended.
-    pub fn remote_live(&self) -> Vec<RemoteBox> {
+    pub fn remote_live(&self) -> Result<Vec<RemoteBox>, String> {
         self.remote_rows("WHERE ended_at = 0 ORDER BY created_at, rowid", [])
     }
 
@@ -1364,6 +1360,46 @@ impl Db {
 
     pub fn user_version(&self) -> rusqlite::Result<i64> {
         self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+    }
+
+    fn add_column(&self, table: &str, column: &str, kind: &str) -> rusqlite::Result<()> {
+        if self.has_column(table, column)? {
+            return Ok(());
+        }
+        let added = self
+            .conn
+            .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"));
+        // Another process may have added it at the same moment.
+        match self.has_column(table, column)? {
+            true => Ok(()),
+            false => added,
+        }
+    }
+
+    /// Add the columns that `remote_boxes`, made by another version, lacks.
+    fn add_remote_columns(&self) -> rusqlite::Result<()> {
+        let all = format!("SELECT {REMOTE_COLUMNS} FROM remote_boxes");
+        if self.conn.prepare(&all).is_ok() {
+            return Ok(());
+        }
+        let new = Connection::open_in_memory()?;
+        new.execute_batch(REMOTE_TABLE)?;
+        let mut q = new.prepare(
+            "SELECT name, type || ' NOT NULL DEFAULT ' ||
+                 COALESCE(dflt_value, CASE type WHEN 'TEXT' THEN '''''' ELSE '0' END)
+             FROM pragma_table_info('remote_boxes')",
+        )?;
+        let columns = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for c in columns.collect::<rusqlite::Result<Vec<(String, String)>>>()? {
+            self.add_column("remote_boxes", &c.0, &c.1)?;
+        }
+        Ok(())
+    }
+
+    /// As after a disk error.
+    #[cfg(test)]
+    pub fn break_remote(&self) {
+        self.conn.execute_batch("DROP TABLE remote_boxes").unwrap();
     }
 
     fn has_column(&self, table: &str, column: &str) -> rusqlite::Result<bool> {
@@ -2623,7 +2659,9 @@ impl Db {
             leads: self.try_leads()?,
             projects: self.try_list_projects()?,
             phases: self.try_phases()?,
-            boxes: self.remote_by_session(),
+            boxes: self
+                .remote_by_session()
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?,
         };
         tx.commit()?;
         Ok(board)
@@ -3165,6 +3203,23 @@ mod tests {
         assert_eq!(db.phases(), Phases::seed());
         assert!(db.has_column("tasks", "id").unwrap());
         assert!(!db.has_column("tasks", "session_id").unwrap());
+    }
+
+    #[test]
+    fn a_table_of_another_version_gets_its_columns() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.conn
+            .execute_batch(
+                "DROP TABLE remote_boxes;
+                 CREATE TABLE remote_boxes (external_id TEXT PRIMARY KEY, state TEXT NOT NULL);
+                 INSERT INTO remote_boxes VALUES ('i:s:1', 'running')",
+            )
+            .unwrap();
+        assert!(db.remote_live().is_err());
+        db.init(None).unwrap();
+        let all = db.remote_live().unwrap();
+        assert_eq!((all[0].state.as_str(), all[0].saved_at), ("running", 0));
+        db.init(None).unwrap();
     }
 
     /// The version 1 layout, as the last version 1 `init` left it.

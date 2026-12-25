@@ -302,6 +302,9 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "_test", "sleep", box):
                 BOXES[box].sleep()
                 return self.answer(200)
+            case ("POST", "_test", "age", box, seconds):
+                BOXES[box].created = time.time() - int(seconds)
+                return self.answer(200)
             case ("POST", "_test", "add"):
                 b = body()
                 x = Box({"external_id": b["external_id"], "name": "x", "app_id": "app_1"})

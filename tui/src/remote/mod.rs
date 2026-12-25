@@ -14,7 +14,9 @@ pub mod setup;
 pub mod upkeep;
 pub mod work;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -31,6 +33,8 @@ pub const SLEEPING: &str = "sleeping";
 pub const WAKING: &str = "waking";
 pub const LOST: &str = "lost";
 pub const ENDED: &str = "ended";
+/// What views say when the database cannot be read.
+const UNKNOWN: &str = "unknown";
 
 /// A row of `remote_boxes`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -199,7 +203,7 @@ fn lock_work(session_id: &str) -> Result<crate::lead::LockFile, String> {
 /// sides changed, its agent gets the version here, to merge it in its box: the
 /// result comes with a later save.
 pub fn save(db: &Db, sess: &Session) -> Result<Saved, String> {
-    let Some(row) = db.remote_of(&sess.id) else {
+    let Some(row) = db.remote_of(&sess.id)? else {
         return Ok(Saved::Same);
     };
     let saved = save_box(db, &row, true)?;
@@ -220,7 +224,7 @@ pub fn save(db: &Db, sess: &Session) -> Result<Saved, String> {
 pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
     let _lock = lock_work(&row.session_id)?;
     let Some(row) = db
-        .remote_of(&row.session_id)
+        .remote_of(&row.session_id)?
         .filter(|r| r.external_id == row.external_id)
     else {
         return Ok(Saved::Same);
@@ -240,18 +244,7 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     let ns = namespace(&row.session_id);
     let had = work::Refs::under(repo, &ns)?;
     let have = known(repo, &row, &had);
-    let script = format!(
-        "{} remote-snapshot {} {}",
-        sq(&box_bin()),
-        sq(&row.worktree),
-        have.join(" ")
-    );
-    let out = setup::run(&sail, &row.box_id, &script, 150)?;
-    let bad = || "the Sailbox sent a bad snapshot".to_string();
-    let v: Value = serde_json::from_str(out.trim()).map_err(|_| bad())?;
-    let snap: work::Snap = serde_json::from_value(v.clone()).map_err(|_| bad())?;
-    snap.check()?;
-    let refs: work::Refs = serde_json::from_value(v["refs"].clone()).map_err(|_| bad())?;
+    let (snap, refs, new) = snapshot_in(&sail, &row.box_id, &row.worktree, &have)?;
     let done = |saved| {
         db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, started)
             .map_err(|e| format!("DB write failed: {e}"))?;
@@ -262,20 +255,18 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     if same && refs == had {
         return done(Saved::Same);
     }
-    let file = work::Temp::new("bundle");
-    let new = !v["bundle"].is_null();
-    if new {
-        let from = paths::state_dir().join("work.bundle");
-        sail.get_file(&row.box_id, &from.to_string_lossy(), &file.0, MAX_WORK)
-            .map_err(setup::said)?;
-    }
+    let file = if new {
+        Some(bundle_from(&sail, &row.box_id)?)
+    } else {
+        None
+    };
     let keep = work::Keep {
         under: kept_namespace(&row.session_id),
         agreed: &row.last_tree,
     };
     work::import(
         repo,
-        new.then_some(file.0.as_path()),
+        file.as_ref().map(|f| f.0.as_path()),
         &ns,
         &snap,
         Some(&refs),
@@ -297,6 +288,54 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
             Ok(Saved::Aside)
         }
     }
+}
+
+/// The work in a box, and whether it has a bundle of what is not in `have`.
+fn snapshot_in(
+    sail: &Sail,
+    box_id: &str,
+    worktree: &str,
+    have: &[String],
+) -> Result<(work::Snap, work::Refs, bool), String> {
+    let script = format!(
+        "{} remote-snapshot {} {}",
+        sq(&box_bin()),
+        sq(worktree),
+        have.join(" ")
+    );
+    let out = setup::run(sail, box_id, &script, 150)?;
+    let bad = |_| "the Sailbox sent a bad snapshot".to_string();
+    let v: Value = serde_json::from_str(out.trim()).map_err(bad)?;
+    let snap: work::Snap = serde_json::from_value(v.clone()).map_err(bad)?;
+    snap.check()?;
+    let refs = serde_json::from_value(v["refs"].clone()).map_err(bad)?;
+    Ok((snap, refs, !v["bundle"].is_null()))
+}
+
+fn bundle_from(sail: &Sail, box_id: &str) -> Result<work::Temp, String> {
+    let file = work::Temp::new("bundle");
+    let from = paths::state_dir().join("work.bundle");
+    sail.get_file(box_id, &from.to_string_lossy(), &file.0, MAX_WORK)
+        .map_err(setup::said)?;
+    Ok(file)
+}
+
+/// Keep the work of a box of `sess` that has no live row, next to that of the
+/// session's other box: only in the repo, as an older version.
+pub fn save_stray(sail: &Sail, sess: &Session, box_id: &str) -> Result<(), String> {
+    let _lock = lock_work(&sess.id)?;
+    let wt = Path::new(&sess.worktree_path);
+    let root = sess.repo_root.as_deref().map(Path::new);
+    let repo = Some(wt).filter(|w| w.is_dir()).or(root).ok_or("no repo")?;
+    let (snap, refs, new) = snapshot_in(sail, box_id, &sess.worktree_path, &[])?;
+    let file = if new {
+        Some(bundle_from(sail, box_id)?)
+    } else {
+        None
+    };
+    let ns = format!("{}/{}", kept_namespace(&sess.id), unix_now());
+    let bundle = file.as_ref().map(|f| f.0.as_path());
+    work::import(repo, bundle, &ns, &snap, Some(&refs), None)
 }
 
 /// The commits of a session's box that `repo` has: a bundle leaves them out.
@@ -332,12 +371,18 @@ pub fn save_for_copy(sess: &Session) -> String {
         Ok(_) => String::new(),
         Err(e) => {
             log(&format!("{}: not saved before a copy: {e}", sess.name));
-            match db.remote_of(&sess.id).map_or(0, |r| r.saved_at) {
+            match saved_at(&db, sess) {
                 0 => " without the work in its Sailbox".into(),
                 at => format!(" with its work as of {}", clock(at)),
             }
         }
     }
+}
+
+/// When the work of `sess` was last saved; 0 when it was not.
+fn saved_at(db: &Db, sess: &Session) -> u64 {
+    let row = db.remote_of(&sess.id).ok().flatten();
+    row.map_or(0, |r| r.saved_at)
 }
 
 /// Where orchestra is in a box.
@@ -388,7 +433,7 @@ pub fn tell_aside(db: &Db, row: &RemoteBox) {
 pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
     let _lock = lock_work(&sess.id)?;
     let wt = Path::new(&sess.worktree_path);
-    let Some(row) = db.remote_of(&sess.id).filter(|_| wt.is_dir()) else {
+    let Some(row) = db.remote_of(&sess.id)?.filter(|_| wt.is_dir()) else {
         return Ok(());
     };
     let snap = work::snapshot(wt)?;
@@ -548,7 +593,7 @@ pub struct StartSpec {
     /// The same for a conversation that has begun, when `script` begins one.
     pub again: String,
     pub cwd: String,
-    pub env: std::collections::BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
 }
 
 /// Names an agent, its model and its conversation.
@@ -621,13 +666,30 @@ fn cost_usd(boxes: &[RemoteBox]) -> Option<f64> {
     Some((nanos as f64 / 1e5).round() / 1e4)
 }
 
+/// The boxes of `sess` for a view; as they were last seen when the database
+/// cannot be read, None when that was never.
+fn boxes_of(db: &Db, sess: &Session) -> Option<Vec<RemoteBox>> {
+    static SEEN: Mutex<BTreeMap<String, Vec<RemoteBox>>> = Mutex::new(BTreeMap::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match db.remote_all_of(&sess.id) {
+        Ok(boxes) => {
+            seen.insert(sess.id.clone(), boxes.clone());
+            Some(boxes)
+        }
+        Err(_) => seen.get(&sess.id).cloned(),
+    }
+}
+
 /// A session's box for a page: null for a local session, else
 /// `{"box": id or null, "state": …, "cost_usd": number or null}`.
 pub fn json_for(db: &Db, sess: &Session) -> Value {
     if !sess.remote {
         return Value::Null;
     }
-    json_of(sess, &db.remote_all_of(&sess.id))
+    match boxes_of(db, sess) {
+        Some(boxes) => json_of(sess, &boxes),
+        None => json!({"box": null, "state": UNKNOWN, "cost_usd": null}),
+    }
 }
 
 /// `json_for` with every box the session has had, oldest first.
@@ -655,7 +717,9 @@ fn state_and_cost(db: &Db, sess: &Session) -> Option<String> {
     if !sess.remote {
         return None;
     }
-    let boxes = db.remote_all_of(&sess.id);
+    let Some(boxes) = boxes_of(db, sess) else {
+        return Some(UNKNOWN.into());
+    };
     let state = boxes.last().map_or(STARTING, |b| b.state.as_str());
     let cost = cost_usd(&boxes).map_or(String::new(), |c| format!(" · ${c:.2}"));
     Some(format!("{}{cost}", state_word(state)))
@@ -703,22 +767,22 @@ mod tests {
         let x = row(&s, 1).external_id;
         db.remote_set_box(&x, "sb_1", "ep_1").unwrap();
         db.remote_set_state(&x, RUNNING, "").unwrap();
-        let b = db.remote_of(&s.id).unwrap();
+        let b = db.remote_of(&s.id).unwrap().unwrap();
         assert_eq!((b.box_id.as_str(), b.policy_id.as_str()), ("sb_1", "ep_1"));
         assert_eq!((b.worktree.as_str(), b.last_head.as_str()), ("/w", "h"));
         assert!(b.ran_at > 100 && !b.all_saved());
         db.remote_set_saved(&x, "h2", "t2", 200).unwrap();
         db.remote_slept(&x).unwrap();
-        let b = db.remote_of(&s.id).unwrap();
+        let b = db.remote_of(&s.id).unwrap().unwrap();
         assert_eq!((b.last_tree.as_str(), b.ran_at), ("t2", 200));
         assert!(b.all_saved());
         db.remote_want_end(&s.id).unwrap();
-        assert_eq!(db.remote_live()[0].end_wanted, 1);
+        assert_eq!(db.remote_live().unwrap()[0].end_wanted, 1);
         db.remote_ended(&x, 300).unwrap();
-        assert!(db.remote_of(&s.id).is_none() && db.remote_live().is_empty());
+        assert!(db.remote_of(&s.id).unwrap().is_none() && db.remote_live().unwrap().is_empty());
         // Nothing revives it.
         db.remote_set_state(&x, RUNNING, "").unwrap();
-        assert_eq!(db.remote_all_of(&s.id)[0].state, ENDED);
+        assert_eq!(db.remote_all_of(&s.id).unwrap()[0].state, ENDED);
     }
 
     #[test]
@@ -730,11 +794,11 @@ mod tests {
         db.remote_set_state(&x, RUNNING, "").unwrap();
         db.remote_set_saved(&x, "h", "t", unix_now()).unwrap();
         db.remote_set_state(&x, SLEEPING, "").unwrap();
-        assert!(!db.remote_of(&s.id).unwrap().all_saved());
+        assert!(!db.remote_of(&s.id).unwrap().unwrap().all_saved());
         // Seen again: no change. Put to sleep by us after a save: saved.
         db.remote_slept(&x).unwrap();
         db.remote_set_state(&x, SLEEPING, "").unwrap();
-        assert!(db.remote_of(&s.id).unwrap().all_saved());
+        assert!(db.remote_of(&s.id).unwrap().unwrap().all_saved());
     }
 
     #[test]
@@ -779,6 +843,13 @@ mod tests {
         );
         assert_eq!(label(&db, &s).unwrap(), "☁ asleep · $0.12");
         assert_eq!(status_words(&db, &s), " · Sailbox asleep · $0.12");
+        // The database fails: what was seen last, and nothing is ended.
+        db.break_remote();
+        assert_eq!(json_for(&db, &s)["box"], "sb_2");
+        assert_eq!(label(&db, &s).unwrap(), "☁ asleep · $0.12");
+        assert_eq!(label(&db, &session(true)).unwrap(), "☁ unknown");
+        assert!(db.remote_live().is_err() && db.read_board().is_err());
+        assert!(save(&db, &s).is_err() && upkeep::end(&db, &s).is_err());
     }
 
     #[test]

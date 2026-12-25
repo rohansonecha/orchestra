@@ -267,6 +267,12 @@ test_lost() {
     send "run: cat kept.txt loose.txt; git log -1 --format=%s"
     ok "it has the work" answers "kept\\nloose\\nkept" 30
     ok "and the conversation" grep -q '\[5\] exit 0' "$LOG"
+    tmux kill-session -t "=$S"
+    sql "update remote_boxes set ended_at = 1"
+    sail_do age/sb_2/5000
+    "$BIN" remote sweep > "$HOME/swept" 2>&1
+    check "a box whose row ended is ended too" "$(box sb_2)" terminated
+    check "but not without its work: the session is still there" "$(git -C "$REPO" for-each-ref --format='%(refname)' "refs/orchestra/kept/${ID:0:8}/*/wip" | while read -r r; do git -C "$REPO" show "$r:loose.txt"; done)" loose
     no_secrets
 }
 
@@ -281,6 +287,8 @@ test_done() {
     sail_do add "{\"external_id\":\"$mine:young:1\",\"age\":5}"     # sb_3: just made
     sail_do add '{"external_id":"other:gone:1","age":5000}'            # sb_4: not ours
     sail_do add "{\"external_id\":\"$mine:gone:2\",\"age\":5000}"   # sb_5: this machine
+    # As another version of orchestra would leave the table.
+    sql "alter table remote_boxes rename column note to remark"
     SAILBOX_ID=sb_5 "$BIN" remote sweep > "$HOME/swept"
     check "an orphan ends; a young, a foreign, the own and a used box do not" \
         "$(for b in 1 2 3 4 5; do box sb_$b; done | sed 's/sleeping/running/' | tr '\n' ' ')" "running terminated running running running "

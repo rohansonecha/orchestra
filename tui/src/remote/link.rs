@@ -741,7 +741,7 @@ impl Link {
             if self.row_seen.elapsed() > Duration::from_secs(30) {
                 self.row_seen = Instant::now();
                 let row = self.db.remote_of(&self.sess.id);
-                if row.is_some_and(|r| r.state == super::RUNNING) {
+                if row.is_ok_and(|r| r.is_some_and(|r| r.state == super::RUNNING)) {
                     self.wanted = true;
                 }
             }

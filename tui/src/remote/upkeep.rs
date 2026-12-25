@@ -26,7 +26,7 @@ const YOUNG: u64 = 600;
 /// The box is saved and ended; its row says so. When its work cannot be saved
 /// it stays.
 pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
-    match db.remote_of(&sess.id) {
+    match db.remote_of(&sess.id)? {
         Some(row) => end_box(db, &row, true),
         None => Ok(Saved::Same),
     }
@@ -104,7 +104,7 @@ fn sweep(db: &Db, sail: &Sail) -> Result<Vec<String>, String> {
     // Read first: a box made after this has a row the list cannot miss.
     let boxes = sail.list(&app).map_err(setup::said)?;
     let ids = session_ids().ok_or("cannot read the sessions")?;
-    let rows = db.remote_live();
+    let rows = db.remote_all()?;
     let own = std::env::var("SAILBOX_ID").ok();
     let mut out = Vec::new();
     for b in to_end(
@@ -117,8 +117,8 @@ fn sweep(db: &Db, sail: &Sail) -> Result<Vec<String>, String> {
     ) {
         let row = rows.iter().find(|r| r.external_id == b.external_id);
         let done = match row {
-            Some(r) => end_box(db, r, false).map(|_| ()),
-            None => sail.terminate(&b.id).map_err(setup::said),
+            Some(r) if r.ended_at == 0 => end_box(db, r, false).map(|_| ()),
+            _ => end_stray(sail, b, row, &ids),
         };
         let line = match done {
             Ok(()) => format!("ended {} ({}): no session uses it", b.id, b.name),
@@ -128,6 +128,23 @@ fn sweep(db: &Db, sail: &Sail) -> Result<Vec<String>, String> {
         out.push(line);
     }
     Ok(out)
+}
+
+/// End a box without a live row. When its session is still there, its work is
+/// kept first: a person may miss it.
+fn end_stray(
+    sail: &Sail,
+    b: &BoxInfo,
+    row: Option<&RemoteBox>,
+    ids: &HashSet<String>,
+) -> Result<(), String> {
+    let id = b.external_id.split(':').nth(1).unwrap_or_default();
+    let empty = row.is_some_and(|r| r.ready_at == 0);
+    if ids.contains(id) && !b.ended() && !empty {
+        let sess = spawn::find_session(id).ok_or("cannot read its session")?;
+        super::save_stray(sail, &sess, &b.id)?;
+    }
+    sail.terminate(&b.id).map_err(setup::said)
 }
 
 #[derive(Default)]
@@ -165,7 +182,7 @@ pub fn tick(now: u64) {
 }
 
 fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
-    let live = db.remote_live();
+    let live = db.remote_live()?;
     let since = |at: u64| now.saturating_sub(at);
     for row in live.iter().filter(|r| r.end_wanted > 0) {
         if t.ends
@@ -205,10 +222,10 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
     }
     // Right after our last box ended, then only now and then: another
     // installation with a box keeps the access from being taken back.
-    let last_end = db.remote_all().iter().map(|r| r.ended_at).max();
+    let last_end = db.remote_all()?.iter().map(|r| r.ended_at).max();
     let last_end = last_end.unwrap_or_default();
     if (orphans_due || t.withdrawn != last_end)
-        && db.remote_live().is_empty()
+        && db.remote_live()?.is_empty()
         && setup::has_access()
     {
         t.withdrawn = last_end;
@@ -233,7 +250,7 @@ fn states(db: &Db, rows: &[RemoteBox]) -> Result<(), String> {
                 Ok(b) => b.ended(),
                 Err(e) => e.not_found(),
             };
-            if gone && db.remote_of(&row.session_id).is_some() {
+            if gone && db.remote_of(&row.session_id)?.is_some() {
                 super::lost(db, row, "Sail no longer has it");
             }
             continue;
@@ -255,7 +272,7 @@ fn costs(db: &Db, now: u64) -> Result<(), String> {
             || r.state == super::RUNNING;
         !r.box_id.is_empty() && changed && (r.ended_at == 0 || now < r.ended_at + 24 * 3600)
     };
-    let rows: Vec<RemoteBox> = db.remote_all().into_iter().filter(due).collect();
+    let rows: Vec<RemoteBox> = db.remote_all()?.into_iter().filter(due).collect();
     if rows.is_empty() {
         return Ok(());
     }
@@ -311,7 +328,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         crate::watch::ensure();
     }
     match words.as_slice() {
-        ["list"] => print!("{}", list_text(&db)),
+        ["list"] => print!("{}", list_text(&db)?),
         ["wake", key] => {
             let s = find(key)?;
             if !session::tmux_alive(&s.name) {
@@ -325,7 +342,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if session::tmux_alive(&s.name) {
                 super::ask(&s, "sleep", Duration::from_secs(120))?;
             } else {
-                let row = db.remote_of(&s.id).ok_or("it has no Sailbox")?;
+                let row = db.remote_of(&s.id)?.ok_or("it has no Sailbox")?;
                 super::save(&db, &s)?;
                 Sail::open()
                     .and_then(|x| x.sleep(&row.box_id))
@@ -363,10 +380,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn list_text(db: &Db) -> String {
-    let rows = db.remote_live();
+fn list_text(db: &Db) -> Result<String, String> {
+    let rows = db.remote_live()?;
     if rows.is_empty() {
-        return "No session has a Sailbox.\n".into();
+        return Ok("No session has a Sailbox.\n".into());
     }
     let mut out = String::new();
     for r in rows {
@@ -391,7 +408,7 @@ fn list_text(db: &Db) -> String {
         }
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

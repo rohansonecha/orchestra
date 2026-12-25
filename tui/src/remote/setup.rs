@@ -86,14 +86,14 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
         return Err(e);
     }
     let sail = Sail::open().map_err(said)?;
-    if let Some(row) = db.remote_of(&sess.id).filter(|r| !r.box_id.is_empty()) {
+    if let Some(row) = db.remote_of(&sess.id)?.filter(|r| !r.box_id.is_empty()) {
         let known = match sail.get(&row.box_id) {
             Ok(b) => !b.ended(),
             Err(e) if e.not_found() => false,
             Err(e) => return Err(said(e)),
         };
         if known && row.ready_at > 0 {
-            let replaced = lost_before(db, &row).map(|r| r.saved_at);
+            let replaced = lost_before(db, &row)?.map(|r| r.saved_at);
             let new = false;
             return Ok(Ready { row, new, replaced });
         }
@@ -101,8 +101,8 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             super::lost(db, &row, "Sail no longer has it");
         }
     }
-    let before = db.remote_all_of(&sess.id);
-    let row = match db.remote_of(&sess.id) {
+    let before = db.remote_all_of(&sess.id)?;
+    let row = match db.remote_of(&sess.id)? {
         Some(row) => row, // one whose making was cut short
         None => {
             let recent = session::unix_now().saturating_sub(3600);
@@ -137,7 +137,7 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             row
         }
     };
-    let replaced = lost_before(db, &row);
+    let replaced = lost_before(db, &row)?;
     let made = make(&sail, db, sess, &row, replaced.as_ref(), say).and_then(|()| {
         db.remote_set_ready(&row.external_id, session::unix_now())
             .map_err(|e| format!("DB write failed: {e}"))
@@ -145,7 +145,7 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
     match made {
         Ok(()) => {
             let _ = db.remote_set_state(&row.external_id, super::RUNNING, "");
-            let row = db.remote_of(&sess.id).ok_or("the Sailbox was ended")?;
+            let row = db.remote_of(&sess.id)?.ok_or("the Sailbox was ended")?;
             Ok(Ready {
                 row,
                 new: true,
@@ -161,12 +161,13 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
 
 /// The box that `row` replaces: the last one an agent ran in, if it was lost.
 /// Tries that did not get that far do not count.
-fn lost_before(db: &Db, row: &RemoteBox) -> Option<RemoteBox> {
-    let all = db.remote_all_of(&row.session_id);
-    all.into_iter()
+fn lost_before(db: &Db, row: &RemoteBox) -> Result<Option<RemoteBox>, String> {
+    let all = db.remote_all_of(&row.session_id)?;
+    let last = all
+        .into_iter()
         .rev()
-        .find(|r| r.ready_at > 0 && r.external_id != row.external_id)
-        .filter(|r| r.state == super::LOST)
+        .find(|r| r.ready_at > 0 && r.external_id != row.external_id);
+    Ok(last.filter(|r| r.state == super::LOST))
 }
 
 fn make(
@@ -1012,7 +1013,7 @@ fn renew_claude_login() {
 /// Give Sail the tokens that changed here since they were stored. Called by
 /// `orchestra watch` and before a box wakes.
 pub fn refresh_tokens(db: &Db) -> Result<(), String> {
-    let live = db.remote_live();
+    let live = db.remote_live()?;
     if live.is_empty() {
         return Ok(());
     }
@@ -1083,25 +1084,25 @@ mod tests {
             db.remote_ended(x, 200).unwrap();
         };
         let one = add(1);
-        assert_eq!(lost_before(&db, &one), None);
+        assert_eq!(lost_before(&db, &one).unwrap(), None);
         db.remote_set_ready(&one.external_id, 150).unwrap();
         db.remote_set_saved(&one.external_id, "h", "t", 160)
             .unwrap();
         lost(&one.external_id);
         // Never filled, and lost too.
         let two = add(2);
-        assert_eq!(lost_before(&db, &two).unwrap().saved_at, 160);
+        assert_eq!(lost_before(&db, &two).unwrap().unwrap().saved_at, 160);
         lost(&two.external_id);
         let three = add(3);
         assert_eq!(
-            lost_before(&db, &three).unwrap().external_id,
+            lost_before(&db, &three).unwrap().unwrap().external_id,
             one.external_id
         );
         db.remote_set_ready(&three.external_id, 300).unwrap();
-        assert!(lost_before(&db, &three).is_some());
+        assert!(lost_before(&db, &three).unwrap().is_some());
         // Ended by us: the next one replaces nothing.
         db.remote_ended(&three.external_id, 400).unwrap();
-        assert_eq!(lost_before(&db, &add(4)), None);
+        assert_eq!(lost_before(&db, &add(4)).unwrap(), None);
     }
 
     #[test]
