@@ -831,12 +831,13 @@ pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
 }
 
 /// `cleanup_done` with the session lookup passed in (tests).
-/// `end` as `remote::upkeep::end`.
-fn cleanup_with(
+/// `end` as `remote::upkeep::end`; what it returns beside `Saved` is kept
+/// until the worktrees are gone.
+fn cleanup_with<L>(
     db: &Db,
     task_id: &str,
     find: impl Fn(&str) -> Option<Session>,
-    end: impl Fn(&Session) -> Result<Saved, String>,
+    end: impl Fn(&Session) -> Result<(Saved, L), String>,
 ) -> Report {
     let mut r = Report::default();
     let s = short(task_id);
@@ -846,6 +847,9 @@ fn cleanup_with(
     // Sailboxes comes back, before one is removed.
     let mut stopped: Vec<Session> = Vec::new();
     let mut in_use: Vec<String> = Vec::new();
+    // Else a message that waits starts a session again just before its worktree
+    // goes, in a new box that nothing ends.
+    let mut quiet: Vec<L> = Vec::new();
     for m in db.members_of(task_id) {
         let Some(mut sess) = find(&m.session_id) else {
             continue;
@@ -864,12 +868,16 @@ fn cleanup_with(
         }
         if sess.remote {
             match end(&sess) {
-                Ok(Saved::Aside) => r.branches_kept.push(format!(
-                    "{}/wip: work of {} that is not in its worktree",
-                    crate::remote::namespace(&sess.id),
-                    sess.name
-                )),
-                Ok(_) => {}
+                Ok((saved, lock)) => {
+                    quiet.push(lock);
+                    if saved == Saved::Aside {
+                        r.branches_kept.push(format!(
+                            "{}/wip: work of {} that is not in its worktree",
+                            crate::remote::namespace(&sess.id),
+                            sess.name
+                        ));
+                    }
+                }
                 Err(e) => {
                     r.kept.push(format!(
                         "{} ({}): its Sailbox did not end: {e}",
@@ -993,6 +1001,7 @@ fn cleanup_with(
             }
         }
     }
+    drop(quiet);
     for root in &roots {
         for (dir, size) in remove_build_dirs(root, SHARED_BUILD_CAP, cargo_running()) {
             log(&format!(
@@ -1668,7 +1677,7 @@ mod tests {
             .unwrap();
         assert_eq!(db.cleanup_row(&t.id), None);
         assert_eq!(
-            cleanup_with(&db, &t.id, |_| None, |_| Ok(Saved::Same)),
+            cleanup_with(&db, &t.id, |_| None, |_| Ok((Saved::Same, ()))),
             Report::default()
         );
         assert_eq!(db.cleanup_row(&t.id).unwrap().kept, "");
@@ -1850,16 +1859,16 @@ mod tests {
         clone: &std::path::Path,
         wts: &[(&str, PathBuf)],
     ) -> (String, Report) {
-        run_cleanup_ending(db, clone, wts, false, |_| Ok(Saved::Same))
+        run_cleanup_ending(db, clone, wts, false, |_| Ok((Saved::Same, ())))
     }
 
     /// The same for sessions that are `remote`, whose boxes end by `end`.
-    fn run_cleanup_ending(
+    fn run_cleanup_ending<L>(
         db: &mut Db,
         clone: &std::path::Path,
         wts: &[(&str, PathBuf)],
         remote: bool,
-        end: impl Fn(&Session) -> Result<Saved, String>,
+        end: impl Fn(&Session) -> Result<(Saved, L), String>,
     ) -> (String, Report) {
         let t = db
             .create_task(
@@ -1988,18 +1997,28 @@ mod tests {
         let wts = [("box", wt.clone())];
         // Its work cannot come back now: nothing is removed.
         let mut db = Db::open_in_memory().unwrap();
-        let (id, r) = run_cleanup_ending(&mut db, &clone, &wts, true, |_| Err("no Sail".into()));
+        let no_end = |_: &Session| Err::<(Saved, ()), String>("no Sail".into());
+        let (id, r) = run_cleanup_ending(&mut db, &clone, &wts, true, no_end);
         assert!(wt.exists());
         assert!(r.kept[0].contains("no Sail"), "{:?}", r.kept);
         assert!(db.cleanup_row(&id).unwrap().kept.contains("no Sail"));
+        // The lock that `end` returns: whether the worktree was there when it went.
+        struct Lock<'a>(&'a Path, &'a std::cell::Cell<Option<bool>>);
+        impl Drop for Lock<'_> {
+            fn drop(&mut self) {
+                self.1.set(Some(self.0.exists()));
+            }
+        }
+        let freed = std::cell::Cell::new(None);
         // What the end brings back is on the branch, and no hook of it ran.
         let mut db = Db::open_in_memory().unwrap();
         let (_, r) = run_cleanup_ending(&mut db, &clone, &wts, true, |s| {
             std::fs::write(PathBuf::from(&s.worktree_path).join("late"), "work").unwrap();
-            Ok(Saved::Done)
+            Ok((Saved::Done, Lock(&wt, &freed)))
         });
         assert!(r.kept.is_empty(), "{:?}", r.kept);
         assert!(!wt.exists());
+        assert_eq!(freed.get(), Some(false), "no message until it is gone");
         assert_eq!(
             crate::repo::git(&clone, &["show", "b-box:late"]).as_deref(),
             Some("work")

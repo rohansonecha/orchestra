@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::{link, setup, RemoteBox, Saved};
 use crate::config::Config;
 use crate::db::Db;
+use crate::lead::LockFile;
 use crate::paths;
 use crate::sailbox::{BoxInfo, Sail};
 use crate::session::{self, unix_now, Session, StopReason};
@@ -36,21 +37,23 @@ const FETCH_TRIES: u64 = 3;
 const NOT_FETCHED: &str = "its last documents or messages could not be fetched";
 
 /// The box is saved and ended, its last transcript and documents fetched
-/// first; its row says so. When that or saving its work fails it stays.
-pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
+/// first; its row says so. When that or saving its work fails it stays. The
+/// session has no pane. While the caller keeps the returned lock no message
+/// and no resume starts it again, which would make a new box.
+pub fn end(db: &Db, sess: &Session) -> Result<(Saved, LockFile), String> {
     let _lock = end_lock(&sess.id)?;
+    let quiet =
+        crate::commands::try_stop_lock(&sess.name).ok_or("a message is on its way to it")?;
+    // By a message that came before the lock was ours.
+    if session::tmux_alive(&sess.name) {
+        return Err("it was started again".into());
+    }
     let Some(row) = db.remote_of(&sess.id)? else {
-        return Ok(ended_before(&sess.id));
+        return Ok((ended_before(&sess.id), quiet));
     };
     let missing = files_missing(&row)?;
-    // Until the box has ended: a message that waits then gets a new one.
-    let mut _quiet = None;
     let fetched = match missing.then(|| fetch_files(db, sess)) {
-        None => true,
-        Some(Ok(lock)) => {
-            _quiet = Some(lock);
-            true
-        }
+        None | Some(Ok(())) => true,
         Some(Err(e)) => {
             super::log(&format!("{}: files not fetched: {e}", sess.name));
             fetch_failed(db, &row, &e)?;
@@ -67,11 +70,11 @@ pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
             &format!("{NOT_FETCHED} before its Sailbox ended."),
         );
     }
-    Ok(saved)
+    Ok((saved, quiet))
 }
 
 /// `cleanup_done` and `end_done_boxes` run on two threads of the watcher.
-fn end_lock(session_id: &str) -> Result<crate::lead::LockFile, String> {
+fn end_lock(session_id: &str) -> Result<LockFile, String> {
     crate::lead::lock(&format!("remote-end-{session_id}"))
 }
 
@@ -105,12 +108,9 @@ fn fetch_failed(db: &Db, row: &RemoteBox, why: &str) -> Result<(), String> {
 }
 
 /// Only a link brings the transcript and the documents of a box: start one for
-/// that long, and put the box to sleep through it. Returns the lock that keeps
-/// messages away.
-fn fetch_files(db: &Db, sess: &Session) -> Result<crate::lead::LockFile, String> {
-    // Nobody types into the pane meanwhile: it ends at once.
-    let quiet =
-        crate::commands::try_stop_lock(&sess.name).ok_or("a message is on its way to it")?;
+/// that long, and put the box to sleep through it. The caller holds the stop
+/// lock: nobody types into the pane, which ends at once.
+fn fetch_files(db: &Db, sess: &Session) -> Result<(), String> {
     session::attach(sess).map_err(|e| e.to_string())?;
     let fetched = sleep_through_link(sess);
     session::kill_tmux(&sess.name);
@@ -120,7 +120,7 @@ fn fetch_files(db: &Db, sess: &Session) -> Result<crate::lead::LockFile, String>
     if row.is_none_or(|r| r.files_at == 0) {
         return Err("not all of them came".into());
     }
-    Ok(quiet)
+    Ok(())
 }
 
 fn sleep_through_link(sess: &Session) -> Result<(), String> {
@@ -451,8 +451,8 @@ fn states<'a>(db: &Db, rows: &'a [RemoteBox]) -> Result<Vec<&'a RemoteBox>, Stri
     let app = sail.app_id(super::app_name()).map_err(setup::said)?;
     let boxes = sail.list(&app).map_err(setup::said)?;
     for row in rows.iter().filter(|r| !r.box_id.is_empty()) {
-        // A box being filled is `starting` until its link says otherwise.
-        if row.state == super::STARTING && row.ready_at == 0 {
+        // Until a box is filled, `setup::ensure_box` knows its state.
+        if row.ready_at == 0 {
             continue;
         }
         let found = boxes.iter().find(|b| b.id == row.box_id);
@@ -577,7 +577,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             println!(
                 "Ended the Sailbox of {}; {}.",
                 s.name,
-                said(end(&db, &s)?, &s)
+                said(end(&db, &s)?.0, &s)
             );
         }
         ["sweep"] => {

@@ -636,7 +636,7 @@ test_cleaned() {
     timeout 60 "$BIN" send "$S" "still there?" > "$HOME/sent" 2>&1 || true
     ok "the sender gets the reason" grep -q "its directory $WT is gone" "$HOME/sent"
     ok "the worktree is gone" test ! -e "$WT"
-    sleep 3
+    sleep 10 # a session that starts again has made its box by then
     check "no box is left" "$(sql "select count(*) from remote_boxes where ended_at=0") $(sail "[b['status'] for b in s['boxes'].values()]")" "0 ['terminated']"
     check "nor a pane" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
     check "its documents and its reply are here" "$(words_here)" "done new 1"

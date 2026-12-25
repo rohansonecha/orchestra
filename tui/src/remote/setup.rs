@@ -153,6 +153,8 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
         }
     };
     let replaced = lost_before(db, &row)?;
+    // Asleep since a try that failed: this one wakes it.
+    let _ = db.remote_set_state(&row.external_id, super::STARTING, "");
     let made = make(&sail, db, sess, &row, replaced.as_ref(), say).and_then(|()| {
         db.remote_set_ready(&row.external_id, session::unix_now())
             .map_err(|e| format!("DB write failed: {e}"))
@@ -168,7 +170,17 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             })
         }
         Err(e) => {
-            let _ = db.remote_set_state(&row.external_id, super::STARTING, &e);
+            let slept = rest(&sail, db, &row);
+            if let Err(why) = &slept {
+                super::log(&format!("{}: its Sailbox does not sleep: {why}", sess.name));
+            }
+            let asleep = slept == Ok(true);
+            let state = if asleep {
+                super::SLEEPING
+            } else {
+                super::STARTING
+            };
+            let _ = db.remote_set_state(&row.external_id, state, &e);
             Err(e)
         }
     }
@@ -183,6 +195,22 @@ fn lost_before(db: &Db, row: &RemoteBox) -> Result<Option<RemoteBox>, String> {
         .rev()
         .find(|r| r.ready_at > 0 && r.external_id != row.external_id);
     Ok(last.filter(|r| r.state == super::LOST))
+}
+
+/// Put a box that could not be filled to sleep, so that it costs nothing until
+/// the next try, whose first call wakes it. False when there is none.
+fn rest(sail: &Sail, db: &Db, row: &RemoteBox) -> Result<bool, String> {
+    // `make` noted its id.
+    let now = db.remote_of(&row.session_id)?;
+    let made = now.filter(|r| r.external_id == row.external_id && !r.box_id.is_empty());
+    let Some(id) = made.map(|r| r.box_id) else {
+        return Ok(false);
+    };
+    let status = sail.get(&id).map_err(said)?.status;
+    if super::state_of(&status) != Some(super::SLEEPING) {
+        sail.sleep(&id).map_err(said)?;
+    }
+    Ok(true)
 }
 
 fn make(

@@ -304,6 +304,11 @@ pub fn settle_dead(db: &Db) {
 /// question, or it is a stopped project orchestrator, which this starts. Not
 /// now when tmux does not answer.
 fn can_take(db: &Db, sess: &Session) -> bool {
+    // Its pane may be there only to fetch the last files of its box, which
+    // ends; a notice would start it again.
+    if sess.remote && commands::try_delivery_lock(&sess.name).is_none() {
+        return false;
+    }
     if commands::agent_alive(&sess.name) {
         match try_pane_state(&sess.name) {
             Ok(state) => state != PaneState::Waiting,
