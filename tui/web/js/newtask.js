@@ -106,8 +106,8 @@ function NewTask({ asked }) {
           title="Model of this task" note="Default is the model set for its phase."
           onPick=${model => set({ model })} />
         <${Chip} icon="mode" title="Mode" label=${MODES.find(m => m.value === mode).label} items=${modes} />
-        <button type="button" class="pn-chip" title=${repo || 'No repository'} onClick=${() => setAskRepo(true)}>
-          <${Icon} name="terminal" size=${15} /><span>${repo ? repo.split('/').filter(Boolean).pop() : 'No repository'}</span></button>`}
+        <button type="button" class="pn-chip" title=${repo || 'No repository: choose one'} onClick=${() => setAskRepo(true)}>
+          <${Icon} name="terminal" size=${15} /><span>${repo ? repo.split('/').filter(Boolean).pop() : 'Choose repository'}</span></button>`}
     </div>
     <p class="new-note">${lead
       ? 'It knows the project, answers questions and starts tasks for you.'

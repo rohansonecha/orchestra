@@ -253,7 +253,7 @@ function PromptBar({ id, prompt }) {
   const terminal = html`<${Button} size="small" kind="quiet" icon="terminal" onClick=${() => navigate(`#/terminal/${enc(id)}`)}>Open terminal<//>`;
   if (!prompt || !prompt.options.length) {
     return html`<div class="bar ask" role="region" aria-label="Question"><div class="bar-text"><b>The agent asks something in its terminal</b>
-      ${prompt && html`<pre class="ask-text">${prompt.text}</pre>`}</div><div class="bar-buttons">${terminal}</div></div>`;
+      ${prompt && html`<pre class="ask-text">${prompt.text.trim()}</pre>`}</div><div class="bar-buttons">${terminal}</div></div>`;
   }
   const send = async (o, ...then) => {
     setSent(say + o.key);
@@ -276,7 +276,7 @@ function PromptBar({ id, prompt }) {
   const own = options.find(o => o.own);
   const plain = !/[─│┌└╭╰]|\n.*\n/.test(prompt.text.trim());
   return html`<div class="bar ask column" role="region" aria-label="Question">
-    <pre class=${cx('ask-text', plain && 'plain')} tabindex="0">${prompt.text}</pre>
+    <pre class=${cx('ask-text', plain && 'plain')} tabindex="0">${prompt.text.trim()}</pre>
     <div class="ask-options">${options.filter(o => !o.own && !ends(o)).map(o => html`<button type="button" key=${o.key} disabled=${busy}
       role=${o.ticked === null ? undefined : 'checkbox'} aria-checked=${o.ticked === null ? undefined : String(o.ticked)} onClick=${() => send(o)}>
       ${o.ticked !== null ? html`<i class="ask-tick">${o.ticked && html`<${Icon} name="check" size=${13} />`}</i>`
@@ -342,7 +342,8 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
   if (!chat) return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}</div></header><${Loading} /></div>`;
   const working = chat.status === 'working' || chat.status === 'waiting';
   const title = chatTitle(chat, task);
-  const to = chat.role === 'session' ? '' : ` the ${chat.role === 'lead' ? 'orchestrator' : chat.role}`;
+  // A task's own agent is not "the orchestrator": the sidebar's one is the project's.
+  const to = chat.role === 'session' ? '' : chat.role === 'orchestrator' ? ' the agent' : ` the ${chat.role === 'lead' ? 'orchestrator' : chat.role}`;
   return html`<div class="chat">
     <${Header} chat=${chat} task=${task} state=${state} artifacts=${artifacts} before=${before} panelOpen=${panelOpen}
       onPanel=${() => onPanel(artifacts)} />
@@ -352,7 +353,7 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
     <div class="dock"><div class="dock-in">
       ${data && state && html`<${Bars} data=${data} state=${state} docOpen=${docOpen} onReply=${() => field.current && field.current.focus()} />`}
       <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
-        placeholder=${`Message${to}…`}
+        placeholder=${chat.status === 'stopped' ? 'Stopped. A message starts it again…' : `Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}
         onSend=${async msg => {
           const r = await post(path('chats', id, 'messages'), msg);

@@ -28,7 +28,7 @@ export async function request(url, { method = 'GET', body, headers, ms = 15000 }
   if (r.status === 401 && !url.endsWith('/login')) location.reload();
   let data = null;
   try { data = text ? JSON.parse(text) : {}; } catch (e) { /* not JSON */ }
-  if (!r.ok) throw new ApiError((data && data.error) || `orchestra answered ${r.status}`, r.status);
+  if (!r.ok) throw new ApiError(data && data.error ? data.error.replace(/ \(os error \d+\)/g, '') : `orchestra answered ${r.status}`, r.status);
   if (data === null) throw new ApiError('orchestra sent an answer this page cannot read', r.status);
   return data;
 }

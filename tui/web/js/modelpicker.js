@@ -55,7 +55,7 @@ export function ModelPicker({ value, onPick, allowDefault, defaultNote }) {
   const recent = local.get(RECENT, []);
   const shown = groups ? modelGroups(groups, query, recent) : [];
   const rows = [
-    ...(allowDefault && !query ? [{ spec: null, label: 'Default', note: defaultNote || 'Follow the settings' }] : []),
+    ...(allowDefault && !query ? [{ spec: null, label: 'Default', note: defaultNote || 'No model of its own' }] : []),
     ...shown.flatMap(g => g.models),
   ];
   const pick = m => {
