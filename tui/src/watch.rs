@@ -4,9 +4,10 @@
 // It runs in its own tmux session (`orchestra-watch`), started by the TUI,
 // `orchestra serve` and `orchestra task`, so it works with the TUI closed.
 // A single-row lease in the DB keeps it to one process. Every 5 s it reads
-// every open task's documents, decides with docwatch::decide, and sends
-// (resuming a stopped session first). When the binary is rebuilt it
-// re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
+// every open task's documents and its workers' briefs, decides with
+// docwatch::decide, and sends (resuming a stopped session first). When the
+// binary is rebuilt it re-execs itself. Once a day it also syncs Sail's
+// model list (sail.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -203,11 +204,12 @@ fn set_delivering(name: &str, on: bool) {
 /// One text to type into a session, and the doc_waits row it came from.
 struct Pending {
     task_id: String,
-    doc: &'static str,
+    /// `docs::Watched::key`.
+    doc: String,
     text: String,
 }
 
-/// One pass over every open task's documents.
+/// One pass over every open task's documents and its workers' briefs.
 pub fn tick(db: &Db, now: u64) {
     let phases = db.phases();
     // Sends grouped by session, so a stopped session is resumed once.
@@ -220,21 +222,20 @@ pub fn tick(db: &Db, now: u64) {
             .orchestrator_of(&t.id)
             .and_then(|id| spawn::find_session(&id));
         let dir = paths::task_dir(&t.id);
-        for spec in &docs::DOCS {
-            let path = dir.join(spec.file);
+        for docs::Watched { key, path } in docs::watched(&dir, &db.worker_briefs(&t.id)) {
             let Some(st) = docs::read_status(&path) else {
                 continue;
             };
             let Some(changed) = mtime(&path) else {
                 continue;
             };
-            let row = db.doc_wait(&t.id, spec.key);
+            let row = db.doc_wait(&t.id, &key);
             let role = docwatch::waiting_role(&st);
             if role.is_none() && row.is_none() {
                 continue;
             }
             let worker = match role {
-                Some(r) if r != Role::Orchestrator => task::pick_worker(db, &t.id, r),
+                Some(r) if r != Role::Orchestrator => task::worker_for(db, &t.id, r, &path),
                 _ => None,
             };
             let orch_agent = if role.is_some() {
@@ -247,8 +248,9 @@ pub fn tick(db: &Db, now: u64) {
                 Some(_) => agent(worker.as_ref()),
                 None => Agent::Missing,
             };
+            let file = docs::label(&key);
             let doc = Doc {
-                file: spec.file,
+                file: &file,
                 path: &path,
                 status: &st,
                 changed_at: unix_secs(changed),
@@ -256,24 +258,20 @@ pub fn tick(db: &Db, now: u64) {
             let short = &t.id[..t.id.len().min(8)];
             match docwatch::decide(&doc, row.as_ref(), waiting, orch_agent, now) {
                 Decision::Nothing => {}
-                Decision::Clear => db.clear_doc_wait(&t.id, spec.key),
+                Decision::Clear => db.clear_doc_wait(&t.id, &key),
                 Decision::Store(w) => {
                     // Stuck, Ignored and Acked are stored once per line.
                     match w.state {
-                        WaitState::Stuck => log(&format!(
-                            "{short} {} stuck on the {}",
-                            spec.file,
-                            w.role.as_str()
-                        )),
-                        WaitState::Ignored => log(&format!("{short} {} ignored (old)", spec.file)),
-                        WaitState::Acked => log(&format!(
-                            "{short} {} acked by the {}",
-                            spec.file,
-                            w.role.as_str()
-                        )),
+                        WaitState::Stuck => {
+                            log(&format!("{short} {file} stuck on the {}", w.role.as_str()))
+                        }
+                        WaitState::Ignored => log(&format!("{short} {file} ignored (old)")),
+                        WaitState::Acked => {
+                            log(&format!("{short} {file} acked by the {}", w.role.as_str()))
+                        }
                         _ => {}
                     }
-                    let _ = db.set_doc_wait(&t.id, spec.key, &w);
+                    let _ = db.set_doc_wait(&t.id, &key, &w);
                 }
                 Decision::Send { to, send, row: w } => {
                     let Some(role) = role else { continue };
@@ -290,16 +288,15 @@ pub fn tick(db: &Db, now: u64) {
                     }
                     let text = docwatch::text(&send, to, role, &doc);
                     // Recorded before sending, so a slow send is never repeated.
-                    let _ = db.set_doc_wait(&t.id, spec.key, &w);
+                    let _ = db.set_doc_wait(&t.id, &key, &w);
                     log(&format!(
-                        "{short} {} {send:?} to {} ({})",
-                        spec.file,
+                        "{short} {file} {send:?} to {} ({})",
                         s.name,
                         to.as_str()
                     ));
                     let p = Pending {
                         task_id: t.id.clone(),
-                        doc: spec.key,
+                        doc: key.clone(),
                         text,
                     };
                     match sends.iter_mut().find(|(o, _)| o.name == s.name) {
@@ -579,7 +576,7 @@ fn failed(pending: &[Pending], why: &str) {
     let db = Db::open_default();
     let now = session::unix_now();
     for p in pending {
-        let Some(w) = db.doc_wait(&p.task_id, p.doc) else {
+        let Some(w) = db.doc_wait(&p.task_id, &p.doc) else {
             continue;
         };
         // Stuck: the notice about a stuck worker failed; it is not resent.
@@ -592,12 +589,12 @@ fn failed(pending: &[Pending], why: &str) {
             log(&format!(
                 "{} {} stuck: could not deliver",
                 &p.task_id[..p.task_id.len().min(8)],
-                p.doc
+                docs::label(&p.doc)
             ));
         }
         let _ = db.set_doc_wait(
             &p.task_id,
-            p.doc,
+            &p.doc,
             &docwatch::Wait {
                 state,
                 at: now,

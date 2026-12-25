@@ -6,7 +6,7 @@
 // when stopped). A session that starts a turn after the notice has it
 // (acked); one that stays idle gets one reminder after 10 minutes, and is
 // then marked stuck (the orchestrator is told, once, when that is a worker).
-// db doc_waits holds one row per (task, document).
+// db doc_waits holds one row per (task, document or worker's brief).
 
 use std::path::Path;
 
@@ -309,13 +309,7 @@ pub fn text(send: &Send, to: Role, role: Role, doc: &Doc) -> String {
 pub fn stuck_text(stuck: &[(String, Role)]) -> Option<String> {
     let parts: Vec<String> = stuck
         .iter()
-        .map(|(key, role)| {
-            format!(
-                "{} → {}",
-                crate::docs::spec(key).map_or(key.as_str(), |d| d.file),
-                role.as_str()
-            )
-        })
+        .map(|(key, role)| format!("{} → {}", crate::docs::label(key), role.as_str()))
         .collect();
     (!parts.is_empty()).then(|| parts.join(", "))
 }
@@ -333,6 +327,14 @@ mod tests {
     }
 
     const NOW: u64 = 1_000_000;
+
+    #[test]
+    fn stuck_text_names_a_brief() {
+        assert_eq!(
+            stuck_text(&[("/t/brief-chat.md".into(), Role::Implementer)]).as_deref(),
+            Some("brief-chat.md → implementer")
+        );
+    }
 
     fn doc<'a>(file: &'a str, status: &'a DocStatus, changed_at: u64) -> Doc<'a> {
         Doc {

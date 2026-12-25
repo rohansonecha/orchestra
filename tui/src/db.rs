@@ -157,6 +157,14 @@ CREATE TABLE IF NOT EXISTS doc_waits (
     role TEXT NOT NULL, state TEXT NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY (task_id, doc)
 );
+-- The session each brief was last handed to (`orchestra task worker start`).
+CREATE TABLE IF NOT EXISTS worker_briefs (
+    task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    path       TEXT NOT NULL,
+    role       TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    PRIMARY KEY (task_id, path, role)
+);
 CREATE TABLE IF NOT EXISTS watcher_lease (
     id INTEGER PRIMARY KEY CHECK (id = 1), pid INTEGER NOT NULL, beat INTEGER NOT NULL
 );
@@ -302,6 +310,16 @@ pub struct Member {
     pub task_id: String,
     pub role: Role,
     pub created_at: u64,
+}
+
+/// A brief handed to a worker of a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerBrief {
+    /// Canonical path of the brief.
+    pub path: String,
+    pub role: Role,
+    /// The session it was last handed to.
+    pub session_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -945,7 +963,22 @@ impl Db {
         tx.commit()
     }
 
-    /// Take a session out of its task.
+    /// Undo `add_member` for a session that never started: unlike
+    /// `remove_member`, it leaves no trace in `session_log`.
+    pub fn forget_member(&mut self, session_id: &str) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM task_sessions WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.execute(
+            "DELETE FROM session_log WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        tx.commit()
+    }
+
+    /// Take a session out of its task. `session_log` still lists it.
     pub fn remove_member(&self, session_id: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "DELETE FROM task_sessions WHERE session_id = ?1",
@@ -1362,6 +1395,43 @@ impl Db {
             "DELETE FROM doc_waits WHERE task_id = ?1 AND doc = ?2",
             params![task_id, doc],
         );
+    }
+
+    /// Record the session a brief was handed to, in place of an earlier one
+    /// of the same role.
+    pub fn set_worker_brief(&self, task_id: &str, b: &WorkerBrief) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO worker_briefs (task_id, path, role, session_id) VALUES (?1, ?2, ?3, ?4)",
+            params![task_id, b.path, b.role.as_str(), b.session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The briefs handed to workers of a task; empty on an error.
+    pub fn worker_briefs(&self, task_id: &str) -> Vec<WorkerBrief> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT path, role, session_id FROM worker_briefs WHERE task_id = ?1 ORDER BY path, role",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![task_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        });
+        rows.into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|(path, role, session_id)| {
+                Some(WorkerBrief {
+                    path,
+                    role: Role::parse(&role)?,
+                    session_id,
+                })
+            })
+            .collect()
     }
 
     /// Stuck documents by task id: (doc key, role waited on).
@@ -2482,6 +2552,55 @@ mod tests {
         assert_eq!(db.members_of(&id).len(), 1);
         db.delete_task(&id).unwrap();
         assert!(db.load_members().is_empty());
+    }
+
+    #[test]
+    fn forget_member_leaves_no_trace() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        db.add_member(&id, "w1", Role::Implementer).unwrap();
+        db.add_member(&id, "w2", Role::Implementer).unwrap();
+        db.remove_member("w1").unwrap();
+        db.forget_member("w2").unwrap();
+        let members: Vec<String> = db
+            .members_of(&id)
+            .into_iter()
+            .map(|m| m.session_id)
+            .collect();
+        assert_eq!(members, ["o1"]);
+        let mut logged: Vec<String> = db.session_log_for(&id).into_iter().map(|l| l.0).collect();
+        logged.sort();
+        assert_eq!(logged, ["o1", "w1"]);
+    }
+
+    #[test]
+    fn worker_briefs_round_trip() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap()
+            .id;
+        let brief = |role, session: &str| WorkerBrief {
+            path: "/t/a.md".into(),
+            role,
+            session_id: session.into(),
+        };
+        assert!(db.worker_briefs(&id).is_empty());
+        db.set_worker_brief(&id, &brief(Role::Implementer, "w1"))
+            .unwrap();
+        db.set_worker_brief(&id, &brief(Role::Implementer, "w2"))
+            .unwrap();
+        db.set_worker_brief(&id, &brief(Role::Reviewer, "r1"))
+            .unwrap();
+        assert_eq!(
+            db.worker_briefs(&id),
+            [brief(Role::Implementer, "w2"), brief(Role::Reviewer, "r1")]
+        );
+        db.delete_task(&id).unwrap();
+        assert!(db.worker_briefs(&id).is_empty());
     }
 
     #[test]
