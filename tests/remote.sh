@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life pair aside heads quiet unlinked link lost done upgrade calls branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -127,6 +127,8 @@ box() { sail "s['boxes']['$1']['${2:-status}']"; }
 is() { [ "$(box "$1")" = "$2" ]; }
 sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
 state() { sql "select state from remote_boxes where session_id='$ID' order by rowid desc limit 1"; }
+row_ended() { [ "$(sql "select ended_at > 0 from remote_boxes where box_id='$1'")" = 1 ]; }
+filled() { [ "$(sql "select ready_at > 0 from remote_boxes where session_id='$ID' and ended_at = 0")" = 1 ]; }
 S=""
 start() { # start <prompt> [options]: sets S (session), ID, WT, T (task), LOG
     local prompt="$1"; shift
@@ -239,6 +241,11 @@ test_calls() {
     send "run: ls ~/.orchestra/tasks/$T; ls -a ~/.orchestra; env"
     ok "it sees its documents" answers "there.md"
     ok "but no link out of them" sh -c "! grep -F '[8]' '$LOG' | grep -q link.md"
+    send "run: echo '{}' | orchestra ask-hook $ID 2>&1; echo \"hook \$?\""
+    ok "the hook for questions runs in the box and says nothing" answers "[9] exit 0: hook 0"
+    send "run: orchestra task feedback add --kind none --said \"\$(printf 'a%.0s' \$(seq 3000))\" --proposal x"
+    answers "Recorded feedback" || true
+    check "a long text comes whole" "$(sql "select max(length(said)) from feedback")" 3000
     no_secrets
 }
 
@@ -282,6 +289,36 @@ test_unlinked() {
     check "nothing wakes it" "$(box sb_1 wakes)" "$wakes"
     ( cd "$REPO" && "$BIN" resume "$S" "good morning" ) > "$HOME/resumed" 2>&1 || cat "$HOME/resumed"
     ok "a resume goes on with it" answers "[4] you said: good morning" 40
+    echo "--- and one whose box was never filled: the box ends ---"
+    sail_do refuse/file/1000
+    TITLE="Cut short" start "hello"
+    ok "its box cannot be filled" until_true 20 refused file
+    local n; n="$(sql "select box_id from remote_boxes where session_id='$ID'")"
+    tmux kill-session -t "=$S"
+    ok "it ends" until_true 40 is "$n" terminated
+    # The row follows the box.
+    ok "and its row" until_true 10 row_ended "$n"
+    sail_do refuse/file/0
+    ( cd "$REPO" && "$BIN" resume "$S" ) > "$HOME/resumed" 2>&1 || cat "$HOME/resumed"
+    ok "the next start makes a new one" until_true 40 filled
+}
+test_ignored() {
+    echo "--- the agent commits a file that is ignored and exists here ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    echo ours > "$WT/ignored"
+    send "run: echo theirs > ignored; git add -f ignored; git commit -qm ignored; echo committed"
+    ok "the agent is told which file" answers "ignored is ignored on the main machine" 40
+    ok "so is the list of boxes" sh -c "'$BIN' remote list | grep -q 'ignored is ignored here'"
+    check "the file here stays" "$(cat "$WT/ignored")" ours
+    send "run: echo later > later.txt; git add later.txt; git commit -qm later; echo 'and later'"
+    answers "exit 0: and later" || true
+    sleep 5
+    check "it is told once" "$(grep '"type": "user"' "$LOG" | grep -c 'is ignored on the main machine')" 1
+    send "run: git rm -q --cached ignored; git commit -qm without; echo removed"
+    ok "without the file its work arrives" until_true 40 test -f "$WT/later.txt"
+    check "and the file here is as it was" "$(cat "$WT/ignored")" ours
+    ok "nothing is left aside" until_true 10 sh -c "! '$BIN' remote list | grep -q 'not in the worktree'"
 }
 
 test_lost() {
