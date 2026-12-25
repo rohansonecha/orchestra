@@ -59,7 +59,7 @@ function TaskRows({ state, task, depth, chatId, needs }) {
   const workers = others.map(id => chatById(state, id)).filter(Boolean);
   const phase = phaseOf(state, task.phase);
   // Workers show while the task is open or they run; else a task is one row.
-  const shown = mine ? workers : workers.filter(w => w.status === 'working' || w.status === 'waiting' || w.status === 'starting');
+  const shown = mine ? workers : workers.filter(w => w.status === 'working' || w.status === 'waiting' || w.status === 'failing' || w.status === 'starting');
   return html`
     <${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${chatId === first} depth=${depth}
       status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${needs.has(task.id)}

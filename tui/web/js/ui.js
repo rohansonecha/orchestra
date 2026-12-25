@@ -176,7 +176,7 @@ export function IconButton({ icon, label, onClick, disabled, size = 18, class: c
 }
 
 export const STATUS = {
-  working: 'Working', waiting: 'Waiting for an answer', ready: 'Ready', starting: 'Starting', stopped: 'Stopped',
+  working: 'Working', waiting: 'Waiting for an answer', failing: 'Failing', ready: 'Ready', starting: 'Starting', stopped: 'Stopped',
 };
 export const StatusDot = ({ status }) =>
   html`<span class=${`dot ${status}`} role="img" aria-label=${STATUS[status] || status} title=${STATUS[status] || status} />`;

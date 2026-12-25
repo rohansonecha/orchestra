@@ -121,13 +121,16 @@ export function needsRohan(state) {
         : n.doc ? `Read the ${n.doc}` : 'Waiting for you', 'approve', first);
     } else if (menu) add('Asks a question', 'answer', menu);
     else if (task.asks && task.asks.length) add(task.asks[0], 'answer', first);
+    else if (task.errors && task.errors.length) add(task.errors[0], 'stuck', chats.find(c => c.status === 'failing') || first);
     else if (task.stuck) add(`Stuck: ${task.stuck}`, 'stuck', first);
     else continue;
     chats.forEach(c => seen.add(c.id));
   }
   for (const chat of state.chats) {
-    if (chat.status !== 'waiting' || seen.has(chat.id) || chat.task_id) continue;
-    out.push({ id: chat.id, title: chat.title || chat.name, why: 'Asks a question', kind: 'answer',
+    const failing = chat.status === 'failing';
+    if (!(failing || chat.status === 'waiting') || seen.has(chat.id) || chat.task_id) continue;
+    out.push({ id: chat.id, title: chat.title || chat.name,
+      why: failing ? `Failing: ${chat.error}` : 'Asks a question', kind: failing ? 'stuck' : 'answer',
       task: null, chat, href: `#/chat/${chat.id}` });
   }
   return out;

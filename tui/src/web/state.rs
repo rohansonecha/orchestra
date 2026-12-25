@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -17,6 +17,7 @@ use crate::app::{self, PaneState};
 use crate::config::Config;
 use crate::db::{BoardRead, Db, Member, Mode, TaskRecord};
 use crate::docs::DocStatus;
+use crate::history;
 use crate::lead;
 use crate::phases::{target_spec, Phases};
 use crate::serve;
@@ -171,6 +172,8 @@ struct Seen {
     status: &'static str,
     /// The question it is stopped at.
     prompt: Option<String>,
+    /// The API error its last turn ended on, when it is failing.
+    error: Option<String>,
     last_activity: u64,
 }
 
@@ -216,9 +219,12 @@ fn look(s: &mut Session, live: &HashMap<String, bool>) -> Seen {
     } else {
         pane_status(&app::pane_capture(&s.name, 12).unwrap_or_default())
     };
+    // Only a session at rest: one that is retrying also has the error last.
+    let error = (status == "ready").then(|| turn_error(s)).flatten();
     Seen {
-        status,
+        status: if error.is_some() { "failing" } else { status },
         prompt,
+        error,
         last_activity,
     }
 }
@@ -270,6 +276,14 @@ fn ask_line(role: Role, prompt: &str) -> String {
     }
 }
 
+/// The line on a task's card for a session that is failing, like `ask_line`.
+fn fail_line(role: Role, error: &str) -> String {
+    match role {
+        Role::Orchestrator => format!("failing: {error}"),
+        _ => format!("{} failing: {error}", role.as_str()),
+    }
+}
+
 /// When the conversation last grew, to the minute: to the second, the state
 /// would change (and be sent to every page) all the time an agent works.
 fn last_activity(s: &Session) -> u64 {
@@ -309,6 +323,28 @@ fn transcript(s: &Session) -> Option<PathBuf> {
         .get_or_insert_default()
         .insert(key, found.clone().ok_or(now));
     found
+}
+
+/// What `turn_error` read: each transcript's error, and its mtime then.
+type Errors = HashMap<PathBuf, (SystemTime, Option<String>)>;
+
+/// The API error the session's last turn ended on; None when it ended well.
+/// A transcript that did not change is read once.
+pub(super) fn turn_error(s: &Session) -> Option<String> {
+    static ERRORS: Mutex<Option<Errors>> = Mutex::new(None);
+    let lock = || ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let path = transcript(s)?;
+    let written = std::fs::metadata(&path).ok()?.modified().ok()?;
+    if let Some((at, error)) = lock().get_or_insert_default().get(&path) {
+        if *at == written {
+            return error.clone();
+        }
+    }
+    let error = history::turn_error(s.backend, &path);
+    lock()
+        .get_or_insert_default()
+        .insert(path, (written, error.clone()));
+    error
 }
 
 /// What the agent of a session costs on its Sailbox and how it is, for
@@ -436,6 +472,10 @@ impl Facts {
             .iter()
             .filter_map(|(role, s)| Some(ask_line(*role, s.prompt.as_deref()?)))
             .collect();
+        let errors: Vec<String> = seen
+            .iter()
+            .filter_map(|(role, s)| Some(fail_line(*role, s.error.as_deref()?)))
+            .collect();
         let mode = if self.board.autopilot.contains(&t.id) {
             Mode::Autopilot
         } else {
@@ -454,6 +494,7 @@ impl Facts {
             "chats": members.iter().map(|m| &m.session_id).collect::<Vec<_>>(),
             "needs_rohan": needs_rohan(&self.board.phases, t, &self.tasks_dir.join(&t.id), &self.approvals),
             "asks": asks,
+            "errors": errors,
             "stuck": self.stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
             "docs": serve::docs_list(&self.tasks_dir.join(&t.id), &self.board.phases),
             "created_at": t.created_at,
@@ -487,6 +528,7 @@ impl Facts {
             "model": target_spec(&target),
             "model_label": model_label(&target),
             "status": seen.map_or("stopped", |s| s.status),
+            "error": seen.and_then(|s| s.error.as_ref()),
             "switching": switch.filter(|w| w.error.is_none()).map(|w| &w.label),
             "switch_error": switch.and_then(|w| w.error.as_ref()),
             "last_activity": seen.map_or(s.created_at, |s| s.last_activity),
@@ -551,6 +593,7 @@ mod tests {
         let seen = |s: &Session| Seen {
             status: "ready",
             prompt: None,
+            error: None,
             last_activity: s.created_at,
         };
         Facts {
@@ -627,6 +670,7 @@ mod tests {
             Seen {
                 status: "waiting",
                 prompt: Some("Run it?".into()),
+                error: None,
                 last_activity: 0,
             },
         );
@@ -655,6 +699,33 @@ mod tests {
         assert_eq!(v["chats"][0]["model"], "claude:opus");
         assert_eq!(v["chats"][0]["model_label"], "opus");
         assert!(!v.to_string().contains("secret line"));
+
+        assert_eq!(task["errors"], json!([]));
+        f.seen.insert(
+            ids[1].clone(),
+            Seen {
+                status: "failing",
+                prompt: None,
+                error: Some("400: too long".into()),
+                last_activity: 0,
+            },
+        );
+        let v = f.json();
+        let task = &v["tasks"][0];
+        assert_eq!(task["status"], "failing");
+        assert_eq!(task["asks"], json!([]));
+        assert_eq!(
+            task["errors"],
+            json!(["implementer failing: 400: too long"])
+        );
+        assert_eq!(v["chats"][0]["error"], Value::Null);
+        assert_eq!(v["chats"][1]["status"], "failing");
+        assert_eq!(v["chats"][1]["error"], "400: too long");
+        f.seen.get_mut(&ids[0]).unwrap().error = Some("529".into());
+        assert_eq!(
+            f.json()["tasks"][0]["errors"],
+            json!(["failing: 529", "implementer failing: 400: too long"])
+        );
     }
 
     #[test]

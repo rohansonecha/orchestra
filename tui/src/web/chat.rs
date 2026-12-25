@@ -59,20 +59,47 @@ fn find(id: &str) -> Option<Session> {
     found
 }
 
-/// The session's pane and status, both from one look.
-fn look(sess: &mut Session) -> (Option<Pane>, PaneState, &'static str) {
+/// What one look at a session shows.
+struct Look {
+    /// None: the agent is not running.
+    pane: Option<Pane>,
+    state: PaneState,
+    status: &'static str,
+    /// The API error its last turn ended on, when the status is `failing`.
+    error: Option<String>,
+}
+
+fn look(sess: &mut Session) -> Look {
     let Some(pane) = Pane::read(&sess.name) else {
-        return (None, PaneState::Idle, "stopped");
+        return Look {
+            pane: None,
+            state: PaneState::Idle,
+            status: "stopped",
+            error: None,
+        };
     };
     sess.refresh_state(&HashMap::from([(sess.name.clone(), false)]));
     let state = pane.state();
+    let mut error = None;
     let status = match state {
         _ if sess.state == SessionState::Initializing => "starting",
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
-        PaneState::Idle => "ready",
+        PaneState::Idle => {
+            error = state::turn_error(sess);
+            if error.is_some() {
+                "failing"
+            } else {
+                "ready"
+            }
+        }
     };
-    (Some(pane), state, status)
+    Look {
+        pane: Some(pane),
+        state,
+        status,
+        error,
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,7 +235,12 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     }
     // The screen first: a reply that ends in between is then in the
     // transcript, and not in neither.
-    let (pane, state, status) = look(sess);
+    let Look {
+        pane,
+        state,
+        status,
+        error,
+    } = look(sess);
     if kept.transcript.follow(sess) {
         kept.version += 1;
     }
@@ -236,7 +268,8 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
         .as_ref()
         .filter(|_| status == "waiting")
         .and_then(Pane::menu);
-    let (chat, task) = in_state(&state::value(), sess, status);
+    let (mut chat, task) = in_state(&state::value(), sess, status);
+    chat["error"] = json!(error);
     let head = json!({
         "chat": chat,
         "task": task,
@@ -565,7 +598,8 @@ pub fn screen(id: &str) -> Resp {
     let Some(mut sess) = find(id) else {
         return no_chat();
     };
-    let (Some(pane), _, status) = look(&mut sess) else {
+    let seen = look(&mut sess);
+    let Some(pane) = seen.pane else {
         return not_running();
     };
     Resp::json(&json!({
@@ -573,7 +607,7 @@ pub fn screen(id: &str) -> Resp {
         "cols": pane.cols,
         "rows": pane.rows,
         "cursor": pane.cursor.map(|(x, y)| [x, y]),
-        "status": status,
+        "status": seen.status,
     }))
 }
 

@@ -193,6 +193,23 @@ is "sent once more after it" "$(code "$(api POST tasks "$NEW")")" 409
 is "gone" "$(code "$(api DELETE "tasks/$TASK")")" 404
 is "the project" "$(code "$(api DELETE projects/site)")" 200
 
+echo "--- a turn that ended in an API error ---"
+SAID="$HOME/.claude/projects/-tmp/id-f1.jsonl"
+mkdir -p "$(dirname "$SAID")" "$HOME/.orchestra/sessions/f1"
+echo '{"type":"assistant","uuid":"e1","isSidechain":false,"isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 too long"}]}}' > "$SAID"
+touch "$HOME/.orchestra/sessions/f1.ready"
+echo '{"name":"f1","prompt":"p","worktree_path":"/tmp","created_at":1,"last_activity":1,"state":"Working","id":"id-f1","backend":"claude"}' > "$HOME/.orchestra/sessions/f1/state.json"
+tmux new-session -d -s f1 "sleep 300"
+# Its status and error: in the state, and in the chat itself.
+in_state() { state "[[c['status'], c['error']] for c in v['chats'] if c['id']=='id-f1']"; }
+in_chat() { json "$(api GET chats/id-f1)" "[[v['chat']['status'], v['chat']['error']]]"; }
+both_are() { [ "$(in_state)" = "$1" ] && [ "$(in_chat)" = "$1" ]; }
+soon "failing, with the error" 10 both_are '[["failing", "API Error: 400 too long"]]'
+echo '{"type":"user","uuid":"u2","message":{"role":"user","content":"again"}}' >> "$SAID"
+soon "a newer message: ready" 10 both_are '[["ready", null]]'
+tmux kill-session -t =f1
+rm -r "$HOME/.orchestra/sessions/f1" "$HOME/.orchestra/sessions/f1.ready"
+
 echo "--- twenty running sessions ---"
 for i in $(seq 20); do
     mkdir -p "$HOME/.orchestra/sessions/s$i"

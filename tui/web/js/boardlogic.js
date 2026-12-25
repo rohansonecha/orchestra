@@ -8,7 +8,7 @@ export const kindLabel = kind => KINDS[kind] || kind;
 /// The order of cards in a column. Not by last activity: cards must not move
 /// around while Rohan reads them.
 function order(tasks) {
-  const first = t => (t.needs_rohan || t.stuck || (t.asks || []).length ? 0 : 1);
+  const first = t => (t.needs_rohan || t.stuck || (t.asks || []).length || (t.errors || []).length ? 0 : 1);
   const sorted = [...tasks].sort((a, b) =>
     first(a) - first(b) || (b.created_at || 0) - (a.created_at || 0) || (a.id < b.id ? -1 : 1));
   // A sub-task follows its parent when both are in the column.

@@ -40,6 +40,10 @@ assert.deepEqual(ids(all, ''), ['f']);
 assert.equal(count(all[0]), 1);
 assert.equal(count(all[2]), 4);
 
+// So does a task with a session that is failing.
+const failing = state.tasks.map(t => (t.id === 'a' ? { ...t, errors: ['failing: 400: too long'] } : t));
+assert.deepEqual(ids(columns({ ...state, tasks: failing }, null), 'plan'), ['a', 'd', 'c', 'b']);
+
 // One project only.
 const web = columns({ ...state, tasks: state.tasks.filter(t => t.id !== 'f') }, 'web');
 assert.equal(web.length, 6);
