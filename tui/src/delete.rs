@@ -145,6 +145,10 @@ fn delete_one(db: &Db, s: &Session, out: &mut Deleted) {
     }
     artifact::end_of_session(db, &s.id, "its session was deleted");
     let _ = db.outbox_remove_session(&s.id);
+    // The watcher saves its work and ends its box.
+    if s.remote && db.remote_want_end(&s.id).is_ok() {
+        crate::watch::ensure();
+    }
     out.log = logs.join(", ");
     out.ids.push(s.id.clone());
 }

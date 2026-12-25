@@ -996,6 +996,7 @@ pub(crate) fn forget(db: &Db, project: &str) -> Result<Option<PathBuf>, String> 
         return Ok(None);
     };
     kill_tmux(&s.name);
+    let _ = db.remote_want_end(&s.id);
     let moved_to = move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
     // Keep the repo for the next one.
     let repo = db.lead(project).map(|r| r.repo).unwrap_or_default();
@@ -1012,6 +1013,7 @@ pub(crate) fn delete_project(db: &mut Db, name: &str) -> Result<usize, String> {
     let moved = db.delete_project(name)?;
     if let Some(mut s) = lead {
         kill_tmux(&s.name);
+        let _ = db.remote_want_end(&s.id);
         // A project created later with this name must not adopt it.
         move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
     }

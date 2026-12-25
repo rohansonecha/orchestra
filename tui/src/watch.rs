@@ -59,9 +59,13 @@ pub fn ensure() {
     if session::tmux_alive(&name) {
         session::kill_tmux(&name);
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(mut exe) = std::env::current_exe() else {
         return;
     };
+    // Its file was replaced: a Sailbox's link runs for days.
+    if !exe.exists() {
+        exe = session::orchestra_bin().into();
+    }
     let _ = crate::tmux::cmd([
         OsStr::new("new-session"),
         OsStr::new("-d"),
@@ -125,6 +129,10 @@ pub fn run() -> anyhow::Result<()> {
     let mut env_backup = crate::env_backup::EnvBackup::default();
     loop {
         let now = session::unix_now();
+        // Then no cleanup and no work on the Sailboxes starts in this pass:
+        // the restart waits for them, and work started in every pass would
+        // put it off for ever.
+        let changed = mtime(&exe) != built;
         match db.take_watcher_lease(std::process::id(), now) {
             Ok(true) => {
                 refused = 0;
@@ -144,15 +152,17 @@ pub fn run() -> anyhow::Result<()> {
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
-                crate::cleanup::tick(now, true);
+                if !changed {
+                    crate::cleanup::tick(now, true);
+                    crate::remote::upkeep::tick(now);
+                }
                 env_backup.tick();
             }
             Ok(false) => {
                 refused += 1;
                 if refused >= LEASE_TRIES {
                     log("another watcher holds the lease; exiting");
-                    // The exit would end a cleanup halfway.
-                    while crate::cleanup::busy() && !crate::cleanup::stuck(session::unix_now()) {
+                    while halfway(session::unix_now()) {
                         std::thread::sleep(Duration::from_secs(1));
                     }
                     return Ok(());
@@ -165,7 +175,9 @@ pub fn run() -> anyhow::Result<()> {
                 ));
                 // Finished workers and idle sessions are stopped all the
                 // same. A Done task waits: its cleanup could not be recorded.
-                crate::cleanup::tick(now, false);
+                if !changed {
+                    crate::cleanup::tick(now, false);
+                }
             }
         }
         let stuck = crate::cleanup::stuck(now);
@@ -173,8 +185,7 @@ pub fn run() -> anyhow::Result<()> {
             log("a cleanup has run for over 10 minutes");
         }
         was_stuck = stuck;
-        // Not in the middle of a cleanup, unless it hangs: exec ends its thread.
-        if mtime(&exe) != built && (stuck || !crate::cleanup::busy()) {
+        if changed && !halfway(now) {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
             let e = std::process::Command::new(&exe).arg("watch").exec();
@@ -184,6 +195,13 @@ pub fn run() -> anyhow::Result<()> {
         }
         std::thread::sleep(Duration::from_secs(TICK_SECS));
     }
+}
+
+/// A cleanup, or work on the Sailboxes, is running and does not hang: an exit
+/// or exec would end its thread halfway.
+fn halfway(now: u64) -> bool {
+    let cleaning = crate::cleanup::busy() && !crate::cleanup::stuck(now);
+    cleaning || crate::remote::upkeep::busy(now)
 }
 
 /// How long Claude Code gets to redraw after a declined recommendation.
@@ -673,7 +691,7 @@ fn deliver(mut s: Session, pending: Vec<Pending>) {
             let state = AtomicU8::new(commands::SEND_PENDING);
             commands::resume_and_send(&mut s, &message, &state)
         } else {
-            commands::send_to_session(&s.name, &message)
+            commands::send_or_resume(&mut s, &message)
         };
         match sent {
             Ok(()) => {}

@@ -631,9 +631,20 @@ pub fn shows_input_box(session: &str, pane: &str) -> bool {
         })
 }
 
+/// Wake the Sailbox of the session named `name`, if it has one, before keys go
+/// to its pane.
+fn wake_for_keys(name: &str) -> Result<(), String> {
+    crate::remote::wake_named(name).map_err(did_not_wake)
+}
+
+fn did_not_wake(e: String) -> String {
+    format!("not sent: the Sailbox did not wake: {e}")
+}
+
 /// Stop what a session's agent is doing: Esc, the interrupt key of both
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {
+    wake_for_keys(name)?;
     let _guard = send_lock(name);
     let ok = crate::tmux::output(["send-keys", "-t", &pane_target(name), "Escape"])
         .map_err(|e| e.to_string())?
@@ -669,8 +680,10 @@ fn enter_text(name: &str, text: &str) -> bool {
 /// Keys pressed by a person who looks at session `name`'s terminal. They
 /// never land in the middle of a message being typed. `still` is asked just
 /// before: false when the terminal shows something else by now, and then
-/// nothing is sent and the answer is false.
+/// nothing is sent and the answer is false. A Sailbox is woken first: only
+/// then the terminal is as it is now, and keys arrive.
 pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<bool, String> {
+    wake_for_keys(name)?;
     let _stay = delivery_lock(name);
     let _guard = send_lock(name);
     if !still() {
@@ -704,6 +717,7 @@ pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<boo
 /// stops the turn and sends the queue as the next one. pi and Codex get
 /// Esc, then Enter if the queued text comes back to the input box.
 pub fn interrupt_and_send_queued(name: &str, backend: Backend) -> Result<(), String> {
+    wake_for_keys(name)?;
     let _guard = send_lock(name);
     let key = |k: &str| -> Result<(), String> {
         let ok = crate::tmux::output(["send-keys", "-t", &pane_target(name), k])
@@ -907,6 +921,10 @@ const MENU_WAIT: Duration = Duration::from_secs(3);
 const SUMMARY_WAIT: Duration = Duration::from_secs(300);
 /// How long a typed message may take to show in Claude's transcript.
 const RECEIPT_WAIT: Duration = Duration::from_secs(15);
+/// The same two for a session on a Sailbox: it may be starting, and its
+/// transcript comes over the network.
+const REMOTE_BOX_WAIT: Duration = Duration::from_secs(180);
+const REMOTE_RECEIPT_WAIT: Duration = Duration::from_secs(45);
 /// No input box for this long after a command: the command opened a panel.
 const PANEL_WAIT: Duration = Duration::from_millis(1500);
 /// How long pi or Codex may take to show that it took a typed message.
@@ -1022,6 +1040,19 @@ fn resume_and_send_now(
         }
         sent => sent,
     }
+}
+
+/// `send_to_session`, for a caller that has the session. The pane of a remote
+/// one may end just then, when it ran only to fetch the last files of a box
+/// (`remote::upkeep`): the message then starts the session again.
+pub fn send_or_resume(sess: &mut Session, message: &Message) -> Result<(), SendError> {
+    let name = sess.name.clone();
+    logged(&name, || match send_to_session(&name, message) {
+        Err(SendError::NotTyped(_)) if sess.remote && !crate::session::tmux_alive(&name) => {
+            resume_and_send(sess, message, &AtomicU8::new(SEND_PENDING))
+        }
+        sent => sent,
+    })
 }
 
 /// What `wait_for_box` saw.
@@ -1464,7 +1495,18 @@ fn send_checked_now(
     if sess.is_none() {
         wait_until_ready(name);
     }
-    let mut deadline = Instant::now() + BOX_WAIT;
+    let (box_wait, receipt_wait) = if sess.is_some_and(|s| s.remote) {
+        (REMOTE_BOX_WAIT, REMOTE_RECEIPT_WAIT)
+    } else {
+        (BOX_WAIT, RECEIPT_WAIT)
+    };
+    if let Some(s) = sess.filter(|s| s.remote) {
+        crate::remote::send_images(s, text);
+        let woken = crate::remote::wake(s);
+        delivery_log::step("wake");
+        woken.map_err(|e| SendError::NotTyped(did_not_wake(e)))?;
+    }
+    let mut deadline = Instant::now() + box_wait;
     let mut accepted = false;
     let (m, ready, entered) = loop {
         let ready = wait_for_box(name, sess, state, deadline, sess.is_some() && !accepted);
@@ -1475,7 +1517,7 @@ fn send_checked_now(
             delivery_log::step("summary");
             if summary? {
                 accepted = true;
-                deadline = Instant::now() + BOX_WAIT;
+                deadline = Instant::now() + box_wait;
             }
             continue;
         }
@@ -1502,7 +1544,9 @@ fn send_checked_now(
         break (m, ready, enters > 0);
     };
     let taken = match (sess, &m, backend) {
-        (Some(s), Some(m), Backend::Claude) => wait_for_receipt(name, s, m, text, entered),
+        (Some(s), Some(m), Backend::Claude) => {
+            wait_for_receipt(name, s, m, text, entered, receipt_wait)
+        }
         // Not an agent orchestra can read: only its box can tell.
         _ if ready == Ready::Unknown => match !entered || unsent(name, text) {
             true => Err(not_taken(name)),
@@ -1624,6 +1668,7 @@ fn wait_for_receipt(
     m: &Mark,
     text: &str,
     entered: bool,
+    receipt_wait: Duration,
 ) -> Result<(), SendError> {
     let no_receipt = entered && leaves_no_row(text);
     let mut typed = TypedText::new();
@@ -1650,7 +1695,7 @@ fn wait_for_receipt(
         if received(sess, m, text) {
             return Ok(());
         }
-        if let Some(why) = typed.gave_up(RECEIPT_WAIT) {
+        if let Some(why) = typed.gave_up(receipt_wait) {
             return Err(why.error(name));
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -1727,7 +1772,7 @@ fn pane_reply(name: &str) -> Option<String> {
 }
 
 /// `PaneProcs` from a `pane_reply` line and /proc; None without a pane pid.
-fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
+pub(crate) fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
     let (pid, dead, created, session_id) = parse_pane_line(reply)?;
     let mut procs = PaneProcs {
         cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
@@ -1788,7 +1833,11 @@ pub const AGENT_START_SECS: u64 = 10;
 /// Whether the pane in `procs` runs an agent: the pane is not dead and a
 /// process below the pane's own (the wrapper) is not a wrapper helper: one
 /// of `WRAPPER_PROCS`, or orchestra running one of `WRAPPER_COMMANDS`.
+/// For a remote session the pane's own process is the link.
 pub fn runs_agent(procs: &PaneProcs) -> bool {
+    if !procs.dead && procs.pane_read && procs.argv.first().is_some_and(|a| is_link(a, None)) {
+        return true;
+    }
     !procs.dead
         && procs.argv.iter().skip(1).any(|argv| {
             argv.first()
@@ -1885,7 +1934,7 @@ pub fn clear_stale(name: &str) -> bool {
 /// `/proc/<pid>/stat`. Field layout is `pid (comm) state ppid …`, where
 /// `comm` can contain spaces or parens, so we locate the rightmost `)`
 /// and parse ppid as the second whitespace-separated field after it.
-fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
+pub(crate) fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
     let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return map;
@@ -1913,7 +1962,15 @@ fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
     map
 }
 
-/// Whether the pane described by `procs` runs `sess`'s agent. Claude
+/// Whether `argv` is `orchestra remote-link <id>`, of this session if one is
+/// given.
+fn is_link(argv: &[String], id: Option<&str>) -> bool {
+    argv.get(1).is_some_and(|a| a == "remote-link")
+        && id.is_none_or(|id| argv.get(2).is_some_and(|a| a == id))
+}
+
+/// Whether the pane described by `procs` runs `sess`'s agent. Remote
+/// sessions: their link. Claude
 /// sessions: a `claude` process (argv[0]'s file name) or a process with a
 /// `claude-open` or `claude-new` argument names the session's id (or an id it had before
 /// Claude Code moved it: `former_ids`) right after `--resume`,
@@ -1922,6 +1979,16 @@ fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
 /// such as a prompt that mentions an id, do not count. pi and Codex
 /// sessions: the pane's working directory is the session's directory.
 pub fn pane_runs(sess: &Session, procs: &PaneProcs) -> Result<(), String> {
+    if sess.remote {
+        if procs.argv.iter().any(|a| is_link(a, Some(&sess.id))) {
+            return Ok(());
+        }
+        return Err(format!(
+            "tmux session {} does not run the link to the Sailbox of '{}'",
+            sess.name,
+            sess.display_title()
+        ));
+    }
     match sess.backend {
         Backend::Claude => {
             let ids: Vec<&str> = sess
@@ -2021,8 +2088,12 @@ fn from_screen(text: &str) -> Message {
 /// agent's box is then cleared with Ctrl+U and Backspace (never Esc,
 /// which interrupts). Nothing in `texts` when nothing is queued any more.
 pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> Pulled {
-    let _guard = send_lock(name);
     let mut out = Pulled::default();
+    if let Err(e) = crate::remote::wake_named(name) {
+        out.error = Some(e);
+        return out;
+    }
+    let _guard = send_lock(name);
     if let Err(e) = pull_queued_into(name, backend, transcript, &mut out) {
         out.error = Some(e);
     }

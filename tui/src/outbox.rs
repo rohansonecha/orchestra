@@ -256,6 +256,16 @@ fn settle_notice(
     }
 }
 
+/// Keep a notice for `sess`; `tick` sends it. For callers that must not wait,
+/// or that the sending itself would need.
+pub fn hold(db: &Db, sess: &Session, text: &str) {
+    let id = uuid::Uuid::new_v4().to_string();
+    match db.outbox_add(&OutRow::new(id, &sess.id, NOTICE, text, HELD)) {
+        Ok(_) => crate::watch::ensure(),
+        Err(e) => crate::watch::log(&format!("notice to {} not kept: {e}", sess.name)),
+    }
+}
+
 /// `notify` on the real database, for callers that have none open.
 pub fn notify_stored(sess: &Session, text: &str) -> Told {
     with_db("tell a session", |db| Ok(notify(db, sess, text))).unwrap_or_else(|| {
@@ -294,6 +304,11 @@ pub fn settle_dead(db: &Db) {
 /// question, or it is a stopped project orchestrator, which this starts. Not
 /// now when tmux does not answer.
 fn can_take(db: &Db, sess: &Session) -> bool {
+    // Its pane may be there only to fetch the last files of its box, which
+    // ends; a notice would start it again.
+    if sess.remote && commands::try_delivery_lock(&sess.name).is_none() {
+        return false;
+    }
     if commands::agent_alive(&sess.name) {
         match try_pane_state(&sess.name) {
             Ok(state) => state != PaneState::Waiting,

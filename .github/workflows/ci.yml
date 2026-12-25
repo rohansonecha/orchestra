@@ -65,6 +65,9 @@ jobs:
       - name: build
         run: cargo build
         working-directory: tui
+      - name: let the tests make namespaces
+        # tests/remote.sh runs each stand-in Sailbox in its own.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: shell tests
         # With its own temp dir: a test that leaves a folder behind fails.
         run: |
