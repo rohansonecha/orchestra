@@ -262,6 +262,8 @@ fn live(
     }
     pane.reply(backend, state, before)
         .filter(|r| !thread.replies.iter().any(|said| pane::is_said(r, said)))
+        // pi's dark theme draws the user's message like its own text.
+        .filter(|r| !thread.asked.iter().any(|said| pane::is_same(r, said)))
 }
 
 /// The chat's and its task's entries in `GET state`, with the status just
@@ -304,6 +306,8 @@ struct Thread {
     activity: Option<String>,
     /// The agent's last texts, newest first.
     replies: Vec<String>,
+    /// The user's last message.
+    asked: Option<String>,
     /// The agent's text is the last thing in it.
     ends_with_reply: bool,
 }
@@ -341,6 +345,10 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
             json!({"type": "user", "text": first.trim(), "at": null}),
         ));
     }
+    let asked = drafts.iter().rev().find_map(|d| match d {
+        Draft::User(_, _, t) => Some(t.to_string()),
+        _ => None,
+    });
     let replies = drafts.iter().rev().filter_map(|d| match d {
         Draft::Reply(_, _, t) => Some(t.to_string()),
         _ => None,
@@ -350,6 +358,7 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
         items: Arc::new(items),
         activity: logs.last().and_then(|(l, _)| current_activity(&l.msgs)),
         replies: replies.take(LAST_REPLIES).collect(),
+        asked,
         ends_with_reply: matches!(drafts.last(), Some(Draft::Reply(..))),
     }
 }
@@ -720,6 +729,7 @@ mod tests {
         assert_eq!(calls[1]["output"], Value::Null);
         assert!(!t.ends_with_reply);
         assert_eq!(t.replies, ["I'll look."]);
+        assert!(t.asked.is_some());
         // The agent stopped: that call does not run any more.
         assert_eq!(
             values(&read_rows(&rows, 150, true))[2]["calls"][1]["output"],

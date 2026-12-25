@@ -156,32 +156,56 @@ impl Pane {
         self.plain[..end].iter().map(String::as_str).collect()
     }
 
-    /// pi draws its text one column in and tool output further in, and fills
-    /// the background of the user's messages. It has no scrollback: without a
-    /// step on the screen, the text began above it.
+    /// The text pi is writing. Its boxes (tools, the user's messages) have an
+    /// empty line inside at both ends and one outside, whatever the theme, and
+    /// its text has single ones: text comes after the last gap of two lines,
+    /// and there is none when that gap is the end. pi has no scrollback:
+    /// without a gap or a step on the screen, the text began above it.
     fn pi_reply(&self) -> Option<Writing> {
         let styles = styles(&self.ansi);
         let is_edge = |l: &String| l.starts_with("──");
         let bottom = self.plain.iter().rposition(is_edge)?;
         let top = self.plain[..bottom].iter().rposition(is_edge)?;
+        let is_queue = |l: &String| l.starts_with(" Steering: ") || l.starts_with(" Follow-up: ");
+        let end = self.plain[..top].iter().position(is_queue).unwrap_or(top);
+        let is_empty = |i: usize| self.plain[i].trim().is_empty();
+        let last = (0..end).rfind(|&i| !is_empty(i))? + 1;
+        // Thinking, claude-look's tools, a message with a background.
         let is_step = |i: &usize| {
-            let l = &self.plain[*i];
-            l.starts_with('●') || l.starts_with("  ⎿") || styles[*i].italic || styles[*i].filled
+            let (l, s) = (&self.plain[*i], styles[*i]);
+            l.starts_with('●') || l.starts_with("  ⎿") || (s.italic && s.coloured) || s.filled
         };
-        let after = (0..top).rfind(is_step).map(|i| i + 1);
+        let step = (0..last).rfind(is_step).map(|i| i + 1);
+        let gap = (step.unwrap_or(0) + 1..last)
+            .rfind(|&i| is_empty(i) && is_empty(i - 1))
+            .map(|i| i + 1);
+        match end - last {
+            0 | 1 => {}
+            // The end of a box.
+            2 => return None,
+            // Lines that are not used yet: all of the session is on the
+            // screen. After a gap it can still be a box: its title is bold.
+            _ if gap.is_some() => {
+                let is_title =
+                    |i: usize| !is_empty(i) && (i == 0 || is_empty(i - 1)) && styles[i].bold;
+                if (step.unwrap_or(0)..last).any(is_title) || styles[gap?].coloured {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        let after = gap.or(step);
         let is_text = |l: &String| l.starts_with(' ') && !l[1..].starts_with(' ') && l.len() > 1;
         let start = after.unwrap_or(0);
-        let from = start + self.plain[start..top].iter().position(is_text)?;
-        let mut lines: Vec<String> = self.plain[from..top]
+        let from = start + self.plain[start..last].iter().position(is_text)?;
+        let lines = self.plain[from..last]
             .iter()
             .map(|l| l.strip_prefix(' ').unwrap_or(l).trim_end().to_string())
-            .take_while(|l| !l.starts_with("Steering: ") && !l.starts_with("Follow-up: "))
             .collect();
-        while lines.last().is_some_and(|l| l.is_empty()) {
-            lines.pop();
-        }
-        let is_cut = after.is_none();
-        (!lines.is_empty()).then_some(Writing { lines, is_cut })
+        Some(Writing {
+            lines,
+            is_cut: after.is_none(),
+        })
     }
 
     /// Codex starts each step with `•`, and its input box with `›`.
@@ -248,7 +272,10 @@ const CODEX_STEPS: &[&str] = &[
 /// How a line's first letter or digit is drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Style {
+    bold: bool,
     italic: bool,
+    /// Not in the colour of plain text.
+    coloured: bool,
     /// It has a background of its own.
     filled: bool,
 }
@@ -287,12 +314,16 @@ impl Style {
         while i < codes.len() {
             match codes[i] {
                 "" | "0" => *self = Style::default(),
+                "1" => self.bold = true,
+                "22" => self.bold = false,
                 "3" => self.italic = true,
                 "23" => self.italic = false,
+                "39" => self.coloured = false,
                 "49" => self.filled = false,
                 // A colour's own numbers follow it.
                 c @ ("38" | "48") => {
                     self.filled |= c == "48";
+                    self.coloured |= c == "38";
                     i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
                 }
                 _ => {}
@@ -410,6 +441,11 @@ pub fn is_said(shown: &str, said: &str) -> bool {
         found += usize::from(said.contains(&w));
     }
     all >= 5 && found * 10 >= all * 8
+}
+
+/// Whether the screen's `shown` is the message `said`.
+pub fn is_same(shown: &str, said: &str) -> bool {
+    letters(shown) == letters(&without_links(said))
 }
 
 fn letters(s: &str) -> String {
@@ -1058,6 +1094,78 @@ RULE
         }
     }
 
+    /// Screens of a real pi with orchestra's dark theme, where nothing has a
+    /// background.
+    #[test]
+    fn pi_boxes_are_not_its_text() {
+        let live = |screen: &str, fill: usize| {
+            let p = pane(&format!(
+                "{screen}{}\u{1b}[38;2;129;162;190m── ⠼\u{1b}[39m Working ─────────────\n\u{1b}[7m \u{1b}[0m\nRULE\n ~/w\n 1.3%/100k (auto)\n",
+                "\n".repeat(fill)
+            ));
+            p.reply(Backend::Pi, p.state(), &mut None)
+        };
+        let user = "\n\n please write a plan\n\n\n";
+        let thinks = " \u{1b}[3m\u{1b}[38;5;244mThinking...\u{1b}[0m\n\n";
+        let says = " I will write the plan first.\n\n";
+        let write = "\n \u{1b}[1mwrite\u{1b}[0m \u{1b}[38;5;174mplan.md\u{1b}[39m\n\n > status: draft; waiting\u{1b}[3m_for: none\u{1b}[0m\n\n\n \u{1b}[3m# Impl plan: square(x)\u{1b}[0m\n \u{1b}[38;5;246m... (10 more lines, 20 total,\u{1b}[39m \u{1b}[38;5;244mctrl+o\u{1b}[38;5;246m to expand)\u{1b}[39m\n\n\n";
+        let bash = "\n \u{1b}[1m$ seq 1 14\n\n\u{1b}[0m \u{1b}[38;5;246m... (10 earlier lines,\u{1b}[39m \u{1b}[38;5;244mctrl+o\u{1b}[38;5;246m to expand)\u{1b}[39m\n \u{1b}[38;5;246m14\u{1b}[39m\n\n \u{1b}[38;5;246mTook 0.1s\u{1b}[39m\n\n\n";
+        let first = Some("I will write the plan first.".to_string());
+        for fill in [0, 1, 5] {
+            assert_eq!(live(&format!("{user}{thinks}"), fill), None);
+            for boxes in [write.to_string(), bash.into(), format!("{write}{bash}")] {
+                for before in [
+                    format!("{user}{thinks}{says}"),
+                    format!("{user}{says}"),
+                    // Its start is above the screen.
+                    String::new(),
+                ] {
+                    // Unused lines come only when nothing is above.
+                    if before.is_empty() && fill > 0 {
+                        continue;
+                    }
+                    let screen = format!("{before}{boxes}");
+                    assert_eq!(live(&screen, fill), None, "{fill} {screen}");
+                }
+            }
+        }
+        // The tail of a box and nothing of its title.
+        assert_eq!(live(&write[write.find("\n > ").unwrap() + 1..], 0), None);
+        assert_eq!(live(&format!("{user}{thinks}{says}"), 0), first);
+        assert_eq!(live(&format!("{user}{thinks}{says}"), 5), first);
+        assert_eq!(live(&format!("{user}{says}"), 5), first);
+        assert_eq!(live(&format!("{user}{write}{bash}{says}"), 0), first);
+        let queue = " \u{1b}[38;5;244mSteering: and more\u{1b}[39m\n ↳ Alt+Up to edit all queued messages\n\n";
+        assert_eq!(live(&format!("{user}{thinks}{says}{queue}"), 0), first);
+        assert_eq!(live(&format!("{user}{thinks}{bash}{queue}"), 0), None);
+        // Text that starts in italics is not thinking.
+        let italic = format!("{user}{thinks}{says} \u{1b}[3mReally\u{1b}[0m, now.\n\n");
+        assert_eq!(
+            live(&italic, 0).as_deref(),
+            Some("I will write the plan first.\n\nReally, now.")
+        );
+    }
+
+    /// Prints what is read from pi's screens in the directory
+    /// `ORCHESTRA_PI_FRAMES`.
+    #[test]
+    #[ignore]
+    fn real_pi_frames() {
+        let dir = std::env::var("ORCHESTRA_PI_FRAMES").unwrap();
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .collect();
+        files.sort();
+        let mut before = None;
+        for f in files {
+            let p = pane(&std::fs::read_to_string(&f).unwrap());
+            let name = f.file_stem().unwrap().to_string_lossy();
+            let live = p.reply(Backend::Pi, p.state(), &mut before);
+            println!("{name} {:?} {live:?}", p.state());
+        }
+    }
+
     #[test]
     fn pi_writes_more_than_fits() {
         // pi on a screen of `rows` lines, which has no scrollback.
@@ -1094,7 +1202,7 @@ RULE
     fn pi_writes_a_reply() {
         let live = |turn: &str| {
             let p = pane(&format!(
-                " Warning: old tmux\n\n\u{1b}[48;2;240;240;240m\n tell me about rivers\n\n\u{1b}[49m \u{1b}[3mThinking...\u{1b}[0m\n\n{turn}\n\n── ⠧ Working ─────────────\n\u{1b}[7m \u{1b}[0m\nRULE\n /w\n 1.9%/100k (auto)\n"
+                " Warning: old tmux\n\n\u{1b}[48;2;240;240;240m\n tell me about rivers\n\n\u{1b}[49m \u{1b}[3m\u{1b}[38;5;244mThinking...\u{1b}[0m\n\n{turn}\n\n── ⠧ Working ─────────────\n\u{1b}[7m \u{1b}[0m\nRULE\n /w\n 1.9%/100k (auto)\n"
             ));
             p.reply(Backend::Pi, p.state(), &mut None)
         };
