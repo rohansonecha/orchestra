@@ -6,8 +6,9 @@
 // A single-row lease in the DB keeps it to one process. Every 5 s it reads
 // every open task's documents, decides with docwatch::decide, and sends
 // (resuming a stopped session first). When the binary is rebuilt it
-// re-execs itself. Once a day it also syncs Sail's model list (sail.rs), and
-// it ends the artifacts whose task is over (artifact.rs).
+// re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
+// Every tick it ends the artifacts whose task is over (artifact.rs) and
+// checks ~/.orchestra/env (env_backup.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -115,6 +116,7 @@ pub fn run() -> anyhow::Result<()> {
     // Refused leases in a row.
     let mut refused = 0;
     let mut sweeping = false;
+    let mut env_backup = crate::env_backup::EnvBackup::default();
     loop {
         let now = session::unix_now();
         match db.take_watcher_lease(std::process::id(), now) {
@@ -136,6 +138,7 @@ pub fn run() -> anyhow::Result<()> {
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
+                env_backup.tick();
             }
             Ok(false) => {
                 refused += 1;
