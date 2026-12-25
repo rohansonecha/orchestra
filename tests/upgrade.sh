@@ -11,8 +11,8 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
 if [ -z "${BIN:-}" ]; then
-    (cd "$DIR/../tui" && cargo build --release --quiet)
-    BIN="$DIR/../tui/target/release/orchestra"
+    (cd "$DIR/../tui" && cargo build --quiet)
+    BIN="$DIR/../tui/target/debug/orchestra"
 fi
 export BIN
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }

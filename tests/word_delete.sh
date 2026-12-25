@@ -8,6 +8,6 @@ set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$DIR/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
-export BIN="${BIN:-$DIR/../tui/target/release/orchestra}"
+export BIN="${BIN:-$DIR/../tui/target/debug/orchestra}"
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 python3 "$DIR/word_delete.py" "$@"
