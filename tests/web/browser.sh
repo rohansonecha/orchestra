@@ -3,6 +3,8 @@
 # with fake agents and a fake Sail (browser.mjs has the steps).
 #   tests/web/browser.sh                    Chromium and WebKit, laptop and iPhone, all at once
 #   tests/web/browser.sh chromium laptop    one of them
+# Playwright's WebKit for Linux crashes now and then (exit status 3): such a
+# run is repeated once, and says so. A failed step never is.
 # Needs Playwright: `npm i playwright@1.49.1` in some folder, and PLAYWRIGHT=
 # that folder. SHOTS=<dir> keeps a picture of every step. BIN: the binary; the
 # page comes from tui/web/, so an edit there needs no build.
@@ -18,10 +20,14 @@ if [ $# = 0 ]; then
     ALL=("chromium laptop" "chromium phone" "webkit laptop" "webkit phone")
     failed=0; pids=()
     for one in "${ALL[@]}"; do
-        bash "$0" $one > "$LOGS/$one" 2>&1 < /dev/null & pids+=($!)
+        ( rc=0; bash "$0" $one || rc=$?
+          [ "$rc" != 3 ] || { echo "=== the browser crashed; once more"; rc=0; bash "$0" $one || rc=$?; }
+          exit "$rc" ) > "$LOGS/$one" 2>&1 < /dev/null & pids+=($!)
     done
     for i in "${!ALL[@]}"; do
-        if wait "${pids[$i]}"; then tail -1 "$LOGS/${ALL[$i]}"
+        if wait "${pids[$i]}"; then
+            grep "^=== the browser crashed" "$LOGS/${ALL[$i]}" || true
+            tail -1 "$LOGS/${ALL[$i]}"
         else failed=1; echo "=== FAILED: ${ALL[$i]}"; cat "$LOGS/${ALL[$i]}"; fi
     done
     exit "$failed"
@@ -61,4 +67,6 @@ URL="http://127.0.0.1:$PORT"
 for _ in $(seq 100); do curl -sf -o /dev/null "$URL/manifest.json" && break; sleep 0.1; done
 TOKEN="$("$BIN" web token)"
 export URL TOKEN SERVE
-node "$WEB/browser.mjs" "$@" || { echo "--- serve.log"; tail -20 "$HOME/serve.log"; exit 1; }
+rc=0; node "$WEB/browser.mjs" "$@" || rc=$?
+[ "$rc" = 0 ] || { echo "--- serve.log"; tail -20 "$HOME/serve.log"; }
+exit "$rc"

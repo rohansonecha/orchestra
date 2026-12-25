@@ -23,6 +23,8 @@ const { defaultBrowserType, ...iphone } = playwright.devices['iPhone 14'];
 const context = await browser.newContext(phone ? iphone : { viewport: { width: 1280, height: 800 } });
 const page = await context.newPage();
 page.setDefaultTimeout(15000);
+let crashed = false;
+page.on('crash', () => { crashed = true; });
 const errors = [];
 page.on('pageerror', e => errors.push(`error: ${e.message}`));
 page.on('console', m => {
@@ -321,7 +323,8 @@ try {
   console.log(`  FAIL: ${now}: ${e.stack}\n${errors.join('\n')}`);
   console.log(await page.locator('body').innerText({ timeout: 2000 }).catch(() => '(no page)'));
   await shot('FAILED');
-  process.exitCode = 1;
+  // 3: the browser itself crashed, which says nothing about the page.
+  process.exitCode = crashed || !browser.isConnected() ? 3 : 1;
 } finally {
   await browser.close();
   if (again) again.kill();

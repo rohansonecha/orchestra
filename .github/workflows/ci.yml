@@ -64,7 +64,8 @@ jobs:
         run: bash tests/e2e.sh
 
   browser:
-    runs-on: ubuntu-latest
+    # The newest one that Playwright 1.49.1 has WebKit for.
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       PLAYWRIGHT: /tmp/playwright
