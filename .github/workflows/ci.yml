@@ -40,6 +40,10 @@ jobs:
         run: for t in ../tests/pwa_*.mjs ../tests/web/*.mjs; do [ "${t##*/}" = mock.mjs ] || node "$t" || exit 1; done
       - name: artifact gate
         run: python3 ../tests/artifact_gate.py
+      - name: gh and git credentials
+        run: bash ../tests/gh_credential.sh
+      - name: install.sh and the GitHub token
+        run: bash ../tests/install_token.sh
 
   sessions:
     runs-on: ubuntu-latest

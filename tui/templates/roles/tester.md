@@ -30,7 +30,8 @@
   - project: `orchestra project delete <name>`.
   Moving your own test task to Done is the one `orchestra task move` you may run.
   List what you created and what you removed in your report.
-- Report only through the status line (line 1) of the test plan:
+- Report only through the status line (line 1) of your brief
+  (test-plan.md unless this message names another file):
   - running: `> status: in_progress; waiting_for: none; round: <n>`
   - finished: `> status: done; waiting_for: orchestrator; round: <n>`
   - cannot run the cases: `> status: blocked; waiting_for: orchestrator; round: <n>`,
@@ -50,5 +51,10 @@
   the plan for the later phases.
 - You may get a new brief later in the same conversation (a new review
   round): read the named file again in full; it has changed.
+- A part of the work with its own scope becomes a sub-task
+  (`orchestra spawn --sub`) with its own card. Name it in your brief, so the
+  orchestrator knows. Work outside the task needs Rohan's request first.
+- Never use the agent program's own subagents (Claude Code's Agent tool, or
+  the like in Codex or pi): the board cannot show them.
 - Never run `orchestra task approve` or `orchestra task worker`, nor
   `orchestra task move` except to move your own test task to Done.

@@ -49,6 +49,14 @@ echo "--- Artifact gate ---"
 python3 "$SCRIPT_DIR/artifact_gate.py"
 echo ""
 
+echo "--- gh and git credentials ---"
+bash "$SCRIPT_DIR/gh_credential.sh"
+echo ""
+
+echo "--- install.sh and the GitHub token ---"
+bash "$SCRIPT_DIR/install_token.sh"
+echo ""
+
 echo "--- Low-priority commands ---"
 bash "$SCRIPT_DIR/low_priority.sh"
 echo ""

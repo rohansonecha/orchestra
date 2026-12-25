@@ -312,6 +312,7 @@ impl Sail {
     }
 
     /// Put the box to sleep now. Traffic, a command or `resume` wakes it.
+    #[allow(dead_code)] // for remote agents (task "Remote agents on Sailboxes")
     pub fn sleep(&self, id: &str) -> Result<()> {
         self.retried("POST", &self.at(id, "/sleep"), &Body::None, None, CREATE)
             .map(|_| ())
@@ -350,6 +351,7 @@ impl Sail {
     }
 
     /// Publish `port` over HTTPS and wait at most `secs` for its address.
+    #[allow(dead_code)] // for remote agents (task "Remote agents on Sailboxes")
     pub fn expose(&self, id: &str, port: u16, secs: u64) -> Result<String> {
         let body = json!({"guest_port": port, "protocol": "http"});
         let url = self.at(id, "/listeners");
@@ -380,6 +382,7 @@ impl Sail {
 
     /// What the box has cost this month, in billionths of a dollar. An
     /// estimate that lags a few minutes.
+    #[allow(dead_code)] // for remote agents (task "Remote agents on Sailboxes")
     pub fn cost_nanos(&self, id: &str) -> Result<u64> {
         let url = format!("{}/sailboxes/spend?sailbox_id={id}&limit=0", self.boxes);
         let v = self.retried("GET", &url, &Body::None, None, QUICK)?;
