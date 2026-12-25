@@ -73,8 +73,7 @@ fn idle_for(
 pub fn pass(db: &Db, sessions: &[Session], live: &HashMap<String, bool>, procs: &[ClaudeProc]) {
     let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
     let clock = clock.get_or_insert_with(HashMap::new);
-    // A config file that cannot be read may say 0: stop nothing.
-    let Some(after) = Config::load_strict().ok().and_then(|c| c.suspend_after()) else {
+    let Some(after) = Config::suspend_after_in(&paths::config_file()) else {
         clock.clear();
         return;
     };

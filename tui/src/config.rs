@@ -106,6 +106,12 @@ impl Config {
         paths::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))
     }
 
+    /// The idle limit in the config file at `path`; None when it is off, and
+    /// when the file cannot be read, since it may say 0.
+    pub fn suspend_after_in(path: &Path) -> Option<Duration> {
+        Self::load_strict_at(path).ok()?.suspend_after()
+    }
+
     pub fn suspend_after(&self) -> Option<std::time::Duration> {
         let test = std::env::var(TEST_SUSPEND_ENV).ok();
         if let Some(s) = test_suspend_secs(test.as_deref(), crate::tmux::test_mode()) {
@@ -299,6 +305,22 @@ mod tests {
         assert_eq!(saved.model_for(Backend::Codex).as_deref(), Some("gpt-6"));
         assert_eq!(saved.pinned, ["session:x"]);
         assert_eq!(b, saved);
+    }
+
+    #[test]
+    fn an_unreadable_config_suspends_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let minutes = |m: u64| Some(Duration::from_secs(m * 60));
+        assert_eq!(Config::suspend_after_in(&path), minutes(30), "no file");
+        for (text, limit) in [
+            (r#"{"suspend_after_minutes": 0}"#, None),
+            ("{broken", None),
+            (r#"{"suspend_after_minutes": 5}"#, minutes(5)),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(Config::suspend_after_in(&path), limit, "{text}");
+        }
     }
 
     #[test]
