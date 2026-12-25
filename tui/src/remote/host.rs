@@ -220,6 +220,12 @@ pub fn apply_cli(args: &[String]) -> Result<(), String> {
 /// Whether this process runs in a box and must ask the main machine to run
 /// `orchestra <command>`.
 pub fn must_forward(command: Option<&str>) -> bool {
+    std::env::var(IN_BOX).is_ok_and(|v| v == "1") && !runs_in_box(command)
+}
+
+/// Commands of the setup, and those that an agent's wrapper and its settings
+/// run (`session.rs`).
+fn runs_in_box(command: Option<&str>) -> bool {
     let here = [
         "remote-host",
         "remote-snapshot",
@@ -230,11 +236,12 @@ pub fn must_forward(command: Option<&str>) -> bool {
         "claude-open",
         "pi-open",
         "unstarted",
+        "ask-hook",
         "version",
         "--version",
         "-V",
     ];
-    std::env::var(IN_BOX).is_ok_and(|v| v == "1") && !command.is_some_and(|c| here.contains(&c))
+    command.is_some_and(|c| here.contains(&c))
 }
 
 /// Run `orchestra <args>` on the main machine, print what it printed and
@@ -1256,6 +1263,18 @@ mod tests {
             .flatten()
             .collect();
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn only_calls_for_the_main_machine_are_forwarded() {
+        for c in ["ask-hook", "agent-env", "unstarted", "remote-status"] {
+            assert!(runs_in_box(Some(c)), "{c}");
+        }
+        for c in [None, Some("task"), Some("project"), Some("spawn")] {
+            assert!(!runs_in_box(c), "{c:?}");
+        }
+        // Here nothing is.
+        assert!(!must_forward(Some("task")));
     }
 
     #[test]
