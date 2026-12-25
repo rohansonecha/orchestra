@@ -298,6 +298,16 @@ pub(crate) struct SwitchDone {
     pub(crate) result: SwitchResult,
 }
 
+/// A finished resume, from its worker thread: it can wait for git and for a
+/// cleanup of the task.
+pub(crate) struct ResumeDone {
+    pub(crate) session: Session,
+    /// What the status said when it began.
+    pub(crate) said: String,
+    /// What was done to its missing folder, or why it does not run.
+    pub(crate) result: Result<Option<String>, String>,
+}
+
 pub(crate) enum SwitchResult {
     /// Switched, and its new agent runs.
     Switched(String),
@@ -476,6 +486,8 @@ pub(crate) struct App {
     pub(crate) pastes: Vec<String>,
     pub(crate) switch_tx: std::sync::mpsc::Sender<SwitchDone>,
     pub(crate) switch_rx: std::sync::mpsc::Receiver<SwitchDone>,
+    pub(crate) resumed_tx: std::sync::mpsc::Sender<ResumeDone>,
+    pub(crate) resumed_rx: std::sync::mpsc::Receiver<ResumeDone>,
     /// Sessions being switched → what they are switching to.
     pub(crate) switching: HashMap<String, String>,
     // --- Kanban state (backed by SQLite ~/.orchestra/orchestra.db) ---
@@ -642,6 +654,7 @@ impl App {
         config: Config,
     ) -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
+        let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
@@ -712,6 +725,8 @@ impl App {
             pastes: Vec::new(),
             switch_tx,
             switch_rx,
+            resumed_tx,
+            resumed_rx,
             switching: HashMap::new(),
             db,
             tasks,
@@ -1225,6 +1240,8 @@ impl App {
                     existing.stopped = disk.stopped;
                     existing.state = disk.state;
                 }
+                existing.left_branch = disk.left_branch;
+                existing.folder_note = disk.folder_note;
             } else {
                 self.sessions.push(disk);
             }
@@ -2146,8 +2163,12 @@ impl App {
         if !self.show_hidden && self.phases.get(&moved.to).is_some_and(|p| p.hidden) {
             self.status_message.push_str(" (hidden; ctrl+o shows it)");
         }
-        if let Some(n) = moved.note {
-            self.status_message.push_str(&format!(" — {n}"));
+        if let Some(o) = moved.wake {
+            if let Some(i) = self.sessions.iter().position(|s| s.id == o.id) {
+                if let Some(said) = self.wake_session(i) {
+                    self.status_message.push_str(&format!(" — {said}"));
+                }
+            }
         }
     }
 
@@ -3869,6 +3890,7 @@ impl App {
         crate::health::timed("poll_sent", || self.poll_sent());
         crate::health::timed("poll_pulled", || self.poll_pulled());
         crate::health::timed("finish_switches", || self.finish_switches());
+        crate::health::timed("finish_resumes", || self.finish_resumes());
         crate::health::timed("finish_starts", || self.finish_starts());
         crate::health::timed("finish_classifications", || self.finish_classifications());
         crate::health::timed("finish_previews", || self.finish_previews());
@@ -4866,24 +4888,68 @@ impl App {
     /// Bring a stopped session back: start its agent again on its own
     /// transcript (pi --continue, claude --resume, codex resume), in its
     /// directory, under the same name. Not while `orchestra task worker
-    /// promote` moves it: it would start in its old folder.
+    /// promote` moves it: it would start in its old folder. It runs on a
+    /// thread (`finish_resumes` takes the result).
     pub(crate) fn resume_session(&mut self, idx: usize) -> String {
         let sess = &mut self.sessions[idx];
-        let Some(_delivery) = commands::try_delivery_lock(&sess.name) else {
+        let Some(delivery) = commands::try_delivery_lock(&sess.name) else {
             return format!(
                 "{} is being moved; try again in a moment",
                 sess.display_title()
             );
         };
-        match self.change_session(idx, session::resume) {
-            Ok(()) => {
-                let msg = format!("Resuming {}", self.sessions[idx].display_title());
-                self.activity_scanned = None;
-                self.reloaded_here = Some(Instant::now());
-                msg
-            }
-            Err(e) => e,
+        sess.state = SessionState::Initializing;
+        sess.stopped = None;
+        self.resume_on_thread(idx, move || delivery)
+    }
+
+    /// Start the agent of a session whose task left Done (`task::Moved::wake`).
+    /// Unlike `resume_session` it waits, on the thread, for a cleanup that is
+    /// ending the session. None when the agent runs now: the cleanup may stop
+    /// it yet, and then it is started.
+    fn wake_session(&mut self, idx: usize) -> Option<String> {
+        let sess = &mut self.sessions[idx];
+        let name = sess.name.clone();
+        let runs = commands::agent_alive(&name);
+        if !runs {
+            sess.state = SessionState::Initializing;
+            sess.stopped = None;
         }
+        let said = self.resume_on_thread(idx, move || commands::delivery_lock(&name));
+        (!runs).then_some(said)
+    }
+
+    /// `session::resume` on a thread, under the delivery lock that `lock`
+    /// takes there. Returns what to say meanwhile.
+    fn resume_on_thread<L>(
+        &mut self,
+        idx: usize,
+        lock: impl FnOnce() -> L + Send + 'static,
+    ) -> String {
+        let sess = &self.sessions[idx];
+        let title = sess.display_title();
+        let missing = !std::path::Path::new(&sess.worktree_path).is_dir();
+        let said = if missing {
+            format!("Making the folder of {title} again…")
+        } else {
+            format!("Resuming {title}")
+        };
+        let mut session = sess.clone_for_read();
+        let tx = self.resumed_tx.clone();
+        let shown = said.clone();
+        std::thread::spawn(move || {
+            let delivery = lock();
+            let result = session::resume(&mut session);
+            drop(delivery);
+            // The note of an earlier start is no news.
+            let note = session.folder_note.clone().filter(|_| missing);
+            let _ = tx.send(ResumeDone {
+                session,
+                said: shown,
+                result: result.map(|_| note),
+            });
+        });
+        said
     }
 
     /// Starts the switch on a worker thread. The session keeps running on
@@ -4931,8 +4997,8 @@ impl App {
         )
     }
 
-    /// Put `switched` in the place of its session, under the name and title
-    /// the session has now: it may have been renamed during the switch.
+    /// Put `switched` (or resumed) in the place of its session, under the name
+    /// and title the session has now: it may have been renamed meanwhile.
     /// `saved` is the session on disk, which knows a rename made outside
     /// this window first.
     fn take_switched(&mut self, mut switched: Session, saved: Option<Session>) -> Option<usize> {
@@ -4966,6 +5032,38 @@ impl App {
                         "'{}' was deleted during its switch",
                         session.display_title()
                     );
+                }
+            }
+        }
+    }
+
+    /// Apply the finished resumes of `resume_session`'s threads (called every
+    /// frame).
+    pub(crate) fn finish_resumes(&mut self) {
+        while let Ok(done) = self.resumed_rx.try_recv() {
+            self.activity_scanned = None;
+            self.reloaded_here = Some(Instant::now());
+            let sid = done.session.id.clone();
+            match done.result {
+                Ok(note) => {
+                    let saved = spawn::find_session(&sid);
+                    let Some(idx) = self.take_switched(done.session, saved) else {
+                        continue;
+                    };
+                    self.transcript_paths.remove(&sid);
+                    let title = self.sessions[idx].display_title();
+                    if let Some(note) = note {
+                        self.status_message = format!("Resuming {title}. {note}");
+                    } else if self.status_message == done.said {
+                        self.status_message = format!("Resuming {title}");
+                    }
+                }
+                Err(e) => {
+                    self.status_message = e;
+                    if let Some(s) = self.sessions.iter_mut().find(|s| s.id == sid) {
+                        s.state = SessionState::Completed;
+                        s.stopped = spawn::find_session(&s.id).and_then(|s| s.stopped);
+                    }
                 }
             }
         }
@@ -7346,6 +7444,43 @@ pub(crate) mod tests {
             "{}",
             app.status_message
         );
+    }
+
+    #[test]
+    fn a_resume_that_makes_the_folder_reports_when_it_is_done() {
+        let (mut app, _) = board_app();
+        app.sessions[0].state = SessionState::Initializing;
+        app.sessions[0].title = Some("a".into());
+        let mut resumed = app.sessions[0].clone_for_read();
+        resumed.external_id = Some("thread".into());
+        let mut finish = |status: &str, result| {
+            app.status_message = status.into();
+            let sid = resumed.id.clone();
+            app.transcript_paths.insert(sid.clone(), "/old".into());
+            let done = ResumeDone {
+                session: resumed.clone_for_read(),
+                said: "Making it".into(),
+                result,
+            };
+            app.resumed_tx.send(done).unwrap();
+            app.finish_resumes();
+            let kept_path = app.transcript_paths.contains_key(&sid);
+            let s = &app.sessions[0];
+            let id = s.external_id.clone();
+            (app.status_message.clone(), s.state, id, kept_path)
+        };
+        let started = |said: &str| {
+            let id = Some("thread".to_string());
+            (said.to_string(), SessionState::Initializing, id, false)
+        };
+        assert_eq!(finish("Making it", Ok(None)), started("Resuming a"));
+        assert_eq!(finish("Sent", Ok(None)), started("Sent"));
+        let note = Ok(Some("Its folder was made again.".into()));
+        let said = "Resuming a. Its folder was made again.";
+        assert_eq!(finish("Sent", note), started(said));
+        let (said, state, ..) = finish("Making it", Err("a can't resume".into()));
+        assert_eq!(said, "a can't resume");
+        assert_eq!(state, SessionState::Completed);
     }
 
     #[test]

@@ -346,6 +346,7 @@ fn in_state(all: &Value, sess: &Session, status: &str) -> (Value, Value) {
             "switching": null,
             "last_activity": sess.last_activity,
             "cwd": sess.worktree_path,
+            "folder_note": sess.folder_note,
             "remote": null,
         })
     });

@@ -2,15 +2,18 @@
 # tests/done_cleanup.sh — without a board open, `orchestra watch` stops the
 # finished workers of an open task and cleans up a Done task: its agents,
 # worktree and merged branch go, uncommitted work stays on its branch. A
-# worker at work is waited for first.
+# worker at work is waited for first. A message to the chat of a cleaned-up
+# task makes its worktree again and goes on with the conversation.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
-# on a private tmux socket and a temp HOME. Takes about three minutes.
+# on a private tmux socket and a temp HOME. Takes about five minutes.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
 BIN="$(realpath "$BIN")"
 source "$TESTS/lib/tmux-isolation.sh"
-trap orch_test_cleanup EXIT
+SERVE=""
+cleanup() { [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true; orch_test_cleanup; }
+trap cleanup EXIT
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 # tmux replaces box characters with `_` outside a UTF-8 locale.
 export LC_ALL=C.UTF-8
@@ -88,6 +91,15 @@ new_task() { # new_task <title>: sets ORCH, TASK, WT and BRANCH
     BRANCH="$(field "$ORCH" branch)"
     transcript "$ORCH"
 }
+# api <path of a chat> [<curl arguments...>]
+api() { local path="$1"; shift; curl -s -m 20 -H "Authorization: Bearer $TOKEN" "$@" "http://127.0.0.1:$PORT/api/v2/chats/$path"; }
+said() { # said <session> <text>: its transcript has the text
+    grep -qF "$2" "$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$(field "$1" worktree_path)")/$(field "$1" id).jsonl"
+}
+resumed() { pgrep -f -- "fake-claude.py.* --resume $1" >/dev/null; }
+folder_note() { api "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["chat"]["folder_note"])'; }
+noted() { folder_note "$1" | grep -qF "$2"; }
+main_checkout() { git -C "$REPO" symbolic-ref HEAD; git -C "$REPO" status --porcelain; }
 backdate() { sql "update phase_transitions set created_at = created_at - 200 where task_id = '$1'"; }
 
 echo "--- a finished worker of an open task ---"
@@ -119,6 +131,31 @@ check "done: the worktree is gone" "$(yes_if until_true 40 gone "$WT")" yes
 check "done: the orchestrator is stopped" "$(yes_if stopped "$ORCH")" yes
 check "done: uncommitted work is on the kept branch" "$(git -C "$REPO" show "$BRANCH:left.txt" 2>&1)" left
 ONE="$TASK"
+
+echo "--- a message to the chat of that Done task ---"
+PORT="${PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
+"$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
+SERVE=$!
+until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
+TOKEN="$("$BIN" web token)"
+until_true 10 cleaned "$ONE" || true # its row is written after the worktree is gone
+echo chat > "$HOME/fake-mode"
+ID="$(field "$ORCH" id)"
+api "$ID/messages" -d '{"text":"are you there"}' >/dev/null
+check "again: the worktree is back" "$(yes_if until_true 30 test -e "$WT/left.txt")" yes
+check "again: it is on its branch" "$(git -C "$WT" symbolic-ref --short HEAD)" "$BRANCH"
+check "again: the message is answered" "$(yes_if until_true 40 said "$ORCH" "You said: are you there")" yes
+check "again: in the old conversation" "$(yes_if said "$ORCH" "old talk of $ORCH")" yes
+check "again: the agent resumed it" "$(yes_if resumed "$ID")" yes
+check "again: the chat says where the folder is from" "$(yes_if until_true 10 noted "$ID" "made again from its branch $BRANCH")" yes
+sql "update cleanups set checked_at = checked_at - 3700 where task_id = '$ONE'"
+sleep 35 # two passes
+check "again: the session runs on" "$(yes_if runs "$ORCH")" yes
+check "again: the worktree stays" "$(yes_if test -d "$WT")" yes
+api "$ID/stop" -X POST >/dev/null
+check "again: once stopped, the worktree is gone" "$(yes_if until_true 40 gone "$WT")" yes
+check "again: the branch still has the work" "$(git -C "$REPO" show "$BRANCH:left.txt" 2>&1)" left
+echo box > "$HOME/fake-mode"
 
 echo "--- Done, while a worker works ---"
 new_task busy
@@ -164,6 +201,18 @@ check "merged: the branch is deleted" "$(yes_if until_true 10 no_branch "$BRANCH
 until_true 10 cleaned "$TASK" || true
 check "database: one row per task, nothing kept" \
     "$(sql "select task_id || ':' || kept from cleanups" | sort)" "$(printf '%s:\n' "$ONE" "$BUSY" "$TASK" | sort)"
+
+echo "--- a message to the chat of a merged task ---"
+echo chat > "$HOME/fake-mode"
+ID="$(field "$ORCH" id)"
+BEFORE="$(main_checkout)"
+api "$ID/messages" -d '{"text":"one more thing"}' >/dev/null
+check "merged: the worktree is back" "$(yes_if until_true 30 test -e "$WT/a.txt")" yes
+check "merged: it is on a new branch" "$(git -C "$WT" symbolic-ref --short HEAD)" "$BRANCH"
+check "merged: the message is answered" "$(yes_if until_true 40 said "$ORCH" "You said: one more thing")" yes
+check "merged: the chat says where the folder is from" "$(yes_if until_true 10 noted "$ID" "made again from origin/main")" yes
+check "merged: the main checkout is untouched" "$(main_checkout)" "$BEFORE"
+check "database: the task is cleaned again later" "$(sql "select kept from cleanups where task_id = '$TASK'")" "$WT: made again for a chat"
 if [ "$FAIL" -ne 0 ]; then
     for log in watch cleanup; do
         echo "$log.log:"; tail -20 "$HOME/.orchestra/logs/$log.log" 2>/dev/null || true

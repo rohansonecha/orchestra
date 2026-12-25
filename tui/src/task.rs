@@ -169,8 +169,10 @@ pub struct Moved {
     pub parent_notice: Option<(Session, String)>,
     /// tmux names of agents stopped because their work is done (cleanup.rs).
     pub stopped: Vec<String>,
-    /// Something Rohan should know about the move (reopening a cleaned-up task).
-    pub note: Option<String>,
+    /// The orchestrator of a task that left the last phase, when its agent
+    /// does not run or a cleanup may stop it: start it (`wake`, or the board's
+    /// own way) before the notices are sent.
+    pub wake: Option<Session>,
 }
 
 /// Who may move a task's card and approve its gates: whoever drives it, and
@@ -261,6 +263,18 @@ pub fn move_task_said(
     caller: &Caller,
     said: Option<&str>,
 ) -> Result<Moved, String> {
+    move_task_with(db, task_id, to, caller, said, commands::agent_alive)
+}
+
+/// `move_task_said`; `alive` as `commands::agent_alive` (tests).
+fn move_task_with(
+    db: &mut Db,
+    task_id: &str,
+    to: &str,
+    caller: &Caller,
+    said: Option<&str>,
+    alive: impl Fn(&str) -> bool,
+) -> Result<Moved, String> {
     let said = said.map(str::trim).filter(|s| !s.is_empty());
     let task = db
         .task(task_id)
@@ -308,7 +322,7 @@ pub fn move_task_said(
             }
         }
     }
-    let mut orch = db
+    let orch = db
         .orchestrator_of(task_id)
         .and_then(|id| spawn::find_session(&id));
     let label = orch.as_ref().map(|s| {
@@ -363,23 +377,18 @@ pub fn move_task_said(
         _ => {}
     }
     let stopped = crate::cleanup::after_move(db, task_id, &to.key);
-    let mut note = None;
+    let mut wake = None;
     if phases.is_last(&task.phase) {
-        // Reopened: clean it again when it next reaches Done, and wake the
-        // orchestrator the cleanup stopped so the notice reaches it.
+        // Reopened: clean it again when it next reaches Done.
         let _ = db.clear_cleanup(task_id);
-        // None: the cleanup is at work on it.
-        let free = |o: &Session| commands::try_delivery_lock(&o.name);
-        let lock = orch.as_ref().filter(|o| o.remote).map(free);
-        if matches!(lock, Some(None)) {
-            note = Some("the orchestrator is stopped and its worktree is being removed; start a new session to continue".to_string());
-        } else if let Some(o) = orch.as_mut().filter(|o| !commands::agent_alive(&o.name)) {
-            if !Path::new(&o.worktree_path).is_dir() {
-                note = Some("the orchestrator is stopped and its worktree was removed; start a new session to continue".to_string());
-            } else if let Err(e) = session::resume(o) {
-                note = Some(format!("the orchestrator is stopped ({e})"));
-            }
-        }
+        // A cleanup at work may be about to stop an agent that still runs, or
+        // have started its pane only to fetch files. One that starts from now
+        // on finds the task moved.
+        let cleaning = matches!(crate::folder::lock_task(task_id), Ok(None));
+        wake = orch
+            .as_ref()
+            .filter(|o| cleaning || !alive(&o.name))
+            .map(Session::clone_for_read);
     }
     let from_label = phases.label(&task.phase).to_string();
     let notice = move_notice(
@@ -389,7 +398,7 @@ pub fn move_task_said(
         said,
         // A finished task's stopped orchestrator has nothing left to do.
         orch.as_ref()
-            .filter(|o| !phases.is_last(&to.key) || commands::agent_alive(&o.name)),
+            .filter(|o| !phases.is_last(&to.key) || alive(&o.name)),
     );
     let lead_notice = if phases.is_last(&to.key) && lead_hears_done(caller, &task.project) {
         crate::lead::session(db, &task.project).map(|l| (l, crate::lead::done_text(&title)))
@@ -414,8 +423,18 @@ pub fn move_task_said(
         lead_notice,
         parent_notice,
         stopped,
-        note,
+        wake,
     })
+}
+
+/// Start the orchestrator in `Moved::wake`, so that the notice reaches it.
+/// Returns what Rohan should know when that fails; one that still runs is left
+/// alone. Waits for a cleanup of its task and for git: not on the UI thread.
+pub fn wake(orch: &mut Session) -> Option<String> {
+    // Also waits for the end of its Sailbox.
+    let _delivery = commands::delivery_lock(&orch.name);
+    let e = session::resume(orch).err()?;
+    Some(format!("the orchestrator is stopped ({e})"))
 }
 
 /// What a parent's orchestrator is told when a sub-task is done.
@@ -815,8 +834,8 @@ fn worker_dir(orch: &Session, no_repo: bool) -> Result<String, String> {
     let dir = Path::new(&orch.worktree_path);
     if !dir.is_dir() {
         return Err(format!(
-            "the orchestrator's directory {} is gone; start the task again with \
-             orchestra spawn --repo <dir>",
+            "the orchestrator's directory {} is gone; send the orchestrator a message, \
+             which makes it again, then start the worker",
             orch.worktree_path
         ));
     }
@@ -1832,7 +1851,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             println!("{}", goal_text(&orch).trim());
         }
         Cmd::Move { to, said } => {
-            let m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
+            let mut m = move_task_said(&mut db, &task.id, &to, &who, said.as_deref())?;
             println!(
                 "Moved \"{}\" from {} to {}.",
                 m.title, m.from_label, m.to_label
@@ -1840,7 +1859,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             if !m.stopped.is_empty() {
                 println!("Stopped finished agents: {}.", m.stopped.join(", "));
             }
-            if let Some(n) = &m.note {
+            if let Some(n) = m.wake.as_mut().and_then(wake) {
                 println!("Note: {n}.");
             }
             if let Some(n) = &m.notice {
@@ -1924,7 +1943,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                     worker_dir(&orch, no_repo)?;
                 }
             }
-            if let Some(m) = follow_worker(&mut db, &task.id, &task.phase, role, &who)? {
+            if let Some(mut m) = follow_worker(&mut db, &task.id, &task.phase, role, &who)? {
+                if let Some(n) = m.wake.as_mut().and_then(wake) {
+                    println!("Note: {n}.");
+                }
                 println!(
                     "Moved the task from {} to {}: the {} has the work now.",
                     m.from_label,
@@ -2122,6 +2144,35 @@ mod tests {
         .unwrap()
         .is_none());
         assert_eq!(phase(&db), "implementation");
+    }
+
+    #[test]
+    fn a_running_orchestrator_is_woken_only_during_a_cleanup() {
+        let mut db = Db::open_in_memory().unwrap();
+        let orch = Session::new(
+            "reopened-orch".into(),
+            String::new(),
+            "/nowhere".into(),
+            session::Backend::Claude,
+        );
+        session::save_session(&orch);
+        let id = db
+            .create_task(&orch.id, "default", IngestKind::Feature, "done", None)
+            .unwrap()
+            .id;
+        let mut wakes = |alive: bool| {
+            db.move_phase(&id, "review", "done", None).unwrap();
+            let rohan = Caller::Human("shell");
+            let moved = move_task_with(&mut db, &id, "review", &rohan, None, |_| alive).unwrap();
+            moved.wake.map(|s| s.id)
+        };
+        assert_eq!(wakes(true), None);
+        assert_eq!(wakes(false).as_ref(), Some(&orch.id));
+        let cleanup = crate::folder::lock_task(&id).unwrap();
+        assert!(cleanup.is_some(), "a move gives the lock back");
+        assert_eq!(wakes(true).as_ref(), Some(&orch.id));
+        drop(cleanup);
+        let _ = std::fs::remove_dir_all(crate::paths::sessions_dir().join(&orch.name));
     }
 
     #[test]

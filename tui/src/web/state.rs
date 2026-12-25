@@ -486,6 +486,7 @@ impl Facts {
             "switch_error": switch.and_then(|w| w.error.as_ref()),
             "last_activity": seen.map_or(s.created_at, |s| s.last_activity),
             "cwd": s.worktree_path,
+            "folder_note": s.folder_note,
             "remote": remote(s, &self.board),
         })
     }

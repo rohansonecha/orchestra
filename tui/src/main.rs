@@ -42,6 +42,7 @@ mod delivery_log;
 mod docs;
 mod docwatch;
 mod env_backup;
+mod folder;
 mod health;
 mod history;
 mod idle;

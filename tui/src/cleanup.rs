@@ -339,7 +339,15 @@ impl TidyTask {
 
     /// Whom its cleanup waits for and why, for the log; empty: nobody.
     fn held(&self) -> String {
-        let held = |m: &DoneMember| m.holds().map(|why| format!("{} ({why})", m.name));
+        // It was cleaned before, so an agent that runs was started since; the
+        // idle stop ends it. Nothing ends a box without a pane but the cleanup.
+        let again = self.cleanup.as_ref().map(|_| "taken up again");
+        let held = |m: &DoneMember| {
+            again
+                .filter(|_| !m.box_only)
+                .or_else(|| m.holds())
+                .map(|why| format!("{} ({why})", m.name))
+        };
         self.running
             .iter()
             .filter_map(held)
@@ -564,10 +572,38 @@ fn tidy(clean: bool) -> Result<(), String> {
     }
     // Before the cleanup, which can take a minute.
     crate::idle::pass(&db, &sessions, &live, &procs);
-    if let Some(id) = plan.clean.filter(|id| clean && may_clean(&db, id, now)) {
-        cleanup_done(&db, &id);
+    if let Some(id) = plan.clean.filter(|_| clean) {
+        // Held until its row is written: no agent starts meanwhile. When it is
+        // taken, one starts now; the next pass tries again.
+        let folder = crate::folder::lock_task(&id)?;
+        if folder.is_some() && may_clean(&db, &id, now) {
+            cleanup_done(&db, &id);
+            drop(folder);
+            wake_if_moved(&db, &id);
+        }
     }
     Ok(())
+}
+
+/// Start the orchestrator of a task that left Done during its cleanup, which
+/// may have stopped it. Who moved the task starts it too, but that board or
+/// command may be gone by now. The caller does not hold `folder::lock_task`.
+fn wake_if_moved(db: &Db, task_id: &str) {
+    let moved = db
+        .task(task_id)
+        .is_some_and(|t| db.try_phases().is_ok_and(|p| !p.is_last(&t.phase)));
+    if !moved {
+        return;
+    }
+    let orch = db
+        .orchestrator_of(task_id)
+        .and_then(|id| spawn::find_session(&id));
+    let Some(mut orch) = orch.filter(|o| !crate::commands::agent_alive(&o.name)) else {
+        return;
+    };
+    if let Some(e) = crate::task::wake(&mut orch) {
+        log(&format!("task {}: {e}", short(task_id)));
+    }
 }
 
 /// Read again just before a cleanup, which stops every session of the task
@@ -606,12 +642,14 @@ fn may_clean_with(
     ) else {
         return false;
     };
+    // Cleaned before: what runs now was started since (`TidyTask::held`).
+    let again = db.cleanup_row(task_id).is_some();
     phases.is_last(&task.phase)
         && members
             .iter()
             .filter_map(|m| Some((m, find(&m.session_id)?)))
             .filter(|(_, s)| live.contains_key(&s.name))
-            .all(|(m, s)| DoneMember::new(m, &s, look(&s)).busy().is_none())
+            .all(|(m, s)| !again && DoneMember::new(m, &s, look(&s)).busy().is_none())
 }
 
 /// What `plan_tidy` decides on: the open tasks with their running workers,
@@ -746,9 +784,9 @@ struct DoneBox {
 
 fn box_may_end(b: &DoneBox, now: u64) -> bool {
     let since = |at: u64| now.saturating_sub(at);
-    // Until then `cleanup_done` ends it, and again when it kept something.
-    let cleaned = b.cleanup.as_ref().is_some_and(|c| c.kept.is_empty());
-    cleaned
+    // Until then `cleanup_done` ends it. Afterwards that waits for the running
+    // agent, which nothing stops for being idle, so also when it kept something.
+    b.cleanup.is_some()
         && b.asleep_since.is_some_and(|a| since(a) >= TAKEN_UP_SECS)
         && !b.message
         && b.stop.is_none_or(session_may_stop)
@@ -756,8 +794,9 @@ fn box_may_end(b: &DoneBox, now: u64) -> bool {
 }
 
 /// End the Sailboxes of chats that were taken up again after the cleanup of
-/// their Done task, which is not repeated, their work saved first. All other
-/// boxes of Done tasks are `cleanup_done`'s. `failed`: external id of a box to
+/// their Done task, their work saved first. Nothing of the task runs then, and
+/// the next cleanup removes the worktree. All other boxes of Done tasks are
+/// `cleanup_done`'s. `failed`: external id of a box to
 /// when ending it failed.
 pub fn end_done_boxes(db: &Db, failed: &mut HashMap<String, u64>, now: u64) -> Result<(), String> {
     let phases = db.phases();
@@ -815,13 +854,16 @@ pub struct Report {
 /// Clean up a Done task: stop every agent (orchestrator included), fetch the
 /// base, and remove every owned worktree. Cargo target dirs are deleted, then
 /// uncommitted work is committed to the worktree's branch (a detached HEAD is
-/// first switched onto a new `<branch>-saved`). Only the task's own branches
-/// (the recorded one and `<branch>-saved`) are deleted, and only when merged;
+/// first switched onto a new `<branch>-saved`, unless `<branch>` has all of it).
+/// Only the task's own branches (the recorded one and `<branch>-saved…`) are
+/// deleted, and only when merged;
 /// unmerged ones are kept (`branches_kept`), and any other branch checked out
 /// in the worktree is left alone. A
 /// worktree is kept only when saving or removing it fails; those are recorded
 /// and retried later (see `needs_cleaning`).
 /// Session state files, transcripts, documents and DB rows are never touched.
+/// A task that is moved out of Done meanwhile keeps what is not removed yet,
+/// and gets no row. The caller holds `folder::lock_task`.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
     cleanup_with(db, task_id, spawn::find_session, |s| {
         crate::remote::upkeep::end(db, s)
@@ -840,6 +882,10 @@ fn cleanup_with<L>(
     let mut r = Report::default();
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
+    let still_done = || {
+        db.task(task_id)
+            .is_some_and(|t| db.try_phases().is_ok_and(|p| p.is_last(&t.phase)))
+    };
     // Several sessions can share a worktree: all of them stop, and all work on
     // Sailboxes comes back, before one is removed.
     let mut stopped: Vec<Session> = Vec::new();
@@ -848,6 +894,11 @@ fn cleanup_with<L>(
     // goes, in a new box that nothing ends.
     let mut quiet: Vec<L> = Vec::new();
     for m in db.members_of(task_id) {
+        if !still_done() {
+            // Those not looked at yet may work in the same worktrees.
+            stopped.clear();
+            break;
+        }
         let Some(mut sess) = find(&m.session_id) else {
             continue;
         };
@@ -889,7 +940,7 @@ fn cleanup_with<L>(
     }
     // Work from any box may be in a worktree the task shares.
     let received = stopped.iter().any(|s| s.remote);
-    for sess in stopped {
+    for mut sess in stopped {
         if in_use.contains(&sess.worktree_path) {
             continue;
         }
@@ -915,27 +966,33 @@ fn cleanup_with<L>(
             let _ = worktree::fetch_base(&repo_root, &base, std::time::Duration::from_secs(20));
             fetched.push((repo_root.clone(), base.clone()));
         }
+        // The fetch can take long.
+        if !still_done() {
+            break;
+        }
         let short_id = short(task_id);
+        // Build output is never worth saving: drop it before the WIP commit
+        // so `git add -A` cannot pick up an unignored target dir.
+        worktree::remove_cargo_targets(&wt);
         let work = match worktree::current_branch(&wt) {
             Some(head) => head,
+            // On no branch, with nothing that its branch does not have.
+            None if worktree::is_clean(&wt) && worktree::head_is_on(&wt, &branch) => branch.clone(),
             None => {
-                let saved = format!("{branch}-saved");
-                match worktree::save_detached(&wt, &saved, received) {
-                    Ok(()) => saved,
+                let saved = worktree::free_branch(&repo_root, &branch)
+                    .and_then(|b| worktree::save_detached(&wt, &b, received).map(|()| b));
+                match saved {
+                    Ok(b) => b,
                     Err(e) => {
                         r.kept.push(format!(
                             "{} ({branch}): detached HEAD, could not save: {e}",
                             wt.display()
                         ));
-                        worktree::remove_cargo_targets(&wt);
                         continue;
                     }
                 }
             }
         };
-        // Build output is never worth saving: drop it before the WIP commit
-        // so `git add -A` cannot pick up an unignored target dir.
-        worktree::remove_cargo_targets(&wt);
         if !worktree::is_clean(&wt) {
             if let Err(e) = worktree::commit_wip(&wt, short_id, received) {
                 r.kept.push(format!(
@@ -951,8 +1008,11 @@ fn cleanup_with<L>(
         }
         // Only branches the task created may be deleted; any other branch
         // checked out here (e.g. Rohan's own, or local main) is left alone.
-        let owned = work == branch || work == format!("{branch}-saved");
+        let owned = work == branch || work.starts_with(&format!("{branch}-saved"));
         let merged = worktree::is_merged(&repo_root, &work, &base);
+        if !still_done() {
+            break;
+        }
         let removed = if !owned {
             worktree::remove_worktree_keep_branch(&repo_root, &wt).map(|()| {
                 log(&format!(
@@ -983,12 +1043,14 @@ fn cleanup_with<L>(
             })
         };
         match removed {
-            // The session switched branches: drop the recorded one too
-            // when it holds nothing unmerged.
-            Ok(()) if work != branch && worktree::is_merged(&repo_root, &branch, &base) => {
-                let _ = worktree::delete_branch(&repo_root, &branch);
+            Ok(()) => {
+                session::update(&mut sess, |s| s.left_branch = Some(work.clone()));
+                // The session switched branches: drop the recorded one too
+                // when it holds nothing unmerged.
+                if work != branch && worktree::is_merged(&repo_root, &branch, &base) {
+                    let _ = worktree::delete_branch(&repo_root, &branch);
+                }
             }
-            Ok(()) => {}
             Err(e) => {
                 r.kept.push(format!("{} ({work}): {e}", wt.display()));
                 worktree::remove_cargo_targets(&wt);
@@ -1004,8 +1066,24 @@ fn cleanup_with<L>(
             log(&format!("kept {item}"));
         }
     }
-    if let Err(e) = db.record_cleanup(task_id, &kept) {
-        log(&format!("task {s}: the cleanup could not be recorded: {e}"));
+    // Moved out of Done meanwhile: with a row, its next Done would not be
+    // cleaned up.
+    let mut done = still_done();
+    if done {
+        if let Err(e) = db.record_cleanup(task_id, &kept) {
+            log(&format!("task {s}: the cleanup could not be recorded: {e}"));
+        }
+        // The move may have come between the check and the row.
+        done = still_done();
+        if !done {
+            let _ = db.clear_cleanup(task_id);
+        }
+    }
+    if !done {
+        log(&format!("task {s} left Done during its cleanup"));
+        if r.removed.is_empty() {
+            return r;
+        }
     }
     log(&format!(
         "task {s} cleaned: {} stopped, {} removed, {} kept, {} branches kept",
@@ -1182,8 +1260,8 @@ mod tests {
         let cases: [(&str, bool, Change); 9] = [
             ("its agent is stopped", true, |b| b.stop = None),
             ("not cleaned up yet", false, |b| b.cleanup = None),
-            ("cleaned up again later", false, |b| {
-                b.cleanup.as_mut().unwrap().kept = "wt".into()
+            ("its worktree was made again", true, |b| {
+                b.cleanup.as_mut().unwrap().kept = "wt: made again for a chat".into()
             }),
             ("awake", false, |b| b.asleep_since = None),
             ("asleep for less", false, |b| {
@@ -1209,8 +1287,18 @@ mod tests {
 
     #[test]
     fn a_done_task_waits_for_a_box_at_work_without_a_pane() {
-        for role in [Role::Orchestrator, Role::Implementer] {
+        // After a cleanup that kept something it is the same.
+        let kept = CleanupRow {
+            checked_at: NOW - 2 * RETRY_KEPT_SECS,
+            kept: "/wt (b): its Sailbox did not end".into(),
+        };
+        for (role, cleanup) in [
+            (Role::Orchestrator, None),
+            (Role::Implementer, None),
+            (Role::Orchestrator, Some(kept)),
+        ] {
             let t = || TidyTask {
+                cleanup: cleanup.clone(),
                 running: vec![DoneMember {
                     box_only: true,
                     ..running("b", role, idle())
@@ -1618,6 +1706,28 @@ mod tests {
     }
 
     #[test]
+    fn a_task_taken_up_again_is_cleaned_once_nothing_runs() {
+        let with = |running| TidyTask {
+            cleanup: Some(CleanupRow {
+                checked_at: NOW - 3700,
+                kept: "/wt: made again for a chat".into(),
+            }),
+            running,
+            ..done_task("t", 7200)
+        };
+        let orch = running("orch", Role::Orchestrator, idle());
+        assert_eq!(plan_tidy(&[with(vec![orch])], NOW), TidyPlan::default());
+        // Nor is a worker stopped after the limit.
+        let worker = DoneMember {
+            waited: BUSY_WORKER_SECS,
+            ..running("impl", Role::Implementer, pane(PaneState::Working))
+        };
+        assert_eq!(plan_tidy(&[with(vec![worker])], NOW), TidyPlan::default());
+        let plan = plan_tidy(&[with(Vec::new())], NOW);
+        assert_eq!(plan.clean.as_deref(), Some("t"));
+    }
+
+    #[test]
     fn cleanup_done_records_once() {
         let mut db = Db::open_in_memory().unwrap();
         let t = db
@@ -1752,6 +1862,11 @@ mod tests {
             find,
             |_| (idle(), false)
         ));
+        db.record_cleanup(&t.id, "/wt: made again for a chat")
+            .unwrap();
+        assert!(!may(&db, "tmux-orch", PaneState::Idle), "taken up again");
+        assert!(may(&db, "tmux-other", PaneState::Idle), "nothing runs");
+        db.clear_cleanup(&t.id).unwrap();
         db.move_phase(&t.id, "done", "review", None).unwrap();
         assert!(!may(&db, "tmux-orch", PaneState::Idle), "moved back");
     }
@@ -1826,12 +1941,23 @@ mod tests {
         remote: bool,
         end: impl Fn(&Session) -> Result<(Saved, L), String>,
     ) -> (String, Report) {
+        run_cleanup_in("done", db, clone, wts, remote, end)
+    }
+
+    fn run_cleanup_in<L>(
+        phase: &str,
+        db: &mut Db,
+        clone: &std::path::Path,
+        wts: &[(&str, PathBuf)],
+        remote: bool,
+        end: impl Fn(&Session) -> Result<(Saved, L), String>,
+    ) -> (String, Report) {
         let t = db
             .create_task(
                 "cleanup-fixture-orch-x1",
                 "default",
                 IngestKind::Feature,
-                "done",
+                phase,
                 None,
             )
             .unwrap();
@@ -1942,6 +2068,61 @@ mod tests {
         assert_eq!(branch_tip(&clone, "b-ext"), None);
         assert_eq!(r.branches_kept.len(), 3, "{:?}", r.branches_kept);
         assert_eq!(db.cleanup_row(&id).unwrap().kept, "");
+    }
+
+    #[test]
+    fn a_detached_head_that_its_branch_has_needs_no_new_branch() {
+        use crate::repo::tests::{clone_fixture, sh};
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        // `ahead`: its branch has one commit more than HEAD, unmerged.
+        let ahead = worktree_fixture(tmp.path(), &clone, "ahead");
+        std::fs::write(ahead.join("f"), "f").unwrap();
+        sh(&ahead, &["add", "."]);
+        sh(&ahead, &["commit", "-q", "-m", "f"]);
+        let tip = crate::repo::git(&ahead, &["rev-parse", "HEAD"]).unwrap();
+        sh(&ahead, &["checkout", "-q", "--detach", "HEAD~1"]);
+        let merged = worktree_fixture(tmp.path(), &clone, "merged");
+        sh(&merged, &["checkout", "-q", "--detach"]);
+        // The name of the last time is taken.
+        let again = worktree_fixture(tmp.path(), &clone, "again");
+        sh(&clone, &["branch", "b-again-saved", "trunk"]);
+        sh(&again, &["checkout", "-q", "--detach"]);
+        std::fs::write(again.join("new"), "n").unwrap();
+
+        let mut db = Db::open_in_memory().unwrap();
+        let wts = [
+            ("ahead", ahead.clone()),
+            ("merged", merged.clone()),
+            ("again", again.clone()),
+        ];
+        let (_, r) = run_cleanup(&mut db, &clone, &wts);
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        assert!(!ahead.exists() && !merged.exists() && !again.exists());
+        assert_eq!(branch_tip(&clone, "b-ahead"), Some(tip));
+        assert_eq!(branch_tip(&clone, "b-ahead-saved"), None);
+        assert_eq!(branch_tip(&clone, "b-merged"), None);
+        assert_eq!(branch_tip(&clone, "b-merged-saved"), None);
+        assert_eq!(
+            crate::repo::git(&clone, &["show", "b-again-saved-2:new"]).as_deref(),
+            Some("n")
+        );
+    }
+
+    #[test]
+    fn a_task_that_left_done_keeps_its_worktree_and_gets_no_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = crate::repo::tests::clone_fixture(tmp.path());
+        let wt = worktree_fixture(tmp.path(), &clone, "back");
+        std::fs::write(wt.join("unsaved"), "x").unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        let wts = [("back", wt.clone())];
+        let end = |_: &Session| panic!("its box must not end");
+        let (id, r) = run_cleanup_in::<()>("review", &mut db, &clone, &wts, true, end);
+        assert_eq!(r, Report::default());
+        assert!(wt.join("unsaved").exists());
+        assert!(!worktree::is_clean(&wt), "nothing is committed");
+        assert_eq!(db.cleanup_row(&id), None);
     }
 
     #[test]

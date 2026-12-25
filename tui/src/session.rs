@@ -133,6 +133,14 @@ pub struct Session {
     /// Set when orchestra stopped the agent; cleared on resume.
     #[serde(default)]
     pub stopped: Option<Stop>,
+    /// The branch its worktree was on when the cleanup of its Done task
+    /// removed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_branch: Option<String>,
+    /// What was done to its missing folder at the last start, for the chat;
+    /// cleared when it is stopped (folder.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_note: Option<String>,
     /// Its agent runs on its own Sailbox (remote/).
     #[serde(
         default,
@@ -184,6 +192,8 @@ impl Session {
             segments: Vec::new(),
             title: None,
             stopped: None,
+            left_branch: None,
+            folder_note: None,
             remote: false,
         }
     }
@@ -2527,24 +2537,26 @@ fn stop_unless(
     update(sess, |s| {
         s.state = SessionState::Completed;
         s.stopped = Some(stop);
+        s.folder_note = None;
     });
     true
 }
 
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
-/// same name, and save it. A session renamed or switched since `sess` was
-/// read is started as it is saved; one deleted since is not started.
-pub fn resume(sess: &mut Session) -> Result<(), String> {
+/// same name, and save it. A missing directory is made again (folder.rs),
+/// which runs git, and a cleanup of its task is waited for: not on the UI
+/// thread. A session renamed or switched
+/// since `sess` was read is started as it is saved; one deleted since is not
+/// started. Returns whether it started the agent: false when it already ran.
+pub fn resume(sess: &mut Session) -> Result<bool, String> {
+    // Typing a reply starts the agent, and Enter must not start it a second
+    // time; a cleanup of its task must not remove the folder under it.
+    let _folder = crate::folder::lock(sess)?;
     let saved = saved_in(&paths::sessions_dir(), sess).ok_or_else(|| deleted_error(sess))?;
     take_saved(sess, saved);
-    if !Path::new(&sess.worktree_path).is_dir() {
-        return Err(format!(
-            "{} can't resume: its directory {} is gone",
-            sess.display_title(),
-            sess.worktree_path
-        ));
-    }
+    crate::folder::ensure(sess)
+        .map_err(|e| format!("{} can't resume: {e}", sess.display_title()))?;
     // Claude Code may have moved the session to a new id (a branch, e.g.
     // after an account change): resume that one, not the old copy.
     follow_claude_rotation(sess);
@@ -2575,7 +2587,7 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
         // Already resumed by someone else: keep its agent and its marker. What
         // was read above may be older than a switch that started it.
         update(sess, |s| s.stopped = None);
-        return Ok(());
+        return Ok(false);
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Initializing;
@@ -2586,7 +2598,7 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
         let _ = std::fs::remove_file(ready_marker(&sess.name));
         return Err(deleted_error(sess));
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Words of a session name before its number, and their longest total length.

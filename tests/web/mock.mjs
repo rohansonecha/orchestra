@@ -67,7 +67,7 @@ function chat(id, over = {}) {
   const model = over.model || 'claude:opus';
   const c = {
     id, name: id, title: over.title || id, role: 'orchestrator', task_id: null, project: 'default',
-    backend: model.split(':')[0], model, model_label: label(model), status: 'ready', switching: null, switch_error: null,
+    backend: model.split(':')[0], model, model_label: label(model), status: 'ready', switching: null, switch_error: null, folder_note: null,
     last_activity: ago(3), cwd: '/root/orchestra/.orchestra/worktrees/' + id, remote: null, ...over,
   };
   chats.push(c);

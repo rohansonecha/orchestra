@@ -508,6 +508,25 @@ pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
     if !session::save_agent(sess) {
         return Err(RestartError::Deleted);
     }
+    let not_started = |sess: &mut Session, e| {
+        sess.state = session::SessionState::Completed;
+        if !session::save_agent(sess) {
+            return RestartError::Deleted;
+        }
+        RestartError::NotStarted(e)
+    };
+    let _folder = match crate::folder::lock(sess) {
+        Ok(lock) => lock,
+        Err(e) => return Err(not_started(sess, e)),
+    };
+    // A cleanup that was waited for stopped it, and saved the branch its
+    // folder was on (`left_branch`).
+    if !session::update(sess, |s| s.stopped = None) {
+        return Err(RestartError::Deleted);
+    }
+    if let Err(e) = crate::folder::ensure(sess) {
+        return Err(not_started(sess, e));
+    }
     session::kill_tmux(&sess.name);
     let _ = std::fs::remove_file(session::ready_marker(&sess.name));
     let started = session::spawn(sess);

@@ -660,6 +660,7 @@ async function loadMessages(id, scrollToBottom) {
       ? `<div class="msg-user">${userHtml(m.text)}</div>`
       : `<div class="msg-asst">${renderMd(m.text)}</div>`
   ).join('');
+  if (d.folder_note && d.status !== 'stopped') html += `<div class="working-bar">${esc(d.folder_note)}</div>`;
   if (d.status === 'working' || d.status === 'starting') {
     html += `<div class="working-bar"><span class="dot ${esc(d.status)}"></span>${d.status === 'working' ? 'Working…' : 'Starting…'}</div>`;
   } else if (d.status === 'waiting') {

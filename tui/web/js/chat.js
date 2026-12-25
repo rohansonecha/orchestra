@@ -353,25 +353,29 @@ function PromptBar({ id, prompt }) {
       ${last.map(o => html`<${Button} key=${o.key} size="small" kind="primary" busy=${sent === say + o.key} disabled=${busy} onClick=${() => send(o)}>${o.label}<//>`)}</div>`}</div>`;
 }
 
-/** Why the last switch of the model failed, until it is closed. */
+/** A bar with a text about the chat, until it is closed. */
 const closed = new Map();
-function SwitchError({ chat }) {
+function Closable({ chat, text, icon, tone }) {
   const [, redraw] = useState(0);
-  if (!chat.switch_error || chat.switching || closed.get(chat.id) === chat.switch_error) return null;
-  return html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">The model was not changed: ${chat.switch_error}</div>
-    <${IconButton} icon="close" label="Close" size=${15} onClick=${() => { closed.set(chat.id, chat.switch_error); redraw(n => n + 1); }} /></div>`;
+  const key = `${chat.id} ${icon}`;
+  if (closed.get(key) === text) return null;
+  return html`<div class=${`bar slim ${tone || ''}`}><${Icon} name=${icon} /><div class="bar-text">${text}</div>
+    <${IconButton} icon="close" label="Close" size=${15} onClick=${() => { closed.set(key, text); redraw(n => n + 1); }} /></div>`;
 }
 
 function Bars({ data, state, onReply, docOpen }) {
   const { chat, task, prompt } = data;
   const own = task && chat.role === 'orchestrator' && !isDone(state, task);
+  // The next folder note of a chat can have the same text as a closed one.
+  for (const c of state ? state.chats : [chat]) if (!c.folder_note) closed.delete(`${c.id} info`);
   // Its own question is the bar with the buttons.
   const others = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(Boolean) : [];
   const workers = others.filter(c => c.status === 'waiting');
   const failing = others.filter(c => c.status === 'failing');
   const says = w => (task.asks || []).find(a => a.startsWith(`${w.role} asks`)) || `${w.role} asks a question`;
   return html`
-    <${SwitchError} chat=${chat} />
+    ${chat.switch_error && !chat.switching && html`<${Closable} chat=${chat} text=${`The model was not changed: ${chat.switch_error}`} icon="warning" tone="warn" />`}
+    ${chat.folder_note && chat.status !== 'stopped' && html`<${Closable} chat=${chat} text=${chat.folder_note} icon="info" />`}
     ${chat.remote && BOX_NOTE[chat.remote.state] && html`<div class="bar slim"><${Icon} name="cloud" /><div class="bar-text">${BOX_NOTE[chat.remote.state]}</div>
       ${/lost|ended/.test(chat.remote.state) && html`<${Button} size="small" onClick=${() => resumeChat(chat)}>Start<//>`}</div>`}
     ${own && task.stuck && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Stuck: ${task.stuck}</div></div>`}
