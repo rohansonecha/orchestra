@@ -569,6 +569,30 @@ EOF
         "$(python3 -c 'import json, sys; s = json.load(open(sys.argv[1])); print(s["state"], s["stopped"]["at"])' "$STATE")" "Completed 5"
     check "broken: no tmux session left" "$(tmux has-session -t =fake 2>/dev/null && echo yes || echo no)" no
     check "broken: text nowhere" "$(count "never typed" "$TRANSCRIPT")" 0
+
+    # Rohan suspends or deletes the session between two tries.
+    reset box; break_claude; rm "$log"
+    (until [ -s "$log" ]; do sleep 0.2; done; mend_claude
+     sed -i 's/"stopped": null/"stopped": {"at": 7, "reason": "command", "idle_minutes": 0}/' "$STATE") &
+    send "not after a suspend"
+    wait $!
+    check "suspended meanwhile: exit 1, says so" "$RC $(has "was stopped meanwhile" "$OUT")" "1 yes"
+    check "suspended meanwhile: the stop is kept" \
+        "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["stopped"]["at"])' "$STATE")" 7
+    check "suspended meanwhile: not started" "$(tmux has-session -t =fake 2>/dev/null && echo yes || echo no)" no
+
+    reset box; break_claude; rm "$log"
+    (until [ -s "$log" ]; do sleep 0.2; done; mend_claude; rm -r "$(dirname "$STATE")") &
+    send "not after a delete"
+    wait $!
+    check "deleted meanwhile: exit 1, says so" "$RC $(has "was deleted meanwhile" "$OUT")" "1 yes"
+    check "deleted meanwhile: stays deleted" "$([ -e "$(dirname "$STATE")" ] && echo there || echo gone)" gone
+    mkdir -p "$(dirname "$STATE")"
+
+    # A healthy agent whose conversation has the wrapper's words in it.
+    reset quotes; send "to a healthy agent"
+    check "quotes the message: exit 0" "$RC $OUT" "0 Resumed fake."
+    check "quotes the message: in the transcript once" "$(count "to a healthy agent" "$TRANSCRIPT")" 1
 }
 
 [ $# -gt 0 ] || set -- $PARTS

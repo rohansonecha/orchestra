@@ -1934,6 +1934,22 @@ pub fn append_stop_log(logs_dir: &Path, name: &str, stop: &Stop) {
 /// Lines of a failed resume's screen kept in resume.log.
 const RESUME_LOG_LINES: usize = 40;
 
+/// Above this size resume.log is cut to its last half before a new entry.
+const RESUME_LOG_MAX: usize = 1_000_000;
+
+/// Keep only the last `max / 2` bytes of `path`, from the start of a line,
+/// when it is larger than `max`. Errors are ignored.
+fn trim_log(path: &Path, max: usize) {
+    if !std::fs::metadata(path).is_ok_and(|m| m.len() > max as u64) {
+        return;
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        let tail = &bytes[bytes.len().saturating_sub(max / 2)..];
+        let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let _ = std::fs::write(path, &tail[start..]);
+    }
+}
+
 /// Append a failed resume of session `name` to `<logs_dir>/resume.log`: the
 /// time, which try it was ("1/3"), and the end of the agent's `screen`
 /// (None: its tmux session was gone). Errors are ignored.
@@ -1948,6 +1964,7 @@ pub fn append_resume_log(logs_dir: &Path, name: &str, attempt: &str, screen: Opt
         text.push_str("\n    ");
         text.push_str(l.trim_end());
     }
+    trim_log(&logs_dir.join("resume.log"), RESUME_LOG_MAX);
     append_log(logs_dir, "resume.log", &text);
 }
 
@@ -2458,6 +2475,17 @@ mod tests {
         assert_eq!(lines[40], "    line 50");
         assert!(lines[41].ends_with("session=b  try=2/3  agent exited"));
         assert!(lines[42].contains("no screen"));
+    }
+
+    #[test]
+    fn trim_log_keeps_whole_lines_of_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.log");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\ndddd\n").unwrap();
+        trim_log(&path, 20);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().len(), 20);
+        trim_log(&path, 19);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "dddd\n");
     }
 
     #[test]

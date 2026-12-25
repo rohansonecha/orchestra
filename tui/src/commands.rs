@@ -218,11 +218,17 @@ pub fn resume_ready(sess: &mut Session) -> Result<(), String> {
     }
     let stopped = sess.stopped.clone();
     let result = resume_tries(sess);
-    // Alive: another process resumed it meanwhile.
+    // Alive: another process resumed it meanwhile. What is on disk wins: the
+    // session may have been deleted, stopped or renamed during the tries.
     if result.is_err() && !agent_alive(&sess.name) {
-        sess.state = crate::session::SessionState::Completed;
-        sess.stopped = stopped;
-        crate::session::save_session(sess);
+        if let Some(mut now) = crate::spawn::find_session(&sess.id) {
+            if now.stopped.is_none() {
+                now.state = crate::session::SessionState::Completed;
+                now.stopped = stopped;
+                crate::session::save_session(&now);
+            }
+            *sess = now;
+        }
     }
     result
 }
@@ -233,6 +239,15 @@ fn resume_tries(sess: &mut Session) -> Result<(), String> {
     for attempt in 1..=RESUME_TRIES {
         if attempt > 1 {
             std::thread::sleep(RESUME_PAUSE);
+            // `resume` saved it without a stop record, so one that is there
+            // now is newer.
+            match crate::spawn::find_session(&sess.id) {
+                None => return Err(format!("{} was deleted meanwhile", sess.name)),
+                Some(s) if s.stopped.is_some() => {
+                    return Err(format!("{} was stopped meanwhile", s.name))
+                }
+                Some(s) => *sess = s,
+            }
         }
         let screen = match resume_once(sess)? {
             Resume::Ready => return Ok(()),
@@ -265,7 +280,13 @@ fn resume_once(sess: &mut Session) -> Result<Resume, String> {
         std::thread::sleep(Duration::from_secs(1));
         screen = capture(&sess.name);
     }
-    let exited = screen.as_ref().is_some_and(|t| t.contains(EXITED));
+    // A running agent may show these words in its conversation. Not
+    // `agent_alive`: it counts every young tmux session as alive.
+    let running = || {
+        let procs = pane_reply(&sess.name).and_then(|r| procs_from_reply(&r));
+        agent_state(procs.as_ref()) == Some(true)
+    };
+    let exited = screen.as_ref().is_some_and(|t| t.contains(EXITED)) && !running();
     if exited || !crate::session::tmux_alive(&sess.name) {
         crate::session::kill_tmux(&sess.name);
         return Ok(Resume::Exited(screen));
