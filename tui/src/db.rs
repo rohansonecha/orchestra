@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
@@ -506,12 +506,35 @@ fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> rusqlite:
 }
 
 impl Db {
-    /// Open `~/.orchestra/orchestra.db`, creating parent dirs and tables as needed.
-    /// Falls back to an in-memory DB if disk open fails so the TUI never panics.
-    pub fn open_default() -> Self {
-        let _ = std::fs::create_dir_all(paths::state_dir());
-        Self::open(&paths::db_file())
-            .unwrap_or_else(|_| Self::open_in_memory().expect("in-memory sqlite"))
+    /// Open `~/.orchestra/orchestra.db`, creating parent dirs and tables as
+    /// needed. The error names the file and the reason. Callers report it:
+    /// working on an empty database instead would show no tasks and lose
+    /// every write.
+    pub fn open_default() -> Result<Self, String> {
+        Self::open_or_explain(&paths::db_file())
+    }
+
+    /// `open_default` for the database at `path`. Tries again while the
+    /// database is locked: two processes that create it at the same moment
+    /// can get "database is locked" at once, whatever the busy timeout is.
+    fn open_or_explain(path: &Path) -> Result<Self, String> {
+        let explain =
+            |e: &dyn std::fmt::Display| format!("cannot open the database {}: {e}", path.display());
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| explain(&e))?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Self::open(path) {
+                Err(e)
+                    if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                opened => return opened.map_err(|e| explain(&e)),
+            }
+        }
     }
 
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
@@ -522,6 +545,8 @@ impl Db {
         Ok(db)
     }
 
+    /// An empty database for tests.
+    #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
         let mut db = Self { conn };
@@ -2364,6 +2389,41 @@ mod tests {
         INSERT INTO phase_transitions (session_id, from_phase, to_phase, model, created_at)
             VALUES ('gone', NULL, 'plan', NULL, 5);
     ";
+
+    #[test]
+    fn a_database_that_cannot_open_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let a_dir = dir.path().join("a/orchestra.db");
+        std::fs::create_dir_all(&a_dir).unwrap();
+        std::fs::write(dir.path().join("b"), "").unwrap();
+        let under_a_file = dir.path().join("b/orchestra.db");
+        let garbage = dir.path().join("orchestra.db");
+        std::fs::write(&garbage, [b'x'; 4096]).unwrap();
+        for path in [a_dir, under_a_file, garbage] {
+            let e = Db::open_or_explain(&path).err().expect("an error");
+            assert!(e.starts_with("cannot open the database "), "{e}");
+            assert!(e.contains(&path.display().to_string()), "{e}");
+        }
+    }
+
+    #[test]
+    fn opening_a_new_database_at_once_works() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let path = dir.path().join(format!("{round}/orchestra.db"));
+            let barrier = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        barrier.wait();
+                        if let Err(e) = Db::open_or_explain(&path) {
+                            panic!("round {round}: {e}");
+                        }
+                    });
+                }
+            });
+        }
+    }
 
     #[test]
     fn migrates_v1() {

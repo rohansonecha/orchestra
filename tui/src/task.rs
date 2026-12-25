@@ -1503,7 +1503,7 @@ fn lead_hears_done(caller: &Caller, task_project: &str) -> bool {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let mut db = Db::open_default();
+    let mut db = Db::open_default()?;
     let (cmd, key) = parse_cli(args, &db.phases())?;
     match cmd {
         Cmd::List => {

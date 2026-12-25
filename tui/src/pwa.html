@@ -429,6 +429,7 @@ async function fetchBoard() {
   try {
     const r = await fetch('api/board');
     const d = await r.json();
+    if (!r.ok) { toast(d.error || 'The board could not be loaded'); return; }
     state.projects = d.projects || ['default'];
     if (state.project && !state.projects.includes(state.project)) state.project = null; // renamed or deleted
     state.tasks = d.tasks || [];

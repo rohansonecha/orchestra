@@ -444,7 +444,11 @@ fn prompt_role(db: &crate::db::Db, id: &str) -> PromptRole {
 
 /// Write the system prompt for session `id` into one file for
 /// --append-system-prompt. Returns its path.
-fn write_system_prompt(id: &str) -> Option<PathBuf> {
+fn write_system_prompt(
+    id: &str,
+    role: PromptRole,
+    phases: &crate::phases::Phases,
+) -> Option<PathBuf> {
     let mut skills = Vec::new();
     if let Ok(rd) = std::fs::read_dir(paths::skills_dir()) {
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -460,9 +464,7 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
             }
         }
     }
-    let db = crate::db::Db::open_default();
-    let role = prompt_role(&db, id);
-    let content = system_prompt_text(role, &skills, &db.phases());
+    let content = system_prompt_text(role, &skills, phases);
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -1229,6 +1231,9 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
             format!("the directory {} does not exist", sess.worktree_path),
         ));
     }
+    // Without the database the agent would start without its role.
+    let db = crate::db::Db::open_default().map_err(std::io::Error::other)?;
+    let role = prompt_role(&db, &sess.id);
     // A tmux session whose agent exited (wrapper at its retry prompt, or a
     // dead pane) is not running: replace it.
     crate::commands::clear_stale(&sess.name);
@@ -1247,13 +1252,12 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
+    let claude_settings =
+        (role == PromptRole::TaskOrchestrator).then_some(crate::merge::CLAUDE_SETTINGS);
     let system_prompt = match sess.backend {
-        Backend::Pi | Backend::Claude => write_system_prompt(&sess.id),
+        Backend::Pi | Backend::Claude => write_system_prompt(&sess.id, role, &db.phases()),
         Backend::Codex => None,
     };
-    let claude_settings = (prompt_role(&crate::db::Db::open_default(), &sess.id)
-        == PromptRole::TaskOrchestrator)
-        .then_some(crate::merge::CLAUDE_SETTINGS);
     let launch = launch_commands(sess, system_prompt.as_deref(), claude_settings);
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
@@ -1964,8 +1968,16 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
             None => return false,
         }
     };
-    if reason != StopReason::Command && crate::db::Db::open_default().outbox_waits(&sess.id) {
-        return false;
+    if reason != StopReason::Command {
+        match crate::db::Db::open_default() {
+            Ok(db) if !db.outbox_waits(&sess.id) => {}
+            Ok(_) => return false,
+            // A message may be waiting for it.
+            Err(e) => {
+                crate::watch::log(&format!("{} not stopped: {e}", sess.name));
+                return false;
+            }
+        }
     }
     kill_tmux(&sess.name);
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));

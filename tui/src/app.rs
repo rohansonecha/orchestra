@@ -530,7 +530,8 @@ pub(crate) struct App {
     /// When the activity scan last read what `tidy_tasks` needs.
     pub(crate) tidied: Option<Instant>,
     /// A Done-task cleanup running on a worker thread: (title, report).
-    pub(crate) cleaning: Option<std::sync::mpsc::Receiver<(String, crate::cleanup::Report)>>,
+    pub(crate) cleaning:
+        Option<std::sync::mpsc::Receiver<(String, Result<crate::cleanup::Report, String>)>>,
     pub(crate) classify_tx: std::sync::mpsc::Sender<ClassifyDone>,
     pub(crate) classify_rx: std::sync::mpsc::Receiver<ClassifyDone>,
     /// Async Haiku short-title updates: `(session_id, title)`.
@@ -573,11 +574,10 @@ pub(crate) struct App {
 }
 
 impl App {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(db: Db) -> Self {
         let sessions = session::load_sessions();
         let launch_dir = std::env::current_dir().unwrap_or_else(|_| paths::home());
         let repo = repo::detect_for_launch(&launch_dir);
-        let db = Db::open_default();
         let mut app = Self::from_parts(db, sessions, repo, launch_dir, Config::load());
         app.load_pi_models();
         app.rescan_import();
@@ -2233,8 +2233,8 @@ impl App {
             .lead_session_id(&project)
             .and_then(|sid| self.store_reply(&sid, &message));
         std::thread::spawn(move || {
-            let mut db = Db::open_default();
-            let result = crate::lead::ensure(&mut db, &project, &fallback, &message);
+            let result = Db::open_default()
+                .and_then(|mut db| crate::lead::ensure(&mut db, &project, &fallback, &message));
             // With an origin, a failed text goes back to its reply box first.
             if let Some(id) = row.as_ref().filter(|_| result.is_ok() || origin.is_none()) {
                 outbox::settle(id, &result.as_ref().map(|_| ()).map_err(String::clone));
@@ -4179,7 +4179,7 @@ impl App {
                             ),
                         }
                         prompt.push_str(&spawn::origin_footer(&origin, sub));
-                        let mut db = Db::open_default();
+                        let mut db = Db::open_default()?;
                         let known = crate::lead::known_repo(&db, &project);
                         let sess = spawn::create(
                             &mut db,
@@ -4772,8 +4772,8 @@ impl App {
             let (tx, rx) = std::sync::mpsc::channel();
             self.cleaning = Some(rx);
             std::thread::spawn(move || {
-                let db = Db::open_default();
-                let _ = tx.send((title, crate::cleanup::cleanup_done(&db, &task_id)));
+                let r = Db::open_default().map(|db| crate::cleanup::cleanup_done(&db, &task_id));
+                let _ = tx.send((title, r));
             });
         }
     }
@@ -4790,6 +4790,13 @@ impl App {
             }
         };
         self.cleaning = None;
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => {
+                self.status_message = format!("{title} not cleaned up: {e}");
+                return;
+            }
+        };
         self.status_message = format!(
             "Cleaned up {title}: {} stopped, {} worktrees removed, {} kept, {} unmerged branches kept (see ~/.orchestra/logs/cleanup.log)",
             r.stopped.len(),
