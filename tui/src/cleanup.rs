@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::app::{classify_pane, pane_capture, pane_state, PaneState};
 use crate::cargo_share;
@@ -274,38 +274,55 @@ pub fn plan_tidy(tasks: &[TidyTask], now: u64) -> TidyPlan {
 
 /// Seconds between two passes of `tidy`.
 const TIDY_SECS: u64 = 15;
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// A pass that has run for longer than this hangs, for example in a git hook.
+const STUCK_SECS: u64 = 600;
+/// When the running pass of `tidy` started (unix seconds); 0: none runs.
+static STARTED: AtomicU64 = AtomicU64::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 /// A pass of `tidy` is running.
 pub fn busy() -> bool {
-    BUSY.load(Ordering::SeqCst)
+    STARTED.load(Ordering::SeqCst) != 0
+}
+
+/// The running pass of `tidy` hangs.
+pub fn stuck(now: u64) -> bool {
+    overdue(STARTED.load(Ordering::SeqCst), now)
+}
+
+fn overdue(started: u64, now: u64) -> bool {
+    started != 0 && now.saturating_sub(started) > STUCK_SECS
 }
 
 /// Called by the watcher every 5 s: runs `tidy` every `TIDY_SECS` on a thread
-/// of its own, since a cleanup can outlast the watcher's lease.
-pub fn tick(now: u64) {
-    if now < NEXT.load(Ordering::SeqCst) || BUSY.swap(true, Ordering::SeqCst) {
+/// of its own, since a cleanup can outlast the watcher's lease. Without
+/// `clean` it only stops finished workers.
+pub fn tick(now: u64, clean: bool) {
+    if now < NEXT.load(Ordering::SeqCst)
+        || STARTED
+            .compare_exchange(0, now, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
         return;
     }
     NEXT.store(now + TIDY_SECS, Ordering::SeqCst);
-    std::thread::spawn(|| {
+    std::thread::spawn(move || {
         struct Done;
         impl Drop for Done {
             fn drop(&mut self) {
-                BUSY.store(false, Ordering::SeqCst);
+                STARTED.store(0, Ordering::SeqCst);
             }
         }
         let _done = Done;
-        if let Err(e) = tidy() {
+        if let Err(e) = tidy(clean) {
             crate::watch::log(&format!("Done tasks not cleaned up, trying again: {e}"));
         }
     });
 }
 
-/// Stop the finished workers of open tasks and clean up at most one Done
-/// task. The decisions are `plan_tidy`'s.
-fn tidy() -> Result<(), String> {
+/// Stop the finished workers of open tasks and, with `clean`, clean up at
+/// most one Done task. The decisions are `plan_tidy`'s.
+fn tidy(clean: bool) -> Result<(), String> {
     // A watcher that lost its lease may still be at it.
     let Some(_lock) = crate::lead::try_lock("tidy")? else {
         return Ok(());
@@ -346,10 +363,45 @@ fn tidy() -> Result<(), String> {
             stop_member(&mut s, &why);
         }
     }
-    if let Some(id) = plan.clean {
+    if let Some(id) = plan.clean.filter(|id| clean && may_clean(&db, id, now)) {
         cleanup_done(&db, &id);
     }
     Ok(())
+}
+
+/// Read again just before a cleanup, which stops the orchestrator whatever it
+/// does: the task is still Done, and no orchestrator of it is at work. False
+/// when that cannot be read; the next pass tries again.
+fn may_clean(db: &Db, task_id: &str, now: u64) -> bool {
+    let live = session::tmux_sessions();
+    !live.is_empty()
+        && may_clean_with(db, task_id, &live, spawn::find_session, |s| {
+            stop_facts(s, &live, now)
+        })
+}
+
+/// `may_clean` with the sessions passed in (tests).
+fn may_clean_with(
+    db: &Db,
+    task_id: &str,
+    live: &HashMap<String, bool>,
+    find: impl Fn(&str) -> Option<Session>,
+    facts: impl Fn(&Session) -> StopFacts,
+) -> bool {
+    let (Some(task), Ok(phases), Ok(members)) = (
+        db.task(task_id),
+        db.try_phases(),
+        db.try_members_of(task_id),
+    ) else {
+        return false;
+    };
+    phases.is_last(&task.phase)
+        && members
+            .iter()
+            .filter(|m| m.role == Role::Orchestrator)
+            .filter_map(|m| find(&m.session_id))
+            .filter(|s| live.contains_key(&s.name))
+            .all(|s| session_may_stop(facts(&s)))
 }
 
 /// What `plan_tidy` decides on: the open tasks with their running workers,
@@ -537,6 +589,14 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         if !wt.exists() {
             continue;
         }
+        if !wt.join(".git").exists() {
+            // A removal that ended halfway.
+            r.kept.push(format!(
+                "{} ({branch}): its .git is missing, so its files cannot be checked; delete it by hand",
+                wt.display()
+            ));
+            continue;
+        }
         let base = sess
             .base_ref
             .clone()
@@ -645,7 +705,9 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             log(&format!("kept {item}"));
         }
     }
-    let _ = db.record_cleanup(task_id, &kept);
+    if let Err(e) = db.record_cleanup(task_id, &kept) {
+        log(&format!("task {s}: the cleanup could not be recorded: {e}"));
+    }
     log(&format!(
         "task {s} cleaned: {} stopped, {} removed, {} kept, {} branches kept",
         r.stopped.len(),
@@ -1054,6 +1116,77 @@ mod tests {
 
         db.record_cleanup(&t.id, "").unwrap();
         assert!(input(&db, &["orch", "runs"]).is_empty());
+    }
+
+    #[test]
+    fn may_clean_reads_the_task_again() {
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("orch", "default", IngestKind::Feature, "done", None)
+            .unwrap();
+        db.add_member(&t.id, "impl", Role::Implementer).unwrap();
+        let find = |id: &str| {
+            let mut s = Session::new(
+                format!("tmux-{id}"),
+                String::new(),
+                "/nowhere".into(),
+                crate::session::Backend::Pi,
+            );
+            s.id = id.into();
+            Some(s)
+        };
+        let may = |db: &Db, running: &str, pane: PaneState| {
+            let live = HashMap::from([(running.to_string(), false)]);
+            let facts = StopFacts { pane, ..idle() };
+            may_clean_with(db, &t.id, &live, find, |_| facts)
+        };
+        assert!(may(&db, "tmux-orch", PaneState::Idle));
+        assert!(!may(&db, "tmux-orch", PaneState::Working));
+        assert!(may(&db, "tmux-impl", PaneState::Working), "it is stopped");
+        assert!(!may_clean_with(
+            &db,
+            "no such task",
+            &HashMap::new(),
+            find,
+            |_| idle()
+        ));
+        db.move_phase(&t.id, "done", "review", None).unwrap();
+        assert!(!may(&db, "tmux-orch", PaneState::Idle), "moved back");
+    }
+
+    #[test]
+    fn a_pass_is_overdue_after_ten_minutes() {
+        assert!(!overdue(0, NOW), "none runs");
+        assert!(!overdue(NOW, NOW));
+        assert!(!overdue(NOW - STUCK_SECS, NOW));
+        assert!(overdue(NOW - STUCK_SECS - 1, NOW));
+        assert!(!overdue(NOW + 5, NOW), "the clock was set back");
+    }
+
+    #[test]
+    fn a_worktree_without_git_is_kept_and_the_main_checkout_untouched() {
+        use crate::repo::git;
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = crate::repo::tests::clone_fixture(tmp.path());
+        let repo = crate::repo::detect(&clone).unwrap();
+        let wt = worktree::create_worktree(&repo, "half").unwrap().path;
+        std::fs::write(wt.join("unsaved"), "x").unwrap();
+        std::fs::write(clone.join("README"), "changed").unwrap();
+        std::fs::write(clone.join("new"), "x").unwrap();
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        let main = || {
+            let state = [&["rev-parse", "HEAD"][..], &["status", "--porcelain"]];
+            state.map(|args| git(&clone, args).unwrap())
+        };
+        let before = main();
+        assert!(before[1].contains("README") && before[1].contains("new"));
+        let mut db = Db::open_in_memory().unwrap();
+        let (_, r) = run_cleanup(&mut db, &clone, &[("half", wt.clone())]);
+        assert_eq!(main(), before);
+        assert_eq!(r.kept.len(), 1, "{r:?}");
+        assert!(r.kept[0].contains("its .git is missing"), "{r:?}");
+        assert!(r.removed.is_empty(), "{r:?}");
+        assert!(wt.join("unsaved").exists());
     }
 
     /// A worktree at `<tmp>/<name>` on a new branch `b-<name>` off trunk.

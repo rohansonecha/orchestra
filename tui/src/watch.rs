@@ -120,6 +120,7 @@ pub fn run() -> anyhow::Result<()> {
     // Refused leases in a row.
     let mut refused = 0;
     let mut sweeping = false;
+    let mut was_stuck = false;
     let mut env_backup = crate::env_backup::EnvBackup::default();
     loop {
         let now = session::unix_now();
@@ -142,13 +143,17 @@ pub fn run() -> anyhow::Result<()> {
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
-                crate::cleanup::tick(now);
+                crate::cleanup::tick(now, true);
                 env_backup.tick();
             }
             Ok(false) => {
                 refused += 1;
                 if refused >= LEASE_TRIES {
                     log("another watcher holds the lease; exiting");
+                    // The exit would end a cleanup halfway.
+                    while crate::cleanup::busy() && !crate::cleanup::stuck(session::unix_now()) {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
                     return Ok(());
                 }
             }
@@ -157,13 +162,18 @@ pub fn run() -> anyhow::Result<()> {
                 log(&format!(
                     "could not take the lease ({e}); skipping this tick"
                 ));
-                // Finished workers are stopped all the same; its own lock
-                // keeps this to one process.
-                crate::cleanup::tick(now);
+                // Finished workers are stopped all the same. A Done task
+                // waits: its cleanup could not be recorded.
+                crate::cleanup::tick(now, false);
             }
         }
-        // Not in the middle of a cleanup: exec would end its thread.
-        if mtime(&exe) != built && !crate::cleanup::busy() {
+        let stuck = crate::cleanup::stuck(now);
+        if stuck && !was_stuck {
+            log("a cleanup has run for over 10 minutes");
+        }
+        was_stuck = stuck;
+        // Not in the middle of a cleanup, unless it hangs: exec ends its thread.
+        if mtime(&exe) != built && (stuck || !crate::cleanup::busy()) {
             log("binary changed; re-exec");
             use std::os::unix::process::CommandExt;
             let e = std::process::Command::new(&exe).arg("watch").exec();

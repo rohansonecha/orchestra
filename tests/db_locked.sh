@@ -2,7 +2,7 @@
 # tests/db_locked.sh — another process that holds the database's write lock
 # holds up neither `orchestra watch` nor the board: the first stops a finished
 # worker during the lock, the second an idle one, and the board's main loop
-# never stalls.
+# never stalls. A Done task is cleaned up only after the lock.
 # Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -14,6 +14,7 @@ STATE="$HOME/.orchestra"
 DB="$STATE/orchestra.db"
 TASK=bbbbbbbb-1111-2222-3333-444444444444
 WORKER=aaaaaaaa-1111-2222-3333-444444444444
+DONE_TASK=cccccccc-1111-2222-3333-444444444444
 DOC="$STATE/tasks/$TASK/impl-plan.md"
 FRAMES="$HOME/frames.log"
 
@@ -26,6 +27,7 @@ within() { # within <seconds> <command...>: until it succeeds
 }
 screen() { tmux capture-pane -p -J -t board; }
 shows() { screen | grep -qF -- "$1"; }
+done_cleaned() { grep -qs "task ${DONE_TASK:0:8} cleaned" "$STATE/logs/cleanup.log"; }
 worker_gone() { ! tmux has-session -t =w1 2>/dev/null; }
 
 # Frames of the board that took over a second: a stop that waits for the lock
@@ -53,10 +55,15 @@ JSON
     within 20 shows "default" || { echo "the board did not start"; screen; exit 1; }
     sleep 3
 
-    # Hold the write lock until $HOME/release exists.
-    python3 - "$DB" "$HOME" <<'PY' &
+    # Add a task that has long been Done, and at once hold the write lock until
+    # $HOME/release exists, so that no cleanup comes in between.
+    python3 - "$DB" "$HOME" "$DONE_TASK" <<'PY' &
 import os, sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None)
+c.execute("BEGIN IMMEDIATE")
+c.execute("INSERT INTO tasks (id, project, phase, created_at, updated_at) VALUES (?, 'default', 'done', 1, 1)", sys.argv[3:])
+c.execute("INSERT INTO phase_transitions (task_id, from_phase, to_phase, created_at) VALUES (?, 'review', 'done', 1)", sys.argv[3:])
+c.execute("COMMIT")
 c.execute("BEGIN IMMEDIATE")
 open(sys.argv[2] + "/locked", "w").close()
 while not os.path.exists(sys.argv[2] + "/release"):
@@ -75,7 +82,16 @@ PY
     if ! grep -q 'total [0-9]* ms' "$FRAMES"; then bad "$name: the main loop never stalled" "no frame was logged"
     elif [ -n "$slow" ]; then bad "$name: the main loop never stalled" "$slow"
     else ok "$name: the main loop never stalled"; fi
+    # The pass that stopped the worker has seen the Done task too.
+    if [ "$name" = finished ]; then
+        if done_cleaned; then bad "$name: the Done task waits for the lock" "$(cat "$STATE/logs/cleanup.log")"
+        else ok "$name: the Done task waits for the lock"; fi
+    fi
     touch "$HOME/release"; wait "$locker"
+    if [ "$name" = finished ]; then
+        if within 40 done_cleaned; then ok "$name: the Done task is cleaned up after the lock"
+        else bad "$name: the Done task is cleaned up after the lock" "$(tail -20 "$STATE"/logs/{watch,cleanup}.log)"; fi
+    fi
 }
 
 scenario finished

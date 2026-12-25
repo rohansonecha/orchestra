@@ -5745,13 +5745,15 @@ pub(crate) fn pane_state(name: &str) -> PaneState {
         .unwrap_or(PaneState::Idle)
 }
 
-/// The visible pane plus `back` lines of scrollback.
+/// The visible pane plus `back` lines of scrollback; None when tmux fails.
 pub(crate) fn pane_capture(name: &str, back: u32) -> Option<String> {
     let out = crate::tmux::cmd(["capture-pane", "-p", "-t", name, "-S", &format!("-{back}")])
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// The visible pane plus `back` lines of scrollback, wrapped lines joined.
