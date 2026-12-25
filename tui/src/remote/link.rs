@@ -620,6 +620,7 @@ impl Link {
     fn drop_connection(&mut self) {
         self.conn = None;
         self.parts = Assembler::default();
+        self.pushed.clear();
         for w in &mut self.waiters {
             w.ping = None;
         }
@@ -1327,16 +1328,18 @@ impl Link {
         }
         self.send_docs();
         self.send_images();
-        let n = self.send_ping();
+        // Before it is sent: when the connection ends just then, all of them
+        // ask again.
+        let n = self.ping + 1;
         for w in self.waiters.iter_mut().filter(|w| new(w)) {
             w.ping = Some(n);
         }
+        self.send_ping();
     }
 
-    fn send_ping(&mut self) -> u64 {
+    fn send_ping(&mut self) {
         self.ping += 1;
         self.send(&Frame::Ping(self.ping));
-        self.ping
     }
 
     fn pong(&mut self, n: u64) {
@@ -1396,11 +1399,11 @@ impl Link {
                 continue;
             }
             if let Ok(bytes) = std::fs::read(&path) {
+                self.pushed.push((path, self.ping + 1));
                 for f in file_frames(&format!("push/{name}"), &bytes, 0, true) {
                     self.send(&f);
                 }
-                let n = self.send_ping();
-                self.pushed.push((path, n));
+                self.send_ping();
             }
         }
     }

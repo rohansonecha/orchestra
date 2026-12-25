@@ -249,6 +249,9 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
             },
             meta: {
                 let mut m = agent.label();
+                if let Some(r) = act.and_then(|a| a.remote.as_ref()) {
+                    m = format!("{r} · {m}");
+                }
                 if act.is_some_and(|a| a.looping) {
                     m = format!("↻ {m}");
                 }
@@ -622,6 +625,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         .map(|r| r.project.clone())
                         .unwrap_or_else(|| "default".into()),
                     age: ago(ts),
+                    remote: s.remote
+                        || t.is_some_and(|r| {
+                            let agents = app.task_sessions(&r.id);
+                            agents.iter().any(|&j| app.sessions[j].remote)
+                        }),
                     parent: t
                         .and_then(|r| r.parent_id.as_deref())
                         .and_then(|pid| app.orchestrator_index(pid))
@@ -729,6 +737,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         workers: Vec::new(),
                         project,
                         age: String::new(),
+                        remote: false,
                         parent: None,
                         subtasks: 0,
                         autopilot: false,
@@ -752,6 +761,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     workers: Vec::new(),
                     project,
                     age: ago(ts),
+                    remote: s.remote,
                     parent: None,
                     subtasks: 0,
                     autopilot: false,
@@ -911,9 +921,13 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         let reply_to = format!("{} in {}", agents.get(agent_sel).map(|a| a.label.clone()).unwrap_or_else(|| role.to_string()), s.name);
         let held = app.rhs_hold.as_deref() == Some(app.sessions[card].id.as_str());
         let others = if idx == card { String::new() } else { format!(" · task: {}", app.sessions[card].display_title()) };
+        let tag = match app.activity.get(&s.name).and_then(|a| a.remote.as_ref()) {
+            Some(r) => format!("{} · {r}", s.tag()),
+            None => s.tag(),
+        };
         kanban_view::TaskPreview {
             title: app.sessions[card].display_title(),
-            meta: panel_meta(proj, &phase_lbl, role, &s.tag(), &s.name, &others, held),
+            meta: panel_meta(proj, &phase_lbl, role, &tag, &s.name, &others, held),
             status,
             status_label,
             tick,

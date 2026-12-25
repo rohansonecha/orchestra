@@ -1252,10 +1252,11 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                 .label();
                 let state = session_state(&s, &procs);
                 out.push_str(&format!(
-                    "  {:<14}{}  {}  {target}\n",
+                    "  {:<14}{}  {}  {target}{}\n",
                     role.as_str(),
                     s.name,
-                    state
+                    state,
+                    crate::remote::status_words(db, &s)
                 ));
                 if state == "waiting" {
                     out.push_str(&format!(
@@ -2958,6 +2959,7 @@ mod tests {
             PromptRole::Lead("p".into()),
             &[],
             &seed,
+            false,
         ));
         assert!(lead.contains(
             "Helpers are tasks (`orchestra spawn`), never the agent program's own subagents"

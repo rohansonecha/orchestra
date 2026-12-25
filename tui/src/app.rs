@@ -212,6 +212,8 @@ pub(crate) struct Activity {
     /// Claude Code: background work left running after its turn, from its
     /// status bar, e.g. "2 shells, 1 monitor".
     pub(crate) background: Option<String>,
+    /// On a Sailbox: "☁ asleep · $0.12".
+    pub(crate) remote: Option<String>,
 }
 
 /// The last finished turn read from the panel session's tmux pane, for a
@@ -3913,7 +3915,7 @@ impl App {
                     id: s.id.clone(),
                     name: s.name.clone(),
                     backend: s.backend,
-                    session: (!stopped || known_path.is_none() || find_codex_id)
+                    session: (!stopped || known_path.is_none() || find_codex_id || s.remote)
                         .then(|| s.clone_for_read()),
                     known_path,
                     find_codex_id,
@@ -4039,6 +4041,7 @@ impl App {
                     error: s.error,
                     last_active,
                     background: s.background,
+                    remote: s.remote,
                 },
             );
         }
@@ -7369,6 +7372,7 @@ pub(crate) mod tests {
                 codex_id: None,
                 claude_id: None,
                 pane_reply: None,
+                remote: None,
             }],
             panel: None,
             needs_rohan: HashSet::new(),
@@ -7431,6 +7435,7 @@ pub(crate) mod tests {
                 codex_id: None,
                 claude_id: Some("NEW".into()),
                 pane_reply: None,
+                remote: None,
             }],
             panel: None,
             needs_rohan: HashSet::new(),

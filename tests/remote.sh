@@ -112,7 +112,7 @@ start() { # start <prompt> [options]: sets S (session), ID, WT, T (task), LOG
     LOG="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9]#-#g' <<<"$WT")/$ID.jsonl"
 }
 field() { python3 -c "import json,sys; print(json.load(open('$O/sessions/$S/state.json')).get('$1'))"; }
-send() { "$BIN" send "$S" "$1" > "$HOME/sent" 2>&1; }
+send() { timeout 40 "$BIN" send "$S" "$1" > "$HOME/sent" 2>&1; }
 says() { grep -qF -- "$1" "$LOG" 2>/dev/null; } # in the transcript here
 answers() { until_true "${2:-20}" says "$1"; }
 asleep() { is "$1" sleeping && [ "$(state)" = sleeping ]; }
@@ -154,6 +154,7 @@ test_calls() {
     answers "[1] you said: begin" 40 || true
     send "run: orchestra task status"
     ok "orchestra task status works in the box" answers "Job"
+    ok "and says where it runs" says " · Sailbox running"
     send "run: orchestra project notify 'word from the box'"
     ok "orchestra project notify reaches the main machine" answers "The default project has no orchestrator"
     send "run: orchestra spawn 'another one'"
@@ -233,6 +234,14 @@ test_done() {
     ok "remote list shows the box" sh -c "'$BIN' remote list | grep -q 'sb_1  running'"
     send "run: echo late > late.txt"
     answers "[3] exit 0" || true
+    # The phone page's board.
+    local port; port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+    "$BIN" serve "127.0.0.1:$port" > "$HOME/serve" 2>&1 & local serve=$!
+    ok "the phone page shows the box" until_true 10 sh -c "curl -s http://127.0.0.1:$port/api/board | python3 -c \"
+import json, sys
+t = json.load(sys.stdin)['tasks'][0]
+assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/null"
+    kill $serve
     "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
     # The board cleans up two minutes after the move.
     sql "update phase_transitions set created_at = created_at - 130"
