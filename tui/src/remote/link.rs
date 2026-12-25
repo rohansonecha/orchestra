@@ -368,6 +368,8 @@ struct Link {
 
     save_wanted: Option<Instant>,
     saved: Instant,
+    /// When the transcript last grew.
+    wrote: Instant,
     save_failing: Option<Instant>,
     /// When the last save that ended was started, failed or not.
     tried: Instant,
@@ -490,6 +492,7 @@ impl Link {
             pushed: Vec::new(),
             save_wanted: None,
             saved: now,
+            wrote: now,
             save_failing: None,
             tried: now,
             save_after: now,
@@ -743,7 +746,8 @@ impl Link {
         };
         let state = app::classify_pane(&text);
         let working = state == PaneState::Working;
-        let stopped = self.worked && !working;
+        // A turn can be shorter than the time between two looks.
+        let stopped = !working && (self.worked || self.wrote > self.saved);
         self.worked = working;
         let due = self.saved.elapsed() > SAVE_EVERY && self.active > self.saved;
         if stopped || due {
@@ -1245,7 +1249,19 @@ impl Link {
             Some("save") => Ask::Save,
             Some("sleep") => Ask::Sleep,
             _ => {
-                let state = json!({"ok": true, "asleep": self.asleep, "error": self.error});
+                let state = json!({
+                    "ok": true,
+                    "asleep": self.asleep,
+                    "error": self.error,
+                    "job": self.job.map(|j| format!("{j:?}")),
+                    "agent": self.agent,
+                    "shown": self.shown,
+                    "wanted": self.wanted,
+                    "pending": self.pending(),
+                    "working": self.worked,
+                    "cpu_percent": self.status.as_ref().map(|s| s.cpu_percent),
+                    "quiet_secs": self.active.elapsed().as_secs(),
+                });
                 let _ = writeln!(s, "{state}");
                 return None;
             }
@@ -1486,6 +1502,7 @@ impl Link {
             f.set_len(0).map_err(|e| e.to_string())?;
         }
         f.write_all(new).map_err(|e| e.to_string())?;
+        self.wrote = Instant::now();
         if self.logs.insert(h.key.clone(), 1).is_none() {
             write_json(&self.dir.join("logs.json"), &self.logs);
         }
