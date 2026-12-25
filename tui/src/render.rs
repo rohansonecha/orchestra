@@ -1045,6 +1045,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             app.kanban_scrolled_off = None;
         }
     }
+    app.kanban_drawn_selection = Some(app.selection_key());
     app.kanban_layout = layout;
 }
 
