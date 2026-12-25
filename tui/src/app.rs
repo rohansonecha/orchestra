@@ -5008,8 +5008,16 @@ impl App {
 
     /// Bring a stopped session back: start its agent again on its own
     /// transcript (pi --continue, claude --resume, codex resume), in its
-    /// directory, under the same name.
+    /// directory, under the same name. Not while `orchestra task worker
+    /// promote` moves it: it would start in its old folder.
     pub(crate) fn resume_session(&mut self, idx: usize) -> String {
+        let sess = &mut self.sessions[idx];
+        let Some(_delivery) = commands::try_delivery_lock(&sess.name) else {
+            return format!(
+                "{} is being moved; try again in a moment",
+                sess.display_title()
+            );
+        };
         match self.change_session(idx, session::resume) {
             Ok(()) => {
                 let msg = format!("Resuming {}", self.sessions[idx].display_title());

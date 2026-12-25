@@ -145,9 +145,10 @@ pub fn promote(
     if let Err(e) = written {
         eprintln!("cannot write {}: {e}", plan.display());
     }
-    // Enter on the board resumes without the lock: an agent it started
-    // meanwhile runs in the old folder.
+    // Another process may have started the agent in the old folder or saved
+    // its old copy meanwhile, and `resume` takes the folder that is on disk.
     session::kill_tmux(name);
+    session::save_session(&sess);
     // An error is not final: `resume_and_send` tries again and reports it.
     let _ = session::resume(&mut sess);
     // `resume_and_send` takes the same lock and would wait for ever.

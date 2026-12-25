@@ -198,7 +198,7 @@ unset \$(git rev-parse --local-env-vars)
 if command tmux -L "$ORCHESTRA_TMUX_SOCKET" has-session -t "=$W5" 2>/dev/null; then
     cd "$SHARED" && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m late
 fi
-# Somebody resumes it on the board, which does not wait for the promote.
+# Another process starts its agent in the old folder, without the lock.
 command tmux -L "$ORCHESTRA_TMUX_SOCKET" new-session -d -s "$W5" -c "$SHARED" "sleep 60"
 EOF
 chmod +x "$HOOK"
@@ -218,8 +218,22 @@ commit "$SHARED" "just before"
     hold_db 2.7
     wait "$sender" && echo 0 > "$HOME/sender.rc"
 ) & SENDER=$!
-promote "$W5"
+# It also saves its old copy, at the worst moment: when the promote ends that
+# agent, just before it resumes the worker.
+STATE5="$HOME/.orchestra/sessions/$W5/state.json"
+cp "$STATE5" "$HOME/old-state.json"
+mkdir "$HOME/wrap"
+cat > "$HOME/wrap/tmux" <<EOF
+#!/bin/bash
+if [[ " \$* " = *" kill-session "* ]] && [ -e "$HOME/hook-started" ] && [ -e "$HOME/old-state.json" ]; then
+    mv "$HOME/old-state.json" "$STATE5"
+fi
+exec "$(type -P tmux)" "\$@"
+EOF
+chmod +x "$HOME/wrap/tmux"
+PATH="$HOME/wrap:$PATH" promote "$W5"
 wait "$SENDER" || true
+check "race: the old copy was saved" "$([ -e "$HOME/old-state.json" ] || echo yes)" yes
 rm "$HOOK"
 NEW5="$REPO/.orchestra/worktrees/$W5"
 check "race: exit 0" "$RC $([ "$RC" = 0 ] || echo "$OUT")" "0 "
