@@ -312,7 +312,7 @@ ln -sf ~/.cargo/bin/* /usr/local/bin/
 
 `orchestra remote list` shows every box; `wake`, `sleep`, `save` and `end <session>` act on one, and `sweep` ends unused ones now.
 
-**Limits.** No Codex. An agent on a Sailbox cannot publish artifacts (`orchestra artifact`). The agent's own timers stop while its box sleeps; `/loop` runs here and wakes it. GitHub's GraphQL API is refused, and with it `gh pr create`; agents are told to use the REST API.
+**Limits.** No Codex. An agent on a Sailbox cannot publish artifacts (`orchestra artifact`), and an orchestrator on one cannot start sub-tasks, because `orchestra spawn` is refused from a box; it can start workers. The agent's own timers stop while its box sleeps; `/loop` runs here and wakes it. GitHub's GraphQL API is refused, and with it `gh pr create`; agents are told to use the REST API.
 
 ### Sessions from outside orchestra
 
