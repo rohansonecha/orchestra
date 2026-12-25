@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use super::proto::{
     self, file_frames, mtime_ms, safe_key, Assembler, Call, CallReply, Decoder, Exit, FileHead,
     Frame, From, HostHello, LinkHello, Start, Status, CHUNK,
@@ -135,6 +137,46 @@ pub fn snapshot_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What the host notes for `remote-status`, when it changes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Noted {
+    /// When the agent last wrote to its terminal, in unix seconds.
+    output_at: u64,
+    cpu_percent: u32,
+    agent_alive: bool,
+}
+
+/// The answer of `orchestra remote-status`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Quiet {
+    /// Seconds since the agent's last output.
+    pub secs: u64,
+    pub cpu_percent: u32,
+    pub agent_alive: bool,
+}
+
+fn noted_path() -> PathBuf {
+    paths::state_dir().join("remote-host.state")
+}
+
+/// `orchestra remote-status`: how busy the box is, as JSON, for a main machine
+/// that has no link to it.
+pub fn status_cli() -> Result<(), String> {
+    let n: Noted = if host_lock().map_err(|e| e.to_string())?.is_some() {
+        Noted::default() // no host runs, and so no agent
+    } else {
+        let text = std::fs::read_to_string(noted_path()).map_err(|e| e.to_string())?;
+        serde_json::from_str(&text).map_err(|e| e.to_string())?
+    };
+    let quiet = Quiet {
+        secs: session::unix_now().saturating_sub(n.output_at),
+        cpu_percent: n.cpu_percent,
+        agent_alive: n.agent_alive,
+    };
+    println!("{}", serde_json::json!(quiet));
+    Ok(())
+}
+
 /// Where work from the main machine is kept in the box's repo.
 pub const IN: &str = "refs/orchestra/in";
 
@@ -182,6 +224,7 @@ pub fn must_forward(command: Option<&str>) -> bool {
         "remote-host",
         "remote-snapshot",
         "remote-apply",
+        "remote-status",
         "agent-env",
         "claude-new",
         "claude-open",
@@ -318,6 +361,8 @@ struct Host {
     scanned: Instant,
     measured: Instant,
     cpu: Option<u64>,
+    output_at: u64,
+    noted: Noted,
 }
 
 fn blocked(e: &std::io::Error) -> bool {
@@ -346,6 +391,8 @@ impl Host {
             scanned: Instant::now(),
             measured: Instant::now(),
             cpu: None,
+            output_at: session::unix_now(),
+            noted: Noted::default(),
         })
     }
 
@@ -420,7 +467,10 @@ impl Host {
         for _ in 0..16 {
             let Some(a) = &mut self.agent else { return };
             match a.tty.read(&mut buf) {
-                Ok(n) if n > 0 => self.ring.push(&buf[..n]),
+                Ok(n) if n > 0 => {
+                    self.ring.push(&buf[..n]);
+                    self.output_at = session::unix_now();
+                }
                 Err(e) if blocked(&e) => return,
                 // EIO: every process has closed the terminal.
                 _ => {
@@ -780,14 +830,16 @@ impl Host {
 
     // --- status ---
 
-    /// Tell the link how busy the box is, when that changed.
+    /// Tell the link how busy the box is, when that changed, and note it for
+    /// when there is no link.
     fn measure(&mut self) {
         let now = cpu_ticks();
         let took = self.measured.elapsed().as_secs_f64();
         let ticks = self.cpu.map_or(0, |before| now.saturating_sub(before));
         // Too short a time says nothing.
         let known = self.link.as_ref().and_then(|l| l.status.clone());
-        let cpu_percent = if took >= 1.0 {
+        let whole = took >= 1.0;
+        let cpu_percent = if whole {
             self.cpu = Some(now);
             self.measured = Instant::now();
             // Safety: sysconf has no preconditions.
@@ -804,6 +856,17 @@ impl Host {
                     .is_some_and(|p| commands::runs_agent(&p))
             }),
         };
+        let noted = Noted {
+            output_at: self.output_at,
+            cpu_percent,
+            agent_alive: status.agent_alive,
+        };
+        if whole && noted != self.noted {
+            let text = serde_json::to_vec(&noted).unwrap_or_default();
+            if write_whole(&noted_path(), &text).is_ok() {
+                self.noted = noted;
+            }
+        }
         if known.as_ref() != Some(&status) {
             self.send(&Frame::Status(status.clone()));
             // Nothing goes to a link before its hello.

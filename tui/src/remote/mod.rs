@@ -326,6 +326,13 @@ fn snapshot_in(
     Ok((snap, refs, !v["bundle"].is_null()))
 }
 
+/// How busy the agent in a box is, asked without a link.
+fn status_of(sail: &Sail, box_id: &str) -> Result<host::Quiet, String> {
+    let script = format!("{} remote-status", sq(&box_bin()));
+    let out = setup::run(sail, box_id, &script, 30)?;
+    serde_json::from_str(out.trim()).map_err(|_| "the Sailbox sent a bad status".into())
+}
+
 fn bundle_from(sail: &Sail, box_id: &str) -> Result<work::Temp, String> {
     let file = work::Temp::new("bundle");
     let from = paths::state_dir().join("work.bundle");

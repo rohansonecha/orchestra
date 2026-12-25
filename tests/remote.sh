@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life pair aside heads quiet link lost done upgrade calls branch" # the longest first
+PARTS="web life pair aside heads quiet unlinked link lost done upgrade calls branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -250,6 +250,25 @@ test_link() {
     ok "to answer" answers "[5] you said: good morning"
     check "no message came twice" "$(grep -c '"type": "user"' "$LOG")" 5
     check "in one box" "$(sail "len(s['boxes'])")" 1
+}
+
+test_unlinked() {
+    echo "--- the pane ends without a stop: the box sleeps all the same ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: (sleep 5; echo late > late.txt) > /dev/null 2>&1 &"
+    send "work 8"
+    sleep 1
+    tmux kill-session -t "=$S"
+    sleep 5
+    check "not while its agent works" "$(box sb_1)" running
+    ok "it sleeps when the agent waits" until_true 40 asleep sb_1
+    ok "and its work is here" test -f "$WT/late.txt"
+    local wakes; wakes="$(box sb_1 wakes)"
+    sleep 6
+    check "nothing wakes it" "$(box sb_1 wakes)" "$wakes"
+    ( cd "$REPO" && "$BIN" resume "$S" "good morning" ) > "$HOME/resumed" 2>&1 || cat "$HOME/resumed"
+    ok "a resume goes on with it" answers "[4] you said: good morning" 40
 }
 
 test_lost() {

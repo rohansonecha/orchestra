@@ -397,11 +397,11 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no remote session {id}"))?;
     let dir = super::dir(&sess.id);
     std::fs::create_dir_all(&dir)?;
-    // An older link of this session may still save the work.
-    let lock = crate::lead::open_lock(&dir, "link").map_err(anyhow::Error::msg)?;
+    // An older link of this session, or upkeep.rs, may still save the work.
+    let lock = open_lock(&sess.id).map_err(anyhow::Error::msg)?;
     let started = Instant::now();
     while lock.0.try_lock().is_err() {
-        if started.elapsed() > Duration::from_secs(150) {
+        if started.elapsed() > Duration::from_secs(600) {
             anyhow::bail!("another program holds this session's Sailbox");
         }
         if started.elapsed().as_millis() < 100 {
@@ -426,6 +426,11 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     drop(raw);
     // A thread may still wait for Sail; nothing here depends on it.
     std::process::exit(0);
+}
+
+/// Held by the link of a session as long as it runs.
+pub fn open_lock(session_id: &str) -> Result<crate::lead::LockFile, String> {
+    crate::lead::open_lock(&super::dir(session_id), "link")
 }
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
@@ -561,12 +566,17 @@ impl Link {
         }
     }
 
-    /// The pane closes: let a save or sleep that runs end first.
+    /// The pane closes: let a save or sleep that runs end first, and carry out
+    /// a sleep that was asked for.
     fn finish(&mut self) {
         let started = Instant::now();
-        while matches!(self.job, Some(Job::Save | Job::Sleep))
-            && started.elapsed() < Duration::from_secs(120)
-        {
+        while started.elapsed() < Duration::from_secs(120) {
+            if self.job.is_none() && !self.asleep && self.sleep_next.is_some() {
+                self.start_sleep();
+            }
+            if !matches!(self.job, Some(Job::Save | Job::Sleep)) {
+                return;
+            }
             if let Ok(e) = self.rx.recv_timeout(Duration::from_millis(100)) {
                 self.event(e);
             }

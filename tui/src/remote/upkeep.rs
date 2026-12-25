@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use super::{setup, RemoteBox, Saved};
+use super::{link, setup, RemoteBox, Saved};
+use crate::config::Config;
 use crate::db::Db;
 use crate::paths;
 use crate::sailbox::{BoxInfo, Sail};
@@ -15,6 +16,11 @@ use crate::session::{self, unix_now, Session, StopReason};
 use crate::spawn;
 
 const LIST_EVERY: u64 = 30;
+/// A box that runs without a link this long is asked whether its agent works,
+const NO_LINK: u64 = 180;
+/// and sleeps when the agent has been quiet this long. Else it is asked again
+/// after as long.
+const QUIET: u64 = 120;
 const COST_EVERY: u64 = 300;
 const ORPHANS_EVERY: u64 = 600;
 const ORPHANS_IDLE: u64 = 3600;
@@ -156,6 +162,8 @@ struct Times {
     withdrawn: u64,
     /// External id to the last failed end.
     ends: HashMap<String, u64>,
+    /// External id of a box that runs without a link to when it is asked.
+    ask: HashMap<String, u64>,
 }
 
 static TIMES: Mutex<Option<Times>> = Mutex::new(None);
@@ -202,12 +210,13 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
     } else {
         ORPHANS_EVERY
     };
-    let list_due = !live.is_empty() && since(t.listed) >= LIST_EVERY;
+    let list_due = !live.is_empty() && since(t.listed) >= soon(LIST_EVERY);
     let cost_due = since(t.cost) >= COST_EVERY;
     let orphans_due = since(t.orphans) >= orphans;
     if list_due {
         t.listed = now;
-        states(db, &live)?;
+        let running = states(db, &live)?;
+        unlinked(db, &mut t.ask, &running, now);
         if let Err(e) = setup::refresh_tokens(db) {
             super::log(&format!("tokens not renewed: {e}"));
         }
@@ -234,8 +243,62 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
     Ok(())
 }
 
-/// Note the states Sail lists; a list wakes no box.
-fn states(db: &Db, rows: &[RemoteBox]) -> Result<(), String> {
+/// A wait of `secs`; tests/remote.sh does not wait that long.
+fn soon(secs: u64) -> u64 {
+    if crate::tmux::test_mode() {
+        return secs.min(Config::load().remote.sleep_after().as_secs());
+    }
+    secs
+}
+
+/// Put to sleep the boxes among `running` that have no link to do it: their
+/// pane ended without a stop. `ask`: when each is asked.
+fn unlinked(db: &Db, ask: &mut HashMap<String, u64>, running: &[&RemoteBox], now: u64) {
+    ask.retain(|x, _| running.iter().any(|r| r.external_id == *x));
+    for row in running.iter().filter(|r| r.ready_at > 0) {
+        // A link that starts meanwhile waits for this lock.
+        let lock = link::open_lock(&row.session_id);
+        let Ok(_lock) = lock.and_then(|l| match l.0.try_lock() {
+            Ok(()) => Ok(l),
+            Err(e) => Err(e.to_string()),
+        }) else {
+            ask.remove(&row.external_id);
+            continue;
+        };
+        let at = ask
+            .entry(row.external_id.clone())
+            .or_insert(now + soon(NO_LINK));
+        if now < *at {
+            continue;
+        }
+        *at = now + soon(QUIET);
+        if let Err(e) = sleep_if_quiet(db, row) {
+            super::log(&format!("{} runs without a link: {e}", row.box_id));
+        }
+    }
+}
+
+fn sleep_if_quiet(db: &Db, row: &RemoteBox) -> Result<(), String> {
+    let sail = Sail::open().map_err(setup::said)?;
+    let q = super::status_of(&sail, &row.box_id)?;
+    if q.secs < soon(QUIET) || q.cpu_percent > 5 {
+        return Ok(());
+    }
+    let saved = super::save_box(db, row, true);
+    sail.sleep(&row.box_id).map_err(setup::said)?;
+    super::log(&format!("{} had no link; it sleeps", row.box_id));
+    let noted = match &saved {
+        Ok(_) => db.remote_slept(&row.external_id),
+        // Its disk keeps the work; the next save tries again.
+        Err(_) => db.remote_set_state(&row.external_id, super::SLEEPING, ""),
+    };
+    noted.map_err(|e| format!("DB write failed: {e}"))?;
+    saved.map(|_| ()).map_err(|e| format!("not saved: {e}"))
+}
+
+/// Note the states Sail lists; a list wakes no box. The rows of those that run.
+fn states<'a>(db: &Db, rows: &'a [RemoteBox]) -> Result<Vec<&'a RemoteBox>, String> {
+    let mut running = Vec::new();
     let sail = Sail::open().map_err(setup::said)?;
     let app = sail.app_id(super::app_name()).map_err(setup::said)?;
     let boxes = sail.list(&app).map_err(setup::said)?;
@@ -255,12 +318,15 @@ fn states(db: &Db, rows: &[RemoteBox]) -> Result<(), String> {
             }
             continue;
         };
+        if found.is_some_and(|b| b.status == "running") {
+            running.push(row);
+        }
         if state != row.state && state != super::STARTING {
             // Not when the link has written since: it knows better.
             let _ = db.remote_seen(&row.external_id, &row.state, state);
         }
     }
-    Ok(())
+    Ok(running)
 }
 
 /// Read what each box has cost that ran, or ended, since the last time.
