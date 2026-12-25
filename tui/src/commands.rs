@@ -1294,14 +1294,15 @@ fn unsent(name: &str, text: &str) -> bool {
 /// five times. The box may still hold it then: the caller finds out whether
 /// the agent took it. The caller holds the send lock and has claimed the send.
 /// `before`: the screen with the input box (`capture_e`) just before; as long
-/// as it stays the same, the agent has not read the text.
+/// as it stays the same, the agent has not read the text. Returns how many
+/// Enters were pressed: after none, the text still waits in the box.
 fn type_and_enter(
     name: &str,
     backend: Backend,
     message: &Message,
     state: &AtomicU8,
     before: Option<&str>,
-) -> Result<(), SendError> {
+) -> Result<u32, SendError> {
     let typed = type_message(name, backend, message);
     let typed_at = Instant::now();
     delivery_log::step("type");
@@ -1335,12 +1336,11 @@ fn type_and_enter(
     let text = message.plain();
     let enters = match may_enter(drawn, screen.as_deref(), &text, backend) {
         true => press_enter(name, &text),
-        // The caller finds out whether the agent took it all the same.
         false => 0,
     };
     delivery_log::note("enters", enters);
     delivery_log::step("enter");
-    Ok(())
+    Ok(enters)
 }
 
 /// Whether the first Enter after typing `text` is safe on `screen_e`
@@ -1362,7 +1362,8 @@ fn may_enter(drawn: Drawn, screen_e: Option<&str>, text: &str, backend: Backend)
 }
 
 /// `screen` with an empty input box where it holds the typed `text`: a message
-/// such as "1. yes" would look like a menu there.
+/// such as "1. yes" would look like a menu there. pi draws its questions
+/// between two rules too, so there only the message and nothing else counts.
 fn without_typed(screen: &str, text: &str, backend: Backend) -> String {
     let lines: Vec<&str> = screen.lines().collect();
     let rules: Vec<usize> = (0..lines.len()).filter(|i| is_rule(lines[*i])).collect();
@@ -1370,8 +1371,11 @@ fn without_typed(screen: &str, text: &str, backend: Backend) -> String {
         return screen.into();
     };
     let input = lines[a + 1..b].join("\n");
-    let is_box = backend == Backend::Pi || input.trim_start().starts_with(['❯', '>', '!']);
-    if !is_box || !box_holds(&input, text) {
+    let typed = match backend {
+        Backend::Pi => squash(&input) == squash(text),
+        _ => input.trim_start().starts_with(['❯', '>', '!']) && box_holds(&input, text),
+    };
+    if !typed {
         return screen.into();
     }
     [&lines[..=a], &["❯ "], &lines[b..]].concat().join("\n")
@@ -1462,7 +1466,7 @@ fn send_checked_now(
     }
     let mut deadline = Instant::now() + BOX_WAIT;
     let mut accepted = false;
-    let (m, ready) = loop {
+    let (m, ready, entered) = loop {
         let ready = wait_for_box(name, sess, state, deadline, sess.is_some() && !accepted);
         delivery_log::step("box");
         let ready = ready?;
@@ -1494,13 +1498,13 @@ fn send_checked_now(
             Shown::Box(screen) => Some(screen.as_str()),
             Shown::Unknown => None,
         };
-        type_and_enter(name, backend, message, state, before)?;
-        break (m, ready);
+        let enters = type_and_enter(name, backend, message, state, before)?;
+        break (m, ready, enters > 0);
     };
     let taken = match (sess, &m, backend) {
-        (Some(s), Some(m), Backend::Claude) => wait_for_receipt(name, s, m, text),
+        (Some(s), Some(m), Backend::Claude) => wait_for_receipt(name, s, m, text, entered),
         // Not an agent orchestra can read: only its box can tell.
-        _ if ready == Ready::Unknown => match unsent(name, text) {
+        _ if ready == Ready::Unknown => match !entered || unsent(name, text) {
             true => Err(not_taken(name)),
             false => Ok(()),
         },
@@ -1611,9 +1615,17 @@ impl TypedText {
 }
 
 /// Wait until the transcript of `sess` holds `text`, written after `m`.
-/// Presses no key: a question may have opened.
-fn wait_for_receipt(name: &str, sess: &Session, m: &Mark, text: &str) -> Result<(), SendError> {
-    let no_receipt = leaves_no_row(text);
+/// Presses no key: a question may have opened. Unless Enter was pressed
+/// (`entered`), only the transcript counts: a screen without the text may be
+/// that question, not a command that ran.
+fn wait_for_receipt(
+    name: &str,
+    sess: &Session,
+    m: &Mark,
+    text: &str,
+    entered: bool,
+) -> Result<(), SendError> {
+    let no_receipt = entered && leaves_no_row(text);
     let mut typed = TypedText::new();
     let mut read_at: Option<Instant> = None;
     let mut covered_since: Option<Instant> = None;
@@ -2878,6 +2890,21 @@ mod tests {
             &boxed("clean up", status),
             "clean up"
         ));
+    }
+
+    #[test]
+    fn a_short_message_does_not_hide_a_pi_question() {
+        let trust = format!(
+            "{RULE30}\n Trust project folder?\n /tmp/x/repo\n → Trust\n   Do not trust\n \
+             ↑↓ navigate  enter select  escape/ctrl+c cancel\n{RULE30}\n"
+        );
+        let boxed = format!("{RULE30}\n1. yes\n{RULE30}\n ~/repo (main)\n");
+        for drawn in [Drawn::AtOnce, Drawn::Later] {
+            for text in ["no", "Trust"] {
+                assert!(!may_enter(drawn, Some(&trust), text, Backend::Pi), "{text}");
+            }
+            assert!(may_enter(drawn, Some(&boxed), "1. yes", Backend::Pi));
+        }
     }
 
     #[test]

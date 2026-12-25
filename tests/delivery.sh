@@ -173,6 +173,14 @@ test_refused() {
     sleep 4
     check "asks: exit 0" "$RC $OUT" "0 Resumed fake."
     check "asks: the permission prompt gets no Enter" "$(count Enter "$HOME/fake-approved")" ""
+
+    # The prompt covers the box, as a panel that a command opens does.
+    reset asks-early; "$BIN" resume fake > /dev/null; sleep 2
+    start_serve
+    reply "/compact" refused-msg-1 > /dev/null
+    until_true 40 outbox_is "state='sending'" 0 || true
+    check "asks before Enter: a command is not sent" "$(outbox "select id, state from outbox")" "refused-msg-1|failed"
+    check "asks before Enter: the prompt gets no Enter" "$(count Enter "$HOME/fake-approved")" ""
 }
 
 test_unconfirmed() {

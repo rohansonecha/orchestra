@@ -17,6 +17,7 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  Enter $HOME/offer-installed; then `box`
   asks           `box`, but the first Enter also opens a permission prompt, with
                  the message above it; an Enter there goes in $HOME/fake-approved
+  asks-early     `box`, but the first text typed opens that prompt, before Enter
   chat           `box`, and it answers "You said: <text>", also to the prompt
                  a new session starts with; while the file $HOME/fake-drop
                  exists it is `drop`. The text "open a panel" opens one
@@ -365,6 +366,8 @@ def box(sid, mode, typed):
                 text += "\n"
             text += run
             shown += run
+        if mode == "asks-early":
+            permission_prompt("an earlier message", typed)
         show()
 
 
