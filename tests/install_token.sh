@@ -10,7 +10,8 @@ CLEAN="https://github.com/rohansonecha/orchestra.git"
 TOKEN="ghp_faketoken"
 LEAKED="https://x-access-token:$TOKEN@github.com/rohansonecha/orchestra.git"
 
-T="$(mktemp -d)"
+source "$ROOT/tests/lib/tmp.sh"
+T="$(orch_test_mktemp)"
 trap 'rm -rf "$T"' EXIT
 export HOME="$T/home"
 unset GH_TOKEN GITHUB_TOKEN GH_PATH GIT_CONFIG_GLOBAL XDG_CONFIG_HOME ORCHESTRA_REPO
