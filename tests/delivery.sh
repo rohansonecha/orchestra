@@ -7,18 +7,23 @@
 #   bash tests/delivery.sh            every part
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
-#                                     marks, suspend, broken)
+#                                     marks, suspend, broken, stall)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
 BIN="$(realpath "$BIN")"
 source "$TESTS/lib/tmux-isolation.sh"
 SERVE=""
-cleanup() { [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true; orch_test_cleanup; }
+FROZEN=""
+cleanup() { thaw; [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true; orch_test_cleanup; }
+# Stop process $1 for $2 seconds; also a part that fails lets it go on.
+freeze() { stop_pid "$1"; sleep "$2"; thaw; }
+stop_pid() { kill -STOP "$1"; FROZEN="$1"; }
+thaw() { [ -z "$FROZEN" ] || kill -CONT "$FROZEN" 2>/dev/null || true; FROZEN=""; }
 trap cleanup EXIT
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 # tmux replaces box characters with `_` outside a UTF-8 locale.
@@ -120,6 +125,9 @@ test_send() {
     send "a second one"
     check "running: exit 0" "$RC $OUT" "0 fake is already running."
     check "running: in the transcript once" "$(count "a second one" "$TRANSCRIPT")" 1
+    send "1. yes, 2. no"
+    check "looks like a menu: exit 0" "$RC $OUT" "0 fake is already running."
+    check "looks like a menu: in the transcript once" "$(count "1. yes, 2. no" "$TRANSCRIPT")" 1
     # Scrolled up, tmux takes typed letters as copy-mode keys. A newer session
     # must not get the keys that leave the mode.
     tmux new-session -d -s newer "sleep 60"
@@ -165,6 +173,14 @@ test_refused() {
     sleep 4
     check "asks: exit 0" "$RC $OUT" "0 Resumed fake."
     check "asks: the permission prompt gets no Enter" "$(count Enter "$HOME/fake-approved")" ""
+
+    # The prompt covers the box, as a panel that a command opens does.
+    reset asks-early; "$BIN" resume fake > /dev/null; sleep 2
+    start_serve
+    reply "/compact" refused-msg-1 > /dev/null
+    until_true 40 outbox_is "state='sending'" 0 || true
+    check "asks before Enter: a command is not sent" "$(outbox "select id, state from outbox")" "refused-msg-1|failed"
+    check "asks before Enter: the prompt gets no Enter" "$(count Enter "$HOME/fake-approved")" ""
 }
 
 test_unconfirmed() {
@@ -499,6 +515,8 @@ print(json.dumps([["one\ntwo\x1b[201~\nthree\nfour\nfive", True]]))')" marks-esc
     "$BIN" send fake "$(python3 -c 'print("x" * 899 + "y")')" || true
     check "orchestra send: tagged" "$(newest_is "$parts")" exact
     outbox_empty "orchestra send"
+    check "orchestra send: one line in deliver.log" \
+        "$(count " direct - session=fake " "$HOME/.orchestra/logs/deliver.log")" 1
 
     reset box; "$BIN" resume fake > /dev/null
     CLAUDE_CODE_SESSION_ID="$ID" "$BIN" send fake "a short one" || true
@@ -608,6 +626,68 @@ EOF
     reset quotes; send "to a healthy agent"
     check "quotes the message: exit 0" "$RC $OUT" "0 Resumed fake."
     check "quotes the message: in the transcript once" "$(count "to a healthy agent" "$TRANSCRIPT")" 1
+}
+
+# The pid of the fake agent of this test.
+agent_pid() {
+    local f
+    for f in $(grep -lszxF -- "HOME=$HOME" /proc/[0-9]*/environ 2>/dev/null); do
+        f="${f%/environ}"
+        # No `| grep -q`: it ends at the first match, and `tr`, with a whole
+        # system prompt to write, then fails the pipe.
+        [[ "$(tr '\0' ' ' 2>/dev/null < "$f/cmdline")" != "claude "*fake-claude* ]] || echo "${f#/proc/}"
+    done
+}
+deliver_line() { grep -F " reply $1 " "$HOME/.orchestra/logs/deliver.log" 2>/dev/null || true; }
+logged() { [ -n "$(deliver_line "$1")" ]; }
+
+test_stall() {
+    echo "--- a frozen agent, a frozen tmux ---"
+    local pid
+    reset box; "$BIN" resume fake > /dev/null; sleep 2
+    start_serve
+    pid="$(agent_pid)"
+    check "agent: one is running" "$(wc -w <<<"$pid")" 1
+    reply "to a frozen agent" stall-msg-1 > /dev/null
+    # Frozen with the text in its box, before the first Enter (300 ms).
+    for _ in $(seq 100); do
+        ! tmux capture-pane -p -t =fake: | grep -q "to a frozen agent" || break
+        sleep 0.02
+    done
+    freeze "$pid" 8
+    until_true 30 logged stall-msg-1 || true
+    check "agent: in the transcript once" "$(count "to a frozen agent" "$TRANSCRIPT")" 1
+    check "agent: no row left" "$(outbox "select state, error from outbox")" ""
+    check "agent: one line in deliver.log" "$(deliver_line stall-msg-1 | wc -l)" 1
+    check "agent: the line says sent, after 5 Enters" \
+        "$(deliver_line stall-msg-1 | grep -o 'ms sent |\|enters=5' | paste -sd' ')" "ms sent | enters=5"
+
+    # Frozen before anything is typed: its screen never shows the text.
+    stop_pid "$pid"
+    reply "to an agent that sleeps" stall-msg-4 > /dev/null
+    sleep 25; thaw
+    until_true 30 logged stall-msg-4 || true
+    check "agent, 25 s: in the transcript once" "$(count "to an agent that sleeps" "$TRANSCRIPT")" 1
+    check "agent, 25 s: no row left" "$(outbox "select state, error from outbox")" ""
+    check "agent, 25 s: the line says sent" "$(has "ms sent |" "$(deliver_line stall-msg-4)")" yes
+
+    pid="$(tmux display-message -p '#{pid}')"
+    reply "to a tmux that comes back" stall-msg-2 > /dev/null
+    freeze "$pid" 5
+    until_true 30 logged stall-msg-2 || true
+    check "tmux, 5 s: in the transcript once" "$(count "to a tmux that comes back" "$TRANSCRIPT")" 1
+    check "tmux, 5 s: no row left" "$(outbox "select state, error from outbox")" ""
+
+    stop_serve; export ORCHESTRA_TEST_TMUX_SECS=2; start_serve; unset ORCHESTRA_TEST_TMUX_SECS
+    reply "to a tmux that hangs" stall-msg-3 > /dev/null
+    freeze "$pid" 8
+    until_true 30 logged stall-msg-3 || true
+    check "tmux, over the limit: failed, with the reason" \
+        "$(has "failed|" "$(outbox "select state, error from outbox")") $(has "tmux did not answer" "$(outbox "select error from outbox")")" "yes yes"
+    sleep 5
+    check "tmux, over the limit: at most once" \
+        "$([ "$(count "to a tmux that hangs" "$TRANSCRIPT")" -le 1 ] && echo yes)" yes
+    check "tmux, over the limit: the line says failed" "$(has "ms failed: " "$(deliver_line stall-msg-3)")" yes
 }
 
 [ $# -gt 0 ] || set -- $PARTS

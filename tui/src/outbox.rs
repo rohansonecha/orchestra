@@ -13,11 +13,14 @@
 //
 // Both chats (phone and TUI) show the rows of their session.
 
+use std::io::ErrorKind;
 use std::sync::atomic::AtomicU8;
+use std::time::Instant;
 
-use crate::app::{pane_state, PaneState};
+use crate::app::{try_pane_state, PaneState};
 use crate::commands::{self, SendError};
 use crate::db::Db;
+use crate::delivery_log;
 use crate::message::Message;
 use crate::session::{self, Session};
 use crate::spawn;
@@ -110,20 +113,32 @@ fn send_to(sess: &mut Session, message: &Message) -> Result<(), SendError> {
 }
 
 /// Send row `id`, already claimed as `sending`: gone once delivered, else
-/// `failed` with the reason. Never retries.
-pub fn deliver(id: &str) {
-    let Some(Some(row)) = with_db("read a reply", |db| db.outbox_read(id)) else {
+/// `failed` with the reason. Never retries. For the delivery log: the message
+/// was `asked` for, and its row `stored`, at these times.
+pub fn deliver(id: &str, asked: Instant, stored: Instant) {
+    let _log = delivery_log::start("reply", id, "-", asked);
+    delivery_log::step_at("store", stored);
+    let row = with_db("read a reply", |db| db.outbox_read(id));
+    delivery_log::step("pickup");
+    let Some(Some(row)) = row else {
         crate::watch::log(&format!("outbox {id}: no such message"));
+        delivery_log::end("failed: no such message");
         return;
     };
     let sent = match spawn::find_session(&row.session_id) {
-        Some(mut s) => send_to(&mut s, &row.message()),
+        Some(mut s) => {
+            delivery_log::to_session(&s.name);
+            send_to(&mut s, &row.message())
+        }
         None => Err(SendError::NotTyped("not sent: the session is gone".into())),
     };
     if let Err(e) = &sent {
         crate::watch::log(&format!("reply {id} not delivered: {e}"));
     }
-    settle(id, &sent.map_err(String::from));
+    let sent = sent.map_err(String::from);
+    settle(id, &sent);
+    delivery_log::step("record");
+    delivery_log::end_with(&sent);
 }
 
 /// Send a message typed on the board. `row` is its outbox row, gone once the
@@ -134,10 +149,14 @@ pub fn send_stored(
     message: &Message,
     state: &AtomicU8,
 ) -> Result<(), SendError> {
+    let id = row.unwrap_or("-");
+    let _log = delivery_log::start("board", id, &sess.name, Instant::now());
     let sent = caught(|| commands::resume_and_send(sess, message, state));
     if let (Ok(()), Some(id)) = (&sent, row) {
         settle(id, &Ok(()));
+        delivery_log::step("record");
     }
+    delivery_log::end_with(&sent);
     sent
 }
 
@@ -181,33 +200,54 @@ pub fn notify(db: &Db, sess: &Session, text: &str) -> Told {
     if !commands::agent_alive(&sess.name) {
         return held(add(HELD).map(|_| ()));
     }
+    let asked = Instant::now();
     // Stored before it is typed: this process may end while it waits.
     let stored = add(SENDING);
+    let id = stored.as_deref().unwrap_or("-");
+    let _log = delivery_log::start("notice", id, &sess.name, asked);
+    delivery_log::step("store");
     let sent = caught(|| commands::send_to_session(&sess.name, &Message::pasted(text)));
-    let id = match stored {
-        Ok(id) => id,
+    let error = sent.as_ref().err().map(SendError::to_string);
+    let told = match stored {
+        Ok(id) => settle_notice(db, &id, sent, held),
         Err(e) => {
             crate::watch::log(&format!("notice to {} not stored: {e}", sess.name));
-            return match sent {
+            match sent {
                 Ok(()) => Told::Sent,
                 Err(e) => Told::Failed(e.to_string()),
-            };
+            }
         }
     };
+    delivery_log::step("record");
+    delivery_log::end(&match &told {
+        Told::Sent => "sent".into(),
+        Told::Held => format!("held: {}", error.unwrap_or_default()),
+        Told::Failed(e) => format!("failed: {e}"),
+    });
+    told
+}
+
+/// Record how sending notice `id` ended. `held` keeps it for `tick`.
+fn settle_notice(
+    db: &Db,
+    id: &str,
+    sent: Result<(), SendError>,
+    held: impl Fn(rusqlite::Result<()>) -> Told,
+) -> Told {
     match sent {
         Ok(()) => {
-            if let Err(e) = db.outbox_remove(&id) {
+            if let Err(e) = db.outbox_remove(id) {
                 crate::watch::log(&format!("notice {id} sent, but not removed: {e}"));
             }
             Told::Sent
         }
         Err(SendError::Unconfirmed(e)) => {
-            let _ = db.outbox_fail(&id, &e);
+            let _ = db.outbox_fail(id, &e);
             Told::Failed(e)
         }
         // Tried at 0: `tick` may send it as soon as the agent can take it.
         Err(e @ (SendError::NotTyped(_) | SendError::Cancelled)) => {
-            if db.outbox_claim(&id, SENDING, HELD, 0) {
+            if db.outbox_claim(id, SENDING, HELD, 0) {
                 held(Ok(()))
             } else {
                 Told::Failed(e.to_string())
@@ -251,10 +291,14 @@ pub fn settle_dead(db: &Db) {
 }
 
 /// Whether held notices may go to `sess` now: its agent runs and is not on a
-/// question, or it is a stopped project orchestrator, which this starts.
+/// question, or it is a stopped project orchestrator, which this starts. Not
+/// now when tmux does not answer.
 fn can_take(db: &Db, sess: &Session) -> bool {
     if commands::agent_alive(&sess.name) {
-        pane_state(&sess.name) != PaneState::Waiting
+        match try_pane_state(&sess.name) {
+            Ok(state) => state != PaneState::Waiting,
+            Err(e) => e.kind() != ErrorKind::TimedOut,
+        }
     } else {
         db.lead_of_session(&sess.id).is_some()
     }
@@ -290,14 +334,24 @@ pub fn tick(db: &Db, now: u64) {
             }
         }
     }
+    let mut claimed = Vec::new();
     for (session_id, mut rows) in held {
         let Some(sess) = spawn::find_session(&session_id).filter(|s| can_take(db, s)) else {
             continue;
         };
         rows.retain(|r| db.outbox_claim(&r.id, HELD, SENDING, now));
         if !rows.is_empty() {
-            std::thread::spawn(move || send_held(sess, rows));
+            claimed.push((sess, rows));
         }
+    }
+    if claimed.is_empty() {
+        return;
+    }
+    // Before they are typed: after a power loss, rows that are `held` again
+    // would be sent a second time.
+    db.sync("held notices");
+    for (sess, rows) in claimed {
+        std::thread::spawn(move || send_held(sess, rows));
     }
 }
 
@@ -308,6 +362,8 @@ fn send_held(mut sess: Session, rows: Vec<OutRow>) {
         .map(|r| r.text.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let first = rows.first().map_or("-", |r| r.id.as_str());
+    let _log = delivery_log::start("held", first, &sess.name, Instant::now());
     let sent = send_to(&mut sess, &Message::pasted(&text));
     crate::watch::log(&match &sent {
         Ok(()) => format!("{} held notices sent to {}", rows.len(), sess.name),
@@ -320,6 +376,12 @@ fn send_held(mut sess: Session, rows: Vec<OutRow>) {
             Err(e) => db.outbox_hold_again(&r.id, &e.to_string()),
         });
     }
+    delivery_log::step("record");
+    delivery_log::end(&match &sent {
+        Ok(()) => "sent".into(),
+        Err(SendError::Unconfirmed(e)) => format!("failed: {e}"),
+        Err(e) => format!("held: {e}"),
+    });
 }
 
 #[cfg(test)]
