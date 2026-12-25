@@ -874,7 +874,7 @@ pub struct WorkerStart<'a> {
 /// is sent it, resumed first when stopped; otherwise (or when resuming
 /// fails: `Started::Replaced`) a new session starts. The first of a role runs
 /// on the task's card, in the orchestrator's worktree. An extra one gets its
-/// own card and worktree, unless `same_card`; a replacement goes where the old
+/// own card and worktree, on a Sailbox too, unless `same_card`; a replacement goes where the old
 /// one was, and on from its last commit.
 pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Started, String> {
     let role = w.role;
@@ -935,8 +935,7 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
     if remote && w.no_repo {
         return Err("a remote agent needs a git repository: drop --no-repo".into());
     }
-    // A box has the documents of its own task only, and the brief is this one's.
-    let apart = w.parallel && !w.same_card && !remote && pick_worker(db, task_id, role).is_some();
+    let apart = w.parallel && !w.same_card && pick_worker(db, task_id, role).is_some();
     let from = apart.then(|| start_point(None, &orch));
     new_worker(db, task_id, w, &brief, &orch, from.as_ref(), remote).map(Started::New)
 }
@@ -1063,6 +1062,13 @@ fn new_worker(
     {
         return Err(e);
     }
+    let docs = paths::task_dir(task_id);
+    if remote && crate::remote::document_in(&docs, brief).is_none() {
+        return Err(format!(
+            "the brief of a worker on a Sailbox must be a file in {}: its box gets no other files",
+            docs.display()
+        ));
+    }
     let title = orch.display_title();
     let name = session::generate_name(&format!("{} {title}", role.as_str()));
     let prompt = worker_prompt(role, &title, task_id, brief);
@@ -1071,6 +1077,9 @@ fn new_worker(
     let mut sess = Session::new(name, prompt, dir, target.backend);
     sess.model = target.model.clone();
     sess.title = Some(worker_title(&title, role, brief, w.title));
+    sess.remote = remote;
+    // Its base, for the box's copy of the repo.
+    sess.base_ref = orch.base_ref.clone().filter(|_| remote);
     if let Some(from) = from {
         let task = db.task(task_id).ok_or("the task was deleted")?;
         let card = promote::start_apart(db, &task, role, &mut sess, brief, from)?;
@@ -1079,9 +1088,6 @@ fn new_worker(
             card: Some(card),
         });
     }
-    sess.remote = remote;
-    // Its base, for the box's copy of the repo.
-    sess.base_ref = orch.base_ref.clone().filter(|_| remote);
     db.add_member(task_id, &sess.id, role)
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if let Err(e) = session::spawn(&sess) {
@@ -1137,6 +1143,58 @@ fn session_state(s: &Session, procs: &[session::ClaudeProc]) -> &'static str {
 pub(crate) fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
     db.orchestrator_of(task_id)
         .and_then(|id| spawn::find_session(&id))
+}
+
+/// The last commit of the parent task's orchestrator. A box is sent it first.
+fn parent_commit(db: &Db, task: &TaskRecord) -> Result<String, String> {
+    let parent = task
+        .parent_id
+        .as_deref()
+        .and_then(|id| db.task(id))
+        .ok_or("this task has no parent")?;
+    let theirs = orchestrator_session(db, &parent.id)
+        .ok_or("the parent task has no orchestrator session")?;
+    let own = orchestrator_session(db, &task.id).ok_or("this task has no orchestrator session")?;
+    let dir = Path::new(&theirs.worktree_path);
+    if !dir.is_dir() {
+        return Err(format!("the parent's folder {} is gone", dir.display()));
+    }
+    if !same_repo(dir, Path::new(&own.worktree_path)) {
+        return Err("the parent works in another repository".into());
+    }
+    if theirs.remote {
+        // Its newest commits come here with a save of its box. One asleep with
+        // all of it saved is not woken.
+        let late = match crate::remote::save(db, &theirs) {
+            Ok(crate::remote::Saved::Aside) => Some("it is not in its folder here".to_string()),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(why) = late {
+            eprintln!(
+                "The newest work of the parent's Sailbox could not be brought here ({why}); \
+                 this is its last commit saved here."
+            );
+        }
+    }
+    let commit = repo::git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .ok_or("the parent has no commit")?;
+    if own.remote {
+        crate::remote::send_commit(db, &own, &commit)?;
+    }
+    Ok(commit)
+}
+
+/// Whether `a` and `b` are in worktrees of one repository. Not `repo::detect`:
+/// it may use the network.
+fn same_repo(a: &Path, b: &Path) -> bool {
+    let common = |dir: &Path| {
+        repo::git(
+            dir,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )
+    };
+    common(a).is_some_and(|c| Some(c) == common(b))
 }
 
 /// What a task is for, from its orchestrator's session: the first prompt. A
@@ -1429,13 +1487,15 @@ Drive the Kanban task this session belongs to (or --task).
   worker start --role <implementer|tester|reviewer> --brief <file> [--title <text>] [--model <target>] [--parallel [--same-card]] [--no-repo] [--remote | --local]
     hand the brief to the worker that has it, else to the role's agent (message it, or resume it if stopped);
     --parallel starts another one; when the role has a worker already, the new one is a sub-task with its own
-    card, worktree and branch (--same-card, or on a Sailbox: a worker on this task's card, in its folder);
+    card, worktree and branch (--same-card: a worker on this task's card, in its folder);
     --title names a new worker on the board (default: the brief's name);
     --no-repo allows a worker outside a git repo;
     --remote runs it on its own Sailbox, --local here (default: where the orchestrator runs)
+  parent-commit                       print the last commit of the parent task's
+                                      orchestrator; this task's repo has it then
   worker promote <session> [--title <text>] [--worktree <dir>]
     turn a worker into a sub-task with its own card, worktree and branch; its conversation goes on;
-    --worktree takes over a worktree the worker made itself
+    --worktree takes over a worktree the worker made itself (not on a Sailbox)
   feedback add --kind <ci|test|template|instruction|design|none>
                --said <text> --proposal <text> [--phase <phase>]
                                       record feedback and how to make it the default;
@@ -1482,6 +1542,8 @@ pub enum Cmd {
         set: Option<String>,
     },
     Doc(&'static DocSpec),
+    /// Print the last commit of the parent task's orchestrator.
+    ParentCommit,
     WorkerStart {
         role: Role,
         brief: PathBuf,
@@ -1635,6 +1697,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
         ["doc", d] => Cmd::Doc(docs::spec(d).ok_or_else(|| {
             format!("unknown document: {d}; use plan, impl-plan, test-plan or review")
         })?),
+        ["parent-commit"] => Cmd::ParentCommit,
         ["worker", "start"] => {
             let r = need(&flags, "worker start", "--role")?;
             let role = Role::parse(&r).ok_or_else(|| format!("unknown role: {r}"))?;
@@ -1925,6 +1988,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 .map_err(|e| format!("cannot write {}: {e}", spec.file))?;
             println!("{}", p.display());
         }
+        Cmd::ParentCommit => {
+            may_drive(&who, &task.id)?;
+            println!("{}", parent_commit(&db, &task)?);
+        }
         Cmd::WorkerStart {
             role,
             brief,
@@ -1994,14 +2061,19 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         brief.display(),
                         crate::remote::on_a_box(s)
                     );
-                    if s.remote && parallel && !same_card {
-                        println!("It is on this task's card: a worker on a Sailbox gets none of its own.");
-                    }
                     if let Some(card) = &f.card {
                         println!("It has its own card: {}", card_line(&db, &card.task, s));
+                        if s.remote {
+                            println!("Its Sailbox gets only the brief of this task's documents.");
+                        }
                         if card.uncommitted > 0 {
+                            let how = if s.remote {
+                                "get your last commit; its plan.md says how"
+                            } else {
+                                "merge that commit"
+                            };
                             println!(
-                                "{} uncommitted file(s) in {} are not in its worktree; commit what it needs, then tell it to merge that commit.",
+                                "{} uncommitted file(s) in {} are not in its worktree; commit what it needs, then tell it to {how}.",
                                 card.uncommitted,
                                 card.from.display()
                             );
@@ -2044,8 +2116,13 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let name = &p.session.name;
             println!("Promoted {name} to {}", card_line(&db, &p.task, &p.session));
             if p.uncommitted > 0 {
+                let rest = if p.session.remote {
+                    "its Sailbox has its own copy, so undo there what it made"
+                } else {
+                    "it was told to move its own"
+                };
                 println!(
-                    "{} uncommitted file(s) stay in {}; it was told to move its own.",
+                    "{} uncommitted file(s) stay in {}; {rest}.",
                     p.uncommitted,
                     old_dir.unwrap_or_default()
                 );
@@ -3096,6 +3173,26 @@ mod tests {
     }
 
     #[test]
+    fn worktrees_of_one_repo_are_one_repo() {
+        use crate::repo::tests::sh;
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, tree, b) = (
+            tmp.path().join("a"),
+            tmp.path().join("tree"),
+            tmp.path().join("b"),
+        );
+        for repo in [&a, &b] {
+            std::fs::create_dir(repo).unwrap();
+            sh(repo, &["init", "-q"]);
+            sh(repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        }
+        sh(&a, &["worktree", "add", "-q", tree.to_str().unwrap()]);
+        assert!(same_repo(&a, &tree));
+        assert!(!same_repo(&a, &b));
+        assert!(!same_repo(tmp.path(), tmp.path()));
+    }
+
+    #[test]
     fn orchestrator_cannot_be_a_worker() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");
@@ -3416,6 +3513,10 @@ mod tests {
             parse_cli(&a, &seed()).unwrap().0,
             Cmd::WorkerPromote { session, title: Some(t), worktree: Some(w) }
                 if session == "w-1" && t == "GUI: chat" && w == Path::new("../mine")
+        ));
+        assert!(matches!(
+            parse_cli(&args(&["parent-commit"]), &seed()).unwrap().0,
+            Cmd::ParentCommit
         ));
         // The removed flag, spelled in two parts so no "--" + "replace" stays in this file.
         let removed = ["--", "replace"].concat();

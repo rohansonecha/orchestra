@@ -33,7 +33,8 @@ LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
 CALLS = []  # method and path of every request but the tests' own
 STOPPING = False
-REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "secrets": 0, "wake": 0}  # how many of the next ones fail
+WAKING = 0  # seconds between a wake by `resume` and its answer; ~/woken says so in the box
+REFUSE = {"create": 0, "file": 0, "policy": 0, "secret": 0, "secrets": 0, "wake": 0, "fetch": 0}  # how many of the next ones fail
 
 
 def unshare_command():
@@ -65,8 +66,9 @@ class Box:
         os.makedirs(f"{self.dir}/home")
         os.makedirs(f"{self.dir}/bin")
         os.makedirs(f"{self.dir}/tmp")
-        shutil.copy(CLAUDE, f"{self.dir}/bin/claude")
-        os.chmod(f"{self.dir}/bin/claude", 0o755)
+        for agent in ("claude", "pi"):
+            shutil.copy(CLAUDE, f"{self.dir}/bin/{agent}")
+            os.chmod(f"{self.dir}/bin/{agent}", 0o755)
         self.boot()
 
     def boot(self):
@@ -294,6 +296,10 @@ class Handler(BaseHTTPRequestHandler):
             case ("POST", "_test", "refuse", what, n):
                 REFUSE[what] = int(n)
                 return self.answer(200)
+            case ("POST", "_test", "waking", seconds):
+                global WAKING
+                WAKING = int(seconds)
+                return self.answer(200)
             case ("POST", "_test", "reboot", box):
                 # As after a move to another machine: the disk, no processes.
                 with LOCK:
@@ -328,6 +334,9 @@ class Handler(BaseHTTPRequestHandler):
                 if refused("wake"):
                     return self.fail(400, "no waking today")
                 x.wake("resume")
+                if WAKING:
+                    open(f"{x.dir}/home/woken", "w").close()
+                    time.sleep(WAKING)
                 return self.answer(200, {"resume_state": "ready"})
             case ("POST", "sleep"):
                 x.sleep()
@@ -349,6 +358,8 @@ class Handler(BaseHTTPRequestHandler):
                 r = x.run(["sh", "-c", script, "sh", q["path"], oct(int(q["mode"]))[2:], "file"], stdin=data)
                 return self.answer(200) if r.returncode == 0 else self.fail(500, r.stderr.decode())
             case ("GET", "files"):
+                if refused("fetch"):
+                    return self.fail(400, "no file today")
                 r = x.run(["cat", q["path"]])
                 return self.answer(200, raw=r.stdout) if r.returncode == 0 else self.fail(404, "no such file")
             case ("GET", "tunnel"):

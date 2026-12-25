@@ -54,7 +54,9 @@ pub fn end(db: &Db, sess: &Session) -> Result<(Saved, LockFile), String> {
     let Some(row) = db.remote_of(&sess.id)? else {
         return Ok((ended_before(&sess.id), quiet));
     };
-    let missing = files_missing(&row)?;
+    // Not moved yet since `worker promote`: its documents are the parent task's.
+    let moved = row.worktree == sess.worktree_path;
+    let missing = moved && files_missing(&row)?;
     let fetched = match missing.then(|| fetch_files(db, sess)) {
         None | Some(Ok(())) => true,
         Some(Err(e)) => {

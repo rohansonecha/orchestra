@@ -1,6 +1,7 @@
 // calls.rs — Which `orchestra` commands an agent in a box may run here, and
 // running them. A box is not trusted: it acts on its own task only, and a
-// brief it names must be a document of that task.
+// brief it names must be a document of that task. The box of a sub-task also
+// has the brief its parent task gave it (`remote::briefs`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,7 +13,7 @@ use crate::db::{Db, TaskRecord};
 use crate::phases::Phases;
 use crate::session::Session;
 use crate::task::{Cmd, Role};
-use crate::{lead, paths, task};
+use crate::{lead, paths, spawn, task};
 
 const LIMIT: Duration = Duration::from_secs(600);
 /// How long the answer to a call is kept.
@@ -24,13 +25,15 @@ const MAX_ARG: usize = 100_000;
 const MAX_OUTPUT: usize = MAX_FRAME / 8;
 
 /// The arguments to run for `args`, or why they are refused. `is_local`:
-/// whether the brief would go to a worker that runs here.
+/// whether the brief would go to a worker that runs here. `on_a_box`: whether
+/// the session of this name or id runs on a Sailbox.
 pub fn check(
     args: &[String],
     task: Option<&TaskRecord>,
     phases: &Phases,
     docs_dir: &Path,
     is_local: &dyn Fn(Role, &Path) -> bool,
+    on_a_box: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<String>, String> {
     // Its texts are shown here.
     let longest = args.iter().map(|a| a.chars().count()).max().unwrap_or(0);
@@ -74,6 +77,7 @@ pub fn check(
                 | Cmd::Mode { .. }
                 | Cmd::Model { .. }
                 | Cmd::Doc(_)
+                | Cmd::ParentCommit
                 | Cmd::FeedbackAdd { .. } => {}
                 Cmd::WorkerStart {
                     role,
@@ -103,6 +107,16 @@ pub fn check(
                     }
                     if remote.is_none() {
                         out.push("--remote".into());
+                    }
+                }
+                Cmd::WorkerPromote {
+                    session, worktree, ..
+                } => {
+                    if worktree.is_some() {
+                        return Err("--worktree is for a worker on the main machine".into());
+                    }
+                    if !on_a_box(&session) {
+                        return Err("only a worker on a Sailbox can be promoted from one".into());
                     }
                 }
                 _ => return Err(refused()),
@@ -139,12 +153,8 @@ fn without_task(args: &[String]) -> Vec<String> {
 
 /// `brief` when it is a file, not a link, right in the task's directory.
 fn own_document(brief: &Path, docs_dir: &Path) -> Result<PathBuf, String> {
-    let name = brief.file_name().unwrap_or_default();
-    let file = docs_dir.join(name);
-    let ours = brief == file
-        && super::proto::safe_name(&name.to_string_lossy())
-        && std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
-    ours.then_some(file)
+    super::document_in(docs_dir, brief)
+        .filter(|file| file == brief)
         .ok_or_else(|| format!("--brief must name a document in {}", docs_dir.display()))
 }
 
@@ -203,6 +213,7 @@ pub fn run(sess: &Session, id: &str, args: &[String]) -> CallReply {
             let worker = |t: &TaskRecord| task::worker_for(&db, &t.id, role, brief);
             own.as_ref().and_then(worker).is_some_and(|s| !s.remote)
         },
+        &|s| spawn::find_session(s).is_some_and(|s| s.remote),
     );
     drop(db);
     let words: Vec<&str> = args
@@ -322,7 +333,8 @@ mod tests {
                 .collect()
         };
         let local = |role: Role, _: &Path| role == Role::Reviewer;
-        let run = |line: &str| check(&split(line), Some(&task), &phases, docs, &local);
+        let boxed = |s: &str| s == "w-1";
+        let run = |line: &str| check(&split(line), Some(&task), &phases, docs, &local, &boxed);
         let own = format!("--task|{id}");
         let short = task::short_id(&id);
         let same_card = format!(
@@ -340,6 +352,11 @@ mod tests {
             ),
             ("task|move|review", format!("task|move|review|{own}")),
             ("task|doc|plan", format!("task|doc|plan|{own}")),
+            ("task|parent-commit", format!("task|parent-commit|{own}")),
+            (
+                "task|worker|promote|w-1",
+                format!("task|worker|promote|w-1|{own}"),
+            ),
             ("task|mode", format!("task|mode|{own}")),
             (
                 "task|approve|plan|--said|--task",
@@ -428,7 +445,15 @@ mod tests {
             ("spawn|x", "not available from a Sailbox: spawn x"),
             ("send|a|b", "not available"),
             ("artifact|publish|x.html", "not available"),
-            ("task|worker|promote|w-1", "not available"),
+            ("resume|x|y", "not available"),
+            (
+                "task|worker|promote|w-2",
+                "only a worker on a Sailbox can be promoted",
+            ),
+            (
+                "task|worker|promote|w-1|--worktree|/x",
+                "--worktree is for a worker on the main machine",
+            ),
             ("project|delete|x", "not available"),
             ("phase|remove|x", "not available"),
             ("prod-access|x", "not available"),
@@ -439,7 +464,7 @@ mod tests {
             let e = run(line).unwrap_err();
             assert!(e.contains(why), "{line}: {e}");
         }
-        let e = check(&split("task|status"), None, &phases, docs, &local).unwrap_err();
+        let e = check(&split("task|status"), None, &phases, docs, &local, &boxed).unwrap_err();
         assert_eq!(e, "this session has no task");
     }
 }

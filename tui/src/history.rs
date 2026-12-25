@@ -2063,6 +2063,30 @@ mod tests {
         assert!(claim_pi_dir(&dir.join("missing"), "/new").is_ok());
     }
 
+    #[test]
+    fn a_claimed_copy_stays_a_beginning_of_the_whole_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (whole, copy) = (tmp.path().join("box"), tmp.path().join("here"));
+        let lines = [
+            r#"{"type":"session", "version":3,"id":"s1","cwd":"/a/folder"}"#,
+            r#"{"type":"message", "id":"m1"}"#,
+            r#"{"type":"message", "id":"m2"}"#,
+            r#"{"type":"message", "id":"m3"}"#,
+        ];
+        for (dir, n) in [(&whole, 4), (&copy, 3)] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("a.jsonl"), lines[..n].join("\n") + "\n").unwrap();
+        }
+        for cwd in ["/a/much/longer/folder", "/b"] {
+            for dir in [&whole, &copy] {
+                claim_pi_dir(dir, cwd).unwrap();
+            }
+            let read = |dir: &Path| std::fs::read_to_string(dir.join("a.jsonl")).unwrap();
+            assert!(read(&whole).contains(&format!("\"cwd\":\"{cwd}\"")));
+            assert_eq!(read(&whole), read(&copy) + lines[3] + "\n");
+        }
+    }
+
     fn text(role: Role, t: &str) -> Msg {
         Msg {
             role,

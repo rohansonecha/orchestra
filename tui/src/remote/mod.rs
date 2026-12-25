@@ -184,6 +184,57 @@ pub fn kept_note(row: &RemoteBox) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// The documents
+// ---------------------------------------------------------------------------
+
+/// `file` as a document of the task whose directory is `dir`: a file, not a
+/// link, right in it.
+pub fn document_in(dir: &Path, file: &Path) -> Option<PathBuf> {
+    let name = file.file_name()?.to_str()?;
+    let there = file.parent()?.canonicalize().ok()?;
+    let path = dir.join(name);
+    // `asking-<session>` is the watcher's own record.
+    let ours = there == dir.canonicalize().ok()?
+        && proto::safe_name(name)
+        && !name.starts_with("asking-")
+        && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+    ours.then_some(path)
+}
+
+/// The documents of its parent task that a session was handed as its brief:
+/// key and path. Its box gets these besides its own task's documents.
+pub fn briefs(db: &Db, sess: &Session) -> Vec<(String, PathBuf)> {
+    let task = db.task_for_session(&sess.id).map(|(t, _)| t);
+    let Some(parent) = task.and_then(|t| t.parent_id) else {
+        return Vec::new();
+    };
+    let mut handed: Vec<PathBuf> = db
+        .worker_briefs(&parent)
+        .into_iter()
+        .filter(|b| b.session_id == sess.id)
+        .map(|b| b.path.into())
+        .collect();
+    // The row is written only once the session has started.
+    handed.extend(crate::promote::brief_in_prompt(&sess.prompt));
+    briefs_in(&paths::task_dir(&parent), &parent, &handed)
+}
+
+/// Those of `candidates` that are documents in `dir`, the task `parent`'s.
+pub fn briefs_in(dir: &Path, parent: &str, candidates: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<_> = candidates
+        .iter()
+        .filter_map(|c| document_in(dir, c))
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            Some((format!("brief/{parent}/{name}"), p.clone()))
+        })
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+// ---------------------------------------------------------------------------
 // The work
 // ---------------------------------------------------------------------------
 
@@ -572,6 +623,137 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
         .map_err(|e| format!("DB write failed: {e}"))
 }
 
+/// Where the parent task's last commit is kept in the box's repo.
+const PARENT: &str = "refs/orchestra/parent";
+
+/// Make `commit` of the repo here known in the box of `sess`.
+pub fn send_commit(db: &Db, sess: &Session, commit: &str) -> Result<(), String> {
+    let row = db
+        .remote_of(&sess.id)?
+        .filter(|r| r.ready_at > 0)
+        .ok_or("its Sailbox is not ready")?;
+    let wt = Path::new(&sess.worktree_path);
+    let refs = work::Refs::default();
+    let have = known(wt, &row, &refs);
+    let snap = work::Snap {
+        branch: None,
+        head: commit.into(),
+        wip: commit.into(),
+        tree: work::git(wt, &["rev-parse", &format!("{commit}^{{tree}}")])?,
+    };
+    let file = work::Temp::new("bundle");
+    let new = {
+        let _lock = crate::lead::lock("remote-bundle")?;
+        work::bundle(wt, &snap, &refs, &have, &[], &file.0)?
+    };
+    let sail = Sail::open().map_err(setup::said)?;
+    let mut script = format!("cd {}\n", sq(&row.worktree));
+    if new {
+        let there = paths::state_dir().join("parent.bundle");
+        let there = there.to_string_lossy();
+        sail.put_file(&row.box_id, &file.0, &there, 0o600)
+            .map_err(setup::said)?;
+        script += &format!(
+            "git fetch --quiet --no-tags --no-write-fetch-head {} refs/orchestra/out/head\n",
+            sq(&there)
+        );
+    }
+    script += &format!("git update-ref {PARENT} {}", sq(commit));
+    setup::run(&sail, &row.box_id, &script, 150).map(|_| ())
+}
+
+/// What the box of `sess` holds, saved here first: for a new worktree.
+pub fn work_here(db: &Db, sess: &Session) -> Result<work::Snap, String> {
+    if let Some(row) = db.remote_of(&sess.id)? {
+        // Not `save`: that would also send the box a version to merge.
+        save_box(db, &row, true)
+            .map_err(|e| format!("the work in its Sailbox could not be saved: {e}"))?;
+    }
+    let ns = namespace(&sess.id);
+    let find = |name: &str| {
+        let rev = format!("{ns}/{name}");
+        work::git(
+            Path::new(&sess.worktree_path),
+            &["rev-parse", "--verify", "--quiet", &rev],
+        )
+        .map_err(|_| "no work of its Sailbox is here".to_string())
+    };
+    let snap = work::Snap {
+        branch: None,
+        head: find("head")?,
+        wip: find("wip")?,
+        tree: find("wip^{tree}")?,
+    };
+    // One that was never filled replaces a lost one, whose work this is.
+    let stale = db.remote_of(&sess.id)?.is_some_and(|r| {
+        r.ready_at > 0 && !kept_aside(&sess.id) && !snap.same_work(&r.last_head, &r.last_tree)
+    });
+    if stale {
+        return Err(
+            "the newest work of its Sailbox is not here; try again after its next turn".into(),
+        );
+    }
+    Ok(snap)
+}
+
+/// The new worktree of `sess` holds `snap`: nothing is kept aside any more.
+pub fn moved_out(db: &Db, sess: &Session, snap: &work::Snap) {
+    match db.remote_of(&sess.id) {
+        Ok(Some(row)) => {
+            let _ = db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, row.saved_at);
+            settle_aside(db, &row);
+        }
+        _ => {
+            for file in [aside_marker(&sess.id), told_blocked(&sess.id)] {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+    }
+    // Of the old folder: the next start fills the box again.
+    for name in ["started", "push-refused"] {
+        let _ = std::fs::remove_file(dir(&sess.id).join(name));
+    }
+}
+
+/// Forget what both sides had: the session gets another task and folder. Not
+/// for `briefs`, which it keeps: its agent may write one until its host is
+/// stopped, and that version is known as the newer one by what both had.
+/// Returns what was there before, for `restore_sync`.
+pub fn forget_sync(session_id: &str, briefs: &[(String, PathBuf)]) -> Option<Vec<u8>> {
+    let docs = dir(session_id).join("docs.json");
+    let before = std::fs::read(&docs).ok();
+    let had = before
+        .as_ref()
+        .and_then(|t| serde_json::from_slice(t).ok())
+        .unwrap_or_default();
+    let kept = as_briefs(&had, briefs);
+    let written = !kept.is_empty()
+        && serde_json::to_vec(&kept).is_ok_and(|t| host::write_whole(&docs, &t).is_ok());
+    if !written {
+        let _ = std::fs::remove_file(docs);
+    }
+    before
+}
+
+/// Undo `forget_sync`, which returned `before`: the session stays where it was.
+pub fn restore_sync(session_id: &str, before: Option<Vec<u8>>) {
+    let docs = dir(session_id).join("docs.json");
+    let _ = match before {
+        Some(bytes) => host::write_whole(&docs, &bytes),
+        None => std::fs::remove_file(docs),
+    };
+}
+
+/// The hashes in `had`, of documents of its own task, that go on under the
+/// keys of `briefs`.
+fn as_briefs(had: &BTreeMap<String, u64>, briefs: &[(String, PathBuf)]) -> BTreeMap<String, u64> {
+    let kept = briefs.iter().filter_map(|(key, path)| {
+        let name = path.file_name()?.to_str()?;
+        Some((key.clone(), *had.get(name)?))
+    });
+    kept.collect()
+}
+
 /// Whether new work came from the box since it refused ours: it may have
 /// merged it.
 fn merged_since(row: &RemoteBox) -> bool {
@@ -865,7 +1047,9 @@ mod tests {
         assert!(b.ran_at > 100 && !b.all_saved());
         db.remote_set_saved(&x, "h2", "t2", 200).unwrap();
         db.remote_slept(&x).unwrap();
+        db.remote_set_place(&x, "/w2", "b2").unwrap();
         let b = db.remote_of(&s.id).unwrap().unwrap();
+        assert_eq!((b.worktree.as_str(), b.branch.as_str()), ("/w2", "b2"));
         assert_eq!((b.last_tree.as_str(), b.ran_at), ("t2", 200));
         assert!(b.all_saved());
         db.remote_want_end(&s.id).unwrap();
@@ -875,6 +1059,66 @@ mod tests {
         // Nothing revives it.
         db.remote_set_state(&x, RUNNING, "").unwrap();
         assert_eq!(db.remote_all_of(&s.id).unwrap()[0].state, ENDED);
+    }
+
+    #[test]
+    fn only_a_brief_in_the_parents_directory_travels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, other) = (tmp.path().join("t"), tmp.path().join("o"));
+        for d in [&dir, &other] {
+            std::fs::create_dir(d).unwrap();
+        }
+        for f in ["a.md", ".hidden", "asking-x"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        std::fs::write(other.join("b.md"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("link.md")).unwrap();
+        let all = [
+            dir.join("a.md"),
+            dir.join("../t/a.md"),
+            other.join("b.md"),
+            dir.join("link.md"),
+            dir.join("none.md"),
+            dir.join(".hidden"),
+            dir.join("asking-x"),
+        ];
+        assert_eq!(
+            briefs_in(&dir, "t", &all),
+            [("brief/t/a.md".to_string(), dir.join("a.md"))]
+        );
+    }
+
+    #[test]
+    fn a_failed_promote_puts_back_what_both_sides_had() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let docs = dir(&id).join("docs.json");
+        let brief = ("brief/p/a.md".to_string(), PathBuf::from("/t/p/a.md"));
+        let read = || std::fs::read(&docs).ok();
+        for before in [None, Some(br#"{"a.md":1,"plan.md":2}"#.to_vec())] {
+            if let Some(b) = &before {
+                host::write_whole(&docs, b).unwrap();
+            }
+            let had = forget_sync(&id, std::slice::from_ref(&brief));
+            assert_eq!(had, before);
+            let forgotten = before.as_ref().map(|_| br#"{"brief/p/a.md":1}"#.to_vec());
+            assert_eq!(read(), forgotten);
+            restore_sync(&id, had);
+            assert_eq!(read(), before);
+        }
+        let _ = std::fs::remove_dir_all(dir(&id));
+    }
+
+    #[test]
+    fn only_a_brief_keeps_its_hash() {
+        let brief = ("brief/p/a.md".to_string(), PathBuf::from("/t/p/a.md"));
+        let hashes = |all: &[(&str, u64)]| -> BTreeMap<String, u64> {
+            all.iter().map(|(k, h)| (k.to_string(), *h)).collect()
+        };
+        let had = hashes(&[("a.md", 1), ("plan.md", 2), ("brief/x/a.md", 3)]);
+        let kept = as_briefs(&had, std::slice::from_ref(&brief));
+        assert_eq!(kept, hashes(&[("brief/p/a.md", 1)]));
+        assert!(as_briefs(&had, &[]).is_empty());
+        assert!(as_briefs(&hashes(&[("plan.md", 2)]), &[brief]).is_empty());
     }
 
     #[test]

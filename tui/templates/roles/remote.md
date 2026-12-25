@@ -13,6 +13,9 @@ the same as on Rohan's main machine: your repo, `~/.orchestra/tasks/`, and
   on your own task. Other orchestra commands, such as `orchestra spawn` or
   `orchestra artifact`, do not: ask the task's orchestrator or Rohan. A worker you start with
   `orchestra task worker start` gets its own Sailbox with a copy of your work.
+  An extra one (`--parallel`) gets its own card, and
+  `orchestra task worker promote <session>` gives one to a worker that runs on
+  a Sailbox.
 - **The box sleeps while you wait** for a message or an answer. Your own timers
   and background commands stop until the next message, so do not count on them.
 - **No secrets are here.** Variables such as `GH_TOKEN` hold placeholders;

@@ -7,11 +7,15 @@
 // Until the database is written, a failure puts everything back. A worker
 // deleted meanwhile stays deleted, and its new sub-task and worktree go too.
 //
+// A worker on a Sailbox keeps its box. Its new worktree gets all that the box
+// has, and the box moves there at the next start (`remote::setup::move_box`).
+//
 // `start_apart` starts a new worker as such a sub-task right away
 // (`orchestra task worker start --parallel`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
+use std::time::Duration;
 
 use crate::app::{pane_state, PaneState};
 use crate::commands;
@@ -20,6 +24,7 @@ use crate::docs;
 use crate::lead;
 use crate::message::Message;
 use crate::paths;
+use crate::remote::{self, work};
 use crate::repo::{self, Repo};
 use crate::session::{self, Backend, Session, StopReason};
 use crate::spawn;
@@ -49,6 +54,20 @@ const CURRENT: &str = "\
 - **Current code:** your worktree does not follow the parent's. Before each round of work, commit yours and get the parent's last commit: `git merge \"$(git -C {{parent_dir}} rev-parse HEAD)\"`. Then rebuild.
 ";
 
+/// `CURRENT` for a worker on a Sailbox: the parent's folder is not in its box.
+const CURRENT_REMOTE: &str = "\
+- **Current code:** your worktree does not follow the parent's. Before each round of work, commit yours and get the parent's last commit: `git merge \"$(orchestra task parent-commit)\"`. Then rebuild.
+";
+
+/// How the sub-task speaks to its parent, and from a Sailbox, where
+/// `orchestra resume` is refused.
+const ASK: &str = "\
+- To ask or tell the parent's orchestrator something: `orchestra resume {{parent_session}} \"<text>\"`. It arrives even when that session is stopped.
+";
+const ASK_REMOTE: &str = "\
+- To ask or tell the parent's orchestrator something: write it at the end of your brief under \"## For the orchestrator\" and set line 1 of the brief to \"> status: blocked; waiting_for: orchestrator; round: <n>\". The answer comes as a message. Your Sailbox has only the brief of the parent's documents.
+";
+
 #[derive(Debug)]
 pub struct Promoted {
     pub task: TaskRecord,
@@ -64,6 +83,8 @@ pub struct Promoted {
 enum Place {
     /// A new worktree at the commit its folder is at.
     New,
+    /// A new worktree with what its Sailbox has.
+    Boxed,
     /// A worktree the worker made itself: its path and branch.
     Adopt(PathBuf, String),
     /// Its folder is in no repo, or is already its own worktree.
@@ -141,20 +162,26 @@ pub fn promote(
         .filter(|s| s.name == *name)
         .ok_or_else(|| format!("{name} was renamed or deleted just now; try again"))?;
     let Checked { role, state, place } = check(db, parent, &sess, worktree)?;
-    let brief = brief_of(db, &parent.id, &sess);
+    let brief = brief_of(db, &parent.id, &sess).filter(|b| reaches(&sess, &parent.id, b));
     let parent_title = lead::task_title(db, parent);
     let orch = orchestrator_session(db, &parent.id);
     let mut old = sess.clone_for_read();
     // Before its folder is looked at: what it commits or edits later would
     // be left behind.
     if state.is_some() {
+        if sess.remote {
+            // Its last work, messages and brief, also in the middle of a turn.
+            if let Err(e) = remote::ask(&sess, "sleep", Duration::from_secs(120)) {
+                eprintln!("the Sailbox of {name} was not put to sleep: {e}");
+            }
+        }
         session::stop(&mut sess, StopReason::Command, 0);
     }
     let Moved {
         task,
         uncommitted,
         folder,
-    } = match move_out(db, parent, role, &mut sess, &place, title) {
+    } = match move_out(db, parent, role, &mut sess, &place, title, brief.as_deref()) {
         Ok(moved) => moved,
         Err(e) => {
             let kept = save_whole(&mut old);
@@ -189,6 +216,7 @@ pub fn promote(
             uncommitted,
             brief: brief.as_deref(),
             started: false,
+            remote: sess.remote,
         },
     );
     // Another process may have started the agent in the old folder or saved
@@ -273,9 +301,13 @@ pub(crate) fn start_apart(
     if let Some(f) = &folder {
         move_to(sess, f);
     }
+    let boxed = sess.remote;
     let undo = |db: &mut Db, task: Option<&TaskRecord>, id: &str| {
         if let Some(t) = task {
             let _ = db.undo_promote_member(&t.id, &parent.id, role);
+        }
+        if boxed {
+            let _ = db.remote_want_end(id);
         }
         let _ = db.forget_member(id);
         if let Some(t) = task {
@@ -322,8 +354,9 @@ pub(crate) fn start_apart(
             branch: sess.branch.as_deref().unwrap_or_default(),
             // None of them are its own, so it has none to move.
             uncommitted: 0,
-            brief: Some(brief),
+            brief: Some(brief).filter(|b| reaches(sess, &parent.id, b)),
             started: true,
+            remote: sess.remote,
         },
     );
     sess.prompt.push_str(&format!(
@@ -411,16 +444,42 @@ fn move_out(
     sess: &mut Session,
     place: &Place,
     title: Option<&str>,
+    brief: Option<&Path>,
 ) -> Result<Moved, String> {
     let old_dir = PathBuf::from(&sess.worktree_path);
+    let work = (*place == Place::Boxed)
+        .then(|| remote::work_here(db, sess))
+        .transpose()?;
     // Only a worker that gets a new worktree leaves edits behind.
-    let uncommitted = if *place == Place::New {
+    let uncommitted = if matches!(place, Place::New | Place::Boxed) {
         uncommitted_files(&old_dir)
     } else {
         0
     };
-    let folder = folder(place, &old_dir, None, &sess.name)?;
-    let task = settle(db, parent, role, sess, folder.as_ref(), title);
+    let commit = work.as_ref().map(|w| w.head.as_str());
+    let folder = folder(place, &old_dir, commit, &sess.name)?;
+    if let (Some(w), Some(f)) = (&work, &folder) {
+        let failed = match work::apply(&f.path, w, None) {
+            Ok(work::Applied::Changed(_)) => {
+                Some("the work of its Sailbox does not fit the new worktree".into())
+            }
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            f.undo();
+            return Err(e);
+        }
+    }
+    let task = settle(
+        db,
+        parent,
+        role,
+        sess,
+        folder.as_ref(),
+        title,
+        work.as_ref().map(|w| (w, brief)),
+    );
     if let (Err(_), Some(f)) = (&task, &folder) {
         f.undo();
     }
@@ -455,18 +514,22 @@ fn check_session(db: &Db, parent: &TaskRecord, sess: &Session) -> Result<Role, S
             "{name} runs on Codex, which promote does not support; start the part with orchestra spawn --sub"
         ));
     }
-    // Its box has the folder and the repo of now.
-    if sess.remote {
-        return Err(format!(
-            "{name} runs on a Sailbox, which promote does not support; start the part with orchestra spawn --sub --remote"
-        ));
-    }
     Ok(role)
 }
 
 /// Where `sess` runs as a sub-task: in `worktree` if given, which no
-/// session of `all` may use, else in its own or a new one.
+/// session of `all` may use, else in its own or a new one. A worker on a
+/// Sailbox always gets a new one.
 fn place(sess: &Session, worktree: Option<&Path>, all: &[Session]) -> Result<Place, String> {
+    if sess.remote {
+        return match worktree {
+            Some(_) => Err(format!(
+                "--worktree is for a worker on this machine; {} runs on a Sailbox and gets a new one",
+                sess.name
+            )),
+            None => Ok(Place::Boxed),
+        };
+    }
     let old = Path::new(&sess.worktree_path);
     let Some(dir) = worktree else {
         let stays = sess.owned_worktree().is_some() || !repo::is_inside_repo(old);
@@ -543,7 +606,7 @@ fn folder(
 
 /// Point the stopped `sess` at its new folder and make it the orchestrator
 /// of a new sub-task. The database comes last, so an error leaves only `sess`
-/// to put back.
+/// to put back. `work`: what its new folder has from its Sailbox.
 fn settle(
     db: &mut Db,
     parent: &TaskRecord,
@@ -551,6 +614,7 @@ fn settle(
     sess: &mut Session,
     folder: Option<&Folder>,
     title: Option<&str>,
+    boxed: Option<(&work::Snap, Option<&Path>)>,
 ) -> Result<TaskRecord, String> {
     let target = Target {
         backend: sess.backend,
@@ -565,10 +629,26 @@ fn settle(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         sess.title = Some(t.to_string());
     }
+    // Before the DB write: a crash in between leaves the parent's hashes to
+    // the new sub-task. A failed write puts them back.
+    let forgotten = boxed.map(|(_, brief)| {
+        let brief: Vec<PathBuf> = brief.map(Path::to_path_buf).into_iter().collect();
+        let briefs = remote::briefs_in(&paths::task_dir(&parent.id), &parent.id, &brief);
+        remote::forget_sync(&sess.id, &briefs)
+    });
     let phase = phase_of(db, parent, role);
-    let task = db
-        .promote_member(&sess.id, parent, &phase, Some(&target.label()))
-        .map_err(|e| format!("task DB write failed: {e}"))?;
+    let task = match db.promote_member(&sess.id, parent, &phase, Some(&target.label())) {
+        Ok(task) => task,
+        Err(e) => {
+            if let Some(before) = forgotten {
+                remote::restore_sync(&sess.id, before);
+            }
+            return Err(format!("task DB write failed: {e}"));
+        }
+    };
+    if let Some((w, _)) = boxed {
+        remote::moved_out(db, sess, w);
+    }
     // `promote` notices a delete once it has resumed the session.
     save_whole(sess);
     Ok(task)
@@ -586,6 +666,12 @@ fn brief_of(db: &Db, task_id: &str, sess: &Session) -> Option<PathBuf> {
         .rfind(|b| b.session_id == sess.id)
         .map(|b| PathBuf::from(b.path))
         .or_else(|| brief_in_prompt(&sess.prompt))
+}
+
+/// Whether `sess` can read `brief`: a box has no files of the task `parent` but
+/// the briefs among its documents.
+fn reaches(sess: &Session, parent: &str, brief: &Path) -> bool {
+    !sess.remote || remote::document_in(&paths::task_dir(parent), brief).is_some()
 }
 
 /// The brief a worker's first prompt names (`task::worker_prompt`).
@@ -617,6 +703,8 @@ struct Facts<'a> {
     brief: Option<&'a Path>,
     /// Started as a sub-task (`start_apart`), not promoted to one.
     started: bool,
+    /// It runs on a Sailbox.
+    remote: bool,
 }
 
 /// How a promoted worker, and one started apart, got its card.
@@ -637,18 +725,28 @@ fn plan_text(f: &Facts) -> String {
             };
             format!("{dir}, your own worktree on branch `{branch}`. Work and commit only there; the parent merges that branch. It starts at {start}.")
         }
+        Place::Boxed => {
+            // Inside the old folder: `move_script` makes no link.
+            let link = if f.dir.starts_with(f.old_dir) {
+                String::new()
+            } else {
+                format!("; {old} is now a link to it")
+            };
+            format!("{dir}, your own worktree on branch `{branch}`. Orchestra moved your repo there as it was, uncommitted files included{link}. Work and commit only there; the parent merges that branch. If you were asked to merge {}/wip, do not: that was the parent's folder.", remote::host::IN)
+        }
         Place::Adopt(..) => format!("{dir}, the worktree you made, on branch `{branch}`. Work and commit only there; the parent merges that branch."),
         Place::Stay if f.started => format!("{dir}, the same as the parent's orchestrator."),
         Place::Stay => format!("{dir}, as before."),
     };
     let current = match f.parent_dir {
+        Some(_) if f.remote && !branch.is_empty() => CURRENT_REMOTE.to_string(),
         // Without a branch it shares the parent's folder, or is in no repo.
         Some(parent) if !branch.is_empty() => {
             CURRENT.replace("{{parent_dir}}", &parent.display().to_string())
         }
         _ => String::new(),
     };
-    let edits = if *f.place == Place::New && f.uncommitted > 0 {
+    let edits = if *f.place == Place::New && f.uncommitted > 0 && !f.remote {
         EDITS
             .replace("{{old}}", &old)
             .replace("{{new}}", &dir)
@@ -662,8 +760,15 @@ fn plan_text(f: &Facts) -> String {
     );
     let report = if f.brief.is_some() {
         "Through the status line of your brief: \"waiting_for: orchestrator\" there still means the parent's orchestrator."
+    } else if f.remote {
+        "With `orchestra project notify \"<text>\"`: say when you are done or blocked."
     } else {
         "With the command in the next line: say when you are done or blocked."
+    };
+    let ask = match (f.remote, f.brief) {
+        (false, _) => ASK,
+        (true, Some(_)) => ASK_REMOTE,
+        (true, None) => "",
     };
     TEMPLATE
         .replace("{{origin}}", if f.started { STARTED } else { PROMOTED })
@@ -672,6 +777,7 @@ fn plan_text(f: &Facts) -> String {
         .replace("{{brief}}", &brief)
         .replace("{{edits}}", &edits)
         .replace("{{report}}", report)
+        .replace("{{ask}}", ask)
         .replace("{{parent_id}}", f.parent_id)
         .replace("{{parent_session}}", f.parent_session)
         .replace("{{parent}}", f.parent)
@@ -753,6 +859,13 @@ mod tests {
         let (main, shared, mine) = repo_with_worktrees(tmp.path());
         let worker = sess("w", &shared);
         assert_eq!(place(&worker, None, &[]), Ok(Place::New));
+        let mut boxed = sess("w", &shared);
+        boxed.remote = true;
+        assert_eq!(place(&boxed, None, &[]), Ok(Place::Boxed));
+        assert_eq!(
+            place(&boxed, Some(&mine), &[]).unwrap_err(),
+            "--worktree is for a worker on this machine; w runs on a Sailbox and gets a new one"
+        );
         let plain = tempfile::tempdir().unwrap();
         assert_eq!(place(&sess("w", plain.path()), None, &[]), Ok(Place::Stay));
         let mut own = sess("w", &shared);
@@ -815,8 +928,7 @@ mod tests {
         assert!(e.starts_with("w runs on Codex"), "{e}");
         worker.backend = Backend::Claude;
         worker.remote = true;
-        let e = check_session(&db, &task, &worker).unwrap_err();
-        assert!(e.starts_with("w runs on a Sailbox"), "{e}");
+        assert_eq!(check_session(&db, &task, &worker), Ok(Role::Tester));
     }
 
     #[test]
@@ -844,6 +956,7 @@ mod tests {
                 uncommitted,
                 brief,
                 started,
+                remote: false,
             });
             assert!(!t.contains("{{"), "{t}");
             assert_eq!(docs::parse_status(&t).unwrap().state, "in_progress");
@@ -900,6 +1013,57 @@ mod tests {
         let t = full(true, &Place::New, 0, brief, Some("0123456789abcdef"));
         assert!(
             t.contains("It starts at commit 01234567, the last one of the worker you replace."),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn plan_text_for_a_sailbox() {
+        let text_in = |dir: &str, place: &Place, brief: Option<&Path>| {
+            let t = plan_text(&Facts {
+                title: "chat",
+                parent: "GUI",
+                parent_id: "p1",
+                parent_session: "s1",
+                parent_dir: Some(Path::new("/orch")),
+                place,
+                old_dir: Path::new("/old"),
+                commit: None,
+                dir: Path::new(dir),
+                branch: "worktree-w",
+                uncommitted: 2,
+                brief,
+                started: *place == Place::New,
+                remote: true,
+            });
+            assert!(!t.contains("{{"), "{t}");
+            for want in [
+                "`git merge \"$(orchestra task parent-commit)\"`",
+                &format!("{dir}, your own worktree on branch `worktree-w`"),
+            ] {
+                assert!(t.contains(want), "{want}: {t}");
+            }
+            // Neither works in a box.
+            for not in ["orchestra resume", "git -C", "## First"] {
+                assert!(!t.contains(not), "{not}: {t}");
+            }
+            t
+        };
+        let text = |place: &Place, brief| text_in("/new", place, brief);
+        let brief = Some(Path::new("/x/brief.md"));
+        for place in [&Place::New, &Place::Boxed] {
+            let t = text(place, brief);
+            assert!(t.contains("under \"## For the orchestrator\""), "{t}");
+            assert!(t.contains("documents.\n- When the work is finished"), "{t}");
+        }
+        assert!(text(&Place::Boxed, brief).contains("included; /old is now a link to it. Work"));
+        let inside = text_in("/old/w", &Place::Boxed, brief);
+        assert!(inside.contains("files included. Work"), "{inside}");
+        assert!(!inside.contains("link to it"), "{inside}");
+        let t = text(&Place::Boxed, None);
+        assert!(!t.contains("For the orchestrator"), "{t}");
+        assert!(
+            t.contains("With `orchestra project notify \"<text>\"`: say when you are done or blocked.\n- When"),
             "{t}"
         );
     }
