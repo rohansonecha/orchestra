@@ -49,7 +49,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "status": "working|waiting|ready|starting|stopped",   // over all its sessions
     "chats": ["<chat id>"],                                // its orchestrator first
     "needs_rohan": {"doc": "plan", "gate": "plan"|"merge"|null} | null,
-    "asks": ["implementer asks: …"], "stuck": "…"|null,
+    "asks": ["Which color?", "implementer asks: …"],       // its orchestrator's question has no name before it
+    "stuck": "…"|null,
     "docs": [{"key", "label", "exists", "status": {"state","waiting_for","round"}|null}],
     "created_at", "updated_at"
   }],
