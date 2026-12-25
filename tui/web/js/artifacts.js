@@ -1,7 +1,7 @@
 // artifacts.js — Pages and apps the agents published: the viewer and the
 // gallery. The shell owns the split pane on a laptop and the layer on a phone.
 import { html, useState, useEffect, useRef } from '../vendor/preact-htm.js';
-import { del, path, post } from './api.js';
+import { del, path, request } from './api.js';
 import { artifactById, chatById, navigate, taskById, useStore } from './store.js';
 import { Button, EmptyState, Icon, IconButton, Menu, Spinner, confirmDialog, timeAgo, usePhone } from './ui.js';
 import { run } from './actions.js';
@@ -22,6 +22,11 @@ export async function deleteArtifact(a) {
   return yes ? run(() => del(path('artifacts', a.id)), 'Deleted') : false;
 }
 
+/// Its address. Starting its box again can take 20 s, longer than other requests may.
+const openArtifact = id => request(`api/v2/${path('artifacts', id)}/open`, {
+  method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', ms: 30000,
+});
+
 /// The frames of the viewer. A new version loads behind the one shown, so the
 /// panel never flashes. `opening` is null when nothing is being fetched.
 function useFrames(a, id) {
@@ -37,9 +42,10 @@ function useFrames(a, id) {
     setError(null);
     if (!live) return;
     let on = true;
-    post(`${path('artifacts', id)}/open`).then(
+    openArtifact(id).then(
       d => {
-        if (!on) return;
+        // Without an address its box still starts: the state says when it is live.
+        if (!on || !d.url) return;
         const key = ++nr.current;
         setFrames(f => [...f.filter(x => x.ready).slice(-1), { key, url: d.url, ready: false }]);
       },
