@@ -375,7 +375,7 @@ function once(id, make) {
 function message(id, b) {
   const th = threads.get(id);
   const text = [b.text, ...(b.images || []).map(i => `[Attached image: /root/.orchestra/uploads/${i}.jpg]`)].filter(Boolean).join('\n');
-  const row = { id: randomUUID(), kind: 'reply', text, state: 'sending', error: null };
+  const row = { id: randomUUID(), kind: 'reply', text, state: 'sending', error: null, at: Math.floor(Date.now() / 1000) };
   th.outbox.push(row);
   later(500, () => {
     if (/please fail/.test(text)) { row.state = 'failed'; row.error = 'the agent did not take it in 30 s'; return; }
