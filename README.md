@@ -242,7 +242,7 @@ Letters always go into the prompt; shortcuts use Ctrl. The prompt has the usual 
 | `/report <what went wrong>` | Save the screen (with styles), the last frames, sessions and logs to `~/.orchestra/bugs/<time>/` and send it to the project's orchestrator |
 | `/issue <what went wrong>` | Draft a GitHub issue for orchestra; Enter files it (publicly), Esc cancels |
 
-On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] [--no-repo] [--autopilot|--loop [--said TEXT]] [--model M] <prompt>` (start a task from the session it runs in; `--loop` and `--autopilot` set its mode instead of the project default, `--said` records your words that asked for it; `--model` runs the whole task on one model; see `orchestra spawn --help`; a task with no git repo is refused unless `--no-repo` is given), `orchestra project status|start|notify|tell|repo|forget|create|rename|delete` (talk to a project's orchestrator; `create <name> [--repo DIR]`, `rename <old> <new> [--merge]` and `delete <name>` add, rename and remove projects; see `orchestra project --help`), `orchestra task status|goal|list|move|approve|merge|mode|model|doc|worker start|promote|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; `orchestra phase set <phase> hidden yes|no` hides a column; see `orchestra phase --help`), `orchestra artifact publish|list|open|logs|delete` (a page or small app on a Sailbox of its own, behind a private link; it ends with its task; needs `SAIL_API_KEY` in `~/.orchestra/env`; see `orchestra artifact --help`), `orchestra models [refresh [--dry-run]]` (show or run the sync of Sail's model list), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
+On the command line: `orchestra spawn [--sub] [--phase P] [--project P] [--repo DIR] [--no-repo] [--remote|--local] [--autopilot|--loop [--said TEXT]] [--model M] <prompt>` (start a task from the session it runs in; `--loop` and `--autopilot` set its mode instead of the project default, `--said` records your words that asked for it; `--model` runs the whole task on one model; see `orchestra spawn --help`; a task with no git repo is refused unless `--no-repo` is given; `--remote` runs the agent on its own [Sailbox](#agents-on-sailboxes)), `orchestra remote list|wake|sleep|save|end|sweep` (the Sailboxes of remote sessions), `orchestra project status|start|notify|tell|repo|forget|create|rename|delete` (talk to a project's orchestrator; `create <name> [--repo DIR]`, `rename <old> <new> [--merge]` and `delete <name>` add, rename and remove projects; see `orchestra project --help`), `orchestra task status|goal|list|move|approve|merge|mode|model|doc|worker start|promote|feedback` (drive the Kanban task the session belongs to; see `orchestra task --help`), `orchestra phase list|add|rename|move|set|delete` (edit the board's phases; `orchestra phase set <phase> hidden yes|no` hides a column; see `orchestra phase --help`), `orchestra artifact publish|list|open|logs|delete` (a page or small app on a Sailbox of its own, behind a private link; it ends with its task; needs `SAIL_API_KEY` in `~/.orchestra/env`; see `orchestra artifact --help`), `orchestra models [refresh [--dry-run]]` (show or run the sync of Sail's model list), `orchestra send <session> <text>` (type a message into a session and submit it), `orchestra resume <session> [text]` (restart a stopped session, such as an orchestrator stopped for being idle, on its own transcript, then send it the text), `orchestra interrupt <session>` (stop the agent's current turn and send the messages queued for it now), `orchestra roi` (the interoperability report), `orchestra rename <old> <new>` (also renames the tmux session, worktree and branch), `orchestra tmux-setup` (reapplies orchestra's tmux settings to a running tmux server) and `orchestra upgrade`.
 
 ### Worktrees
 
@@ -265,6 +265,52 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - `CARGO_TARGET_TMPDIR` is one folder for all worktrees: integration tests that write fixed file names there can clash.
 - Done cleanup deletes the shared folder when it passes 4 GiB and no cargo is running.
 - Deleting a session removes its worktree and branch, and the confirmation tells you first if it has uncommitted files or commits not on the base branch. Deleting an adopted session only stops it; its directory and its Claude Code or Codex transcript are left alone.
+
+### Agents on Sailboxes
+
+An agent can run on a [Sailbox](https://docs.sailresearch.com), a cloud machine of its own, instead of on this one:
+
+```
+orchestra spawn --remote "Fix the flaky upload test"
+orchestra task worker start --role tester --brief test-plan.md --remote
+```
+
+It needs `SAIL_API_KEY` in `~/.orchestra/env` and a git repo, and works for Claude Code and pi. A worker runs where its orchestrator runs unless you pass `--remote` or `--local`.
+
+The session behaves like a local one: the same pane, board, messages, approvals and phone page. Paths in the box are the same as here. Around it:
+
+- **Work comes back by itself.** Commits, uncommitted and untracked files arrive in the session's worktree after every turn, and before a document or an `orchestra task` command of the agent takes effect. Files you change here are sent before the next message. When both sides changed, nothing is overwritten: the agent's work is kept under `refs/orchestra/remote/<id>/`, and the task's orchestrator is told.
+- **It sleeps while it waits.** A minute after the agent stopped to wait, its box sleeps, and a message, a key in the pane or an answer to its question wakes it within a few seconds. Looking at the board or the pane does not. The row, the card and `orchestra task status` show `☁ asleep · $0.12`; the cost is Sail's estimate and lags a few minutes.
+- **It ends with the task.** Moving a task to Done, or deleting the session, saves the work and ends the box. `orchestra watch` also ends boxes of this machine that no session uses. A box that is lost is replaced, with the work and the conversation as they were at the last save.
+
+| A box | |
+|---|---|
+| holds | the repo with its history, the session's transcript, its task's documents, your skills and `CLAUDE.md` |
+| can use, but not read | the Claude token, only for `api.anthropic.com`; the GitHub token, only for the session's own repo; for pi, the Sail key, only for models. Sail adds them to requests on their way out, and the box sees placeholders |
+| never gets | `~/.orchestra/env`, ignored files (also those in `.worktreeinclude`), other tasks' documents, the Claude refresh token |
+| can ask this machine | `orchestra task` for its own task, and `orchestra project notify`; anything else, such as `orchestra spawn`, is refused |
+
+Outbound internet is open, and an agent can push to its own repo and use your Claude subscription while its box lives.
+
+**Tools.** A new box has git, gh, node and python. To install more, write `~/.orchestra/remote-setup.sh` for every box, or `~/.orchestra/remote-setup/<repo directory name>.sh` for one repo; they run in the worktree of a new box, for at most 10 minutes each. For Rust:
+
+```bash
+curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy,rustfmt
+ln -sf ~/.cargo/bin/* /usr/local/bin/
+```
+
+**Settings**, under `remote` in `~/.orchestra/config.json`, with their defaults:
+
+| Key | Default | What it does |
+|---|---|---|
+| `projects` | `[]` | New tasks of these projects run on Sailboxes unless you pass `--local` |
+| `vcpus`, `memory_gib`, `disk_gib` | 4, 8, 32 | Limits of a new box; you pay for what it uses |
+| `sleep_after_secs` | 60 | How long an agent waits before its box sleeps (at least 20) |
+| `github` | `"repo"` | `"none"` gives boxes no use of the GitHub token |
+
+`orchestra remote list` shows every box; `wake`, `sleep`, `save` and `end <session>` act on one, and `sweep` ends unused ones now.
+
+**Limits.** No Codex. The agent's own timers stop while its box sleeps; `/loop` runs here and wakes it. GitHub's GraphQL API is refused, and with it `gh pr create`; agents are told to use the REST API.
 
 ### Sessions from outside orchestra
 
@@ -404,7 +450,8 @@ orchestra/
 │   ├── config.rs        # ~/.orchestra/config.json
 │   ├── sail.rs          # daily sync of Sail's models into pi's models.json; orchestra models
 │   ├── artifact.rs      # orchestra artifact: pages and apps on Sailboxes; artifact_gate.py serves them there
-│   ├── sailbox.rs       # client for Sail's Sailbox API
+│   ├── sailbox.rs       # Sail's Sailbox API: boxes, files, tunnels, secrets, egress policies
+│   ├── remote/          # agents on Sailboxes: the link in the pane, the host in the box, work, setup, upkeep
 │   ├── selection.rs     # drag-to-copy in the TUI: highlight, OSC 52
 │   ├── uploads.rs       # images sent from the phone page
 │   ├── view_state.rs    # ~/.orchestra/view.json: the view, board project, selection, focus and panel tab, restored on start
