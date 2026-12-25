@@ -66,7 +66,8 @@ function NewTask({ asked }) {
     local.set(SENT, sent);
     const r = await post(lead ? 'lead' : 'tasks', { ...body, msg_id: sent.id });
     local.set(SENT, null);
-    set({ repo: null, model: null, mode: null, lead: false });
+    // The next task is planned again, also after a question.
+    set({ phase: null, repo: null, model: null, mode: null, lead: false });
     // The chat must be known before its page opens.
     await refresh();
     navigate(`#/chat/${encodeURIComponent(r.chat_id)}`);

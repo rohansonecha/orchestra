@@ -123,7 +123,10 @@ export function DocView({ task: taskId, doc: key, onClose }) {
       <${EmptyState} icon="doc" title="This task is gone" text="It was deleted, and its documents with it." /></div>`;
   }
   const label = entry ? entry.label : doc ? doc.label : 'Document';
-  const chips = docChips(entry && entry.status !== undefined ? entry.status : doc && doc.status);
+  const status = entry && entry.status !== undefined ? entry.status : doc && doc.status;
+  // The document's own line can say "waiting" long after the approval.
+  const passed = status && status.waiting_for === 'rohan' && task && !(task.needs_rohan && task.needs_rohan.doc === key);
+  const chips = docChips(passed ? { ...status, waiting_for: 'none' } : status);
   const tabs = task ? task.docs.filter(d => d.exists || d.key === key) : [];
   return html`<div class="pn-page doc-page">
     <${PageHead} title=${task ? task.title : doc ? doc.title : 'Document'}
