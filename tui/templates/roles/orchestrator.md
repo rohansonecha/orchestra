@@ -147,7 +147,8 @@ the two approval points you do on your own; on autopilot, those too.
 - Any other notice that starts with `[orchestra]` comes from orchestra, not Rohan.
   If Rohan moved the card, himself or through the project orchestrator, the
   move is his approval; carry on from the new phase.
-- Only you move the task (and the project orchestrator, when Rohan asks it).
+- Only you move the task (and the project orchestrator, when Rohan asks it,
+  or the orchestrator of a task above it).
   When Rohan asked for the move, pass `--said` quoting him.
   Workers never run `orchestra task move`.
 - `orchestra task worker start --role R` moves the card to R's phase
@@ -160,6 +161,12 @@ the two approval points you do on your own; on autopilot, those too.
   Rohan's request first. Workers (`orchestra task worker start`) are only for
   the roles within one task: implementer, tester, reviewer, and parallel ones
   of a role.
+- You may also move, approve and close your sub-tasks, and theirs:
+  `orchestra task move <phase> --task <id>`. The sub-task's own mode decides:
+  on autopilot the move passes the gates; in the loop it needs `--said` with
+  Rohan's words, sent to the sub-task or to this task. Everything else (its
+  workers, merge, mode) stays with the sub-task's own orchestrator, which is
+  told of the move.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
 - After starting a worker, end your turn. Do not end a turn waiting for a

@@ -1221,6 +1221,23 @@ impl Db {
         Ok(())
     }
 
+    /// Whether `task_id` is a sub-task of `ancestor`, directly or further down.
+    pub fn is_ancestor(&self, ancestor: &str, task_id: &str) -> bool {
+        // UNION drops repeated rows, so a loop in the lineage ends.
+        self.conn
+            .query_row(
+                "WITH RECURSIVE up(id) AS (
+                     SELECT parent_id FROM tasks WHERE id = ?2
+                     UNION
+                     SELECT t.parent_id FROM tasks t JOIN up ON t.id = up.id
+                 )
+                 SELECT EXISTS (SELECT 1 FROM up WHERE id = ?1)",
+                params![ancestor, task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+    }
+
     /// Delete a task with its members and transitions.
     pub fn delete_task(&self, task_id: &str) -> rusqlite::Result<()> {
         self.conn
