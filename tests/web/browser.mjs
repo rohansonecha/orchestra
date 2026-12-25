@@ -69,11 +69,14 @@ async function until(what, f, ms = 15000) {
   }
 }
 const boxIs = (l, text) => until(`the box holds "${text}"`, async () => await l.inputValue() === text);
-async function openChat(title) {
+async function openMenu() {
   if (phone) {
     await button('Menu').click();
     await show(page.locator('.drawer-open .side'));
   }
+}
+async function openChat(title) {
+  await openMenu();
   await page.locator('.side-list .project .row a', { hasText: title }).click();
   await show(page.locator('.chat-head h1', { hasText: title }));
   if (phone) await gone(page.locator('.drawer-open'));
@@ -308,6 +311,48 @@ try {
     await button('Approve and move').click();
     await until('it moved', async () => await phase() === 'implementation');
     await page.locator('section[aria-label^="Implement"] .bd-card', { hasText: 'Alpha task' }).waitFor({ state: 'attached' });
+  });
+
+  await step('a task is one row until it is open', async () => {
+    const run = (...args) => promisify(execFile)(BIN, args, { env: process.env });
+    const brief = `${HOME}/brief.md`;
+    writeFileSync(brief, '> status: ready; waiting_for: implementer; round: 1\n# Brief\n');
+    await run('task', 'worker', 'start', '--task', alpha.id, '--role', 'implementer', '--brief', brief);
+    await run('spawn', '--sub', '--from', A, '--title', 'Gamma part', 'Gamma part');
+    const gamma = await until('the sub-task is there', async () => (await tasks('Gamma part'))[0]);
+    await until('the worker is there', async () => (await tasks('Alpha task'))[0].chats.length === 2);
+    const dir = `${HOME}/.orchestra/tasks/${gamma.id}`;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(`${dir}/plan.md`, '> status: ready; waiting_for: rohan; round: 1\n# The part\n');
+
+    const row = title => page.locator('.side-list .project .row', { hasText: title });
+    const waits = title => row(title).locator('.row-waits');
+    // In another task: one row, and its number counts the hidden sub-task.
+    await openChat('Beta task');
+    await openMenu();
+    await waits('Alpha task').getByText('1', { exact: true }).waitFor({ state: 'attached' });
+    assert.equal(await row('Implementer').count(), 0);
+    assert.equal(await row('Gamma part').count(), 0);
+    await shot('a closed task');
+    if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
+    // In the task: its agent and its sub-task, which has the number now.
+    await openChat('Alpha task');
+    await openMenu();
+    await show(row('Implementer'));
+    await waits('Gamma part').getByText('1', { exact: true }).waitFor({ state: 'attached' });
+    await gone(waits('Alpha task'));
+    await shot('an open task');
+    // In the sub-task: the task above stays open.
+    await row('Gamma part').locator('a').click();
+    await show(page.locator('.chat-head h1', { hasText: 'Gamma part' }));
+    if (phone) await gone(page.locator('.drawer-open'));
+    await openMenu();
+    await show(row('Implementer'));
+    if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
+    // The board is no task.
+    await go('#/board/web');
+    await gone(row('Implementer'));
+    await gone(row('Gamma part'));
   });
 
   await step('the server restarts', async () => {

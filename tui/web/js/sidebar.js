@@ -3,6 +3,7 @@
 import { html, useState, useEffect, useMemo, useRef } from '../vendor/preact-htm.js';
 import { chatById, isDone, navigate, needsRohan, phaseOf, useRoute, useStore } from './store.js';
 import { chatHref, chatMenu, holdMenu, leadHref, newTaskHref, projectMenu, taskMenu } from './actions.js';
+import { shownRows, taskRows } from './boardlogic.js';
 import { chatTitle } from './chat.js';
 import { Icon, IconButton, Menu, Modal, StatusDot, cx, isTouch, local, memo, timeAgo, useTick } from './ui.js';
 
@@ -21,22 +22,7 @@ function useFolds() {
   return { open: (key, otherwise) => (key in folds ? folds[key] : otherwise), toggle };
 }
 
-/** A project's tasks as rows: [{task, depth}], sub-tasks under their parent,
- *  the latest first; and its finished tasks. */
-export function taskRows(state, project) {
-  const mine = state.tasks.filter(t => t.project === project);
-  const open = mine.filter(t => !isDone(state, t));
-  const ids = new Set(open.map(t => t.id));
-  // Created, not updated: rows must not jump around while agents work.
-  const latest = (a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1);
-  const rows = [];
-  const add = (list, depth) => list.sort(latest).forEach(task => {
-    rows.push({ task, depth });
-    add(open.filter(t => t.parent_id === task.id), Math.min(depth + 1, 3));
-  });
-  add(open.filter(t => !ids.has(t.parent_id)), 0);
-  return { rows, done: mine.filter(t => !open.includes(t)).sort((a, b) => b.updated_at - a.updated_at) };
-}
+const waitsFor = n => (n === 1 ? 'Waits for you' : `${n} wait for you`);
 
 const Row = memo(function Row({ href, active, depth = 0, status, icon, title, note, hint, mark, menu, menuTitle, cls }) {
   const hold = useMemo(() => (menu ? holdMenu(menu, menuTitle) : {}), [menu, menuTitle]);
@@ -44,7 +30,7 @@ const Row = memo(function Row({ href, active, depth = 0, status, icon, title, no
     <a href=${href} aria-current=${active ? 'page' : undefined} style=${`padding-left:${10 + depth * 14}px`} title=${hint ? `${title}\n${hint}` : title}>
       ${status ? html`<span class="row-lead"><${StatusDot} status=${status} /></span>` : icon && html`<span class="row-lead"><${Icon} name=${icon} size=${16} /></span>`}
       <span class="row-title ellipsis">${title}</span>
-      ${mark && html`<span class="row-mark" title="Waits for you" />`}
+      ${mark > 0 && html`<span class="row-waits" role="img" aria-label=${waitsFor(mark)} title=${waitsFor(mark)}>${mark}</span>`}
       ${note && html`<span class="row-note">${note}</span>`}
     </a>
     ${menu && html`<${Menu} class="row-more" title=${menuTitle} items=${menu} trigger=${html`<${IconButton} icon="more" label=${`More for ${title}`} size=${16} />`} />`}
@@ -53,24 +39,23 @@ const Row = memo(function Row({ href, active, depth = 0, status, icon, title, no
 
 const ROLE = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', orchestrator: 'Orchestrator' };
 
-function TaskRows({ state, task, depth, chatId, needs }) {
+/** A task, and its agents while it is `open`. */
+function TaskRows({ state, task, depth, open, waits, chatId }) {
   const [first, ...others] = task.chats;
-  const mine = task.chats.includes(chatId);
-  const workers = others.map(id => chatById(state, id)).filter(Boolean);
+  const workers = open ? others.map(id => chatById(state, id)).filter(Boolean) : [];
   const phase = phaseOf(state, task.phase);
-  // Workers show while the task is open or they run; else a task is one row.
-  const shown = mine ? workers : workers.filter(w => w.status === 'working' || w.status === 'waiting' || w.status === 'starting');
   return html`
-    <${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${chatId === first} depth=${depth}
-      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${needs.has(task.id)}
+    <${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${!!first && chatId === first} depth=${depth}
+      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits}
       menu=${() => taskMenu(state, task)} menuTitle=${task.title} />
-    ${shown.map(w => html`<${Row} key=${w.id} of=${w} href=${chatHref(w.id)} active=${chatId === w.id} depth=${depth + 1} cls="worker"
+    ${workers.map(w => html`<${Row} key=${w.id} of=${w} href=${chatHref(w.id)} active=${chatId === w.id} depth=${depth + 1} cls="worker"
       status=${w.status} title=${ROLE[w.role] || w.title || w.role} note=${w.model_label} menu=${() => chatMenu(state, w)} menuTitle=${`${ROLE[w.role] || w.role} · ${task.title}`} />`)}`;
 }
 
 function Project({ state, project, chatId, folds, needs }) {
   const { rows, done } = useMemo(() => taskRows(state, project.name), [state.tasks, state.phases, project.name]);
   const key = `project:${project.name}`;
+  const shown = shownRows(state, rows, chatId, needs);
   const open = folds.open(key, true);
   const doneOpen = folds.open(`done:${project.name}`, false);
   const lead = project.lead && chatById(state, project.lead);
@@ -87,7 +72,7 @@ function Project({ state, project, chatId, folds, needs }) {
       ${lead ? html`<${Row} of=${lead} href=${chatHref(lead.id)} active=${chatId === lead.id} status=${lead.status} title="Orchestrator" note=${lead.model_label}
           cls="lead" menu=${() => chatMenu(state, lead)} menuTitle=${`${project.name} orchestrator`} />`
         : html`<${Row} href=${leadHref(project.name)} icon="chat" title="Message the orchestrator" cls="quiet" />`}
-      ${rows.map(({ task, depth }) => html`<${TaskRows} key=${task.id} state=${state} task=${task} depth=${depth} chatId=${chatId} needs=${needs} />`)}
+      ${shown.map(r => html`<${TaskRows} key=${r.task.id} ...${r} state=${state} chatId=${chatId} />`)}
       ${done.length > 0 && html`<button type="button" class="row done-toggle" aria-expanded=${String(doneOpen)} onClick=${() => folds.toggle(`done:${project.name}`, false)}>
         <span class="row-lead"><${Icon} name="chevron-right" size=${13} class="turn" /></span>Done<span class="count">${done.length}</span></button>
         ${doneOpen && done.map(t => html`<${Row} key=${t.id} of=${t} href=${t.chats[0] ? chatHref(t.chats[0]) : `#/board/${enc(t.project)}`} active=${t.chats.includes(chatId)}
