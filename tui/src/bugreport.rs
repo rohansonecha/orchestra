@@ -220,12 +220,12 @@ pub(crate) fn secret_literals_from(
     out
 }
 
-/// `secret_literals_from` the orchestra env file and this process's environment.
+/// `secret_literals_from` the orchestra env file, its backup (it has the
+/// values the file lost) and this process's environment.
 pub(crate) fn secret_literals() -> Vec<String> {
-    secret_literals_from(
-        &std::fs::read_to_string(crate::paths::env_file()).unwrap_or_default(),
-        std::env::vars(),
-    )
+    let files = [crate::paths::env_file(), crate::paths::env_backup_file()]
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default());
+    secret_literals_from(&files.join("\n"), std::env::vars())
 }
 
 fn is_token_char(b: u8) -> bool {

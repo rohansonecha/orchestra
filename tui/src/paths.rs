@@ -1,9 +1,13 @@
 // paths.rs — Locations orchestra reads and writes, resolved from $HOME so the
 // TUI works for any user (not just the main box's `sky` user).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn home() -> PathBuf {
+    // Unit tests never touch the real home, whatever $HOME is.
+    if cfg!(test) {
+        return PathBuf::from(concat!(env!("OUT_DIR"), "/test-home"));
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/home/sky"))
@@ -31,6 +35,11 @@ pub fn prompts_dir() -> PathBuf {
 
 pub fn env_file() -> PathBuf {
     state_dir().join("env")
+}
+
+/// The last good copy of `env_file`, kept by env_backup.rs.
+pub fn env_backup_file() -> PathBuf {
+    state_dir().join("env.bak")
 }
 
 pub fn skills_dir() -> PathBuf {
@@ -88,4 +97,77 @@ pub fn codex_dir() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".codex"))
+}
+
+/// The user's home in the user database, whatever $HOME says.
+fn real_home() -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: called once, from main, before any other thread starts;
+    // the strings are copied before anything else can call getpwuid.
+    unsafe {
+        let pw = libc::getpwuid(libc::geteuid());
+        if pw.is_null() || (*pw).pw_dir.is_null() {
+            return None;
+        }
+        let dir = std::ffi::CStr::from_ptr((*pw).pw_dir);
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+    }
+}
+
+/// Whether both name one existing directory, through symlinks too.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether `home` is `real`, or shares its `.orchestra`.
+fn is_real_home(home: &Path, real: &Path) -> bool {
+    same_dir(home, real) || same_dir(&home.join(".orchestra"), &real.join(".orchestra"))
+}
+
+/// In test mode (ORCHESTRA_TEST=1), why orchestra must not run: a test must
+/// never read or write the real ~/.orchestra.
+pub fn test_mode_refusal() -> Option<String> {
+    if !crate::tmux::test_mode() {
+        return None;
+    }
+    let (home, real) = (home(), real_home()?);
+    is_real_home(&home, &real).then(|| {
+        format!(
+            "orchestra: refused: ORCHESTRA_TEST=1 with your real home ({}). \
+             Set HOME to a temp dir, or unset ORCHESTRA_TEST.",
+            real.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unit_tests_have_their_own_home() {
+        assert!(home().ends_with("test-home"));
+        assert!(!is_real_home(&home(), &real_home().unwrap()));
+    }
+
+    #[test]
+    fn real_home_is_recognized() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |p: &str| dir.path().join(p);
+        for d in ["real/.orchestra", "other/.orchestra", "linked"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        symlink(at("real"), at("alias")).unwrap();
+        symlink(at("real/.orchestra"), at("linked/.orchestra")).unwrap();
+        for (home, want) in [
+            ("real", true),
+            ("alias", true),
+            ("linked", true),
+            ("other", false),
+            ("missing", false),
+        ] {
+            assert_eq!(is_real_home(&at(home), &at("real")), want, "{home}");
+        }
+    }
 }

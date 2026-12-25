@@ -2530,7 +2530,8 @@ mod tests {
                 if backend != Backend::Claude {
                     return None;
                 }
-                let projects = paths::home().join(".claude/projects");
+                let projects =
+                    std::path::PathBuf::from(std::env::var_os("HOME")?).join(".claude/projects");
                 let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
                 for d in std::fs::read_dir(projects).ok()?.flatten() {
                     if !d.file_name().to_string_lossy().contains("qtest") {
