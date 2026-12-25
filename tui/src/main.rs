@@ -808,8 +808,7 @@ fn upgrade() -> anyhow::Result<()> {
     // target/release/orchestra-tui, which a build no longer updates.
     let bin_dir = std::env::var_os("ORCHESTRA_BIN_DIR").filter(|d| !d.is_empty());
     let links = relink::links(bin_dir.map(Into::into), &home, tmux::test_mode());
-    let binary = checkout.join("tui/target/release/orchestra");
-    for line in relink::relink(&links, &binary, &[&checkout, &home]) {
+    for line in relink::relink(&links, &checkout, &home) {
         println!("{line}");
     }
 

@@ -2,7 +2,7 @@
 //! build. Only links of the install being upgraded: an upgrade in another
 //! HOME (a test's) must leave the machine's own command alone.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Where install.sh may have put the link. As there, ORCHESTRA_BIN_DIR
@@ -20,9 +20,10 @@ pub fn links(bin_dir: Option<PathBuf>, home: &Path, test_mode: bool) -> Vec<Path
     dirs.into_iter().map(|d| d.join("orchestra")).collect()
 }
 
-/// Whether `target` is inside `dir`, by name or through symlinks.
+/// Whether `target` is inside `dir`, by name or through symlinks. A name
+/// with `..` can lead out of `dir`, so that one must resolve.
 fn inside(target: &Path, dir: &Path) -> bool {
-    target.starts_with(dir)
+    !target.components().any(|c| c == Component::ParentDir) && target.starts_with(dir)
         || matches!((target.canonicalize(), dir.canonicalize()), (Ok(t), Ok(d)) if t.starts_with(&d))
 }
 
@@ -39,9 +40,12 @@ fn ln(binary: &Path, link: &Path) -> bool {
     run(&mut Command::new("ln")) || run(Command::new("sudo").args(["-n", "ln"]))
 }
 
-/// Point each of `links` at `binary` if it is a symlink into one of `own`
-/// (the checkout and HOME). Returns what to tell the user.
-pub fn relink(links: &[PathBuf], binary: &Path, own: &[&Path]) -> Vec<String> {
+/// Point each of `links` at the new build in `checkout` if it is a symlink
+/// into the checkout or HOME. Returns what to tell the user.
+pub fn relink(links: &[PathBuf], checkout: &Path, home: &Path) -> Vec<String> {
+    // The real path: a link must outlive a HOME that only links to the checkout.
+    let real = checkout.canonicalize().unwrap_or_else(|_| checkout.into());
+    let binary = real.join("tui/target/release/orchestra");
     let binary_name = binary.display();
     if !binary.is_file() {
         return vec![format!(
@@ -59,13 +63,13 @@ pub fn relink(links: &[PathBuf], binary: &Path, own: &[&Path]) -> Vec<String> {
         // A relative target starts at the link's folder.
         let target = link.parent().unwrap_or(Path::new("/")).join(&old);
         let link_name = link.display();
-        if !own.iter().any(|dir| inside(&target, dir)) {
+        if ![checkout, home].iter().any(|dir| inside(&target, dir)) {
             said.push(format!(
                 "Left {link_name} alone: it points to {}, not into this install. \
                  To use the new build: ln -sf {binary_name} {link_name}",
                 old.display()
             ));
-        } else if ln(binary, link) {
+        } else if ln(&binary, link) {
             said.push(format!("Linked {link_name} to {binary_name}."));
         } else {
             said.push(format!(
@@ -81,6 +85,13 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::symlink;
+
+    /// A temp dir and its real path (macOS has it behind a symlink).
+    fn temp() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        (tmp, root)
+    }
 
     /// A file at `path`, with the folders above it.
     fn file(path: PathBuf) -> PathBuf {
@@ -99,21 +110,18 @@ mod tests {
 
     #[test]
     fn an_upgrade_in_another_home_leaves_the_real_link_alone() {
-        let tmp = tempfile::tempdir().unwrap();
-        let real = file(
-            tmp.path()
-                .join("real/orchestra/tui/target/release/orchestra"),
-        );
-        let link = link(tmp.path().join("usr-local-bin"), &real);
-        let home = tmp.path().join("test-home");
+        let (_tmp, root) = temp();
+        let real = file(root.join("real/orchestra/tui/target/release/orchestra"));
+        let link = link(root.join("usr-local-bin"), &real);
+        let home = root.join("test-home");
         let checkout = home.join("orchestra");
-        let binary = file(checkout.join("tui/target/release/orchestra"));
+        file(checkout.join("tui/target/release/orchestra"));
         let links = [link.clone()];
         for real_exists in [true, false] {
             if !real_exists {
                 fs::remove_file(&real).unwrap();
             }
-            let said = relink(&links, &binary, &[&checkout, &home]);
+            let said = relink(&links, &checkout, &home);
             assert_eq!(fs::read_link(&link).unwrap(), real);
             assert_eq!(said.len(), 1, "{said:?}");
             assert!(said[0].starts_with("Left "), "{said:?}");
@@ -122,48 +130,89 @@ mod tests {
 
     #[test]
     fn a_link_into_this_install_is_repointed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("home");
-        // Not under HOME, so that each of `own` is needed.
-        let checkout = tmp.path().join("checkout");
+        let (_tmp, root) = temp();
+        let home = root.join("home");
+        // Not under HOME, so that both are needed.
+        let checkout = root.join("checkout");
         let binary = file(checkout.join("tui/target/release/orchestra"));
         file(checkout.join("old/orchestra"));
-        let alias = tmp.path().join("alias");
+        let alias = root.join("alias");
         symlink(&checkout, &alias).unwrap();
         let links = [
             link(
-                tmp.path().join("a"),
+                root.join("a"),
                 &checkout.join("tui/target/release/orchestra-tui"),
             ),
-            link(tmp.path().join("b"), &home.join(".orchestra/bin/orchestra")),
-            link(tmp.path().join("c"), &alias.join("old/orchestra")),
+            link(root.join("b"), &home.join(".orchestra/bin/orchestra")),
+            link(root.join("c"), &alias.join("old/orchestra")),
         ];
-        let said = relink(&links, &binary, &[&checkout, &home]);
+        let said = relink(&links, &checkout, &home);
         for link in &links {
             assert_eq!(fs::read_link(link).unwrap(), binary, "{said:?}");
         }
     }
 
     #[test]
+    fn the_real_checkout_behind_a_linked_one_gets_the_link() {
+        let (_tmp, root) = temp();
+        let real = root.join("real/orchestra");
+        let binary = file(real.join("tui/target/release/orchestra"));
+        // The last build before the rename, still there.
+        let old = file(real.join("tui/target/release/orchestra-tui"));
+        let home = root.join("test-home");
+        fs::create_dir(&home).unwrap();
+        let checkout = home.join("orchestra");
+        symlink(&real, &checkout).unwrap();
+        let links = [link(root.join("a"), &binary), link(root.join("b"), &old)];
+        let said = relink(&links, &checkout, &home);
+        fs::remove_dir_all(&home).unwrap();
+        for link in &links {
+            assert_eq!(link.canonicalize().unwrap(), binary, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_that_leads_out_with_dots_is_left() {
+        let (_tmp, root) = temp();
+        let home = root.join("home");
+        let checkout = home.join("orchestra");
+        file(checkout.join("tui/target/release/orchestra"));
+        file(root.join("other/orchestra"));
+        let targets = [
+            PathBuf::from("../../../other/orchestra"),
+            home.join("../other/orchestra"),
+        ];
+        let links = [
+            link(home.join(".local/bin"), &targets[0]),
+            link(root.join("bin"), &targets[1]),
+        ];
+        let said = relink(&links, &checkout, &home);
+        for (link, target) in links.iter().zip(&targets) {
+            assert!(link.is_file(), "the target exists");
+            assert_eq!(&fs::read_link(link).unwrap(), target, "{said:?}");
+        }
+    }
+
+    #[test]
     fn nothing_changes_without_a_new_binary() {
-        let tmp = tempfile::tempdir().unwrap();
-        let checkout = tmp.path().join("orchestra");
+        let (_tmp, root) = temp();
+        let checkout = root.join("orchestra");
         let old = checkout.join("tui/target/release/orchestra-tui");
-        let link = link(tmp.path().join("bin"), &old);
-        let binary = checkout.join("tui/target/release/orchestra");
-        let said = relink(std::slice::from_ref(&link), &binary, &[&checkout]);
+        let link = link(root.join("bin"), &old);
+        let said = relink(std::slice::from_ref(&link), &checkout, &root);
         assert_eq!(fs::read_link(&link).unwrap(), old);
         assert!(said[0].contains("links left as they were"), "{said:?}");
     }
 
     #[test]
     fn only_symlinks_are_replaced() {
-        let tmp = tempfile::tempdir().unwrap();
-        let binary = file(tmp.path().join("orchestra/tui/target/release/orchestra"));
-        let regular = file(tmp.path().join("bin/orchestra"));
-        let missing = tmp.path().join("bin2/orchestra");
-        fs::create_dir(tmp.path().join("bin2")).unwrap();
-        let said = relink(&[regular.clone(), missing.clone()], &binary, &[tmp.path()]);
+        let (_tmp, root) = temp();
+        let checkout = root.join("orchestra");
+        file(checkout.join("tui/target/release/orchestra"));
+        let regular = file(root.join("bin/orchestra"));
+        let missing = root.join("bin2/orchestra");
+        fs::create_dir(root.join("bin2")).unwrap();
+        let said = relink(&[regular.clone(), missing.clone()], &checkout, &root);
         assert!(said.is_empty(), "{said:?}");
         assert!(!regular.is_symlink());
         assert_eq!(fs::read_to_string(&regular).unwrap(), "x");
