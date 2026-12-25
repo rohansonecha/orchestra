@@ -95,15 +95,18 @@ class Box:
             children = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True)
             pid = int(children.stdout.split()[0])
         self.pid = pid
-        self.ns = os.readlink(f"/proc/{pid}/ns/pid") if not SUDO else None
+        self.ns = subprocess.run([*SUDO, "readlink", f"/proc/{pid}/ns/pid"], capture_output=True, text=True).stdout.strip()
+        if not self.ns:
+            raise RuntimeError("the box has no process namespace")
 
     def processes(self):
         if SUDO:
+            # One command for all: a busy machine has many processes.
             out = subprocess.run(
-                [*SUDO, "sh", "-c", f"n=$(readlink /proc/{self.pid}/ns/pid); for p in /proc/[0-9]*; do"
-                 " [ \"$(readlink $p/ns/pid)\" = \"$n\" ] && echo ${p#/proc/}; done; true"],
+                [*SUDO, "sh", "-c", "find /proc/[0-9]*/ns/pid -maxdepth 0 -printf '%l %p\\n'"],
                 capture_output=True, text=True)
-            return [int(p) for p in out.stdout.split()]
+            lines = (line.split() for line in out.stdout.splitlines())
+            return [int(w[1].split("/")[2]) for w in lines if len(w) == 2 and w[0] == self.ns]
         found = []
         for p in filter(str.isdigit, os.listdir("/proc")):
             try:
