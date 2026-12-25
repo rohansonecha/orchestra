@@ -22,7 +22,7 @@
 .side-list { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 8px 16px; }
 .side-foot { flex: none; display: flex; align-items: center; gap: 8px; padding: 7px 8px max(7px, var(--safe-b)); border-top: 1px solid var(--border); }
 .side-foot .top-row { flex: 1; min-width: 0; }
-.link-state { display: flex; align-items: center; gap: 6px; padding-right: 9px; font-size: var(--t-xs); color: var(--dim); max-width: 55%; white-space: nowrap; overflow: hidden; }
+.link-state { display: flex; align-items: center; gap: 6px; padding-right: 9px; font-size: var(--t-xs); color: var(--dim); max-width: 66%; white-space: nowrap; overflow: hidden; }
 .link-state i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--green); }
 .link-state.off { color: var(--yellow); } .link-state.off i { background: var(--yellow-mark); }
 
@@ -57,10 +57,11 @@
   .top-row:hover, .row:hover, .want:hover { background: var(--hover); }
   .top-row.active:hover, .row.active:hover { background: var(--press); }
   .group-toggle:hover { color: var(--text); }
-  .row-more, .group-add { opacity: 0; }
+  .row-more { opacity: 0; }
   .row-more { position: absolute; right: 3px; }
-  .group-head .row-more { position: static; }
-  .row:hover .row-more, .row:focus-within .row-more, .row-more.open, .group-head:hover .icon-btn, .group-head:hover .row-more, .group-head:focus-within .icon-btn, .group-head:focus-within .row-more { opacity: 1; }
+  .group-head .row-more { position: static; opacity: 1; }
+  .group-head .icon-btn { opacity: .55; }
+  .row:hover .row-more, .row:focus-within .row-more, .row-more.open, .group-head:hover .icon-btn, .group-head:focus-within .icon-btn, .group-head .row-more.open .icon-btn { opacity: 1; }
   .row:hover .row-note, .row:focus-within .row-note, .row:has(.row-more.open) .row-note { visibility: hidden; }
 }
 @media (hover: none) {

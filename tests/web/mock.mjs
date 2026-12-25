@@ -378,7 +378,7 @@ function message(id, b) {
   th.outbox.push(row);
   later(500, () => {
     if (/please fail/.test(text)) { row.state = 'failed'; row.error = 'the agent did not take it in 30 s'; return; }
-    th.outbox = th.outbox.filter(o => o !== row);
+    later(700, () => { th.outbox = th.outbox.filter(o => o !== row); }); // the real one goes late too
     if (chatOf(id).status === 'working') th.queued.push(text);
     else { th.items.push(say('user', text)); turn(id); }
   });

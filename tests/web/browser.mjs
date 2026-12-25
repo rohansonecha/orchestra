@@ -308,10 +308,7 @@ try {
     await context.route('https://test.sail.box/**', async route => {
       await route.fulfill({ response: await route.fetch({ url: gate + new URL(route.request().url()).pathname }) });
     });
-    if (phone) {
-      await button('More', page.locator('.chat-head')).click();
-      await page.getByRole('menuitem', { name: 'Sales' }).click();
-    } else await page.locator('.chat-head .chip', { hasText: 'Sales' }).click();
+    await page.locator('.chat-head .chip', { hasText: 'Sales' }).click();
     const frame = page.locator('.art-frames iframe:not(.loading)').contentFrame();
     await show(frame.getByRole('heading', { name: 'Chart one' }));
     await frame.getByRole('button').click();
