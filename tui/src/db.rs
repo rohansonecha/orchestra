@@ -183,8 +183,6 @@ CREATE TABLE IF NOT EXISTS session_log (
     transcript TEXT,
     added_at   INTEGER NOT NULL
 );
-INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at)
-    SELECT session_id, task_id, role, created_at FROM task_sessions;
 CREATE TABLE IF NOT EXISTS cleanups (
     task_id    TEXT PRIMARY KEY,
     checked_at INTEGER NOT NULL,
@@ -600,6 +598,9 @@ impl Db {
 
     /// Create tables and migrate an older layout. `path` is the database
     /// file, used to write `<path>.v1-backup` before a version 1 migration.
+    /// On an up-to-date file it only reads: it runs at every open, and must
+    /// not wait for another process that writes (CREATE ... IF NOT EXISTS
+    /// takes no write lock when the table is there).
     fn init(&mut self, path: Option<&Path>) -> rusqlite::Result<()> {
         self.conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
@@ -634,10 +635,11 @@ impl Db {
                 let _ = self.conn.execute("VACUUM INTO ?1", params![backup]);
             }
         }
-        {
+        if self.user_version()? < SCHEMA_VERSION {
             let tx = self
                 .conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Another process may have migrated it meanwhile.
             let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
             if version < 2 {
                 let has_v1: i64 = tx.query_row(
@@ -674,6 +676,19 @@ impl Db {
             self.conn.execute_batch("DROP TABLE cleanups")?;
         }
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
+        // Task sessions from before `session_log` was there.
+        let unlogged: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM task_sessions
+                 WHERE session_id NOT IN (SELECT session_id FROM session_log))",
+            [],
+            |r| r.get(0),
+        )?;
+        if unlogged {
+            self.conn.execute_batch(
+                "INSERT OR IGNORE INTO session_log (session_id, task_id, role, added_at)
+                     SELECT session_id, task_id, role, created_at FROM task_sessions",
+            )?;
+        }
         self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch(OUTBOX_TABLE)?;
         self.conn.execute_batch(ARTIFACTS_TABLE)?;
@@ -1008,11 +1023,18 @@ impl Db {
     pub fn ensure_project(&self, name: &str) -> rusqlite::Result<String> {
         let n = name.trim();
         let n = if n.is_empty() { "default" } else { n };
-        let now = session::unix_now() as i64;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO projects (name, created_at) VALUES (?1, ?2)",
-            params![n, now],
+        // Even an insert that is ignored waits for the write lock.
+        let there: bool = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE name = ?1)",
+            params![n],
+            |r| r.get(0),
         )?;
+        if !there {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO projects (name, created_at) VALUES (?1, ?2)",
+                params![n, session::unix_now() as i64],
+            )?;
+        }
         Ok(n.to_string())
     }
 
@@ -2247,6 +2269,19 @@ mod tests {
     use super::*;
     use crate::session::Backend;
     use rusqlite::Connection;
+
+    #[test]
+    fn opening_does_not_wait_for_a_writer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("o.db");
+        Db::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Taking the write lock would fail after the 5 s of busy_timeout.
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.try_list_projects().unwrap(), ["default"]);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
 
     #[test]
     fn a_failed_board_read_is_an_error_not_an_empty_board() {

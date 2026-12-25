@@ -197,5 +197,14 @@ SECS="$(curl -s -o "$HOME/state.json" -w '%{time_total}' -H "Authorization: Bear
 is "all are there" "$(python3 -c "import json; print(sum(c['status']=='ready' for c in json.load(open('$HOME/state.json'))['chats']))")" 20
 is "state in $SECS s" "$(python3 -c "print($SECS < 1)")" True
 
+echo "--- while another process writes ---"
+sqlite3 "$DB" 'begin immediate;' ".shell touch $HOME/locked; sleep 4" 'rollback;' &
+until_true 5 [ -e "$HOME/locked" ]
+sleep 1.1
+SECS="$(curl -s -o "$HOME/state.json" -w '%{time_total}' -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:$PORT/api/v2/state")"
+is "state in $SECS s" "$(python3 -c "print($SECS < 1)")" True
+is "state was read" "$(grep -c "state not read" "$HOME/serve.log" || true)" 0
+wait $!
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" = 0 ] || { echo "--- serve.log"; tail -20 "$HOME/serve.log"; exit 1; }
