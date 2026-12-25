@@ -154,6 +154,9 @@ fn answer(req: &Req) -> Resp {
     if let Some(rest) = req.path.strip_prefix("/api/v2/") {
         return web::route(req, rest);
     }
+    if let Some(id) = req.path.strip_prefix("/a/").filter(|_| req.method == "GET") {
+        return crate::artifact::page(&percent_decode(id));
+    }
     let name = req.path.trim_start_matches('/');
     let name = if name.is_empty() { "index.html" } else { name };
     if let Some(file) = web::file(name).filter(|_| req.method == "GET") {

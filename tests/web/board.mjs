@@ -1,0 +1,86 @@
+// What the board shows (tui/web/js/boardlogic.js).
+//   node tests/web/board.mjs
+import assert from 'node:assert';
+import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId, startsAs } from '../../tui/web/js/boardlogic.js';
+
+const phases = [
+  { key: 'investigate', label: 'Investigate', gate: null },
+  { key: 'plan', label: 'Plan', gate: null },
+  { key: 'implementation', label: 'Implementation', gate: 'plan' },
+  { key: 'testing', label: 'Testing', gate: null },
+  { key: 'done', label: 'Done', gate: 'merge', hidden: true },
+];
+const task = (id, phase, more = {}) => ({ id, phase, project: 'default', created_at: 1, chats: [], asks: [], ...more });
+const state = {
+  phases,
+  projects: [{ name: 'default', lead: 'L1' }, { name: 'web', lead: null }, { name: 'old', lead: 'gone' }],
+  chats: [
+    { id: 'L1', role: 'lead', status: 'ready' },
+    { id: 'o1', role: 'orchestrator', model_label: 'opus' },
+    { id: 'w1', role: 'implementer', remote: { state: 'sleeping' } },
+  ],
+  tasks: [
+    task('a', 'plan', { created_at: 5 }),
+    task('b', 'plan', { created_at: 9, chats: ['o1', 'w1', 'missing'] }),
+    task('c', 'plan', { created_at: 2, needs_rohan: { doc: 'plan', gate: 'plan' } }),
+    task('d', 'plan', { created_at: 20, parent_id: 'a' }),
+    task('e', 'implementation', { project: 'web', parent_id: 'a' }),
+    task('f', 'removed-phase'),
+  ],
+  artifacts: [{ id: 'x', task_id: 'b' }, { id: 'y', task_id: null }],
+};
+const ids = (cols, key) => cols.find(c => c.key === key).tasks.map(t => t.id);
+
+// What waits for Rohan first, then the newest; a sub-task follows its parent.
+const all = columns(state, null);
+assert.deepEqual(all.map(c => c.key), [LEADS, 'investigate', 'plan', 'implementation', 'testing', 'done', '']);
+assert.deepEqual(ids(all, 'plan'), ['c', 'b', 'a', 'd']);
+assert.deepEqual(ids(all, 'implementation'), ['e']);
+assert.deepEqual(ids(all, ''), ['f']);
+assert.equal(count(all[0]), 1);
+assert.equal(count(all[2]), 4);
+
+// One project only.
+const web = columns({ ...state, tasks: state.tasks.filter(t => t.id !== 'f') }, 'web');
+assert.equal(web.length, 6);
+assert.equal(count(web[0]), 0);
+assert.deepEqual(ids(web, 'plan'), []);
+assert.deepEqual(ids(web, 'implementation'), ['e']);
+
+// Nothing loaded yet.
+assert.equal(columns({}, null).length, 1);
+
+// Approvals a move passes: only forward, also over several phases.
+assert.deepEqual(gatesPassed(phases, 'plan', 'implementation'), ['plan']);
+assert.deepEqual(gatesPassed(phases, 'investigate', 'done'), ['plan', 'merge']);
+assert.deepEqual(gatesPassed(phases, 'implementation', 'testing'), []);
+assert.deepEqual(gatesPassed(phases, 'testing', 'plan'), []);
+
+// A card's facts.
+const b = cardFacts(state, state.tasks[1]);
+assert.equal(b.model, 'opus');
+assert.deepEqual(b.workers.map(c => c.id), ['w1']);
+assert.deepEqual(b.artifacts.map(a => a.id), ['x']);
+assert.equal(boxLabel(b.boxes[0].remote), 'asleep');
+assert.deepEqual(cardFacts(state, state.tasks[0]).subtasks.map(t => t.id), ['d', 'e']);
+assert.equal(cardFacts(state, state.tasks[3]).parent.id, 'a');
+
+// Status lines.
+assert.deepEqual(docChips({ state: 'in_review', waiting_for: 'rohan', round: 2 }).map(c => c.text),
+  ['In review', 'Waiting for you', 'Round 2']);
+assert.deepEqual(docChips({ state: 'done', waiting_for: 'none', round: 1 }).map(c => c.text), ['Done']);
+assert.deepEqual(docChips(null), []);
+
+// The same thing sent again keeps its id; anything else gets a new one.
+let n = 0;
+const fresh = () => `id-${++n}`;
+const first = messageId(null, 'hello', fresh);
+assert.equal(messageId(first, 'hello', fresh).id, first.id);
+assert.notEqual(messageId(first, 'hello!', fresh).id, first.id);
+
+// What the new task page promises.
+assert.match(startsAs(phases[1], 'loop'), /asks you before/);
+assert.match(startsAs(phases[1], 'autopilot'), /by itself/);
+assert.equal(startsAs(phases[2], 'loop'), 'An agent starts on it in Implementation.');
+
+console.log('board: ok');

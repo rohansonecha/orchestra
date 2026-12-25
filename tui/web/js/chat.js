@@ -1,0 +1,343 @@
+// chat.js — One chat: its header, the messages, the bar for approvals and
+// questions, and the composer.
+import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
+import { path, post } from './api.js';
+import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, useStore } from './store.js';
+import { Markdown } from './md.js';
+import { ModelPicker } from './modelpicker.js';
+import { ComposerBox } from './composer.js';
+import { Item, Pending } from './thread.js';
+import { chatHref, chatMenu, interrupt, resumeChat, run, setModel, taskMenu } from './actions.js';
+import { Badge, Button, EmptyState, Icon, IconButton, Menu, Spinner, StatusDot, Toggle, cx, local, memo, toast, usePhone } from './ui.js';
+
+const enc = encodeURIComponent;
+const ROLE = { lead: 'Orchestrator', orchestrator: 'Orchestrator', implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', session: 'Chat' };
+const roleName = role => ROLE[role] || role.charAt(0).toUpperCase() + role.slice(1);
+/** What a chat is called in the sidebar and the header. */
+export const chatTitle = (chat, task) => (chat.role === 'lead' ? `${chat.project} orchestrator` : task ? task.title : chat.title || chat.name);
+
+export const BOX = {
+  starting: ['Box starting', 'yellow'], running: ['Own box', 'green'], sleeping: ['Box asleep', ''],
+  waking: ['Box waking', 'yellow'], lost: ['Box lost', 'red'], ended: ['Box ended', 'red'],
+};
+const BOX_NOTE = {
+  starting: 'Its box is starting. Messages are delivered when it runs.', waking: 'Its box is waking up. Messages are delivered then.',
+  lost: 'Its box does not answer. The chat shows what arrived before.', ended: 'Its box has ended. Start the agent to give it a new one.',
+};
+
+// ---- header ----
+
+function Title({ chat, task }) {
+  const text = chatTitle(chat, task);
+  const [editing, setEditing] = useState(false);
+  const done = useRef(false);
+  if (chat.role === 'lead' || (task && task.chats[0] !== chat.id)) return html`<h1 class="ellipsis" title=${text}>${text}</h1>`;
+  const save = async e => {
+    if (done.current) return;
+    done.current = true;
+    const title = e.currentTarget.value.trim();
+    setEditing(false);
+    if (title && title !== text) { await run(() => post(path('chats', chat.id, 'rename'), { title }), ''); refresh(); }
+  };
+  if (editing) {
+    return html`<input class="title-input" defaultValue=${text} aria-label="Title" autocomplete="off"
+      ref=${el => { if (el && document.activeElement !== el && !done.current) { el.focus(); el.select(); } }}
+      onBlur=${save} onKeyDown=${e => {
+        if (e.key === 'Enter' && !e.isComposing) e.currentTarget.blur();
+        if (e.key === 'Escape') { done.current = true; setEditing(false); }
+      }} />`;
+  }
+  return html`<h1 class="ellipsis"><button type="button" class="title-btn ellipsis" title=${`${text}\nPress to rename`}
+    onClick=${() => { done.current = false; setEditing(true); }}>${text}</button></h1>`;
+}
+
+function ModelChoice({ chat, task, close }) {
+  const forTask = !!task && chat.role === 'orchestrator';
+  const [workers, setWorkers] = useState(() => local.get('model-for-task', false));
+  const pick = async spec => {
+    close();
+    const jobs = [];
+    if (spec !== chat.model) jobs.push(() => setModel(chat.id, spec));
+    if (forTask && workers && spec !== task.model) jobs.push(() => run(() => post(path('tasks', task.id, 'model'), { model: spec })));
+    for (const job of jobs) await job();
+  };
+  return html`<div class="model-choice">
+    <${ModelPicker} value=${chat.model} onPick=${pick} />
+    ${forTask && html`<div class="model-task"><${Toggle} checked=${workers} label="Also for its later workers"
+      onChange=${on => { setWorkers(on); local.set('model-for-task', on); }} /></div>`}
+  </div>`;
+}
+
+function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
+  const phone = usePhone();
+  const phase = task && phaseOf(state, task.phase);
+  const box = chat.remote && BOX[chat.remote.state];
+  const cost = chat.remote && typeof chat.remote.cost_usd === 'number' ? ` · $${chat.remote.cost_usd.toFixed(2)}` : '';
+  const docs = task ? task.docs.filter(d => d.exists) : [];
+  const waiting = task && task.needs_rohan && task.needs_rohan.doc;
+  const tabs = task ? task.chats.map(id => chatById(state, id)).filter(Boolean) : [];
+  const toDoc = d => navigate(`#/doc/${enc(task.id)}/${enc(d.key)}`);
+  const toTerminal = () => navigate(`#/terminal/${enc(chat.id)}`);
+  const more = () => {
+    const main = task && chat.role === 'orchestrator' ? taskMenu(state, task) : chatMenu(state, chat);
+    return [
+      phone && { label: 'Terminal', icon: 'terminal', onClick: toTerminal },
+      phone && artifacts.length > 0 && { heading: 'Artifacts' },
+      ...(phone ? artifacts.map(a => ({ label: a.title, icon: a.kind === 'app' ? 'app' : 'page', onClick: () => navigate(`#/artifact/${enc(a.id)}`) })) : []),
+      phone && { divider: true },
+      ...main,
+    ];
+  };
+  const label = chat.switching ? `${chat.switching}…` : chat.model_label;
+  return html`<header class="chat-head">
+    <div class="head-row">
+      ${before}
+      <div class="head-title">
+        <${Title} key=${chat.id} chat=${chat} task=${task} />
+        <div class="head-sub">
+          ${task && html`<a href=${`#/board/${enc(task.project)}`}>${task.project}</a><i>·</i><span>${phase ? phase.label : task.phase}</span>
+            ${task.mode === 'autopilot' && html`<i>·</i><span class="auto">Autopilot</span>`}`}
+          ${!task && html`<span>${chat.role === 'lead' ? 'Project orchestrator' : roleName(chat.role)}</span>`}
+          ${box && html`<${Badge} tone=${box[1]}><span title=${chat.remote.box}>${box[0]}${cost}</span><//>`}
+        </div>
+      </div>
+      <div class="head-tools">
+        <${Menu} title="Model" align="end" trigger=${html`<button type="button" class="model-btn" disabled=${!!chat.switching}
+          title=${chat.switching ? `Switching to ${chat.switching}` : `Model: ${chat.model}`}>
+          ${chat.switching && html`<${Spinner} size=${12} />`}<span class="ellipsis">${label}</span><${Icon} name="chevron-down" size=${14} /></button>`}>
+          ${close => html`<${ModelChoice} chat=${chat} task=${task} close=${close} />`}<//>
+        ${!phone && html`<${IconButton} icon="terminal" label="Terminal" onClick=${toTerminal} />`}
+        ${!phone && artifacts.length > 0 && html`<${IconButton} icon="artifact" active=${panelOpen}
+          label=${panelOpen ? 'Hide the artifact' : 'Show the artifact'} onClick=${onPanel} />`}
+        <${Menu} title=${chatTitle(chat, task)} align="end" items=${more} trigger=${html`<${IconButton} icon="more" label="More" />`} />
+      </div>
+    </div>
+    ${(tabs.length > 1 || docs.length > 0 || (!phone && artifacts.length > 0)) && html`<div class="head-tabs">
+      ${tabs.length > 1 && html`<nav class="tabs" aria-label="Agents of this task">${tabs.map(c => html`<a key=${c.id} href=${chatHref(c.id)}
+        aria-current=${c.id === chat.id ? 'page' : undefined} title=${c.model_label}><${StatusDot} status=${c.status} />${roleName(c.role)}</a>`)}</nav>`}
+      <div class="chips">
+        ${docs.map(d => html`<button type="button" key=${d.key} class=${cx('chip', d.key === waiting && 'due')} onClick=${() => toDoc(d)}
+          title=${d.status ? `${d.status.state} · waiting for ${d.status.waiting_for}` : ''}><${Icon} name="doc" size=${14} />${d.label}</button>`)}
+        ${!phone && artifacts.map(a => html`<button type="button" key=${a.id} class="chip" title=${a.title} onClick=${() => navigate(`#/artifact/${enc(a.id)}`)}>
+          ${a.status === 'publishing' ? html`<${Spinner} size=${12} />` : html`<${Icon} name=${a.status === 'error' ? 'warning' : a.kind === 'app' ? 'app' : 'page'} size=${14} />`}
+          <span class="ellipsis">${a.title}</span></button>`)}
+      </div>
+    </div>`}
+  </header>`;
+}
+
+// ---- the messages ----
+
+// Where each chat was left: at its end, or at a place in it.
+const places = new Map();
+const NEAR = 48;
+
+function Thread({ data, onSentRef }) {
+  const { chat, items, earlier, live, activity, queued, outbox } = data;
+  const id = chat.id;
+  const box = useRef(null);
+  const inner = useRef(null);
+  const at = useRef(null); // {stick, top, height, first, last}
+  if (!at.current) at.current = { stick: true, top: 0, height: 0, first: null, last: null, ...places.get(id) };
+  const [away, setAway] = useState(false); // the reader is not at the end
+  const [fresh, setFresh] = useState(false); // and something came since
+  const [loading, setLoading] = useState(false);
+  const first = items.length ? items[0].id : null;
+  const last = `${items.length ? items[items.length - 1].id : ''}/${live ? 'live' : ''}/${queued.length + outbox.length}`;
+
+  const toEnd = smooth => {
+    const el = box.current;
+    at.current.stick = true;
+    setAway(false);
+    setFresh(false);
+    if (smooth && el.scrollHeight - el.scrollTop - el.clientHeight < el.clientHeight * 3) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    else el.scrollTop = el.scrollHeight;
+  };
+  onSentRef.current = () => toEnd(false);
+
+  useLayoutEffect(() => {
+    const el = box.current, a = at.current;
+    if (a.stick) el.scrollTop = el.scrollHeight;
+    // Older items came in above: what is read stays where it is.
+    else if (a.first !== first && a.first && items.some(i => i.id === a.first)) el.scrollTop = a.top + el.scrollHeight - a.height;
+    else if (a.last === null) el.scrollTop = a.top; // back in a chat left in the middle
+    if (!a.stick && a.last !== null && a.last !== last) setFresh(true);
+    if (!a.stick) setAway(true);
+    Object.assign(a, { first, last, height: el.scrollHeight, top: el.scrollTop });
+  });
+  useLayoutEffect(() => {
+    // The text can grow without a new item (an opened group, a font, the keyboard).
+    const el = box.current;
+    const seen = new ResizeObserver(() => {
+      if (at.current.stick) el.scrollTop = el.scrollHeight;
+      at.current.height = el.scrollHeight;
+    });
+    seen.observe(inner.current);
+    seen.observe(el);
+    return () => { seen.disconnect(); places.set(id, { stick: at.current.stick, top: at.current.top }); };
+  }, []);
+
+  const more = async () => {
+    if (loading || !earlier) return;
+    setLoading(true);
+    try { await loadEarlier(id); } catch (e) { toast(e.message); }
+    setLoading(false);
+  };
+  const touched = useRef(0); // only the reader's own scrolling lets go of the end
+  const mark = () => { touched.current = Date.now(); };
+  const onScroll = () => {
+    const el = box.current, a = at.current;
+    const end = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;
+    if (end) { a.stick = true; setAway(false); setFresh(false); } else if (el.scrollTop < a.top - 1 || Date.now() - touched.current < 1500) {
+      a.stick = false;
+      setAway(true);
+    }
+    a.top = el.scrollTop;
+    if (el.scrollTop < 300 && !a.stick) more();
+  };
+  // Opening a group at the end must not pull the page along.
+  const onClick = e => {
+    if (!e.target.closest('.tools-head, .call-head, .fold')) return;
+    at.current.stick = false;
+    requestAnimationFrame(() => requestAnimationFrame(onScroll));
+  };
+
+  const busy = chat.status === 'working' || chat.status === 'starting';
+  const list = useMemo(() => items.map((it, i) => html`<${Item} key=${it.id} item=${it} end=${i === items.length - 1} />`), [items]);
+  return html`<div class="thread-box">
+    <div class="thread" ref=${box} tabindex="-1" onScroll=${onScroll} onWheel=${mark} onTouchMove=${mark} onKeyDown=${mark} onPointerDown=${mark} onClick=${onClick}>
+      <div class="thread-in" ref=${inner} role="log" aria-label="Messages" aria-live="off">
+        ${earlier > 0 && html`<div class="earlier"><${Button} size="small" kind="quiet" busy=${loading} onClick=${more}>${earlier} earlier ${earlier === 1 ? 'message' : 'messages'}<//></div>`}
+        ${!items.length && !busy && !queued.length && !outbox.length && html`<${EmptyState} icon="chat" title="Nothing here yet" text="Write the first message below." />`}
+        ${list}
+        ${live && html`<div class="msg agent live"><${Markdown} text=${live} /></div>`}
+        <div class="activity" aria-live="polite">${busy && html`<span class="working-mark" /><span class="ellipsis">${chat.status === 'starting' ? 'Starting…' : activity || 'Working…'}</span>`}</div>
+        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} queued=${queued} outbox=${outbox} />`}
+      </div>
+    </div>
+    ${away && html`<button type="button" class=${cx('to-end', fresh && 'fresh')} onClick=${() => toEnd(true)}>
+      ${fresh && 'New messages'}<${Icon} name="arrow-down" size=${16} /><span class="sr">To the end</span></button>`}
+  </div>`;
+}
+const ThreadMemo = memo(Thread, (a, b) => a.data === b.data);
+
+// ---- bars over the composer ----
+
+const NEED = { plan: 'The plan is ready for your approval', merge: 'Ready to merge when you approve' };
+
+function ApprovalBar({ task, state, onReply }) {
+  const need = task.needs_rohan;
+  const key = `${task.id}/${need.gate}/${need.doc}`;
+  const [sent, setSent] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const doc = task.docs.find(d => d.key === need.doc);
+  const approve = async () => {
+    setBusy(true);
+    if (await run(() => post(path('tasks', task.id, 'approve'), { gate: need.gate }), '')) setSent(key);
+    setBusy(false);
+  };
+  const next = need.gate && state.phases.find(p => p.gate === need.gate);
+  if (sent === key) return html`<div class="bar done" role="status"><${Icon} name="check" /><div class="bar-text">Approved. The orchestrator goes on.</div></div>`;
+  return html`<div class="bar" role="region" aria-label="Approval">
+    <div class="bar-text"><b>${need.gate ? NEED[need.gate] || `Waiting for your ${need.gate} approval` : `${doc ? doc.label : 'A document'} waits for your answer`}</b>
+      ${next && html`<small>Next: ${next.label}</small>`}</div>
+    <div class="bar-buttons">
+      ${doc && html`<${Button} size="small" icon="doc" onClick=${() => navigate(`#/doc/${enc(task.id)}/${enc(doc.key)}`)}>Read<//>`}
+      <${Button} size="small" onClick=${onReply}>${need.gate ? 'Ask for changes' : 'Answer'}<//>
+      ${need.gate && html`<${Button} size="small" kind="primary" busy=${busy} onClick=${approve}>${need.gate === 'merge' ? 'Approve merge' : 'Approve'}<//>`}
+    </div></div>`;
+}
+
+function PromptBar({ id, prompt }) {
+  const [sent, setSent] = useState(null);
+  const say = prompt && JSON.stringify(prompt);
+  // Refused, or the same menu is back: the buttons work again.
+  useEffect(() => { if (!sent) return undefined; const t = setTimeout(() => setSent(null), 6000); return () => clearTimeout(t); }, [sent]);
+  const terminal = html`<${Button} size="small" kind="quiet" icon="terminal" onClick=${() => navigate(`#/terminal/${enc(id)}`)}>Open terminal<//>`;
+  if (!prompt || !prompt.options.length) {
+    return html`<div class="bar ask" role="region" aria-label="Question"><div class="bar-text"><b>The agent asks something in its terminal</b>
+      ${prompt && html`<pre class="ask-text">${prompt.text}</pre>`}</div><div class="bar-buttons">${terminal}</div></div>`;
+  }
+  const pick = async o => {
+    setSent(say + o.key);
+    if (!await run(() => post(path('chats', id, 'keys'), { keys: [o.key], prompt: prompt.id }), '')) setSent(null);
+  };
+  const busy = sent && sent.startsWith(say);
+  return html`<div class="bar ask column" role="region" aria-label="Question">
+    <pre class="ask-text" tabindex="0">${prompt.text}</pre>
+    <div class="ask-options">${prompt.options.map(o => html`<button type="button" key=${o.key} disabled=${busy} onClick=${() => pick(o)}>
+      ${!o.key.includes(' ') && o.key.length < 3 && html`<kbd>${o.key}</kbd>`}<span>${o.label}${o.description && html`<br /><small>${o.description}</small>`}</span>${sent === say + o.key && html`<${Spinner} size=${14} />`}</button>`)}</div>
+    <div class="ask-foot">${terminal}</div></div>`;
+}
+
+const asked = task => task.asks && task.asks.length > 0;
+
+/** Why the last switch of the model failed, until it is closed. */
+const closed = new Map();
+function SwitchError({ chat }) {
+  const [, redraw] = useState(0);
+  if (!chat.switch_error || chat.switching || closed.get(chat.id) === chat.switch_error) return null;
+  return html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">The model was not changed: ${chat.switch_error}</div>
+    <${IconButton} icon="close" label="Close" size=${15} onClick=${() => { closed.set(chat.id, chat.switch_error); redraw(n => n + 1); }} /></div>`;
+}
+
+function Bars({ data, state, onReply, docOpen }) {
+  const { chat, task, prompt } = data;
+  const own = task && chat.role === 'orchestrator' && !isDone(state, task);
+  const worker = own && task.chats.slice(1).map(id => chatById(state, id)).find(c => c && c.status === 'waiting');
+  return html`
+    <${SwitchError} chat=${chat} />
+    ${chat.remote && BOX_NOTE[chat.remote.state] && html`<div class="bar slim"><${Icon} name="cloud" /><div class="bar-text">${BOX_NOTE[chat.remote.state]}</div>
+      ${/lost|ended/.test(chat.remote.state) && html`<${Button} size="small" onClick=${() => resumeChat(chat)}>Start<//>`}</div>`}
+    ${own && task.stuck && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Stuck: ${task.stuck}</div></div>`}
+    ${own && asked(task) && html`<div class="bar slim blue"><${Icon} name="question" /><div class="bar-text">${task.asks.map(a => html`<div key=${a}>${a}</div>`)}</div></div>`}
+    ${worker && html`<div class="bar slim blue"><${Icon} name="question" /><div class="bar-text">The ${worker.role} asks a question</div>
+      <${Button} size="small" onClick=${() => navigate(chatHref(worker.id))}>Open<//></div>`}
+    ${chat.status === 'waiting' && html`<${PromptBar} key=${chat.id} id=${chat.id} prompt=${prompt} />`}
+    ${own && task.needs_rohan && !(docOpen && docOpen === task.needs_rohan.doc) && html`<${ApprovalBar} key=${task.id} task=${task} state=${state} onReply=${onReply} />`}`;
+}
+
+// ---- the page ----
+
+/** `docOpen`: the document beside the chat, which has its own Approve. */
+export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
+  const state = useStore(s => s.state);
+  const loaded = useStore(s => (s.chat && s.chat.chat.id === id ? s.chat : null));
+  const error = useStore(s => s.chatError);
+  const field = useRef(null);
+  const onSentRef = useRef(null);
+
+  // The list of chats is ahead of the open chat while that one loads.
+  const chat = chatById(state, id) || (loaded && loaded.chat);
+  const task = chat && chat.task_id && state ? state.tasks.find(t => t.id === chat.task_id) || (loaded && loaded.task) : null;
+  const data = useMemo(() => loaded && chat && { ...loaded, chat, task }, [loaded, chat, task]);
+  const artifacts = useStore(s => (!s.state || !chat ? [] : s.state.artifacts.filter(a => (task ? a.task_id === task.id : a.chat_id === id))));
+
+  if (state && !chat) {
+    return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}<div class="head-title"><h1>Chat</h1></div></div></header>
+      <${EmptyState} icon="chat" title="This chat is gone" text="It was deleted, or it moved to another agent."
+        action=${html`<${Button} onClick=${() => navigate('#/', { replace: true })}>New task<//>`} /></div>`;
+  }
+  if (!chat) return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}</div></header><${Loading} /></div>`;
+  const working = chat.status === 'working' || chat.status === 'waiting';
+  const title = chatTitle(chat, task);
+  const to = chat.role === 'session' ? '' : ` the ${chat.role === 'lead' ? 'orchestrator' : chat.role}`;
+  return html`<div class="chat">
+    <${Header} chat=${chat} task=${task} state=${state} artifacts=${artifacts} before=${before} panelOpen=${panelOpen}
+      onPanel=${() => onPanel(artifacts)} />
+    ${data ? html`<${ThreadMemo} key=${id} data=${data} onSentRef=${onSentRef} />`
+      : error ? html`<${EmptyState} icon="warning" title="Could not load this chat" text=${error} action=${html`<${Button} onClick=${refresh}>Try again<//>`} />`
+      : html`<${Loading} />`}
+    <div class="dock"><div class="dock-in">
+      ${data && state && html`<${Bars} data=${data} state=${state} docOpen=${docOpen} onReply=${() => field.current && field.current.focus()} />`}
+      <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
+        placeholder=${`Message${to}…`}
+        onStop=${working ? () => interrupt(id) : null}
+        onSend=${msg => post(path('chats', id, 'messages'), msg)}
+        onSent=${() => { if (onSentRef.current) onSentRef.current(); refresh(); }} />
+    </div></div>
+  </div>`;
+}
+
+const Loading = () => html`<div class="thread-box"><div class="thread"><div class="thread-in loading" aria-busy="true" aria-label="Loading">
+  <i style="width:46%;margin-left:auto;height:44px" /><i style="width:88%" /><i style="width:94%" /><i style="width:61%" /></div></div></div>`;

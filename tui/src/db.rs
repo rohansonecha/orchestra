@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 
+use crate::artifact::Artifact;
 use crate::classify::IngestKind;
 use crate::docwatch::{Wait, WaitState};
 use crate::outbox::OutRow;
@@ -59,6 +60,51 @@ CREATE TABLE IF NOT EXISTS outbox (
 -- Ids of delivered messages, so one sent again is not delivered again.
 CREATE TABLE IF NOT EXISTS outbox_done (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
 ";
+
+/// Pages and apps the agents published (artifact.rs). A row is written before
+/// its Sailbox is made and stays after it ended, so no Sailbox is unknown.
+const ARTIFACTS_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS artifacts (
+    id         TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    session_id TEXT NOT NULL,           -- who published it
+    task_id    TEXT,                    -- that session's task
+    is_lead    INTEGER NOT NULL,        -- published by a project orchestrator
+    app        TEXT NOT NULL,           -- the start command; empty for a page
+    secret     TEXT NOT NULL,
+    status     TEXT NOT NULL,           -- publishing | live | error | ended
+    error      TEXT NOT NULL DEFAULT '',
+    version    INTEGER NOT NULL,
+    box_id     TEXT NOT NULL DEFAULT '',  -- its Sailbox; empty: none to end
+    url        TEXT NOT NULL DEFAULT '',  -- the Sailbox's address
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    started_at INTEGER NOT NULL         -- when the last publishing began
+);
+";
+
+const ARTIFACT_COLUMNS: &str = "id, title, session_id, task_id, is_lead, app, secret, status, \
+     error, version, box_id, url, created_at, updated_at, started_at";
+
+fn artifact_from_row(r: &rusqlite::Row) -> rusqlite::Result<Artifact> {
+    Ok(Artifact {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        session_id: r.get(2)?,
+        task_id: r.get(3)?,
+        is_lead: r.get(4)?,
+        app: r.get(5)?,
+        secret: r.get(6)?,
+        status: r.get(7)?,
+        error: r.get(8)?,
+        version: r.get(9)?,
+        box_id: r.get(10)?,
+        url: r.get(11)?,
+        created_at: r.get::<_, i64>(12)? as u64,
+        updated_at: r.get::<_, i64>(13)? as u64,
+        started_at: r.get::<_, i64>(14)? as u64,
+    })
+}
 
 const OUTBOX_COLUMNS: &str =
     "id, session_id, kind, text, state, error, created_at, tried_at, tries, owner";
@@ -612,6 +658,7 @@ impl Db {
         self.conn.execute_batch(V2_EXTRA_TABLES)?;
         self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch(OUTBOX_TABLE)?;
+        self.conn.execute_batch(ARTIFACTS_TABLE)?;
         if !self.has_column("outbox", "owner")? {
             let added = self
                 .conn
@@ -623,6 +670,129 @@ impl Db {
         }
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
+        Ok(())
+    }
+
+    pub fn artifact_add(&self, a: &Artifact) -> rusqlite::Result<()> {
+        self.conn.execute(
+            &format!(
+                "INSERT INTO artifacts ({ARTIFACT_COLUMNS}) VALUES
+                 (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+            ),
+            params![
+                a.id,
+                a.title,
+                a.session_id,
+                a.task_id,
+                a.is_lead,
+                a.app,
+                a.secret,
+                a.status,
+                a.error,
+                a.version,
+                a.box_id,
+                a.url,
+                a.created_at as i64,
+                a.updated_at as i64,
+                a.started_at as i64,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every artifact, ended ones too, the latest first. Fails when SQLite
+    /// does: an empty list would read as "all are gone".
+    pub fn artifacts(&self) -> rusqlite::Result<Vec<Artifact>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {ARTIFACT_COLUMNS} FROM artifacts ORDER BY updated_at DESC, id"
+        ))?;
+        let rows = stmt.query_map([], artifact_from_row)?;
+        rows.collect()
+    }
+
+    pub fn artifact(&self, id: &str) -> rusqlite::Result<Option<Artifact>> {
+        self.conn
+            .query_row(
+                &format!("SELECT {ARTIFACT_COLUMNS} FROM artifacts WHERE id = ?1"),
+                params![id],
+                artifact_from_row,
+            )
+            .optional()
+    }
+
+    /// A new version is being published. False when the artifact has ended.
+    pub fn artifact_new_version(
+        &self,
+        id: &str,
+        title: &str,
+        app: &str,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET title = ?2, app = ?3, version = version + 1,
+                 status = 'publishing', error = '', started_at = ?4
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, title, app, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The same version is being put on a Sailbox again.
+    pub fn artifact_restart(&self, id: &str, now: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET status = 'publishing', error = '', started_at = ?2
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Record the artifact's Sailbox. False when the artifact has ended, and
+    /// the caller must end the Sailbox.
+    pub fn artifact_set_box(&self, id: &str, box_id: &str) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET box_id = ?2 WHERE id = ?1 AND status != 'ended'",
+            params![id, box_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn artifact_live(&self, id: &str, url: &str, now: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET status = 'live', error = '', url = ?2, updated_at = ?3
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, url, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn artifact_failed(&self, id: &str, error: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE artifacts SET status = 'error', error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, error, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// End the artifact; its Sailbox stays recorded until it is gone too.
+    /// False when it had ended already or is unknown.
+    pub fn artifact_end(&self, id: &str, now: u64) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE artifacts SET status = 'ended', secret = '', url = '', error = '',
+                 updated_at = ?2
+             WHERE id = ?1 AND status != 'ended'",
+            params![id, now as i64],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The Sailbox `box_id` has ended.
+    pub fn artifact_box_gone(&self, id: &str, box_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE artifacts SET box_id = '' WHERE id = ?1 AND box_id = ?2",
+            params![id, box_id],
+        )?;
         Ok(())
     }
 
