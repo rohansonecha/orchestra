@@ -13,6 +13,7 @@ use crate::artifact::Artifact;
 use crate::classify::IngestKind;
 use crate::docwatch::{Wait, WaitState};
 use crate::outbox::OutRow;
+use crate::remote::RemoteBox;
 use crate::paths;
 use crate::phases::{target_spec, Phase, Phases};
 use crate::session;
@@ -103,6 +104,58 @@ fn artifact_from_row(r: &rusqlite::Row) -> rusqlite::Result<Artifact> {
         created_at: r.get::<_, i64>(12)? as u64,
         updated_at: r.get::<_, i64>(13)? as u64,
         started_at: r.get::<_, i64>(14)? as u64,
+    })
+}
+
+/// The Sailbox of each remote session (remote/). A session can have had
+/// several; the live one has `ended_at` 0.
+const REMOTE_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS remote_boxes (
+    external_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+    box_id TEXT NOT NULL DEFAULT '',   -- empty until Sail made it
+    state TEXT NOT NULL,               -- remote::STARTING ...
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL, ended_at INTEGER NOT NULL DEFAULT 0,
+    cost_nanos INTEGER NOT NULL DEFAULT 0,
+    cost_at INTEGER NOT NULL DEFAULT 0, -- 0: never read
+    ran_at INTEGER NOT NULL DEFAULT 0,  -- last known awake
+    policy_id TEXT NOT NULL DEFAULT '',
+    repo_root TEXT NOT NULL DEFAULT '', worktree TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    -- The work both sides had last, and when it was saved here.
+    last_head TEXT NOT NULL DEFAULT '', last_tree TEXT NOT NULL DEFAULT '',
+    saved_at INTEGER NOT NULL DEFAULT 0,
+    end_wanted INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT ''
+);
+";
+
+const REMOTE_COLUMNS: &str = "external_id, session_id, box_id, state, error, created_at, \
+    ended_at, cost_nanos, cost_at, ran_at, policy_id, repo_root, worktree, branch, last_head, \
+    last_tree, saved_at, end_wanted, note";
+
+fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
+    let num = |i: usize| r.get::<_, i64>(i).map(|n| n.max(0) as u64);
+    Ok(RemoteBox {
+        external_id: r.get(0)?,
+        session_id: r.get(1)?,
+        box_id: r.get(2)?,
+        state: r.get(3)?,
+        error: r.get(4)?,
+        created_at: num(5)?,
+        ended_at: num(6)?,
+        cost_nanos: num(7)?,
+        cost_at: num(8)?,
+        ran_at: num(9)?,
+        policy_id: r.get(10)?,
+        repo_root: r.get(11)?,
+        worktree: r.get(12)?,
+        branch: r.get(13)?,
+        last_head: r.get(14)?,
+        last_tree: r.get(15)?,
+        saved_at: num(16)?,
+        end_wanted: num(17)?,
+        note: r.get(18)?,
     })
 }
 
@@ -744,6 +797,7 @@ impl Db {
         self.conn.execute_batch(LEADS_TABLE)?;
         self.conn.execute_batch(OUTBOX_TABLE)?;
         self.conn.execute_batch(ARTIFACTS_TABLE)?;
+        self.conn.execute_batch(REMOTE_TABLE)?;
         if !self.has_column("outbox", "owner")? {
             let added = self
                 .conn
@@ -1091,6 +1145,173 @@ impl Db {
     }
 
     /// `PRAGMA user_version`: the schema version this file was written with.
+    /// Record a box that is about to be made.
+    pub fn remote_add(&self, b: &RemoteBox) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO remote_boxes (external_id, session_id, box_id, state, created_at,
+                 ran_at, repo_root, worktree, branch, last_head, last_tree)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                b.external_id,
+                b.session_id,
+                b.box_id,
+                b.state,
+                b.created_at as i64,
+                b.repo_root,
+                b.worktree,
+                b.branch,
+                b.last_head,
+                b.last_tree
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn remote_rows(&self, rest: &str, args: impl rusqlite::Params) -> Vec<RemoteBox> {
+        self.conn
+            .prepare(&format!("SELECT {REMOTE_COLUMNS} FROM remote_boxes {rest}"))
+            .and_then(|mut q| q.query_map(args, remote_from_row)?.collect())
+            .unwrap_or_default()
+    }
+
+    /// The live box of a session.
+    pub fn remote_of(&self, session_id: &str) -> Option<RemoteBox> {
+        self.remote_all_of(session_id)
+            .into_iter()
+            .rev()
+            .find(|b| b.ended_at == 0)
+    }
+
+    /// Every box a session has had, oldest first.
+    pub fn remote_all_of(&self, session_id: &str) -> Vec<RemoteBox> {
+        self.remote_rows(
+            "WHERE session_id = ?1 ORDER BY created_at, rowid",
+            params![session_id],
+        )
+    }
+
+    /// Every box, ended ones too, oldest first.
+    pub fn remote_all(&self) -> Vec<RemoteBox> {
+        self.remote_rows("ORDER BY created_at, rowid", [])
+    }
+
+    /// Every box that has not ended.
+    pub fn remote_live(&self) -> Vec<RemoteBox> {
+        self.remote_rows("WHERE ended_at = 0 ORDER BY created_at, rowid", [])
+    }
+
+    /// A box seen in `state` now. One that ended keeps its state.
+    pub fn remote_set_state(
+        &self,
+        external_id: &str,
+        state: &str,
+        error: &str,
+    ) -> rusqlite::Result<()> {
+        let awake = state == crate::remote::RUNNING;
+        self.conn.execute(
+            "UPDATE remote_boxes SET state = ?2, error = ?3,
+                 ran_at = CASE WHEN ?4 THEN ?5 ELSE ran_at END
+             WHERE external_id = ?1 AND ended_at = 0",
+            params![external_id, state, error, awake, session::unix_now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The box was put to sleep right after its work was saved: there is
+    /// nothing to save until it runs again.
+    pub fn remote_slept(&self, external_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET state = ?2, error = '', ran_at = MIN(ran_at, saved_at)
+             WHERE external_id = ?1 AND ended_at = 0",
+            params![external_id, crate::remote::SLEEPING],
+        )?;
+        Ok(())
+    }
+
+    pub fn remote_set_box(
+        &self,
+        external_id: &str,
+        box_id: &str,
+        policy_id: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET box_id = ?2, policy_id = ?3 WHERE external_id = ?1",
+            params![external_id, box_id, policy_id],
+        )?;
+        Ok(())
+    }
+
+    /// Both sides have this work now.
+    pub fn remote_set_saved(
+        &self,
+        external_id: &str,
+        head: &str,
+        tree: &str,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET last_head = ?2, last_tree = ?3, saved_at = ?4
+             WHERE external_id = ?1",
+            params![external_id, head, tree, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The box's work is here, but not in the worktree.
+    pub fn remote_kept_aside(
+        &self,
+        external_id: &str,
+        now: u64,
+        note: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET saved_at = ?2, note = ?3 WHERE external_id = ?1",
+            params![external_id, now as i64, note],
+        )?;
+        Ok(())
+    }
+
+    pub fn remote_set_note(&self, external_id: &str, note: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET note = ?2 WHERE external_id = ?1",
+            params![external_id, note],
+        )?;
+        Ok(())
+    }
+
+    pub fn remote_set_cost(&self, external_id: &str, nanos: u64, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET cost_nanos = ?2, cost_at = ?3 WHERE external_id = ?1",
+            params![external_id, nanos as i64, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Ask `orchestra watch` to save the work of a session's box and end it.
+    pub fn remote_want_end(&self, session_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET end_wanted = 1 WHERE session_id = ?1 AND ended_at = 0",
+            params![session_id],
+        )?;
+        Ok(())
+    }
+
+    /// The box is gone: ended by orchestra, or lost (its state stays LOST).
+    pub fn remote_ended(&self, external_id: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET ended_at = ?2, end_wanted = 0,
+                 state = CASE WHEN state = ?3 THEN state ELSE ?4 END
+             WHERE external_id = ?1 AND ended_at = 0",
+            params![
+                external_id,
+                now as i64,
+                crate::remote::LOST,
+                crate::remote::ENDED
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn user_version(&self) -> rusqlite::Result<i64> {
         self.conn.query_row("PRAGMA user_version", [], |r| r.get(0))
     }

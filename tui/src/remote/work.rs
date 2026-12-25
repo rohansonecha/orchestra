@@ -1,0 +1,443 @@
+// work.rs — Git work between a box and here, as bundles. A snapshot is the
+// commit checked out plus one commit of everything uncommitted; taking it
+// changes neither the files nor the index. Both sides run this code.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+const LIMIT: Duration = Duration::from_secs(120);
+const OUT: &str = "refs/orchestra/out";
+const WIP_MESSAGE: &str = "orchestra: uncommitted work";
+
+/// The state of a worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snap {
+    pub branch: Option<String>,
+    pub head: String,
+    /// The tree of all files, uncommitted ones included.
+    pub tree: String,
+    /// A commit of `tree` on top of `head`, or `head` when all is committed.
+    pub wip: String,
+}
+
+impl Snap {
+    /// The same commit and the same files.
+    pub fn same_work(&self, head: &str, tree: &str) -> bool {
+        self.head == head && self.tree == tree
+    }
+
+    /// Only hashes, as git prints them: this comes from the box.
+    pub fn check(&self) -> Result<(), String> {
+        for h in [&self.head, &self.tree, &self.wip] {
+            if !is_hash(h) {
+                return Err("the Sailbox sent a bad snapshot".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_hash(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Done,
+    /// The worktree has this work already.
+    Same,
+    /// Somebody changed the worktree meanwhile; it was left alone.
+    Changed,
+}
+
+impl Applied {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Same => "same",
+            Self::Changed => "changed",
+        }
+    }
+}
+
+/// Options for every git call on files that came from the other side: nothing
+/// in them may run.
+pub const SAFE: [&str; 6] = [
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "protocol.file.allow=user",
+];
+
+/// `git <args>` in `dir`, its output without the last newline.
+pub fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_env(dir, args, &[])
+}
+
+fn git_env(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Result<String, String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    let what = args
+        .iter()
+        .find(|a| !a.starts_with('-') && !a.contains('='))
+        .unwrap_or(&"");
+    let mut child = Command::new("git")
+        .args(SAFE)
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .envs(env.iter().copied())
+        // A pane that closes must not stop it halfway.
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git {what}: {e}"))?;
+    let read = |from: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            if let Some(mut f) = from {
+                let _ = f.read_to_end(&mut b);
+            }
+            b
+        })
+    };
+    let out = read(child.stdout.take().map(|s| Box::new(s) as _));
+    let err = read(child.stderr.take().map(|s| Box::new(s) as _));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("git {what}: {e}"))? {
+            Some(s) => break s,
+            None if started.elapsed() > LIMIT => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("git {what} took more than {} s", LIMIT.as_secs()));
+            }
+            None => std::thread::sleep(Duration::from_millis(3)),
+        }
+    };
+    let out = String::from_utf8_lossy(&out.join().unwrap_or_default())
+        .trim_end()
+        .to_string();
+    if status.success() {
+        return Ok(out);
+    }
+    let err = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+    let line = err.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    Err(format!("git {what} failed: {line}"))
+}
+
+/// A path in the temp directory, removed when dropped.
+pub struct Temp(pub PathBuf);
+
+impl Temp {
+    pub fn new(ext: &str) -> Self {
+        let name = format!("orchestra-{}.{ext}", uuid::Uuid::new_v4());
+        Self(std::env::temp_dir().join(name))
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The work in the worktree `dir` now.
+pub fn snapshot(dir: &Path) -> Result<Snap, String> {
+    let head = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let branch = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
+    let index = git(
+        dir,
+        &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    )?;
+    let temp = Temp::new("index");
+    if Path::new(&index).exists() {
+        // With its time: git looks twice at files as new as the index, which
+        // may have changed without a change of size or second.
+        std::fs::copy(&index, &temp.0)
+            .and_then(|_| std::fs::metadata(&index)?.modified())
+            .and_then(|t| {
+                let copy = std::fs::OpenOptions::new().write(true).open(&temp.0)?;
+                copy.set_modified(t)
+            })
+            .map_err(|e| format!("cannot copy the index: {e}"))?;
+    }
+    let file = temp.0.to_string_lossy().into_owned();
+    let env = [("GIT_INDEX_FILE", file.as_str())];
+    git_env(dir, &["add", "-A"], &env)?;
+    let tree = git_env(dir, &["write-tree"], &env)?;
+    let wip = if tree == git(dir, &["rev-parse", "HEAD^{tree}"])? {
+        head.clone()
+    } else {
+        // A fixed author and time: the same files give the same commit.
+        let who = |k: &'static str, v: &'static str| (k, v);
+        git_env(
+            dir,
+            &["commit-tree", &tree, "-p", &head, "-m", WIP_MESSAGE],
+            &[
+                who("GIT_AUTHOR_NAME", "orchestra"),
+                who("GIT_AUTHOR_EMAIL", "orchestra@localhost"),
+                who("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z"),
+                who("GIT_COMMITTER_NAME", "orchestra"),
+                who("GIT_COMMITTER_EMAIL", "orchestra@localhost"),
+                who("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z"),
+            ],
+        )?
+    };
+    Ok(Snap {
+        branch,
+        head,
+        tree,
+        wip,
+    })
+}
+
+/// Write what `snap` has and `have` has not to the file `out`, with the refs
+/// `also`. False, and no file, when there is nothing new.
+pub fn bundle(
+    dir: &Path,
+    snap: &Snap,
+    have: &[String],
+    also: &[&str],
+    out: &Path,
+) -> Result<bool, String> {
+    let (head, wip) = (format!("{OUT}/head"), format!("{OUT}/wip"));
+    git(dir, &["update-ref", &head, &snap.head])?;
+    git(dir, &["update-ref", &wip, &snap.wip])?;
+    let have: Vec<String> = have
+        .iter()
+        .filter(|h| is_hash(h) && git(dir, &["cat-file", "-e", &format!("{h}^{{commit}}")]).is_ok())
+        .cloned()
+        .collect();
+    let mut wanted: Vec<&str> = vec![&head, &wip];
+    wanted.extend(also);
+    if !have.is_empty() {
+        wanted.push("--not");
+        wanted.extend(have.iter().map(String::as_str));
+    }
+    if git(dir, &[&["rev-list", "-n", "1"], &wanted[..]].concat())?.is_empty() {
+        return Ok(false);
+    }
+    let file = out.to_string_lossy();
+    git(
+        dir,
+        &[&["bundle", "create", "--quiet", &file], &wanted[..]].concat(),
+    )?;
+    Ok(true)
+}
+
+/// Take `snap` into `repo` as `<ns>/head` and `<ns>/wip`. `bundle` is None
+/// when it held nothing new.
+pub fn import(repo: &Path, bundle: Option<&Path>, ns: &str, snap: &Snap) -> Result<(), String> {
+    snap.check()?;
+    if let Some(b) = bundle {
+        let file = b.to_string_lossy();
+        // A ref the other side knew we have is left out of the bundle.
+        let heads = git(repo, &["bundle", "list-heads", &file])?;
+        let specs: Vec<String> = ["head", "wip"]
+            .iter()
+            .filter(|n| heads.lines().any(|l| l.ends_with(&format!(" {OUT}/{n}"))))
+            .map(|n| format!("+{OUT}/{n}:{ns}/{n}"))
+            .collect();
+        let mut args = vec![
+            "-c",
+            "transfer.fsckObjects=true",
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-auto-gc",
+            &file,
+        ];
+        args.extend(specs.iter().map(String::as_str));
+        git(repo, &args)?;
+    }
+    for (name, hash) in [("head", &snap.head), ("wip", &snap.wip)] {
+        git(repo, &["update-ref", &format!("{ns}/{name}"), hash])?;
+    }
+    let tree = git(repo, &["rev-parse", &format!("{ns}/wip^{{tree}}")])?;
+    if tree != snap.tree {
+        return Err("the Sailbox sent a bad snapshot".into());
+    }
+    Ok(())
+}
+
+/// Put the imported `snap` in the worktree `dir`, when that is still as both
+/// sides had it (`last`: head and tree). None: whatever is there. The local
+/// branch keeps its name and moves to `snap.head`.
+pub fn apply(dir: &Path, snap: &Snap, last: Option<(&str, &str)>) -> Result<Applied, String> {
+    snap.check()?;
+    let now = snapshot(dir)?;
+    if now.same_work(&snap.head, &snap.tree) {
+        return Ok(Applied::Same);
+    }
+    if last.is_some_and(|(head, tree)| !now.same_work(head, tree)) {
+        return Ok(Applied::Changed);
+    }
+    // With every file in the index, those `snap` does not have are removed.
+    git(dir, &["read-tree", &now.tree])?;
+    git(dir, &["reset", "--quiet", "--hard", &snap.wip])?;
+    git(dir, &["reset", "--quiet", "--mixed", &snap.head])?;
+    Ok(Applied::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repo::tests::sh;
+
+    /// A repo with one commit, and a copy of it as the other side.
+    fn two() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::create_dir(&a).unwrap();
+        sh(&a, &["init", "-q", "-b", "main"]);
+        std::fs::write(a.join(".gitignore"), "ignored\n").unwrap();
+        for f in ["keep", "edit", "gone"] {
+            std::fs::write(a.join(f), f).unwrap();
+        }
+        sh(&a, &["add", "."]);
+        sh(&a, &["commit", "-q", "-m", "one"]);
+        let p = |p: &Path| p.to_string_lossy().into_owned();
+        sh(tmp.path(), &["clone", "-q", &p(&a), &p(&b)]);
+        (tmp, a, b)
+    }
+
+    const NS: &str = "refs/orchestra/remote/x";
+
+    /// Move the work of `from` to `to`, which both had as `last`.
+    fn carry(from: &Path, to: &Path, last: &Snap) -> (Snap, Applied) {
+        let snap = snapshot(from).unwrap();
+        let f = Temp::new("bundle");
+        let have = [last.head.clone(), last.wip.clone(), "f".repeat(40)];
+        let new = bundle(from, &snap, &have, &[], &f.0).unwrap();
+        assert_eq!(new, f.0.exists());
+        import(to, new.then_some(&f.0), NS, &snap).unwrap();
+        let applied = apply(to, &snap, Some((&last.head, &last.tree))).unwrap();
+        (snap, applied)
+    }
+
+    fn status(dir: &Path) -> String {
+        git(dir, &["status", "--porcelain"]).unwrap()
+    }
+
+    #[test]
+    fn work_travels_both_ways() {
+        let (_tmp, a, b) = two();
+        let start = snapshot(&a).unwrap();
+        assert_eq!(start.head, start.wip);
+        assert_eq!(start.branch.as_deref(), Some("main"));
+
+        std::fs::write(b.join("new"), "committed").unwrap();
+        sh(&b, &["add", "new"]);
+        sh(&b, &["commit", "-q", "-m", "two"]);
+        std::fs::write(b.join("edit"), "changed").unwrap();
+        std::fs::write(b.join("untracked"), "u").unwrap();
+        std::fs::write(b.join("ignored"), "i").unwrap();
+        std::fs::remove_file(b.join("gone")).unwrap();
+        let before = status(&b);
+        let (one, applied) = carry(&b, &a, &start);
+        assert_eq!(applied, Applied::Done);
+        // Neither the box's index nor its files changed, and here they are the same.
+        assert_eq!(status(&b), before);
+        assert_eq!(status(&a), before);
+        assert_eq!(std::fs::read_to_string(a.join("edit")).unwrap(), "changed");
+        assert!(!a.join("gone").exists() && !a.join("ignored").exists());
+        assert_eq!(snapshot(&a).unwrap(), one);
+
+        // Back: an untracked file deleted, the rest committed.
+        std::fs::remove_file(a.join("untracked")).unwrap();
+        sh(&a, &["add", "-A"]);
+        sh(&a, &["commit", "-q", "-m", "three"]);
+        let (two, applied) = carry(&a, &b, &one);
+        assert_eq!(applied, Applied::Done);
+        assert!(!b.join("untracked").exists());
+        assert_eq!(std::fs::read_to_string(b.join("ignored")).unwrap(), "i");
+        assert_eq!(status(&b), "");
+        // Nothing new: no bundle, and nothing to do.
+        assert_eq!(carry(&a, &b, &two).1, Applied::Same);
+    }
+
+    #[test]
+    fn a_changed_worktree_is_left_alone() {
+        let (_tmp, a, b) = two();
+        let start = snapshot(&a).unwrap();
+        std::fs::write(b.join("edit"), "theirs").unwrap();
+        std::fs::write(a.join("edit"), "ours").unwrap();
+        let (snap, applied) = carry(&b, &a, &start);
+        assert_eq!(applied, Applied::Changed);
+        assert_eq!(std::fs::read_to_string(a.join("edit")).unwrap(), "ours");
+        assert_eq!(git(&a, &["show", &format!("{NS}/wip:edit")]).unwrap(), "theirs");
+        assert_eq!(git(&a, &["rev-parse", &format!("{NS}/head")]).unwrap(), snap.head);
+    }
+
+    #[test]
+    fn a_rebased_branch_is_applied() {
+        let (_tmp, a, b) = two();
+        let commit = |dir: &Path, f: &str| {
+            std::fs::write(dir.join(f), f).unwrap();
+            sh(dir, &["add", "."]);
+            sh(dir, &["commit", "-q", "-m", f]);
+        };
+        commit(&b, "x");
+        let (one, _) = carry(&b, &a, &snapshot(&a).unwrap());
+        sh(&b, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+        commit(&b, "y");
+        sh(&b, &["cherry-pick", &one.head]);
+        let (two, applied) = carry(&b, &a, &one);
+        assert_eq!(applied, Applied::Done);
+        let here = snapshot(&a).unwrap();
+        assert_eq!((&here.head, here.branch.as_deref()), (&two.head, Some("main")));
+        // A branch moved back has nothing new to send, and still moves.
+        sh(&b, &["reset", "-q", "--hard", "HEAD~2"]);
+        assert_eq!(carry(&b, &a, &two).1, Applied::Done);
+        assert!(!a.join("x").exists());
+    }
+
+    #[test]
+    fn hooks_in_the_tree_do_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, a, b) = two();
+        let start = snapshot(&a).unwrap();
+        sh(&a, &["config", "core.hooksPath", "hooks"]);
+        std::fs::create_dir(b.join("hooks")).unwrap();
+        let ran = tmp.path().join("ran");
+        for hook in ["post-checkout", "reference-transaction", "post-index-change"] {
+            let h = b.join("hooks").join(hook);
+            std::fs::write(&h, format!("#!/bin/sh\ntouch {}\n", ran.display())).unwrap();
+            std::fs::set_permissions(&h, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let (one, applied) = carry(&b, &a, &start);
+        assert_eq!(applied, Applied::Done);
+        std::fs::write(b.join("edit"), "more").unwrap();
+        assert_eq!(carry(&b, &a, &one).1, Applied::Done);
+        assert!(!ran.exists());
+    }
+
+    #[test]
+    fn a_bad_snapshot_is_refused() {
+        let (_tmp, a, _) = two();
+        let good = snapshot(&a).unwrap();
+        for bad in ["--upload-pack=x", "HEAD", ""] {
+            let snap = Snap {
+                wip: bad.into(),
+                ..good.clone()
+            };
+            assert!(import(&a, None, NS, &snap).is_err());
+            assert!(apply(&a, &snap, None).is_err());
+        }
+        // Hashes that do not belong together.
+        let snap = Snap {
+            tree: "a".repeat(40),
+            ..good
+        };
+        assert!(import(&a, None, NS, &snap).is_err());
+    }
+}

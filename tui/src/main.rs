@@ -59,6 +59,7 @@ mod phases;
 mod poller;
 mod proc;
 mod promote;
+mod remote;
 mod rename;
 mod render;
 mod repo;
@@ -268,6 +269,9 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(2);
     }
     let subcommand = std::env::args().nth(1);
+    if remote::host::must_forward(subcommand.as_deref()) {
+        std::process::exit(remote::host::forward(std::env::args().skip(1).collect()));
+    }
     // These become an agent, or print for one: with the whole env file loaded
     // they would hand it every credential.
     let for_agent = [
@@ -277,6 +281,7 @@ fn main() -> anyhow::Result<()> {
         "claude-new",
         "claude-open",
         "codex-open",
+        "remote-host",
     ];
     if !subcommand
         .as_deref()
@@ -317,6 +322,23 @@ fn main() -> anyhow::Result<()> {
                     env!("CARGO_PKG_VERSION"),
                     env!("ORCHESTRA_GIT_COMMIT")
                 );
+                return Ok(());
+            }
+            // The box's side of a remote session (remote/host.rs).
+            "remote-host" => {
+                return remote::host::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
+            }
+            "remote-snapshot" | "remote-apply" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                let done = if cmd == "remote-apply" {
+                    remote::host::apply_cli(&a)
+                } else {
+                    remote::host::snapshot_cli(&a)
+                };
+                if let Err(e) = done {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
                 return Ok(());
             }
             "rename" => return rename_cli(),

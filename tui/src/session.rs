@@ -133,6 +133,19 @@ pub struct Session {
     /// Set when orchestra stopped the agent; cleared on resume.
     #[serde(default)]
     pub stopped: Option<Stop>,
+    /// Its agent runs on its own Sailbox (remote/).
+    #[serde(
+        default,
+        deserialize_with = "is_true",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub remote: bool,
+}
+
+/// True only for `true`: sessions from before /teleport was removed carry an
+/// object under "remote".
+fn is_true<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    serde_json::Value::deserialize(d).map(|v| v == true)
 }
 
 /// One stretch of a conversation in one agent's own transcript.
@@ -171,6 +184,7 @@ impl Session {
             segments: Vec::new(),
             title: None,
             stopped: None,
+            remote: false,
         }
     }
 
@@ -940,9 +954,9 @@ fn find_running(json: &str, session_id: &str) -> Option<RunningClaude> {
 
 /// One `~/.claude/sessions/<pid>.json` record.
 pub(crate) struct ClaudeProc {
-    pid: u32,
-    proc_start: String,
-    session_id: String,
+    pub(crate) pid: u32,
+    pub(crate) proc_start: String,
+    pub(crate) session_id: String,
     tmux: String,
     former: Vec<String>,
     updated: u64,
@@ -3122,6 +3136,15 @@ mod tests {
             "state":"Working","remote":{"cluster":"orch-a","infra":"k8s","endpoint":null}}"#;
         let s: Session = serde_json::from_str(old).unwrap();
         assert_eq!(s.name, "a");
+        assert!(!s.remote);
+    }
+
+    #[test]
+    fn remote_is_saved_only_when_set() {
+        let mut s = sess(Backend::Claude, "p");
+        assert!(!serde_json::to_string(&s).unwrap().contains("remote"));
+        s.remote = true;
+        assert!(s.clone_for_read().remote);
     }
 
     #[test]

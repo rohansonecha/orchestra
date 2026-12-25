@@ -1727,7 +1727,7 @@ fn pane_reply(name: &str) -> Option<String> {
 }
 
 /// `PaneProcs` from a `pane_reply` line and /proc; None without a pane pid.
-fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
+pub(crate) fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
     let (pid, dead, created, session_id) = parse_pane_line(reply)?;
     let mut procs = PaneProcs {
         cwd: std::fs::read_link(format!("/proc/{pid}/cwd")).ok(),
@@ -1885,7 +1885,7 @@ pub fn clear_stale(name: &str) -> bool {
 /// `/proc/<pid>/stat`. Field layout is `pid (comm) state ppid …`, where
 /// `comm` can contain spaces or parens, so we locate the rightmost `)`
 /// and parse ppid as the second whitespace-separated field after it.
-fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
+pub(crate) fn proc_children_by_parent() -> std::collections::HashMap<u32, Vec<u32>> {
     let mut map: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return map;
