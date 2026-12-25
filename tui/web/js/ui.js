@@ -479,7 +479,7 @@ function MenuItem({ it, onClose }) {
 // ---- toasts ----
 
 let endToast = null;
-/** One line at the bottom; the next one replaces it. */
+/** One line at the bottom; the next one replaces it. Answers what closes it. */
 export function toast(text, { action, ms } = {}) {
   if (endToast) endToast();
   const end = openLayer(close => html`<div class="toast" role="status">
@@ -487,5 +487,7 @@ export function toast(text, { action, ms } = {}) {
     ${action && html`<button type="button" onClick=${() => { close(); action.onClick(); }}>${action.label}</button>`}
   </div>`);
   const timer = setTimeout(end, ms || (action ? 6000 : 3200));
-  endToast = () => { clearTimeout(timer); end(); };
+  const close = () => { clearTimeout(timer); end(); };
+  endToast = close;
+  return close;
 }

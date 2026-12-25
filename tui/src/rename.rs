@@ -208,6 +208,12 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
                 );
             }
         }
+        // The wrapper may still need the first prompt (session::spawn).
+        for e in std::fs::read_dir(&old_dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("prompt-") {
+                let _ = std::fs::rename(e.path(), new_dir.join(e.file_name()));
+            }
+        }
         let _ = std::fs::remove_dir_all(&old_dir);
         logs.push(format!("state dir: {old} -> {new}"));
     }
@@ -278,6 +284,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(Path::new(&p.sessions).join("old-name.ready"), "").unwrap();
+        std::fs::write(old_dir.join("prompt-ID"), "p").unwrap();
 
         let out = rename_session("old-name", "New Name", &p);
         assert_eq!(out.new_name, "new-name");
@@ -290,6 +297,8 @@ mod tests {
         assert_eq!(v["name"], "new-name");
         assert_eq!(v["prompt"], "hi", "other fields preserved");
         assert!(Path::new(&p.sessions).join("new-name.ready").exists());
+        let prompt = Path::new(&p.sessions).join("new-name/prompt-ID");
+        assert_eq!(std::fs::read_to_string(prompt).unwrap(), "p");
         assert!(!Path::new(&p.sessions).join("old-name.ready").exists());
     }
 
