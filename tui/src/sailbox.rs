@@ -734,6 +734,8 @@ impl Tunnel {
         let (ws, _) = tungstenite::client_tls(request, tcp).map_err(|e| match e {
             tungstenite::HandshakeError::Failure(tungstenite::Error::Http(answer)) => {
                 let status = answer.status().as_u16();
+                // Only what came together with the head: callers go by the
+                // status.
                 let body = answer.body().as_deref().unwrap_or_default();
                 let text = error_text(status, &String::from_utf8_lossy(body));
                 SailError::new(status, sail.clean(&text))
@@ -1123,11 +1125,11 @@ mod tests {
             use std::io::Read;
             let _ = s.read(&mut [0; 4096]);
             let body = r#"{"error":{"message":"it is paused sk_secret"}}"#;
-            let _ = write!(
-                s,
+            let answer = format!(
                 "HTTP/1.1 409 Conflict\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             );
+            let _ = s.write_all(answer.as_bytes());
         });
         let e = sail.tunnel("sb_1", 7391).err().unwrap();
         assert_eq!(e.status, 409);

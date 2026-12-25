@@ -287,8 +287,10 @@ pub fn apply(dir: &Path, snap: &Snap, last: Option<(&str, &str)>) -> Result<Appl
         }
     }
     // With every file in the index, those `snap` does not have are removed.
+    // The branch goes straight to `snap.head`: others may look at it, and
+    // this may be cut short.
     git(dir, &["read-tree", &now.tree])?;
-    git(dir, &["reset", "--quiet", "--hard", &snap.wip])?;
+    git(dir, &["read-tree", "--reset", "-u", &snap.tree])?;
     git(dir, &["reset", "--quiet", "--mixed", &snap.head])?;
     Ok(Applied::Done)
 }
@@ -356,6 +358,10 @@ mod tests {
         assert_eq!(std::fs::read_to_string(a.join("edit")).unwrap(), "changed");
         assert!(!a.join("gone").exists() && !a.join("ignored").exists());
         assert_eq!(snapshot(&a).unwrap(), one);
+        // The branch was never at the commit that carries the loose files.
+        assert_ne!(one.wip, one.head);
+        let been = git(&a, &["reflog", "--format=%H"]).unwrap();
+        assert!(!been.contains(&one.wip), "{been}");
 
         // Back: an untracked file deleted, the rest committed.
         std::fs::remove_file(a.join("untracked")).unwrap();
