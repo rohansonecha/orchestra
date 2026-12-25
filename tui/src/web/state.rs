@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -17,19 +17,16 @@ use crate::app::{self, PaneState};
 use crate::config::Config;
 use crate::db::{BoardRead, Db, Member, Mode, TaskRecord};
 use crate::docs::DocStatus;
-use crate::history;
 use crate::lead;
 use crate::phases::{target_spec, Phases};
 use crate::serve;
-use crate::session::{self, Backend, Session, SessionState};
+use crate::session::{self, ClaudeProc, Session, SessionState};
 use crate::switch::{self, Target};
 use crate::task::Role;
 
 const FRESH: Duration = Duration::from_secs(1);
 /// Panes read at the same time.
 const READERS: usize = 8;
-/// Seconds before a transcript that was not found is looked for again.
-const LOOK_AGAIN_SECS: u64 = 30;
 
 pub fn get() -> Resp {
     Resp::json(&value())
@@ -182,6 +179,8 @@ fn look_at_all(sessions: &mut [Session], live: &HashMap<String, bool>) -> HashMa
     if sessions.is_empty() {
         return HashMap::new();
     }
+    // Read once for all of them.
+    let procs = &session::claude_procs();
     // Live ones cost a tmux call each: deal all out in turn, so that they do
     // not end up with one reader (the newest sessions come first).
     let mut hands: Vec<Vec<&mut Session>> = (0..READERS).map(|_| Vec::new()).collect();
@@ -197,7 +196,7 @@ fn look_at_all(sessions: &mut [Session], live: &HashMap<String, bool>) -> HashMa
             .map(|hand| {
                 scope.spawn(move || {
                     hand.into_iter()
-                        .map(|s| (s.id.clone(), look(s, live)))
+                        .map(|s| (s.id.clone(), look(s, live, procs)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -209,7 +208,7 @@ fn look_at_all(sessions: &mut [Session], live: &HashMap<String, bool>) -> HashMa
     })
 }
 
-fn look(s: &mut Session, live: &HashMap<String, bool>) -> Seen {
+fn look(s: &mut Session, live: &HashMap<String, bool>, procs: &[ClaudeProc]) -> Seen {
     s.refresh_state(live);
     let last_activity = last_activity(s);
     let (status, prompt) = if !live.contains_key(&s.name) {
@@ -220,7 +219,9 @@ fn look(s: &mut Session, live: &HashMap<String, bool>) -> Seen {
         pane_status(&app::pane_capture(&s.name, 12).unwrap_or_default())
     };
     // Only a session at rest: one that is retrying also has the error last.
-    let error = (status == "ready").then(|| turn_error(s)).flatten();
+    let error = (status == "ready")
+        .then(|| switch::turn_error(s, procs))
+        .flatten();
     Seen {
         status: if error.is_some() { "failing" } else { status },
         prompt,
@@ -287,64 +288,12 @@ fn fail_line(role: Role, error: &str) -> String {
 /// When the conversation last grew, to the minute: to the second, the state
 /// would change (and be sent to every page) all the time an agent works.
 fn last_activity(s: &Session) -> u64 {
-    let written = transcript(s)
+    let written = switch::transcript(s)
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_secs());
     let at = written.max(s.last_activity).max(s.created_at);
     at - at % 60
-}
-
-/// Where a transcript was found, or when it was not.
-type Found = Result<PathBuf, u64>;
-
-/// `switch::native_transcript`, remembered: Codex's needs a walk through all
-/// its files, and Claude Code's can need one through every project.
-fn transcript(s: &Session) -> Option<PathBuf> {
-    if s.backend == Backend::Pi {
-        return switch::native_transcript(s);
-    }
-    static FOUND: Mutex<Option<HashMap<String, Found>>> = Mutex::new(None);
-    let lock = || FOUND.lock().unwrap_or_else(|e| e.into_inner());
-    let key = format!(
-        "{} {} {}",
-        s.backend.as_str(),
-        s.id,
-        s.external_id.as_deref().unwrap_or("")
-    );
-    let now = session::unix_now();
-    match lock().get_or_insert_default().get(&key) {
-        Some(Ok(p)) if p.exists() => return Some(p.clone()),
-        Some(Err(at)) if now.saturating_sub(*at) < LOOK_AGAIN_SECS => return None,
-        _ => {}
-    }
-    let found = switch::native_transcript(s);
-    lock()
-        .get_or_insert_default()
-        .insert(key, found.clone().ok_or(now));
-    found
-}
-
-/// What `turn_error` read: each transcript's error, and its mtime then.
-type Errors = HashMap<PathBuf, (SystemTime, Option<String>)>;
-
-/// The API error the session's last turn ended on; None when it ended well.
-/// A transcript that did not change is read once.
-pub(super) fn turn_error(s: &Session) -> Option<String> {
-    static ERRORS: Mutex<Option<Errors>> = Mutex::new(None);
-    let lock = || ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-    let path = transcript(s)?;
-    let written = std::fs::metadata(&path).ok()?.modified().ok()?;
-    if let Some((at, error)) = lock().get_or_insert_default().get(&path) {
-        if *at == written {
-            return error.clone();
-        }
-    }
-    let error = history::turn_error(s.backend, &path);
-    lock()
-        .get_or_insert_default()
-        .insert(path, (written, error.clone()));
-    error
 }
 
 /// What the agent of a session costs on its Sailbox and how it is, for
@@ -576,6 +525,7 @@ pub(super) fn model_label(t: &Target) -> String {
 mod tests {
     use super::*;
     use crate::classify::IngestKind;
+    use crate::session::Backend;
 
     fn named(name: &str) -> Session {
         let mut s = Session::new(

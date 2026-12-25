@@ -21,6 +21,7 @@ use crate::paths;
 use crate::sailbox::encode;
 use crate::serve;
 use crate::session::{self, Backend, Session, SessionState};
+use crate::switch;
 use crate::uploads;
 
 /// Items sent when the page does not say how many.
@@ -86,7 +87,7 @@ fn look(sess: &mut Session) -> Look {
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
         PaneState::Idle => {
-            error = state::turn_error(sess);
+            error = switch::turn_error(sess, &session::claude_procs());
             if error.is_some() {
                 "failing"
             } else {

@@ -13,7 +13,7 @@ use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::phases::Phases;
 use crate::repo;
-use crate::session::{self, Session};
+use crate::session::{self, ClaudeProc, Session};
 use crate::spawn;
 use crate::switch::Target;
 use crate::task::{self, ApprovalPoint, Role};
@@ -412,14 +412,14 @@ pub(crate) fn task_title(db: &Db, task: &TaskRecord) -> String {
 }
 
 /// One session's state for `orchestra project status`.
-fn live_state(s: &Session) -> &'static str {
+fn live_state(s: &Session, procs: &[ClaudeProc]) -> &'static str {
     if !commands::agent_alive(&s.name) {
         return "stopped";
     }
     match crate::app::pane_state(&s.name) {
         crate::app::PaneState::Working => "working",
         crate::app::PaneState::Waiting => "waiting",
-        crate::app::PaneState::Idle if crate::switch::turn_error(s).is_some() => "failing",
+        crate::app::PaneState::Idle if crate::switch::turn_error(s, procs).is_some() => "failing",
         crate::app::PaneState::Idle => "idle",
     }
 }
@@ -498,15 +498,16 @@ pub fn status_text(db: &Db, project: &str) -> String {
         .map(|s| s.name.clone())
         .unwrap_or_else(|| "none".into());
     let mut out = format!("Project {project} · default mode: {mode} · lead: {lead_name}\n");
+    let procs = session::claude_procs();
     // The line for a session that needs someone, by its `live_state`.
     let trouble = |role: Role, s: &Session, state: &str| match state {
         "waiting" => Some(ask_line(role, &s.name, &crate::app::pane_prompt(&s.name))),
-        "failing" => crate::switch::turn_error(s).map(|e| fail_line(role, &s.name, &e)),
+        "failing" => crate::switch::turn_error(s, &procs).map(|e| fail_line(role, &s.name, &e)),
         _ => None,
     };
     if let Some(line) = lead_sess
         .as_ref()
-        .and_then(|s| trouble(Role::Orchestrator, s, live_state(s)))
+        .and_then(|s| trouble(Role::Orchestrator, s, live_state(s, &procs)))
     {
         out.push_str(&line);
         out.push('\n');
@@ -550,7 +551,7 @@ pub fn status_text(db: &Db, project: &str) -> String {
             .collect();
         let states: Vec<(Role, &'static str)> = sessions
             .iter()
-            .map(|(role, s)| (*role, live_state(s)))
+            .map(|(role, s)| (*role, live_state(s, &procs)))
             .collect();
         let lines: Vec<String> = sessions
             .iter()

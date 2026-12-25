@@ -11,7 +11,6 @@ use crossterm::terminal::{
 use ratatui::layout::Rect;
 
 use crate::app::*;
-use crate::commands;
 use crate::kanban_view::KanbanLayout;
 use crate::line_edit;
 use crate::message::paste_token;
@@ -505,16 +504,11 @@ pub(crate) fn handle_overlay_key(app: &mut App, key: event::KeyEvent) -> bool {
     };
     let mut p = match overlay {
         Overlay::Picker(p) => p,
-        Overlay::Bug { title, body } => {
+        Overlay::Bug(draft) => {
             match key.code {
-                KeyCode::Enter => {
-                    app.status_message = match commands::file_bug(&title, &body) {
-                        Ok(url) => format!("Filed {url}"),
-                        Err(e) => format!("gh issue create failed: {e}"),
-                    };
-                }
+                KeyCode::Enter => app.file_issue(draft),
                 KeyCode::Esc => app.status_message = "Bug report not filed".into(),
-                _ => app.overlay = Some(Overlay::Bug { title, body }),
+                _ => app.overlay = Some(Overlay::Bug(draft)),
             }
             return true;
         }

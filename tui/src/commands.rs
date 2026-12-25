@@ -3,9 +3,11 @@
 // questions that leave its conversation untouched, recurring prompts, and
 // the GitHub issue draft for /issue.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -14,7 +16,8 @@ use crate::history;
 use crate::lead::LockFile;
 use crate::message::{without_tags, Message};
 use crate::paths;
-use crate::session::{sq, Backend, Session};
+use crate::proc;
+use crate::session::{self, sq, Backend, Session};
 use crate::switch;
 
 pub const CODE_REVIEW: &str = "\
@@ -112,6 +115,12 @@ fn delivery_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
     Some(f)
 }
 
+fn try_delivery_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
+    let f = delivery_file(dir, name)?;
+    f.0.try_lock_shared().ok()?;
+    Some(f)
+}
+
 fn try_stop_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
     let f = delivery_file(dir, name)?;
     f.0.try_lock().ok()?;
@@ -123,6 +132,12 @@ fn try_stop_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
 /// drop, so a crash frees it.
 pub fn delivery_lock(name: &str) -> Option<LockFile> {
     delivery_lock_in(&crate::lead::locks_dir(), name)
+}
+
+/// `delivery_lock` without waiting: None while the session is being stopped,
+/// renamed or promoted.
+pub fn try_delivery_lock(name: &str) -> Option<LockFile> {
+    try_delivery_lock_in(&crate::lead::locks_dir(), name)
 }
 
 /// The right to stop session `name`, held until dropped; None while any
@@ -752,9 +767,7 @@ pub struct Mark {
 /// The transcript of `sess` as it is now, at the id Claude Code may have
 /// moved it to (nothing is saved).
 fn current_transcript(sess: &Session) -> Option<PathBuf> {
-    let mut copy = sess.clone_for_read();
-    crate::session::follow_claude_rotation(&mut copy);
-    switch::native_transcript(&copy)
+    switch::native_transcript(&session::followed(sess, &session::claude_procs()))
 }
 
 fn mark(sess: &Session) -> Mark {
@@ -1443,11 +1456,16 @@ fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
     Some(procs)
 }
 
-/// Commands the tmux wrapper (see `session::spawn`) runs itself; any
-/// other process under the pane is the agent.
+/// Commands the tmux wrapper (see `session::spawn`) runs itself; any other
+/// process under the pane is the agent, except orchestra running one of
+/// `WRAPPER_COMMANDS`.
 pub(crate) const WRAPPER_PROCS: &[&str] = &[
     "bash", "sh", "sleep", "seq", "date", "tmux", "grep", "touch", "cat",
 ];
+
+/// Subcommands of orchestra that the wrapper runs as helpers. The others
+/// it runs (`claude-open`, …) become the agent.
+const WRAPPER_COMMANDS: &[&str] = &["agent-env", "unstarted", "forget-prompt"];
 
 /// Seconds after its tmux session is created that a session counts as
 /// running its agent even when none shows yet (two resumes at once must
@@ -1455,14 +1473,21 @@ pub(crate) const WRAPPER_PROCS: &[&str] = &[
 pub const AGENT_START_SECS: u64 = 10;
 
 /// Whether the pane in `procs` runs an agent: the pane is not dead and a
-/// process below the pane's own (the wrapper) is not a wrapper helper.
+/// process below the pane's own (the wrapper) is not a wrapper helper: one
+/// of `WRAPPER_PROCS`, or orchestra running one of `WRAPPER_COMMANDS`.
 pub fn runs_agent(procs: &PaneProcs) -> bool {
     !procs.dead
         && procs.argv.iter().skip(1).any(|argv| {
             argv.first()
                 .and_then(|a0| Path::new(a0).file_name())
                 .and_then(|f| f.to_str())
-                .is_some_and(|name| !WRAPPER_PROCS.contains(&name))
+                .is_some_and(|name| {
+                    let helper = name == "orchestra"
+                        && argv
+                            .get(1)
+                            .is_some_and(|c| WRAPPER_COMMANDS.contains(&c.as_str()));
+                    !helper && !WRAPPER_PROCS.contains(&name)
+                })
         })
 }
 
@@ -1911,14 +1936,15 @@ pub fn loop_running(session: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The pi model side questions use: the configured pi default, else pi's
-/// own default, else the first model pi lists.
-pub fn side_model(configured: Option<String>) -> Option<String> {
-    configured.or_else(pi_settings_default).or_else(|| {
-        crate::config::pi_models_table()
-            .into_iter()
-            .next()
-            .map(|(p, m, _)| format!("{p}/{m}"))
-    })
+/// own default, else the first of `loaded`, the models pi listed so far
+/// (provider, id, context). Never runs pi.
+pub fn side_model(
+    configured: Option<String>,
+    loaded: &[(String, String, String)],
+) -> Option<String> {
+    configured
+        .or_else(pi_settings_default)
+        .or_else(|| loaded.first().map(|(p, m, _)| format!("{p}/{m}")))
 }
 
 /// The model pi's own settings name, as `provider/id`.
@@ -1995,95 +2021,186 @@ pub fn side_question(sess: &Session, question: &str, model: &str) -> Result<Stri
 
 pub const BUG_REPO: &str = "rohansonecha/orchestra";
 
-fn version_of(cmd: &str, args: &[&str]) -> String {
-    Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .ok()
-        .map(|o| {
-            let t = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            t.lines()
-                .find(|l| !l.contains("WARNING") && !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "not installed".into())
-}
+/// How long a program may take to print its version.
+const VERSION_WAIT: Duration = Duration::from_secs(3);
+/// How long `gh` may take to file an issue.
+const FILE_WAIT: Duration = Duration::from_secs(60);
 
-/// Issue title and body for `/issue <description>`. Contains no paths under
-/// $HOME beyond the repo name and no environment values.
-pub fn bug_draft(
-    description: &str,
-    selected: Option<&Session>,
-    last_status: &str,
-) -> (String, String) {
-    let title: String = description
-        .trim()
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .take(80)
-        .collect();
-    let session = match selected {
-        Some(s) => format!(
-            "- Selected session: {} on {}{} ({} segment(s))\n",
-            s.name,
-            s.backend.as_str(),
-            s.model
-                .as_ref()
-                .map(|m| format!(" · {m}"))
-                .unwrap_or_default(),
-            s.segments.len().max(1)
-        ),
-        None => String::new(),
+fn version_of(cmd: &str, args: &[&str], limit: Duration) -> String {
+    let out = match proc::output_within(Command::new(cmd).args(args), limit) {
+        Ok(out) => out,
+        Err(e) if e.kind() == ErrorKind::NotFound => return "not installed".into(),
+        Err(_) => return "unknown".into(),
     };
-    let body = format!(
-        "{description}\n\n## Environment\n\n- orchestra {}\n- {}\n- pi: {}\n- claude: {}\n- codex: {}\n- tmux: {}\n{session}{}\n_Filed from orchestra with /issue._\n",
-        env!("CARGO_PKG_VERSION"),
-        std::env::consts::OS,
-        version_of("pi", &["--version"]),
-        version_of("claude", &["--version"]),
-        version_of("codex", &["--version"]),
-        version_of("tmux", &["-V"]),
-        if last_status.is_empty() { String::new() } else { format!("- Last status line: {last_status}\n") },
-        description = description.trim(),
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
     );
-    (title, body)
+    text.lines()
+        .find(|l| !l.contains("WARNING") && !l.trim().is_empty())
+        .map_or_else(|| "unknown".into(), |l| l.trim().to_string())
 }
 
-/// File the issue with gh. Returns its URL.
-pub fn file_bug(title: &str, body: &str) -> Result<String, String> {
-    let dir = paths::state_dir().join("tmp");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let body_file = dir.join(format!("bug-{}.md", uuid::Uuid::new_v4()));
-    std::fs::write(&body_file, body).map_err(|e| e.to_string())?;
-    let out = Command::new("gh")
-        .args([
-            "issue",
-            "create",
-            "-R",
-            BUG_REPO,
-            "--title",
+/// The version lines of an issue. The programs run at the same time.
+fn versions() -> String {
+    let programs = [
+        ("pi", "--version"),
+        ("claude", "--version"),
+        ("codex", "--version"),
+        ("tmux", "-V"),
+    ];
+    std::thread::scope(|s| {
+        programs
+            .map(|(cmd, arg)| (cmd, s.spawn(move || version_of(cmd, &[arg], VERSION_WAIT))))
+            .into_iter()
+            .map(|(cmd, t)| {
+                let version = t.join().unwrap_or_else(|_| "unknown".into());
+                format!("- {cmd}: {version}\n")
+            })
+            .collect()
+    })
+}
+
+/// An /issue draft. The versions are read on a thread: an agent's CLI can hang.
+#[derive(Debug, Clone)]
+pub struct BugDraft {
+    pub title: String,
+    description: String,
+    /// The "Selected session" line, or empty.
+    session: String,
+    versions: Arc<OnceLock<String>>,
+}
+
+impl BugDraft {
+    /// The draft for `/issue <description>`. Contains no paths under $HOME
+    /// beyond the repo name and no environment values. Runs no program.
+    pub fn new(description: &str, selected: Option<&Session>) -> Self {
+        let description = description.trim();
+        let title = description
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(80)
+            .collect();
+        let session = match selected {
+            Some(s) => format!(
+                "- Selected session: {} on {}{} ({} segment(s))\n",
+                s.name,
+                s.backend.as_str(),
+                s.model
+                    .as_ref()
+                    .map(|m| format!(" · {m}"))
+                    .unwrap_or_default(),
+                s.segments.len().max(1)
+            ),
+            None => String::new(),
+        };
+        Self {
             title,
-            "--body-file",
-        ])
-        .arg(&body_file)
-        .stdin(Stdio::null())
-        .output();
-    let _ = std::fs::remove_file(&body_file);
-    let out = out.map_err(|e| format!("gh: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+            description: description.to_string(),
+            session,
+            versions: Arc::default(),
+        }
+    }
+
+    /// Read the versions on a thread; `body` shows them when they are known.
+    pub fn read_versions(&self) {
+        let cell = self.versions.clone();
+        std::thread::spawn(move || {
+            cell.get_or_init(versions);
+        });
+    }
+
+    /// The issue's text as far as it is known. Never waits.
+    pub fn body(&self) -> String {
+        let versions = self.versions.get().map_or(
+            "- pi: checking…\n- claude: checking…\n- codex: checking…\n- tmux: checking…\n",
+            String::as_str,
+        );
+        format!(
+            "{}\n\n## Environment\n\n- orchestra {}\n- {}\n{versions}{}\n_Filed from orchestra with /issue._\n",
+            self.description,
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            self.session,
+        )
+    }
+
+    /// The issue's text with the versions. Waits for them: call it off the
+    /// UI thread.
+    pub fn full_body(&self) -> String {
+        self.versions.get_or_init(versions);
+        self.body()
+    }
+}
+
+/// Where the text of a new issue is kept until it is filed.
+pub fn issue_file() -> PathBuf {
+    paths::state_dir()
+        .join("tmp")
+        .join(format!("bug-{}.md", uuid::Uuid::new_v4().simple()))
+}
+
+/// Write an issue's text to `file`. A failed write leaves the text that was
+/// there before.
+pub fn write_issue(file: &Path, body: &str) -> Result<(), String> {
+    let new = file.with_extension("new");
+    let written = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&new, body))
+        .and_then(|()| std::fs::rename(&new, file));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&new);
+        e.to_string()
+    })
+}
+
+/// The status line for an issue that was not filed. The path comes first:
+/// the line is cut at its end, and the path is the way back to the text.
+pub fn not_filed(file: &Path, error: &str) -> String {
+    let error = error.lines().find(|l| !l.trim().is_empty());
+    format!(
+        "not filed, text kept in {}: {}",
+        crate::app::tilde(file),
+        error.unwrap_or("no reason given").trim()
+    )
+}
+
+/// The status line when gh hung: the issue may be on GitHub.
+pub fn no_answer(file: &Path) -> String {
+    format!(
+        "no answer from gh in {} s, text kept in {}; check GitHub before filing again",
+        FILE_WAIT.as_secs(),
+        crate::app::tilde(file)
+    )
+}
+
+/// File the issue in `file` with gh. Returns its URL, or a status line. The
+/// file goes away only when the issue is filed. Blocking; run it off the UI
+/// thread.
+pub fn file_bug(title: &str, file: &Path) -> Result<String, String> {
+    let mut cmd = Command::new("gh");
+    cmd.args([
+        "issue",
+        "create",
+        "-R",
+        BUG_REPO,
+        "--title",
+        title,
+        "--body-file",
+    ])
+    .arg(file);
+    match proc::output_within(&mut cmd, FILE_WAIT) {
+        Ok(out) if out.status.success() => {
+            let _ = std::fs::remove_file(file);
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Ok(out) => Err(not_filed(file, &String::from_utf8_lossy(&out.stderr))),
+        Err(e) if e.kind() == ErrorKind::TimedOut => Err(no_answer(file)),
+        Err(e) => Err(not_filed(file, &format!("gh: {e}"))),
     }
 }
 
@@ -2156,6 +2273,19 @@ mod tests {
             &["bash", "-c", "…"],
             &["/root/.orchestra/bin/orchestra", "claude-open", "x"]
         ])));
+    }
+
+    #[test]
+    fn runs_agent_ignores_orchestras_own_helpers() {
+        for command in ["agent-env", "unstarted", "forget-prompt"] {
+            assert!(
+                !runs_agent(&procs(&[
+                    &["bash", "-c", "…"],
+                    &["/root/.orchestra/bin/orchestra", command, "x"]
+                ])),
+                "{command}"
+            );
+        }
     }
 
     #[test]
@@ -2639,6 +2769,17 @@ mod tests {
         assert!(try_stop_lock_in(dir.path(), "s").is_some());
     }
 
+    #[test]
+    fn a_delivery_that_does_not_wait_is_refused_during_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = try_stop_lock_in(dir.path(), "s").unwrap();
+        assert!(try_delivery_lock_in(dir.path(), "s").is_none());
+        assert!(try_delivery_lock_in(dir.path(), "other").is_some());
+        drop(stop);
+        let _delivery = delivery_lock_in(dir.path(), "s").unwrap();
+        assert!(try_delivery_lock_in(dir.path(), "s").is_some());
+    }
+
     use super::*;
 
     const RULE30: &str = "──────────────────────────────";
@@ -2736,16 +2877,54 @@ mod tests {
     }
 
     #[test]
-    fn bug_draft_has_versions_and_no_home_paths() {
-        let (title, body) = bug_draft(
-            "Left arrow does not detach from codex\nmore detail",
-            None,
-            "Switch failed: x",
-        );
-        assert_eq!(title, "Left arrow does not detach from codex");
+    fn issue_draft_has_versions_and_no_home_paths() {
+        let draft = BugDraft::new("Left arrow does not detach from codex\nmore detail", None);
+        assert_eq!(draft.title, "Left arrow does not detach from codex");
+        assert!(draft.body().contains("- pi: checking…"));
+        let body = draft.full_body();
         assert!(body.contains("## Environment") && body.contains("- tmux:"));
-        assert!(body.contains("Last status line: Switch failed: x"));
+        assert!(!body.contains("checking…"), "{body}");
         assert!(!body.contains(&paths::home().display().to_string()));
+    }
+
+    #[test]
+    fn a_failed_write_keeps_the_first_issue_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tmp/bug-1.md");
+        write_issue(&file, "first").unwrap();
+        // A folder in the place of the temporary file: the write fails.
+        std::fs::create_dir(file.with_extension("new")).unwrap();
+        assert!(write_issue(&file, "second").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "first");
+        std::fs::remove_dir(file.with_extension("new")).unwrap();
+        write_issue(&file, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "second");
+    }
+
+    #[test]
+    fn issue_errors_name_the_file_first() {
+        let file = paths::state_dir().join("tmp/bug-1.md");
+        assert_eq!(
+            not_filed(&file, "\nnot logged in\nrun gh auth login"),
+            "not filed, text kept in ~/.orchestra/tmp/bug-1.md: not logged in"
+        );
+        assert_eq!(
+            no_answer(&file),
+            "no answer from gh in 60 s, text kept in ~/.orchestra/tmp/bug-1.md; check GitHub before filing again"
+        );
+    }
+
+    #[test]
+    fn a_hung_version_command_is_unknown() {
+        let start = Instant::now();
+        let hung = version_of("sh", &["-c", "sleep 600"], Duration::from_millis(300));
+        assert_eq!(hung, "unknown");
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            version_of("orchestra-no-such-program", &[], VERSION_WAIT),
+            "not installed"
+        );
+        assert_eq!(version_of("true", &[], VERSION_WAIT), "unknown");
     }
 
     // Live checks of `pull_queued` against a real agent in a scratch tmux

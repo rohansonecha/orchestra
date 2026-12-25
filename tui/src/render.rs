@@ -144,10 +144,10 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
             subtitle: subtitle.clone(),
             body: body.clone(),
         }),
-        Some(Overlay::Bug { title, body }) => Some(agent_view::Overlay::Text {
+        Some(Overlay::Bug(draft)) => Some(agent_view::Overlay::Text {
             title: format!("File a GitHub issue on {}", commands::BUG_REPO),
-            subtitle: format!("Title: {title}"),
-            body: body.clone(),
+            subtitle: format!("Title: {}", draft.title),
+            body: draft.body(),
         }),
         Some(Overlay::Picker(p)) => {
             let vis = p.visible();
