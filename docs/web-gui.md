@@ -14,6 +14,7 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/chat.rs` | one chat: items, terminal, keys |
 | `tui/src/web/events.rs` | the event stream |
 | `tui/src/web/actions.rs` | everything that changes something |
+| `tui/src/delete.rs` | where a deleted session or task ends, for the TUI and the GUI |
 | `tui/src/artifact.rs` | artifacts on Sailboxes, `orchestra artifact` |
 | `tui/web/` | the page: Preact + htm modules, no build step |
 
@@ -53,7 +54,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "task_id": null, "project": "default"|null,
     "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
     "status": "working|waiting|ready|starting|stopped", "switching": "<label>"|null,
-    "last_activity", "cwd",
+    "switch_error": "<why the last switch failed>"|null,  // until the next one
+    "last_activity", "cwd",                             // last_activity: to the minute
     "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",
                "cost_usd": 0.12|null} | null            // the agent runs on a Sailbox
   }],
@@ -85,7 +87,7 @@ changed. A comment line every 15 s keeps the connection open.
 | `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
 | `POST /chats/<id>/rename` | `{title}` | `{ok}` |
 | `POST /chats/<id>/stop`, `/resume` | | `{ok}` |
-| `DELETE /chats/<id>` | | `{ok, message}`; an orchestrator deletes its task and workers, a lead is forgotten |
+| `DELETE /chats/<id>` | | `{ok, message}`; an orchestrator deletes its task and workers, a lead is forgotten; see "Deleting" |
 
 ```jsonc
 // Chat
@@ -111,6 +113,15 @@ changed. A comment line every 15 s keeps the connection open.
 }
 ```
 
+**Deleting** a chat or a task removes its worktree and branch. When that loses
+uncommitted or unmerged work, the answer is 409 with an `error` that names it;
+the same request with `?force=1` deletes anyway. While a chat switches to
+another model, `stop`, `resume` and deleting it answer 409.
+
+`needs_rohan.gate` is null when the document asks something else than its
+approval: its state is not `ready`, or the task has passed that point. A task
+with no session left is not listed.
+
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
 characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:
 `POST /api/uploads` (JPEG body, header `X-Orchestra-Page: 1`) answers `{id}`.
@@ -118,25 +129,26 @@ characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:
 ### Models
 
 `GET /models` answers `{"groups": [{"backend", "label", "models": [{"spec",
-"label", "note"}]}]}`. `PUT /default-model {model}` sets what new work starts on
+"label", "note"}]}], "loading"}`; `loading`: pi's models are not known yet, ask
+again. `PUT /default-model {model}` sets what new work starts on
 when nothing else is set. `PUT /phases/<key>/model {model|null}`.
 
 ### Tasks and projects
 
 | Request | Body | Answer |
 |---|---|---|
-| `POST /tasks` | `{project, phase, text, parts, images, title?, model?, mode?, repo?}` | `{ok, task_id, chat_id}`; `phase` null: `plan` |
+| `POST /tasks` | `{project, phase, text, parts, images, title?, model?, mode?, repo?, msg_id?}` | `{ok, task_id, chat_id}`; `phase` null: `plan`. The same `msg_id` again answers the same and starts nothing; 409 while the first is still starting |
 | `POST /tasks/<id>/move` | `{phase}` | `{ok, message}` |
-| `POST /tasks/<id>/approve` | `{gate:"plan"|"merge"}` | `{ok}` sends "Approved: go ahead with the plan." or "Approved: merge it." to its orchestrator as Rohan |
+| `POST /tasks/<id>/approve` | `{gate:"plan"|"merge"}` | `{ok}` sends "Approved: go ahead with the plan." or "Approved: merge it." to its orchestrator as Rohan; 409 when `needs_rohan.gate` is not that gate |
 | `POST /tasks/<id>/mode` | `{mode}` | `{ok, message}` |
 | `POST /tasks/<id>/model` | `{model|null}` | `{ok, message}`; for its later sessions |
 | `POST /tasks/<id>/project` | `{project}` | `{ok}` |
-| `DELETE /tasks/<id>` | | `{ok, message}` |
+| `DELETE /tasks/<id>` | | `{ok, message}`; see "Deleting" |
 | `GET /docs/<task id>/<key>` | | as the old `/api/docs/…` |
 | `POST /lead` | `{project, text, parts, images, msg_id}` | `{ok, chat_id, started}` to that project's orchestrator, started if needed; nothing is classified |
 | `POST /projects` | `{name, repo?}` | `{ok, name}` |
-| `PATCH /projects/<name>` | `{name?, repo?, mode?}` | `{ok, name}` |
-| `DELETE /projects/<name>` | | `{ok, message}` |
+| `PATCH /projects/<name>` | `{name?, repo?, mode?}` | `{ok, name}`; `repo` "" clears it. A running orchestrator stays in its directory until it is forgotten |
+| `DELETE /projects/<name>` | | `{ok, message}`; 409 while it has open tasks, `force` or not |
 
 ### Artifacts
 

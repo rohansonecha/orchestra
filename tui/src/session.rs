@@ -180,6 +180,12 @@ impl Session {
             .expect("session deserializes")
     }
 
+    /// Set the name shown; an empty one goes back to the prompt's first line.
+    pub fn set_title(&mut self, title: &str) {
+        let title = title.trim();
+        self.title = (!title.is_empty()).then(|| title.to_string());
+    }
+
     /// What the list shows: the title if one was set, else the first line
     /// of the prompt (for adopted sessions, the title Claude Code / Codex
     /// gave them), tidied up.

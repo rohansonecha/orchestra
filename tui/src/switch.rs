@@ -421,6 +421,7 @@ pub fn restart(sess: &mut Session) -> Result<(), String> {
     session::kill_tmux(&sess.name);
     let _ = std::fs::remove_file(session::ready_marker(&sess.name));
     sess.state = session::SessionState::Initializing;
+    sess.stopped = None;
     let started = session::spawn(sess).map_err(|e| e.to_string());
     session::save_session(sess);
     started

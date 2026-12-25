@@ -5200,17 +5200,11 @@ impl App {
     /// tmux session, worktree and branch keep their names, so this is safe
     /// while the agent is running.
     pub(crate) fn set_title(&mut self, idx: usize, title: &str) -> String {
-        let title = title.trim();
         let s = &mut self.sessions[idx];
         let old = s.display_title();
-        s.title = if title.is_empty() {
-            None
-        } else {
-            Some(title.to_string())
-        };
+        s.set_title(title);
         session::save_session(s);
-        let s = &self.sessions[idx];
-        if title.is_empty() {
+        if s.title.is_none() {
             format!("Name reset to '{}'", s.display_title())
         } else {
             format!("Renamed '{old}' to '{}'", s.display_title())

@@ -20,6 +20,8 @@ pub struct Deleted {
     pub ids: Vec<String>,
     /// What was removed with the last one, for a status line.
     pub log: String,
+    /// What could not be removed.
+    pub problems: Vec<String>,
 }
 
 /// The sessions `delete` takes with `sess`: `sess`, after the workers of the
@@ -50,8 +52,7 @@ pub fn task_sessions<'a>(db: &Db, task_id: &str, all: &'a [Session]) -> Vec<&'a 
 pub fn delete_session(db: &Db, sess: &Session, all: &[Session]) -> Deleted {
     let mut out = Deleted::default();
     for s in with_workers(db, sess, all) {
-        out.log = delete_one(db, s);
-        out.ids.push(s.id.clone());
+        delete_one(db, s, &mut out);
     }
     out
 }
@@ -73,8 +74,7 @@ pub fn delete_task(db: &Db, task_id: &str, all: &[Session]) -> Result<Deleted, S
     }
     let mut out = Deleted::default();
     for s in sessions {
-        out.log = delete_one(db, s);
-        out.ids.push(s.id.clone());
+        delete_one(db, s, &mut out);
     }
     end_task(db, task_id)?;
     Ok(out)
@@ -86,8 +86,8 @@ fn end_task(db: &Db, task_id: &str) -> Result<(), String> {
         .map_err(|e| format!("task not removed: {e}"))
 }
 
-/// Delete one session; returns what was done.
-fn delete_one(db: &Db, s: &Session) -> String {
+/// Delete one session and add what was done to `out`.
+fn delete_one(db: &Db, s: &Session, out: &mut Deleted) {
     let name = &s.name;
     let member = db.task_for_session(&s.id);
     let mut logs = Vec::new();
@@ -105,7 +105,11 @@ fn delete_one(db: &Db, s: &Session) -> String {
         Some((repo_root, wt, branch)) => {
             match worktree::remove_worktree(&repo_root, &wt, &branch) {
                 Ok(()) => logs.push("worktree removed".to_string()),
-                Err(e) => logs.push(format!("worktree remove failed: {e}")),
+                Err(e) => {
+                    let failed = format!("worktree remove failed: {e}");
+                    out.problems.push(failed.clone());
+                    logs.push(failed);
+                }
             }
         }
         None => logs.push("directory left in place".to_string()),
@@ -132,10 +136,12 @@ fn delete_one(db: &Db, s: &Session) -> String {
         None => Ok(()),
     };
     if let Err(e) = ended {
+        out.problems.push(e.clone());
         logs.push(e);
     }
     let _ = db.outbox_remove_session(&s.id);
-    logs.join(", ")
+    out.log = logs.join(", ");
+    out.ids.push(s.id.clone());
 }
 
 /// The work that is lost when `sess` is deleted: uncommitted files and
@@ -173,7 +179,7 @@ pub fn unsaved_text(sessions: &[&Session]) -> Option<String> {
 mod tests {
     use super::*;
     use crate::classify::IngestKind;
-    use crate::repo::testutil;
+    use crate::repo::tests as testutil;
     use crate::session::Backend;
 
     fn session(name: &str) -> Session {

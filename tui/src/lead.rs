@@ -49,18 +49,23 @@ pub fn known_repo(db: &Db, project: &str) -> Option<PathBuf> {
     if let Some(row) = db.lead(project).filter(|r| !r.repo.is_empty()) {
         return Some(PathBuf::from(row.repo));
     }
-    let mut tasks: Vec<TaskRecord> = db
-        .load_tasks()
-        .into_values()
-        .filter(|t| t.project == project)
-        .collect();
-    tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-    tasks.iter().find_map(|t| {
+    newest_repo(project, db.load_tasks().values(), |t| {
         db.orchestrator_of(&t.id)
             .and_then(|id| spawn::find_session(&id))
             .and_then(|s| s.repo_root)
-            .map(PathBuf::from)
     })
+    .map(PathBuf::from)
+}
+
+/// The repo of `project`'s newest task that has one, by `repo_of`.
+pub(crate) fn newest_repo<'a>(
+    project: &str,
+    tasks: impl Iterator<Item = &'a TaskRecord>,
+    repo_of: impl Fn(&TaskRecord) -> Option<String>,
+) -> Option<String> {
+    let mut tasks: Vec<&TaskRecord> = tasks.filter(|t| t.project == project).collect();
+    tasks.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    tasks.into_iter().find_map(repo_of)
 }
 
 /// `known_repo`, else `fallback`.
@@ -363,7 +368,11 @@ pub(crate) fn current_doc(phases: &Phases, task: &TaskRecord) -> (&'static str, 
     }
 }
 
-fn current_doc_status_in(dir: &Path, phases: &Phases, task: &TaskRecord) -> Option<DocStatus> {
+pub(crate) fn current_doc_status_in(
+    dir: &Path,
+    phases: &Phases,
+    task: &TaskRecord,
+) -> Option<DocStatus> {
     docs::read_status(&dir.join(docs::spec(current_doc(phases, task).0)?.file))
 }
 
