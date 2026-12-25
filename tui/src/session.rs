@@ -1908,9 +1908,7 @@ fn update_in(
     change: impl FnOnce(&mut Session),
 ) -> bool {
     let _lock = state_lock(locks, &sess.id);
-    let saved = crate::spawn::find_session_in(sessions, &sess.name)
-        .filter(|s| s.id == sess.id)
-        .or_else(|| crate::spawn::find_session_in(sessions, &sess.id));
+    let saved = saved_in(sessions, sess);
     let found = saved.is_some();
     if let Some(saved) = saved {
         take_saved(sess, saved);
@@ -1922,15 +1920,27 @@ fn update_in(
     found
 }
 
+/// `sess` as it is saved now, also under another name; None when deleted.
+fn saved_in(sessions: &Path, sess: &Session) -> Option<Session> {
+    crate::spawn::find_session_in(sessions, &sess.name)
+        .filter(|s| s.id == sess.id)
+        .or_else(|| crate::spawn::find_session_in(sessions, &sess.id))
+}
+
+fn deleted_error(sess: &Session) -> String {
+    format!("'{}' was deleted", sess.display_title())
+}
+
 /// Save what starting its agent decided about `sess`: the agent, its
 /// conversation and that it runs. Its name, title and folder stay as saved,
 /// since it may have been renamed meanwhile, and a session deleted meanwhile
-/// is not written back.
-pub fn save_agent(sess: &mut Session) {
-    save_agent_in(&paths::sessions_dir(), &crate::lead::locks_dir(), sess);
+/// is not written back: false, and the caller stops the agent it started.
+#[must_use]
+pub fn save_agent(sess: &mut Session) -> bool {
+    save_agent_in(&paths::sessions_dir(), &crate::lead::locks_dir(), sess)
 }
 
-fn save_agent_in(sessions: &Path, locks: &Path, sess: &mut Session) {
+fn save_agent_in(sessions: &Path, locks: &Path, sess: &mut Session) -> bool {
     let started = sess.clone_for_read();
     update_in(sessions, locks, sess, |s| {
         s.backend = started.backend;
@@ -1941,7 +1951,7 @@ fn save_agent_in(sessions: &Path, locks: &Path, sess: &mut Session) {
         s.segments = started.segments;
         s.state = started.state;
         s.stopped = started.stopped;
-    });
+    })
 }
 
 /// Replace `sess` with `saved`, except its `state`, which comes from tmux.
@@ -2063,11 +2073,10 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
 /// same name, and save it. A session renamed or switched since `sess` was
-/// read is started as it is saved.
+/// read is started as it is saved; one deleted since is not started.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
-    if let Some(saved) = crate::spawn::find_session(&sess.id) {
-        take_saved(sess, saved);
-    }
+    let saved = saved_in(&paths::sessions_dir(), sess).ok_or_else(|| deleted_error(sess))?;
+    take_saved(sess, saved);
     if !Path::new(&sess.worktree_path).is_dir() {
         return Err(format!(
             "{} can't resume: its directory {} is gone",
@@ -2102,14 +2111,20 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
     // dead pane) is not running: replace it.
     crate::commands::clear_stale(&sess.name);
     if tmux_sessions().contains_key(&sess.name) {
-        // Already resumed by someone else: keep its agent and its marker.
-        save_agent(sess);
+        // Already resumed by someone else: keep its agent and its marker. What
+        // was read above may be older than a switch that started it.
+        update(sess, |s| s.stopped = None);
         return Ok(());
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Initializing;
     spawn(sess).map_err(|e| format!("Resume failed: {e}"))?;
-    save_agent(sess);
+    if !save_agent(sess) {
+        // Deleted while it started: no list would show it.
+        kill_tmux(&sess.name);
+        let _ = std::fs::remove_file(ready_marker(&sess.name));
+        return Err(deleted_error(sess));
+    }
     Ok(())
 }
 
@@ -2228,7 +2243,7 @@ mod tests {
         mine.backend = Backend::Codex;
         mine.model = Some("gpt-6".into());
         mine.state = SessionState::Initializing;
-        save_agent_in(&sessions, &locks, &mut mine);
+        assert!(save_agent_in(&sessions, &locks, &mut mine));
         let saved = crate::spawn::find_session_in(&sessions, "a2").unwrap();
         for s in [&mine, &saved] {
             assert_eq!(s.name, "a2");
@@ -2241,8 +2256,19 @@ mod tests {
         }
 
         std::fs::remove_dir_all(sessions.join("a2")).unwrap();
-        save_agent_in(&sessions, &locks, &mut mine);
+        assert!(!save_agent_in(&sessions, &locks, &mut mine));
         assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_deleted_session_is_not_resumed() {
+        // Its folder exists: only the missing state.json stops it.
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let mut s = Session::new("gone-1".into(), "p".into(), folder, Backend::Claude);
+        s.title = Some("Gone".into());
+        assert_eq!(resume(&mut s), Err("'Gone' was deleted".into()));
+        assert!(!paths::sessions_dir().join("gone-1").exists());
     }
 
     #[test]

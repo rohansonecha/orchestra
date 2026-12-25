@@ -199,4 +199,15 @@ key win-a Enter
 becomes "rename: the title is saved" saved_is zeta .title "zeta two"
 check "rename: the switch is kept" "$(saved zeta '"\(.backend) \(.model) \(.external_id)"')" "codex gpt-6 thread-1"
 
+echo "--- Enter on a session deleted a moment ago ---"
+session eta ffffffff-1111-2222-3333-444444444444 6
+becomes "enter: win-a lists eta" lists win-a eta
+selects win-a eta || true
+check "enter: eta is selected" "$(has "to DELETE 'eta'" "$(screen win-a)")" yes
+disarm win-a
+rm -rf "$SESSIONS/eta"; key win-a Enter
+becomes "enter: win-a drops eta" drops win-a eta
+check "enter: no agent was started" "$(tmux has-session -t =eta 2>/dev/null && echo yes || echo no)" no
+check "enter: no ready marker is left" "$(gone "$SESSIONS/eta.ready" && echo yes || echo no)" yes
+
 echo "two_windows: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

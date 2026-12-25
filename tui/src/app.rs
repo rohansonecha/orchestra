@@ -333,7 +333,10 @@ fn switch_and_restart(sess: &mut Session, target: &switch::Target) -> SwitchResu
     sess.branch = now.branch;
     match switch::restart(sess) {
         Ok(()) => SwitchResult::Switched(summary),
-        Err(e) => SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}")),
+        Err(switch::RestartError::Deleted) => SwitchResult::Deleted,
+        Err(switch::RestartError::NotStarted(e)) => {
+            SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}"))
+        }
     }
 }
 
