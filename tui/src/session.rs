@@ -1241,6 +1241,9 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
             format!("{} is already running", sess.name),
         ));
     }
+    // The agent's wrapper touches its ready marker in here once, maybe before
+    // the caller saves the session: on a new install nothing else made it yet.
+    std::fs::create_dir_all(paths::sessions_dir())?;
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
