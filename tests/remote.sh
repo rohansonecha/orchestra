@@ -1018,6 +1018,14 @@ test_promote() {
     ok "and removes its worktree" until_true 30 test ! -e "$WT"
     check "its branch stays" "$(git -C "$REPO" show "worktree-$S:d.txt" 2>&1)" d
     check "the parent's box runs on" "$(box sb_1 | sed 's/sleeping/running/')" running
+    echo "--- a message to the chat of that Done sub-task ---"
+    timeout 90 "$BIN" send "$S" "back again" > "$HOME/sent" 2>&1 || cat "$HOME/sent"
+    ok "its agent goes on" answers "you said: back again" 40
+    check "in its own worktree, on its branch" "$(field worktree_path) $(git -C "$WT" symbolic-ref --short HEAD 2>&1)" "$WT worktree-$S"
+    ok "in a new box" test "$(last_box)" != "$n"
+    send "run: pwd; cat d.txt loose.txt; ls $there; tail -1 $there/part.md"
+    ok "which has its work and its brief" answers "exit 0: $WT\\nd\\nloose\\npart.md\\n$last" 30
+    check "the parent's folder is as before" "$(git -C "$pwt" rev-parse HEAD) $(short "$pwt")" "$was"
 }
 
 test_promote_pi() {
