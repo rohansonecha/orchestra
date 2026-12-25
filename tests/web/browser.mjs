@@ -501,7 +501,22 @@ try {
     await go('#/new?project=web');
     await page.locator('.top-row.active', { hasText: 'New task' }).waitFor({ state: 'attached' });
     await newBox().fill('half a thought');
+    // The page follows the tap again after another choice on it.
+    const project = page.locator('.new-chips .pn-chip[title="Project"]');
+    await project.tap();
+    await page.getByRole('menuitemradio', { name: /^default/ }).tap();
+    await show(project.filter({ hasText: 'default' }));
     await closes('#/new?project=web', () => button('New task in web').tap());
+    await show(project.filter({ hasText: 'web' }));
+    await boxIs(newBox(), 'half a thought');
+    const to = name => page.getByRole('radio', { name, exact: true });
+    const lead = '#/new?project=web&to=lead';
+    await go(lead);
+    await show(to('Orchestrator').and(page.locator('[aria-checked="true"]')));
+    await to('New task').tap();
+    await show(to('New task').and(page.locator('[aria-checked="true"]')));
+    await closes(lead, () => page.locator(`.side a[href="${lead}"]`).tap());
+    await show(to('Orchestrator').and(page.locator('[aria-checked="true"]')));
     await boxIs(newBox(), 'half a thought');
     await newBox().fill('');
     await go('#/board/web');

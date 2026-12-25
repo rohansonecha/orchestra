@@ -277,8 +277,13 @@ function App() {
   }, [drawer]);
 
   const openSearch = () => { setDrawer(false); setSearch(true); };
-  // Also a link to the page that is open already, which changes no route.
-  const onDrawerClick = e => { if (e.target.closest('a[href]')) setDrawer(false); };
+  // A link to the page that is open changes no address: visit it again here.
+  const onDrawerClick = e => {
+    const a = e.target.closest('a[href]');
+    if (!a) return;
+    if (a.getAttribute('href') === location.hash) navigate(location.hash);
+    setDrawer(false);
+  };
   const side = html`<${Sidebar} phone=${phone} onClose=${toggle} onSearch=${openSearch} />`;
   const before = (phone || !visible) && html`<${MenuButton} phone=${phone} onClick=${toggle} />`;
   return html`<div class=${cx('app', phone && 'phone', !phone && !visible && 'no-side', drawer && 'drawer-open')} ref=${root}>
