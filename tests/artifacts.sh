@@ -169,6 +169,25 @@ tmux kill-session -t =orchestra-watch; sql "delete from watcher_lease"; "$BIN" t
 until_is "an old unknown one is ended" "fake list | grep -c 'sb_old .* terminated'" 1
 same "all others stay" "$(fake list | grep running | cut -d' ' -f1 | xargs)" "sb_young sb_other sb_app sb_self"
 
+echo "--- a copy of ~/.orchestra on this box ---"
+mkdir "$HOME/copy"; cp -a "$O" "$HOME/copy/"; CO="$HOME/copy/.orchestra"
+# Of the original, one the copy has a row of and one it does not know.
+fake "add?id=sb_shared&name=$MACHINE-artifact-$SITE&age=5000" >/dev/null
+fake "add?id=sb_later&name=$MACHINE-artifact-later&age=5000" >/dev/null
+sqlite3 "$CO/orchestra.db" "delete from watcher_lease; update artifacts set status = 'live', task_id = null, session_id = 'one-id', box_id = 'sb_shared' where id = '$SITE'"
+# The original's watcher rests, or it would end sb_later as its own leftover.
+tmux kill-session -t =orchestra-watch
+asked() { grep -c 'GET /sailboxes?' "$S/requests" || true; }; N=$(asked)
+OUT="$(HOME="$HOME/copy" ORCHESTRA_WATCH_NAME=copy-watch CLAUDE_CODE_SESSION_ID=one-id "$BIN" artifact delete "$SITE" 2>&1)" || true
+check "deleting in the copy says the Sailbox was left" "$OUT" "was left running"
+until_is "the copy's watcher asked for the list" "[ \$(asked) -gt $N ] && echo yes" yes
+sleep 2 # what it does with the list
+check "the shared Sailbox runs on" "$(fake list)" "sb_shared $MACHINE-artifact-$SITE running"
+check "so does the one it does not know" "$(fake list)" "sb_later $MACHINE-artifact-later running"
+hasnt "the copy has a prefix of its own" "$(cat "$CO/machine-id")" "$MACHINE"
+tmux kill-session -t =copy-watch; fake "end?id=sb_shared" >/dev/null; fake "end?id=sb_later" >/dev/null
+sql "delete from watcher_lease"; "$BIN" task list >/dev/null
+
 echo "--- a copy of this box ---"
 # The watcher that already runs goes on in the copy, with its old environment.
 echo "SAILBOX_ID=sb_copy" > "$ORCHESTRA_SAIL_IDENTITY"

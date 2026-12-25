@@ -315,33 +315,45 @@ fn own_box_in(files: &[&str], env: &str) -> Result<String, String> {
     Ok(env.to_string())
 }
 
-/// An id for this machine's ~/.orchestra, kept in a file. `own_box`: the
-/// Sailbox this runs on, if known. A copy of this Sailbox (a fork) gets an id
-/// of its own, or the two would end each other's artifacts.
+/// An id for this ~/.orchestra, kept in a file: `<id> <Sailbox or -> <path>`.
+/// `own_box`: the Sailbox this runs on, if known. A copy of the Sailbox or of
+/// the folder gets an id of its own, or the two would end each other's
+/// artifacts. After a move, the old Sailboxes are left to Sail's idle end.
 fn machine_id(state_dir: &Path, own_box: &str) -> Result<String, String> {
     let path = state_dir.join("machine-id");
-    let kept = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut words = kept.split_whitespace();
-    if let Some(id) = words.next() {
-        let made_on = words.next().unwrap_or_default();
-        if own_box.is_empty() || made_on == own_box {
-            return Ok(id.to_string());
-        }
-        if made_on.is_empty() {
-            // Note where it belongs, so that a later copy differs.
-            std::fs::write(&path, format!("{id} {own_box}\n"))
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
+    let here = std::fs::canonicalize(state_dir).map_err(failed)?;
+    let here = here.to_string_lossy();
+    let read = || std::fs::read_to_string(&path).unwrap_or_default();
+    let write = |id: &str| {
+        let new = state_dir.join(format!("machine-id.{}", random_hex(8)));
+        let own = if own_box.is_empty() { "-" } else { own_box };
+        std::fs::write(&new, format!("{id} {own} {here}\n")).map_err(failed)?;
+        std::fs::rename(&new, &path).map_err(failed)
+    };
+    let kept = read();
+    // The path comes last: it may hold spaces.
+    let mut parts = kept.trim_end_matches('\n').splitn(3, ' ');
+    let mut part = || parts.next().filter(|p| !p.is_empty() && *p != "-");
+    if let Some(id) = part() {
+        let (made_on, made_in) = (part(), part());
+        let same_box = own_box.is_empty() || made_on.is_none_or(|b| b == own_box);
+        if same_box && made_in.is_none_or(|p| p == here) {
+            // Note what was not known, so that a later copy differs.
+            if made_in.is_none() || (made_on.is_none() && !own_box.is_empty()) {
+                write(id)?;
+            }
             return Ok(id.to_string());
         }
     }
-    let id = random_hex(8);
-    let failed = |e: std::io::Error| format!("cannot write {}: {e}", path.display());
-    let new = state_dir.join(format!("machine-id.{id}"));
-    std::fs::write(&new, format!("{id} {own_box}\n")).map_err(failed)?;
-    std::fs::rename(&new, &path).map_err(failed)?;
+    write(&random_hex(8))?;
     // Another process may have made one at the same moment: the file decides.
-    let kept = std::fs::read_to_string(&path).map_err(failed)?;
-    Ok(kept.split_whitespace().next().unwrap_or(&id).to_string())
+    let kept = read();
+    kept.split(' ')
+        .next()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("cannot read {}", path.display()))
 }
 
 /// `n` random hex digits. A v4 UUID has 122 random bits; the fixed digits are
@@ -982,8 +994,8 @@ pub fn tick(db: &Db, now: u64) {
         let db = Db::open_default();
         finish_publishing(&db);
         match clean_up(&db, list) {
-            Ok(()) if list => NEXT_LIST.store(now + LIST_SECS, Ordering::SeqCst),
-            Ok(()) => {}
+            Ok(_) if list => NEXT_LIST.store(now + LIST_SECS, Ordering::SeqCst),
+            Ok(_) => {}
             Err(e) => {
                 log(&format!("artifacts: cleaning up failed, trying again: {e}"));
                 NEXT_TRY.store(unix_now() + RETRY_SECS, Ordering::SeqCst);
@@ -1037,7 +1049,8 @@ fn finish_publishing(db: &Db) {
 
 /// End the Sailboxes of ended artifacts; with `list`, also those Sail lists
 /// that no running artifact has.
-fn clean_up(db: &Db, list: bool) -> Result<(), String> {
+/// Returns the artifacts whose Sailbox was left alone.
+fn clean_up(db: &Db, list: bool) -> Result<Vec<String>, String> {
     let rows = db.artifacts().map_err(|e| e.to_string())?;
     let sail = Sail::open()?;
     let ours = Ours {
@@ -1046,9 +1059,12 @@ fn clean_up(db: &Db, list: bool) -> Result<(), String> {
         own_box: own_box()?,
     };
     let mut failed = None;
+    let mut left = Vec::new();
     for a in rows.iter().filter(|a| a.ended() && !a.box_id.is_empty()) {
-        if let Err(e) = end_box(db, &sail, &ours, a) {
-            failed = Some(e.text);
+        match end_box(db, &sail, &ours, a) {
+            Ok(true) => {}
+            Ok(false) => left.push(a.id.clone()),
+            Err(e) => failed = Some(e.text),
         }
     }
     if list {
@@ -1062,27 +1078,31 @@ fn clean_up(db: &Db, list: bool) -> Result<(), String> {
             }
         }
     }
-    failed.map_or(Ok(()), Err)
+    failed.map_or(Ok(left), Err)
 }
 
 /// End the Sailbox recorded for an ended artifact, after looking at what it
-/// is.
-fn end_box(db: &Db, sail: &Sail, ours: &Ours, a: &Artifact) -> sailbox::Result<()> {
+/// is. False when it is not this machine's and was left alone.
+fn end_box(db: &Db, sail: &Sail, ours: &Ours, a: &Artifact) -> sailbox::Result<bool> {
+    let mut gone = true;
     match sail.get(&a.box_id) {
         Ok(b) if b.ended() => {}
         Ok(b) if is_ours(&b, ours) => {
             sail.terminate(&b.id)?;
             log(&format!("artifact {}: Sailbox {} ended", a.id, b.id));
         }
-        Ok(b) => log(&format!(
-            "artifact {}: Sailbox {} ({}) is not this machine's; left alone",
-            a.id, b.id, b.name
-        )),
+        Ok(b) => {
+            gone = false;
+            log(&format!(
+                "artifact {}: Sailbox {} ({}) is not this machine's; left alone",
+                a.id, b.id, b.name
+            ));
+        }
         Err(e) if e.not_found() => {}
         Err(e) => return Err(e),
     }
     let _ = db.artifact_box_gone(&a.id, &a.box_id);
-    Ok(())
+    Ok(gone)
 }
 
 // ---- orchestra artifact ----
@@ -1243,7 +1263,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             delete(&db, &id)?;
             // The watcher would do it some seconds later.
             match clean_up(&db, false) {
-                Ok(()) => println!("Deleted {id}; its Sailbox has ended."),
+                Ok(left) if left.contains(&id) => println!(
+                    "Deleted {id} here. Its Sailbox was made by another copy of orchestra and was left running."
+                ),
+                Ok(_) => println!("Deleted {id}; its Sailbox has ended."),
                 Err(e) => println!("Deleted {id}. orchestra ends its Sailbox shortly ({e})."),
             }
             Ok(())
@@ -1616,6 +1639,32 @@ mod tests {
         let first = id("");
         assert_eq!(id("sb_1"), first);
         assert_ne!(id("sb_2"), first);
+    }
+
+    #[test]
+    fn a_copy_of_the_folder_gets_its_own_id() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b) = (t.path().join("home a"), t.path().join("home b"));
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        let first = machine_id(&a, "sb_1").unwrap();
+        std::fs::copy(a.join("machine-id"), b.join("machine-id")).unwrap();
+        let copy = machine_id(&b, "sb_1").unwrap();
+        assert_ne!(copy, first);
+        for own in ["sb_1", ""] {
+            assert_eq!(machine_id(&b, own).unwrap(), copy);
+            assert_eq!(machine_id(&a, own).unwrap(), first);
+        }
+        // Another way to the same folder is no copy.
+        std::os::unix::fs::symlink(&a, t.path().join("link")).unwrap();
+        assert_eq!(machine_id(&t.path().join("link"), "sb_1").unwrap(), first);
+        // A file from before the path was noted keeps its id.
+        for old in ["0ld1d123 sb_1\n", "0ld1d123 \n"] {
+            std::fs::write(a.join("machine-id"), old).unwrap();
+            assert_eq!(machine_id(&a, "sb_1").unwrap(), "0ld1d123");
+            std::fs::copy(a.join("machine-id"), b.join("machine-id")).unwrap();
+            assert_ne!(machine_id(&b, "sb_1").unwrap(), "0ld1d123");
+        }
     }
 
     #[test]
