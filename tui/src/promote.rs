@@ -4,7 +4,8 @@
 //
 //   check ─▶ stop the agent ─▶ worktree ─▶ database ─▶ plan.md ─▶ resume
 //
-// Until the database is written, a failure puts everything back.
+// Until the database is written, a failure puts everything back. A worker
+// deleted meanwhile stays deleted, and its new sub-task and worktree go too.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU8;
@@ -72,12 +73,38 @@ struct Folder {
 
 impl Folder {
     fn undo(&self) {
-        if self.created {
+        if self.created && self.path.exists() {
             if let Err(e) = worktree::remove_worktree(&self.repo.root, &self.path, &self.branch) {
                 eprintln!("{} is left behind: {e}", self.path.display());
             }
         }
     }
+}
+
+/// What `move_out` did.
+struct Moved {
+    task: TaskRecord,
+    /// Uncommitted files left in the folder it shared.
+    uncommitted: usize,
+    folder: Option<Folder>,
+}
+
+/// Save all of `sess`, over what another process saved meanwhile. False,
+/// with nothing written, when it was deleted.
+fn save_whole(sess: &mut Session) -> bool {
+    let whole = sess.clone_for_read();
+    session::update(sess, |s| *s = whole)
+}
+
+/// Whether `sess` was deleted meanwhile. If so, an agent started during the
+/// delete is stopped: no list would show it.
+fn deleted(sess: &Session) -> bool {
+    if spawn::find_session(&sess.id).is_some() {
+        return false;
+    }
+    session::kill_tmux(&sess.name);
+    let _ = std::fs::remove_file(session::ready_marker(&sess.name));
+    true
 }
 
 /// Turn the worker `key` of `parent` into a sub-task with its own card,
@@ -115,17 +142,25 @@ pub fn promote(
     if state.is_some() {
         session::stop(&mut sess, StopReason::Command, 0);
     }
-    let (task, uncommitted) = match move_out(db, parent, role, &mut sess, &place, title) {
+    let Moved {
+        task,
+        uncommitted,
+        folder,
+    } = match move_out(db, parent, role, &mut sess, &place, title) {
         Ok(moved) => moved,
         Err(e) => {
-            session::save_session(&old);
+            let kept = save_whole(&mut old);
             drop((lock, switching));
-            if state.is_some() {
+            if kept && state.is_some() {
                 if let Err(e) = commands::resume_ready(&mut old) {
                     eprintln!("{e}");
                 }
             }
-            return Err(e);
+            return Err(if deleted(&old) {
+                format!("{name} was deleted")
+            } else {
+                e
+            });
         }
     };
 
@@ -151,9 +186,20 @@ pub fn promote(
     // Another process may have started the agent in the old folder or saved
     // its old copy meanwhile, and `resume` takes the folder that is on disk.
     session::kill_tmux(name);
-    session::save_session(&sess);
+    save_whole(&mut sess);
     // An error is not final: `resume_and_send` tries again and reports it.
+    // A deleted session is not started.
     let _ = session::resume(&mut sess);
+    if deleted(&sess) {
+        if let Err(e) = db.undo_promote_member(&task.id, &parent.id, role) {
+            eprintln!("the sub-task {} is left behind: {e}", task.id);
+        }
+        let _ = std::fs::remove_dir_all(paths::task_dir(&task.id));
+        if let Some(f) = &folder {
+            f.undo();
+        }
+        return Err(format!("{name} was deleted"));
+    }
     // `resume_and_send` takes the same stop lock and would wait for ever.
     drop((lock, switching));
     let was_working = state == Some(PaneState::Working);
@@ -204,9 +250,8 @@ fn check(
     Ok(Checked { role, state, place })
 }
 
-/// Move the stopped `sess` to its folder and to a sub-task of its own.
-/// Returns the sub-task and how many uncommitted files stay in the folder it
-/// shared. An error leaves no new worktree and no new task.
+/// Move the stopped `sess` to its folder and to a sub-task of its own. An
+/// error leaves no new worktree and no new task.
 fn move_out(
     db: &mut Db,
     parent: &TaskRecord,
@@ -214,7 +259,7 @@ fn move_out(
     sess: &mut Session,
     place: &Place,
     title: Option<&str>,
-) -> Result<(TaskRecord, usize), String> {
+) -> Result<Moved, String> {
     let old_dir = PathBuf::from(&sess.worktree_path);
     // Only a worker that gets a new worktree leaves edits behind.
     let uncommitted = if *place == Place::New {
@@ -227,7 +272,11 @@ fn move_out(
     if let (Err(_), Some(f)) = (&task, &folder) {
         f.undo();
     }
-    Ok((task?, uncommitted))
+    Ok(Moved {
+        task: task?,
+        uncommitted,
+        folder,
+    })
 }
 
 /// The role of `sess` in `parent`, or why it is no worker to promote.
@@ -359,7 +408,8 @@ fn settle(
     let task = db
         .promote_member(&sess.id, parent, &phase, Some(&target.label()))
         .map_err(|e| format!("task DB write failed: {e}"))?;
-    session::save_session(sess);
+    // `promote` notices a delete once it has resumed the session.
+    save_whole(sess);
     Ok(task)
 }
 

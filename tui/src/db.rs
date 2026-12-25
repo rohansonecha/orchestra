@@ -1349,6 +1349,24 @@ impl Db {
         self.task(&id).ok_or(rusqlite::Error::QueryReturnedNoRows)
     }
 
+    /// Remove the sub-task `task_id` that `promote_member` made, for a worker
+    /// deleted meanwhile. Its log entry goes back to `parent_id`, which then
+    /// lists it as after any other delete.
+    pub fn undo_promote_member(
+        &mut self,
+        task_id: &str,
+        parent_id: &str,
+        role: Role,
+    ) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE session_log SET task_id = ?1, role = ?2 WHERE task_id = ?3",
+            params![parent_id, role.as_str(), task_id],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
+        tx.commit()
+    }
+
     /// Transition a task to `to_phase` atomically, appending to `phase_transitions`.
     pub fn move_phase(
         &mut self,
@@ -2746,6 +2764,29 @@ mod tests {
             assert!(db.promote_member(id, &parent, "plan", None).is_err());
             assert_eq!(db.load_tasks().len(), 2);
         }
+    }
+
+    #[test]
+    fn undo_promote_member_leaves_a_deleted_worker() {
+        let mut db = Db::open_in_memory().unwrap();
+        let parent = db
+            .create_task("o1", "gpu", IngestKind::Bug, "plan", None)
+            .unwrap();
+        db.add_member(&parent.id, "w1", Role::Implementer).unwrap();
+        let t = db
+            .promote_member("w1", &parent, "implementation", None)
+            .unwrap();
+        db.undo_promote_member(&t.id, &parent.id, Role::Implementer)
+            .unwrap();
+        assert!(db.task(&t.id).is_none());
+        assert!(db.members_of(&t.id).is_empty());
+        assert!(db.transitions_for(&t.id).is_empty());
+        assert!(db.subtasks_of(&parent.id).is_empty());
+        assert!(db.session_log_for(&parent.id).contains(&(
+            "w1".to_string(),
+            Role::Implementer,
+            None
+        )));
     }
 
     #[test]

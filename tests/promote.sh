@@ -252,6 +252,55 @@ check "work: the agent was stopped first" "$(git -C "$SHARED" log -1 --format=%s
 check "work: its edits are counted" "$(has "1 uncommitted file(s) stay" "$OUT")" yes
 check "work: plan.md says to move them" "$(has "First: move your uncommitted edits" "$(cat "$HOME/.orchestra/tasks/$(task_of "$W5")/plan.md")")" yes
 
+echo "--- a worker deleted during its promote stays deleted ---"
+GONE="$(dirname "$BRIEF")/brief-gone.md"
+printf '> status: in_progress; waiting_for: none; round: 1\n\n# gone\n' > "$GONE"
+W6="$(worker "$GONE")"; W7="$(worker "$GONE")"; W8="$(worker "$GONE")"
+for s in "$W6" "$W7" "$W8"; do transcript "$s"; wait_ready "$s"; done
+# What a delete on the board does to a stopped worker, in its order: first the
+# state files, then (with "row") the database row.
+cat > "$HOME/delete-worker" <<EOF
+#!/bin/bash
+rm -rf "$HOME/.orchestra/sessions/\$1" "$HOME/.orchestra/sessions/\$1.ready"
+[ "\${3:-}" != row ] || sqlite3 -cmd '.timeout 5000' "$DB" "delete from task_sessions where session_id = '\$2'"
+EOF
+chmod +x "$HOME/delete-worker"
+stays_deleted() { # stays_deleted <name> <session> <its id>: after its promote
+    refused "$1" "$2 was deleted"
+    check "$1: no session" "$(ls "$HOME/.orchestra/sessions" | grep -c "^$2" || true)" 0
+    check "$1: no agent" "$(tmux has-session -t "=$2" 2>/dev/null && echo runs || echo no)" no
+    check "$1: no worktree, no branch" \
+        "$(git -C "$REPO" worktree list | grep -c "$2" || true)$(git -C "$REPO" branch --list "worktree-$2")" 0
+    check "$1: no documents left" "$(ls "$HOME/.orchestra/tasks" | wc -l)" "$DIRS"
+    check "$1: the parent's log keeps it" \
+        "$(sql "select task_id || ' ' || role from session_log where session_id = '$3'")" "$PARENT implementer"
+}
+TASKS="$(tasks)"; DIRS="$(ls "$HOME/.orchestra/tasks" | wc -l)"
+
+ID6="$(field "$W6" id)"
+printf '#!/bin/bash\n"%s" "%s" "%s" row\n' "$HOME/delete-worker" "$W6" "$ID6" > "$HOOK"; chmod +x "$HOOK"
+promote "$W6"; stays_deleted "deleted before the database write" "$W6" "$ID6"
+
+ID7="$(field "$W7" id)"
+printf '#!/bin/bash\n"%s" "%s" "%s"\n' "$HOME/delete-worker" "$W7" "$ID7" > "$HOOK"
+promote "$W7"; stays_deleted "deleted, its row still there" "$W7" "$ID7"
+
+# After the database write: when the promote ends the agent once more, just
+# before it saves and resumes the worker.
+ID8="$(field "$W8" id)"
+rm -f "$HOME/hook-started"
+printf '#!/bin/bash\ntouch "%s"\n' "$HOME/hook-started" > "$HOOK"
+cat > "$HOME/wrap/tmux" <<EOF
+#!/bin/bash
+if [[ " \$* " = *" kill-session "* ]] && [ -e "$HOME/hook-started" ]; then
+    "$HOME/delete-worker" "$W8" "$ID8" row
+fi
+exec "$(type -P tmux)" "\$@"
+EOF
+PATH="$HOME/wrap:$PATH" promote "$W8"
+stays_deleted "deleted after the database write" "$W8" "$ID8"
+rm "$HOOK"
+
 echo "--- the parent hears of it ---"
 sed -i '1s/.*/> status: done; waiting_for: orchestrator; round: 1/' "$BRIEF"
 REPORT="impl-plan.md is done and waiting for you"
