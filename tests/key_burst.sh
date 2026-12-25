@@ -17,4 +17,8 @@ for agent in claude codex pi; do
 done
 export PATH="$HOME/bin:$PATH"
 cd "$HOME"
+if [ "$(uname)" = Linux ]; then
+    cc -shared -fPIC -o "$HOME/stop_after_wait.so" "$DIR/lib/stop_after_wait.c" -ldl
+    export STOP_LIB="$HOME/stop_after_wait.so"
+fi
 python3 "$DIR/key_burst.py" "$@"

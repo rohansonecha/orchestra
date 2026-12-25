@@ -92,14 +92,21 @@ impl UnixInternalEventSource {
             waker,
         })
     }
+
+    /// orchestra patch: give up on an incomplete sequence, unless its rest is
+    /// already waiting. The order matters: the program may stall between any
+    /// two steps, so the tty is asked after the time is found to be up. An
+    /// answer from before (or before a wait) could miss bytes that came since.
+    fn flush_stale(&mut self) {
+        if self.parser.is_stale() && !tty_readable(&self.tty_fd) {
+            self.parser.flush();
+        }
+    }
 }
 
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
-        // orchestra patch: not while the rest of the sequence is already waiting.
-        if !tty_readable(&self.tty_fd) {
-            self.parser.flush_stale();
-        }
+        self.flush_stale();
         if let Some(event) = self.parser.next() {
             return Ok(Some(event));
         }
@@ -130,7 +137,7 @@ impl EventSource for UnixInternalEventSource {
             };
 
             if self.events.is_empty() && !tty_waiting {
-                self.parser.flush_stale();
+                self.flush_stale();
                 if let Some(event) = self.parser.next() {
                     return Ok(Some(event));
                 }
@@ -277,16 +284,19 @@ impl Parser {
         Some(INCOMPLETE_TIMEOUT.saturating_sub(since))
     }
 
+    /// Whether an incomplete sequence has waited too long for its end.
+    fn is_stale(&self) -> bool {
+        self.incomplete_deadline() == Some(Duration::ZERO)
+    }
+
     /// Give up on an incomplete sequence whose end never came: deliver a
     /// paste as is, drop anything else.
-    fn flush_stale(&mut self) {
-        if self.incomplete_deadline() == Some(Duration::ZERO) {
-            if self.buffer.starts_with(b"\x1B[200~") {
-                let text = String::from_utf8_lossy(&self.buffer[6..]).replace('\r', "\n");
-                self.internal_events.push_back(InternalEvent::Event(Event::Paste(text)));
-            }
-            self.buffer.clear();
+    fn flush(&mut self) {
+        if self.buffer.starts_with(b"\x1B[200~") {
+            let text = String::from_utf8_lossy(&self.buffer[6..]).replace('\r', "\n");
+            self.internal_events.push_back(InternalEvent::Event(Event::Paste(text)));
         }
+        self.buffer.clear();
     }
 
     fn advance(&mut self, buffer: &[u8], more: bool) {
