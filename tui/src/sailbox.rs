@@ -430,19 +430,29 @@ impl Sail {
 
     /// Every saved policy as (id, name).
     pub fn policies(&self) -> Result<Vec<(String, String)>> {
+        let all = self.pages("egress-policies")?;
+        let named = |p: &Value| Some((p["id"].as_str()?.into(), p["name"].as_str()?.into()));
+        Ok(all.iter().filter_map(named).collect())
+    }
+
+    /// The names of our personal secrets; Sail never gives their values.
+    pub fn secrets(&self) -> Result<Vec<String>> {
+        let all = self.pages("user/secrets")?;
+        let name = |s: &Value| Some(s["name"].as_str()?.to_string());
+        Ok(all.iter().filter_map(name).collect())
+    }
+
+    /// Every entry of the list at `path`.
+    fn pages(&self, path: &str) -> Result<Vec<Value>> {
         let mut all = Vec::new();
         for page in 0..50 {
-            let url = format!(
-                "{}/egress-policies?limit=100&offset={}",
-                self.boxes,
-                page * 100
-            );
-            let v = self.retried("GET", &url, &Body::None, None, QUICK)?;
-            for p in v["data"].as_array().into_iter().flatten() {
-                if let (Some(id), Some(name)) = (p["id"].as_str(), p["name"].as_str()) {
-                    all.push((id.to_string(), name.to_string()));
-                }
-            }
+            let url = format!("{}/{path}?limit=100&offset={}", self.boxes, page * 100);
+            let mut v = self.retried("GET", &url, &Body::None, None, QUICK)?;
+            // Never taken for an empty list.
+            let Value::Array(data) = v["data"].take() else {
+                return Err(SailError::new(200, "Sail gave no list"));
+            };
+            all.extend(data);
             if v["has_more"] != true {
                 break;
             }

@@ -283,14 +283,22 @@ struct Times {
     listed: u64,
     cost: u64,
     orphans: u64,
-    /// The end of the box after which our access was last taken back.
-    withdrawn: u64,
+    access: Access,
     /// External id to the last failed end.
     ends: HashMap<String, u64>,
     /// External id of a box that runs without a link to when it is asked.
     ask: HashMap<String, u64>,
     /// As `ends`, for boxes of Done tasks.
     done: HashMap<String, u64>,
+}
+
+/// Tries to take our access at Sail back.
+#[derive(Default)]
+struct Access {
+    next: u64,
+    tries: u32,
+    /// The last line in watch.log about it.
+    said: String,
 }
 
 static TIMES: Mutex<Option<Times>> = Mutex::new(None);
@@ -347,6 +355,52 @@ fn pass(now: u64) {
 }
 
 fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
+    let done = boxes(db, t, now);
+    // Also after an error with the boxes: it must not keep the tokens at Sail.
+    take_back(db, &mut t.access);
+    done
+}
+
+/// The wait in seconds after so many failed tries to take our access back.
+fn retry_after(tries: u32) -> u64 {
+    (5 << tries.saturating_sub(1).min(6)).min(300)
+}
+
+/// Once no box is left, take our tokens and egress policies back from Sail,
+/// and try until Sail no longer lists them.
+fn take_back(db: &Db, a: &mut Access) {
+    if !setup::has_access() || !db.remote_live().is_ok_and(|live| live.is_empty()) {
+        *a = Access::default();
+        return;
+    }
+    if unix_now() < a.next {
+        return;
+    }
+    let taken = Sail::open()
+        .map_err(setup::said)
+        .and_then(|s| setup::withdraw_access(&s, db));
+    match taken {
+        Ok(gone) => {
+            if gone {
+                crate::watch::log("removed this machine's tokens and egress policies from Sail");
+            }
+            *a = Access::default();
+        }
+        Err(why) => {
+            a.tries = a.tries.saturating_add(1);
+            a.next = unix_now() + retry_after(a.tries);
+            setup::note_failure(&why);
+            let left = setup::left_at_sail().join(", ");
+            let line = format!("may still be at Sail: {left}: {why}; trying again");
+            if line != a.said {
+                crate::watch::log(&line);
+                a.said = line;
+            }
+        }
+    }
+}
+
+fn boxes(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
     let live = db.remote_live()?;
     let since = |at: u64| now.saturating_sub(at);
     for row in live.iter().filter(|r| r.end_wanted > 0) {
@@ -388,17 +442,6 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
     if orphans_due {
         t.orphans = now;
         sweep(db, &Sail::open().map_err(setup::said)?)?;
-    }
-    // Right after our last box ended, then only now and then: Sail refuses
-    // while it still ends that box.
-    let last_end = db.remote_all()?.iter().map(|r| r.ended_at).max();
-    let last_end = last_end.unwrap_or_default();
-    if (orphans_due || t.withdrawn != last_end)
-        && db.remote_live()?.is_empty()
-        && setup::has_access()
-    {
-        t.withdrawn = last_end;
-        setup::withdraw_access(&Sail::open().map_err(setup::said)?)?;
     }
     Ok(())
 }
@@ -530,13 +573,16 @@ usage: orchestra remote <command>
 Sessions that run on Sailboxes (orchestra spawn --remote).
 
   list              every box that has not ended: session, box, state, cost,
-                    when its work was saved, and a note
+                    when its work was saved, and a note; when no box is left,
+                    the tokens and egress policies still at Sail
   wake <session>    wake its box; a message does this by itself
   sleep <session>   save its work and put its box to sleep now
   save <session>    bring its work here now
   end <session>     stop its agent, save its work and end its box; the session
                     gets a new box when it goes on
-  sweep             end boxes of this machine that no session uses";
+  sweep             end boxes of this machine that no session uses; when no box
+                    is left, also removes this machine's tokens and egress
+                    policies from Sail";
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -558,6 +604,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         _ => format!("its work is in {}", s.worktree_path),
     };
     if matches!(words.as_slice(), ["wake" | "sleep" | "save" | "end", _]) {
+        crate::watch::ensure();
+    }
+    if words == ["list"] && db.remote_live()?.is_empty() && setup::has_access() {
         crate::watch::ensure();
     }
     match words.as_slice() {
@@ -600,12 +649,29 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             );
         }
         ["sweep"] => {
-            let ended = sweep(&db, &Sail::open().map_err(setup::said)?)?;
+            let sail = Sail::open().map_err(setup::said)?;
+            let ended = sweep(&db, &sail)?;
             for line in &ended {
                 println!("{line}");
             }
             if ended.is_empty() {
                 println!("Every Sailbox of this machine is in use.");
+            }
+            if db.remote_live()?.is_empty() {
+                match setup::withdraw_access(&sail, &db) {
+                    Ok(true) => {
+                        println!("No token or egress policy of this machine is at Sail.");
+                    }
+                    Ok(false) => {}
+                    Err(why) => {
+                        setup::note_failure(&why);
+                        print!(
+                            "{}",
+                            left_text(&setup::left_at_sail(), setup::last_failure())
+                        );
+                        crate::watch::ensure();
+                    }
+                }
             }
         }
         _ => return Err(USAGE.into()),
@@ -613,10 +679,29 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// What is still at Sail although no box is left, and the last failed try to
+/// remove it.
+fn left_text(names: &[String], failed: Option<(u64, String)>) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let mut out = format!(
+        "May still be at Sail: {}. orchestra watch is removing them.",
+        names.join(", ")
+    );
+    if let Some((at, why)) = failed {
+        let at = chrono::DateTime::from_timestamp(at as i64, 0).unwrap_or_default();
+        let at = at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M");
+        out += &format!(" Last try {at}: {why}.");
+    }
+    out + "\n"
+}
+
 fn list_text(db: &Db) -> Result<String, String> {
     let rows = db.remote_live()?;
     if rows.is_empty() {
-        return Ok("No session has a Sailbox.\n".into());
+        let left = left_text(&setup::left_at_sail(), setup::last_failure());
+        return Ok(format!("No session has a Sailbox.\n{left}"));
     }
     let mut out = String::new();
     for r in rows {
@@ -674,6 +759,28 @@ mod tests {
         assert_eq!(files(&db), 7);
         db.remote_set_state("x", super::super::RUNNING, "").unwrap();
         assert_eq!(files(&db), 0);
+    }
+
+    #[test]
+    fn access_is_taken_back_soon_and_then_every_five_minutes() {
+        let waits: Vec<u64> = (1..=8).map(retry_after).collect();
+        assert_eq!(waits, [5, 10, 20, 40, 80, 160, 300, 300]);
+        assert_eq!(retry_after(u32::MAX), 300);
+    }
+
+    #[test]
+    fn the_list_says_what_is_left_at_sail() {
+        let failed = Some((1_700_000_000, "Sail answered 409: in use".to_string()));
+        assert_eq!(left_text(&[], failed.clone()), "");
+        let names = ["TOKEN_A".to_string(), "TOKEN_B".to_string()];
+        let still = "May still be at Sail: TOKEN_A, TOKEN_B. orchestra watch is removing them.";
+        assert_eq!(left_text(&names, None), format!("{still}\n"));
+        let text = left_text(&names, failed);
+        assert!(
+            text.starts_with(&format!("{still} Last try 2023-11-1")),
+            "{text}"
+        );
+        assert!(text.ends_with(": Sail answered 409: in use.\n"), "{text}");
     }
 
     #[test]

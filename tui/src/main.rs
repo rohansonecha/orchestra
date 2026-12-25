@@ -846,8 +846,46 @@ fn watcher_lock<T>(
     None
 }
 
-/// Restart each background service that runs in tmux, with the command its
-/// pane was started with (`respawn-pane -k` without a command reuses it).
+/// The first of the two PATHs that has tmux: that of a service's pane, else
+/// that of the tmux server.
+fn service_path(pane: Option<String>, server: Option<String>) -> Option<String> {
+    let has_tmux = |path: &String| std::env::split_paths(path).any(|d| d.join("tmux").is_file());
+    pane.filter(has_tmux).or(server.filter(has_tmux))
+}
+
+/// The PATH that the process of a pane was started with; None without /proc
+/// (macOS).
+fn pane_path(target: &str) -> Option<String> {
+    let format = "#{pane_dead} #{pane_pid}";
+    let out = crate::tmux::cmd(["display-message", "-p", "-t", target, format])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A dead pane keeps its pid, which another process may have now.
+    let (dead, pid) = text.trim().split_once(' ')?;
+    if dead == "1" {
+        return None;
+    }
+    let pid: u32 = pid.parse().ok()?;
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let path = env
+        .split(|b| *b == 0)
+        .find_map(|e| e.strip_prefix(b"PATH="))?;
+    String::from_utf8(path.to_vec()).ok()
+}
+
+/// The PATH in the tmux server's global environment.
+fn server_path() -> Option<String> {
+    let out = crate::tmux::cmd(["show-environment", "-g", "PATH"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    Some(text.strip_prefix("PATH=")?.trim().to_string())
+}
+
+/// Restart each background service that runs in tmux, with the command and
+/// the PATH its pane was started with (`respawn-pane -k` without a command
+/// reuses it).
 /// Returns the sessions it restarted.
 fn restart_background_services() -> Vec<&'static str> {
     BACKGROUND_SERVICES
@@ -875,9 +913,14 @@ fn restart_background_services() -> Vec<&'static str> {
                 .iter()
                 .filter_map(|(what, lock)| watcher_lock(what, || lead::try_lock(lock), half_second))
                 .collect();
-            let ok = crate::tmux::cmd(["respawn-pane", "-k", "-t", &format!("{target}:")])
-                .status()
-                .is_ok_and(|s| s.success());
+            let pane = format!("{target}:");
+            let mut respawn = crate::tmux::cmd(["respawn-pane", "-k", "-t", &pane]);
+            // tmux gives the new process the PATH of the client that asks,
+            // and ignores `-e PATH=`.
+            if let Some(path) = service_path(pane_path(&pane), server_path()) {
+                respawn.env("PATH", path);
+            }
+            let ok = respawn.status().is_ok_and(|s| s.success());
             if !ok {
                 eprintln!("Could not restart {name}; restart it by hand.");
             }
@@ -912,6 +955,28 @@ mod tests {
             watcher_lock("a test", broken, std::time::Duration::ZERO),
             None
         );
+    }
+
+    #[test]
+    fn a_restart_keeps_the_path_of_the_pane() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = |name: &str, tmux: bool| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if tmux {
+                std::fs::write(dir.join("tmux"), "").unwrap();
+            }
+            dir.to_string_lossy().into_owned()
+        };
+        let none = folder("none", false);
+        let pane = format!("{none}:{}", folder("pane", true));
+        let server = folder("server", true);
+        let some = |s: &String| Some(s.clone());
+        assert_eq!(service_path(some(&pane), some(&server)), some(&pane));
+        assert_eq!(service_path(some(&none), some(&server)), some(&server));
+        assert_eq!(service_path(None, some(&server)), some(&server));
+        assert_eq!(service_path(some(&none), some(&none)), None);
+        assert_eq!(service_path(None, None), None);
     }
 
     #[test]
