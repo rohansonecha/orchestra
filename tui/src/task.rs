@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::app::{pane_state, PaneState};
 use crate::commands;
 use crate::config::Config;
-use crate::db::{Db, Mode, RohanMessage, TaskRecord};
+use crate::db::{Db, Mode, RohanMessage, TaskRecord, WorkerBrief};
 use crate::docs::{self, DocSpec};
 use crate::docwatch::{Wait, WaitState};
 use crate::message::Message;
@@ -697,6 +697,17 @@ pub fn pick_worker(db: &Db, task_id: &str, role: Role) -> Option<Session> {
     Some(agents.swap_remove(i))
 }
 
+/// The worker of `role` that `brief` goes to: the session it was last
+/// handed to, else `pick_worker`.
+pub fn worker_for(db: &Db, task_id: &str, role: Role, brief: &Path) -> Option<Session> {
+    let brief = std::fs::canonicalize(brief).unwrap_or_else(|_| brief.to_path_buf());
+    db.worker_briefs(task_id)
+        .into_iter()
+        .find(|b| b.role == role && Path::new(&b.path) == brief)
+        .and_then(|b| spawn::find_session(&b.session_id))
+        .or_else(|| pick_worker(db, task_id, role))
+}
+
 /// The folder a new worker runs in: the orchestrator's, which must exist
 /// and, unless `no_repo`, be in a git repo.
 fn worker_dir(orch: &Session, no_repo: bool) -> Result<String, String> {
@@ -719,27 +730,33 @@ fn worker_dir(orch: &Session, no_repo: bool) -> Result<String, String> {
     Ok(orch.worktree_path.clone())
 }
 
-/// Give a worker of `role` the brief. Unless `parallel`, the role's newest
-/// running agent is sent it, or its newest stopped agent is resumed and sent
-/// it; otherwise (or when resuming fails) a new session starts in the
-/// orchestrator's worktree, briefed only by `brief`. `no_repo` allows that
-/// directory to be outside a git repo.
-pub fn start_worker(
-    db: &mut Db,
-    task_id: &str,
-    role: Role,
-    brief: &Path,
-    model: Option<&Target>,
-    parallel: bool,
-    no_repo: bool,
-) -> Result<Started, String> {
+/// What `orchestra task worker start` was asked for.
+pub struct WorkerStart<'a> {
+    pub role: Role,
+    /// All that a new worker is briefed by.
+    pub brief: &'a Path,
+    /// The worker's part of its title; None: `worker_title` picks it.
+    pub title: Option<&'a str>,
+    /// The model of a new worker; None: the task's, else the phase's.
+    pub model: Option<&'a Target>,
+    /// Start a new worker even when the role has one.
+    pub parallel: bool,
+    /// Allow a new worker's directory to be outside a git repo.
+    pub no_repo: bool,
+}
+
+/// Give a worker the brief. Unless `parallel`, the agent `worker_for` picks
+/// is sent it, resumed first when stopped; otherwise (or when resuming
+/// fails) a new session starts in the orchestrator's worktree.
+pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Started, String> {
+    let role = w.role;
     if role == Role::Orchestrator {
         return Err(
             "the orchestrator plans the task; start an implementer, tester or reviewer".into(),
         );
     }
-    let missing = || format!("brief {} is missing or empty", brief.display());
-    let brief = std::fs::canonicalize(brief).map_err(|_| missing())?;
+    let missing = || format!("brief {} is missing or empty", w.brief.display());
+    let brief = std::fs::canonicalize(w.brief).map_err(|_| missing())?;
     if std::fs::metadata(&brief)
         .map(|m| !m.is_file() || m.len() == 0)
         .unwrap_or(true)
@@ -750,10 +767,13 @@ pub fn start_worker(
         .orchestrator_of(task_id)
         .and_then(|id| spawn::find_session(&id))
         .ok_or("the task has no orchestrator session")?;
-    if !parallel {
-        if let Some(mut s) = pick_worker(db, task_id, role) {
-            if model.is_some() {
+    if !w.parallel {
+        if let Some(mut s) = worker_for(db, task_id, role, &brief) {
+            if w.model.is_some() {
                 println!("--model ignored: reusing {}", s.name);
+            }
+            if w.title.is_some() {
+                println!("--title ignored: reusing {}", s.name);
             }
             let message = Message::pasted(&worker_message(role, &brief));
             if commands::agent_alive(&s.name) {
@@ -770,50 +790,65 @@ pub fn start_worker(
             }
         }
     }
-    new_worker(db, task_id, role, &brief, model, &orch, no_repo).map(Started::New)
+    new_worker(db, task_id, w, &brief, &orch).map(Started::New)
 }
 
-/// `brief`, a document in the task's directory `dir`, was handed to `role`
-/// again: if its wait was given up as stuck, watch it from `now` like after a
+/// `brief`, a watched document of the task whose directory is `dir`, was
+/// handed to `role` again: if its wait was given up as stuck, watch it from `now` like after a
 /// first notice. The row is not deleted: an old document would be ignored.
 fn watch_again(db: &Db, task_id: &str, dir: &Path, role: Role, brief: &Path, now: u64) {
     let Ok(brief) = std::fs::canonicalize(brief) else {
         return;
     };
-    let Some(spec) = docs::DOCS
-        .iter()
-        .find(|d| std::fs::canonicalize(dir.join(d.file)).is_ok_and(|p| p == brief))
+    let Some(docs::Watched { key, .. }) = docs::watched(dir, &db.worker_briefs(task_id))
+        .into_iter()
+        .find(|d| std::fs::canonicalize(&d.path).is_ok_and(|p| p == brief))
     else {
         return;
     };
-    if let Some(w) = db.doc_wait(task_id, spec.key) {
+    if let Some(w) = db.doc_wait(task_id, &key) {
         if w.role == role && w.state == WaitState::Stuck {
             let told = Wait {
                 state: WaitState::Told,
                 at: now,
                 ..w
             };
-            if let Err(e) = db.set_doc_wait(task_id, spec.key, &told) {
-                eprintln!("{} is not watched again: {e}", spec.file);
+            if let Err(e) = db.set_doc_wait(task_id, &key, &told) {
+                eprintln!("{} is not watched again: {e}", docs::label(&key));
             }
         }
     }
 }
 
-/// Start a new worker session in the orchestrator's worktree.
+/// A new worker's title: the task's, then `title`, else the role for a
+/// task document, else the brief's file name without its extension.
+fn worker_title(task: &str, role: Role, brief: &Path, title: Option<&str>) -> String {
+    let given = title.map(str::trim).filter(|t| !t.is_empty());
+    let is_doc = docs::DOCS
+        .iter()
+        .any(|d| brief.file_name().is_some_and(|n| n == d.file));
+    let part = match (given, brief.file_stem()) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(stem)) if !is_doc => stem.to_string_lossy().into_owned(),
+        _ => role.as_str().to_string(),
+    };
+    format!("{task} · {part}")
+}
+
+/// Start a new worker session in the orchestrator's worktree. `brief` is the
+/// canonical path of `w.brief`.
 fn new_worker(
     db: &mut Db,
     task_id: &str,
-    role: Role,
+    w: &WorkerStart,
     brief: &Path,
-    model: Option<&Target>,
     orch: &Session,
-    no_repo: bool,
 ) -> Result<Session, String> {
-    let dir = worker_dir(orch, no_repo)?;
+    let role = w.role;
+    let dir = worker_dir(orch, w.no_repo)?;
     let phases = db.phases();
     let target = switch::start_target(
-        model,
+        w.model,
         db.task_target(task_id).as_ref(),
         phases.for_worker(role).and_then(|p| p.model.as_ref()),
         &Config::load(),
@@ -825,11 +860,13 @@ fn new_worker(
     // worktree. Its cargo setup comes from the path (cargo_share).
     let mut sess = Session::new(name, prompt, dir, target.backend);
     sess.model = target.model.clone();
-    sess.title = Some(format!("{title} · {}", role.as_str()));
+    sess.title = Some(worker_title(&title, role, brief, w.title));
     db.add_member(task_id, &sess.id, role)
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if let Err(e) = session::spawn(&sess) {
-        let _ = db.remove_member(&sess.id);
+        let _ = db.forget_member(&sess.id);
+        // Written by `session::spawn` before it starts tmux.
+        let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", sess.id)));
         return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
     }
     session::save_session(&sess);
@@ -875,6 +912,20 @@ fn goal_line(prompt: &str, task_id: &str) -> Option<String> {
     })
 }
 
+/// A document's status line in words, or `missing` when there is no file.
+fn doc_state(path: &Path, missing: String) -> String {
+    if !path.exists() {
+        return missing;
+    }
+    match docs::read_status(path) {
+        Some(st) => format!(
+            "{}, waiting for {}, round {}",
+            st.state, st.waiting_for, st.round
+        ),
+        None => "no status line".into(),
+    }
+}
+
 /// `orchestra task status`: phase, documents, sessions, approvals, phases.
 pub fn status_text(db: &Db, task: &TaskRecord) -> String {
     let orch = orchestrator_session(db, &task.id);
@@ -910,7 +961,7 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
         ));
     }
     for (key, role) in db.stuck_docs().remove(&task.id).unwrap_or_default() {
-        let file = docs::spec(&key).map_or(key.clone(), |d| d.file.to_string());
+        let file = docs::label(&key);
         out.push_str(&format!(
             "Stuck: {file} has waited for the {} with no answer after one reminder\n",
             role.as_str()
@@ -920,20 +971,33 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
         "\nDocuments  {}/\n",
         paths::task_dir(&task.id).display()
     ));
-    for d in &docs::DOCS {
-        let p = docs::path(&task.id, d);
-        let state = if !p.exists() {
-            format!("missing (written in {})", phases.label(d.written_in))
-        } else {
-            match docs::read_status(&p) {
-                Some(st) => format!(
-                    "{}, waiting for {}, round {}",
-                    st.state, st.waiting_for, st.round
-                ),
-                None => "no status line".into(),
-            }
-        };
-        out.push_str(&format!("  {:<14}{state}\n", d.file));
+    let mut rows: Vec<(String, String)> = docs::DOCS
+        .iter()
+        .map(|d| {
+            let missing = format!("missing (written in {})", phases.label(d.written_in));
+            let state = doc_state(&docs::path(&task.id, d), missing);
+            (d.file.to_string(), state)
+        })
+        .collect();
+    let briefs = db.worker_briefs(&task.id);
+    let watched = docs::watched(&paths::task_dir(&task.id), &briefs);
+    for d in &watched[docs::DOCS.len()..] {
+        let mut state = doc_state(&d.path, "missing".into());
+        let names: Vec<String> = briefs
+            .iter()
+            .filter(|b| b.path == d.key)
+            .filter_map(|b| spawn::find_session(&b.session_id))
+            .map(|s| s.name)
+            .collect();
+        if !names.is_empty() {
+            state.push_str(&format!(" · {}", names.join(", ")));
+        }
+        rows.push((docs::label(&d.key), state));
+    }
+    let width = rows.iter().map(|(file, _)| file.chars().count() + 2);
+    let width = width.max().unwrap_or(0).max(14);
+    for (file, state) in &rows {
+        out.push_str(&format!("  {file:<width$}{state}\n"));
     }
     // Every session that was ever part of the task, deleted ones included.
     out.push_str("Sessions\n");
@@ -1071,8 +1135,10 @@ Drive the Kanban task this session belongs to (or --task).
                                       none = each phase's model
   doc <plan|impl-plan|test-plan|review>
                                       print the document's path; write its template if missing
-  worker start --role <implementer|tester|reviewer> --brief <file> [--model <target>] [--parallel] [--no-repo]
-    reuse the role's agent (message it, or resume it if stopped); --parallel starts another; --no-repo allows a worker outside a git repo
+  worker start --role <implementer|tester|reviewer> --brief <file> [--title <text>] [--model <target>] [--parallel] [--no-repo]
+    hand the brief to the worker that has it, else to the role's agent (message it, or resume it if stopped);
+    --parallel starts another; --title names a new worker on the board (default: the brief's name);
+    --no-repo allows a worker outside a git repo
   feedback add --kind <ci|test|template|instruction|design|none>
                --said <text> --proposal <text> [--phase <phase>]
                                       record feedback and how to make it the default;
@@ -1122,6 +1188,7 @@ pub enum Cmd {
     WorkerStart {
         role: Role,
         brief: PathBuf,
+        title: Option<String>,
         model: Option<String>,
         parallel: bool,
         no_repo: bool,
@@ -1162,6 +1229,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             "--head" => "--head",
             "--role" => "--role",
             "--brief" => "--brief",
+            "--title" => "--title",
             "--model" => "--model",
             "--kind" => "--kind",
             "--proposal" => "--proposal",
@@ -1257,6 +1325,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             Cmd::WorkerStart {
                 role,
                 brief,
+                title: flags.get("--title").cloned(),
                 model: flags.get("--model").cloned(),
                 parallel,
                 no_repo,
@@ -1516,6 +1585,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         Cmd::WorkerStart {
             role,
             brief,
+            title,
             model,
             parallel,
             no_repo,
@@ -1539,12 +1609,24 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let started = start_worker(
                 &mut db,
                 &task.id,
-                role,
-                &brief,
-                model.as_ref(),
-                parallel,
-                no_repo,
+                &WorkerStart {
+                    role,
+                    brief: &brief,
+                    title: title.as_deref(),
+                    model: model.as_ref(),
+                    parallel,
+                    no_repo,
+                },
             )?;
+            let brief = std::fs::canonicalize(&brief).unwrap_or(brief);
+            let handed = WorkerBrief {
+                path: brief.display().to_string(),
+                role,
+                session_id: started.session().id.clone(),
+            };
+            if let Err(e) = db.set_worker_brief(&task.id, &handed) {
+                eprintln!("{} is not watched: {e}", brief.display());
+            }
             let dir = paths::task_dir(&task.id);
             watch_again(&db, &task.id, &dir, role, &brief, session::unix_now());
             let s = started.session();
@@ -1555,7 +1637,6 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         model: s.model.clone(),
                     }
                     .label();
-                    let brief = std::fs::canonicalize(&brief).unwrap_or(brief);
                     println!(
                         "Started {} {} on {target} with brief {}.",
                         role.as_str(),
@@ -2357,19 +2438,34 @@ mod tests {
     }
 
     #[test]
+    fn worker_titles() {
+        let t = |role, brief: &str, title| worker_title("T", role, Path::new(brief), title);
+        let implementer = Role::Implementer;
+        assert_eq!(t(implementer, "/x/brief-chat.md", Some("Chat")), "T · Chat");
+        for none in [None, Some(" ")] {
+            assert_eq!(t(implementer, "/x/brief-chat.md", none), "T · brief-chat");
+        }
+        assert_eq!(t(implementer, "/x/impl-plan.md", None), "T · implementer");
+        assert_eq!(t(Role::Reviewer, "/x/review.md", None), "T · reviewer");
+    }
+
+    /// `worker start` with only a role and a brief.
+    fn start(role: Role, brief: &Path) -> WorkerStart<'_> {
+        WorkerStart {
+            role,
+            brief,
+            title: None,
+            model: None,
+            parallel: false,
+            no_repo: false,
+        }
+    }
+
+    #[test]
     fn orchestrator_cannot_be_a_worker() {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");
-        assert!(start_worker(
-            &mut db,
-            &id,
-            Role::Orchestrator,
-            Path::new("/x"),
-            None,
-            false,
-            false
-        )
-        .is_err());
+        assert!(start_worker(&mut db, &id, &start(Role::Orchestrator, Path::new("/x"))).is_err());
     }
 
     #[test]
@@ -2399,27 +2495,19 @@ mod tests {
         let mut db = Db::open_in_memory().unwrap();
         let id = task_in(&mut db, "plan");
         let dir = tempfile::tempdir().unwrap();
-        let e = start_worker(
-            &mut db,
-            &id,
-            Role::Implementer,
-            &dir.path().join("none.md"),
-            None,
-            false,
-            false,
-        )
-        .unwrap_err();
+        let none = dir.path().join("none.md");
+        let e = start_worker(&mut db, &id, &start(Role::Implementer, &none)).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
         let empty = dir.path().join("empty.md");
         std::fs::write(&empty, "").unwrap();
-        let e =
-            start_worker(&mut db, &id, Role::Implementer, &empty, None, false, false).unwrap_err();
+        let e = start_worker(&mut db, &id, &start(Role::Implementer, &empty)).unwrap_err();
         assert!(e.contains("missing or empty"), "{e}");
     }
 
     #[test]
     fn a_stuck_brief_handed_over_again_is_watched_again() {
-        let db = Db::open_in_memory().unwrap();
+        let mut db = Db::open_in_memory().unwrap();
+        let t = task_in(&mut db, "plan");
         let dir = tempfile::tempdir().unwrap();
         let brief = dir.path().join("review.md");
         std::fs::write(&brief, "x").unwrap();
@@ -2432,18 +2520,29 @@ mod tests {
             at,
         };
         let again = |role, brief: &Path| {
-            watch_again(&db, "t", dir.path(), role, brief, 900);
-            db.doc_wait("t", "review").unwrap()
+            watch_again(&db, &t, dir.path(), role, brief, 900);
+            db.doc_wait(&t, "review").unwrap()
         };
         let stuck = wait(WaitState::Stuck, 5);
-        db.set_doc_wait("t", "review", &stuck).unwrap();
+        db.set_doc_wait(&t, "review", &stuck).unwrap();
         assert_eq!(again(Role::Tester, &brief), stuck);
         assert_eq!(again(Role::Reviewer, &other), stuck);
         assert_eq!(again(Role::Reviewer, &brief), wait(WaitState::Told, 900));
         // Only a stuck row changes.
         let acked = wait(WaitState::Acked, 5);
-        db.set_doc_wait("t", "review", &acked).unwrap();
+        db.set_doc_wait(&t, "review", &acked).unwrap();
         assert_eq!(again(Role::Reviewer, &brief), acked);
+        // A worker's own brief, once it is recorded.
+        let key = std::fs::canonicalize(&other).unwrap().display().to_string();
+        let handed = WorkerBrief {
+            path: key.clone(),
+            role: Role::Reviewer,
+            session_id: "no-such-session".into(),
+        };
+        db.set_worker_brief(&t, &handed).unwrap();
+        db.set_doc_wait(&t, &key, &stuck).unwrap();
+        watch_again(&db, &t, dir.path(), Role::Reviewer, &other, 900);
+        assert_eq!(db.doc_wait(&t, &key), Some(wait(WaitState::Told, 900)));
     }
 
     #[test]
@@ -2485,6 +2584,39 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("Sessions\n  none"), "{out}");
+    }
+
+    #[test]
+    fn status_text_lists_worker_briefs() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "plan");
+        let task = db.task(&id).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let brief = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .join("brief-chat.md");
+        std::fs::write(
+            &brief,
+            "> status: done; waiting_for: orchestrator; round: 2\n",
+        )
+        .unwrap();
+        let handed = WorkerBrief {
+            path: brief.display().to_string(),
+            role: Role::Implementer,
+            session_id: "no-such-session".into(),
+        };
+        db.set_worker_brief(&id, &handed).unwrap();
+        let out = status_text(&db, &task);
+        let line = out
+            .lines()
+            .find(|l| l.contains("brief-chat.md"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(
+            line.ends_with("  done, waiting for orchestrator, round 2"),
+            "{line}"
+        );
+        std::fs::remove_file(&brief).unwrap();
+        assert!(status_text(&db, &task).contains("brief-chat.md  missing\n"));
     }
 
     #[test]
@@ -2581,6 +2713,8 @@ mod tests {
                     "implementer",
                     "--brief",
                     "x",
+                    "--title",
+                    "Chat",
                     "--parallel",
                     "--no-repo"
                 ]),
@@ -2590,10 +2724,11 @@ mod tests {
             .0,
             Cmd::WorkerStart {
                 role: Role::Implementer,
+                title: Some(t),
                 parallel: true,
                 no_repo: true,
                 ..
-            }
+            } if t == "Chat"
         ));
         // The removed flag, spelled in two parts so no "--" + "replace" stays in this file.
         let removed = ["--", "replace"].concat();

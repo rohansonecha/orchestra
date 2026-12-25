@@ -65,7 +65,7 @@ until_true() { # until_true <seconds> <command...>
 sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
 # run_in <dir> <orchestra arguments...>: sets RC and OUT.
 run_in() { local dir="$1"; shift; RC=0; OUT="$(cd "$dir" && "$BIN" "$@" 2>&1)" || RC=$?; }
-# Each prompt differs: a session is named after it and the current second.
+# Each prompt differs: a session is named after it.
 N=0
 spawn_in() { local dir="$1"; shift; N=$((N+1)); run_in "$dir" spawn --from lead-default --title t "$@" "number$N"; }
 # The session orchestra said it started, its task, and one of its fields.
@@ -220,9 +220,7 @@ check "task model: exit 0" "$RC" 0
 MODEL_ORCH="$(started)"; MODEL_TASK="$(task_of "$MODEL_ORCH")"
 check "task model: the orchestrator uses it" "$(field "$MODEL_ORCH" model)" opus
 # worker_model <arguments...>: the model of the implementer it starts.
-# The workers share a title and are named after the current second: one a second.
 worker_model() {
-    sleep 1.1
     run_in "$HOME" task worker start --task "$MODEL_TASK" --role implementer --brief "$HOME/brief.md" "$@"
     local name; name="$(sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT")"
     if [ -n "$name" ]; then field "$name" model; else echo "not started: $OUT"; fi
@@ -251,6 +249,84 @@ check "unknown model: exit 2" "$RC" 2
 check "unknown model: says so" "$(has "unknown model gpt:x" "$OUT")" yes
 check "unknown model: no task" "$(sql "select count(*) from tasks")" "$TASKS"
 "$BIN" phase set implementation model none > /dev/null
+
+echo "--- workers in parallel ---"
+DOCS="$HOME/.orchestra/tasks/$MODEL_TASK"
+CHAT="$DOCS/brief-chat.md"; STATE="$DOCS/brief-state.md"
+mkdir -p "$DOCS"
+for f in "$CHAT" "$STATE"; do
+    printf '> status: in_progress; waiting_for: none; round: 1\n\nDo it.\n' > "$f"
+done
+start_worker() { run_in "$HOME" task worker start --task "$MODEL_TASK" --role implementer "$@"; }
+started_worker() { sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT"; }
+# The fake adds to the transcript of its session, which must exist.
+transcript() {
+    local dir; dir="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$(field "$1" worktree_path)")"
+    mkdir -p "$dir"; touch "$dir/$(field "$1" id).jsonl"
+}
+transcript "$MODEL_ORCH"
+title_of() { if [ -n "$1" ]; then field "$1" title; else echo "not started: $OUT"; fi; }
+start_worker --parallel --brief "$CHAT"
+CHAT_WORKER="$(started_worker)"
+check "parallel: named after its brief" "$(title_of "$CHAT_WORKER")" "t · brief-chat"
+transcript "$CHAT_WORKER"
+start_worker --parallel --brief "$STATE" --title State
+check "parallel: named by --title" "$(title_of "$(started_worker)")" "t · State"
+LINE="$("$BIN" task status --task "$MODEL_TASK" | grep -F brief-chat.md || true)"
+check "task status: the brief's state" "$(has "in_progress, waiting for none, round 1" "$LINE")" yes
+check "task status: the brief's worker" "$(has "$CHAT_WORKER" "$LINE")" yes
+start_worker --brief "$CHAT"
+check "a brief goes back to its worker" "$(has "Sent the brief to implementer $CHAT_WORKER" "$OUT")" yes
+sed -i '1s/.*/> status: done; waiting_for: orchestrator; round: 1/' "$CHAT"
+until_true 60 grep -qsF "brief-chat.md is done and waiting for you" "$HOME/fake-entered" || true
+check "a brief that is done: the orchestrator is told" \
+    "$(has "brief-chat.md is done and waiting for you" "$(cat "$HOME/fake-entered")")" yes
+sed -i '1s/.*/> status: ready; waiting_for: implementer; round: 2/' "$CHAT"
+touch -d '2 minutes ago' "$CHAT"
+WATCH_LOG="$HOME/.orchestra/logs/watch.log"
+NOTICE="brief-chat.md Notice to $CHAT_WORKER (implementer)"
+until_true 60 grep -qsF "$NOTICE" "$WATCH_LOG" || true
+check "a brief that is ready: its own worker is told" "$(has "$NOTICE" "$(cat "$WATCH_LOG")")" yes
+# A stuck brief that is deleted: nothing waits any more.
+GONE="$DOCS/brief-gone.md"
+sql "insert into worker_briefs (task_id, path, role, session_id) values ('$MODEL_TASK', '$GONE', 'implementer', 'gone');
+     insert into doc_waits (task_id, doc, line, role, state, at) values ('$MODEL_TASK', '$GONE', 'x', 'implementer', 'stuck', 1);"
+gone_waits() { sql "select count(*) from doc_waits where doc = '$GONE'"; }
+gone_cleared() { [ "$(gone_waits)" = 0 ]; }
+until_true 15 gone_cleared || true
+check "a deleted brief is no longer stuck" "$(gone_waits)" 0
+# Past Implementation, only the worker whose own brief is done is stopped.
+STATE_WORKER="$(sql "select session_id from worker_briefs where path = '$STATE'")"
+STATE_WORKER="$(basename "$(dirname "$(grep -lF "$STATE_WORKER" "$HOME"/.orchestra/sessions/*/state.json)")")"
+printf '> status: done; waiting_for: none; round: 1\n' > "$DOCS/impl-plan.md"
+sed -i '1s/.*/> status: in_progress; waiting_for: none; round: 2/' "$CHAT"
+sed -i '1s/.*/> status: done; waiting_for: none; round: 1/' "$STATE"
+runs() { tmux has-session -t "=$1" 2>/dev/null && echo yes || echo no; }
+check "before the move: both workers run" "$(runs "$CHAT_WORKER") $(runs "$STATE_WORKER")" "yes yes"
+run_in "$HOME" task move testing --task "$MODEL_TASK"
+check "the card moves to testing" "$(sql "select phase from tasks where id = '$MODEL_TASK'")" testing
+check "a worker with an unfinished brief keeps running" "$(runs "$CHAT_WORKER")" yes
+check "a worker with a finished brief is stopped" "$(runs "$STATE_WORKER")" no
+# A tmux that cannot start a session.
+mkdir -p "$HOME/shim"
+cat > "$HOME/shim/tmux" <<EOF
+#!/bin/bash
+for a in "\$@"; do [ "\$a" != new-session ] || exit 1; done
+exec "$(type -P tmux)" "\$@"
+EOF
+chmod +x "$HOME/shim/tmux"
+rows() { sql "select (select count(*) from session_log), (select count(*) from task_sessions)"; }
+ROWS="$(rows)"
+prompts() { ls "$HOME/.orchestra/prompts" | wc -l; }
+PROMPTS="$(prompts)"
+RC=0; OUT="$(PATH="$HOME/shim:$PATH" "$BIN" task worker start --task "$MODEL_TASK" \
+    --role implementer --parallel --brief "$STATE" 2>&1)" || RC=$?
+check "failed start: non-zero exit" "$([ "$RC" -ne 0 ] && echo yes || echo no)" yes
+check "failed start: says so" "$(has "spawn failed" "$OUT")" yes
+check "failed start: no rows left" "$(rows)" "$ROWS"
+check "failed start: no prompt file left" "$(prompts)" "$PROMPTS"
+STATUS="$("$BIN" task status --task "$MODEL_TASK")"
+check "failed start: not in task status" "$(grep -qF deleted <<<"$STATUS" && echo "$STATUS" || echo no)" no
 [ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
 
 echo "repo_and_prompt: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

@@ -45,6 +45,8 @@ jobs:
         run: for t in ../tests/pwa_*.mjs; do node "$t"; done
       - name: gh and git credentials
         run: bash ../tests/gh_credential.sh
+      - name: install.sh and the GitHub token
+        run: bash ../tests/install_token.sh
 
   sessions:
     runs-on: ubuntu-latest
