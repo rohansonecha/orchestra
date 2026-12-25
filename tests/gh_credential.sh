@@ -14,6 +14,7 @@ unset GH_TOKEN GITHUB_TOKEN GH_PATH GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
 export GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
+fill() { printf 'protocol=https\nhost=github.com\n\n' | timeout 10 git credential fill; }
 
 mkdir -p "$T/bin" "$T/real" "$HOME/.orchestra"
 cat > "$T/real/gh" <<'EOF'
@@ -24,6 +25,7 @@ case "$*" in
     echo "username=x-access-token"
     echo "password=$GH_TOKEN"
     ;;
+  "auth token") echo "stored-token" ;;
   env)
     echo "GH_PATH=$GH_PATH"
     echo "OTHER=${OTHER_KEY:-}"
@@ -40,8 +42,7 @@ export PATH="$T/bin:$T/real:/usr/bin:/bin"
 
 # --- 1 ---
 bash "$SETUP" "$T/bin" >/dev/null
-out="$(printf 'protocol=https\nhost=github.com\n\n' | git credential fill)" \
-  || fail "git credential fill failed"
+out="$(fill)" || fail "git credential fill failed"
 grep -qxF 'password=fake-token' <<<"$out" || fail "git did not get the token"
 echo "ok: credential fill"
 
@@ -67,10 +68,11 @@ echo "ok: token is only in the env file"
 # --- 5 ---
 rm "$HOME/.gitconfig"
 git config --global credential.helper store
-bash "$SETUP" "$T/bin" >/dev/null
+out="$(bash "$SETUP" "$T/bin")"
 if git config --global --get-all "$KEY" >/dev/null; then
   fail "a helper was added next to the user's own"
 fi
+if grep -qF 'and git push' <<<"$out"; then fail "says that git push works: $out"; fi
 echo "ok: other helper kept"
 
 # --- 6 ---
@@ -86,3 +88,35 @@ out="$(PATH="$T/tools" bash "$SETUP" "$T/empty")" || fail "setup/gh.sh failed wi
 grep -qF 'gh not found' <<<"$out" || fail "no message about the missing gh: $out"
 [ ! -e "$T/empty/gh" ] || fail "a wrapper was created without gh"
 echo "ok: no gh"
+
+# --- 8 ---
+rm "$HOME/.gitconfig"
+bash "$SETUP" "$T/bin" >/dev/null
+cat > "$HOME/.orchestra/env" <<'EOF'
+export GH_TOKEN=fake-token
+X=(a b)
+EOF
+out="$(fill)" || fail "no credential with a bash-only line in the env file"
+grep -qxF 'password=fake-token' <<<"$out" || fail "git did not get the token"
+echo "ok: env file is read with bash"
+
+# --- 9 ---
+echo 'export GH_TOKEN="$(gh auth token)"' > "$HOME/.orchestra/env"
+out="$(fill)" || fail "no credential when the env file calls gh"
+grep -qxF 'password=stored-token' <<<"$out" || fail "git did not get gh's stored token"
+echo "ok: env file may call gh"
+
+# --- 10 ---
+git config --global --replace-all "$KEY" '!mine'
+git config --global --add "$KEY" "!$T/real/gh auth git-credential"
+bash "$SETUP" "$T/bin" >/dev/null
+git config --global --get-all "$KEY" > "$T/helpers"
+printf '%s\n' '!mine' "!$T/real/gh auth git-credential" | cmp -s - "$T/helpers" \
+  || fail "the user's own helper was changed: $(cat "$T/helpers")"
+echo "ok: own helper before gh's is kept"
+
+# --- 11 ---
+out="$(PATH="$T/real:$T/bin:/usr/bin:/bin" bash "$SETUP" "$T/bin" 2>&1 >/dev/null)"
+[ "$out" = "$T/bin must come before $T/real on PATH, or agents run gh without GH_TOKEN" ] \
+  || fail "no warning about PATH: $out"
+echo "ok: bin dir late on PATH"

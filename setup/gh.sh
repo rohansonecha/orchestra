@@ -33,11 +33,11 @@ SUDO=""
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 cat > "$tmp" <<EOF
-#!/bin/sh
+#!/usr/bin/env bash
 # Written by orchestra's setup/gh.sh. Agents have no GH_TOKEN: read it from
-# ~/.orchestra/env, for gh only.
-if [ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}" ] && [ -f "\$HOME/.orchestra/env" ]; then
-  GH_TOKEN="\$(. "\$HOME/.orchestra/env" >/dev/null 2>&1; printf %s "\${GH_TOKEN:-\${GITHUB_TOKEN:-}}")"
+# ~/.orchestra/env, for gh only. ORCHESTRA_GH_WRAPPER: that file may call gh.
+if [ -z "\${GH_TOKEN:-}\${GITHUB_TOKEN:-}\${ORCHESTRA_GH_WRAPPER:-}" ] && [ -f "\$HOME/.orchestra/env" ]; then
+  GH_TOKEN="\$(export ORCHESTRA_GH_WRAPPER=1; . "\$HOME/.orchestra/env" >/dev/null 2>&1; printf %s "\${GH_TOKEN:-\${GITHUB_TOKEN:-}}")"
   if [ -n "\$GH_TOKEN" ]; then export GH_TOKEN; else unset GH_TOKEN; fi
 fi
 # gh writes this path into git config (gh auth setup-git).
@@ -51,14 +51,19 @@ $SUDO mv -f "$WRAPPER.new" "$WRAPPER"
 
 # Same entries as `gh auth setup-git`, which needs a login first. The empty
 # helper drops the ones configured before it.
+push=" and git push"
 for host in github.com gist.github.com; do
-  current="$(git config --global --get-urlmatch credential.helper "https://$host" || true)"
-  case "$current" in
-    "" | *"gh auth git-credential"*)
-      git config --global --replace-all "credential.https://$host.helper" ""
-      git config --global --add "credential.https://$host.helper" "!$WRAPPER auth git-credential"
-      ;;
-    *) echo "git already has a credential helper for $host: left as it is" ;;
-  esac
+  key="credential.https://$host.helper"
+  configured="$(git config --global --get-all "$key" || git config --global --get-all credential.helper || true)"
+  if grep -qvE '^$|gh auth git-credential' <<<"$configured"; then
+    echo "git already has a credential helper for $host: left as it is"
+    push=""
+  else
+    git config --global --replace-all "$key" ""
+    git config --global --add "$key" "!$WRAPPER auth git-credential"
+  fi
 done
-echo "gh and git push read GH_TOKEN from ~/.orchestra/env ($WRAPPER)"
+if [ "$(type -P gh)" != "$WRAPPER" ]; then
+  echo "$BIN_DIR must come before $(dirname "$REAL_GH") on PATH, or agents run gh without GH_TOKEN" >&2
+fi
+echo "gh$push read GH_TOKEN from ~/.orchestra/env ($WRAPPER)"
