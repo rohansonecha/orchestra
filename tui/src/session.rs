@@ -561,6 +561,15 @@ fn write_prompt(path: &Path, prompt: &str) -> std::io::Result<()> {
         .write_all(prompt.as_bytes())
 }
 
+/// Remove the prompt file of a start that failed, and its folder.
+fn discard_prompt(file: &Path) {
+    let _ = std::fs::remove_file(file);
+    // Only a folder made for the prompt is empty: a saved session's has state.json.
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
 /// Delete the first prompt of the session with this id once its agent has
 /// recorded a conversation: from then on the wrapper only resumes. True when
 /// no prompt file is left.
@@ -1498,7 +1507,12 @@ bind-key -n C-c detach-client
         .join(name)
         .join(prompt_file_name(&sess.id));
     match prompt {
-        Some(text) => write_prompt(&prompt_file, text)?,
+        Some(text) => {
+            if let Err(e) = write_prompt(&prompt_file, text) {
+                discard_prompt(&prompt_file);
+                return Err(e);
+            }
+        }
         // Left by a start that was stopped before the file was deleted.
         None => {
             let _ = std::fs::remove_file(&prompt_file);
@@ -1512,11 +1526,7 @@ bind-key -n C-c detach-client
         .stderr(Stdio::null())
         .status();
     if let Err(e) = new_tmux_session(name, &sess.worktree_path, &cmd_str) {
-        let _ = std::fs::remove_file(&prompt_file);
-        // Only a folder made for the prompt is empty: a saved session's has state.json.
-        if let Some(dir) = prompt_file.parent() {
-            let _ = std::fs::remove_dir(dir);
-        }
+        discard_prompt(&prompt_file);
         return Err(e);
     }
 
@@ -2668,6 +2678,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new prompt");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_discarded_prompt_leaves_only_a_saved_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let new = tmp.path().join("new").join("prompt-A");
+        let saved = tmp.path().join("saved").join("prompt-B");
+        write_prompt(&new, "p").unwrap();
+        write_prompt(&saved, "p").unwrap();
+        let state = saved.with_file_name("state.json");
+        std::fs::write(&state, "{}").unwrap();
+        discard_prompt(&new);
+        discard_prompt(&saved);
+        assert!(!new.parent().unwrap().exists());
+        assert!(!saved.exists());
+        assert!(state.exists());
     }
 
     #[test]
