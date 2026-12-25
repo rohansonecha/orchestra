@@ -188,6 +188,12 @@ check "a failing hook: no worktree, no branch" \
     "$(git -C "$REPO" worktree list | grep -c "$W3" || true)$(git -C "$REPO" branch --list "worktree-$W3")" 0
 rm "$HOOK"
 
+LOCK="$HOME/.orchestra/locks/switch-$(field "$W3" id).lock"
+exec 9> "$LOCK"; flock 9
+promote "$W3"; refused "during a switch" "is switching its agent"
+exec 9>&-
+check "during a switch: still runs" "$(runs_in "$W3")" "$SHARED"
+
 echo "--- a slow promote of a worker that works and gets a message ---"
 # Making the worktree takes 3 s. As long as the agent runs, it goes on working.
 cat > "$HOOK" <<EOF

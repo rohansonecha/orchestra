@@ -94,6 +94,9 @@ pub fn promote(
         spawn::find_session(key).ok_or_else(|| format!("no orchestra session named {key}"))?;
     check(db, parent, &seen, worktree)?;
     let name = &seen.name;
+    // `settle` uses `switch::switch`; a switch elsewhere would be undone.
+    let switching = switch::try_lock(&seen.id)?
+        .ok_or_else(|| format!("{name} is switching its agent; try again in a moment"))?;
     // Held until the agent runs in its new folder: a message sent meanwhile
     // waits, so it cannot start the agent in the old one.
     let lock = commands::try_stop_lock(name)
@@ -116,7 +119,7 @@ pub fn promote(
         Ok(moved) => moved,
         Err(e) => {
             session::save_session(&old);
-            drop(lock);
+            drop((lock, switching));
             if state.is_some() {
                 if let Err(e) = commands::resume_ready(&mut old) {
                     eprintln!("{e}");
@@ -151,8 +154,8 @@ pub fn promote(
     session::save_session(&sess);
     // An error is not final: `resume_and_send` tries again and reports it.
     let _ = session::resume(&mut sess);
-    // `resume_and_send` takes the same lock and would wait for ever.
-    drop(lock);
+    // `resume_and_send` takes the same stop lock and would wait for ever.
+    drop((lock, switching));
     let was_working = state == Some(PaneState::Working);
     let told = commands::resume_and_send(
         &mut sess,
