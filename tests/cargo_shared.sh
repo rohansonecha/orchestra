@@ -1,8 +1,8 @@
 #!/bin/bash
 # tests/cargo_shared.sh — the worktrees of a repo share compiled dependencies
 # and never run each other's code. Two worktrees whose crates differ in one
-# word build with the environment the real binary gives their sessions (a fake
-# claude, a private tmux socket, a temp HOME). Needs no network.
+# word build with the PATH the real binary gives their sessions (a fake claude,
+# a private tmux socket, a temp HOME). Needs no network.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="$(realpath "${BIN:-$TESTS/../tui/target/debug/orchestra}")"
@@ -14,6 +14,8 @@ export CARGO_TERM_COLOR=never # the checks read what cargo prints
 # This shell may itself be an agent's, in a worktree.
 unset CARGO_BUILD_BUILD_DIR RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_TARGET_DIR
 unset CARGO_PROFILE_DEV_CODEGEN_UNITS CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS
+unset CARGO_PROFILE_RELEASE_CODEGEN_UNITS CARGO_PROFILE_RELEASE_BUILD_OVERRIDE_CODEGEN_UNITS
+unset ORCHESTRA_CARGO_WORKSPACE ORCHESTRA_RUSTC_WRAPPER
 unset CLAUDE_CODE_SESSION_ID
 
 PASS=0; FAIL=0
@@ -124,9 +126,9 @@ EOF2
 start a aaaaaaaa-1111-2222-3333-444444444444
 start b bbbbbbbb-1111-2222-3333-444444444444
 
-run_at() { # run_at <dir> <worktree> <command...>: with that session's cargo settings
-    local dir="$1" vars; mapfile -t vars < <(grep -E '^(CARGO|RUSTC)_' "$HOME/$2.env"); shift 2
-    (cd "$dir" && env "${vars[@]}" "$@")
+run_at() { # run_at <dir> <worktree> <command...>: with the PATH of that worktree's session
+    local dir="$1" path; path="$(sed -n 's/^PATH=//p' "$HOME/$2.env")"; shift 2
+    (cd "$dir" && env PATH="$path" "$@")
 }
 run() { run_at "$WT/$1" "$@"; }
 # The tests an output says it ran, and how each ended.
@@ -147,12 +149,55 @@ check "--release: b runs its own test" "$(ran "$HOME/b3")" "t_b ok"
 check "the shared folder is used" "$([ -d "$REPO/.orchestra/cargo-shared" ] && echo yes || echo no)" yes
 check "no build folder in a worktree" "$(ls -d "$WT"/*/target/debug/build 2>/dev/null || true)" ""
 
+echo "--- a's session builds something else ---"
+make_old "$WT/b"
+run_at "$WT/b" a cargo test > "$HOME/cd.out" 2>&1 || true
+check "in b: runs b's test" "$(ran "$HOME/cd.out")" "t_b ok"
+run a cargo test --manifest-path "$WT/b/Cargo.toml" > "$HOME/manifest.out" 2>&1 || true
+check "b by --manifest-path: runs b's test" "$(ran "$HOME/manifest.out")" "t_b ok"
+copy() { # copy <from> <to>: a worktree's files, without its outputs
+    mkdir "$2"
+    tar -C "$1" --exclude=./target --exclude=./.git --exclude=./two -cf - . | tar -C "$2" -xf -
+}
+copy "$WT/a" "$WT/a/two"
+rename "$WT/a/two" a two
+make_old "$WT/a/two"
+run_at "$WT/a/two" a cargo test > "$HOME/two.out" 2>&1 || true
+check "a second workspace in a: runs its own test" "$(ran "$HOME/two.out")" "t_two ok"
+
+echo "--- other ways to run cargo ---"
+printf '#!/bin/sh\necho "$1" >> "%s/wrapper.log"\nexec "$@"\n' "$HOME" > "$HOME/bin/log-rustc"
+chmod +x "$HOME/bin/log-rustc"
+touch "$WT/b/src/main.rs" "$WT/b/mem/src/lib.rs"
+run b env RUSTC_WRAPPER="$HOME/bin/log-rustc" cargo test > "$HOME/wrapper.out" 2>&1 || true
+check "the user's RUSTC_WRAPPER: b runs its own test" "$(ran "$HOME/wrapper.out")" "t_b ok"
+check "the user's RUSTC_WRAPPER: is used" "$([ -s "$HOME/wrapper.log" ] && echo yes || echo no)" yes
+make_old "$WT/b"
+REAL=""
+while read -r c; do
+    case "$c" in */.orchestra/bin/cargo) ;; *) REAL="$c"; break ;; esac
+done < <(type -ap cargo)
+for w in a b; do
+    RC=0; run "$w" "$REAL" test > "$HOME/$w.real" 2>&1 || RC=$?
+    check "the real cargo in $w: refused" \
+        "$([ "$RC" -ne 0 ] && grep -qF "$REPO/.orchestra/bin/cargo" "$HOME/$w.real" && echo yes || echo no)" yes
+done
+if command -v rustup > /dev/null; then
+    run b cargo "+$(rustup show active-toolchain | cut -d' ' -f1)" test > "$HOME/toolchain.out" 2>&1 || true
+    check "cargo +toolchain: b runs its own test" "$(ran "$HOME/toolchain.out")" "t_b ok"
+fi
+
+echo "--- clippy ---"
+
 BAD='pub fn bad() -> i32 { return 5; }'
 for f in mem/src/lib.rs src/main.rs build.rs; do echo "$BAD" >> "$WT/b/$f"; done
 make_old "$WT/b"
-clippy() { RC=0; run "$1" cargo clippy --workspace --all-targets --keep-going -- -D warnings -A dead_code > "$HOME/$1.clippy" 2>&1 || RC=$?; }
-b_names() { # b_names <file>: clippy failed in b, on this file
-    check "clippy: b fails on its $1" "$([ "$RC" -ne 0 ] && grep -qE -- "--> $1:" "$HOME/b.clippy" && echo yes || echo no)" yes
+clippy() { # clippy <worktree> [option...]
+    local w="$1"; shift; RC=0
+    run "$w" cargo clippy "$@" --workspace --all-targets --keep-going -- -D warnings -A dead_code > "$HOME/$w.clippy" 2>&1 || RC=$?
+}
+b_names() { # b_names <file> [name]: clippy failed in b, on this file
+    check "${2:-clippy}: b fails on its $1" "$([ "$RC" -ne 0 ] && grep -qE -- "--> $1:" "$HOME/b.clippy" && echo yes || echo no)" yes
 }
 clippy a
 check "clippy: a passes" "$RC" 0
@@ -164,21 +209,25 @@ sed -i "/^pub fn bad/d" "$WT/b/mem/src/lib.rs" "$WT/b/build.rs"
 make_old "$WT/b"
 clippy b
 b_names src/main.rs
+clippy a --release
+check "clippy --release: a passes" "$RC" 0
+clippy b --release
+b_names src/main.rs "clippy --release"
 
+echo "--- outside the workspace ---"
 RC=0; run b cargo build --features x > "$HOME/b.x" 2>&1 || RC=$?
 check "a path dependency outside the workspace: refused" \
-    "$([ "$RC" -ne 0 ] && grep -q 'cannot be built in the build folder' "$HOME/b.x" && echo yes || echo no)" yes
+    "$([ "$RC" -ne 0 ] && grep -q 'cannot be built like this in the build folder' "$HOME/b.x" && echo yes || echo no)" yes
 RC=0; run b env CARGO_BUILD_BUILD_DIR="$WT/b/target" cargo build --features x > "$HOME/b.own" 2>&1 || RC=$?
 check "in the worktree's own folder: built" "$RC" 0
 
 # A copy of the repo elsewhere, built by b's session.
-mkdir "$HOME/copy"
-tar -C "$WT/b" --exclude=./target --exclude=./.git -cf - . | tar -C "$HOME/copy" -xf -
+copy "$WT/b" "$HOME/copy"
 rename "$HOME/copy" b out
 run_at "$HOME/copy" b cargo test > "$HOME/copy.out" 2>&1 || true
 check "a copy outside the worktrees runs its own test" "$(ran "$HOME/copy.out")" "t_out ok"
 
 if [ "$FAIL" -gt 0 ]; then
-    for f in "$HOME"/[ab][123] "$HOME"/*.clippy "$HOME"/b.x "$HOME"/b.own "$HOME"/copy.out; do echo "--- ${f##*/}"; tail -15 "$f"; done
+    for f in "$HOME"/[ab][123] "$HOME"/*.clippy "$HOME"/b.x "$HOME"/b.own "$HOME"/*.real "$HOME"/*.out; do echo "--- ${f##*/}"; tail -15 "$f"; done
 fi
 echo "cargo_shared: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

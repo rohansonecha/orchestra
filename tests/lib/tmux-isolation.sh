@@ -11,7 +11,8 @@ ORCH_REAL_HOME="${ORCH_REAL_HOME:-$HOME}"
 export ORCH_REAL_HOME
 export CARGO_HOME="${CARGO_HOME:-$ORCH_REAL_HOME/.cargo}"
 export RUSTUP_HOME="${RUSTUP_HOME:-$ORCH_REAL_HOME/.rustup}"
-export PATH="$CARGO_HOME/bin:$PATH"
+# Only when it is missing: an agent's PATH has orchestra's cargo before it.
+command -v cargo > /dev/null || export PATH="$CARGO_HOME/bin:$PATH"
 unset TMUX TMUX_PANE
 export ORCHESTRA_TEST=1
 export ORCHESTRA_TMUX_SOCKET="orchestra-test-$$"

@@ -15,6 +15,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::paths;
+use crate::session::{Backend, Session};
 
 /// Filesystem locations a rename touches. Injected so tests can point at a temp dir.
 pub struct Paths {
@@ -36,7 +37,7 @@ pub fn paths_for_session(name: &str) -> Paths {
     let state = paths::sessions_dir().join(name).join("state.json");
     let sess = std::fs::read_to_string(state)
         .ok()
-        .and_then(|s| serde_json::from_str::<crate::session::Session>(&s).ok());
+        .and_then(|s| serde_json::from_str::<Session>(&s).ok());
     if let Some((repo, wt, _)) = sess.as_ref().and_then(|s| s.owned_worktree()) {
         p.repo = repo.to_string_lossy().to_string();
         p.worktrees = wt
@@ -104,10 +105,19 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
             logs,
         };
     }
-    if tmux_alive(&new) {
+    // A stopped session has no tmux session, only its state dir.
+    if tmux_alive(&new) || Path::new(&p.sessions).join(&new).exists() {
         return Outcome {
             new_name: String::new(),
             logs: vec![format!("a session named '{new}' already exists")],
+        };
+    }
+    let new_wt = format!("{}/{new}", p.worktrees);
+    if !p.repo.is_empty() && Path::new(&new_wt).exists() {
+        // `git worktree move` would put the worktree inside this folder.
+        return Outcome {
+            new_name: String::new(),
+            logs: vec![format!("the folder {new_wt} already exists")],
         };
     }
 
@@ -128,11 +138,18 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
 
     // 2. git worktree dir + branch.
     let old_wt = format!("{}/{old}", p.worktrees);
-    let new_wt = format!("{}/{new}", p.worktrees);
     let mut moved_wt = false;
+    let mut codex_thread = None;
     if p.repo.is_empty() {
         logs.push("worktree: not owned by orchestra (left in place)".to_string());
     } else if Path::new(&old_wt).exists() {
+        // Codex threads are found by folder: record this one before the folder moves.
+        codex_thread = std::fs::read_to_string(Path::new(&p.sessions).join(old).join("state.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Session>(&s).ok())
+            .filter(|s| s.backend == Backend::Codex && s.external_id.is_none())
+            .and_then(|s| crate::switch::discover_codex_thread(&s.worktree_path, s.created_at))
+            .map(|(id, _)| id);
         let moved = Command::new("git")
             .args(["worktree", "move", &old_wt, &new_wt])
             .current_dir(&p.repo)
@@ -174,6 +191,9 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
                     obj.insert("name".to_string(), serde_json::json!(new));
                     if moved_wt {
                         obj.insert("worktree_path".to_string(), serde_json::json!(new_wt));
+                        if let Some(id) = &codex_thread {
+                            obj.insert("external_id".to_string(), serde_json::json!(id));
+                        }
                         if obj.get("branch").is_some_and(|b| !b.is_null()) {
                             obj.insert(
                                 "branch".to_string(),
@@ -271,6 +291,43 @@ mod tests {
         assert_eq!(v["prompt"], "hi", "other fields preserved");
         assert!(Path::new(&p.sessions).join("new-name.ready").exists());
         assert!(!Path::new(&p.sessions).join("old-name.ready").exists());
+    }
+
+    #[test]
+    fn a_stopped_sessions_name_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let state = |name: &str| Path::new(&p.sessions).join(name).join("state.json");
+        let text = |name: &str| format!(r#"{{"name":"{name}","prompt":"for {name}"}}"#);
+        for name in ["one", "two"] {
+            std::fs::create_dir_all(state(name).parent().unwrap()).unwrap();
+            std::fs::write(state(name), text(name)).unwrap();
+        }
+        let out = rename_session("one", "Two", &p);
+        assert!(out.new_name.is_empty());
+        assert_eq!(out.logs, ["a session named 'two' already exists"]);
+        for name in ["one", "two"] {
+            assert_eq!(std::fs::read_to_string(state(name)).unwrap(), text(name));
+        }
+    }
+
+    #[test]
+    fn an_existing_worktree_folder_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = paths(tmp.path());
+        let folder = |name: &str| Path::new(&p.worktrees).join(name);
+        std::fs::create_dir_all(folder("one")).unwrap();
+        std::fs::create_dir_all(folder("two")).unwrap();
+        let old_dir = Path::new(&p.sessions).join("one");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let out = rename_session("one", "two", &p);
+        assert!(out.new_name.is_empty());
+        assert_eq!(
+            out.logs,
+            [format!("the folder {}/two already exists", p.worktrees)]
+        );
+        assert!(old_dir.exists());
+        assert!(folder("one").exists() && !folder("two").join("one").exists());
     }
 
     #[test]

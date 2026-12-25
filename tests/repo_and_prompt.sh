@@ -65,7 +65,7 @@ until_true() { # until_true <seconds> <command...>
 sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
 # run_in <dir> <orchestra arguments...>: sets RC and OUT.
 run_in() { local dir="$1"; shift; RC=0; OUT="$(cd "$dir" && "$BIN" "$@" 2>&1)" || RC=$?; }
-# Each prompt differs: a session is named after it.
+# Each prompt differs, so a session can be told apart by it.
 N=0
 spawn_in() { local dir="$1"; shift; N=$((N+1)); run_in "$dir" spawn --from lead-default --title t "$@" "number$N"; }
 # The session orchestra said it started, its task, and one of its fields.
@@ -101,6 +101,7 @@ spawn_in "$REPO" --project web
 check "started inside the repo: exit 0" "$RC" 0
 check "started inside the repo: has a branch" "$(has "branch worktree-" "$OUT")" yes
 ASKER="$(started)"; TASK="$(task_of "$ASKER")"
+check "the session is named after --title, not the prompt" "${ASKER%-*}" t
 case "$(field "$ASKER" worktree_path)" in "$REPO/.orchestra/worktrees/"*) in=yes ;; *) in=no ;; esac
 check "started inside the repo: runs in a worktree" "$in" yes
 
@@ -229,17 +230,16 @@ check "task model: a worker uses it" "$(worker_model)" opus
 sleep 1.1
 run_in "$HOME" task worker start --task "$MODEL_TASK" --role tester --brief "$HOME/brief.md"
 WORKER="$(sed -n 's/^Started tester \([^ ]*\) .*/\1/p' <<<"$OUT")"
-worker_env_has() { # worker_env_has <NAME=value>: a child of the worker's pane has it
+worker_path() { # the first folder on the PATH of a child of the worker's pane
     local pane pid
-    pane="$(tmux display-message -p -t "=$WORKER:" '#{pane_pid}')" || return 1
+    pane="$(tmux display-message -p -t "=$WORKER:" '#{pane_pid}')" || return 0
     for pid in $(pgrep -P "$pane"); do
-        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qxF -- "$1" && return 0
+        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^PATH=\([^:]*\):.*/\1/p'
     done
-    return 1
 }
-KEY="RUSTC_WORKSPACE_WRAPPER=$(field "$WORKER" worktree_path)/../../rustc-wrapper"
-until_true 20 worker_env_has "$KEY" || true
-check "a worker has its worktree's cargo setup" "$(worker_env_has "$KEY" && echo yes || echo "no: $OUT")" yes
+has_launcher() { worker_path | grep -qxF -- "$REPO/.orchestra/bin"; }
+until_true 20 has_launcher || true
+check "a worker's PATH starts with orchestra's cargo" "$(has_launcher && echo yes || echo "no: $(worker_path) $OUT")" yes
 check "worker --model wins" "$(worker_model --parallel --model claude:sonnet)" sonnet
 "$BIN" task model none --task "$MODEL_TASK" > /dev/null
 check "no task model: the phase's" "$(worker_model --parallel)" haiku

@@ -43,53 +43,6 @@ all-features = true
 name = "crossterm"
 path = "src/lib.rs"
 
-[[example]]
-name = "event-read"
-required-features = [
-    "bracketed-paste",
-    "events",
-]
-
-[[example]]
-name = "event-match-modifiers"
-required-features = [
-    "bracketed-paste",
-    "events",
-]
-
-[[example]]
-name = "event-poll-read"
-required-features = [
-    "bracketed-paste",
-    "events",
-]
-
-[[example]]
-name = "event-stream-async-std"
-required-features = [
-    "event-stream",
-    "events",
-]
-
-[[example]]
-name = "event-stream-tokio"
-required-features = [
-    "event-stream",
-    "events",
-]
-
-[[example]]
-name = "event-read-char-line"
-required-features = ["events"]
-
-[[example]]
-name = "stderr"
-required-features = ["events"]
-
-[[example]]
-name = "key-display"
-required-features = ["events"]
-
 [dependencies.bitflags]
 version = "2.3"
 
@@ -105,28 +58,6 @@ version = "0.12"
 version = "1.0"
 features = ["derive"]
 optional = true
-
-[dev-dependencies.async-std]
-version = "1.12"
-
-[dev-dependencies.futures]
-version = "0.3"
-
-[dev-dependencies.futures-timer]
-version = "3.0"
-
-[dev-dependencies.serde_json]
-version = "1.0"
-
-[dev-dependencies.serial_test]
-version = "2.0.0"
-
-[dev-dependencies.temp-env]
-version = "0.3.6"
-
-[dev-dependencies.tokio]
-version = "1.25"
-features = ["full"]
 
 [features]
 bracketed-paste = []

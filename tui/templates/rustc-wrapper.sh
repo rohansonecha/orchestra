@@ -1,19 +1,26 @@
 #!/bin/sh
 # Written by orchestra. Two uses:
-# - RUSTC_WORKSPACE_WRAPPER, by a path that names the worktree: cargo then
-#   gives the worktree's own crates their own outputs.
-# - build.rustc-wrapper, the guard: in the shared build folder, a crate from a
-#   worktree must carry that worktree's key. Without it, another worktree
-#   could be given its output, and its tests would run the wrong code.
+# - RUSTC_WORKSPACE_WRAPPER, by a path that names the workspace: cargo then
+#   gives the workspace's own crates their own outputs.
+# - the guard (rustc-wrapper in the cargo config): in the build folder that
+#   worktrees share, a worktree's crate must carry the key of its workspace,
+#   which <repo>/.orchestra/bin/cargo sets. No crate is ever built there
+#   without one, so none can be taken for another worktree's.
 case "$0" in */worktrees/*) exec "$@" ;; esac
-case "${CARGO_MANIFEST_DIR:-}" in
+case "${CARGO_MANIFEST_DIR:-}/" in
 */.orchestra/worktrees/*)
-    case " $* " in
-    *"/../../rustc-wrapper "*) ;;
-    *" codegen-units=${CARGO_PROFILE_DEV_CODEGEN_UNITS:-none} "*) ;;
-    *"/.orchestra/cargo-shared/"* | *"/.orchestra/cargo-build/"*)
-        echo "orchestra: $CARGO_MANIFEST_DIR cannot be built in the build folder that worktrees share: it would have no output of its own (README, Worktrees). Build in this worktree's own folder: CARGO_BUILD_BUILD_DIR=\"\$PWD/target\" cargo ..." >&2
+    keyed=""
+    case "$CARGO_MANIFEST_DIR/" in
+    "${ORCHESTRA_CARGO_WORKSPACE:-/none}"/*)
+        case " $* " in
+        *"/../rustc-wrapper "* | *" codegen-units=${CARGO_PROFILE_DEV_CODEGEN_UNITS:-none} "*) keyed=1 ;;
+        esac ;;
+    esac
+    case "$keyed $* " in
+    " "*"/.orchestra/cargo-shared/"* | " "*"/.orchestra/cargo-build/"*)
+        echo "orchestra: $CARGO_MANIFEST_DIR cannot be built like this in the build folder that worktrees share (README, Worktrees). Run cargo as ${0%/rustc-wrapper}/bin/cargo; for a path dependency outside the workspace, set CARGO_BUILD_BUILD_DIR=\"\$PWD/target\"." >&2
         exit 1 ;;
     esac ;;
 esac
+[ -z "${ORCHESTRA_RUSTC_WRAPPER:-}" ] || exec "$ORCHESTRA_RUSTC_WRAPPER" "$@"
 exec "$@"

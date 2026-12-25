@@ -168,6 +168,7 @@ Pick one (number keys work, and typing filters the list). The row shows **Switch
 - `/loop 10m check CI and fix failures` resends a prompt whenever the session is idle; `/loop stop` ends it.
 - Ctrl+P pins a session, yours or one from outside orchestra, to a Pinned group at the top of the list; Ctrl+P again unpins it. An outside session stays pinned after you adopt it.
 - Ctrl+R renames a session. Ctrl+X twice deletes it along with its worktree and branch; you are told first if it has uncommitted work. On an Orchestrate card, Ctrl+R renames the project.
+- `orchestra rename <old> <new>` also renames the session's worktree and branch. The conversation continues at the next start.
 - Sessions you haven't used for 30 minutes are stopped to free memory and CPU. They stay in the list as **Stopped**, and Enter resumes them where they left off.
 
 ## How cross-harness interoperability works
@@ -254,8 +255,8 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - `.orchestra/` is added to the repo's `.git/info/exclude`, so worktrees never show up in `git status`.
 - Gitignored files listed in a `.worktreeinclude` file at the repo root (for example `.env`) are copied into each new worktree. The format is the same as Claude Code's.
 - Agent sessions in orchestra worktrees, a task's workers included, share compiled dependencies in `<repo>/.orchestra/cargo-shared`, so each is compiled once. The crates of the workspace itself get their own outputs per worktree, so a worktree never runs another's code.
-- A build in a worktree that would mix them is refused: a path dependency outside the workspace, `cargo clippy --release`, or a shell or session without orchestra's cargo setup (your own shell, a session started before the update). Build in the worktree's own folder instead: `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
-- Do not make a second copy of the repo inside a worktree and build it there: the two copies would share outputs.
+- `<repo>/.orchestra/bin/cargo`, first on the PATH of those sessions, keeps them apart. In a worktree, cargo run without it (your own shell, a session started before the update) is refused: use `<repo>/.orchestra/bin/cargo` there. A path dependency outside the workspace is refused too: build with `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
+- `CARGO_TARGET_TMPDIR` is one folder for all worktrees: integration tests that write fixed file names there can clash.
 - Done cleanup deletes the shared folder when it passes 4 GiB and no cargo is running.
 - Deleting a session removes its worktree and branch, and the confirmation tells you first if it has uncommitted files or commits not on the base branch. Deleting an adopted session only stops it; its directory and its Claude Code or Codex transcript are left alone.
 

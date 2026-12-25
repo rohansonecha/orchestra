@@ -307,6 +307,25 @@ fn cargo_running() -> bool {
     }
 }
 
+/// Delete the build dirs the worktrees of `root` share: the current one when
+/// it is larger than `cap`, the one older versions used whatever its size.
+/// Nothing while cargo runs. Returns what was deleted, with its size.
+fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf, u64)> {
+    if cargo_running {
+        return Vec::new();
+    }
+    [(cargo_share::DIR, Some(cap)), (cargo_share::OLD_DIR, None)]
+        .into_iter()
+        .map(|(rel, cap)| (root.join(rel), cap))
+        .filter(|(dir, _)| dir.exists())
+        .map(|(dir, cap)| (worktree::dir_size(&dir), dir, cap))
+        .filter(|(size, dir, cap)| {
+            cap.is_none_or(|cap| *size > cap) && std::fs::remove_dir_all(dir).is_ok()
+        })
+        .map(|(size, dir, _)| (dir, size))
+        .collect()
+}
+
 /// Clean up a Done task: stop every agent (orchestrator included), fetch the
 /// base, and remove every owned worktree. Cargo target dirs are deleted, then
 /// uncommitted work is committed to the worktree's branch (a detached HEAD is
@@ -442,25 +461,12 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         }
     }
     for root in &roots {
-        for (rel, cap) in [
-            (cargo_share::DIR, Some(SHARED_BUILD_CAP)),
-            (cargo_share::OLD_DIR, None),
-        ] {
-            let dir = root.join(rel);
-            if !dir.exists() {
-                continue;
-            }
-            let size = worktree::dir_size(&dir);
-            if cap.is_none_or(|cap| size > cap)
-                && !cargo_running()
-                && std::fs::remove_dir_all(&dir).is_ok()
-            {
-                log(&format!(
-                    "removed shared build dir {} ({:.1} GiB)",
-                    dir.display(),
-                    size as f64 / (1u64 << 30) as f64
-                ));
-            }
+        for (dir, size) in remove_build_dirs(root, SHARED_BUILD_CAP, cargo_running()) {
+            log(&format!(
+                "removed shared build dir {} ({:.1} GiB)",
+                dir.display(),
+                size as f64 / (1u64 << 30) as f64
+            ));
         }
     }
     let kept = r.kept.join("\n");
@@ -486,6 +492,35 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
 mod tests {
     use super::*;
     use crate::classify::IngestKind;
+
+    #[test]
+    fn build_dirs_are_removed_by_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let shared = root.join(cargo_share::DIR);
+        let old = root.join(cargo_share::OLD_DIR);
+        assert_eq!(remove_build_dirs(root, 0, false), []);
+        for dir in [&shared, &old] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("out"), [0; 100]).unwrap();
+        }
+        let size = worktree::dir_size(&shared);
+        assert!(size >= 100, "{size}");
+
+        assert_eq!(remove_build_dirs(root, 0, true), []);
+        assert!(shared.exists() && old.exists(), "cargo runs");
+        assert_eq!(
+            remove_build_dirs(root, size, false),
+            [(old.clone(), size)],
+            "the shared one is at the cap"
+        );
+        assert!(shared.exists() && !old.exists());
+        assert_eq!(
+            remove_build_dirs(root, size - 1, false),
+            [(shared.clone(), size)]
+        );
+        assert!(!shared.exists());
+    }
 
     #[test]
     fn worker_finished_rule() {

@@ -6,22 +6,28 @@
 // below it; a copy of the repo elsewhere, built from the same session, keeps
 // its own `target`.
 //
-// Not shared: the workspace's own crates. Cargo names their outputs by their
-// path inside the workspace, the same in every worktree, so one worktree
-// would run another's code. Each session therefore exports its worktree's key,
-// which changes those names. It takes two:
-//   - RUSTC_WORKSPACE_WRAPPER, by a path that names the worktree: used by
-//     test, build and --release. Clippy puts its own wrapper in its place;
-//   - the dev profile's codegen-units, a number from the worktree's path: used
-//     by clippy too. The config file sets one value for all dependencies, so
-//     those stay shared.
+// Not shared: a workspace's own crates. Cargo names their outputs by their
+// path inside the workspace, the same in every worktree, so one worktree would
+// run another's code. `<repo>/.orchestra/bin/cargo`, first on the PATH of
+// sessions in a worktree, runs the real cargo with a key that changes those
+// names. The key comes from the workspace that is built, not from the session:
+// a session may build another worktree, and a worktree may hold two
+// workspaces. It takes two variables:
+//   - RUSTC_WORKSPACE_WRAPPER, by a path that names the workspace. Clippy puts
+//     its own wrapper in its place;
+//   - the dev profile's codegen-units (for clippy also the release one's), a
+//     number from the workspace's path. The config file sets one value for all
+//     dependencies, so those stay shared.
 //
-// The guard (`build.rustc-wrapper`) fails the build of a worktree's crate that
-// has neither key: a loud failure instead of a test run on the wrong code.
+// The guard (`build.rustc-wrapper`) refuses to compile a worktree's crate
+// without a key in the shared folder. So no output there lacks one, and a
+// cargo that was not started through the launcher fails instead of running the
+// wrong code.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::session::sq;
 use crate::worktree;
@@ -31,20 +37,8 @@ pub const DIR: &str = ".orchestra/cargo-shared";
 /// The one before it: its outputs have no worktree key.
 pub const OLD_DIR: &str = ".orchestra/cargo-build";
 
-const WRAPPER: &str = include_str!("../templates/rustc-wrapper.sh");
-
-/// The worktree's number for codegen-units: FNV-1a of its path, kept in a
-/// range no one sets by hand.
-fn key(worktree: &Path) -> u64 {
-    let hash = worktree
-        .as_os_str()
-        .as_encoded_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
-        });
-    1_000_000_000 + hash % 1_000_000_000
-}
+const GUARD: &str = include_str!("../templates/rustc-wrapper.sh");
+const LAUNCHER: &str = include_str!("../templates/cargo-launcher.sh");
 
 fn config(repo: &Path) -> String {
     // A JSON string is a valid TOML string.
@@ -67,91 +61,113 @@ codegen-units = 256
     )
 }
 
-/// Write the files the shared build needs. The wrapper comes first: the
-/// config names it.
+/// Write the files the shared build needs. The guard comes first: the launcher
+/// and the config name it.
 pub fn write_setup(repo: &Path) -> io::Result<()> {
     let dir = repo.join(".orchestra");
-    write_file(&dir.join("rustc-wrapper"), WRAPPER, 0o755)?;
+    write_file(&dir.join("rustc-wrapper"), GUARD, 0o755)?;
+    write_file(&dir.join("bin/cargo"), LAUNCHER, 0o755)?;
     write_file(&dir.join(".cargo/config.toml"), &config(repo), 0o644)
 }
 
 /// Replace `path` in one step, since a build may be reading it; leave it
 /// alone when it is already right.
 fn write_file(path: &Path, content: &str, mode: u32) -> io::Result<()> {
+    // Two threads may write the same file at once.
+    static CALLS: AtomicU64 = AtomicU64::new(0);
     if std::fs::read_to_string(path).is_ok_and(|c| c == content) {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, content)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    std::fs::rename(&tmp, path)
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp-{}-{call}", std::process::id()));
+    let written = std::fs::write(&tmp, content)
+        .and_then(|()| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode)))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
-/// Shell line with the key of the orchestra worktree `dir` is in; None
-/// outside one. The wrapper's path keeps its `/../..`: cargo hashes the text,
-/// so it differs per worktree while the file is one.
+/// Shell line that puts the launcher first on PATH, for a session in the
+/// orchestra worktree `dir` is in; None outside one.
 pub fn env_line(dir: &Path) -> Option<String> {
-    let (_, wt) = worktree::enclosing(dir)?;
-    let wrapper = sq(&format!("{}/../../rustc-wrapper", wt.display()));
-    let key = key(&wt);
+    let (repo, _) = worktree::enclosing(dir)?;
+    let bin = sq(&repo.join(".orchestra/bin").to_string_lossy());
     Some(format!(
-        "unset CARGO_BUILD_BUILD_DIR; export RUSTC_WORKSPACE_WRAPPER={wrapper} \
-         CARGO_PROFILE_DEV_CODEGEN_UNITS={key} \
-         CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS={key}"
+        "unset CARGO_BUILD_BUILD_DIR; export PATH={bin}:\"$PATH\""
     ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn keys_differ_per_worktree() {
-        let a = key(Path::new("/r/.orchestra/worktrees/a"));
-        let b = key(Path::new("/r/.orchestra/worktrees/b"));
-        assert_eq!(a, key(Path::new("/r/.orchestra/worktrees/a")));
-        assert_ne!(a, b);
-        for k in [a, b] {
-            assert!((1_000_000_000..2_000_000_000).contains(&k), "{k}");
-        }
-    }
+    use std::path::PathBuf;
+    use std::sync::Barrier;
 
     #[test]
     fn env_line_only_in_worktrees() {
         assert_eq!(env_line(Path::new("/r")), None);
-        let wt = Path::new("/r/.orchestra/worktrees/n");
-        let k = key(wt);
-        let want = format!(
-            "unset CARGO_BUILD_BUILD_DIR; export \
-             RUSTC_WORKSPACE_WRAPPER='/r/.orchestra/worktrees/n/../../rustc-wrapper' \
-             CARGO_PROFILE_DEV_CODEGEN_UNITS={k} \
-             CARGO_PROFILE_DEV_BUILD_OVERRIDE_CODEGEN_UNITS={k}"
-        );
-        assert_eq!(env_line(wt), Some(want.clone()));
-        assert_eq!(env_line(&wt.join("tui")), Some(want));
+        let want = "unset CARGO_BUILD_BUILD_DIR; export PATH='/r/.orchestra/bin':\"$PATH\"";
+        for dir in ["/r/.orchestra/worktrees/n", "/r/.orchestra/worktrees/n/tui"] {
+            assert_eq!(env_line(Path::new(dir)).as_deref(), Some(want), "{dir}");
+        }
+    }
+
+    /// The files `write_setup` writes, with their content and mode.
+    fn files(repo: &Path) -> [(PathBuf, String, u32); 3] {
+        let dir = repo.join(".orchestra");
+        [
+            (dir.join("rustc-wrapper"), GUARD.into(), 0o755),
+            (dir.join("bin/cargo"), LAUNCHER.into(), 0o755),
+            (dir.join(".cargo/config.toml"), config(repo), 0o644),
+        ]
+    }
+
+    fn assert_written(repo: &Path) {
+        for (path, content, mode) in files(repo) {
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+            let got = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(got & 0o777, mode, "{}", path.display());
+        }
     }
 
     #[test]
     fn write_setup_is_repeatable() {
         let tmp = tempfile::tempdir().unwrap();
-        let files = [
-            tmp.path().join(".orchestra/rustc-wrapper"),
-            tmp.path().join(".orchestra/.cargo/config.toml"),
-        ];
-        let modified = || {
-            files
-                .each_ref()
-                .map(|f| std::fs::metadata(f).unwrap().modified().unwrap())
-        };
+        let modified =
+            || files(tmp.path()).map(|(f, ..)| std::fs::metadata(f).unwrap().modified().unwrap());
         write_setup(tmp.path()).unwrap();
-        let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o755);
+        assert_written(tmp.path());
         let first = modified();
         std::thread::sleep(std::time::Duration::from_millis(20));
         write_setup(tmp.path()).unwrap();
         assert_eq!(modified(), first);
+    }
+
+    #[test]
+    fn write_setup_from_two_threads() {
+        for _ in 0..200 {
+            let tmp = tempfile::tempdir().unwrap();
+            let start = Barrier::new(2);
+            std::thread::scope(|s| {
+                for _ in 0..2 {
+                    s.spawn(|| {
+                        start.wait();
+                        write_setup(tmp.path()).unwrap();
+                    });
+                }
+            });
+            assert_written(tmp.path());
+            for (path, ..) in files(tmp.path()) {
+                for entry in std::fs::read_dir(path.parent().unwrap()).unwrap() {
+                    let name = entry.unwrap().file_name();
+                    assert!(!name.to_string_lossy().contains("tmp-"), "{name:?}");
+                }
+            }
+        }
     }
 }
