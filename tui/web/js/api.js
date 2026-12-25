@@ -33,6 +33,24 @@ export async function request(url, { method = 'GET', body, headers, ms = 15000 }
   return data;
 }
 
+const AGAIN = [500, 1500, 3000], AGAIN_WITHIN = 15000;
+const TRANSIENT = [0, 502, 503, 504];
+/** `send()`, again when no answer came or one that says "not now". Only for a
+ *  request the server takes once, however often it comes (a message has its
+ *  msg_id). */
+export async function retryLost(send, { wait = ms => new Promise(r => setTimeout(r, ms)), now = Date.now } = {}) {
+  const start = now();
+  let last;
+  for (let n = 0; ; n++) {
+    try { return await send(); } catch (e) {
+      if (!TRANSIENT.includes(e.status) || n >= AGAIN.length || now() - start + AGAIN[n] >= AGAIN_WITHIN) throw e;
+      last = e;
+    }
+    await wait(AGAIN[n]);
+    if (now() - start >= AGAIN_WITHIN) throw last; // the phone slept meanwhile
+  }
+}
+
 const send = method => (path, body, options) => request(`api/v2/${path}`, {
   ...options,
   method,

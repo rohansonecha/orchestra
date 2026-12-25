@@ -111,4 +111,11 @@ assert.deepEqual(side('cp'), ['p0 open 1', 's1 1', 'q0', 'o0 1'], 'the number go
 assert.deepEqual(side('wp'), side('cp'), 'a worker is in its task');
 assert.deepEqual(side('cg'), ['p0 open 1', 's1 open', 'g2 open 1', 'q0', 'o0 1'], 'the tasks above stay open');
 
+// The chats whose unsent messages a row marks: those no other row stands for.
+const marks = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}: ${r.chats.join(' ')}`);
+assert.deepEqual(marks(null), ['p: cp wp cs cg', 'q: cq', 'o: co'], 'also those of hidden sub-tasks');
+assert.deepEqual(marks('cp'), ['p: cp', 's: cs cg', 'q: cq', 'o: co'], 'an open row leaves them to the rows below it');
+assert.deepEqual(marks('cg'), ['p: cp', 's: cs', 'g: cg', 'q: cq', 'o: co']);
+assert.deepEqual(nested.tasks[0].chats, ['cp', 'wp'], 'the state is not changed');
+
 console.log('board: ok');

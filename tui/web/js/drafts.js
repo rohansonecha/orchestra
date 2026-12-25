@@ -54,6 +54,9 @@ export function fitWithin(w, h, max) {
   return [Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k))];
 }
 
+/** The line under the box; some of orchestra's reasons say "not sent: " too. */
+export const failureText = reason => `Not sent: ${reason.replace(/^not sent: /i, '').replace(/\.$/, '')}`;
+
 const newId = () => (globalThis.crypto && crypto.randomUUID ? crypto.randomUUID()
   : `${Date.now()}-${Math.random().toString(36).slice(2, 12)}`);
 
@@ -64,7 +67,8 @@ function read(raw, now) {
     if (!d || typeof d.text !== 'string' || !(now - d.at < KEEP_MS)) return null;
     const ranges = Array.isArray(d.ranges) ? d.ranges.filter(r => Array.isArray(r) && r[0] < r[1] && r[1] <= d.text.length) : [];
     const unsent = d.unsent && typeof d.unsent.id === 'string' ? d.unsent : null;
-    return { text: d.text, ranges, unsent, at: d.at };
+    const failed = typeof d.failed === 'string' ? d.failed : '';
+    return { text: d.text, ranges, unsent, failed, at: d.at };
   } catch (e) { return null; }
 }
 
@@ -72,7 +76,9 @@ function read(raw, now) {
  *  `toJpeg(file)` gives a blob; `upload(blob)` gives {id}; `thumb(blob)` an
  *  address to show, `freeThumb` its end. */
 export function createDrafts({ storage, toJpeg, upload, thumb = () => null, freeThumb = () => {}, now = Date.now }) {
-  // owner: {text, ranges, unsent, at, images, sending}
+  // owner: {text, ranges, unsent, failed, at, images, sending}. `failed` is why
+  // its last send failed, or ''. `unsent` is the message that was sent without a
+  // good answer: {text, images, id, ended}; `ended` is false while its request runs.
   const drafts = new Map();
   const listeners = new Map();
   const quiet = f => { try { return f(); } catch (e) { return null; } }; // storage is off or full: until a reload
@@ -81,19 +87,22 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
     let d = drafts.get(owner);
     if (!d) {
       const saved = quiet(() => read(storage().getItem(PREFIX + owner), now()));
-      d = { text: '', ranges: [], unsent: null, at: 0, ...saved, images: [], sending: false };
+      d = { text: '', ranges: [], unsent: null, failed: '', at: 0, ...saved, images: [], sending: false };
+      // The page was closed while it was sent.
+      if (d.unsent && !d.unsent.ended && d.text && !d.failed) d.failed = 'No answer came';
       drafts.set(owner, d);
     }
     return d;
   }
   const tell = owner => (listeners.get(owner) || []).forEach(f => f());
   function save(owner) {
-    const { text, ranges, unsent, at } = draft(owner);
-    quiet(() => (text || unsent ? storage().setItem(PREFIX + owner, JSON.stringify({ text, ranges, unsent, at }))
+    const { text, ranges, unsent, failed, at } = draft(owner);
+    quiet(() => (text || unsent ? storage().setItem(PREFIX + owner, JSON.stringify({ text, ranges, unsent, failed, at }))
       : storage().removeItem(PREFIX + owner)));
   }
   function setText(owner, text, ranges) {
     const d = draft(owner);
+    if (text !== d.text) d.failed = '';
     d.text = text;
     d.ranges = ranges;
     d.at = now();
@@ -105,9 +114,16 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
   // ---- images: {file, blob, thumb, id, failed, uploaded}. `id` is set once the
   // server has it; `uploaded` settles when the first try ended.
   let lastDecode = Promise.resolve(); // one at a time: photos need a lot of memory
+  // The mark goes, as after an edit of the text. `unsent` stays: the image can go
+  // again, and the same message must keep its id. messageId() compares the images.
+  function imagesChanged(owner) {
+    draft(owner).failed = '';
+    save(owner);
+  }
   function removeImages(owner, gone) {
-    const d = draft(owner);
+    const d = draft(owner), before = d.images.length;
     d.images = d.images.filter(img => !gone.includes(img));
+    if (d.images.length !== before) imagesChanged(owner);
     gone.forEach(img => { if (img.thumb) freeThumb(img.thumb); });
     tell(owner);
   }
@@ -133,6 +149,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
         return uploadImage(owner, img);
       }, () => { removeImages(owner, [img]); unreadable(); });
     }
+    if (files.length && room > 0) imagesChanged(owner);
     tell(owner);
     return files.length > room ? `At most ${MAX_IMAGES} images in a message` : null;
   }
@@ -154,8 +171,9 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
     const images = ids.join();
     if (!d.unsent || d.unsent.text !== text || d.unsent.images !== images) {
       d.unsent = { text, images, id: newId() };
-      save(owner); // before the request: the page can be closed while it runs
     }
+    d.unsent.ended = false;
+    save(owner); // before the request: the page can be closed while it runs
     return d.unsent.id;
   }
 
@@ -169,6 +187,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
     const value = d.text, text = value.trim(), parts = messageParts(value, d.ranges), picked = [...d.images];
     if (!text && !picked.length) return false;
     d.sending = true;
+    d.failed = '';
     tell(owner);
     try {
       const sent = await uploadedImages(owner, picked);
@@ -185,6 +204,11 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
       } else save(owner);
       removeImages(owner, sent);
       return true;
+    } catch (e) {
+      d.failed = e.message;
+      if (d.unsent) d.unsent.ended = true;
+      save(owner);
+      throw e;
     } finally {
       d.sending = false;
       tell(owner);
@@ -215,7 +239,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
       const owner = key.slice(PREFIX.length);
       const d = drafts.get(owner);
       if (!d || d.sending) return;
-      Object.assign(d, { text: '', ranges: [], unsent: null }, raw ? read(raw, now()) : null);
+      Object.assign(d, { text: '', ranges: [], unsent: null, failed: '' }, raw ? read(raw, now()) : null);
       tell(owner);
     },
     /** Drop drafts nobody touched for 30 days. */
@@ -228,5 +252,7 @@ export function createDrafts({ storage, toJpeg, upload, thumb = () => null, free
     },
     /** Owners with a text, for the marks in the sidebar. */
     has(owner) { const d = draft(owner); return !!(d.text.trim() || d.images.length); },
+    /** Why the draft of `owner` was not sent, or ''. */
+    notSent(owner) { const d = draft(owner); return !d.sending && this.has(owner) ? d.failed : ''; },
   };
 }

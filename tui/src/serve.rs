@@ -232,6 +232,7 @@ fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     };
     let mut head = format!(
@@ -1006,7 +1007,8 @@ pub(crate) fn api_reply(session_id: &str, body: &[u8]) -> Response {
     }
     match send_from_outbox(&id, session_id, &message) {
         Ok(()) => json_ok(json!({ "ok": true, "id": id })),
-        Err(e) => json_err(500, &e),
+        // Nothing was stored: the page sends it again.
+        Err(e) => json_err(503, &e),
     }
 }
 

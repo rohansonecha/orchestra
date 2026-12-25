@@ -98,7 +98,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | Request | Body | Answer |
 |---|---|---|
 | `GET /chats/<id>?limit=150` | | `Chat`, see below |
-| `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply` |
+| `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply`. 503: not stored, send it again |
 | `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
 | `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","Space"]}`, also any single letter or digit, or `{text}`, with `enter: true` to press Enter after it | `{ok}` for questions |
 | `GET /chats/<id>/images/<image>` | | the JPEG; 404 when no message of this chat carries it, or it was deleted (after 30 days) |
@@ -106,6 +106,10 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | `POST /chats/<id>/rename` | `{title}` | `{ok}` |
 | `POST /chats/<id>/stop`, `/resume` | | `{ok}` |
 | `DELETE /chats/<id>` | | `{ok, message}`; an orchestrator deletes its task and workers, a lead is forgotten; see "Deleting" |
+
+The page sends a chat message that got no answer, or 502, 503 or 504, again for up
+to 15 s, with the same `msg_id`. One that fails is marked in its box and in the
+sidebar until it is sent or edited.
 
 ```jsonc
 // Chat

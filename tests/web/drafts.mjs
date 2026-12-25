@@ -2,7 +2,7 @@
 // goes to the chat it was written for, once.
 //   node tests/web/drafts.mjs
 import assert from 'node:assert';
-import { createDrafts, editRanges, fitWithin, isPaste, messageParts } from '../../tui/web/js/drafts.js';
+import { createDrafts, editRanges, failureText, fitWithin, isPaste, messageParts } from '../../tui/web/js/drafts.js';
 
 const DAY = 24 * 3600 * 1000;
 function memory() {
@@ -204,6 +204,113 @@ const fail = async () => { throw new Error('No answer'); };
   assert.equal(p.get('A').text, '');
   assert.equal(told, 1);
   p.changedElsewhere('orchestra.theme', 'dark');
+}
+
+// A message that was not sent is marked, also after a reload, until it is
+// edited or sent again.
+{
+  const p = page();
+  const failed = async () => { p.edit('A', 'go'); await assert.rejects(p.send('A', fail)); };
+  await failed();
+  assert.equal(p.notSent('A'), 'No answer');
+  assert.equal(p.notSent('B'), '');
+  assert.equal(page({ disk: p.disk }).notSent('A'), 'No answer');
+  p.edit('A', 'go on');
+  assert.equal(p.notSent('A'), '');
+  assert.equal(page({ disk: p.disk }).notSent('A'), '');
+  await failed();
+  const net = gate();
+  const sending = p.send('A', () => net.wait);
+  assert.equal(p.notSent('A'), '');
+  net.open();
+  await sending;
+  assert.equal(p.notSent('A'), '');
+  assert.equal(page({ disk: p.disk }).notSent('A'), '');
+}
+
+// Other images make it another message: adding one and removing one each clear
+// the mark, also after a reload.
+{
+  const p = page();
+  p.edit('A', 'go');
+  const now = () => [p.notSent('A'), page({ disk: p.disk }).notSent('A')];
+  const failed = async () => { await assert.rejects(p.send('A', fail)); assert.deepEqual(now(), ['No answer', 'No answer']); };
+  await failed();
+  p.addImages('A', ['photo']);
+  assert.deepEqual(now(), ['', '']);
+  await failed();
+  p.removeImages('A', [...p.get('A').images]);
+  assert.deepEqual(now(), ['', '']);
+}
+// The message is unchanged when an image came and went: it keeps its id, or it
+// would arrive twice if the first request did arrive.
+{
+  const cases = {
+    'added and removed': async p => { p.addImages('A', ['photo']); p.removeImages('A', [...p.get('A').images]); return p; },
+    'cannot be read': async p => { p.addImages('A', ['bad']); await p.get('A').images[0].uploaded; return p; },
+    'added, page reloaded': async p => { p.addImages('A', ['photo']); return page({ disk: p.disk }); },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    let p = page({ toJpeg: async f => { if (f === 'bad') throw new Error('?'); return f; } });
+    const ids = [];
+    p.edit('A', 'go');
+    await assert.rejects(p.send('A', async msg => { ids.push(msg.msg_id); await fail(); }));
+    p = await change(p);
+    assert.equal(p.get('A').images.length, 0, name);
+    assert.equal(p.notSent('A'), '', name);
+    assert.equal(await p.send('A', async msg => { ids.push(msg.msg_id); }), true);
+    assert.equal(ids[0], ids[1], name);
+  }
+}
+// The same while the request still runs and the page is closed: also marked.
+{
+  const p = page();
+  const ids = [];
+  p.edit('A', 'go');
+  p.send('A', msg => { ids.push(msg.msg_id); return new Promise(() => {}); });
+  await new Promise(r => setTimeout(r, 0));
+  p.addImages('A', ['photo']);
+  const again = page({ disk: p.disk });
+  assert.equal(again.notSent('A'), 'No answer came');
+  await again.send('A', async msg => { ids.push(msg.msg_id); });
+  assert.equal(ids[0], ids[1]);
+}
+// A message of one image: the next image is not marked with its failure.
+{
+  const p = page();
+  p.addImages('A', ['photo']);
+  await assert.rejects(p.send('A', fail));
+  assert.equal(p.notSent('A'), 'No answer');
+  p.removeImages('A', [...p.get('A').images]);
+  p.addImages('A', ['another']);
+  assert.equal(p.notSent('A'), '');
+}
+// "Not sent" is said once.
+assert.equal(failureText('not sent: database is locked'), 'Not sent: database is locked');
+assert.equal(failureText('Not sent: x.'), 'Not sent: x');
+assert.equal(failureText('No answer from orchestra'), 'Not sent: No answer from orchestra');
+
+// The page is closed while the request runs: nobody knows whether it arrived.
+{
+  const p = page();
+  p.edit('A', 'go');
+  p.send('A', () => new Promise(() => {}));
+  await new Promise(r => setTimeout(r, 0));
+  assert.equal(page({ disk: p.disk }).notSent('A'), 'No answer came');
+}
+
+// Another tab is sending the draft: not a failure.
+{
+  const p = page(), other = page();
+  p.edit('A', 'go');
+  other.edit('A', 'go');
+  other.send('A', () => new Promise(() => {}));
+  await new Promise(r => setTimeout(r, 0));
+  const raw = other.disk.getItem('orchestra.draft.A');
+  assert.ok(JSON.parse(raw).unsent);
+  p.changedElsewhere('orchestra.draft.A', raw);
+  assert.equal(p.get('A').text, 'go');
+  assert.equal(p.notSent('A'), '');
 }
 
 // Paste marking, as on the phone page (tests/pwa_paste.mjs has the rest).

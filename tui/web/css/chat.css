@@ -147,6 +147,7 @@
 .cbox-stop { color: var(--text); }
 .cbox-send { display: grid; place-items: center; border-radius: 11px; background: var(--accent-strong); color: var(--on-accent); transition: background .12s, opacity .12s; }
 .cbox-send:disabled { background: var(--fill); color: var(--dim); } .cbox-send.stop { background: var(--text); color: var(--bg); }
+.cbox-failed { padding: 0 14px 9px; font-size: 12.5px; color: var(--red); overflow-wrap: anywhere; }
 .cbox-images { display: flex; flex-wrap: wrap; gap: 11px; padding: 14px 16px 2px; }
 .thumb { position: relative; width: 60px; height: 60px; border-radius: 11px; background: var(--fill); display: grid; grid-template: 100% / 100%; place-items: center; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 11px; grid-area: 1 / 1; } .thumb.busy img { opacity: .45; } .thumb .spinner { grid-area: 1 / 1; z-index: 1; }
