@@ -220,7 +220,10 @@ pub fn save(db: &Db, sess: &Session) -> Result<Saved, String> {
     let Some(row) = db.remote_of(&sess.id)? else {
         return Ok(Saved::Same);
     };
-    let saved = save_box(db, &row, true)?;
+    let (saved, blocked) = save_work(db, &row, true)?;
+    if !blocked.is_empty() {
+        tell_blocked(db, sess, &blocked);
+    }
     if saved == Saved::Aside {
         let pushed = Sail::open()
             .map_err(setup::said)
@@ -236,16 +239,22 @@ pub fn save(db: &Db, sess: &Session) -> Result<Saved, String> {
 /// `save` for a box whose session may be gone. `apply`: put it in the
 /// worktree too, not only in the repo.
 pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
+    save_work(db, row, apply).map(|(saved, _)| saved)
+}
+
+/// `save_box`, and the files of the box for which ignored ones here are in
+/// the way.
+fn save_work(db: &Db, row: &RemoteBox, apply: bool) -> Result<(Saved, Vec<String>), String> {
     let _locks = lock_work(Path::new(&row.worktree), &row.session_id)?;
     let Some(row) = db
         .remote_of(&row.session_id)?
         .filter(|r| r.external_id == row.external_id)
     else {
-        return Ok(Saved::Same);
+        return Ok((Saved::Same, Vec::new()));
     };
     // No agent ran in one that was never filled.
     if row.box_id.is_empty() || row.ready_at == 0 || row.all_saved() {
-        return Ok(Saved::Same);
+        return Ok((Saved::Same, Vec::new()));
     }
     let wt = Path::new(&row.worktree);
     let repo = if wt.is_dir() {
@@ -263,7 +272,7 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
         db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, started)
             .map_err(|e| format!("DB write failed: {e}"))?;
         settle_aside(db, &row);
-        Ok(saved)
+        Ok((saved, Vec::new()))
     };
     let same = snap.same_work(&row.last_head, &row.last_tree);
     if same && refs == had {
@@ -294,14 +303,51 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     match work::apply(wt, &snap, Some((&row.last_head, &row.last_tree)))? {
         work::Applied::Done => done(Saved::Done),
         work::Applied::Same => done(Saved::Same),
-        work::Applied::Changed => {
-            let note = format!("its work is at {ns}/wip, not in the worktree");
+        work::Applied::Changed(blocked) => {
+            let mut note = format!("its work is at {ns}/wip, not in the worktree");
+            if !blocked.is_empty() {
+                note += &format!(": {} ignored here", these(&blocked));
+            }
             db.remote_kept_aside(&row.external_id, started, &note)
                 .map_err(|e| format!("DB write failed: {e}"))?;
             let _ = host::write_whole(&aside_marker(&row.session_id), snap.head.as_bytes());
-            Ok(Saved::Aside)
+            Ok((Saved::Aside, blocked))
         }
     }
+}
+
+/// `paths`, which a box chose, for a sentence: the first one and how many more.
+fn these(paths: &[String]) -> String {
+    let first: String = paths[0]
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(300)
+        .collect();
+    match paths.len() - 1 {
+        0 => format!("{first} is"),
+        1 => format!("{first} and 1 more file are"),
+        n => format!("{first} and {n} more files are"),
+    }
+}
+
+fn told_blocked(session_id: &str) -> PathBuf {
+    dir(session_id).join("told-blocked")
+}
+
+/// Tell the agent of `sess`, once for the same files, that these keep its work
+/// out of the worktree here.
+fn tell_blocked(db: &Db, sess: &Session, blocked: &[String]) {
+    let told = told_blocked(&sess.id);
+    let paths = blocked.join("\0");
+    if std::fs::read_to_string(&told).is_ok_and(|t| t == paths) {
+        return;
+    }
+    let text = format!(
+        "[orchestra] {} ignored on the main machine and there with other content, so none of your work since then is in its worktree. Take what is ignored there out of your commits (git rm --cached, then commit), or ask for it to be moved.",
+        these(blocked)
+    );
+    crate::outbox::hold(db, sess, &text);
+    let _ = host::write_whole(&told, paths.as_bytes());
 }
 
 /// The work in a box, and whether it has a bundle of what is not in `have`.
@@ -414,6 +460,7 @@ fn box_bin() -> String {
 
 fn settle_aside(db: &Db, row: &RemoteBox) {
     if std::fs::remove_file(aside_marker(&row.session_id)).is_ok() {
+        let _ = std::fs::remove_file(told_blocked(&row.session_id));
         let _ = db.remote_set_note(&row.external_id, "");
     }
 }
@@ -424,7 +471,7 @@ pub fn tell_aside(db: &Db, row: &RemoteBox) {
     let sess = crate::spawn::find_session(&row.session_id);
     let task = db.task_for_session(&row.session_id).map(|(t, _)| t);
     let text = format!(
-        "its work is saved as {0}/head and {0}/wip on the main machine, in {1}, but not in {2}, because files changed there too. Merge it by hand.",
+        "its work is saved as {0}/head and {0}/wip on the main machine, in {1}, but not in {2}, because files changed there too or ignored ones are in its way. Merge it by hand.",
         namespace(&row.session_id),
         row.repo_root,
         row.worktree
@@ -491,7 +538,7 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
         sq(&row.last_tree),
     );
     let answer = setup::run(sail, &row.box_id, &script, 150)?;
-    if answer.trim() == work::Applied::Changed.as_str() {
+    if answer.trim() == work::Applied::Changed(Vec::new()).as_str() {
         let _ = host::write_whole(&refused, state.as_bytes());
         if told {
             return Ok(());
@@ -895,6 +942,14 @@ mod tests {
         assert_eq!(label(&db, &session(true)).unwrap(), "☁ unknown");
         assert!(db.remote_live().is_err() && db.read_board().is_err());
         assert!(save(&db, &s).is_err() && upkeep::end(&db, &s).is_err());
+    }
+
+    #[test]
+    fn files_in_the_way_are_named() {
+        let these = |p: &[&str]| these(&p.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        assert_eq!(these(&["a\n\x1bb"]), "a??b is");
+        assert_eq!(these(&["a", "b"]), "a and 1 more file are");
+        assert_eq!(these(&["a", "b", "c"]), "a and 2 more files are");
     }
 
     #[test]

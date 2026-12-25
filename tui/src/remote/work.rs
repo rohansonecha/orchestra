@@ -156,21 +156,22 @@ pub fn is_hash(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     Done,
     /// The worktree has this work already.
     Same,
-    /// Somebody changed the worktree meanwhile; it was left alone.
-    Changed,
+    /// The worktree was left alone: somebody changed it meanwhile, or, with
+    /// their paths, ignored files there are in the way.
+    Changed(Vec<String>),
 }
 
 impl Applied {
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             Self::Done => "done",
             Self::Same => "same",
-            Self::Changed => "changed",
+            Self::Changed(_) => "changed",
         }
     }
 }
@@ -564,9 +565,12 @@ pub fn branches(repo: &Path, ns: &str, refs: &Refs) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a file that `new` adds to the worktree `dir` would replace one that
-/// is there and not in `now`: an ignored file, which nobody else has.
-fn in_the_way(dir: &Path, now: &str, new: &str) -> Result<bool, String> {
+/// More files in the way than this are not looked for.
+const MAX_IN_THE_WAY: usize = 100;
+
+/// The files that `new` adds to the worktree `dir` and that would replace one
+/// that is there and not in `now`: an ignored file, which nobody else has.
+fn in_the_way(dir: &Path, now: &str, new: &str) -> Result<Vec<String>, String> {
     let added = git(
         dir,
         &[
@@ -579,10 +583,14 @@ fn in_the_way(dir: &Path, now: &str, new: &str) -> Result<bool, String> {
             new,
         ],
     )?;
+    let mut found = Vec::new();
     let mut known: Option<HashSet<String>> = None;
     // `:<mode> <mode> <hash> <hash> A`, then the path.
     let mut parts = added.split('\0');
     while let (Some(head), Some(path)) = (parts.next(), parts.next()) {
+        if found.len() == MAX_IN_THE_WAY {
+            break;
+        }
         let want = head.split(' ').nth(3).unwrap_or_default();
         // The path itself, or a file where it needs a folder.
         let there = Path::new(path)
@@ -604,18 +612,18 @@ fn in_the_way(dir: &Path, now: &str, new: &str) -> Result<bool, String> {
         };
         if meta.is_dir() {
             if files_under(&dir.join(at)).any(|f| f.strip_prefix(dir).is_ok_and(|p| !ours(p))) {
-                return Ok(true);
+                found.push(path.to_string());
             }
         } else if !ours(at) {
             let same = itself
                 && meta.is_file()
                 && git(dir, &["hash-object", "--no-filters", "--", path]).is_ok_and(|h| h == want);
             if !same {
-                return Ok(true);
+                found.push(path.to_string());
             }
         }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Everything below `dir` that is no folder.
@@ -650,11 +658,12 @@ pub fn apply(dir: &Path, snap: &Snap, last: Option<(&str, &str)>) -> Result<Appl
         let within = |a: &str, b: &str| git(dir, &["merge-base", "--is-ancestor", a, b]).is_ok();
         let merged = within(&now.wip, &snap.wip) && !within(&now.wip, head);
         if !now.same_work(head, tree) && !merged {
-            return Ok(Applied::Changed);
+            return Ok(Applied::Changed(Vec::new()));
         }
     }
-    if in_the_way(dir, &now.tree, &snap.tree)? {
-        return Ok(Applied::Changed);
+    let blocked = in_the_way(dir, &now.tree, &snap.tree)?;
+    if !blocked.is_empty() {
+        return Ok(Applied::Changed(blocked));
     }
     // With every file in the index, those `snap` does not have are removed.
     // The branch goes straight to `snap.head`: others may look at it, and
@@ -753,7 +762,7 @@ mod tests {
         std::fs::write(b.join("edit"), "theirs").unwrap();
         std::fs::write(a.join("edit"), "ours").unwrap();
         let (snap, applied) = carry(&b, &a, &start);
-        assert_eq!(applied, Applied::Changed);
+        assert_eq!(applied, Applied::Changed(vec![]));
         assert_eq!(std::fs::read_to_string(a.join("edit")).unwrap(), "ours");
         assert_eq!(
             git(&a, &["show", &format!("{NS}/wip:edit")]).unwrap(),
@@ -779,7 +788,10 @@ mod tests {
         std::fs::write(b.join("ignored"), "theirs").unwrap();
         force(&b, "ignored");
         std::fs::write(a.join("ignored"), "ours").unwrap();
-        assert_eq!(carry(&b, &a, &start).1, Applied::Changed);
+        assert_eq!(
+            carry(&b, &a, &start).1,
+            Applied::Changed(vec!["ignored".into()])
+        );
         assert_eq!(std::fs::read_to_string(a.join("ignored")).unwrap(), "ours");
         // The same file is no conflict.
         std::fs::write(a.join("ignored"), "theirs").unwrap();
@@ -791,14 +803,17 @@ mod tests {
         std::fs::create_dir(a.join("d")).unwrap();
         std::fs::write(a.join("d/ignored"), "ours").unwrap();
         std::fs::write(b.join("d"), "theirs").unwrap();
-        assert_eq!(carry(&b, &a, &start).1, Applied::Changed);
+        assert_eq!(carry(&b, &a, &start).1, Applied::Changed(vec!["d".into()]));
         assert!(a.join("d/ignored").exists());
         std::fs::remove_file(b.join("d")).unwrap();
         std::fs::write(a.join("ignored"), "ours").unwrap();
         std::fs::create_dir(b.join("ignored")).unwrap();
         std::fs::write(b.join("ignored/x"), "theirs").unwrap();
         force(&b, "ignored/x");
-        assert_eq!(carry(&b, &a, &start).1, Applied::Changed);
+        assert_eq!(
+            carry(&b, &a, &start).1,
+            Applied::Changed(vec!["ignored/x".into()])
+        );
         assert!(a.join("ignored").is_file());
 
         // Tracked files make room as always.
@@ -825,7 +840,7 @@ mod tests {
         let (one, _) = carry(&a, &b, &start);
         sh(&a, &["reset", "-q", "--hard", "HEAD~1"]);
         std::fs::write(b.join("edit"), "more").unwrap();
-        assert_eq!(carry(&b, &a, &one).1, Applied::Changed);
+        assert_eq!(carry(&b, &a, &one).1, Applied::Changed(vec![]));
     }
 
     #[test]
