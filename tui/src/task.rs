@@ -1156,8 +1156,26 @@ fn parent_commit(db: &Db, task: &TaskRecord) -> Result<String, String> {
         .ok_or("the parent task has no orchestrator session")?;
     let own = orchestrator_session(db, &task.id).ok_or("this task has no orchestrator session")?;
     let dir = Path::new(&theirs.worktree_path);
+    if !dir.is_dir() {
+        return Err(format!("the parent's folder {} is gone", dir.display()));
+    }
     if !same_repo(dir, Path::new(&own.worktree_path)) {
         return Err("the parent works in another repository".into());
+    }
+    if theirs.remote {
+        // Its newest commits come here with a save of its box. One asleep with
+        // all of it saved is not woken.
+        let late = match crate::remote::save(db, &theirs) {
+            Ok(crate::remote::Saved::Aside) => Some("it is not in its folder here".to_string()),
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        if let Some(why) = late {
+            eprintln!(
+                "The newest work of the parent's Sailbox could not be brought here ({why}); \
+                 this is its last commit saved here."
+            );
+        }
     }
     let commit = repo::git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])
         .ok_or("the parent has no commit")?;

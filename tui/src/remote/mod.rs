@@ -219,7 +219,6 @@ pub fn briefs(db: &Db, sess: &Session) -> Vec<(String, PathBuf)> {
     briefs_in(&paths::task_dir(&parent), &parent, &handed)
 }
 
-/// Those of `candidates` that are documents in `dir`, that of the task `parent`.
 /// Those of `candidates` that are documents in `dir`, the task `parent`'s.
 pub fn briefs_in(dir: &Path, parent: &str, candidates: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut out: Vec<_> = candidates
@@ -710,17 +709,22 @@ pub fn moved_out(db: &Db, sess: &Session, snap: &work::Snap) {
             }
         }
     }
+    // Of the old folder: the next start fills the box again.
+    for name in ["started", "push-refused"] {
+        let _ = std::fs::remove_file(dir(&sess.id).join(name));
+    }
 }
 
 /// Forget what both sides had: the session gets another task and folder. Not
 /// for `briefs`, which it keeps: its agent may write one until its host is
 /// stopped, and that version is known as the newer one by what both had.
-pub fn forget_sync(session_id: &str, briefs: &[(String, PathBuf)]) {
-    let dir = dir(session_id);
-    let docs = dir.join("docs.json");
-    let had = std::fs::read(&docs)
-        .ok()
-        .and_then(|t| serde_json::from_slice(&t).ok())
+/// Returns what was there before, for `restore_sync`.
+pub fn forget_sync(session_id: &str, briefs: &[(String, PathBuf)]) -> Option<Vec<u8>> {
+    let docs = dir(session_id).join("docs.json");
+    let before = std::fs::read(&docs).ok();
+    let had = before
+        .as_ref()
+        .and_then(|t| serde_json::from_slice(t).ok())
         .unwrap_or_default();
     let kept = as_briefs(&had, briefs);
     let written = !kept.is_empty()
@@ -728,9 +732,16 @@ pub fn forget_sync(session_id: &str, briefs: &[(String, PathBuf)]) {
     if !written {
         let _ = std::fs::remove_file(docs);
     }
-    for name in ["started", "push-refused"] {
-        let _ = std::fs::remove_file(dir.join(name));
-    }
+    before
+}
+
+/// Undo `forget_sync`, which returned `before`: the session stays where it was.
+pub fn restore_sync(session_id: &str, before: Option<Vec<u8>>) {
+    let docs = dir(session_id).join("docs.json");
+    let _ = match before {
+        Some(bytes) => host::write_whole(&docs, &bytes),
+        None => std::fs::remove_file(docs),
+    };
 }
 
 /// The hashes in `had`, of documents of its own task, that go on under the
@@ -1075,6 +1086,26 @@ mod tests {
             briefs_in(&dir, "t", &all),
             [("brief/t/a.md".to_string(), dir.join("a.md"))]
         );
+    }
+
+    #[test]
+    fn a_failed_promote_puts_back_what_both_sides_had() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let docs = dir(&id).join("docs.json");
+        let brief = ("brief/p/a.md".to_string(), PathBuf::from("/t/p/a.md"));
+        let read = || std::fs::read(&docs).ok();
+        for before in [None, Some(br#"{"a.md":1,"plan.md":2}"#.to_vec())] {
+            if let Some(b) = &before {
+                host::write_whole(&docs, b).unwrap();
+            }
+            let had = forget_sync(&id, std::slice::from_ref(&brief));
+            assert_eq!(had, before);
+            let forgotten = before.as_ref().map(|_| br#"{"brief/p/a.md":1}"#.to_vec());
+            assert_eq!(read(), forgotten);
+            restore_sync(&id, had);
+            assert_eq!(read(), before);
+        }
+        let _ = std::fs::remove_dir_all(dir(&id));
     }
 
     #[test]

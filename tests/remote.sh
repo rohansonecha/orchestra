@@ -937,7 +937,7 @@ test_card() {
     echo "--- an extra worker on a Sailbox gets its own card ---"
     start "begin"
     answers "[1] you said: begin" 40 || true
-    local parent="$T" pwt="$WT" docs="$O/tasks/$T" there="~/.orchestra/tasks/$T"
+    local parent="$T" pwt="$WT" docs="$O/tasks/$T" there="~/.orchestra/tasks/$T" orch="$S"
     brief impl-plan.md; brief part.md
     worker impl-plan.md
     check "the first implementer is on the task's card" "$(tasks) $T" "1 $parent"
@@ -958,9 +958,17 @@ test_card() {
     answers "exit 0: and after" || true
     sleep 2
     check "it makes no document in the parent's directory" "$(ls "$docs" | paste -sd' ')" "impl-plan.md part.md"
-    echo more > "$pwt/parent.txt"; git -C "$pwt" add parent.txt; git -C "$pwt" commit -qm "of the parent"
+    # The parent commits in its box and works on: no save brings it here but
+    # the one parent-commit makes.
+    local sub="$S"
+    use "$orch"
+    send "run: echo more > parent.txt && git add parent.txt && git commit -qm 'of the parent' && touch ~/committed; sleep 60"
+    use "$sub"
+    committed() { local f; f="$(box sb_1 dir)/home/committed"; test -e "$f" || sudo -n test -e "$f"; }
+    ok "the parent has committed in its box" until_true 30 committed
+    ok "which is not here yet" sh -c "! git -C '$pwt' log --format=%s | grep -qx 'of the parent'"
     send "run: git merge -q -m merged \"\$(orchestra task parent-commit)\" && ls parent.txt part.txt"
-    ok "it can merge the parent's last commit" answers "exit 0: parent.txt\\npart.txt" 30
+    ok "it can merge the parent's last commit, from its box" answers "exit 0: parent.txt\\npart.txt" 60
     T="$parent"
     local before; before="$(tasks) $(sessions)"
     echo "do it" > "$HOME/elsewhere.md"

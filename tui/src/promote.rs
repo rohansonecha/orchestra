@@ -629,15 +629,23 @@ fn settle(
     if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
         sess.title = Some(t.to_string());
     }
-    if let Some((_, brief)) = boxed {
+    // Before the DB write: a crash in between leaves the parent's hashes to
+    // the new sub-task. A failed write puts them back.
+    let forgotten = boxed.map(|(_, brief)| {
         let brief: Vec<PathBuf> = brief.map(Path::to_path_buf).into_iter().collect();
         let briefs = remote::briefs_in(&paths::task_dir(&parent.id), &parent.id, &brief);
-        remote::forget_sync(&sess.id, &briefs);
-    }
+        remote::forget_sync(&sess.id, &briefs)
+    });
     let phase = phase_of(db, parent, role);
-    let task = db
-        .promote_member(&sess.id, parent, &phase, Some(&target.label()))
-        .map_err(|e| format!("task DB write failed: {e}"))?;
+    let task = match db.promote_member(&sess.id, parent, &phase, Some(&target.label())) {
+        Ok(task) => task,
+        Err(e) => {
+            if let Some(before) = forgotten {
+                remote::restore_sync(&sess.id, before);
+            }
+            return Err(format!("task DB write failed: {e}"));
+        }
+    };
     if let Some((w, _)) = boxed {
         remote::moved_out(db, sess, w);
     }
