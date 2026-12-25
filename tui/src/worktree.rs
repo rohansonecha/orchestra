@@ -834,7 +834,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let clone = clone_fixture(tmp.path());
         half_made(&clone);
-        let e = create_worktree(&detect(&clone).unwrap(), "a").unwrap_err();
+        let made = create_worktree(&detect(&clone).unwrap(), "a");
+        let e = made.err().expect("refused");
         assert!(e.contains("commondir"), "{e}");
         assert!(!clone.join(".orchestra/worktrees/a").exists());
     }
