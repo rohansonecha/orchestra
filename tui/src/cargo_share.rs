@@ -1,6 +1,6 @@
 // cargo_share.rs — the worktrees of a repo share compiled dependencies.
 //
-// Shared: `<repo>/.orchestra/cargo-shared` is the build dir of every
+// Shared: `<repo>/.orchestra/cargo-cache` is the build dir of every
 // orchestra worktree, so a dependency is compiled once. The folder is set in
 // `<repo>/.orchestra/.cargo/config.toml`, which cargo reads in every folder
 // below it; a copy of the repo elsewhere, built from the same session, keeps
@@ -23,6 +23,11 @@
 // without a key in the shared folder. So no output there lacks one, and a
 // cargo that was not started through the launcher fails instead of running the
 // wrong code.
+//
+// Owners: the launcher writes `worktrees/<key>` in the shared folder (the
+// workspace's path; its mtime is the last use). The guard writes the key to
+// `worktree-key` in each output it compiles for a workspace, and gives each
+// workspace its own folder below `incremental`. cargo_trim.rs reads all three.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -33,9 +38,9 @@ use crate::session::sq;
 use crate::worktree;
 
 /// The build dir a repo's worktrees share, below the repo.
-pub const DIR: &str = ".orchestra/cargo-shared";
-/// The one before it: its outputs have no worktree key.
-pub const OLD_DIR: &str = ".orchestra/cargo-build";
+pub const DIR: &str = ".orchestra/cargo-cache";
+/// The ones before it: their outputs do not say which worktree they belong to.
+pub const OLD_DIRS: [&str; 2] = [".orchestra/cargo-shared", ".orchestra/cargo-build"];
 
 const GUARD: &str = include_str!("../templates/rustc-wrapper.sh");
 const LAUNCHER: &str = include_str!("../templates/cargo-launcher.sh");

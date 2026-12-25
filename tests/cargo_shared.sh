@@ -147,7 +147,7 @@ check "the dependency is compiled once" "$(cat "$HOME"/[ab][12] | grep -c 'Compi
 for w in a b; do run "$w" cargo test --release > "$HOME/${w}3" 2>&1 || true; done
 check "--release: a runs its own test" "$(ran "$HOME/a3")" "t_a ok"
 check "--release: b runs its own test" "$(ran "$HOME/b3")" "t_b ok"
-check "the shared folder is used" "$([ -d "$REPO/.orchestra/cargo-shared" ] && echo yes || echo no)" yes
+check "the shared folder is used" "$([ -d "$REPO/.orchestra/cargo-cache" ] && echo yes || echo no)" yes
 check "no build folder in a worktree" "$(ls -d "$WT"/*/target/debug/build 2>/dev/null || true)" ""
 
 echo "--- a's session builds something else ---"
@@ -250,6 +250,71 @@ copy "$WT/b" "$HOME/copy"
 rename "$HOME/copy" b out
 run_at "$HOME/copy" b cargo test > "$HOME/copy.out" 2>&1 || true
 check "a copy outside the worktrees runs its own test" "$(ran "$HOME/copy.out")" "t_out ok"
+
+echo "--- trim ---"
+CACHE="$REPO/.orchestra/cargo-cache"
+key_of() { grep -lxF "$WT/$1" "$CACHE/worktrees"/* 2>/dev/null | sed 's|.*/||'; }
+owned_by() { # owned_by <key>: how many outputs carry it
+    { find "$CACHE" -name worktree-key -exec grep -lxF "$1" {} + 2>/dev/null || true; } | wc -l
+}
+owned() { owned_by "$(key_of "$1")"; } # owned <worktree>
+some() { [ "$1" -gt 0 ] && echo some || echo none; }
+there() { [ -e "$1" ] && echo yes || echo no; }
+trim() { "$BIN" cargo-trim --repo "$REPO" "$@"; }
+wait_for() { # wait_for <seconds> <command...>: until it succeeds
+    local end=$(($(date +%s) + $1)); shift
+    until "$@"; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done
+}
+
+cat >> "$WT/a/src/main.rs" <<'EOF2'
+
+#[test]
+fn t_wait() {
+    let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+    std::fs::write(home.join("waiting"), "").unwrap();
+    for _ in 0..600 {
+        if home.join("go").exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("nobody said go");
+}
+EOF2
+# b as it was before clippy, and built, so that it has outputs to lose.
+sed -i "/^pub fn bad/d" "$WT/b/src/main.rs"
+run b cargo build > "$HOME/trim-b0.out" 2>&1 || true
+check "b has outputs" "$(some "$(owned b)")" some
+run a cargo test > "$HOME/trim-a1.out" 2>&1 & pid_a=$!
+wait_for 60 test -e "$HOME/waiting" || true
+check "a's test runs" "$(there "$HOME/waiting")" yes
+trim --cap 0 > "$HOME/trim1.out" 2>&1 || true
+check "while a's test runs: a's outputs stay" "$(some "$(owned a)")" some
+check "while a's test runs: the dependency stays" "$(there "$CACHE/debug/build/dep")" yes
+check "while a's test runs: b's outputs go" "$(owned b)" 0
+RC=0; run b cargo build > "$HOME/trim-b1.out" 2>&1 || RC=$?
+check "b builds again" "$RC" 0
+check "b has outputs again" "$(some "$(owned b)")" some
+check "the dependency is not compiled again" "$(grep -c 'Compiling dep ' "$HOME/trim-b1.out" || true)" 0
+
+# The watcher trims a worktree that was removed; its record goes too.
+KEY_B="$(key_of b)"
+git -C "$REPO" worktree remove --force "$WT/b"
+"$BIN" watch > "$HOME/watch.out" 2>&1 & pid_w=$!
+b_gone() { [ "$(owned_by "$KEY_B")" -eq 0 ] && [ ! -e "$CACHE/worktrees/$KEY_B" ]; }
+wait_for 30 b_gone || true
+check "watch: the outputs of a removed worktree go" "$(owned_by "$KEY_B")" 0
+check "watch: its record goes" "$(there "$CACHE/worktrees/$KEY_B")" no
+check "watch: a's test still runs" "$(kill -0 "$pid_a" 2>/dev/null && echo yes || echo no)" yes
+kill "$pid_w" 2>/dev/null || true; wait "$pid_w" 2>/dev/null || true
+touch "$HOME/go"
+RC=0; wait "$pid_a" || RC=$?
+check "a's test run passes" "$RC" 0
+trim --cap 0 > "$HOME/trim2.out" 2>&1 || true
+check "no cargo runs: a's outputs go" "$(owned a)" 0
+check "no cargo runs: the dependency goes" "$(there "$CACHE/debug/build/dep")" no
+RC=0; run a cargo test > "$HOME/trim-a2.out" 2>&1 || RC=$?
+check "a's tests pass again" "$RC" 0
 
 if [ "$FAIL" -gt 0 ]; then
     for f in "$HOME"/[ab][123] "$HOME"/*.clippy "$HOME"/b.x "$HOME"/b.own "$HOME"/*.real "$HOME"/*.out; do echo "--- ${f##*/}"; tail -15 "$f"; done

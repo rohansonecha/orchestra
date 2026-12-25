@@ -28,6 +28,7 @@ mod app;
 mod artifact;
 mod bugreport;
 mod cargo_share;
+mod cargo_trim;
 mod classify;
 mod claude_policy;
 mod cleanup;
@@ -385,6 +386,14 @@ fn main() -> anyhow::Result<()> {
             "spawn" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = spawn::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
+            "cargo-trim" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = cargo_trim::run_cli(&a) {
                     eprintln!("{e}");
                     std::process::exit(2);
                 }

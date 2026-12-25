@@ -74,6 +74,8 @@ case "$root/" in "$me"/worktrees/*) ;; *) exec "$real" "$@" ;; esac
 up=""; d="$root"
 while [ "$d" != "$me" ]; do up="$up/.."; d="$(dirname "$d")"; done
 key=$((1000000000 + $(printf %s "$root" | cksum | cut -d' ' -f1) % 1000000000))
+# Who has this key, and when it last built (cargo_trim.rs).
+{ mkdir -p "$me/cargo-cache/worktrees" && printf '%s\n' "$root" > "$me/cargo-cache/worktrees/$key"; } 2>/dev/null || :
 [ -z "${RUSTC_WRAPPER:-}" ] || export ORCHESTRA_RUSTC_WRAPPER="$RUSTC_WRAPPER"
 # Two keys: clippy puts its own wrapper in place of RUSTC_WORKSPACE_WRAPPER.
 export ORCHESTRA_CARGO_WORKSPACE="$root" RUSTC_WRAPPER="$me/rustc-wrapper" \

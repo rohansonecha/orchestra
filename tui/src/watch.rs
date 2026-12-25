@@ -145,6 +145,7 @@ pub fn run() -> anyhow::Result<()> {
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
                 crate::cleanup::tick(now, true);
+                crate::cargo_trim::tick(now);
                 env_backup.tick();
             }
             Ok(false) => {
