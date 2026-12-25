@@ -153,9 +153,14 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             // A DB busy past its timeout: try again next tick.
-            Err(e) => log(&format!(
-                "could not take the lease ({e}); skipping this tick"
-            )),
+            Err(e) => {
+                log(&format!(
+                    "could not take the lease ({e}); skipping this tick"
+                ));
+                // Finished workers are stopped all the same; its own lock
+                // keeps this to one process.
+                crate::cleanup::tick(now);
+            }
         }
         // Not in the middle of a cleanup: exec would end its thread.
         if mtime(&exe) != built && !crate::cleanup::busy() {

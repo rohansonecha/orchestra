@@ -1,7 +1,8 @@
 #!/bin/bash
 # tests/db_locked.sh — another process that holds the database's write lock
-# does not hold up the board: a finished worker and an idle one are stopped
-# during the lock, and the main loop never stalls.
+# holds up neither `orchestra watch` nor the board: the first stops a finished
+# worker during the lock, the second an idle one, and the board's main loop
+# never stalls.
 # Runs on a private tmux server and a temp HOME (tests/lib/tmux-isolation.sh).
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
