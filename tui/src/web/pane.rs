@@ -329,10 +329,10 @@ impl Style {
                 "39" => self.coloured = false,
                 "49" => self.filled = false,
                 // The terminal's own 16 colours.
-                c if c.len() == 2 && c < "38" && c >= "30" => self.coloured = true,
-                c if c.len() == 2 && c < "98" && c >= "90" => self.coloured = true,
-                c if c.len() == 2 && c < "48" && c >= "40" => self.filled = true,
-                c if c.len() == 3 && c < "108" && c >= "100" => self.filled = true,
+                c if c.len() == 2 && ("30".."38").contains(&c) => self.coloured = true,
+                c if c.len() == 2 && ("90".."98").contains(&c) => self.coloured = true,
+                c if c.len() == 2 && ("40".."48").contains(&c) => self.filled = true,
+                c if c.len() == 3 && ("100".."108").contains(&c) => self.filled = true,
                 // A colour's own numbers follow it.
                 c @ ("38" | "48") => {
                     self.filled |= c == "48";

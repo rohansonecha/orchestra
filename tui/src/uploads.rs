@@ -132,7 +132,7 @@ mod tests {
         let id = save(&dir, &[0xFF, 0xD8, 0xFF, 1]).unwrap();
         assert_eq!(read(&dir, &id), Some(vec![0xFF, 0xD8, 0xFF, 1]));
         let text = attach(&Message::typed("look"), &[file(&dir, &id).unwrap()]).plain();
-        assert_eq!(ids(&text), [id.clone()]);
+        assert_eq!(ids(&text), std::slice::from_ref(&id));
         assert!(ids("[Attached image: /x/.orchestra/uploads/../../etc/passwd]").is_empty());
         assert!(ids(&format!("[Attached image: /elsewhere/{id}.jpg]")).is_empty());
 
