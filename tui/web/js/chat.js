@@ -133,7 +133,9 @@ const places = new Map();
 const NEAR = 48;
 
 function Thread({ data, onSentRef }) {
-  const { chat, items, earlier, live, activity, queued, outbox } = data;
+  const { chat, earlier, live, activity, queued, outbox } = data;
+  // A question that is still open is asked over the composer, not here too.
+  const items = useMemo(() => (chat.status === 'waiting' && data.prompt ? data.items.filter(i => i.type !== 'question' || i.answer != null) : data.items), [data.items, chat.status, !data.prompt]);
   const id = chat.id;
   const box = useRef(null);
   const inner = useRef(null);
@@ -258,18 +260,42 @@ function PromptBar({ id, prompt }) {
     return html`<div class="bar ask" role="region" aria-label="Question"><div class="bar-text"><b>The agent asks something in its terminal</b>
       ${prompt && html`<pre class="ask-text">${prompt.text}</pre>`}</div><div class="bar-buttons">${terminal}</div></div>`;
   }
-  const pick = async o => {
+  const send = async (o, ...then) => {
     setSent(say + o.key);
-    if (!await run(() => post(path('chats', id, 'keys'), { keys: [o.key], prompt: prompt.id }), '')) setSent(null);
+    const ok = await run(async () => {
+      await post(path('chats', id, 'keys'), { keys: [o.key], prompt: prompt.id });
+      for (const body of then) await post(path('chats', id, 'keys'), body);
+    }, '');
+    if (!ok) setSent(null);
+    return ok;
   };
-  const busy = sent && sent.startsWith(say);
+  const busy = !!sent && sent.startsWith(say);
+  const options = prompt.options.map(o => {
+    const tick = /^\[(.)\] ?(.*)$/.exec(o.label);
+    const label = tick ? tick[2] : o.label;
+    return { ...o, label, ticked: tick ? tick[1].trim() !== '' : null, own: /^type something/i.test(label) };
+  });
+  // "Next" and "Submit" end a question with boxes to tick.
+  const boxes = options.some(o => o.ticked !== null);
+  const ends = o => boxes && /^(next|submit)$/i.test(o.label);
+  const own = options.find(o => o.own);
+  const plain = !/[─│┌└╭╰]|\n.*\n/.test(prompt.text.trim());
   return html`<div class="bar ask column" role="region" aria-label="Question">
-    <pre class="ask-text" tabindex="0">${prompt.text}</pre>
-    <div class="ask-options">${prompt.options.map(o => html`<button type="button" key=${o.key} disabled=${busy} onClick=${() => pick(o)}>
-      ${!o.key.includes(' ') && o.key.length < 3 && html`<kbd>${o.key}</kbd>`}<span>${o.label}${o.description && html`<br /><small>${o.description}</small>`}</span>${sent === say + o.key && html`<${Spinner} size=${14} />`}</button>`)}</div>
-    <div class="ask-foot">${terminal}</div></div>`;
+    <pre class=${cx('ask-text', plain && 'plain')} tabindex="0">${prompt.text}</pre>
+    <div class="ask-options">${options.filter(o => !o.own && !ends(o)).map(o => html`<button type="button" key=${o.key} disabled=${busy}
+      role=${o.ticked === null ? undefined : 'checkbox'} aria-checked=${o.ticked === null ? undefined : String(o.ticked)} onClick=${() => send(o)}>
+      ${o.ticked !== null ? html`<i class="ask-tick">${o.ticked && html`<${Icon} name="check" size=${13} />`}</i>`
+        : !o.key.includes(' ') && o.key.length < 3 && html`<kbd>${o.key}</kbd>`}
+      <span>${o.label}${o.description && html`<br /><small>${o.description}</small>`}</span>${sent === say + o.key && html`<${Spinner} size=${14} />`}</button>`)}</div>
+    ${own && html`<form class="ask-own" onSubmit=${async e => {
+      e.preventDefault();
+      const field = e.currentTarget.querySelector('input');
+      const text = field.value.trim();
+      if (text && !busy && await send(own, { text }, { keys: ['Enter'] })) field.value = '';
+    }}><input class="input" placeholder="Or type your own answer" aria-label="Your own answer" autocomplete="off" disabled=${busy} />
+      <${Button} type="submit" size="small" disabled=${busy}>Answer<//></form>`}
+    <div class="ask-foot">${terminal}${options.filter(ends).map(o => html`<${Button} key=${o.key} size="small" kind="primary" busy=${sent === say + o.key} disabled=${busy} onClick=${() => send(o)}>${o.label}<//>`)}</div></div>`;
 }
-
 
 /** Why the last switch of the model failed, until it is closed. */
 const closed = new Map();

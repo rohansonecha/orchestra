@@ -91,7 +91,7 @@ function Call({ c }) {
       ${c.is_error && html`<span class="call-bad">failed</span>`}
       <${Icon} name="chevron-right" size=${14} class="turn" /></button>
     ${open && html`<div class="call-body">
-      ${isDiff(c) ? html`<${Diff} text=${c.input} />` : (!twice || !c.output) && html`<pre tabindex="0">${c.input}</pre>`}
+      ${isDiff(c) ? html`<${Diff} text=${c.input} />` : (!twice || !c.output) && html`<pre tabindex="0" class=${cx(c.tool === 'shell' && 'cmd')}>${c.input}</pre>`}
       ${running ? html`<div class="call-none">Still running…</div>`
         : c.output ? html`<pre tabindex="0" class=${cx('out', c.is_error && 'bad')}>${c.output}</pre>`
         : html`<div class="call-none">No output</div>`}
