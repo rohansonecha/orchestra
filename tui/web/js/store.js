@@ -259,20 +259,27 @@ const seen = new Map(); // outbox id: the last item when the row was first seen
 const MAX_SEEN = 200;
 const words = text => (text || '').replace(/\s+/g, ' ').trim();
 
-/** `outbox` without the rows being sent that are already in `items`: a message
- *  of the user with the same text, newer than the row. An equal text from
- *  before does not count ("yes", sent twice), nor one that another row took. */
-export function undelivered(outbox, items) {
+/** `outbox` without the rows being sent that the agent has already: a message
+ *  of the user with the same text, newer than the row, or one in `queued`. An
+ *  equal text from before does not count ("yes", sent twice), nor one that
+ *  another row took. Newer: it came after the row was first seen, or its time
+ *  says so, as when the page sees both for the first time at once. */
+export function undelivered(outbox, items, queued = []) {
   const taken = new Set();
+  const waiting = queued.map(words);
   const out = outbox.filter(row => {
     if (!seen.has(row.id)) seen.set(row.id, items.length ? items[items.length - 1].id : null);
     if (row.state !== 'sending') return true;
-    const mark = seen.get(row.id);
-    const from = mark === null ? 0 : items.findIndex(i => i.id === mark) + 1;
-    if (mark !== null && from === 0) return true; // that item is gone: show it
-    const item = items.slice(from).find(i => i.type === 'user' && !taken.has(i.id) && words(i.text) === words(row.text));
-    if (item) taken.add(item.id);
-    return !item;
+    const mark = seen.get(row.id), text = words(row.text);
+    const at = items.findIndex(i => i.id === mark);
+    // Without its mark (that item is gone) only the times tell.
+    const from = mark === null ? 0 : at < 0 ? items.length : at + 1;
+    const newer = (item, n) => n >= from || (row.at && item.at >= row.at);
+    const item = items.find((i, n) => i.type === 'user' && newer(i, n) && !taken.has(i.id) && words(i.text) === text);
+    if (item) { taken.add(item.id); return false; }
+    const place = waiting.indexOf(text);
+    if (place >= 0) waiting.splice(place, 1);
+    return place < 0;
   });
   while (seen.size > MAX_SEEN) seen.delete(seen.keys().next().value);
   return out.length === outbox.length ? outbox : out;

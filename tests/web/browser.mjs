@@ -92,6 +92,14 @@ const api = async path => {
 };
 const tasks = async title => (await api('state')).tasks.filter(t => t.title.includes(title));
 const said = async (chat, text) => (await api(`chats/${chat}`)).items.filter(i => i.type === 'user' && i.text === text).length;
+const KEPT = 'Your text is kept';
+const kept = () => page.locator('.toast', { hasText: KEPT });
+const sql = q => promisify(execFile)('sqlite3', ['-cmd', '.timeout 5000', `${HOME}/.orchestra/orchestra.db`, q]);
+/** Presses Send and tells, one frame later, whether the note of the failed send still shows. */
+const sendAgain = root => page.evaluate(([r, text]) => new Promise(done => {
+  document.querySelector(`${r} .cbox-send`).click();
+  requestAnimationFrame(() => done([...document.querySelectorAll('.toast')].some(t => t.textContent.includes(text))));
+}), [root, KEPT]);
 
 // ---- the steps ----
 
@@ -151,10 +159,10 @@ try {
     await newBox().fill('Beta task');
     await page.route('**/api/v2/tasks', async route => { await route.fetch(); await route.abort(); }, { times: 1 });
     await page.locator('.new-in .cbox-send').click();
-    await show(page.locator('.toast', { hasText: 'Your text is kept' }));
+    await show(kept());
     await boxIs(newBox(), 'Beta task');
     assert.equal((await tasks('Beta task')).length, 1); // it did arrive
-    await page.locator('.new-in .cbox-send').click();
+    assert.equal(await sendAgain('.new-in'), false, 'the note goes with the second send');
     await show(page.locator('.chat-head h1', { hasText: 'Beta task' }));
     assert.equal((await api('state')).tasks.length, 2);
   });
@@ -184,6 +192,25 @@ try {
     await show(answer('hello there'));
     await gone(page.locator('.pendings .msg')); // it is in the conversation, and only there
     assert.equal(await mine('hello there').count(), 1);
+  });
+
+  await step('a delivered message shows once', async () => {
+    // Its outbox row goes a moment after the agent has it. Put one there, so
+    // that the page sees both for the first time at once.
+    const item = (await api(`chats/${A}`)).items.find(i => i.type === 'user' && i.text === 'hello there');
+    const row = (id, at) => sql(`INSERT INTO outbox (id, session_id, kind, text, state, created_at, tried_at)
+      VALUES ('${id}', '${A}', 'reply', 'hello there', 'sending', ${at}, ${at})`);
+    await row('late-row', item.at);
+    await until('the server tells of the row', async () => (await api(`chats/${A}`)).outbox.length === 1);
+    await page.reload();
+    await show(answer('hello there'));
+    assert.equal(await mine('hello there').count(), 1);
+    // The same words sent later are another message.
+    await row('new-row', item.at + 1);
+    await show(page.locator('.pending.sending .msg', { hasText: 'hello there' }));
+    assert.equal(await mine('hello there').count(), 2);
+    await sql("DELETE FROM outbox WHERE id IN ('late-row', 'new-row')");
+    await gone(page.locator('.pendings .msg'));
   });
 
   await step('each chat keeps its own draft', async () => {
@@ -289,11 +316,11 @@ try {
     await page.locator('.link-state.off').waitFor({ state: 'attached' });
     await box().fill('over the restart');
     await send();
-    await show(page.locator('.toast', { hasText: 'Your text is kept' }));
+    await show(kept());
     again = spawn(BIN, ['serve', new URL(BASE).host], { stdio: 'ignore' });
     await page.locator('.link-state:not(.off)').waitFor({ state: 'attached' });
     await boxIs(box(), 'over the restart');
-    await send();
+    assert.equal(await sendAgain('.dock'), false, 'the note goes with the second send');
     await show(answer('over the restart')); // by the new event stream
     assert.equal(await said(B, 'over the restart'), 1);
   });
