@@ -453,6 +453,13 @@ pub(crate) struct App {
     pub(crate) kanban_phase: String,
     /// Selected card index within each phase column, by phase key.
     pub(crate) kanban_col_sel: HashMap<String, usize>,
+    /// First card shown in each phase column, by phase key.
+    pub(crate) kanban_col_scroll: HashMap<String, usize>,
+    /// The selection (see `selection_key`) the wheel scrolled out of view;
+    /// the board follows the selection again once it changes.
+    pub(crate) kanban_scrolled_off: Option<(String, String)>,
+    /// The selection when the board was last drawn.
+    pub(crate) kanban_drawn_selection: Option<(String, String)>,
     /// Session id of the selected card whose task moved column while the
     /// prompt bar held text; followed on the first reload after it empties.
     pub(crate) follow_pending: Option<String>,
@@ -673,6 +680,9 @@ impl App {
             phases,
             kanban_phase,
             kanban_col_sel: HashMap::new(),
+            kanban_col_scroll: HashMap::new(),
+            kanban_scrolled_off: None,
+            kanban_drawn_selection: None,
             follow_pending: None,
             saved_view: Default::default(),
             pending_row: None,
@@ -1088,6 +1098,9 @@ impl App {
             // The new tab shows no card until `b` is applied: keep this one.
             self.follow_pending = self.kanban_selected().map(|i| self.sessions[i].id.clone());
         }
+        if new.is_none() {
+            self.reset_scroll();
+        }
         self.kanban_project = new;
     }
 
@@ -1099,6 +1112,7 @@ impl App {
             .is_some_and(|p| !self.projects.contains(p))
         {
             self.kanban_project = None;
+            self.reset_scroll();
         }
     }
 
@@ -1251,6 +1265,83 @@ impl App {
     pub(crate) fn set_col_sel(&mut self, key: &str, i: usize) {
         self.rhs_hold = None;
         self.kanban_col_sel.insert(key.to_string(), i);
+    }
+
+    /// Forget the selected card and scroll position of every column (the
+    /// project filter changed).
+    pub(crate) fn reset_columns(&mut self) {
+        self.kanban_col_sel.clear();
+        self.reset_scroll();
+        self.rhs_hold = None;
+        self.preview_scroll = 0;
+    }
+
+    /// Forget the scroll position of every column, keeping the selection.
+    fn reset_scroll(&mut self) {
+        self.kanban_col_scroll.clear();
+        self.kanban_scrolled_off = None;
+    }
+
+    /// Names the selected card: its column and session, or its position
+    /// when it has no session yet.
+    pub(crate) fn selection_key(&self) -> (String, String) {
+        let card = match self.kanban_selected() {
+            Some(i) => self.sessions[i].id.clone(),
+            None => self.col_sel().to_string(),
+        };
+        (self.kanban_phase.clone(), card)
+    }
+
+    /// Scroll a column by `delta` cards (down is positive) without moving
+    /// the selection.
+    pub(crate) fn scroll_column(&mut self, key: &str, delta: isize) {
+        let Some(view) = self
+            .kanban_layout
+            .column_views
+            .iter()
+            .find(|v| v.key == key)
+        else {
+            return;
+        };
+        // Not `view.first`: several wheel steps can arrive between two frames.
+        let from = self.kanban_col_scroll.get(key).copied().unwrap_or(0);
+        let to = from.saturating_add_signed(delta).min(view.max_first);
+        if to == from {
+            return;
+        }
+        self.kanban_col_scroll.insert(key.to_string(), to);
+        // A selection that moved since the last frame has not been brought
+        // into view yet: keep following it.
+        let selection = Some(self.selection_key());
+        if key == self.kanban_phase && self.kanban_drawn_selection == selection {
+            self.kanban_scrolled_off = selection;
+        }
+    }
+
+    /// Move the selection by the number of cards its column shows, stopping
+    /// at the first and last card.
+    pub(crate) fn kanban_page_row(&mut self, direction: isize) {
+        let key = self.kanban_phase.clone();
+        let len = self.column_len(&key);
+        if len == 0 {
+            return;
+        }
+        let page = self
+            .kanban_layout
+            .column_views
+            .iter()
+            .find(|v| v.key == key)
+            .map_or(1, |v| v.shown.max(1));
+        self.follow_pending = None;
+        self.kanban_scrolled_off = None;
+        let cur = self.col_sel().min(len - 1);
+        let next = cur
+            .saturating_add_signed(direction * page as isize)
+            .min(len - 1);
+        self.set_col_sel(&key, next);
+        if next != cur {
+            self.preview_scroll = 0;
+        }
     }
 
     /// Default agent/model for a Kanban phase (cached from the phases table, else global default).
@@ -1780,6 +1871,7 @@ impl App {
 
     pub(crate) fn kanban_move_col(&mut self, delta: isize) {
         self.follow_pending = None;
+        self.kanban_scrolled_off = None;
         self.rhs_hold = None;
         let cols = self.board_columns();
         let cur_i = cols
@@ -1803,6 +1895,7 @@ impl App {
 
     pub(crate) fn kanban_move_row(&mut self, delta: isize) {
         self.follow_pending = None;
+        self.kanban_scrolled_off = None;
         self.rhs_hold = None;
         let ci = self.kanban_phase.clone();
         let len = self.column_len(&ci);
@@ -1937,9 +2030,7 @@ impl App {
             Ok(p) => {
                 self.projects = self.db.list_projects();
                 self.kanban_project = Some(p.clone());
-                self.kanban_col_sel.clear();
-                self.rhs_hold = None;
-                self.preview_scroll = 0;
+                self.reset_columns();
                 self.status_message = format!("Project '{p}' ready");
             }
             Err(e) => self.status_message = format!("Could not create project: {e}"),
@@ -9154,6 +9245,175 @@ mod tests {
             mouse(MouseEventKind::Up(MouseButton::Left), end, y),
         );
         assert_eq!(app.clipboard_out.as_deref(), Some("Prompt for b"));
+    }
+
+    /// `board_app` with 20 tasks in Plan and 20 in Implementation, drawn once.
+    fn crowded_app() -> App {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut sessions = Vec::new();
+        for (letter, phase) in [("t", "plan"), ("i", "implementation")] {
+            for n in 0..20 {
+                let s = session(&format!("{letter}{n:02}"), SessionState::Idle);
+                db.create_task(&s.id, "default", IngestKind::Feature, phase, None)
+                    .unwrap();
+                sessions.push(s);
+            }
+        }
+        let mut app = App::from_parts(db, sessions, None, "/tmp".into(), Config::default());
+        app.mode = ViewMode::Kanban;
+        app.kanban_phase = "plan".into();
+        app.set_col_sel("plan", 0);
+        draw_buffer(&mut app, 160, 40);
+        app
+    }
+
+    fn column_view(app: &App, key: &str) -> kanban_view::ColumnView {
+        let views = &app.kanban_layout.column_views;
+        views.iter().find(|v| v.key == key).unwrap().clone()
+    }
+
+    /// One wheel step over the middle of column `key`.
+    fn wheel(app: &mut App, key: &str, down: bool) {
+        use crossterm::event::MouseEventKind;
+        let r = column_view(app, key).rect;
+        let kind = if down {
+            MouseEventKind::ScrollDown
+        } else {
+            MouseEventKind::ScrollUp
+        };
+        crate::keys::handle_mouse(app, mouse(kind, r.x + r.width / 2, r.y + r.height / 2));
+    }
+
+    fn board_key(
+        app: &mut App,
+        code: crossterm::event::KeyCode,
+        modifiers: crossterm::event::KeyModifiers,
+    ) {
+        crate::keys::handle_kanban_key(app, crossterm::event::KeyEvent::new(code, modifiers));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_column_under_it() {
+        let mut app = crowded_app();
+        let mode = app.input_mode;
+        wheel(&mut app, "implementation", true);
+        wheel(&mut app, "implementation", true);
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "implementation").first, 2);
+        assert_eq!(column_view(&app, "plan").first, 0);
+        assert_eq!(app.kanban_phase, "plan");
+        assert_eq!(app.col_sel(), 0);
+        assert!(app.input_mode == mode);
+    }
+
+    #[test]
+    fn the_wheel_can_leave_the_selected_card() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = crowded_app();
+        for _ in 0..5 {
+            wheel(&mut app, "plan", true);
+        }
+        draw_buffer(&mut app, 160, 40);
+        let v = column_view(&app, "plan");
+        assert_eq!((v.first, v.selected_visible), (5, false));
+        app.reload_tasks();
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "plan").first, 5);
+        board_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        draw_buffer(&mut app, 160, 40);
+        assert!(column_view(&app, "plan").selected_visible);
+    }
+
+    #[test]
+    fn the_wheel_stops_at_both_ends() {
+        let mut app = crowded_app();
+        for _ in 0..100 {
+            wheel(&mut app, "plan", true);
+        }
+        draw_buffer(&mut app, 160, 40);
+        let v = column_view(&app, "plan");
+        assert!(v.max_first > 0);
+        assert_eq!(v.first, v.max_first);
+        wheel(&mut app, "plan", false);
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "plan").first, v.max_first - 1);
+        for _ in 0..100 {
+            wheel(&mut app, "plan", false);
+        }
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "plan").first, 0);
+    }
+
+    #[test]
+    fn arrows_keep_the_selected_card_in_view() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = crowded_app();
+        for step in 1..=21 {
+            board_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+            draw_buffer(&mut app, 160, 40);
+            assert_eq!(app.col_sel(), step % 20);
+            assert!(column_view(&app, "plan").selected_visible, "step {step}");
+        }
+    }
+
+    #[test]
+    fn shift_arrows_move_by_a_screenful() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = crowded_app();
+        let shown = column_view(&app, "plan").shown;
+        board_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        assert_eq!(app.col_sel(), shown);
+        for _ in 0..20 {
+            draw_buffer(&mut app, 160, 40);
+            board_key(&mut app, KeyCode::Down, KeyModifiers::SHIFT);
+        }
+        assert_eq!(app.col_sel(), 19);
+        for _ in 0..20 {
+            draw_buffer(&mut app, 160, 40);
+            board_key(&mut app, KeyCode::Up, KeyModifiers::SHIFT);
+        }
+        assert_eq!(app.col_sel(), 0);
+    }
+
+    #[test]
+    fn changing_the_project_filter_resets_the_scroll() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = crowded_app();
+        wheel(&mut app, "implementation", true);
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "implementation").first, 1);
+        board_key(&mut app, KeyCode::Char('1'), KeyModifiers::NONE);
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "implementation").first, 0);
+    }
+
+    #[test]
+    fn a_wheel_step_right_after_arrows_keeps_the_selection_in_view() {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let mut app = crowded_app();
+        for _ in 0..10 {
+            board_key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        wheel(&mut app, "plan", true);
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(app.col_sel(), 10);
+        assert!(column_view(&app, "plan").selected_visible);
+    }
+
+    #[test]
+    fn a_deleted_open_project_resets_the_scroll() {
+        let mut app = crowded_app();
+        app.kanban_project = Some("default".into());
+        draw_buffer(&mut app, 160, 40);
+        for _ in 0..4 {
+            wheel(&mut app, "implementation", true);
+        }
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "implementation").first, 4);
+        app.apply_projects(vec!["other".into()]);
+        assert_eq!(app.kanban_project, None);
+        draw_buffer(&mut app, 160, 40);
+        assert_eq!(column_view(&app, "implementation").first, 0);
     }
 
     #[test]
