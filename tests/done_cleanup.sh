@@ -1,9 +1,10 @@
 #!/bin/bash
 # tests/done_cleanup.sh — without a board open, `orchestra watch` stops the
 # finished workers of an open task and cleans up a Done task: its agents,
-# worktree and merged branch go, uncommitted work stays on its branch.
+# worktree and merged branch go, uncommitted work stays on its branch. A
+# worker at work is waited for first.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
-# on a private tmux socket and a temp HOME. Takes about two minutes.
+# on a private tmux socket and a temp HOME. Takes about three minutes.
 set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -119,6 +120,37 @@ check "done: the orchestrator is stopped" "$(yes_if stopped "$ORCH")" yes
 check "done: uncommitted work is on the kept branch" "$(git -C "$REPO" show "$BRANCH:left.txt" 2>&1)" left
 ONE="$TASK"
 
+echo "--- Done, while a worker works ---"
+new_task busy
+wait_ready "$ORCH"
+BUSY="$TASK"
+BRIEF="$HOME/.orchestra/tasks/$TASK/impl-plan.md"
+mkdir -p "$(dirname "$BRIEF")"
+printf '> status: in_progress; waiting_for: none; round: 1\n\n# the brief\n' > "$BRIEF"
+echo works > "$HOME/fake-mode"
+run_in "$HOME" task worker start --task "$TASK" --role implementer --brief "$BRIEF" --parallel --same-card
+W="$(sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT")"
+[ -n "$W" ] || { echo "no worker: $OUT"; exit 1; }
+wait_ready "$W"
+echo box > "$HOME/fake-mode"
+mid_turn() { tmux capture-pane -p -t "=$W:" | grep -q "esc to interrupt"; }
+waits_logged() { grep -q "cleanup waits for $W (mid-turn)" "$HOME/.orchestra/logs/cleanup.log"; }
+touch "$HOME/fake-work"
+check "busy: the worker works" "$(yes_if until_true 10 mid_turn)" yes
+echo half > "$WT/half.txt"
+run_in "$HOME" task move done --task "$TASK"
+check "busy: move to done: exit 0" "$RC $([ "$RC" = 0 ] || echo "$OUT")" "0 "
+backdate "$TASK"
+check "busy: the log says who is waited for" "$(yes_if until_true 40 waits_logged)" yes
+sleep 20 # one more pass
+check "busy: the worker still runs" "$(yes_if runs "$W")" yes
+check "busy: the worktree stays" "$(yes_if test -d "$WT")" yes
+echo whole > "$WT/half.txt"
+touch "$HOME/fake-worked"
+check "busy: the worktree goes once the worker is idle" "$(yes_if until_true 40 gone "$WT")" yes
+check "busy: the worker is stopped" "$(yes_if stopped "$W")" yes
+check "busy: its last uncommitted work is on the branch" "$(git -C "$REPO" show "$BRANCH:half.txt" 2>&1)" whole
+
 echo "--- Done, with nothing changed ---"
 new_task two
 wait_ready "$ORCH"
@@ -131,7 +163,7 @@ check "merged: the branch is deleted" "$(yes_if until_true 10 no_branch "$BRANCH
 # The row is written at the end of a cleanup.
 until_true 10 cleaned "$TASK" || true
 check "database: one row per task, nothing kept" \
-    "$(sql "select task_id || ':' || kept from cleanups" | sort)" "$(printf '%s:\n' "$ONE" "$TASK" | sort)"
+    "$(sql "select task_id || ':' || kept from cleanups" | sort)" "$(printf '%s:\n' "$ONE" "$BUSY" "$TASK" | sort)"
 if [ "$FAIL" -ne 0 ]; then
     for log in watch cleanup; do
         echo "$log.log:"; tail -20 "$HOME/.orchestra/logs/$log.log" 2>/dev/null || true

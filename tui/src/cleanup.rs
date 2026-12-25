@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
-use crate::app::{classify_pane, pane_capture, pane_state, PaneState};
+use crate::app::{background_work, classify_pane, pane_capture, PaneState};
 use crate::cargo_share;
 use crate::db::{CleanupRow, Db, Member, TaskRecord, WorkerBrief};
 use crate::docs::{self, DocStatus};
@@ -139,6 +140,58 @@ pub fn session_may_stop(f: StopFacts) -> bool {
     f.pane == PaneState::Idle && !f.attached && !f.looping && !f.waited_on
 }
 
+/// A Done task waits at most this long for workers at work. Claude Code ends
+/// a foreground command after 10 minutes at most, so a test run and a commit
+/// fit; what is still uncommitted then is saved on the branch.
+pub const BUSY_WORKER_SECS: u64 = 1800;
+
+/// A running session of a Done task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoneMember {
+    pub session_id: String,
+    pub name: String,
+    pub role: Role,
+    pub stop: StopFacts,
+    /// Shells or monitors it started still run; a stop would kill them.
+    pub background: bool,
+}
+
+impl DoneMember {
+    fn new(m: &Member, s: &Session, (stop, background): (StopFacts, bool)) -> Self {
+        DoneMember {
+            session_id: m.session_id.clone(),
+            name: s.name.clone(),
+            role: m.role,
+            stop,
+            background,
+        }
+    }
+
+    /// Why it should not be stopped now; None when it may be. Background work
+    /// counts only for workers: an orchestrator may leave a server running.
+    fn busy(&self) -> Option<&'static str> {
+        let background = self.background && self.role != Role::Orchestrator;
+        if session_may_stop(self.stop) && !background {
+            return None;
+        }
+        Some(match self.stop.pane {
+            _ if self.stop.attached => "open in tmux",
+            PaneState::Working => "mid-turn",
+            PaneState::Waiting => "on a question",
+            PaneState::Idle if self.stop.looping => "has a /loop",
+            PaneState::Idle => "background work runs",
+        })
+    }
+
+    /// `busy`, when the cleanup still waits for it after `waited` seconds:
+    /// without limit for the orchestrator and for a session Rohan has open.
+    fn holds(&self, waited: u64) -> Option<&'static str> {
+        let no_limit = self.role == Role::Orchestrator || self.stop.attached;
+        self.busy()
+            .filter(|_| no_limit || waited < BUSY_WORKER_SECS)
+    }
+}
+
 /// Stop a member's agent and log why. False when this call did not stop it
 /// (see `session::stop`).
 pub fn stop_member(sess: &mut Session, why: &str) -> bool {
@@ -150,10 +203,11 @@ pub fn stop_member(sess: &mut Session, why: &str) -> bool {
 }
 
 /// After a task moved to `to` (CLI, PWA or TUI): stop its finished workers,
-/// or every worker when it moved to Done. Only running agents whose
-/// pane is idle are stopped. The orchestrator is left alone: a Done task is
-/// cleaned up later by `orchestra watch` (`tidy`), once the orchestrator has
-/// had its notice and gone idle. Returns the names stopped.
+/// or every worker when it moved to Done. Only running agents that are not at
+/// work are stopped (`session_may_stop`; for Done also `DoneMember::busy`).
+/// The orchestrator is left alone: a Done task is cleaned up later by
+/// `orchestra watch` (`tidy`), once the orchestrator has had its notice and
+/// gone idle. Returns the names stopped.
 pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     let mut stopped = Vec::new();
     let Some(task) = db.task(task_id) else {
@@ -167,6 +221,8 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
     if done {
         crate::artifact::end_of_task(db, task_id, "its task is done");
     }
+    let live = session::tmux_sessions();
+    let now = session::unix_now();
     for m in db.members_of(task_id) {
         let finished = || {
             let docs = member_docs(&dir, &briefs, &m.session_id, m.role);
@@ -178,7 +234,16 @@ pub fn after_move(db: &Db, task_id: &str, to: &str) -> Vec<String> {
         let Some(mut sess) = spawn::find_session(&m.session_id) else {
             continue;
         };
-        if !session::tmux_alive(&sess.name) || pane_state(&sess.name) != PaneState::Idle {
+        if !live.contains_key(&sess.name) {
+            continue;
+        }
+        let seen = look(&sess, &live, now);
+        let may_stop = if done {
+            DoneMember::new(&m, &sess, seen).busy().is_none()
+        } else {
+            session_may_stop(seen.0)
+        };
+        if !may_stop {
             continue;
         }
         let why = if done {
@@ -222,17 +287,43 @@ pub struct TidyTask {
     /// When it moved to Done (its last phase transition), if it is in Done.
     pub done_at: Option<u64>,
     pub cleanup: Option<CleanupRow>,
-    /// Its running orchestrator; None when it is stopped or there is none.
-    /// Cleanup waits until `session_may_stop` allows stopping it.
-    pub orchestrator: Option<StopFacts>,
+    /// Its running sessions, orchestrator included, when it is Done.
+    pub running: Vec<DoneMember>,
+    /// Seconds its cleanup has waited for them so far (`note_waits`).
+    pub waited: u64,
     pub members: Vec<TidyMember>,
+}
+
+impl TidyTask {
+    /// It is time to clean it up, if none of its sessions holds that up.
+    fn due(&self, now: u64) -> bool {
+        self.done
+            && self
+                .done_at
+                .is_some_and(|d| now.saturating_sub(d) >= DONE_GRACE_SECS)
+            && needs_cleaning(self.cleanup.as_ref(), now)
+    }
+
+    /// Whom its cleanup waits for and why, for the log; empty: nobody.
+    fn held(&self) -> String {
+        let held = |m: &DoneMember| {
+            m.holds(self.waited)
+                .map(|why| format!("{} ({why})", m.name))
+        };
+        self.running
+            .iter()
+            .filter_map(held)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// What `tidy` should do in this pass.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TidyPlan {
-    /// Session ids of finished workers to stop.
-    pub stop: Vec<String>,
+    /// Sessions to stop, by id, and why: finished workers of open tasks, and
+    /// workers of Done tasks still at work after `BUSY_WORKER_SECS`.
+    pub stop: Vec<(String, String)>,
     /// One Done task to clean up.
     pub clean: Option<String>,
 }
@@ -255,21 +346,73 @@ pub fn plan_tidy(tasks: &[TidyTask], now: u64) -> TidyPlan {
                 .last_write
                 .is_some_and(|w| now.saturating_sub(w) < RECENT_WRITE_SECS);
             if m.role != Role::Orchestrator && m.finished && session_may_stop(m.stop) && !recent {
-                plan.stop.push(m.session_id.clone());
+                let why = format!(
+                    "task {} is past its phase; {} done",
+                    short(&t.id),
+                    m.role.doc().file
+                );
+                plan.stop.push((m.session_id.clone(), why));
             }
         }
     }
-    plan.clean = tasks
-        .iter()
-        .find(|t| {
-            t.done
-                && t.orchestrator.is_none_or(session_may_stop)
-                && t.done_at
-                    .is_some_and(|d| now.saturating_sub(d) >= DONE_GRACE_SECS)
-                && needs_cleaning(t.cleanup.as_ref(), now)
-        })
-        .map(|t| t.id.clone());
+    for t in tasks.iter().filter(|t| t.due(now) && t.held().is_empty()) {
+        let busy: Vec<_> = t
+            .running
+            .iter()
+            .filter_map(|m| Some((m, m.busy()?)))
+            .collect();
+        if busy.is_empty() {
+            plan.clean.get_or_insert_with(|| t.id.clone());
+        }
+        // Cleaned up by a later pass: commands it started may still write.
+        for (m, why) in busy {
+            let why = format!(
+                "task {} is done; {why} after waiting {} minutes",
+                short(&t.id),
+                t.waited / 60
+            );
+            plan.stop.push((m.session_id.clone(), why));
+        }
+    }
     plan
+}
+
+/// The wait of a Done task for its sessions at work.
+struct Wait {
+    since: u64,
+    /// `TidyTask::held` as last logged.
+    logged: String,
+}
+
+/// The waits by task id. In memory: a restart of the watcher gives every
+/// worker the full time again, and one that was down cuts nobody off.
+static WAITS: Mutex<Option<HashMap<String, Wait>>> = Mutex::new(None);
+
+/// Set `waited` of the tasks due for cleanup, start the waits of those that
+/// are held up, and forget the others. Returns the lines to log: one when a
+/// task starts to wait, and one when whom it waits for changes.
+fn note_waits(waits: &mut HashMap<String, Wait>, tasks: &mut [TidyTask], now: u64) -> Vec<String> {
+    waits.retain(|id, _| tasks.iter().any(|t| &t.id == id && t.due(now)));
+    let mut lines = Vec::new();
+    for t in tasks.iter_mut().filter(|t| t.due(now)) {
+        t.waited = waits.get(&t.id).map_or(0, |w| now.saturating_sub(w.since));
+        let held = t.held();
+        if held.is_empty() {
+            continue;
+        }
+        let wait = waits.entry(t.id.clone()).or_insert(Wait {
+            since: now,
+            logged: String::new(),
+        });
+        if wait.logged != held {
+            lines.push(format!(
+                "task {} is done; cleanup waits for {held}",
+                short(&t.id)
+            ));
+            wait.logged = held;
+        }
+    }
+    lines
 }
 
 /// Seconds between two passes of `tidy`.
@@ -296,7 +439,7 @@ fn overdue(started: u64, now: u64) -> bool {
 
 /// Called by the watcher every 5 s: runs `tidy` every `TIDY_SECS` on a thread
 /// of its own, since a cleanup can outlast the watcher's lease. Without
-/// `clean` it only stops finished workers and idle sessions.
+/// `clean` it only stops sessions.
 pub fn tick(now: u64, clean: bool) {
     if now < NEXT.load(Ordering::SeqCst)
         || STARTED
@@ -340,30 +483,25 @@ fn tidy(clean: bool) -> Result<(), String> {
     let now = session::unix_now();
     let sessions = session::load_sessions_with(&live);
     let procs = session::claude_procs();
-    let tasks = tidy_input(
+    let mut tasks = tidy_input(
         &db,
         &paths::tasks_dir(),
         &sessions,
         &live,
         now,
-        |s| stop_facts(s, &live, now),
+        |s| look(s, &live, now),
         |s| last_write(&session::followed(s, &procs)),
     );
+    {
+        let mut waits = WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        for line in note_waits(waits.get_or_insert_with(HashMap::new), &mut tasks, now) {
+            log(&line);
+        }
+    }
     let plan = plan_tidy(&tasks, now);
-    for t in &tasks {
-        for m in &t.members {
-            if !plan.stop.contains(&m.session_id) {
-                continue;
-            }
-            let Some(mut s) = spawn::find_session(&m.session_id) else {
-                continue;
-            };
-            let why = format!(
-                "task {} is past its phase; {} done",
-                short(&t.id),
-                m.role.doc().file
-            );
-            stop_member(&mut s, &why);
+    for (id, why) in &plan.stop {
+        if let Some(mut s) = spawn::find_session(id) {
+            stop_member(&mut s, why);
         }
     }
     // Before the cleanup, which can take a minute.
@@ -374,14 +512,14 @@ fn tidy(clean: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Read again just before a cleanup, which stops the orchestrator whatever it
-/// does: the task is still Done, and no orchestrator of it is at work. False
-/// when that cannot be read; the next pass tries again.
+/// Read again just before a cleanup, which stops every session of the task
+/// whatever it does: the task is still Done, and none of its sessions is at
+/// work. False when that cannot be read; the next pass tries again.
 fn may_clean(db: &Db, task_id: &str, now: u64) -> bool {
     let live = session::tmux_sessions();
     !live.is_empty()
         && may_clean_with(db, task_id, &live, spawn::find_session, |s| {
-            stop_facts(s, &live, now)
+            look(s, &live, now)
         })
 }
 
@@ -391,7 +529,7 @@ fn may_clean_with(
     task_id: &str,
     live: &HashMap<String, bool>,
     find: impl Fn(&str) -> Option<Session>,
-    facts: impl Fn(&Session) -> StopFacts,
+    look: impl Fn(&Session) -> (StopFacts, bool),
 ) -> bool {
     let (Some(task), Ok(phases), Ok(members)) = (
         db.task(task_id),
@@ -403,21 +541,20 @@ fn may_clean_with(
     phases.is_last(&task.phase)
         && members
             .iter()
-            .filter(|m| m.role == Role::Orchestrator)
-            .filter_map(|m| find(&m.session_id))
-            .filter(|s| live.contains_key(&s.name))
-            .all(|s| session_may_stop(facts(&s)))
+            .filter_map(|m| Some((m, find(&m.session_id)?)))
+            .filter(|(_, s)| live.contains_key(&s.name))
+            .all(|(m, s)| DoneMember::new(m, &s, look(&s)).busy().is_none())
 }
 
 /// What `plan_tidy` decides on: the open tasks with their running workers,
-/// and the Done tasks that need cleaning.
+/// and the Done tasks that need cleaning with all their running sessions.
 fn tidy_input(
     db: &Db,
     tasks_dir: &Path,
     sessions: &[Session],
     live: &HashMap<String, bool>,
     now: u64,
-    facts: impl Fn(&Session) -> StopFacts,
+    look: impl Fn(&Session) -> (StopFacts, bool),
     last_write: impl Fn(&Session) -> Option<u64>,
 ) -> Vec<TidyTask> {
     let phases = db.phases();
@@ -434,7 +571,8 @@ fn tidy_input(
             done: phases.is_last(&t.phase),
             done_at: None,
             cleanup: None,
-            orchestrator: None,
+            running: Vec::new(),
+            waited: 0,
             members: Vec::new(),
         };
         if tidy.done {
@@ -443,11 +581,10 @@ fn tidy_input(
                 continue;
             }
             tidy.done_at = db.transitions_for(&t.id).last().map(|t| t.created_at);
-            tidy.orchestrator = members
+            tidy.running = members
                 .iter()
-                .filter(|m| m.role == Role::Orchestrator)
-                .find_map(running)
-                .map(&facts);
+                .filter_map(|m| running(m).map(|s| DoneMember::new(m, s, look(s))))
+                .collect();
         } else {
             let briefs = db.worker_briefs(&t.id);
             let dir = tasks_dir.join(&t.id);
@@ -459,7 +596,7 @@ fn tidy_input(
                     role: m.role,
                     stop: StopFacts {
                         waited_on: docs.waited_on,
-                        ..facts(s)
+                        ..look(s).0
                     },
                     finished: member_finished(&phases, &t, m.role, docs),
                     last_write: last_write(s),
@@ -488,6 +625,12 @@ pub(crate) fn stop_facts(s: &Session, live: &HashMap<String, bool>, now: u64) ->
         looping: live.contains_key(&crate::commands::loop_tmux_name(&s.name)),
         waited_on: false,
     }
+}
+
+/// `stop_facts`, and whether background work of the session runs.
+fn look(s: &Session, live: &HashMap<String, bool>, now: u64) -> (StopFacts, bool) {
+    let background = pane_capture(&s.name, 12).is_some_and(|t| background_work(&t).is_some());
+    (stop_facts(s, live, now), background)
 }
 
 /// When a session's conversation was last written to (unix seconds).
@@ -913,7 +1056,8 @@ mod tests {
             done,
             done_at: None,
             cleanup: None,
-            orchestrator: None,
+            running: Vec::new(),
+            waited: 0,
             members: Vec::new(),
         }
     }
@@ -923,6 +1067,136 @@ mod tests {
             done_at: Some(NOW - since),
             ..task(id, true)
         }
+    }
+
+    fn running(id: &str, role: Role, stop: StopFacts) -> DoneMember {
+        DoneMember {
+            session_id: id.into(),
+            name: id.into(),
+            role,
+            stop,
+            background: false,
+        }
+    }
+
+    fn pane(pane: PaneState) -> StopFacts {
+        StopFacts { pane, ..idle() }
+    }
+
+    fn stop_ids(plan: &TidyPlan) -> Vec<&str> {
+        plan.stop.iter().map(|(id, _)| id.as_str()).collect()
+    }
+
+    #[test]
+    fn a_done_task_waits_for_busy_sessions() {
+        let attached = StopFacts {
+            attached: true,
+            ..idle()
+        };
+        let looping = StopFacts {
+            looping: true,
+            ..idle()
+        };
+        let (working, waiting) = (pane(PaneState::Working), pane(PaneState::Waiting));
+        let (w, o) = (Role::Implementer, Role::Orchestrator);
+        // Role, facts, background work; why it is busy, held up to the
+        // limit, held after it.
+        let cases = [
+            (w, idle(), false, None, false, false),
+            (w, working, false, Some("mid-turn"), true, false),
+            (w, waiting, false, Some("on a question"), true, false),
+            (w, attached, false, Some("open in tmux"), true, true),
+            (w, looping, false, Some("has a /loop"), true, false),
+            (w, idle(), true, Some("background work runs"), true, false),
+            (o, idle(), false, None, false, false),
+            (o, working, false, Some("mid-turn"), true, true),
+            (o, waiting, false, Some("on a question"), true, true),
+            (o, attached, false, Some("open in tmux"), true, true),
+            (o, looping, false, Some("has a /loop"), true, true),
+            (o, idle(), true, None, false, false),
+        ];
+        for (role, stop, background, why, before, after) in cases {
+            let m = DoneMember {
+                background,
+                ..running("s", role, stop)
+            };
+            assert_eq!(m.busy(), why, "{m:?}");
+            assert_eq!(m.holds(BUSY_WORKER_SECS - 1).is_some(), before, "{m:?}");
+            assert_eq!(m.holds(BUSY_WORKER_SECS).is_some(), after, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn tidy_stops_busy_workers_of_a_done_task_after_the_limit() {
+        let held = |orch: StopFacts, worker: StopFacts, waited: u64| TidyTask {
+            running: vec![
+                running("orch", Role::Orchestrator, orch),
+                running("impl", Role::Implementer, worker),
+            ],
+            waited,
+            ..done_task("t", 600)
+        };
+        let working = pane(PaneState::Working);
+        let attached = StopFacts {
+            attached: true,
+            ..working
+        };
+        for t in [
+            held(idle(), working, BUSY_WORKER_SECS - 1),
+            held(idle(), attached, BUSY_WORKER_SECS),
+            held(working, working, BUSY_WORKER_SECS),
+        ] {
+            assert_eq!(
+                plan_tidy(std::slice::from_ref(&t), NOW),
+                TidyPlan::default(),
+                "{t:?}"
+            );
+        }
+        let plan = plan_tidy(&[held(idle(), working, BUSY_WORKER_SECS)], NOW);
+        assert_eq!(stop_ids(&plan), ["impl"]);
+        assert!(
+            plan.stop[0].1.contains("mid-turn after waiting 30 minutes"),
+            "{plan:?}"
+        );
+        assert_eq!(plan.clean, None);
+        // A held task does not hold up the next one.
+        let plan = plan_tidy(&[held(idle(), working, 0), done_task("next", 600)], NOW);
+        assert_eq!(plan.stop, []);
+        assert_eq!(plan.clean.as_deref(), Some("next"));
+    }
+
+    #[test]
+    fn waits_are_counted_and_logged_once() {
+        let mut waits = HashMap::new();
+        let mut tasks = [TidyTask {
+            running: vec![running("impl", Role::Implementer, pane(PaneState::Working))],
+            ..done_task("t", 600)
+        }];
+        let lines = note_waits(&mut waits, &mut tasks, NOW);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("impl (mid-turn)"), "{lines:?}");
+        assert_eq!(tasks[0].waited, 0);
+
+        assert!(note_waits(&mut waits, &mut tasks, NOW + 15).is_empty());
+        assert_eq!(tasks[0].waited, 15);
+
+        tasks[0].running[0].stop = pane(PaneState::Waiting);
+        let lines = note_waits(&mut waits, &mut tasks, NOW + 30);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("on a question"), "{lines:?}");
+        assert_eq!(tasks[0].waited, 30, "not started again");
+
+        let limit = NOW + BUSY_WORKER_SECS;
+        assert!(note_waits(&mut waits, &mut tasks, limit).is_empty());
+        assert_eq!(tasks[0].held(), "");
+        assert!(waits.contains_key("t"));
+
+        tasks[0].cleanup = Some(CleanupRow {
+            checked_at: limit,
+            kept: String::new(),
+        });
+        assert!(note_waits(&mut waits, &mut tasks, limit).is_empty());
+        assert!(waits.is_empty());
     }
 
     #[test]
@@ -957,7 +1231,7 @@ mod tests {
                 ..worker("orch")
             },
         ];
-        assert_eq!(plan_tidy(&[t], NOW).stop, vec!["stop".to_string()]);
+        assert_eq!(stop_ids(&plan_tidy(&[t], NOW)), ["stop"]);
     }
 
     #[test]
@@ -966,7 +1240,7 @@ mod tests {
         assert_eq!(plan_tidy(&[done_task("t", 30)], NOW).clean, None);
         // Busy orchestrator → wait.
         let with = |f: StopFacts| TidyTask {
-            orchestrator: Some(f),
+            running: vec![running("orch", Role::Orchestrator, f)],
             ..done_task("t", 600)
         };
         for busy in [
@@ -1090,7 +1364,7 @@ mod tests {
                 &sessions,
                 &live,
                 NOW,
-                |_| facts,
+                |_| (facts, false),
                 |_| Some(NOW - 7),
             )
         };
@@ -1116,8 +1390,15 @@ mod tests {
         let got = input(&db, &["orch", "runs"]);
         assert_eq!(got.len(), 1);
         assert!(got[0].done && got[0].done_at.is_some(), "{got:?}");
-        assert_eq!(got[0].orchestrator, Some(facts));
-        assert_eq!(input(&db, &["runs"])[0].orchestrator, None);
+        let member = |id: &str, role| DoneMember {
+            name: format!("tmux-{id}"),
+            ..running(id, role, facts)
+        };
+        let runs = member("runs", Role::Implementer);
+        let mut all = got[0].running.clone();
+        all.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        assert_eq!(all, [member("orch", Role::Orchestrator), runs.clone()]);
+        assert_eq!(input(&db, &["runs"])[0].running, [runs]);
 
         db.record_cleanup(&t.id, "").unwrap();
         assert!(input(&db, &["orch", "runs"]).is_empty());
@@ -1143,17 +1424,18 @@ mod tests {
         let may = |db: &Db, running: &str, pane: PaneState| {
             let live = HashMap::from([(running.to_string(), false)]);
             let facts = StopFacts { pane, ..idle() };
-            may_clean_with(db, &t.id, &live, find, |_| facts)
+            may_clean_with(db, &t.id, &live, find, |_| (facts, false))
         };
         assert!(may(&db, "tmux-orch", PaneState::Idle));
         assert!(!may(&db, "tmux-orch", PaneState::Working));
-        assert!(may(&db, "tmux-impl", PaneState::Working), "it is stopped");
+        assert!(!may(&db, "tmux-impl", PaneState::Working));
+        assert!(may(&db, "tmux-impl", PaneState::Idle));
         assert!(!may_clean_with(
             &db,
             "no such task",
             &HashMap::new(),
             find,
-            |_| idle()
+            |_| (idle(), false)
         ));
         db.move_phase(&t.id, "done", "review", None).unwrap();
         assert!(!may(&db, "tmux-orch", PaneState::Idle), "moved back");
