@@ -68,6 +68,9 @@ jobs:
       - name: let the tests make namespaces
         # tests/remote.sh runs each stand-in Sailbox in its own.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: a stand-in for an installed orchestra command
+        # tests/e2e.sh fails if a test repoints it.
+        run: sudo ln -s /opt/orchestra/tui/target/release/orchestra /usr/local/bin/orchestra
       - name: shell tests
         # With its own temp dir: a test that leaves a folder behind fails.
         run: |
