@@ -40,7 +40,8 @@ echo 'pub fn one() -> i32 { 1 }' > "$HOME/dep/src/lib.rs"
 git -C "$HOME/dep" init -q
 commit "$HOME/dep"
 
-REPO="$HOME/repo"
+# Below a folder with this name: the guard must not take it for its own.
+REPO="$HOME/worktrees/repo"
 mkdir -p "$REPO/src" "$REPO/mem/src" "$REPO/outside/src"
 cat > "$REPO/Cargo.toml" <<EOF2
 [package]
@@ -155,6 +156,14 @@ run_at "$WT/b" a cargo test > "$HOME/cd.out" 2>&1 || true
 check "in b: runs b's test" "$(ran "$HOME/cd.out")" "t_b ok"
 run a cargo test --manifest-path "$WT/b/Cargo.toml" > "$HOME/manifest.out" 2>&1 || true
 check "b by --manifest-path: runs b's test" "$(ran "$HOME/manifest.out")" "t_b ok"
+for how in "--path $WT/b" "--path=$WT/b"; do
+    rm -rf "$HOME/installed"
+    run a cargo install $how --root "$HOME/installed" > "$HOME/install.out" 2>&1 || true
+    check "cargo install ${how%%"$WT"*}<b>: installs b's program" "$("$HOME/installed/bin/app" 2>&1 || true)" "b b 1"
+done
+# These options belong to the program, not to cargo.
+run a cargo run serve --path "$WT/b" -C "$WT/b" > "$HOME/args.out" 2>&1 || true
+check "cargo run with a program's own --path and -C: runs a's program" "$(tail -1 "$HOME/args.out")" "a a 1"
 copy() { # copy <from> <to>: a worktree's files, without its outputs
     mkdir "$2"
     tar -C "$1" --exclude=./target --exclude=./.git --exclude=./two -cf - . | tar -C "$2" -xf -

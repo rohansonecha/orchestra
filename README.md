@@ -255,7 +255,10 @@ Worktrees follow the layout Claude Code uses for `.claude/worktrees/`:
 - `.orchestra/` is added to the repo's `.git/info/exclude`, so worktrees never show up in `git status`.
 - Gitignored files listed in a `.worktreeinclude` file at the repo root (for example `.env`) are copied into each new worktree. The format is the same as Claude Code's.
 - Agent sessions in orchestra worktrees, a task's workers included, share compiled dependencies in `<repo>/.orchestra/cargo-shared`, so each is compiled once. The crates of the workspace itself get their own outputs per worktree, so a worktree never runs another's code.
-- `<repo>/.orchestra/bin/cargo`, first on the PATH of those sessions, keeps them apart. In a worktree, cargo run without it (your own shell, a session started before the update) is refused: use `<repo>/.orchestra/bin/cargo` there. A path dependency outside the workspace is refused too: build with `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
+- `<repo>/.orchestra/bin/cargo`, first on the PATH of those sessions, keeps them apart. In a worktree, cargo run without it is refused: your own shell, a session started before the update, or a login shell (`bash -l`), which can drop it from PATH (Codex may run commands that way). Use `<repo>/.orchestra/bin/cargo` there.
+- Also refused: a path dependency or a workspace member outside the workspace's folder. Build with `CARGO_BUILD_BUILD_DIR="$PWD/target" cargo ...`.
+- A program started by cargo that runs the real cargo by its full path (`$CARGO`, `~/.cargo/bin/cargo`) on another workspace can get the first one's output: it must run `cargo` from PATH.
+- A `rustc-wrapper` from a cargo config file is not used in worktrees: set `RUSTC_WRAPPER` in `~/.orchestra/env` to keep it.
 - `CARGO_TARGET_TMPDIR` is one folder for all worktrees: integration tests that write fixed file names there can clash.
 - Done cleanup deletes the shared folder when it passes 4 GiB and no cargo is running.
 - Deleting a session removes its worktree and branch, and the confirmation tells you first if it has uncommitted files or commits not on the base branch. Deleting an adopted session only stops it; its directory and its Claude Code or Codex transcript are left alone.

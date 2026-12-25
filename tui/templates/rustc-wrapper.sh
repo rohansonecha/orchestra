@@ -6,7 +6,7 @@
 #   worktrees share, a worktree's crate must carry the key of its workspace,
 #   which <repo>/.orchestra/bin/cargo sets. No crate is ever built there
 #   without one, so none can be taken for another worktree's.
-case "$0" in */worktrees/*) exec "$@" ;; esac
+case "$0" in */../rustc-wrapper) exec "$@" ;; esac
 case "${CARGO_MANIFEST_DIR:-}/" in
 */.orchestra/worktrees/*)
     keyed=""
@@ -18,7 +18,7 @@ case "${CARGO_MANIFEST_DIR:-}/" in
     esac
     case "$keyed $* " in
     " "*"/.orchestra/cargo-shared/"* | " "*"/.orchestra/cargo-build/"*)
-        echo "orchestra: $CARGO_MANIFEST_DIR cannot be built like this in the build folder that worktrees share (README, Worktrees). Run cargo as ${0%/rustc-wrapper}/bin/cargo; for a path dependency outside the workspace, set CARGO_BUILD_BUILD_DIR=\"\$PWD/target\"." >&2
+        echo "orchestra: $CARGO_MANIFEST_DIR cannot be built like this in the build folder that worktrees share (README, Worktrees). Run cargo as ${0%/rustc-wrapper}/bin/cargo, and cargo clippy without an alias. If that is refused too, build in a folder of its own: CARGO_BUILD_BUILD_DIR=\"\$PWD/target\" cargo ..." >&2
         exit 1 ;;
     esac ;;
 esac

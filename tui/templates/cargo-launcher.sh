@@ -24,18 +24,31 @@ case "${RUSTC_WRAPPER:-}" in
 esac
 unset ORCHESTRA_RUSTC_WRAPPER ORCHESTRA_CARGO_WORKSPACE
 
-toolchain=""; manifest=""; clippy=""; prev=""
+# --path counts for `install` only, and -C before the subcommand only:
+# elsewhere they may belong to the program that `cargo run` starts.
+toolchain=""; manifest=""; path=""; dir="."; cmd=""; clippy=""; prev=""
 for a in "$@"; do
     [ "$a" != "--" ] || break
-    [ "$prev" != "--manifest-path" ] || manifest="$a"
+    case "$cmd $prev" in
+    *" --manifest-path") manifest="$a" ;;
+    "install --path") path="$a" ;;
+    " -C") dir="$a" ;;
+    esac
     case "$a" in
     +*) [ -n "$prev" ] || toolchain="$a" ;;
     --manifest-path=*) manifest="${a#*=}" ;;
+    --path=*) [ "$cmd" != install ] || path="${a#*=}" ;;
     clippy) clippy=1 ;;
+    esac
+    # The subcommand: the first word that is no option and no option's value.
+    case "$cmd$a" in
+    -* | +*) ;;
+    *) case "$prev" in -C | -Z | --config | --color) ;; *) cmd="${cmd:-$a}" ;; esac ;;
     esac
     prev="$a"
 done
-root="$("$real" ${toolchain:+"$toolchain"} locate-project --workspace --message-format plain ${manifest:+--manifest-path "$manifest"} 2>/dev/null)"
+[ -n "$manifest" ] || manifest="${path:+$path/Cargo.toml}"
+root="$(cd "$dir" && "$real" ${toolchain:+"$toolchain"} locate-project --workspace --message-format plain ${manifest:+--manifest-path "$manifest"} 2>/dev/null)"
 [ -n "$root" ] || exec "$real" "$@"
 root="$(cd "$(dirname "$root")" && pwd -P)"
 case "$root/" in "$me"/worktrees/*) ;; *) exec "$real" "$@" ;; esac
