@@ -101,9 +101,11 @@ start_serve() {
     SERVE=$!
     until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
 }
-post() { curl -s -m 20 -X POST -d "$2" "http://127.0.0.1:$PORT/api/$1"; }
+# The server takes only requests with the token.
+api() { curl -s -m 20 -H "Authorization: Bearer $("$BIN" web token)" "$@"; }
+post() { api -X POST -d "$2" "http://127.0.0.1:$PORT/api/$1"; }
 reply() { post "tasks/$ID/reply" "{\"text\":\"$1\",\"msg_id\":\"$2\"}"; }
-messages() { curl -s -m 20 "http://127.0.0.1:$PORT/api/tasks/$ID/messages"; }
+messages() { api "http://127.0.0.1:$PORT/api/tasks/$ID/messages"; }
 
 test_send() {
     echo "--- orchestra resume <session> <text> ---"
@@ -210,14 +212,14 @@ test_images() {
     local url="http://127.0.0.1:$PORT/api/uploads" dir="$HOME/.orchestra/uploads" answer id line
     printf '\xff\xd8\xff\xe0image' > "$HOME/a.jpg"
     check "upload without the page's header: refused" \
-        "$(has "not sent by the orchestra page" "$(curl -s -X POST --data-binary @"$HOME/a.jpg" "$url")")" yes
+        "$(has "not sent by the orchestra page" "$(api -X POST --data-binary @"$HOME/a.jpg" "$url")")" yes
     check "upload without the page's header: nothing stored" "$(ls "$dir" 2>/dev/null | wc -l)" 0
-    answer="$(curl -s -X POST -H 'X-Orchestra-Page: 1' --data-binary @"$HOME/a.jpg" "$url")"
+    answer="$(api -X POST -H 'X-Orchestra-Page: 1' --data-binary @"$HOME/a.jpg" "$url")"
     id="$(sed -n 's/.*"id":"\([^"]*\)".*/\1/p' <<<"$answer")"
     check "upload: stored as sent" "$(cmp "$HOME/a.jpg" "$dir/$id.jpg" 2>&1 && echo same)" same
     head -c 6000000 /dev/zero > "$HOME/big.jpg"
     check "upload over 5 MB: 413" \
-        "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'X-Orchestra-Page: 1' --data-binary @"$HOME/big.jpg" "$url")" 413
+        "$(api -o /dev/null -w '%{http_code}' -X POST -H 'X-Orchestra-Page: 1' --data-binary @"$HOME/big.jpg" "$url")" 413
 
     line="[Attached image: $dir/$id.jpg]"
     post "tasks/$ID/reply" "{\"text\":\"see this\",\"images\":[\"$id\"],\"msg_id\":\"image-msg-1\"}" > /dev/null

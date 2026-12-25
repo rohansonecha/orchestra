@@ -1,0 +1,181 @@
+#!/bin/bash
+# tests/web_chat.sh — the web GUI's sign-in, its chat API and its event
+# stream, asked with curl. Runs the real binary; the agent is a terminal that
+# shows what the test wants (tests/lib/fake-screen.py). About 20 seconds.
+set -euo pipefail
+TESTS="$(cd "$(dirname "$0")" && pwd)"
+BIN="$(realpath "${BIN:-$TESTS/../tui/target/debug/orchestra}")"
+source "$TESTS/lib/tmux-isolation.sh"
+SERVE=""
+cleanup() { [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true; orch_test_cleanup; }
+trap cleanup EXIT
+[ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
+export LC_ALL=C.UTF-8
+unset CLAUDE_CODE_SESSION_ID
+
+ID=aaaaaaaa-1111-2222-3333-444444444444
+WORK="$HOME/proj"
+S="$HOME/.orchestra"
+TRANSCRIPT="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$WORK")/$ID.jsonl"
+mkdir -p "$WORK" "$HOME/bin" "$S/sessions/fake" "$(dirname "$TRANSCRIPT")"
+# This node belongs to me@example.com and serves the GUI.
+cat > "$HOME/bin/tailscale" <<'E'
+#!/bin/bash
+case "$1" in
+status) echo '{"Self":{"UserID":7},"User":{"7":{"LoginName":"me@example.com"}}}' ;;
+serve) echo "{\"TCP\":{\"8443\":{\"HTTPS\":true}},\"Web\":{\"box.ts.net:8443\":{\"Handlers\":{\"/\":{\"Proxy\":\"http://127.0.0.1:$(cat ~/.orchestra/web-port)\"}}}}}" ;;
+esac
+E
+chmod +x "$HOME/bin/tailscale"
+export PATH="$HOME/bin:$PATH"
+
+PASS=0; FAIL=0
+check() { # check <name> <got> <want>
+    if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  PASS: $1"
+    else FAIL=$((FAIL+1)); echo "  FAIL: $1: got '$2', want '$3'"; fi
+}
+until_true() { # until_true <seconds> <command...>
+    local end=$(($(date +%s) + $1)); shift
+    until "$@"; do [ "$(date +%s)" -lt "$end" ] || return 1; sleep 0.2; done
+}
+
+RULE="$(printf '─%.0s' {1..60})"
+# screen <text>: what the agent draws above its input box.
+screen() { printf '%s\n\n%s\n❯ \n%s\n  ⏵⏵ auto mode on · %s\n' "$1" "$RULE" "$RULE" "${2:-esc to interrupt}" > "$HOME/screen.new"; mv "$HOME/screen.new" "$HOME/screen"; }
+menu() { printf '%s\n' "$1" > "$HOME/screen.new"; mv "$HOME/screen.new" "$HOME/screen"; }
+row() { # row <user|assistant> <content as JSON>
+    printf '{"type":"%s","timestamp":"2026-12-01T00:00:00.000Z","message":{"role":"%s","content":%s}}\n' "$1" "$1" "$2" >> "$TRANSCRIPT"
+}
+cat > "$S/sessions/fake/state.json" <<E
+{"name":"fake","prompt":"old","worktree_path":"$WORK","created_at":1,"last_activity":1,"state":"Working","id":"$ID","external_id":"$ID","backend":"claude"}
+E
+touch "$S/sessions/fake.ready"
+row user '"hello agent"'
+row assistant '[{"type":"text","text":"First answer."}]'
+screen $'❯ hello agent\n\n● First answer.' 'ready'
+tmux new-session -d -s fake -x 100 -y 30 "python3 $TESTS/lib/fake-screen.py"
+
+PORT="${PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
+"$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
+SERVE=$!
+URL="http://127.0.0.1:$PORT"
+until_true 10 curl -sf -o /dev/null "$URL/manifest.json"
+TOKEN="$("$BIN" web token)"
+api() { curl -s -m 20 -H "Authorization: Bearer $TOKEN" "$@"; }
+code() { curl -s -m 20 -o /dev/null -w '%{http_code}' "$@"; }
+
+echo "--- who may come in ---"
+check "the token file is private" "$(stat -c %a "$S/web-token")" 600
+check "nobody without a login" "$(code "$URL/api/v2/chats/$ID") $(code "$URL/api/board") $(code "$URL/")" "401 401 401"
+check "the sign-in page names the address" "$(curl -s "$URL/" | grep -c 'href="https://box.ts.net:8443/"')" 1
+ME="Tailscale-User-Login: me@example.com"
+check "the owner, through tailscale" "$(code -H "$ME" "$URL/api/v2/chats/$ID")" 200
+check "another tailnet user" "$(code -H "Tailscale-User-Login: you@example.com" "$URL/api/v2/chats/$ID")" 401
+OUT="$("$BIN" web)"
+check "orchestra web" "$(head -1 <<<"$OUT") $(grep -c me@example.com <<<"$OUT")" "https://box.ts.net:8443 1"
+KEYS="$URL/api/v2/chats/$ID/keys"
+NONE='{"keys":["nothing"]}' # refused with 400 once it is let in
+check "a write without an origin" "$(code -H "$ME" -d "$NONE" "$KEYS")" 403
+check "a write from another site" "$(code -H "$ME" -H "Origin: https://evil.example" -d "$NONE" "$KEYS")" 403
+check "a write from the page" "$(code -H "$ME" -H "Origin: $URL" -d "$NONE" "$KEYS")" 400
+check "a write from a script" "$(code -H "Authorization: Bearer $TOKEN" -d "$NONE" "$KEYS")" 400
+check "a wrong token" "$(code -d '{"token":"x"}' "$URL/api/v2/login")" 401
+COOKIE="$(curl -si -d "{\"token\":\"$TOKEN\"}" "$URL/api/v2/login" | tr -d '\r' | sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p')"
+check "the cookie of the right one" "$(code -H "Cookie: $COOKIE" "$URL/api/v2/chats/$ID")" 200
+check "the old page" "$(code -H "$ME" "$URL/classic")" 200
+
+echo "--- the chat ---"
+chat() { api "$URL/api/v2/chats/$ID" | python3 -c "
+import json, sys
+c = json.load(sys.stdin)
+print(($1))"; }
+is() { [ "$(chat "$1")" = "$2" ]; }
+soon() { # soon <name> <expression> <want>: the page sees it within 4 s
+    until_true 4 is "$2" "$3" || true
+    check "$1" "$(chat "$2")" "$3"
+}
+check "items" "$(chat "[i['type'] + ':' + i['text'] for i in c['items']]")" "['user:hello agent', 'assistant:First answer.']"
+soon "ready, nothing live" "c['chat']['status'], c['live'], c['prompt']" "('ready', None, None)"
+row user '"and now?"'
+screen $'● First answer.\n\n❯ and now?\n\n● I am writing a long\n  answer\n\n✶ Doodling… (3s · ↓ 9 tokens)'
+soon "a reply as it is written" "c['chat']['status'], c['live']" "('working', 'I am writing a long answer')"
+row assistant '[{"type":"text","text":"I am **writing** a long answer that is done."}]'
+soon "not twice once it is in the transcript" "len(c['items']), c['live']" "(4, None)"
+row assistant '[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"cargo test"}}]'
+soon "a running call" "c['items'][-1]['calls'][0]['title'], c['items'][-1]['calls'][0]['output'], c['activity']" "('cargo test', None, 'Running: cargo test · 1 step')"
+check "no such chat" "$(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/nope")" 404
+
+echo "--- a question and its keys ---"
+menu "$RULE
+ Bash command
+ cargo test
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ esc to cancel"
+soon "the menu" "c['chat']['status'], [(o['key'], o['label']) for o in c['prompt']['options']]" "('waiting', [('1', 'Yes'), ('2', 'No')])"
+PROMPT="$(chat "c['prompt']['id']")"
+menu "$RULE
+ Bash command
+ rm -rf /
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ esc to cancel"
+sleep 0.3
+check "an answer to an older question" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"keys\":[\"1\"],\"prompt\":\"$PROMPT\"}" "$KEYS") $(cat "$HOME/typed" 2>/dev/null)" "409 "
+soon "the new menu" "'rm -rf' in c['prompt']['text']" True
+PROMPT="$(chat "c['prompt']['id']")"
+api -d "{\"keys\":[\"Down Enter\"],\"prompt\":\"$PROMPT\"}" "$KEYS" >/dev/null
+api -d '{"text":"it'"'"'s -x;"}' "$KEYS" >/dev/null
+api -d '{"text":"two\nlines"}' "$KEYS" >/dev/null
+api -X POST "$URL/api/v2/chats/$ID/interrupt" >/dev/null
+sleep 0.3
+check "keys as they arrive" "$(cat -v "$HOME/typed")" "^[[B^Mit's -x;^[[200~two
+lines^[[201~^["
+check "the screen" "$(api "$URL/api/v2/chats/$ID/screen" | python3 -c "
+import json, sys
+s = json.load(sys.stdin)
+print(s['cols'], s['rows'], s['status'], 'rm -rf' in s['text'], len(s['text'].split('\n')))")" "100 30 waiting True 30"
+
+echo "--- events ---"
+screen $'❯ and now?\n\n● I am writing a long answer that is done.' 'ready'
+timeout 5 curl -sN -H "$ME" "$URL/api/v2/events?chat=$ID&delta=1" > "$HOME/events" || true &
+STREAM=$!
+sleep 2
+row user '[{"type":"tool_result","tool_use_id":"a","content":"ok"}]'
+row assistant '[{"type":"text","text":"All passed."}]'
+wait "$STREAM"
+check "events" "$(python3 - "$HOME/events" <<'E'
+import json, sys
+seen = []
+for block in open(sys.argv[1]).read().split("\n\n"):
+    lines = block.split("\n")
+    if len(lines) == 2 and lines[0].startswith("event: "):
+        seen.append((lines[0][7:], json.loads(lines[1][6:])))
+kinds = [k for k, _ in seen]
+print(sorted(set(kinds)), kinds.count("chat"))
+items = next(v for k, v in seen if k == "chat")["items"]
+for k, v in seen:
+    if k == "chat_delta":
+        at = [i["id"] for i in items].index(v["after"]) + 1
+        items = items[:at] + v["items"]
+        assert len(items) == v["total"]
+print(items[-1]["text"], items[-2]["calls"][0]["output"])
+E
+)" "['chat', 'chat_delta', 'state'] 1
+All passed. ok"
+
+echo "--- stopped ---"
+tmux kill-session -t =fake
+soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 6)"
+check "no keys" "$(code -H "Authorization: Bearer $TOKEN" -d '{"keys":["1"]}' "$KEYS") $(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID/screen")" "409 409"
+"$BIN" web token --new >/dev/null
+check "the old token stops working" "$(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/$ID")" 401
+
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" = 0 ]
