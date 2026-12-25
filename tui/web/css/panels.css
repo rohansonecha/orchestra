@@ -137,7 +137,6 @@
 .new-in h1 { margin: 0; font-size: 28px; font-weight: 550; letter-spacing: -.015em; line-height: 1.25; text-align: center; text-wrap: balance; }
 .new-in h1 em { font-style: normal; color: var(--accent-strong); }
 .new-in > .cbox { width: 100%; }
-.new-in .cbox textarea { min-height: 76px; }
 .new-chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-width: 100%; }
 .new-note { margin: 0; font-size: 13.5px; color: var(--dim); text-align: center; text-wrap: balance; }
 

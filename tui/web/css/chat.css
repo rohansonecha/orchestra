@@ -123,15 +123,16 @@
 .ask-foot { flex: none; display: flex; justify-content: flex-end; align-items: center; gap: 8px; margin-top: -2px; }
 @media (hover: hover) { .ask-options button:hover:not(:disabled) { background: var(--hover); } }
 
-.cbox { width: 100%; border: 1px solid var(--border-strong); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow-1); transition: border-color .12s; cursor: text; }
+.cbox { --line: 40px; --btn: 34px; width: 100%; border: 1px solid var(--border-strong); border-radius: 20px; background: var(--surface); box-shadow: var(--shadow-1); transition: border-color .12s; cursor: text; }
 .cbox:focus-within { border-color: color-mix(in srgb, var(--accent) 60%, var(--border-strong)); }
 .cbox.over { border-color: var(--focus); box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus) 25%, transparent); }
-.cbox textarea { display: block; width: 100%; resize: none; border: 0; outline: none; background: none; padding: 13px 18px 4px; font-size: var(--t-l); line-height: 1.5; overscroll-behavior: contain; }
-.cbox-row { display: flex; align-items: center; gap: 4px; padding: 4px 8px 8px 9px; }
-.cbox-tools { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cbox-row { display: flex; align-items: flex-end; gap: 6px; padding: 5px 6px; }
+.cbox-row > button { flex: none; width: var(--btn); height: var(--btn); margin: calc((var(--line) - var(--btn)) / 2) 0; }
+.cbox textarea { display: block; flex: 1 1 0; min-width: 0; min-height: var(--line); resize: none; border: 0; outline: none; background: none; padding: calc((var(--line) - 24px) / 2) 6px; font-size: var(--t-l); line-height: 24px; overscroll-behavior: contain; }
+.cbox textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cbox-stop { color: var(--text); }
-.cbox-send { flex: none; display: grid; place-items: center; min-width: 34px; height: 34px; border-radius: 11px; background: var(--accent-strong); color: var(--on-accent); font-weight: 600; font-size: 13.5px; transition: background .12s, opacity .12s; }
-.cbox-send.wide { padding: 0 15px; } .cbox-send:disabled { background: var(--fill); color: var(--dim); } .cbox-send.stop { background: var(--text); color: var(--bg); }
+.cbox-send { display: grid; place-items: center; border-radius: 11px; background: var(--accent-strong); color: var(--on-accent); transition: background .12s, opacity .12s; }
+.cbox-send:disabled { background: var(--fill); color: var(--dim); } .cbox-send.stop { background: var(--text); color: var(--bg); }
 .cbox-images { display: flex; flex-wrap: wrap; gap: 11px; padding: 14px 16px 2px; }
 .thumb { position: relative; width: 60px; height: 60px; border-radius: 11px; background: var(--fill); display: grid; grid-template: 100% / 100%; place-items: center; }
 .thumb img { width: 100%; height: 100%; object-fit: cover; border-radius: 11px; grid-area: 1 / 1; } .thumb.busy img { opacity: .45; } .thumb .spinner { grid-area: 1 / 1; z-index: 1; }
@@ -139,7 +140,8 @@
 .thumb button { position: absolute; right: -7px; top: -7px; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; background: var(--text); color: var(--bg); }
 .thumb button::after { content: ""; position: absolute; inset: -8px; }
 
-@media (pointer: coarse) { .cbox textarea { font-size: 16px; } .cbox-send { min-width: 38px; height: 38px; } }
+/* 16 px: iOS zooms in on a smaller field. */
+@media (pointer: coarse) { .cbox { --line: 44px; --btn: 38px; } .cbox textarea { font-size: 16px; } }
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   .head-row, .head-row:has(> .menu-btn) { gap: 4px; padding: 0 6px; }
   .head-title { flex-direction: column; align-items: stretch; gap: 0; padding: 5px 0 5px 5px; }

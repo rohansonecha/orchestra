@@ -68,6 +68,8 @@ async function until(what, f, ms = 15000) {
     await new Promise(r => setTimeout(r, 100));
   }
 }
+/** A press on a button of the box must leave the focus in the field, or the phone's keyboard closes. */
+const focusKept = async after => assert.ok(await box().evaluate(el => document.activeElement === el), `the field has the focus after ${after}`);
 const boxIs = (l, text) => until(`the box holds "${text}"`, async () => await l.inputValue() === text);
 async function openMenu() {
   if (phone) {
@@ -187,10 +189,101 @@ try {
     await show(page.locator('.chat-head h1', { hasText: 'Alpha task' }));
   });
 
+  await step('the message box is one line', async () => {
+    const parts = root => page.evaluate(r => {
+      const at = s => {
+        const { left, right, top, bottom, width, height } = document.querySelector(`${r} ${s}`).getBoundingClientRect();
+        return { left, right, top, bottom, width, height, middle: (top + bottom) / 2 };
+      };
+      return { all: at('.cbox'), image: at('[aria-label="Add images"]'), field: at('textarea'), send: at('.cbox-send') };
+    }, root);
+    const near = (a, b, what, by = 1) => assert.ok(Math.abs(a - b) <= by, `${what}: ${a} and ${b}`);
+    const oneLine = async root => {
+      const { all, image, field, send: go } = await parts(root);
+      assert.ok(image.right <= field.left && field.right <= go.left, 'image, field, Send from left to right');
+      for (const [name, p] of Object.entries({ image, field, send: go })) near(p.middle, all.middle, `${name} in the middle`);
+      assert.ok(all.height <= (phone ? 58 : 54), `an empty box is ${all.height} px high`);
+      assert.ok(field.width > all.width * 0.6, `the field is ${field.width} of ${all.width} px wide`);
+    };
+
+    await go('#/new?project=web');
+    await show(newBox());
+    await oneLine('.new-in');
+    await shot('an empty new task');
+
+    await openChat('Alpha task');
+    await oneLine('.dock');
+    await shot('an empty box');
+    const before = await parts('.dock');
+    await box().fill(['one', 'two', 'three', 'four', 'five', 'six'].join('\n'));
+    const tall = await parts('.dock');
+    assert.ok(tall.field.height >= 6 * 24, `six lines are ${tall.field.height} px high`);
+    near(tall.all.bottom, before.all.bottom, 'the box grows upward');
+    near(tall.image.bottom, before.image.bottom, 'the image button stays');
+    near(tall.send.bottom, before.send.bottom, 'Send stays');
+    await shot('a tall box');
+
+    // A press in the field places the caret, also when it has the focus already.
+    await box().focus();
+    await box().evaluate(el => el.setSelectionRange(el.value.length, el.value.length));
+    const press = { position: { x: 10, y: 20 } }; // the first line
+    if (phone) await box().tap(press); else await box().click(press);
+    await until('the caret is in the first line', () => box().evaluate(el => el.selectionStart <= 3));
+
+    const chooser = page.waitForEvent('filechooser');
+    const add = button('Add images', page.locator('.dock'));
+    if (phone) await add.tap(); else await add.click();
+    await chooser;
+    await focusKept('a press on Add images');
+
+    if (phone) {
+      await box().evaluate(el => el.blur());
+      await page.locator('.dock .cbox-row').tap({ position: { x: 20, y: 10 } }); // above the image button
+      await focusKept('a tap beside the tall text');
+      assert.ok(await box().evaluate(el => parseFloat(getComputedStyle(el).fontSize)) >= 16, 'iOS does not zoom in');
+      const missed = await page.evaluate(() => ['[aria-label="Add images"]', '.cbox-send'].filter(s => {
+        const b = document.querySelector(`.dock ${s}`), r = b.getBoundingClientRect();
+        const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        return [[-21, 0], [21, 0], [0, -21], [0, 21]].some(([dx, dy]) => !b.contains(document.elementFromPoint(x + dx, y + dy)));
+      }));
+      assert.deepEqual(missed, [], '44 px to press');
+      // As high as the page is with the iPhone's keyboard open. Playwright's
+      // WebKit crashes when the window changes: there, set what fitViewport()
+      // in main.js sets.
+      const full = page.viewportSize();
+      const windowHeight = height => (engine === 'chromium'
+        ? page.setViewportSize({ width: full.width, height })
+        : page.evaluate(([h, open]) => {
+          document.documentElement.style.setProperty('--app-h', `${h}px`);
+          document.documentElement.classList.toggle('kb', open);
+        }, [height, height < full.height]));
+      await windowHeight(380);
+      await until('the box is right above the keyboard', async () => {
+        const { all } = await parts('.dock');
+        return all.bottom <= 380 && all.bottom >= 380 - 12;
+      });
+      await shot('over the keyboard');
+      await windowHeight(full.height);
+    }
+
+    await page.locator('.dock input[type=file]').setInputFiles(new URL('../../tui/web/icons/icon-192.png', import.meta.url).pathname);
+    await show(page.locator('.dock .thumb img'));
+    const { image } = await parts('.dock');
+    assert.ok((await page.locator('.dock .thumb').boundingBox()).y < image.top, 'images stand over the line');
+    await button('Remove image', page.locator('.dock')).click();
+    await gone(page.locator('.dock .thumb'));
+    await box().fill('');
+    await until('the box is one line again', async () => (await parts('.dock')).all.height === before.all.height);
+    await openChat('Beta task'); // the next step opens Alpha
+  });
+
   await step('send and reply', async () => {
     await openChat('Alpha task');
     await box().fill('hello there');
-    if (phone) await send(); else await box().press('Enter');
+    if (phone) {
+      await page.locator('.dock .cbox-send').tap();
+      await focusKept('Send');
+    } else await box().press('Enter');
     await boxIs(box(), '');
     await show(answer('hello there'));
     await gone(page.locator('.pendings .msg')); // it is in the conversation, and only there
