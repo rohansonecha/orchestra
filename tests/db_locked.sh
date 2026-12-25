@@ -45,7 +45,7 @@ JSON
     touch "$STATE/sessions/w1.ready"
     echo "> status: in_progress; waiting_for: none; round: 1" > "$DOC"
     "$BIN" phase list > /dev/null
-    sqlite3 "$DB" "INSERT INTO tasks (id, project, phase, created_at, updated_at) VALUES ('$TASK', 'default', 'testing', 1, 1);
+    sqlite3 -cmd '.timeout 5000' "$DB" "INSERT INTO tasks (id, project, phase, created_at, updated_at) VALUES ('$TASK', 'default', 'testing', 1, 1);
         INSERT INTO task_sessions (session_id, task_id, role, created_at) VALUES ('$WORKER', '$TASK', 'implementer', 1);"
     tmux new-session -d -s w1 "sleep 600"
     tmux new-session -d -s board -x 200 -y 40 "env $env ORCHESTRA_FRAME_LOG='$FRAMES' '$BIN'"

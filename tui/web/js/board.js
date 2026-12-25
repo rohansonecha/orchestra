@@ -11,7 +11,7 @@ const FOLDED = 'board.folded';
 const enc = encodeURIComponent;
 const chatHref = id => `#/chat/${enc(id)}`;
 const ROLES = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', session: 'Session' };
-const STATUS = { working: 'Working', waiting: 'Asks you', ready: 'Ready', starting: 'Starting', stopped: 'Stopped' };
+const STATUS = { working: 'Working', waiting: 'Asks you', failing: 'Failing', ready: 'Ready', starting: 'Starting', stopped: 'Stopped' };
 
 function useFolded(phases) {
   const [set, setSet] = useState(() => {
@@ -117,6 +117,7 @@ function Card({ state, task, showProject, move, drag }) {
     ${task.needs_rohan && html`<${Need} task=${task} />`}
     ${task.stuck && html`<p class="bd-stuck"><${Icon} name="warning" /><span>${task.stuck}</span></p>`}
     ${(task.asks || []).map((a, i) => html`<p class="bd-ask" key=${i}>${a}</p>`)}
+    ${(task.errors || []).map((e, i) => html`<p class="bd-fail" key=${i}>${e}</p>`)}
     ${parent && !child && html`<p class="bd-sub">Sub-task of ${parent.chats[0] ? html`<a href=${chatHref(parent.chats[0])}>${parent.title}</a>` : parent.title}</p>`}
     ${workers.length > 0 && html`<div class="bd-workers">
       ${workers.map(w => html`<a key=${w.id} href=${chatHref(w.id)} title=${`${w.title || w.name}: ${STATUS[w.status] || w.status}`}>

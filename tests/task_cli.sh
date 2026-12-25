@@ -24,10 +24,11 @@ PASS=0; FAIL=0
 check() { if grep -qF -- "$3" <<<"$2"; then PASS=$((PASS+1)); echo "  PASS: $1"; else FAIL=$((FAIL+1)); echo "  FAIL: $1"; echo "$2" | head -20; fi; }
 K="--task aaaaaaaa"
 DB="$T/.orchestra/orchestra.db"
+sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$@"; } # waits when a watcher or orchestra writes
 check "list shows migrated task" "$("$BIN" task list)" "aaaaaaaa-1111  plan"
-check "schema is v4" "$(sqlite3 "$DB" 'PRAGMA user_version')" "4"
+check "schema is v4" "$(sql 'PRAGMA user_version')" "4"
 check "backup written" "$(ls "$T/.orchestra")" "orchestra.db.v1-backup"
-check "session log backfilled" "$(sqlite3 "$DB" 'select role from session_log')" "orchestrator"
+check "session log backfilled" "$(sql 'select role from session_log')" "orchestrator"
 check "status names orchestrator" "$("$BIN" task status $K)" "orchestrator  orch-1"
 check "goal prints the prompt" "$("$BIN" task goal $K)" "Make the widget faster"
 check "doc writes template" "$("$BIN" task doc plan $K)" "/.orchestra/tasks/aaaaaaaa-1111-2222-3333-444444444444/plan.md"
@@ -55,13 +56,13 @@ check "delete refused with tasks" "$("$BIN" phase delete build 2>&1 || true)" "h
 check "phase delete" "$("$BIN" phase delete qa)" "Deleted phase qa."
 # As the task's orchestrator: only Rohan's own words, or autopilot, approve.
 as_orch() { CLAUDE_CODE_SESSION_ID=aaaaaaaa-1111-2222-3333-444444444444 "$BIN" "$@"; }
-approvals() { sqlite3 "$DB" 'select count(*) from approvals'; }
+approvals() { sql 'select count(*) from approvals'; }
 N=$(approvals)
 check "invented words are refused" "$(as_orch task approve plan $K --said "looks good" 2>&1 || true)" "only Rohan approves the plan"
 check "the refused approval is not recorded" "=$(approvals)=" "=$N="
 "$BIN" task mode autopilot $K >/dev/null
 check "autopilot approve" "$(as_orch task approve plan $K --said "looks good" 2>&1 || true)" "Recorded Rohan's approval for plan."
-SAID=$(sqlite3 "$DB" 'select said from approvals order by id desc limit 1')
+SAID=$(sql 'select said from approvals order by id desc limit 1')
 check "autopilot approval names autopilot" "^$SAID" "^autopilot"
 check "autopilot ignores --said" "$(grep -c "looks good" <<<"$SAID" || true)" "0"
 "$BIN" task mode loop $K >/dev/null
@@ -97,7 +98,7 @@ check "merge refused at an unreviewed commit" "$(CLAUDE_CODE_SESSION_ID=aaaaaaaa
 check "merge never reached gh" "$(grep -c 'pr merge' "$T/gh.log" || true)" "0"
 # A task's orchestrator moves its own sub-task; an unrelated session does not.
 SUB=bbbbbbbb-1111-2222-3333-444444444444; OTHER=cccccccc-1111-2222-3333-444444444444
-sqlite3 "$DB" <<SQL
+sql <<SQL
 INSERT INTO tasks (id, project, kind, phase, created_at, updated_at, parent_id) VALUES
   ('$SUB', 'orchestra', 'feature', 'review', 1, 1, 'aaaaaaaa-1111-2222-3333-444444444444'),
   ('$OTHER', 'orchestra', 'feature', 'review', 1, 1, NULL);

@@ -443,9 +443,6 @@ const API = {
     }
     return ok();
   },
-  'GET chats/screen': id => ({
-    text: `\x1b[1m\x1b[38;5;173m✻ Claude Code\x1b[0m  mock\n\n\x1b[2m> \x1b[0mcargo test\n\x1b[32m   ok\x1b[0m 14 passed\n\x1b[7m ${new Date().toLocaleTimeString()} \x1b[0m`,
-    cols: 120, rows: 40, cursor: [2, 2], status: need(chatOf(id), 'chat').status }),
   'POST chats/model': (id, b) => {
     const c = need(chatOf(id), 'chat');
     c.switching = label(b.model);

@@ -53,6 +53,15 @@ pub(crate) fn ago(ts: u64) -> String {
     }
 }
 
+/// The footer while an overlay is open: what its keys do.
+fn overlay_hint(o: &Overlay) -> &'static str {
+    match o {
+        Overlay::Picker(_) => "enter to select · 1–9 to pick · type to filter · esc to cancel",
+        Overlay::Bug { .. } => "enter to file this issue (public) · esc to cancel",
+        Overlay::Text { .. } | Overlay::Help => "any key to close",
+    }
+}
+
 fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
     match &app.overlay {
         None => None,
@@ -203,6 +212,8 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
             Status::Working
         } else if waiting(s) {
             Status::Waiting
+        } else if app.status_of(s) == Status::Failing {
+            Status::Failing
         } else {
             Status::Ready
         };
@@ -230,7 +241,10 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
                 Some(t) => format!("switching to {t}…"),
                 None if status == Status::Stopped => "enter resumes the conversation".to_string(),
                 None => act
-                    .and_then(|a| a.summary.clone())
+                    .and_then(|a| match status {
+                        Status::Failing => a.error.clone(),
+                        _ => a.summary.clone(),
+                    })
                     .unwrap_or_else(|| s.prompt.clone()),
             },
             meta: {
@@ -402,19 +416,18 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         ),
     };
     let overlay = build_overlay(app);
-    let renaming = app.rename_session.is_some() && app.input_mode == InputMode::Rename;
+    // An open overlay has the keys, so the footer names those.
+    let renaming = app.rename_session.is_some()
+        && app.input_mode == InputMode::Rename
+        && app.overlay.is_none();
     let status = app.footer_status().filter(|_| !renaming);
     let footer_is_status = status.is_some();
     let footer = if renaming {
         "rename — enter to save · esc to cancel · empty resets to the default name".into()
     } else if let Some(status) = status {
         status
-    } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
-        "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
-    } else if matches!(app.overlay, Some(Overlay::Bug { .. })) {
-        "enter to file this issue (public) · esc to cancel".into()
-    } else if matches!(app.overlay, Some(Overlay::Text { .. })) {
-        "any key to close".into()
+    } else if let Some(o) = &app.overlay {
+        overlay_hint(o).into()
     } else {
         format!("⏵ {} · / for commands · ? for shortcuts", default.label())
     };
@@ -525,6 +538,15 @@ fn ask_of(app: &App, s: &Session, role: Role) -> Option<String> {
     Some(format!("{} asks: {prompt}", role.as_str()))
 }
 
+/// The line on a card for `s` when its last turn ended in an API error.
+fn fail_of(app: &App, s: &Session, role: Role) -> Option<String> {
+    if app.status_of(s) != agent_view::Status::Failing {
+        return None;
+    }
+    let error = app.activity.get(&s.name)?.error.as_deref()?;
+    Some(format!("{} failing: {error}", role.as_str()))
+}
+
 pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     use agent_view::Status;
 
@@ -628,10 +650,21 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    errors: t
+                        .map(|r| {
+                            app.task_sessions(&r.id)
+                                .into_iter()
+                                .filter_map(|j| {
+                                    let s = &app.sessions[j];
+                                    fail_of(app, s, app.role_of(s)?)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     note: None,
                 };
                 // The card's glyph is the whole task's: busy while any
-                // worker is, asking while any session asks.
+                // worker is, failing or asking while any session is.
                 card.status = kanban_view::task_status(card.status, &card.workers);
                 // A document waiting for Rohan asks for him even while idle.
                 if t.is_some_and(|r| app.needs_rohan.contains(&r.id))
@@ -679,10 +712,12 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     .iter()
                     .filter(|t| {
                         app.needs_rohan.contains(&t.id)
-                            || app
-                                .task_sessions(&t.id)
-                                .iter()
-                                .any(|&j| status_for(&app.sessions[j]) == Status::Waiting)
+                            || app.task_sessions(&t.id).iter().any(|&j| {
+                                matches!(
+                                    status_for(&app.sessions[j]),
+                                    Status::Waiting | Status::Failing
+                                )
+                            })
                     })
                     .count();
                 let Some(i) = slot else {
@@ -700,6 +735,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         own_model: false,
                         stuck: None,
                         asks: Vec::new(),
+                        errors: Vec::new(),
                         note: Some(note),
                     };
                 };
@@ -722,6 +758,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     own_model: false,
                     stuck: None,
                     asks: ask_of(app, s, Role::Orchestrator).into_iter().collect(),
+                    errors: fail_of(app, s, Role::Orchestrator).into_iter().collect(),
                     note: Some(lead_card_note(need, running, true)),
                 }
             })
@@ -831,6 +868,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             } else {
                 "Needs input: click here to answer with ↑↓ Enter or a number · Enter opens the session".into()
             })
+        } else if status == Status::Failing {
+            app.activity
+                .get(&s.name)
+                .and_then(|a| a.error.as_deref())
+                .map(|e| format!("Failing: {e} · a reply tries again, /switch changes the model"))
         } else {
             None
         };
@@ -947,6 +989,8 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     };
     let footer = if let Some(status) = app.footer_status() {
         status
+    } else if let Some(o) = &app.overlay {
+        overlay_hint(o).into()
     } else if app.input_mode == InputMode::Rename {
         "rename — enter to save · esc to cancel".into()
     } else if app.input_mode == InputMode::NewProject {
@@ -997,8 +1041,6 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
         } else {
             format!("replying — enter to send · {arrows} · tab / shift+tab document · ctrl+d documents · esc back to board")
         }
-    } else if matches!(app.overlay, Some(Overlay::Picker(_))) {
-        "enter to select · 1–9 to pick · type to filter · esc to cancel".into()
     } else {
         "↑↓←→ nav · Enter open · ctrl+f focus · < > doc tabs · opt+←→ move phase · ctrl+r rename · ctrl+s model · ctrl+p project · ctrl+o hidden · ? help".into()
     };

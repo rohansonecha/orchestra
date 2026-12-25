@@ -16,17 +16,23 @@ const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
 /// What is chosen under the text. Kept like the draft; what the link to this
 /// page asks for goes first.
 function usePicks(state, asked) {
+  const route = useRoute();
   // A text that was not sent stays addressed to whom it was written; without
-  // one, New task means a task.
-  const [picks, setPicks] = useState(() => ({
-    ...local.get(PICKS), ...(!drafts.has('new') && { lead: false }), ...asked,
-  }));
-  useEffect(() => local.set(PICKS, picks), []);
-  const set = more => setPicks(old => {
-    const next = { ...old, ...more };
+  // one, New task means a task. Choices that belong to a project do not go
+  // along to another one.
+  const visit = old => ({
+    ...old, ...(!drafts.has('new') && { lead: false }),
+    ...(asked.project && asked.project !== old.project && { repo: null, mode: null }), ...asked,
+  });
+  const [picks, setPicks] = useState(() => visit(local.get(PICKS) || {}));
+  const change = f => setPicks(old => {
+    const next = f(old);
     local.set(PICKS, next);
     return next;
   });
+  // Every visit, also of the address that is open already.
+  useEffect(() => change(visit), [route]);
+  const set = more => change(old => ({ ...old, ...more }));
   // A kept choice can be gone by now.
   const project = state && (state.projects.find(p => p.name === picks.project) || state.projects[0]);
   const open = state ? state.phases.filter(p => !p.hidden) : [];

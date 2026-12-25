@@ -121,13 +121,16 @@ export function needsRohan(state) {
         : n.doc ? `Read the ${n.doc}` : 'Waiting for you', 'approve', first);
     } else if (menu) add('Asks a question', 'answer', menu);
     else if (task.asks && task.asks.length) add(task.asks[0], 'answer', first);
+    else if (task.errors && task.errors.length) add(task.errors[0], 'stuck', chats.find(c => c.status === 'failing') || first);
     else if (task.stuck) add(`Stuck: ${task.stuck}`, 'stuck', first);
     else continue;
     chats.forEach(c => seen.add(c.id));
   }
   for (const chat of state.chats) {
-    if (chat.status !== 'waiting' || seen.has(chat.id) || chat.task_id) continue;
-    out.push({ id: chat.id, title: chat.title || chat.name, why: 'Asks a question', kind: 'answer',
+    const failing = chat.status === 'failing';
+    if (!(failing || chat.status === 'waiting') || seen.has(chat.id) || chat.task_id) continue;
+    out.push({ id: chat.id, title: chat.title || chat.name,
+      why: failing ? `Failing: ${chat.error}` : 'Asks a question', kind: failing ? 'stuck' : 'answer',
       task: null, chat, href: `#/chat/${chat.id}` });
   }
   return out;
@@ -145,7 +148,7 @@ export function parseRoute(hash) {
 /** Go to a route: "#/board" or "/board". With `replace`, Back skips the present one. */
 export function navigate(route, { replace = false } = {}) {
   const hash = route.startsWith('#') ? route : '#' + route;
-  if (hash === location.hash) return;
+  if (hash === location.hash) { onRoute(); return; } // a visit all the same: the phone's menu closes
   if (replace) {
     history.replaceState(history.state, '', hash);
     trail.pop();
@@ -175,7 +178,7 @@ function onRoute() {
   follow(location.hash || '#/');
   const route = parseRoute(location.hash);
   const patch = { route };
-  if (route.name === 'chat' || route.name === 'terminal') Object.assign(patch, select(route.args[0]));
+  if (route.name === 'chat') Object.assign(patch, select(route.args[0]));
   store.set(patch);
 }
 

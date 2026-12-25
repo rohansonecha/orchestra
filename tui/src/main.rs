@@ -15,7 +15,7 @@ use std::io;
 use std::process::Command;
 use std::time::Instant;
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -77,8 +77,8 @@ mod watch;
 mod web;
 mod worktree;
 
-use app::{pane_working, App, InputMode};
-use keys::{handle_key, handle_mouse};
+use app::{pane_working, App};
+use keys::{handle_key, handle_mouse, may_be_pasted_enter};
 use render::ui;
 
 /// `orchestra rename <old> <new>` — rename a session from the CLI.
@@ -247,6 +247,19 @@ fn relink_pi_themes(themes_dir: &std::path::Path, checkout: &std::path::Path) {
     }
 }
 
+/// Installs from before image-limit.js get its link on the first start after
+/// `orchestra upgrade`. Only where install.sh linked claude-look.ts, and
+/// never over a file that is there.
+fn link_pi_image_limit(extensions_dir: &std::path::Path, checkout: &std::path::Path) {
+    let installed = std::fs::symlink_metadata(extensions_dir.join("claude-look.ts"))
+        .is_ok_and(|m| m.file_type().is_symlink());
+    let target = checkout.join("pi/extensions/image-limit.js");
+    let link = extensions_dir.join("image-limit.js");
+    if installed && target.exists() && std::fs::symlink_metadata(&link).is_err() {
+        let _ = std::os::unix::fs::symlink(target, link);
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     if let Some(why) = paths::test_mode_refusal() {
         eprintln!("{why}");
@@ -270,6 +283,10 @@ fn main() -> anyhow::Result<()> {
     }
     relink_pi_themes(
         &paths::home().join(".pi/agent/themes"),
+        &paths::orchestra_checkout(),
+    );
+    link_pi_image_limit(
+        &paths::home().join(".pi/agent/extensions"),
         &paths::orchestra_checkout(),
     );
     // Subcommands
@@ -630,11 +647,8 @@ fn main() -> anyhow::Result<()> {
                     // Without bracketed paste, a pasted newline arrives as
                     // Enter in the same burst as more text: keep it as a
                     // newline instead of submitting each line.
-                    let more = key.code == KeyCode::Enter
-                        && key.modifiers.is_empty()
-                        && app.input_mode == InputMode::Dispatch
-                        && !app.input.is_empty()
-                        && event::poll(std::time::Duration::ZERO)?;
+                    let more =
+                        may_be_pasted_enter(&app, &key) && event::poll(std::time::Duration::ZERO)?;
                     if more {
                         app.paste("\n");
                     } else if key.kind != event::KeyEventKind::Release && handle_key(&mut app, key)
@@ -807,5 +821,38 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read_to_string(&light).unwrap(), "{}");
+    }
+
+    #[test]
+    fn an_older_install_gets_the_image_limit_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let co = tmp.path().join("co");
+        let target = co.join("pi/extensions/image-limit.js");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let ext = tmp.path().join("extensions");
+        std::fs::create_dir_all(&ext).unwrap();
+        let link = ext.join("image-limit.js");
+        let nothing = || std::fs::symlink_metadata(&link).is_err();
+
+        std::fs::write(&target, "").unwrap();
+        link_pi_image_limit(&ext, &co);
+        assert!(nothing(), "install.sh did not set pi up");
+
+        std::os::unix::fs::symlink(co.join("x"), ext.join("claude-look.ts")).unwrap();
+        std::fs::remove_file(&target).unwrap();
+        link_pi_image_limit(&ext, &co);
+        assert!(nothing(), "the checkout does not have it");
+
+        std::fs::write(&target, "").unwrap();
+        for _ in 0..2 {
+            link_pi_image_limit(&ext, &co);
+            assert_eq!(std::fs::read_link(&link).unwrap(), target);
+        }
+
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, "mine").unwrap();
+        link_pi_image_limit(&ext, &co);
+        assert_eq!(std::fs::read_link(&link).ok(), None);
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "mine");
     }
 }

@@ -88,6 +88,8 @@ pub struct Doc<'a> {
     pub path: &'a Path,
     pub status: &'a DocStatus,
     pub changed_at: u64,
+    /// Whether the worker it waits on has a worktree of its own.
+    pub own_worktree: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -285,7 +287,7 @@ pub fn text(send: &Send, to: Role, role: Role, doc: &Doc) -> String {
                 )
             }
         } else {
-            crate::task::worker_message(role, doc.path)
+            crate::task::worker_message(role, doc.path, doc.own_worktree)
         }
     };
     match send {
@@ -342,6 +344,7 @@ mod tests {
             path: Path::new("/t/review.md"),
             status,
             changed_at,
+            own_worktree: false,
         }
     }
 

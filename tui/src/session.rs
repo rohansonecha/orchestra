@@ -966,14 +966,6 @@ pub fn pid_alive(pid: u32, start: &str) -> bool {
     pid_start(pid).as_deref() == Some(start)
 }
 
-/// The Claude Code session id that session `current` of tmux session
-/// `name` has moved to, if it moved. A live Claude process in that tmux
-/// session decides; with none, follow Claude Code's record of earlier
-/// ids (`formerNames`) from `current` among that tmux session's records.
-pub fn rotated_claude_id(name: &str, current: &str) -> Option<String> {
-    rotated_claude_id_from(&claude_procs(), name, current, pid_alive)
-}
-
 #[cfg(test)]
 pub(crate) fn rotated_claude_id_in(
     dir: &Path,
@@ -984,6 +976,10 @@ pub(crate) fn rotated_claude_id_in(
     rotated_claude_id_from(&read_claude_procs(dir), name, current, alive)
 }
 
+/// The Claude Code session id that session `current` of tmux session
+/// `name` has moved to, if it moved. A live Claude process in that tmux
+/// session decides; with none, follow Claude Code's record of earlier
+/// ids (`formerNames`) from `current` among that tmux session's records.
 pub(crate) fn rotated_claude_id_from(
     procs: &[ClaudeProc],
     name: &str,
@@ -1055,11 +1051,23 @@ pub fn adopt_claude_id(sess: &mut Session, new: &str) {
 /// Follow a Claude session to the id Claude Code moved it to. True when
 /// `sess` changed (the caller saves it).
 pub fn follow_claude_rotation(sess: &mut Session) -> bool {
+    sess.backend == Backend::Claude && follow_claude_rotation_in(&claude_procs(), sess)
+}
+
+/// `sess` at the id Claude Code may have moved it to: a copy to read with,
+/// nothing is saved.
+pub(crate) fn followed(sess: &Session, procs: &[ClaudeProc]) -> Session {
+    let mut copy = sess.clone_for_read();
+    follow_claude_rotation_in(procs, &mut copy);
+    copy
+}
+
+fn follow_claude_rotation_in(procs: &[ClaudeProc], sess: &mut Session) -> bool {
     if sess.backend != Backend::Claude {
         return false;
     }
     let current = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
-    match rotated_claude_id(&sess.name, &current) {
+    match rotated_claude_id_from(procs, &sess.name, &current, pid_alive) {
         Some(new) if claude_transcript_exists(sess, &new) => {
             adopt_claude_id(sess, &new);
             true
@@ -2292,7 +2300,8 @@ pub fn idle_stop_due(created: Option<u64>, last_used_secs: u64, after: u64, now:
 /// Stop a session's agent: kill its tmux session, mark it Completed, record
 /// the stop in Session.stopped and ~/.orchestra/logs/suspend.log, save it.
 /// False, with nothing changed, when orchestra stops it on its own (Idle,
-/// Finished) while a message is on its way to it or held for it.
+/// Finished) while a message is on its way to it or held for it, or when it
+/// no longer runs.
 pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
     let _lock = if reason == StopReason::Command {
         None
@@ -2313,7 +2322,10 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
             }
         }
     }
-    kill_tmux(&sess.name);
+    // Another board may have stopped it just before this one got the lock.
+    if !kill_tmux(&sess.name) && reason != StopReason::Command {
+        return false;
+    }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     let stop = Stop {
         at: unix_now(),

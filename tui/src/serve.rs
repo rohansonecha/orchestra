@@ -22,7 +22,7 @@ use crate::message::Message;
 use crate::outbox::{self, OutRow};
 use crate::phases::Phases;
 use crate::render::ago;
-use crate::session::{self, Session, SessionState};
+use crate::session::{self, ClaudeProc, Session, SessionState};
 use crate::switch;
 use crate::task::{self, Caller, Role};
 use crate::uploads;
@@ -354,7 +354,11 @@ pub fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &'static str {
+fn live_status(
+    s: &Session,
+    live: &std::collections::HashMap<String, bool>,
+    procs: &[ClaudeProc],
+) -> &'static str {
     if !live.contains_key(&s.name) {
         return "stopped";
     }
@@ -364,6 +368,7 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     match pane_state(&s.name) {
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
+        PaneState::Idle if switch::turn_error(s, procs).is_some() => "failing",
         PaneState::Idle => "ready",
     }
 }
@@ -373,11 +378,20 @@ pub(crate) fn ask_text(role: Role, prompt: &str) -> String {
     format!("{} asks: {prompt}", role.as_str())
 }
 
+/// The line on a card for `s`, whose last turn ended in an API error.
+fn fail_text(role: Role, s: &Session, procs: &[ClaudeProc]) -> Option<String> {
+    let error = switch::turn_error(s, procs)?;
+    Some(format!("{} failing: {error}", role.as_str()))
+}
+
 /// A task card's status from its orchestrator's (`own`) and every session
-/// of the task: waiting if any asks, working if any works, else its own.
+/// of the task: waiting if any asks, failing if any failed, working if any
+/// works, else its own.
 pub(crate) fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
     if own == "waiting" || all.contains(&"waiting") {
         "waiting"
+    } else if own == "failing" || all.contains(&"failing") {
+        "failing"
     } else if own == "working" || all.contains(&"working") {
         "working"
     } else {
@@ -459,18 +473,28 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
         s.refresh_state(&live);
     }
 
+    let procs = session::claude_procs();
+
     // Each session's status, grouped by task, for the cards' dots.
     let mut by_task: std::collections::HashMap<&str, Vec<&'static str>> = Default::default();
     // The prompts a task's sessions are stopped at.
     let mut asks: std::collections::HashMap<&str, Vec<String>> = Default::default();
+    // The API errors their last turns ended on.
+    let mut errors: std::collections::HashMap<&str, Vec<String>> = Default::default();
     for s in &sessions {
         if let Some(m) = members.get(&s.id) {
-            let status = live_status(s, &live);
+            let status = live_status(s, &live, &procs);
             by_task.entry(m.task_id.as_str()).or_default().push(status);
             if status == "waiting" {
                 asks.entry(m.task_id.as_str())
                     .or_default()
                     .push(ask_text(m.role, &pane_prompt(&s.name)));
+            }
+            if status == "failing" {
+                errors
+                    .entry(m.task_id.as_str())
+                    .or_default()
+                    .extend(fail_text(m.role, s, &procs));
             }
         }
     }
@@ -484,7 +508,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             continue;
         };
         let status = card_status(
-            live_status(s, &live),
+            live_status(s, &live, &procs),
             by_task.get(t.id.as_str()).map(Vec::as_slice).unwrap_or(&[]),
         );
         tasks.push(json!({
@@ -500,6 +524,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "age": ago(s.last_activity.max(s.created_at)),
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
             "asks": asks.get(t.id.as_str()).cloned().unwrap_or_default(),
+            "errors": errors.get(t.id.as_str()).cloned().unwrap_or_default(),
         }));
     }
     let approvals = db.last_approvals();
@@ -520,7 +545,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     // Tasks with a session at work, for the lead cards' notes.
     let working: std::collections::HashSet<&str> = sessions
         .iter()
-        .filter(|s| live_status(s, &live) == "working")
+        .filter(|s| live_status(s, &live, &procs) == "working")
         .filter_map(|s| members.get(&s.id).map(|m| m.task_id.as_str()))
         .collect();
     // One card per project orchestrator, in project order.
@@ -534,13 +559,21 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 .filter(|t| t.project == l.project && !phases.is_last(&t.phase));
             let (mut need, mut running) = (0, 0);
             for t in open {
-                need +=
-                    usize::from(needs_rohan.contains(&&t.id) || asks.contains_key(t.id.as_str()));
+                need += usize::from(
+                    needs_rohan.contains(&&t.id)
+                        || asks.contains_key(t.id.as_str())
+                        || errors.contains_key(t.id.as_str()),
+                );
                 running += usize::from(working.contains(t.id.as_str()));
             }
-            let status = live_status(s, &live);
+            let status = live_status(s, &live, &procs);
             let asks: Vec<String> = (status == "waiting")
                 .then(|| ask_text(Role::Orchestrator, &pane_prompt(&s.name)))
+                .into_iter()
+                .collect();
+            let errors: Vec<String> = (status == "failing")
+                .then(|| fail_text(Role::Orchestrator, s, &procs))
+                .flatten()
                 .into_iter()
                 .collect();
             Some(json!({
@@ -549,6 +582,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 "title": s.display_title(),
                 "status": status,
                 "asks": asks,
+                "errors": errors,
                 "note": crate::render::lead_card_note(need, running, true),
             }))
         })
@@ -810,7 +844,8 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     }
     let task = db.task_for_session(&s.id).map(|(t, _)| t);
     let t = task.as_ref();
-    let status = live_status(s, &live);
+    let procs = session::claude_procs();
+    let status = live_status(s, &live, &procs);
     let preview = match switch::conversation_for_human(s) {
         Ok(msgs) if !msgs.is_empty() => kanban_view::format_conversation(&msgs),
         _ => {
@@ -854,6 +889,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "phase": t.map(|r| r.phase.clone()).unwrap_or_else(|| db.phases().for_kind(IngestKind::Feature).key.clone()),
         "model": s.tag(),
         "status": status,
+        "error": (status == "failing").then(|| switch::turn_error(s, &procs)).flatten(),
         "lead": db.lead_of_session(&s.id),
         "task_id": t.map(|r| r.id.as_str()),
         "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),
@@ -1405,6 +1441,8 @@ mod tests {
             "working"
         );
         assert_eq!(card_status("ready", &["working", "waiting"]), "waiting");
+        assert_eq!(card_status("working", &["failing"]), "failing");
+        assert_eq!(card_status("ready", &["failing", "waiting"]), "waiting");
         assert_eq!(card_status("stopped", &["stopped"]), "stopped");
         assert_eq!(card_status("starting", &["ready"]), "starting");
     }

@@ -77,14 +77,12 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
   const waiting = task && task.needs_rohan && task.needs_rohan.doc;
   const tabs = task ? task.chats.map(id => chatById(state, id)).filter(Boolean) : [];
   const toDoc = d => navigate(`#/doc/${enc(task.id)}/${enc(d.key)}`);
-  const toTerminal = () => navigate(`#/terminal/${enc(chat.id)}`);
   const more = () => {
     const main = task && chat.role === 'orchestrator' ? taskMenu(state, task) : chatMenu(state, chat);
     return [
-      phone && { label: 'Terminal', icon: 'terminal', onClick: toTerminal },
       phone && artifacts.length > 0 && { heading: 'Artifacts' },
       ...(phone ? artifacts.map(a => ({ label: a.title, icon: a.kind === 'app' ? 'app' : 'page', onClick: () => navigate(`#/artifact/${enc(a.id)}`) })) : []),
-      phone && { divider: true },
+      phone && artifacts.length > 0 && { divider: true },
       ...main,
     ];
   };
@@ -106,7 +104,6 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
           title=${chat.switching ? `Switching to ${chat.switching}` : `Model: ${chat.model}`}>
           ${chat.switching && html`<${Spinner} size=${12} />`}<span class="ellipsis">${label}</span><${Icon} name="chevron-down" size=${14} /></button>`}>
           ${close => html`<${ModelChoice} chat=${chat} task=${task} close=${close} />`}<//>
-        ${!phone && html`<${IconButton} icon="terminal" label="Terminal" onClick=${toTerminal} />`}
         ${!phone && artifacts.length > 0 && html`<${IconButton} icon="artifact" active=${panelOpen}
           label=${panelOpen ? 'Hide the artifact' : 'Show the artifact'} onClick=${onPanel} />`}
         <${Menu} title=${chatTitle(chat, task)} align="end" items=${more} trigger=${html`<${IconButton} icon="more" label="More" />`} />
@@ -136,7 +133,8 @@ function Thread({ data, onSentRef }) {
   const { chat, earlier, live, activity, queued } = data;
   const outbox = useMemo(() => undelivered(data.outbox, data.items, queued), [data.outbox, data.items, queued]);
   // A question that is still open is asked over the composer, not here too.
-  const items = useMemo(() => (chat.status === 'waiting' && data.prompt ? data.items.filter(i => i.type !== 'question' || i.answer != null) : data.items), [data.items, chat.status, !data.prompt]);
+  const asked = chat.status === 'waiting' && !!data.prompt && data.prompt.options.length > 0;
+  const items = useMemo(() => (asked ? data.items.filter(i => i.type !== 'question' || i.answer != null) : data.items), [data.items, asked]);
   const id = chat.id;
   const box = useRef(null);
   const inner = useRef(null);
@@ -216,7 +214,7 @@ function Thread({ data, onSentRef }) {
         ${list}
         ${live && html`<div class="msg agent live"><${Markdown} text=${live} /></div>`}
         <div class="activity" aria-live="polite">${busy && html`<span class="working-mark" /><span class="ellipsis">${chat.status === 'starting' ? 'Starting…' : activity || 'Working…'}</span>`}</div>
-        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${chat.status === 'ready' && !chat.switching} queued=${queued} outbox=${outbox} />`}
+        ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${(chat.status === 'ready' || chat.status === 'failing') && !chat.switching} queued=${queued} outbox=${outbox} />`}
       </div>
     </div>
     ${away && html`<button type="button" class=${cx('to-end', fresh && 'fresh')} onClick=${() => toEnd(true)}>
@@ -245,17 +243,39 @@ function ApprovalBar({ task, state, onReply }) {
     </div></div>`;
 }
 
+const KEYS = [['Esc', 'Escape'], ['↑', 'Up', 'Up'], ['↓', 'Down', 'Down'], ['←', 'Left', 'Left'], ['→', 'Right', 'Right'], ['Tab', 'Tab'], ['Space', 'Space'], ['Enter', 'Enter']];
+
+/** A prompt that could not be read as options: its text, a field and keys. */
+function ScreenPrompt({ id, prompt }) {
+  const [busy, setBusy] = useState(false);
+  // Nothing but Esc may reach a newer question than the one shown.
+  const send = body => run(() => post(path('chats', id, 'keys'), prompt ? { ...body, prompt: prompt.id } : body), '');
+  const press = key => (key === 'Escape' ? run(() => post(path('chats', id, 'keys'), { keys: [key] }), '') : send({ keys: [key] }));
+  const answer = async e => {
+    e.preventDefault();
+    const field = e.currentTarget.querySelector('input');
+    const text = field.value.trim();
+    if (!text || busy) return;
+    setBusy(true);
+    if (await send({ text, enter: true })) field.value = '';
+    setBusy(false);
+  };
+  return html`<div class="bar ask column" role="region" aria-label="Question">
+    <b>The agent waits for an answer</b>
+    ${prompt && prompt.text && html`<pre class="ask-text" tabindex="0">${prompt.text}</pre>`}
+    <form class="ask-own" onSubmit=${answer}><input class="input" placeholder="Type an answer" aria-label="Your answer" autocomplete="off" />
+      <${Button} type="submit" size="small" busy=${busy}>Answer<//></form>
+    <div class="ask-keys" role="group" aria-label="Keys for the agent">${KEYS.map(([sign, key, label]) => html`<button type="button" key=${key}
+      aria-label=${label} onClick=${() => press(key)}>${sign}</button>`)}</div></div>`;
+}
+
 function PromptBar({ id, prompt }) {
   const [sent, setSent] = useState(null);
   // Not the text: it can count down.
   const say = prompt && prompt.id + JSON.stringify(prompt.options);
   // Refused, or the same menu is back: the buttons work again.
   useEffect(() => { if (!sent) return undefined; const t = setTimeout(() => setSent(null), 6000); return () => clearTimeout(t); }, [sent]);
-  const terminal = html`<${Button} size="small" kind="quiet" icon="terminal" onClick=${() => navigate(`#/terminal/${enc(id)}`)}>Open terminal<//>`;
-  if (!prompt || !prompt.options.length) {
-    return html`<div class="bar ask" role="region" aria-label="Question"><div class="bar-text"><b>The agent asks something in its terminal</b>
-      ${prompt && html`<pre class="ask-text">${prompt.text.trim()}</pre>`}</div><div class="bar-buttons">${terminal}</div></div>`;
-  }
+  if (!prompt || !prompt.options.length) return html`<${ScreenPrompt} id=${id} prompt=${prompt} />`;
   const send = async (o, ...then) => {
     setSent(say + o.key);
     const ok = await run(async () => {
@@ -290,7 +310,7 @@ function PromptBar({ id, prompt }) {
       if (text && !busy && await send(own, { text }, { keys: ['Enter'] })) field.value = '';
     }}><input class="input" placeholder="Or type your own answer" aria-label="Your own answer" autocomplete="off" disabled=${busy} />
       <${Button} type="submit" size="small" disabled=${busy}>Answer<//></form>`}
-    <div class="ask-foot">${terminal}${options.filter(ends).map(o => html`<${Button} key=${o.key} size="small" kind="primary" busy=${sent === say + o.key} disabled=${busy} onClick=${() => send(o)}>${o.label}<//>`)}</div></div>`;
+    ${options.some(ends) && html`<div class="ask-foot">${options.filter(ends).map(o => html`<${Button} key=${o.key} size="small" kind="primary" busy=${sent === say + o.key} disabled=${busy} onClick=${() => send(o)}>${o.label}<//>`)}</div>`}</div>`;
 }
 
 /** Why the last switch of the model failed, until it is closed. */
@@ -306,7 +326,9 @@ function Bars({ data, state, onReply, docOpen }) {
   const { chat, task, prompt } = data;
   const own = task && chat.role === 'orchestrator' && !isDone(state, task);
   // Its own question is the bar with the buttons.
-  const workers = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(c => c && c.status === 'waiting') : [];
+  const others = own ? task.chats.slice(1).map(id => chatById(state, id)).filter(Boolean) : [];
+  const workers = others.filter(c => c.status === 'waiting');
+  const failing = others.filter(c => c.status === 'failing');
   const says = w => (task.asks || []).find(a => a.startsWith(`${w.role} asks`)) || `${w.role} asks a question`;
   return html`
     <${SwitchError} chat=${chat} />
@@ -315,6 +337,9 @@ function Bars({ data, state, onReply, docOpen }) {
     ${own && task.stuck && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Stuck: ${task.stuck}</div></div>`}
     ${workers.map(w => html`<div class="bar slim blue" key=${w.id}><${Icon} name="question" /><div class="bar-text">The ${says(w)}</div>
       <${Button} size="small" onClick=${() => navigate(chatHref(w.id))}>Open<//></div>`)}
+    ${failing.map(w => html`<div class="bar slim warn" key=${w.id}><${Icon} name="warning" /><div class="bar-text">The ${w.role} is failing: ${w.error}</div>
+      <${Button} size="small" onClick=${() => navigate(chatHref(w.id))}>Open<//></div>`)}
+    ${chat.status === 'failing' && html`<div class="bar slim warn"><${Icon} name="warning" /><div class="bar-text">Failing: ${chat.error}. A message tries again; another model may work.</div></div>`}
     ${chat.status === 'waiting' && html`<${PromptBar} key=${chat.id} id=${chat.id} prompt=${prompt} />`}
     ${own && task.needs_rohan && !(docOpen && docOpen === task.needs_rohan.doc) && html`<${ApprovalBar} key=${task.id} task=${task} state=${state} onReply=${onReply} />`}`;
 }
@@ -354,13 +379,13 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
     <div class="dock"><div class="dock-in">
       ${data && state && html`<${Bars} data=${data} state=${state} docOpen=${docOpen} onReply=${() => field.current && field.current.focus()} />`}
       <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
-        placeholder=${chat.status === 'stopped' ? 'Stopped. A message starts it again…' : `Message${to}…`}
+        placeholder=${chat.status === 'stopped' ? 'Stopped. Write to restart…' : `Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}
         onSend=${async msg => {
           const r = await post(path('chats', id, 'messages'), msg);
-          // The agent draws a command's answer on its screen only.
+          // The agent may draw a command's answer on its screen only, which the chat does not show.
           const command = /^\/[a-z][\w:-]*/.exec(msg.text.trim());
-          if (command) toast(`Sent ${command[0]}. Its answer shows in the terminal.`, { action: { label: 'Open terminal', onClick: () => navigate(`#/terminal/${enc(id)}`) } });
+          if (command) toast(`Sent ${command[0]}. What it draws on the agent’s screen may show only in the TUI.`);
           return r;
         }}
         onSent=${() => { if (onSentRef.current && store.get().openChat === id) onSentRef.current(); refresh(); }} />

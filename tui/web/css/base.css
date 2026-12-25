@@ -134,6 +134,7 @@ h1, h2, h3, h4, p { margin: 0; }
 .dot.working { background: var(--yellow-mark); animation: pulse 1.6s ease-in-out infinite; }
 .dot.starting { background: var(--accent); animation: pulse 1.6s ease-in-out infinite; }
 .dot.waiting { background: var(--blue); box-shadow: 0 0 0 3px var(--blue-soft); }
+.dot.failing { background: var(--red); }
 .dot.stopped { background: none; box-shadow: inset 0 0 0 1.5px var(--dim); }
 @keyframes pulse { 50% { opacity: .35; } }
 .badge {

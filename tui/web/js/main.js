@@ -96,7 +96,6 @@ function plan(route, state, openChat) {
       const props = { file: 'docs.js', name: 'DocView', task: a, doc: b || 'plan', key: 'doc' };
       return chat ? { chat, panel: props } : { view: props };
     }
-    case 'terminal': return { view: { file: 'terminal.js', name: 'TerminalView', chat: a, key: `terminal-${a}` } };
     case 'board': return { view: { file: 'board.js', name: 'BoardView', project: a || null, key: 'board' } };
     case 'artifacts': return { view: { file: 'artifacts.js', name: 'ArtifactsView', key: 'artifacts' } };
     case 'settings': return { view: { file: 'settings.js', name: 'SettingsView', key: 'settings' } };
@@ -259,8 +258,6 @@ function App() {
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       const key = e.key.toLowerCase();
       if (key !== 'k' && key !== 'b') return;
-      // Ctrl+B and Ctrl+K typed into an agent's terminal belong to it.
-      if (e.ctrlKey && e.target.closest && e.target.closest('[data-keys]')) return;
       e.preventDefault();
       if (key === 'b') toggle();
       else if (search || !dialogOpen()) { closeMenus(); setSearch(o => !o); }
@@ -280,10 +277,17 @@ function App() {
   }, [drawer]);
 
   const openSearch = () => { setDrawer(false); setSearch(true); };
+  // A link to the page that is open changes no address: visit it again here.
+  const onDrawerClick = e => {
+    const a = e.target.closest('a[href]');
+    if (!a) return;
+    if (a.getAttribute('href') === location.hash) navigate(location.hash);
+    setDrawer(false);
+  };
   const side = html`<${Sidebar} phone=${phone} onClose=${toggle} onSearch=${openSearch} />`;
   const before = (phone || !visible) && html`<${MenuButton} phone=${phone} onClick=${toggle} />`;
   return html`<div class=${cx('app', phone && 'phone', !phone && !visible && 'no-side', drawer && 'drawer-open')} ref=${root}>
-    ${phone ? html`<div class="drawer-scrim" onClick=${() => setDrawer(false)} /><div class="drawer" inert=${!drawer}>${side}</div>`
+    ${phone ? html`<div class="drawer-scrim" onClick=${() => setDrawer(false)} /><div class="drawer" inert=${!drawer} onClick=${onDrawerClick}>${side}</div>`
       : html`<div class="side-box" inert=${!visible}>${side}</div>`}
     <${Stage} before=${before} />
     ${search && html`<${Search} onClose=${() => setSearch(false)} />`}

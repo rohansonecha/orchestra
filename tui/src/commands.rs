@@ -17,7 +17,7 @@ use crate::lead::LockFile;
 use crate::message::{without_tags, Message};
 use crate::paths;
 use crate::proc;
-use crate::session::{sq, Backend, Session};
+use crate::session::{self, sq, Backend, Session};
 use crate::switch;
 
 pub const CODE_REVIEW: &str = "\
@@ -645,6 +645,18 @@ pub enum Keys<'a> {
     Named(&'a [&'a str]),
     /// Typed as it is; text with line breaks is pasted.
     Text(&'a str),
+    /// `Text`, then Enter.
+    Answer(&'a str),
+}
+
+/// Types `text` as it is; with line breaks it is pasted.
+fn enter_text(name: &str, text: &str) -> bool {
+    if text.contains('\n') {
+        return paste_text(name, text);
+    }
+    typed_chunks(text)
+        .iter()
+        .all(|chunk| type_text(name, chunk, false))
 }
 
 /// Keys pressed by a person who looks at session `name`'s terminal. They
@@ -665,10 +677,14 @@ pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<boo
             }
             press(name, &[k])
         }),
-        Keys::Text(text) if text.contains('\n') => paste_text(name, text),
-        Keys::Text(text) => typed_chunks(text)
-            .iter()
-            .all(|chunk| type_text(name, chunk, false)),
+        Keys::Text(text) => enter_text(name, text),
+        Keys::Answer(text) => {
+            enter_text(name, text) && {
+                // Together with the text, Enter would be part of a paste.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                press(name, &["Enter"])
+            }
+        }
     };
     match ok {
         true => Ok(true),
@@ -767,9 +783,7 @@ pub struct Mark {
 /// The transcript of `sess` as it is now, at the id Claude Code may have
 /// moved it to (nothing is saved).
 fn current_transcript(sess: &Session) -> Option<PathBuf> {
-    let mut copy = sess.clone_for_read();
-    crate::session::follow_claude_rotation(&mut copy);
-    switch::native_transcript(&copy)
+    switch::native_transcript(&session::followed(sess, &session::claude_procs()))
 }
 
 fn mark(sess: &Session) -> Mark {

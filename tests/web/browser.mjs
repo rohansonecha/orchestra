@@ -5,7 +5,7 @@
 // one before it ended.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -68,6 +68,8 @@ async function until(what, f, ms = 15000) {
     await new Promise(r => setTimeout(r, 100));
   }
 }
+/** A press on a button of the box must leave the focus in the field, or the phone's keyboard closes. */
+const focusKept = async after => assert.ok(await box().evaluate(el => document.activeElement === el), `the field has the focus after ${after}`);
 const boxIs = (l, text) => until(`the box holds "${text}"`, async () => await l.inputValue() === text);
 async function openMenu() {
   if (phone) {
@@ -187,10 +189,101 @@ try {
     await show(page.locator('.chat-head h1', { hasText: 'Alpha task' }));
   });
 
+  await step('the message box is one line', async () => {
+    const parts = root => page.evaluate(r => {
+      const at = s => {
+        const { left, right, top, bottom, width, height } = document.querySelector(`${r} ${s}`).getBoundingClientRect();
+        return { left, right, top, bottom, width, height, middle: (top + bottom) / 2 };
+      };
+      return { all: at('.cbox'), image: at('[aria-label="Add images"]'), field: at('textarea'), send: at('.cbox-send') };
+    }, root);
+    const near = (a, b, what, by = 1) => assert.ok(Math.abs(a - b) <= by, `${what}: ${a} and ${b}`);
+    const oneLine = async root => {
+      const { all, image, field, send: go } = await parts(root);
+      assert.ok(image.right <= field.left && field.right <= go.left, 'image, field, Send from left to right');
+      for (const [name, p] of Object.entries({ image, field, send: go })) near(p.middle, all.middle, `${name} in the middle`);
+      assert.ok(all.height <= (phone ? 58 : 54), `an empty box is ${all.height} px high`);
+      assert.ok(field.width > all.width * 0.6, `the field is ${field.width} of ${all.width} px wide`);
+    };
+
+    await go('#/new?project=web');
+    await show(newBox());
+    await oneLine('.new-in');
+    await shot('an empty new task');
+
+    await openChat('Alpha task');
+    await oneLine('.dock');
+    await shot('an empty box');
+    const before = await parts('.dock');
+    await box().fill(['one', 'two', 'three', 'four', 'five', 'six'].join('\n'));
+    const tall = await parts('.dock');
+    assert.ok(tall.field.height >= 6 * 24, `six lines are ${tall.field.height} px high`);
+    near(tall.all.bottom, before.all.bottom, 'the box grows upward');
+    near(tall.image.bottom, before.image.bottom, 'the image button stays');
+    near(tall.send.bottom, before.send.bottom, 'Send stays');
+    await shot('a tall box');
+
+    // A press in the field places the caret, also when it has the focus already.
+    await box().focus();
+    await box().evaluate(el => el.setSelectionRange(el.value.length, el.value.length));
+    const press = { position: { x: 10, y: 20 } }; // the first line
+    if (phone) await box().tap(press); else await box().click(press);
+    await until('the caret is in the first line', () => box().evaluate(el => el.selectionStart <= 3));
+
+    const chooser = page.waitForEvent('filechooser');
+    const add = button('Add images', page.locator('.dock'));
+    if (phone) await add.tap(); else await add.click();
+    await chooser;
+    await focusKept('a press on Add images');
+
+    if (phone) {
+      await box().evaluate(el => el.blur());
+      await page.locator('.dock .cbox-row').tap({ position: { x: 20, y: 10 } }); // above the image button
+      await focusKept('a tap beside the tall text');
+      assert.ok(await box().evaluate(el => parseFloat(getComputedStyle(el).fontSize)) >= 16, 'iOS does not zoom in');
+      const missed = await page.evaluate(() => ['[aria-label="Add images"]', '.cbox-send'].filter(s => {
+        const b = document.querySelector(`.dock ${s}`), r = b.getBoundingClientRect();
+        const x = (r.left + r.right) / 2, y = (r.top + r.bottom) / 2;
+        return [[-21, 0], [21, 0], [0, -21], [0, 21]].some(([dx, dy]) => !b.contains(document.elementFromPoint(x + dx, y + dy)));
+      }));
+      assert.deepEqual(missed, [], '44 px to press');
+      // As high as the page is with the iPhone's keyboard open. Playwright's
+      // WebKit crashes when the window changes: there, set what fitViewport()
+      // in main.js sets.
+      const full = page.viewportSize();
+      const windowHeight = height => (engine === 'chromium'
+        ? page.setViewportSize({ width: full.width, height })
+        : page.evaluate(([h, open]) => {
+          document.documentElement.style.setProperty('--app-h', `${h}px`);
+          document.documentElement.classList.toggle('kb', open);
+        }, [height, height < full.height]));
+      await windowHeight(380);
+      await until('the box is right above the keyboard', async () => {
+        const { all } = await parts('.dock');
+        return all.bottom <= 380 && all.bottom >= 380 - 12;
+      });
+      await shot('over the keyboard');
+      await windowHeight(full.height);
+    }
+
+    await page.locator('.dock input[type=file]').setInputFiles(new URL('../../tui/web/icons/icon-192.png', import.meta.url).pathname);
+    await show(page.locator('.dock .thumb img'));
+    const { image } = await parts('.dock');
+    assert.ok((await page.locator('.dock .thumb').boundingBox()).y < image.top, 'images stand over the line');
+    await button('Remove image', page.locator('.dock')).click();
+    await gone(page.locator('.dock .thumb'));
+    await box().fill('');
+    await until('the box is one line again', async () => (await parts('.dock')).all.height === before.all.height);
+    await openChat('Beta task'); // the next step opens Alpha
+  });
+
   await step('send and reply', async () => {
     await openChat('Alpha task');
     await box().fill('hello there');
-    if (phone) await send(); else await box().press('Enter');
+    if (phone) {
+      await page.locator('.dock .cbox-send').tap();
+      await focusKept('Send');
+    } else await box().press('Enter');
     await boxIs(box(), '');
     await show(answer('hello there'));
     await gone(page.locator('.pendings .msg')); // it is in the conversation, and only there
@@ -214,6 +307,32 @@ try {
     assert.equal(await mine('hello there').count(), 2);
     await sql("DELETE FROM outbox WHERE id IN ('late-row', 'new-row')");
     await gone(page.locator('.pendings .msg'));
+  });
+
+  await step('a prompt without options', async () => {
+    const terminal = () => page.getByLabel('Terminal', { exact: true }).or(page.getByRole('button', { name: 'Terminal', exact: true }))
+      .or(page.getByRole('menuitem', { name: 'Terminal', exact: true }));
+    assert.equal(await terminal().count(), 0);
+    if (phone) {
+      await button('More', page.locator('.chat-head')).click();
+      await show(page.getByRole('menuitem').first());
+      assert.equal(await terminal().count(), 0);
+      await page.locator('.backdrop').click({ position: { x: 10, y: 10 } }); // beside the sheet
+      await gone(page.getByRole('menuitem').first());
+    }
+    await box().fill('open a panel');
+    await send();
+    const ask = page.getByRole('region', { name: 'Question' });
+    await show(ask.getByText('Total cost: $1.23'));
+    await shot('a panel');
+    await button('Down', ask).click();
+    await ask.getByLabel('Your answer').fill('abc');
+    await button('Answer', ask).click();
+    const typed = `${HOME}/fake-panel-keys`;
+    await until('the agent has the answer', () => existsSync(typed) && readFileSync(typed, 'utf8').includes('abc'));
+    await button('Esc', ask).click();
+    await gone(ask);
+    await show(page.locator('.thread .msg.agent', { hasText: 'Panel closed' }));
   });
 
   await step('each chat keeps its own draft', async () => {
@@ -353,6 +472,59 @@ try {
     await go('#/board/web');
     await gone(row('Implementer'));
     await gone(row('Gamma part'));
+  });
+
+  await step('a tap on the open page closes the menu', async () => {
+    if (!phone) return;
+    const top = name => page.locator('.side .top-row', { hasText: name });
+    const gamma = (await tasks('Gamma part'))[0].chats[0];
+    const pages = [
+      ['#/board', top('Board'), page.locator('.top-row.active', { hasText: 'Board' })],
+      ['#/artifacts', top('Artifacts'), page.locator('.top-row.active', { hasText: 'Artifacts' })],
+      ['#/settings', top('Settings'), page.locator('.top-row.active', { hasText: 'Settings' })],
+      ['#/new', top('New task'), page.locator('.top-row.active', { hasText: 'New task' })],
+      [`#/chat/${gamma}`, page.locator('.want', { hasText: 'Gamma part' }), page.locator('.want.active', { hasText: 'Gamma part' })],
+      [`#/chat/${gamma}`, page.locator('.side-list .project .row a', { hasText: 'Gamma part' }), page.locator('.project .row.active', { hasText: 'Gamma part' })],
+    ];
+    const closes = async (hash, tap) => {
+      await openMenu();
+      await tap();
+      await gone(page.locator('.drawer-open'));
+      assert.equal(await page.evaluate(() => location.hash), hash);
+    };
+    for (const [hash, link, active] of pages) {
+      await go(hash);
+      await active.waitFor({ state: 'attached' });
+      await closes(hash, () => link.tap());
+    }
+    // The buttons that open a page; what is typed there stays.
+    await go('#/new?project=web');
+    await page.locator('.top-row.active', { hasText: 'New task' }).waitFor({ state: 'attached' });
+    await newBox().fill('half a thought');
+    // The page follows the tap again after another choice on it.
+    const project = page.locator('.new-chips .pn-chip[title="Project"]');
+    await project.tap();
+    await page.getByRole('menuitemradio', { name: /^default/ }).tap();
+    await show(project.filter({ hasText: 'default' }));
+    await closes('#/new?project=web', () => button('New task in web').tap());
+    await show(project.filter({ hasText: 'web' }));
+    await boxIs(newBox(), 'half a thought');
+    const to = name => page.getByRole('radio', { name, exact: true });
+    const lead = '#/new?project=web&to=lead';
+    await go(lead);
+    await show(to('Orchestrator').and(page.locator('[aria-checked="true"]')));
+    await to('New task').tap();
+    await show(to('New task').and(page.locator('[aria-checked="true"]')));
+    await closes(lead, () => page.locator(`.side a[href="${lead}"]`).tap());
+    await show(to('Orchestrator').and(page.locator('[aria-checked="true"]')));
+    await boxIs(newBox(), 'half a thought');
+    await newBox().fill('');
+    await go('#/board/web');
+    await page.locator('.top-row.active', { hasText: 'Board' }).waitFor({ state: 'attached' });
+    await closes('#/board/web', async () => {
+      await button('More for web').tap();
+      await page.getByRole('menuitem', { name: 'Board', exact: true }).tap();
+    });
   });
 
   await step('the server restarts', async () => {

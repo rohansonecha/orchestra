@@ -65,8 +65,9 @@ talk() { cat "$HOME"/.claude/projects/*/"$(field "$1" id)".jsonl; }
 heard() { talk "$1" | grep -qF -- "$2"; }
 promote() { run_in "$HOME" task worker promote "$@" --task "$PARENT"; }
 worker() { # worker [<brief>]: starts another implementer and prints its name
+    # --same-card: plain workers on the parent's card
     sleep 1.1 # workers are named after the current second
-    run_in "$HOME" task worker start --task "$PARENT" --role implementer --brief "${1:-$BRIEF}" --parallel
+    run_in "$HOME" task worker start --task "$PARENT" --role implementer --brief "${1:-$BRIEF}" --parallel --same-card
     sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT"
 }
 ready() { [ -e "$HOME/.orchestra/sessions/$1.ready" ]; }

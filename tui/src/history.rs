@@ -1347,6 +1347,87 @@ pub fn last_assistant_text_at(backend: Backend, path: &Path) -> Option<(String, 
     None
 }
 
+/// The API error the conversation's last turn ended on, in one line; None
+/// when it ended well, was interrupted, or a newer prompt follows.
+pub fn turn_error(backend: Backend, path: &Path) -> Option<String> {
+    let text_at = |v: &Value, at: &str| v.pointer(at).and_then(Value::as_str).map(str::to_string);
+    // Each line that counts gives Some(its error, if any); the last decides.
+    let outcome = |v: &Value| -> Option<Option<String>> {
+        let kind = v.get("type").and_then(Value::as_str)?;
+        let (failed, text) = match backend {
+            Backend::Pi => {
+                if kind != "message" {
+                    return None;
+                }
+                let is = |at: &str, want: &str| v.pointer(at).and_then(Value::as_str) == Some(want);
+                (
+                    is("/message/role", "assistant") && is("/message/stopReason", "error"),
+                    text_at(v, "/message/errorMessage"),
+                )
+            }
+            Backend::Claude => {
+                let flag = |key: &str| v.get(key).and_then(Value::as_bool) == Some(true);
+                if !matches!(kind, "user" | "assistant") || flag("isSidechain") {
+                    return None;
+                }
+                let text = v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .and_then(|blocks| {
+                        blocks
+                            .iter()
+                            .find(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                    })
+                    .and_then(|b| text_at(b, "/text"));
+                (kind == "assistant" && flag("isApiErrorMessage"), text)
+            }
+            Backend::Codex => {
+                if kind != "event_msg" {
+                    return None;
+                }
+                let ended = match v.pointer("/payload/type").and_then(Value::as_str)? {
+                    "task_complete" | "turn_complete" => true,
+                    "task_started" | "turn_started" | "turn_aborted" => false,
+                    _ => return None,
+                };
+                (
+                    ended && v.pointer("/payload/error").is_some_and(Value::is_object),
+                    text_at(v, "/payload/error/message"),
+                )
+            }
+        };
+        Some(failed.then(|| text.unwrap_or_else(|| "unknown error".into())))
+    };
+    let error = tail_values(path, 64 * 1024)
+        .iter()
+        .rev()
+        .find_map(outcome)??;
+    Some(error_line(&error))
+}
+
+/// An API error's text as one line of at most 200 chars. An error body in
+/// JSON is replaced by the message in it.
+fn error_line(text: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let message = text.find('{').and_then(|at| {
+        let body: Value = serde_json::from_str(&text[at..]).ok()?;
+        let message = ["/error/message", "/message"]
+            .iter()
+            .find_map(|p| body.pointer(p)?.as_str())?;
+        Some(format!("{}{message}", &text[..at]))
+    });
+    let line = message
+        .as_deref()
+        .unwrap_or(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() <= MAX_CHARS {
+        return line;
+    }
+    line.chars().take(MAX_CHARS - 1).chain(['…']).collect()
+}
+
 /// Strip common Markdown syntax from a single summary line for plain-text list display.
 pub fn strip_markdown_line(line: &str) -> String {
     let mut s = line.trim();
@@ -2584,6 +2665,67 @@ mod tests {
             last_assistant_text_at(Backend::Claude, &cc),
             Some(("new".into(), Some(want)))
         );
+    }
+
+    #[test]
+    fn turn_error_per_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("t.jsonl");
+        let read = |backend, lines: &[Value]| {
+            write_jsonl(&file, lines);
+            turn_error(backend, &file)
+        };
+        let pi = json!({"type":"message","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"400: {\"message\":\"input (7474 tokens) + max_output_tokens (1037036) exceeds safe limit\",\"type\":\"invalid_request_error\"}"}});
+        let claude = json!({"type":"assistant","isSidechain":false,"isApiErrorMessage":true,"error":"billing_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"Credit balance is too low"}]}});
+        let codex = json!({"type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,"error":{"message":"{\"type\": \"error\", \"error\": {\"message\": \"stub: too long\"}}","codex_error_info":"other"}}});
+        for (backend, mut lines, want, newer) in [
+            (
+                Backend::Pi,
+                vec![pi, json!({"type":"context_edit"})],
+                "400: input (7474 tokens) + max_output_tokens (1037036) exceeds safe limit",
+                json!({"type":"message","message":{"role":"user","content":[{"type":"text","text":"again"}]}}),
+            ),
+            (
+                Backend::Claude,
+                vec![claude.clone(), json!({"type":"last-prompt"})],
+                "Credit balance is too low",
+                json!({"type":"user","message":{"content":"again"}}),
+            ),
+            (
+                Backend::Codex,
+                vec![codex],
+                "stub: too long",
+                json!({"type":"event_msg","payload":{"type":"task_started"}}),
+            ),
+        ] {
+            assert_eq!(read(backend, &lines).as_deref(), Some(want));
+            lines.push(newer);
+            assert_eq!(read(backend, &lines), None, "a newer prompt: {backend:?}");
+        }
+        let aborted = json!({"type":"message","message":{"role":"assistant","content":[],"stopReason":"aborted"}});
+        assert_eq!(read(Backend::Pi, &[aborted]), None);
+        let good =
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"done"}]}});
+        let mut side = claude;
+        side["isSidechain"] = json!(true);
+        assert_eq!(read(Backend::Claude, &[good, side]), None);
+        for payload in [
+            json!({"type":"turn_aborted"}),
+            json!({"type":"task_complete","last_agent_message":"done"}),
+        ] {
+            let line = json!({"type":"event_msg","payload":payload});
+            assert_eq!(read(Backend::Codex, &[line]), None);
+        }
+        assert_eq!(turn_error(Backend::Pi, &tmp.path().join("none")), None);
+    }
+
+    #[test]
+    fn error_line_is_one_short_line() {
+        assert_eq!(error_line(" a\n\n  b\tc\n"), "a b c");
+        let long = error_line(&"x".repeat(300));
+        assert_eq!(long.chars().count(), 200);
+        assert!(long.ends_with('…'));
+        assert_eq!(error_line("500: {not json}"), "500: {not json}");
     }
 
     #[test]

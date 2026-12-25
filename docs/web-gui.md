@@ -11,9 +11,9 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/mod.rs` | routes of `/api/v2`, the embedded files |
 | `tui/src/web/auth.rs` | who may use the server |
 | `tui/src/web/state.rs` | `GET state`: projects, tasks, chats |
-| `tui/src/web/chat.rs` | one chat: items, terminal, keys |
+| `tui/src/web/chat.rs` | one chat: items, keys |
 | `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
-| `tui/src/web/pane.rs` | reads a terminal: state, menu, the reply being written |
+| `tui/src/web/pane.rs` | reads an agent's screen: state, menu, the reply being written |
 | `tui/src/web/tools.rs` | titles of tool calls |
 | `tui/src/web/events.rs` | the event stream |
 | `tui/src/web/actions.rs` | everything that changes something |
@@ -48,10 +48,11 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
   "tasks": [{
     "id", "project", "kind": "feature|bug|review|qq", "title", "phase",
     "parent_id": null, "mode": "loop"|"autopilot", "model": "<spec>"|null,
-    "status": "working|waiting|ready|starting|stopped",   // over all its sessions
+    "status": "working|waiting|failing|ready|starting|stopped",   // over all its sessions
     "chats": ["<chat id>"],                                // its orchestrator first
     "needs_rohan": {"doc": "plan", "gate": "plan"|"merge"|null} | null,
     "asks": ["Which color?", "implementer asks: …"],       // its orchestrator's question has no name before it
+    "errors": ["failing: 400: …", "implementer failing: …"],   // its failing sessions, named like those in asks
     "stuck": "…"|null,
     "docs": [{"key", "label", "exists", "status": {"state","waiting_for","round"}|null}],
     "created_at", "updated_at"
@@ -61,7 +62,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "role": "lead|orchestrator|implementer|tester|reviewer|session",  // session: in no task
     "task_id": null, "project": "default"|null,
     "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
-    "status": "working|waiting|ready|starting|stopped", "switching": "<label>"|null,
+    "status": "working|waiting|failing|ready|starting|stopped", "switching": "<label>"|null,
+    "error": "400: too long"|null,                      // status failing: the API error its last turn ended on
     "switch_error": "<why the last switch failed>"|null,  // until the next one
     "last_activity", "cwd",                             // last_activity: to the minute
     "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",
@@ -97,8 +99,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
 | `GET /chats/<id>?limit=150` | | `Chat`, see below |
 | `POST /chats/<id>/messages` | `{text, parts:[{text,pasted}], images:[id], msg_id}` | `{ok, id}`; same as the old `/api/tasks/<id>/reply` |
 | `POST /chats/<id>/interrupt` | | `{ok}` Esc: stops the turn |
-| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","BTab","Space","BSpace","C-c", …]}` or `{text}` | `{ok}` for questions and the terminal |
-| `GET /chats/<id>/screen` | | `{text: "<pane with ANSI colours>", cols, rows, cursor: [x,y]|null, status}` |
+| `POST /chats/<id>/keys` | `{keys:["1","Enter","Up","Down","Left","Right","Escape","Tab","Space"]}`, also any single letter or digit, or `{text}`, with `enter: true` to press Enter after it | `{ok}` for questions |
 | `GET /chats/<id>/images/<image>` | | the JPEG; 404 when no message of this chat carries it, or it was deleted (after 30 days) |
 | `POST /chats/<id>/model` | `{model:"<spec>"}` | `{ok, message}`; the switch runs in the background, `switching` shows it |
 | `POST /chats/<id>/rename` | `{title}` | `{ok}` |
@@ -124,7 +125,7 @@ items of the chat, so what comes before your first one is `total` minus yours.
   ],
   "live": "text the agent is writing now, not yet in items"|null,
   "activity": "cargo test · 4 steps"|null,
-  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // status waiting: a menu is open
+  "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}]} | null,   // never null while status is waiting
   "queued": ["text"],                                     // the agent takes these at its next step
   "outbox": [{"id","kind","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
 }
@@ -139,6 +140,10 @@ another model, `stop`, `resume` and deleting it answer 409.
 `needs_rohan.gate` is null when the document asks something else than its
 approval: its state is not `ready`, or the task has passed that point. A task
 with no session left is not listed.
+
+`options` is empty when the page cannot read the prompt; `text` is then what the
+screen shows, and `id` stands for its title only. Answer it with
+`{"text", "enter": true, "prompt": id}`: the prompt is checked once, before the text.
 
 A `prompt` option's `key` is what `POST keys` takes to pick it: `{"keys": [key],
 "prompt": id}`. It can hold several keys ("Down Down Enter"). With `prompt`, a

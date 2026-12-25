@@ -1,5 +1,5 @@
-// web/chat.rs — One chat: what was said, what its terminal shows, and keys
-// typed into it.
+// web/chat.rs — One chat: what was said, what its agent asks, and the keys
+// that answer it.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +21,7 @@ use crate::paths;
 use crate::sailbox::encode;
 use crate::serve;
 use crate::session::{self, Backend, Session, SessionState};
+use crate::switch;
 use crate::uploads;
 
 /// Items sent when the page does not say how many.
@@ -59,20 +60,47 @@ fn find(id: &str) -> Option<Session> {
     found
 }
 
-/// The session's pane and status, both from one look.
-fn look(sess: &mut Session) -> (Option<Pane>, PaneState, &'static str) {
+/// What one look at a session shows.
+struct Look {
+    /// None: the agent is not running.
+    pane: Option<Pane>,
+    state: PaneState,
+    status: &'static str,
+    /// The API error its last turn ended on, when the status is `failing`.
+    error: Option<String>,
+}
+
+fn look(sess: &mut Session) -> Look {
     let Some(pane) = Pane::read(&sess.name) else {
-        return (None, PaneState::Idle, "stopped");
+        return Look {
+            pane: None,
+            state: PaneState::Idle,
+            status: "stopped",
+            error: None,
+        };
     };
     sess.refresh_state(&HashMap::from([(sess.name.clone(), false)]));
     let state = pane.state();
+    let mut error = None;
     let status = match state {
         _ if sess.state == SessionState::Initializing => "starting",
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
-        PaneState::Idle => "ready",
+        PaneState::Idle => {
+            error = switch::turn_error(sess, &session::claude_procs());
+            if error.is_some() {
+                "failing"
+            } else {
+                "ready"
+            }
+        }
     };
-    (Some(pane), state, status)
+    Look {
+        pane: Some(pane),
+        state,
+        status,
+        error,
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -208,7 +236,12 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     }
     // The screen first: a reply that ends in between is then in the
     // transcript, and not in neither.
-    let (pane, state, status) = look(sess);
+    let Look {
+        pane,
+        state,
+        status,
+        error,
+    } = look(sess);
     if kept.transcript.follow(sess) {
         kept.version += 1;
     }
@@ -232,17 +265,18 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     if let (Some(p), Backend::Pi | Backend::Codex) = (&pane, sess.backend) {
         queued.extend(p.queued());
     }
-    let menu = pane
+    let asks = pane
         .as_ref()
         .filter(|_| status == "waiting")
-        .and_then(Pane::menu);
-    let (chat, task) = in_state(&state::value(), sess, status);
+        .map(Pane::asks);
+    let (mut chat, task) = in_state(&state::value(), sess, status);
+    chat["error"] = json!(error);
     let head = json!({
         "chat": chat,
         "task": task,
         "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.writing)),
         "activity": thread.activity.as_ref().filter(|_| working),
-        "prompt": menu.map(|m| m.json()),
+        "prompt": asks.map(|m| m.json()),
         "queued": queued,
         "outbox": Db::open_default().map_or_else(|_| vec![], |db| serve::outbox_json(&db, &sess.id)),
     });
@@ -557,31 +591,15 @@ fn answer(output: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// The terminal
+// Keys
 // ---------------------------------------------------------------------------
-
-/// `GET chats/<id>/screen`
-pub fn screen(id: &str) -> Resp {
-    let Some(mut sess) = find(id) else {
-        return no_chat();
-    };
-    let (Some(pane), _, status) = look(&mut sess) else {
-        return not_running();
-    };
-    Resp::json(&json!({
-        "text": pane.visible(),
-        "cols": pane.cols,
-        "rows": pane.rows,
-        "cursor": pane.cursor.map(|(x, y)| [x, y]),
-        "status": status,
-    }))
-}
 
 /// The most keys and the longest text of one request.
 const MAX_KEYS: usize = 60;
 const MAX_TEXT: usize = 20_000;
 
-/// `POST chats/<id>/keys {keys: [...]}` or `{text}`. With `prompt`, the id of
+/// `POST chats/<id>/keys {keys: [...]}` or `{text}`, with `enter: true` to press
+/// Enter after it. With `prompt`, the id of
 /// the menu they answer, nothing is sent once the agent shows another one.
 pub fn keys(req: &Req, id: &str) -> Resp {
     let body = match req.json() {
@@ -602,8 +620,8 @@ pub fn keys(req: &Req, id: &str) -> Resp {
     let still = || match prompt {
         None => true,
         Some(id) => Pane::read(&sess.name)
-            .and_then(|p| p.menu())
-            .is_some_and(|m| m.id() == id),
+            .filter(|p| p.state() == PaneState::Waiting)
+            .is_some_and(|p| p.asks().id() == id),
     };
     let sent = match &keys {
         Asked::Named(names) => {
@@ -611,6 +629,7 @@ pub fn keys(req: &Req, id: &str) -> Resp {
             commands::send_keys(&sess.name, Keys::Named(&names), still)
         }
         Asked::Text(text) => commands::send_keys(&sess.name, Keys::Text(text), still),
+        Asked::Answer(text) => commands::send_keys(&sess.name, Keys::Answer(text), still),
     };
     match sent {
         Ok(true) => Resp::json(&json!({ "ok": true })),
@@ -623,9 +642,15 @@ pub fn keys(req: &Req, id: &str) -> Resp {
 enum Asked {
     Named(Vec<String>),
     Text(String),
+    Answer(String),
 }
 
 fn asked_keys(body: &Value) -> Result<Asked, String> {
+    let enter = match body.get("enter") {
+        None => false,
+        Some(_) if body.get("keys").is_some() => return Err("enter goes with text only".into()),
+        Some(e) => e.as_bool().ok_or("enter must be true or false")?,
+    };
     match (body.get("keys"), body.get("text")) {
         (Some(keys), None) => {
             let list = keys.as_array().ok_or("keys must be a list")?;
@@ -649,7 +674,10 @@ fn asked_keys(body: &Value) -> Result<Asked, String> {
             if text.is_empty() || text.chars().count() > MAX_TEXT {
                 return Err(format!("send 1 to {MAX_TEXT} characters"));
             }
-            Ok(Asked::Text(text))
+            Ok(match enter {
+                true => Asked::Answer(text),
+                false => Asked::Text(text),
+            })
         }
         _ => Err("send either keys or text".to_string()),
     }
@@ -657,16 +685,10 @@ fn asked_keys(body: &Value) -> Result<Asked, String> {
 
 /// tmux takes any other argument as text to type, or as a command's end.
 fn is_key(k: &str) -> bool {
-    const NAMED: [&str; 18] = [
-        "Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "BTab", "Space", "BSpace", "DC",
-        "Home", "End", "PPage", "NPage", "PageUp", "PageDown", "IC",
+    const NAMED: [&str; 8] = [
+        "Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "Space",
     ];
-    let one = |s: &str, ok: fn(&u8) -> bool| s.len() == 1 && s.bytes().all(|b| ok(&b));
-    // Ctrl+Z would stop the agent with no shell to start it again.
-    let ctrl = |s: &str| one(s, u8::is_ascii_lowercase) && s != "z";
-    NAMED.contains(&k)
-        || one(k, u8::is_ascii_alphanumeric)
-        || k.strip_prefix("C-").is_some_and(ctrl)
+    NAMED.contains(&k) || (k.len() == 1 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 /// `GET chats/<id>/images/<image>`: an image one of the chat's messages
@@ -871,8 +893,8 @@ mod tests {
         let named = |k: &[&str]| Ok(Asked::Named(k.iter().map(|k| k.to_string()).collect()));
         let ask = |v: Value| asked_keys(&v);
         assert_eq!(
-            ask(json!({"keys": ["1", "Enter", "C-c"]})),
-            named(&["1", "Enter", "C-c"])
+            ask(json!({"keys": ["1", "Enter", "Tab"]})),
+            named(&["1", "Enter", "Tab"])
         );
         assert_eq!(
             ask(json!({"keys": ["Down Down Enter"]})),
@@ -884,9 +906,13 @@ mod tests {
             "-t",
             "-l",
             "",
+            "C-c",
             "C-z",
             "C-cc",
             "C-",
+            "BTab",
+            "BSpace",
+            "PageUp",
             "enter",
             "Enter;",
             "M-x",
@@ -907,9 +933,20 @@ mod tests {
             json!({"text": ""}),
             json!({"text": "\u{1b}"}),
             json!({"text": "a", "keys": ["Up"]}),
+            json!({"keys": ["Up"], "enter": true}),
+            json!({"text": "a", "enter": "yes"}),
+            json!({"enter": true}),
         ] {
             assert!(ask(bad.clone()).is_err(), "{bad}");
         }
+        assert_eq!(
+            ask(json!({"text": "a", "enter": true})),
+            Ok(Asked::Answer("a".into()))
+        );
+        assert_eq!(
+            ask(json!({"text": "a", "enter": false})),
+            Ok(Asked::Text("a".into()))
+        );
         // The escape character goes, so nothing in a text is a key.
         assert_eq!(
             ask(json!({"text": "-a\u{1b}[A;\nb"})),

@@ -208,6 +208,8 @@ pub(crate) struct Activity {
     /// Rohan has its tmux session open.
     pub(crate) attached: bool,
     pub(crate) summary: Option<String>,
+    /// The API error its last turn ended on, while its agent is idle.
+    pub(crate) error: Option<String>,
     pub(crate) last_active: Option<u64>,
     /// Claude Code: background work left running after its turn, from its
     /// status bar, e.g. "2 shells, 1 monitor".
@@ -1760,6 +1762,13 @@ impl App {
             && !matches!(s.state, SessionState::Completed | SessionState::Failed)
         {
             Status::Waiting
+        } else if act.is_some_and(|a| a.error.is_some())
+            && !matches!(
+                s.state,
+                SessionState::Completed | SessionState::Failed | SessionState::Initializing
+            )
+        {
+            Status::Failing
         } else {
             match s.state {
                 SessionState::Initializing => Status::Starting,
@@ -2977,7 +2986,11 @@ impl App {
         if let Some((name, args)) =
             command::parse_reply(expand_pastes(&self.rhs_input, &self.rhs_pastes).trim())
         {
-            self.run_reply_command(&name, &args, &message);
+            if name == "switch" {
+                self.switch_from_reply(&args);
+            } else {
+                self.run_reply_command(&name, &args, &message);
+            }
             return;
         }
         let Some(idx) = self.rhs_session() else {
@@ -3039,6 +3052,28 @@ impl App {
                 row,
             });
         });
+    }
+
+    /// `/switch [target]` typed in the reply box: switch the agent the chat
+    /// shows, or pick its new model when no target is given. The box is
+    /// cleared only when the command is accepted.
+    fn switch_from_reply(&mut self, target: &str) {
+        let Some(idx) = self.rhs_session() else {
+            self.status_message = "No task selected".into();
+            return;
+        };
+        if target.is_empty() {
+            self.clear_rhs();
+            self.open_picker(PickPurpose::Switch(self.sessions[idx].name.clone()));
+            return;
+        }
+        match switch::resolve_target(target) {
+            Ok(t) => {
+                self.clear_rhs();
+                self.status_message = self.switch_session(idx, &t);
+            }
+            Err(e) => self.status_message = e,
+        }
     }
 
     /// An orchestra command typed in the reply box (see
@@ -3123,7 +3158,10 @@ impl App {
     /// so a repeated "yes" is drawn even when the last user line is "yes".
     pub(crate) fn rhs_chat_lines(&mut self, idx: usize) -> Vec<PreviewLine> {
         let mut lines = self.preview_lines_for(idx);
-        if self.status_of(&self.sessions[idx]) == agent_view::Status::Ready {
+        if matches!(
+            self.status_of(&self.sessions[idx]),
+            agent_view::Status::Ready | agent_view::Status::Failing
+        ) {
             if let Some(pr) = self
                 .pane_reply
                 .as_ref()
@@ -3391,7 +3429,12 @@ impl App {
                     .iter()
                     .any(|l| l.kind == kanban_view::PreviewKind::Queued)
             });
-        if status == agent_view::Status::Ready && shown_queue && interrupted.is_none() {
+        if matches!(
+            status,
+            agent_view::Status::Ready | agent_view::Status::Failing
+        ) && shown_queue
+            && interrupted.is_none()
+        {
             return EscAction::SendQueue;
         }
         let (_, delivered) = self.rhs_pending_texts(idx);
@@ -4034,6 +4077,7 @@ impl App {
                     looping: s.looping,
                     attached: s.attached,
                     summary: s.summary,
+                    error: s.error,
                     last_active,
                     background: s.background,
                 },
@@ -4817,26 +4861,7 @@ impl App {
             return;
         };
         let now = session::unix_now();
-        let idle: Vec<usize> = (0..self.sessions.len())
-            .filter(|&i| {
-                let s = &self.sessions[i];
-                let recent_write = self
-                    .activity
-                    .get(&s.name)
-                    .and_then(|a| a.last_active)
-                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
-                matches!(
-                    s.state,
-                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
-                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
-                    && !recent_write
-                    && self
-                        .last_used
-                        .get(&s.name)
-                        .is_some_and(|t| t.elapsed() >= after)
-            })
-            .collect();
-        for i in idle {
+        for i in self.idle_sessions(after, now) {
             let used = self.idle_secs(i);
             // Read fresh: another window, the phone or the watcher may have
             // resumed it since the last scan.
@@ -4859,6 +4884,31 @@ impl App {
                 );
             }
         }
+    }
+
+    /// The sessions `suspend_idle` may stop: unused for `after`.
+    fn idle_sessions(&self, after: std::time::Duration, now: u64) -> Vec<usize> {
+        (0..self.sessions.len())
+            .filter(|&i| {
+                let s = &self.sessions[i];
+                let recent_write = self
+                    .activity
+                    .get(&s.name)
+                    .and_then(|a| a.last_active)
+                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
+                matches!(
+                    s.state,
+                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
+                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
+                    // A failing session stays up, so that the board keeps showing it.
+                    && self.status_of(s) != agent_view::Status::Failing
+                    && !recent_write
+                    && self
+                        .last_used
+                        .get(&s.name)
+                        .is_some_and(|t| t.elapsed() >= after)
+            })
+            .collect()
     }
 
     /// What `cleanup::session_may_stop` needs to know about a session.
@@ -5008,8 +5058,8 @@ impl App {
 
     /// Stop a session's agent to free its memory and CPU. It stays listed
     /// as Stopped; Enter resumes the same conversation. Records the stop in
-    /// Session.stopped and ~/.orchestra/logs/suspend.log. False when it was
-    /// left running (see `session::stop`).
+    /// Session.stopped and ~/.orchestra/logs/suspend.log. False when this
+    /// call did not stop it (see `session::stop`).
     pub(crate) fn suspend_session(
         &mut self,
         idx: usize,
@@ -5149,9 +5199,15 @@ impl App {
     /// lines]` token in the prompt and in the reply box (as in Claude Code),
     /// expanded to the full text on Enter; short single-line text is inserted as typed. The
     /// rename box takes everything inline, newlines as spaces.
+    /// With a picker open, the text goes into its filter.
     pub(crate) fn paste(&mut self, text: &str) {
         self.sync_rhs_draft();
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(Overlay::Picker(p)) = &mut self.overlay {
+            p.filter.push_str(&flat(&text));
+            p.selected = 0;
+            return;
+        }
         if self.input_mode == InputMode::DocFocus {
             self.input_mode = InputMode::RhsReply;
         }
@@ -6245,6 +6301,20 @@ pub(crate) fn claude_spinner_line(line: &str) -> bool {
         && (after.strip_prefix(" (").is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) || after.trim().is_empty())
 }
 
+/// pi's line while it waits to repeat a failed request or makes room in the
+/// context, e.g. "⠹ Retrying (1/3) in 4s... (esc to cancel)" or
+/// "── ⠧ Context overflow detected, Auto-compacting... (escape to cancel) ──".
+/// Without the spinner at its start it is quoted text.
+fn pi_busy_line(l: &str) -> bool {
+    let l = l.trim_start_matches(|c: char| c.is_whitespace() || c == '─' || c == '━');
+    l.starts_with(['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'])
+        && (l
+            .split_once("Retrying (")
+            .is_some_and(|(_, after)| after.contains(") in "))
+            || l.contains("Auto-compacting...")
+            || l.contains("Compacting context..."))
+}
+
 /// Claude Code's line while a turn waits on background subagents,
 /// e.g. "✻ Waiting for 3 background agents to finish". It has no "…",
 /// so `claude_spinner_line` does not match it. Claude draws it at
@@ -6490,7 +6560,7 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(12)
-        .any(|l| claude_spinner_line(l));
+        .any(|l| claude_spinner_line(l) || pi_busy_line(l));
     // Waiting on background subagents is still a running turn.
     // Claude leaves old waiting lines in the transcript, and prints agent
     // reports below a live one. So the waiting line counts only right above
@@ -7164,6 +7234,54 @@ pub(crate) mod tests {
         );
     }
 
+    fn failing() -> Activity {
+        Activity {
+            error: Some("400: too long".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_failing_task_counts_as_need_you() {
+        let (mut app, _) = board_app();
+        app.activity.insert("a".into(), failing());
+        let text = draw_rows(&mut app, 600, 40).join("\n");
+        assert!(text.contains("1 need you"), "{text}");
+        assert!(
+            text.contains("orchestrator failing: 400: too long"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_failing_session_is_not_ready() {
+        use agent_view::Status;
+        let (mut app, _) = board_app();
+        app.activity.insert("a".into(), failing());
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Failing);
+        app.activity.get_mut("a").unwrap().working = true;
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Working);
+        app.activity.get_mut("a").unwrap().working = false;
+        app.sessions[0].state = SessionState::Completed;
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Stopped);
+    }
+
+    #[test]
+    fn a_failing_session_is_not_suspended() {
+        let (mut app, _) = board_app();
+        for name in ["a", "b"] {
+            app.last_used.insert(name.into(), Instant::now());
+        }
+        app.activity.insert("a".into(), failing());
+        app.activity.insert("b".into(), Activity::default());
+        let idle = app.idle_sessions(std::time::Duration::ZERO, session::unix_now());
+        let names: Vec<&str> = idle
+            .iter()
+            .map(|&i| app.sessions[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["b"]);
+    }
+
     #[test]
     fn a_project_orchestrator_at_a_prompt_is_shown() {
         let (mut app, _) = board_app();
@@ -7494,6 +7612,7 @@ pub(crate) mod tests {
                 background: None,
                 menu: None,
                 summary: Some("did a thing".into()),
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -7534,6 +7653,7 @@ pub(crate) mod tests {
                 background: None,
                 menu: None,
                 summary: None,
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -7605,6 +7725,7 @@ pub(crate) mod tests {
                 background: None,
                 menu: None,
                 summary: None,
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -10896,6 +11017,31 @@ mod pane_state_tests {
     }
 
     #[test]
+    fn a_pi_that_recovers_by_itself_is_working() {
+        let rule = "─".repeat(75);
+        let screen =
+            |line: &str| format!("said\n\n{line}\n\n{rule}\n~/w\n1.9%/100k (auto)      m\n");
+        let overflow = "Context overflow detected, Auto-compacting... (escape to cancel)";
+        let manual = "Compacting context... (escape to cancel)";
+        let retry = "Retrying (1/3) in 4s... (escape to cancel)";
+        for busy in [
+            // As pi 1.10.0 drew it.
+            format!("── ⠧ {overflow} ─────"),
+            "── ⠋ Auto-compacting... (escape to cancel) ─────".to_string(),
+            format!("── ⠏ {manual} ─────"),
+            format!("━━ ⠹ {retry} ━━━━━"),
+            format!(" ⠹ {retry}"),
+        ] {
+            assert_eq!(classify_pane(&screen(&busy)), PaneState::Working, "{busy}");
+        }
+        for text in [overflow, manual, retry] {
+            for quoted in [format!("It said: {text}"), format!("── {text} ─────")] {
+                assert_eq!(classify_pane(&screen(&quoted)), PaneState::Idle, "{quoted}");
+            }
+        }
+    }
+
+    #[test]
     fn waiting_on_background_agents_is_working() {
         // Captured from investigate--read-only--no-5961 while it waited on 2 agents.
         let three = "✻ Waiting for 3 background agents to finish\n\n› Message from @general-purpose (ctrl+o to expand)\n\n● The KServe and feature-plugin report is in. Still waiting on the router-source and subq-prod agents.\n\n● Agent \"KServe + feature-plugin EPP wiring\" finished · 4m 13s\n\n────────\n❯ check if subq's config uses the flat format\n────────\n  ⏵⏵ auto mode on (shift+tab to cycle) · ← 2 agents · ↓ to manage\n  ● main\n  ◯ general-purpose  Checking defaultDecodeProfile d… 6m 49s · ↓ 270.7k tokens\n  ◯ general-purpose  Parsing EPP OTel spans in spans… 6m 49s · ↓ 142.8k tokens\n";
@@ -11249,6 +11395,118 @@ mod reply_command_tests {
         assert!(app.sending.is_empty());
     }
 
+    /// One key, through the same entry point as the event loop.
+    fn press(app: &mut App, code: crossterm::event::KeyCode) -> bool {
+        use crossterm::event::{KeyEvent, KeyModifiers};
+        crate::keys::handle_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn a_text_overlay_from_the_reply_box_takes_the_next_key() {
+        use crossterm::event::KeyCode;
+        for code in [KeyCode::Esc, KeyCode::Enter, KeyCode::Char('x')] {
+            let (mut app, _) = reply_app();
+            app.rhs_input = "/phase list".into();
+            press(&mut app, KeyCode::Enter);
+            assert!(matches!(app.overlay, Some(Overlay::Text { .. })));
+            assert!(!press(&mut app, code));
+            assert!(app.overlay.is_none(), "{code:?} did not close it");
+            assert_eq!(app.input_mode, InputMode::RhsReply, "{code:?}");
+            assert_eq!(app.rhs_input, "", "{code:?}");
+            press(&mut app, KeyCode::Char('y'));
+            assert_eq!(app.rhs_input, "y");
+        }
+    }
+
+    #[test]
+    fn an_issue_draft_from_the_reply_box_has_the_keys_until_esc() {
+        use crossterm::event::KeyCode;
+        let (mut app, _) = reply_app();
+        app.rhs_input = "/issue it froze".into();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(app.overlay, Some(Overlay::Bug { .. })));
+        assert_eq!(app.rhs_input, "");
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.status_message, "Bug report not filed");
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn an_overlay_over_the_document_viewer_takes_the_next_key() {
+        use crossterm::event::KeyCode;
+        let (mut app, _) = reply_app();
+        app.input_mode = InputMode::DocFocus;
+        app.overlay = Some(Overlay::Help);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.overlay.is_none());
+        assert_eq!(app.input_mode, InputMode::DocFocus);
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_open_picker() {
+        let (mut app, _) = reply_app();
+        app.rhs_input = "/switch".into();
+        app.send_rhs_reply();
+        app.paste("opus\n");
+        match &app.overlay {
+            Some(Overlay::Picker(p)) => assert_eq!(p.filter, "opus"),
+            _ => panic!("no picker"),
+        }
+        assert_eq!(app.rhs_input, "");
+    }
+
+    #[test]
+    fn the_board_footer_names_the_keys_of_an_open_overlay() {
+        for (command, hint) in [
+            ("/phase list", "any key to close"),
+            ("/issue it froze", "enter to file this issue (public)"),
+            ("/switch", "enter to select"),
+        ] {
+            let (mut app, _) = reply_app();
+            app.rhs_input = command.into();
+            app.send_rhs_reply();
+            app.status_message.clear();
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| crate::render::ui(f, &mut app)).unwrap();
+            let screen: String = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(screen.contains(hint), "{command}: {screen}");
+        }
+    }
+
+    #[test]
+    fn an_enter_over_an_overlay_is_not_a_pasted_line_break() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let (mut app, _) = reply_app();
+        app.input_mode = InputMode::Dispatch;
+        app.input = "hello".into();
+        assert!(crate::keys::may_be_pasted_enter(&app, &enter));
+        app.overlay = Some(Overlay::Help);
+        assert!(!crate::keys::may_be_pasted_enter(&app, &enter));
+    }
+
+    #[test]
+    fn the_agent_view_footer_names_the_overlay_keys_during_a_rename() {
+        let (mut app, b) = reply_app();
+        app.mode = ViewMode::Agent;
+        app.rename_session = Some(app.sessions[b].name.clone());
+        app.input_mode = InputMode::Rename;
+        app.status_message.clear();
+        let footer = crate::render::view_model(&app).footer;
+        assert!(footer.starts_with("rename"), "{footer}");
+        app.overlay = Some(Overlay::Help);
+        assert_eq!(crate::render::view_model(&app).footer, "any key to close");
+    }
+
     #[test]
     fn reply_box_keeps_text_on_usage_error() {
         let (mut app, _) = reply_app();
@@ -11379,6 +11637,51 @@ mod reply_command_tests {
             "{}",
             app.status_message
         );
+    }
+
+    #[test]
+    fn switch_in_the_reply_box_picks_for_the_shown_agent() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, _) = super::tests::task_with_workers();
+        app.focus_orchestrator_reply();
+        let i = app.sessions.iter().position(|s| s.name == "i").unwrap();
+        app.select_agent(i);
+        app.sync_rhs_draft();
+        app.rhs_input = "/switch".into();
+        app.send_rhs_reply();
+        match &app.overlay {
+            Some(Overlay::Picker(p)) => assert_eq!(p.purpose, PickPurpose::Switch("i".into())),
+            _ => panic!("no picker"),
+        }
+        assert!(app.rhs_input.is_empty());
+        // The picker has the keys until it closes, then the reply box again.
+        let mut press = |code| {
+            crate::keys::handle_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE));
+            let filter = match &app.overlay {
+                Some(Overlay::Picker(p)) => Some(p.filter.clone()),
+                _ => None,
+            };
+            (filter, app.rhs_input.clone())
+        };
+        assert_eq!(press(KeyCode::Char('o')), (Some("o".into()), "".into()));
+        assert_eq!(press(KeyCode::Esc), (None, "".into()));
+        assert_eq!(press(KeyCode::Char('o')), (None, "o".into()));
+        assert_eq!(app.input_mode, InputMode::RhsReply);
+    }
+
+    #[test]
+    fn a_bad_switch_target_stays_in_the_reply_box() {
+        let (mut app, b) = reply_app();
+        app.rhs_input = "/switch gpt:x".into();
+        app.send_rhs_reply();
+        assert_eq!(app.rhs_input, "/switch gpt:x");
+        assert_eq!(
+            Some(app.status_message.clone()),
+            switch::resolve_target("gpt:x").err()
+        );
+        assert!(app.overlay.is_none() && app.switching.is_empty());
+        assert!(!app.sending.contains_key(&app.sessions[b].name));
+        assert!(app.db.outbox_rows().is_empty());
     }
 
     #[test]

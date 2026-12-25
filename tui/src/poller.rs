@@ -80,6 +80,8 @@ pub struct SessionScan {
     pub background: Option<String>,
     pub menu: Option<Vec<String>>,
     pub summary: Option<String>,
+    /// The API error its last turn ended on, while its agent runs and is idle.
+    pub error: Option<String>,
     pub looping: bool,
     pub attached: bool,
     pub codex_id: Option<String>,
@@ -403,6 +405,12 @@ pub fn activity(
             Some((m, sum)) => (Some(m), sum),
             None => (None, None),
         };
+        // Only while idle: an agent that is retrying also has the error as
+        // its last line.
+        let error = path
+            .as_deref()
+            .filter(|_| is_live && state == PaneState::Idle)
+            .and_then(|p| switch::turn_error_at(s.backend, p));
         out.push(SessionScan {
             looping: live.contains_key(&crate::commands::loop_tmux_name(&s.name)),
             attached: live.get(&s.name).copied().unwrap_or(false),
@@ -415,6 +423,7 @@ pub fn activity(
             queued,
             menu,
             summary,
+            error,
             codex_id,
             claude_id,
             pane_reply,
