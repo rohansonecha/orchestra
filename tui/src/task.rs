@@ -763,13 +763,18 @@ impl Started {
     }
 }
 
-/// The message that hands a reused worker its (changed) brief.
-pub fn worker_message(role: Role, brief: &Path) -> String {
-    format!(
+/// The message that hands a reused worker its (changed) brief. A worker with
+/// a worktree of its own does not see the parent's new commits.
+pub fn worker_message(role: Role, brief: &Path, own_worktree: bool) -> String {
+    let mut text = format!(
         "[orchestra] New work for you as the {}. Your brief: {}. It has changed since you last read it: read it again in full, then follow it and report through its status line.",
         role.as_str(),
         brief.display()
-    )
+    );
+    if own_worktree {
+        text.push_str(" First get the parent's last commit, as your plan.md says.");
+    }
+    text
 }
 
 /// The member of `role` a task's work goes to: its newest live session,
@@ -872,7 +877,8 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
             if w.title.is_some() {
                 println!("--title ignored: reusing {}", s.name);
             }
-            let message = Message::pasted(&worker_message(role, &brief));
+            let message =
+                Message::pasted(&worker_message(role, &brief, s.owned_worktree().is_some()));
             if commands::agent_alive(&s.name) {
                 commands::send_to_session(&s.name, &message)?;
                 return Ok(Started::Sent(s));
@@ -887,8 +893,8 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
                     let from = db
                         .task_for_session(&s.id)
                         .filter(|(t, _)| t.id != task_id)
-                        .map(|_| start_folder(Some(&s), &orch));
-                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_deref())
+                        .map(|_| start_point(Some(&s), &orch));
+                    let new = new_worker(db, task_id, w, &brief, &orch, from.as_ref())
                         .map_err(|e| format!("{why}; a new agent did not start either: {e}"))?;
                     return Ok(Started::Replaced {
                         new,
@@ -900,8 +906,8 @@ pub fn start_worker(db: &mut Db, task_id: &str, w: &WorkerStart) -> Result<Start
         }
     }
     let apart = w.parallel && !w.same_card && pick_worker(db, task_id, role).is_some();
-    let from = apart.then(|| start_folder(None, &orch));
-    new_worker(db, task_id, w, &brief, &orch, from.as_deref()).map(Started::New)
+    let from = apart.then(|| start_point(None, &orch));
+    new_worker(db, task_id, w, &brief, &orch, from.as_ref()).map(Started::New)
 }
 
 /// `brief`, a watched document of the task whose directory is `dir`, was
@@ -946,24 +952,69 @@ fn worker_title(task: &str, role: Role, brief: &Path, title: Option<&str>) -> St
     format!("{task} · {part}")
 }
 
-/// The folder whose last commit a worker with its own card starts at: that of
-/// `old`, the worker it replaces, while it exists, else the orchestrator's.
-fn start_folder(old: Option<&Session>, orch: &Session) -> PathBuf {
-    old.map(|s| PathBuf::from(&s.worktree_path))
-        .filter(|dir| dir.is_dir())
-        .unwrap_or_else(|| PathBuf::from(&orch.worktree_path))
+/// Where a worker with its own card starts: at the last commit of `old`, the
+/// worker it replaces, also when only its branch is left, else at the
+/// orchestrator's last commit.
+fn start_point(old: Option<&Session>, orch: &Session) -> promote::Start {
+    if let Some(dir) = old.map(|s| PathBuf::from(&s.worktree_path)) {
+        if dir.is_dir() {
+            return promote::Start { dir, commit: None };
+        }
+    }
+    let dir = PathBuf::from(&orch.worktree_path);
+    let commit = old.and_then(|s| branch_commit(&dir, s.branch.as_deref()?));
+    promote::Start { dir, commit }
+}
+
+/// The last commit of the local `branch` in the repo of `dir`, if it exists.
+fn branch_commit(dir: &Path, branch: &str) -> Option<String> {
+    let branch = format!("refs/heads/{branch}");
+    crate::repo::git(dir, &["rev-parse", "--verify", "--quiet", &branch])
+}
+
+/// What to print about `card`, that of the replacement of `old`: where its
+/// worktree starts, and what is left of `old`.
+fn replaced_lines(db: &Db, task_id: &str, card: &promote::Card, old: &Session) -> Vec<String> {
+    let name = &old.name;
+    let mut lines = Vec::new();
+    // Without a branch, neither of them has a worktree.
+    if old.branch.is_some() {
+        let on = card.commit.is_some() || card.from == Path::new(&old.worktree_path);
+        lines.push(if on {
+            format!("It starts at the last commit of {name}.")
+        } else {
+            format!("The commits of {name} are gone or were merged; it starts at your last commit.")
+        });
+    }
+    let Some((old_task, _)) = db.task_for_session(&old.id) else {
+        return lines;
+    };
+    let branch = orchestrator_session(db, task_id)
+        .zip(old.branch.as_ref())
+        .filter(|(o, b)| branch_commit(Path::new(&o.worktree_path), b).is_some())
+        .map(|(_, b)| format!(", with its branch {b}"))
+        .unwrap_or_default();
+    let close = if db.phases().is_last(&old_task.phase) {
+        ".".to_string()
+    } else {
+        format!(
+            "; close it when you no longer need it: orchestra task move done --task {}",
+            short_id(&old_task.id)
+        )
+    };
+    lines.push(format!("The card of {name} stays{branch}{close}"));
+    lines
 }
 
 /// Start a new worker session: in the orchestrator's worktree, or, with
-/// `from`, as a sub-task with its own card and a worktree that starts at the
-/// last commit of that folder. `brief` is the canonical path of `w.brief`.
+/// `from`, as a sub-task with its own card and a worktree that starts there. `brief` is the canonical path of `w.brief`.
 fn new_worker(
     db: &mut Db,
     task_id: &str,
     w: &WorkerStart,
     brief: &Path,
     orch: &Session,
-    from: Option<&Path>,
+    from: Option<&promote::Start>,
 ) -> Result<Fresh, String> {
     let role = w.role;
     let dir = worker_dir(orch, w.no_repo)?;
@@ -1041,7 +1092,7 @@ fn session_state(s: &Session, procs: &[session::ClaudeProc]) -> &'static str {
     }
 }
 
-fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
+pub(crate) fn orchestrator_session(db: &Db, task_id: &str) -> Option<Session> {
     db.orchestrator_of(task_id)
         .and_then(|id| spawn::find_session(&id))
 }
@@ -1889,7 +1940,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         println!("It has its own card: {}", card_line(&db, &card.task, s));
                         if card.uncommitted > 0 {
                             println!(
-                                "{} uncommitted file(s) in {} are not in its worktree; commit what it needs.",
+                                "{} uncommitted file(s) in {} are not in its worktree; commit what it needs, then tell it to merge that commit.",
                                 card.uncommitted,
                                 card.from.display()
                             );
@@ -1900,17 +1951,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                         println!(
                             "It is a new agent without the conversation of {name}, which could not be resumed: {why}. Put what it needs from {name} in the brief."
                         );
-                        let old_task = db.task_for_session(&old.id).map(|(t, _)| t.id);
-                        if let (Some(_), Some(id)) = (&f.card, old_task) {
-                            let branch = old
-                                .branch
-                                .as_ref()
-                                .map(|b| format!(", with its branch {b}"))
-                                .unwrap_or_default();
-                            println!(
-                                "The card of {name} stays{branch}; close it when you no longer need it: orchestra task move done --task {}",
-                                short_id(&id)
-                            );
+                        if let Some(card) = &f.card {
+                            for line in replaced_lines(&db, &task.id, card, old) {
+                                println!("{line}");
+                            }
                         }
                     }
                 }
@@ -2892,9 +2936,12 @@ mod tests {
 
     #[test]
     fn worker_message_names_brief() {
-        let m = worker_message(Role::Reviewer, Path::new("/x/review.md"));
+        let m = worker_message(Role::Reviewer, Path::new("/x/review.md"), false);
         assert!(m.contains("/x/review.md"), "{m}");
         assert!(m.contains("read it again in full"), "{m}");
+        assert!(!m.contains("plan.md"), "{m}");
+        let m = worker_message(Role::Reviewer, Path::new("/x/review.md"), true);
+        assert!(m.ends_with("First get the parent's last commit, as your plan.md says."));
     }
 
     #[test]
@@ -2923,19 +2970,37 @@ mod tests {
     }
 
     #[test]
-    fn a_replacement_starts_at_the_old_workers_folder() {
+    fn a_replacement_starts_at_the_old_workers_last_commit() {
+        use crate::repo::tests::sh;
         let tmp = tempfile::tempdir().unwrap();
-        let at = |dir: PathBuf| {
+        let repo = tmp.path().join("orch");
+        std::fs::create_dir(&repo).unwrap();
+        sh(&repo, &["init", "-q", "-b", "main"]);
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        sh(&repo, &["checkout", "-q", "-b", "worktree-old"]);
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "old"]);
+        let tip = crate::repo::git(&repo, &["rev-parse", "HEAD"]);
+        sh(&repo, &["checkout", "-q", "main"]);
+        let at = |dir: &Path, branch: &str| {
             let dir = dir.display().to_string();
-            Session::new("s".into(), "p".into(), dir, session::Backend::Claude)
+            let mut s = Session::new("s".into(), "p".into(), dir, session::Backend::Claude);
+            s.branch = Some(branch.into());
+            s
         };
-        let orch = at(tmp.path().join("orch"));
-        let orch_dir = Path::new(&orch.worktree_path);
-        assert_eq!(start_folder(None, &orch), orch_dir);
-        let old = at(tmp.path().to_path_buf());
-        assert_eq!(start_folder(Some(&old), &orch), tmp.path());
-        let gone = at(tmp.path().join("gone"));
-        assert_eq!(start_folder(Some(&gone), &orch), orch_dir);
+        let start = |dir: &Path, commit: Option<String>| promote::Start {
+            dir: dir.to_path_buf(),
+            commit,
+        };
+        let orch = at(&repo, "main");
+        let gone = tmp.path().join("gone");
+        assert_eq!(start_point(None, &orch), start(&repo, None));
+        let there = at(tmp.path(), "worktree-old");
+        assert_eq!(start_point(Some(&there), &orch), start(tmp.path(), None));
+        let kept = at(&gone, "worktree-old");
+        assert!(tip.is_some());
+        assert_eq!(start_point(Some(&kept), &orch), start(&repo, tip));
+        let deleted = at(&gone, "worktree-merged");
+        assert_eq!(start_point(Some(&deleted), &orch), start(&repo, None));
     }
 
     #[test]

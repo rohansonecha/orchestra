@@ -9,7 +9,7 @@
 ## How you work
 
 - **Folder:** {{folder}}
-- **Brief:** {{brief}}
+{{current}}- **Brief:** {{brief}}
 - **Role:** you still do the work yourself. Leave out the usual task flow: no plan documents, no plan approval, no workers, no PR and no merge, unless your brief asks for them. The parent task does those.
 
 {{edits}}## How to report
