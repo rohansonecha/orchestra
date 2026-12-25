@@ -5,7 +5,7 @@
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::chat::{self, Body};
@@ -61,7 +61,7 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
     let mut page = Page {
         delta: req.query.get("delta").is_some_and(|d| d == "1"),
         limit: chat::limit(req),
-        state: Arc::from(""),
+        state: String::new(),
         chat: None,
     };
     let (mut state_at, mut sent_at) = (None::<Instant>, Instant::now());
@@ -70,7 +70,7 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
         let mut out = String::new();
         if state_at.is_none_or(|t| t.elapsed() >= STATE_EVERY) {
             state_at = Some(round);
-            out.push_str(&page.state(state_text()));
+            out.push_str(&page.state(state::value().to_string()));
         }
         if let Some(body) = open_chat.and_then(|id| chat::body(id, page.limit)) {
             out.push_str(&page.chat(body));
@@ -116,31 +116,17 @@ fn is_closed_within(stream: &TcpStream, time: Duration) -> std::io::Result<bool>
     }
 }
 
-/// `GET state`'s body, written once for every page.
-fn state_text() -> Arc<str> {
-    static TEXT: Mutex<Option<(Instant, Arc<str>)>> = Mutex::new(None);
-    let mut text = TEXT.lock().unwrap_or_else(|e| e.into_inner());
-    match &*text {
-        Some((at, t)) if at.elapsed() < STATE_EVERY / 2 => t.clone(),
-        _ => {
-            let t: Arc<str> = state::value().to_string().into();
-            *text = Some((Instant::now(), t.clone()));
-            t
-        }
-    }
-}
-
 /// What one page has.
 struct Page {
     /// It takes `chat_delta` events.
     delta: bool,
     limit: usize,
-    state: Arc<str>,
+    state: String,
     chat: Option<Arc<Body>>,
 }
 
 impl Page {
-    fn state(&mut self, now: Arc<str>) -> String {
+    fn state(&mut self, now: String) -> String {
         if self.state == now {
             return String::new();
         }

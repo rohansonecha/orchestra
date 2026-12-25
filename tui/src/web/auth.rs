@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -202,6 +202,10 @@ fn token_file() -> PathBuf {
 /// The token, made on first need. None (nobody gets in with one) when the
 /// file cannot be read or written.
 fn stored_token() -> Option<String> {
+    // Unit tests run with the real home.
+    if cfg!(test) {
+        return None;
+    }
     match token_at(&token_file()) {
         Ok(t) => Some(t),
         Err(e) => {
@@ -271,51 +275,83 @@ fn write_token(path: &Path) -> std::io::Result<PathBuf> {
 // Tailscale
 // ---------------------------------------------------------------------------
 
-/// A value read from another program, kept for a while.
+/// A value read from another program, which can hang: a thread reads it, and
+/// whoever asks gets the last one meanwhile.
 struct Kept<T> {
-    read_at: Instant,
-    value: Option<T>,
+    now: Mutex<Now<T>>,
+    read: Condvar,
 }
 
-/// `cell`'s value while it is fresh, else what `read` gives. Nothing is kept
-/// for only 5 s, so a failure passes, but not every request runs a program.
-fn kept<T: Clone>(
-    cell: &Mutex<Option<Kept<T>>>,
-    fresh: Duration,
-    read: impl FnOnce() -> Option<T>,
-) -> Option<T> {
-    let mut cell = cell.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(k) = cell.as_ref() {
-        let fresh = if k.value.is_some() {
-            fresh
-        } else {
-            Duration::from_secs(5)
-        };
-        if k.read_at.elapsed() < fresh {
-            return k.value.clone();
+struct Now<T> {
+    value: Option<T>,
+    /// The end of the last read, and whether it gave a value.
+    last: Option<(Instant, bool)>,
+    reading: bool,
+}
+
+impl<T: Clone + Send + 'static> Kept<T> {
+    const fn new() -> Self {
+        Self {
+            now: Mutex::new(Now {
+                value: None,
+                last: None,
+                reading: false,
+            }),
+            read: Condvar::new(),
         }
     }
-    let value = read();
-    *cell = Some(Kept {
-        read_at: Instant::now(),
-        value: value.clone(),
-    });
-    value
+
+    /// The value, read again when it is older than `fresh`, or 5 s after a
+    /// read that failed. Waits at most `wait`, and only for the first value.
+    fn get(&'static self, fresh: Duration, wait: Duration, read: fn() -> Option<T>) -> Option<T> {
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        let is_fresh = now
+            .last
+            .is_some_and(|(at, ok)| at.elapsed() < if ok { fresh } else { Duration::from_secs(5) });
+        if !is_fresh && !now.reading {
+            now.reading = true;
+            std::thread::spawn(move || self.put(read()));
+        }
+        if now.value.is_none() && now.reading {
+            let waiting = |now: &mut Now<T>| now.value.is_none() && now.reading;
+            let waited = self.read.wait_timeout_while(now, wait, waiting);
+            now = waited.unwrap_or_else(|e| e.into_inner()).0;
+        }
+        now.value.clone()
+    }
+
+    fn put(&self, value: Option<T>) {
+        let mut now = self.now.lock().unwrap_or_else(|e| e.into_inner());
+        now.last = Some((Instant::now(), value.is_some()));
+        now.reading = false;
+        if value.is_some() {
+            now.value = value;
+        }
+        self.read.notify_all();
+    }
 }
+
+/// A little longer than `tailscale` gets.
+const TAILSCALE_WAIT: Duration = Duration::from_secs(6);
 
 /// The Tailscale logins that may use the GUI: `web_users` in config.json,
 /// else the owner of this node.
 fn users() -> Vec<String> {
     match Config::load().web_users {
         Some(users) => users,
-        None => owner().into_iter().collect(),
+        None => owner_within(TAILSCALE_WAIT).into_iter().collect(),
     }
 }
 
-/// The Tailscale login this node belongs to.
+/// The Tailscale login this node belongs to, as far as it is known now: this
+/// never waits for `tailscale`.
 pub fn owner() -> Option<String> {
-    static OWNER: Mutex<Option<Kept<String>>> = Mutex::new(None);
-    kept(&OWNER, Duration::from_secs(600), || {
+    owner_within(Duration::ZERO)
+}
+
+fn owner_within(wait: Duration) -> Option<String> {
+    static OWNER: Kept<String> = Kept::new();
+    OWNER.get(Duration::from_secs(600), wait, || {
         login_of(&tailscale(&["status", "--json"])?)
     })
 }
@@ -332,12 +368,18 @@ fn login_of(status: &Value) -> Option<String> {
 fn tailscale(args: &[&str]) -> Option<Value> {
     let mut c = Command::new("tailscale");
     c.args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    let mut child = c.stdout(Stdio::piped()).spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(c.output());
+        let mut out = Vec::new();
+        let _ = tx.send(stdout.read_to_end(&mut out).map(|_| out));
     });
-    let out = rx.recv_timeout(Duration::from_secs(5)).ok()?.ok()?;
-    serde_json::from_slice(&out.stdout).ok()
+    let out = rx.recv_timeout(Duration::from_secs(5));
+    // Done by now, or hanging: it must not stay either way.
+    let _ = child.kill();
+    let _ = child.wait();
+    serde_json::from_slice(&out.ok()?.ok()?).ok()
 }
 
 fn port_file() -> PathBuf {
@@ -361,11 +403,11 @@ fn port() -> u16 {
 /// The GUI's address on the tailnet, without a slash at the end: `web_url` in
 /// config.json, else what `tailscale serve` says.
 pub fn base_url() -> Option<String> {
-    static SERVED: Mutex<Option<Kept<String>>> = Mutex::new(None);
+    static SERVED: Kept<String> = Kept::new();
     if let Some(url) = Config::load().web_url.filter(|u| !u.trim().is_empty()) {
         return Some(url.trim().trim_end_matches('/').to_string());
     }
-    kept(&SERVED, Duration::from_secs(60), || {
+    SERVED.get(Duration::from_secs(60), TAILSCALE_WAIT, || {
         served_url(&tailscale(&["serve", "status", "--json"])?, port())
     })
 }
@@ -637,12 +679,37 @@ mod tests {
 
     #[test]
     fn a_failed_read_is_tried_again_soon() {
-        let cell = Mutex::new(None);
+        static KEPT: Kept<u8> = Kept::new();
         let hour = Duration::from_secs(3600);
-        assert_eq!(kept(&cell, hour, || None::<u8>), None);
-        assert_eq!(kept(&cell, hour, || Some(1)), None);
-        cell.lock().unwrap().as_mut().unwrap().read_at -= Duration::from_secs(6);
-        assert_eq!(kept(&cell, hour, || Some(1)), Some(1));
-        assert_eq!(kept(&cell, hour, || Some(2)), Some(1));
+        let get = |read| KEPT.get(hour, TAILSCALE_WAIT, read);
+        let later = |by| {
+            if let Some((at, _)) = &mut KEPT.now.lock().unwrap().last {
+                *at -= by;
+            }
+        };
+        assert_eq!(get(|| None), None);
+        assert_eq!(get(|| Some(1)), None);
+        later(Duration::from_secs(6));
+        assert_eq!(get(|| Some(1)), Some(1));
+        assert_eq!(get(|| Some(2)), Some(1));
+        // An old value is better than none while the new one is read.
+        later(hour);
+        assert_eq!(get(|| None), Some(1));
+    }
+
+    #[test]
+    fn a_hanging_program_holds_nobody() {
+        static KEPT: Kept<u8> = Kept::new();
+        let slow = || {
+            std::thread::sleep(Duration::from_millis(400));
+            Some(1)
+        };
+        let hour = Duration::from_secs(3600);
+        let start = Instant::now();
+        assert_eq!(KEPT.get(hour, Duration::ZERO, slow), None);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        // Someone who can wait gets the value of the read under way.
+        assert_eq!(KEPT.get(hour, TAILSCALE_WAIT, || None), Some(1));
+        assert_eq!(KEPT.get(hour, Duration::ZERO, || None), Some(1));
     }
 }

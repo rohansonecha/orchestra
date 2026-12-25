@@ -158,7 +158,7 @@ impl Pane {
                 || t.starts_with("Queued follow-up")
                 || t.starts_with("Messages to be submitted")
         };
-        let at = steps().filter(|i| !is_status(i)).last()?;
+        let at = steps().rfind(|i| !is_status(i))?;
         let stop = steps().find(|&i| i > at).unwrap_or(end);
         let block = &lines[at..stop];
         let is_tool = block[1..].iter().any(|l| {
@@ -556,16 +556,16 @@ fn plain_rows(lines: &[String], cursor: usize, end: usize) -> Option<(Vec<Row>, 
         from += 1;
     }
     let mut rows: Vec<Row> = Vec::new();
-    for i in from..end {
-        if is_row(i) && !lines[i].trim().is_empty() {
+    for (i, l) in lines.iter().enumerate().take(end).skip(from) {
+        if is_row(i) && !l.trim().is_empty() {
             rows.push(Row {
                 line: i,
-                label: row_text(&lines[i]).1.trim_start_matches("✔ ").to_string(),
+                label: row_text(l).1.trim_start_matches("✔ ").to_string(),
                 description: Vec::new(),
             });
         } else if deeper(i) {
             if let Some(r) = rows.last_mut() {
-                r.description.push(lines[i].trim().to_string());
+                r.description.push(l.trim().to_string());
             }
         } else {
             break;
