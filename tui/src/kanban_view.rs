@@ -3183,6 +3183,36 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_session_shows_its_label() {
+        // The chat panel: what is right of the last column separator.
+        let panel = |label: Option<&str>| -> Vec<String> {
+            let mut vm = sample_vm();
+            let prev = vm.preview.as_mut().unwrap();
+            prev.status = Status::Ready;
+            prev.status_label = label.map(String::from);
+            let area = Rect::new(0, 0, 100, 40);
+            let mut buf = Buffer::empty(area);
+            let _ = render(&mut buf, area, &vm);
+            screen(&buf, area)
+                .lines()
+                .map(|l| l.rsplit('│').next().unwrap_or(l).trim_end().to_string())
+                .collect()
+        };
+        let label = format!("Firstword {}lastword", "made again ".repeat(12));
+        assert_eq!(label.len(), 150);
+        let shown = panel(Some(&label));
+        let first = shown.iter().position(|l| l.starts_with(" ∙ Firstword"));
+        let last = shown.iter().position(|l| l.contains("lastword"));
+        assert!(first.is_some() && first < last, "{}", shown.join("\n"));
+        let plain = panel(None);
+        assert!(
+            !plain.iter().any(|l| l.starts_with(" ∙ ")),
+            "{}",
+            plain.join("\n")
+        );
+    }
+
+    #[test]
     fn stopped_task_says_how_to_restart_and_shows_sending_replies() {
         let mut vm = sample_vm();
         let prev = vm.preview.as_mut().unwrap();
