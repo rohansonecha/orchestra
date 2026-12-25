@@ -112,6 +112,12 @@ fn delivery_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
     Some(f)
 }
 
+fn try_delivery_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
+    let f = delivery_file(dir, name)?;
+    f.0.try_lock_shared().ok()?;
+    Some(f)
+}
+
 fn try_stop_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
     let f = delivery_file(dir, name)?;
     f.0.try_lock().ok()?;
@@ -123,6 +129,12 @@ fn try_stop_lock_in(dir: &Path, name: &str) -> Option<LockFile> {
 /// drop, so a crash frees it.
 pub fn delivery_lock(name: &str) -> Option<LockFile> {
     delivery_lock_in(&crate::lead::locks_dir(), name)
+}
+
+/// `delivery_lock` without waiting: None while the session is being stopped,
+/// renamed or promoted.
+pub fn try_delivery_lock(name: &str) -> Option<LockFile> {
+    try_delivery_lock_in(&crate::lead::locks_dir(), name)
 }
 
 /// The right to stop session `name`, held until dropped; None while any
@@ -2637,6 +2649,17 @@ mod tests {
         let _child = second.0.try_clone().unwrap();
         drop(second);
         assert!(try_stop_lock_in(dir.path(), "s").is_some());
+    }
+
+    #[test]
+    fn a_delivery_that_does_not_wait_is_refused_during_a_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let stop = try_stop_lock_in(dir.path(), "s").unwrap();
+        assert!(try_delivery_lock_in(dir.path(), "s").is_none());
+        assert!(try_delivery_lock_in(dir.path(), "other").is_some());
+        drop(stop);
+        let _delivery = delivery_lock_in(dir.path(), "s").unwrap();
+        assert!(try_delivery_lock_in(dir.path(), "s").is_some());
     }
 
     use super::*;
