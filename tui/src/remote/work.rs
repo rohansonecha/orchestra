@@ -3,7 +3,7 @@
 // changes neither the files nor the index. The box's branches and stashes
 // travel with it. Both sides run this code.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -456,7 +456,7 @@ pub fn import(
         let file = b.to_string_lossy();
         // A ref the other side knew we have is left out of the bundle.
         let heads = git(repo, &["bundle", "list-heads", &file])?;
-        let sent: std::collections::HashSet<&str> = heads
+        let sent: HashSet<&str> = heads
             .lines()
             .filter_map(|l| Some(l.split_once(' ')?.1))
             .collect();
@@ -564,6 +564,78 @@ pub fn branches(repo: &Path, ns: &str, refs: &Refs) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a file that `new` adds to the worktree `dir` would replace one that
+/// is there and not in `now`: an ignored file, which nobody else has.
+fn in_the_way(dir: &Path, now: &str, new: &str) -> Result<bool, String> {
+    let added = git(
+        dir,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--diff-filter=A",
+            "--no-renames",
+            now,
+            new,
+        ],
+    )?;
+    let mut known: Option<HashSet<String>> = None;
+    // `:<mode> <mode> <hash> <hash> A`, then the path.
+    let mut parts = added.split('\0');
+    while let (Some(head), Some(path)) = (parts.next(), parts.next()) {
+        let want = head.split(' ').nth(3).unwrap_or_default();
+        // The path itself, or a file where it needs a folder.
+        let there = Path::new(path)
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+            .find_map(|p| Some((p, std::fs::symlink_metadata(dir.join(p)).ok()?)));
+        let Some((at, meta)) = there else { continue };
+        let itself = at == Path::new(path);
+        if meta.is_dir() && !itself {
+            continue;
+        }
+        if known.is_none() {
+            let all = git(dir, &["ls-tree", "-r", "-z", "--name-only", now])?;
+            known = Some(all.split('\0').map(str::to_string).collect());
+        }
+        let ours = |p: &Path| {
+            let name = p.to_string_lossy();
+            known.as_ref().is_some_and(|k| k.contains(name.as_ref()))
+        };
+        if meta.is_dir() {
+            if files_under(&dir.join(at)).any(|f| f.strip_prefix(dir).is_ok_and(|p| !ours(p))) {
+                return Ok(true);
+            }
+        } else if !ours(at) {
+            let same = itself
+                && meta.is_file()
+                && git(dir, &["hash-object", "--no-filters", "--", path]).is_ok_and(|h| h == want);
+            if !same {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Everything below `dir` that is no folder.
+fn files_under(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    let mut todo = vec![dir.to_path_buf()];
+    std::iter::from_fn(move || loop {
+        let p = todo.pop()?;
+        if !std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            return Some(p);
+        }
+        todo.extend(
+            std::fs::read_dir(&p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path()),
+        );
+    })
+}
+
 /// Put the imported `snap` in the worktree `dir`, when that is still as both
 /// sides had it (`last`: head and tree). None: whatever is there. The local
 /// branch keeps its name and moves to `snap.head`.
@@ -580,6 +652,9 @@ pub fn apply(dir: &Path, snap: &Snap, last: Option<(&str, &str)>) -> Result<Appl
         if !now.same_work(head, tree) && !merged {
             return Ok(Applied::Changed);
         }
+    }
+    if in_the_way(dir, &now.tree, &snap.tree)? {
+        return Ok(Applied::Changed);
     }
     // With every file in the index, those `snap` does not have are removed.
     // The branch goes straight to `snap.head`: others may look at it, and
@@ -694,6 +769,50 @@ mod tests {
         assert_eq!(carry(&a, &b, &start).1, Applied::Done);
         assert_eq!(status(&b), "");
         assert_eq!(std::fs::read_to_string(b.join("edit")).unwrap(), "ours");
+    }
+
+    #[test]
+    fn an_ignored_file_here_is_not_replaced() {
+        let (_tmp, a, b) = two();
+        let start = snapshot(&a).unwrap();
+        let force = |dir: &Path, f: &str| sh(dir, &["add", "-f", f]);
+        std::fs::write(b.join("ignored"), "theirs").unwrap();
+        force(&b, "ignored");
+        std::fs::write(a.join("ignored"), "ours").unwrap();
+        assert_eq!(carry(&b, &a, &start).1, Applied::Changed);
+        assert_eq!(std::fs::read_to_string(a.join("ignored")).unwrap(), "ours");
+        // The same file is no conflict.
+        std::fs::write(a.join("ignored"), "theirs").unwrap();
+        assert_eq!(carry(&b, &a, &start).1, Applied::Done);
+
+        // A folder where the box has a file, and the other way round.
+        let (_tmp, a, b) = two();
+        let start = snapshot(&a).unwrap();
+        std::fs::create_dir(a.join("d")).unwrap();
+        std::fs::write(a.join("d/ignored"), "ours").unwrap();
+        std::fs::write(b.join("d"), "theirs").unwrap();
+        assert_eq!(carry(&b, &a, &start).1, Applied::Changed);
+        assert!(a.join("d/ignored").exists());
+        std::fs::remove_file(b.join("d")).unwrap();
+        std::fs::write(a.join("ignored"), "ours").unwrap();
+        std::fs::create_dir(b.join("ignored")).unwrap();
+        std::fs::write(b.join("ignored/x"), "theirs").unwrap();
+        force(&b, "ignored/x");
+        assert_eq!(carry(&b, &a, &start).1, Applied::Changed);
+        assert!(a.join("ignored").is_file());
+
+        // Tracked files make room as always.
+        let (_tmp, a, b) = two();
+        let start = snapshot(&a).unwrap();
+        std::fs::remove_file(b.join("edit")).unwrap();
+        std::fs::create_dir(b.join("edit")).unwrap();
+        std::fs::write(b.join("edit/x"), "x").unwrap();
+        let (one, applied) = carry(&b, &a, &start);
+        assert_eq!(applied, Applied::Done);
+        std::fs::remove_dir_all(b.join("edit")).unwrap();
+        std::fs::write(b.join("edit"), "a file again").unwrap();
+        assert_eq!(carry(&b, &a, &one).1, Applied::Done);
+        assert!(a.join("edit").is_file());
     }
 
     #[test]
