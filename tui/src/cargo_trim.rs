@@ -16,14 +16,17 @@
 //     puts the workspace and its key there.
 //
 // Outputs are first renamed to `TRASH` and deleted once the lock is free, so
-// other builds wait for a rename, not for the deletion of gigabytes. A folder
-// whose lock stays taken is left for the next pass.
+// other builds wait for a rename, not for the deletion of gigabytes.
+//
+// Builds may follow each other without a gap, so the timer waits for a profile
+// folder's lock as long as it takes, on one thread per folder: the pass itself
+// goes on. By hand, a folder whose lock stays taken for `WAIT` is skipped.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
 use crate::cargo_share;
@@ -37,11 +40,15 @@ const EVERY_SECS: u64 = 60;
 const LOCK: &str = ".cargo-build-lock";
 /// The one of an older cargo.
 const OLD_LOCK: &str = ".cargo-lock";
-/// How long to wait for one profile folder's lock.
+/// How long `orchestra cargo-trim` waits for one profile folder's lock.
 const WAIT: Duration = Duration::from_secs(20);
 /// Where outputs wait for their deletion, below the repo.
 const TRASH: &str = ".orchestra/cargo-trash";
 const USAGE: &str = "usage: orchestra cargo-trim [--repo DIR] [--cap MIB]";
+
+/// Tells the keys of the workspaces that a cargo is running for; None: cannot
+/// tell.
+type InUse<'a> = &'a dyn Fn() -> Option<HashSet<String>>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Owner {
@@ -303,28 +310,34 @@ fn lock_error(path: &Path, e: std::io::Error) -> String {
 /// taken. A thread waits for it in the kernel, in line with the cargos: a
 /// poll would almost never win against them.
 fn lock_within(path: &Path, limit: Duration) -> Result<Option<File>, String> {
-    /// The locks a thread waits for, also after its caller gave up.
-    static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    let waiting = || WAITING.lock().unwrap_or_else(|e| e.into_inner());
-    {
-        let mut waiting = waiting();
-        if waiting.iter().any(|p| p == path) {
-            return Ok(None);
-        }
-        waiting.push(path.to_path_buf());
-    }
     let (send, receive) = mpsc::channel();
     let wanted = path.to_path_buf();
     std::thread::spawn(move || {
-        let locked = open_lock(&wanted).and_then(|f| f.lock().map(|()| f));
-        waiting().retain(|p| *p != wanted);
         // When the caller gave up, this drops the file, which frees the lock.
-        let _ = send.send(locked);
+        let _ = send.send(lock(&wanted));
     });
     match receive.recv_timeout(limit) {
-        Ok(locked) => locked.map(Some).map_err(|e| lock_error(path, e)),
+        Ok(locked) => locked.map(Some),
         Err(_) => Ok(None),
     }
+}
+
+/// Take cargo's lock `path`, however long that takes.
+fn lock(path: &Path) -> Result<File, String> {
+    open_lock(path)
+        .and_then(|f| f.lock().map(|()| f))
+        .map_err(|e| lock_error(path, e))
+}
+
+/// Whether `lock` is still the file at `path`: during a long wait the folder
+/// may have been removed and made again, with a lock file that a cargo holds.
+fn is_current(lock: &File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |m: &std::fs::Metadata| (m.dev(), m.ino());
+    matches!(
+        (lock.metadata(), std::fs::metadata(path)),
+        (Ok(a), Ok(b)) if id(&a) == id(&b)
+    )
 }
 
 /// What a trim did.
@@ -368,9 +381,8 @@ fn remove_whole(
     if !idle() {
         return Ok(());
     }
-    let trash = root.join(TRASH);
+    let trash = new_trash(root)?;
     let to = trash.join("whole");
-    make_dir(&trash)?;
     std::fs::rename(dir, &to).map_err(|e| format!("cannot move {}: {e}", dir.display()))?;
     drop(locks);
     done.removed
@@ -382,20 +394,137 @@ fn make_dir(path: &Path) -> Result<(), String> {
     std::fs::create_dir_all(path).map_err(|e| format!("cannot create {}: {e}", path.display()))
 }
 
-/// Trim the shared build dir of the repo `root` to `cap` bytes, waiting at
-/// most `wait` for each profile folder. The caller holds the lock
-/// `cargo-trim`.
+/// A new folder below `TRASH` for one removal: others may run beside it.
+fn new_trash(root: &Path) -> Result<PathBuf, String> {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let trash = root
+        .join(TRASH)
+        .join(format!("{}-{count}", std::process::id()));
+    make_dir(&trash)?;
+    Ok(trash)
+}
+
+/// The groups to remove from one profile folder.
+fn planned(root: &Path, profile: &Path, cap: u64, in_use: InUse) -> Vec<Group> {
+    let Some(keys) = in_use() else {
+        return Vec::new();
+    };
+    let dir = root.join(cargo_share::DIR);
+    let groups = scan(&dir);
+    let chosen: HashSet<usize> = plan(&groups, dir_size(&dir), cap, &keys)
+        .into_iter()
+        .collect();
+    groups
+        .into_iter()
+        .enumerate()
+        .filter(|(i, g)| chosen.contains(i) && g.profile == profile)
+        .map(|(_, g)| g)
+        .collect()
+}
+
+/// Trim one profile folder, whose lock is `lock`. Returns what was removed,
+/// with its size.
+fn trim_locked(
+    root: &Path,
+    profile: &Path,
+    cap: u64,
+    in_use: InUse,
+    lock: File,
+) -> Result<Vec<(String, u64)>, String> {
+    if !is_current(&lock, &profile.join(LOCK)) {
+        return Ok(Vec::new());
+    }
+    // Again: a build may have started or ended while this waited.
+    let groups = planned(root, profile, cap, in_use);
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let names = records(&root.join(cargo_share::DIR));
+    let trash = new_trash(root)?;
+    let mut moved: Vec<(String, PathBuf)> = Vec::new();
+    for g in &groups {
+        let name = match &g.owner {
+            Owner::Shared => "shared dependencies".to_string(),
+            Owner::Worktree(key) => match names.get(key) {
+                Some((path, _)) => path.display().to_string(),
+                None => format!("worktree {key}"),
+            },
+        };
+        for path in &g.paths {
+            let to = trash.join(moved.len().to_string());
+            if std::fs::rename(path, &to).is_err() {
+                continue;
+            }
+            moved.push((name.clone(), to));
+            // The package's folder, when this was its last output.
+            if let Some(package) = path.parent().filter(|p| !p.ends_with("incremental")) {
+                let _ = std::fs::remove_dir(package);
+            }
+        }
+    }
+    drop(lock);
+    let mut removed: Vec<(String, u64)> = Vec::new();
+    for (name, path) in moved {
+        let size = dir_size(&path);
+        match removed.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, sum)) => *sum += size,
+            None => removed.push((name, size)),
+        }
+    }
+    remove_dir(&trash)?;
+    Ok(removed)
+}
+
+/// Trim one profile folder on a thread of its own, as soon as its lock comes
+/// free, and log it. Nothing when a thread already waits for that folder.
+fn trim_later(
+    root: &Path,
+    profile: &Path,
+    cap: u64,
+    in_use: impl Fn() -> Option<HashSet<String>> + Send + 'static,
+) {
+    static WAITING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    fn waiting() -> MutexGuard<'static, Vec<PathBuf>> {
+        WAITING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    struct Waiting(PathBuf);
+    impl Drop for Waiting {
+        fn drop(&mut self) {
+            waiting().retain(|p| *p != self.0);
+        }
+    }
+    let me = {
+        let mut waiting = waiting();
+        if waiting.iter().any(|p| p == profile) {
+            return;
+        }
+        waiting.push(profile.to_path_buf());
+        Waiting(profile.to_path_buf())
+    };
+    let root = root.to_path_buf();
+    std::thread::spawn(move || {
+        let profile = &me.0;
+        let trimmed = lock(&profile.join(LOCK))
+            .and_then(|lock| trim_locked(&root, profile, cap, &in_use, lock));
+        log_result(&root, trimmed);
+    });
+}
+
+/// Trim the shared build dir of the repo `root` to `cap` bytes, with
+/// `trim_profile` for each profile folder that has something to remove. The
+/// caller holds the lock `cargo-trim`.
 fn trim(
     root: &Path,
     cap: u64,
-    wait: Duration,
-    in_use: &dyn Fn() -> Option<HashSet<String>>,
+    in_use: InUse,
+    trim_profile: &dyn Fn(&Path, &mut Trimmed) -> Result<(), String>,
 ) -> Result<Trimmed, String> {
     let idle = || in_use().is_some_and(|keys| keys.is_empty());
     let mut done = Trimmed::default();
-    // A pass that was killed left it.
-    let trash = root.join(TRASH);
-    remove_dir(&trash)?;
+    // A pass that was killed left it. When a thread still uses a folder there,
+    // that is rubbish too, and a rename that fails is done by the next pass.
+    let _ = std::fs::remove_dir_all(root.join(TRASH));
     for old in cargo_share::OLD_DIRS.map(|d| root.join(d)) {
         if old.exists() {
             remove_whole(root, &old, &idle, &mut done)?;
@@ -406,66 +535,10 @@ fn trim(
         return Ok(done);
     }
 
-    // The groups to remove from one profile folder.
-    let planned = |profile: &Path| -> Vec<Group> {
-        let Some(keys) = in_use() else {
-            return Vec::new();
-        };
-        let groups = scan(&dir);
-        let chosen: HashSet<usize> = plan(&groups, dir_size(&dir), cap, &keys)
-            .into_iter()
-            .collect();
-        groups
-            .into_iter()
-            .enumerate()
-            .filter(|(i, g)| chosen.contains(i) && g.profile == profile)
-            .map(|(_, g)| g)
-            .collect()
-    };
     for profile in profiles(&dir) {
-        if planned(&profile).is_empty() {
-            continue;
+        if !planned(root, &profile, cap, in_use).is_empty() {
+            trim_profile(&profile, &mut done)?;
         }
-        // One at a time: cargo with --target takes two, so waiting for one
-        // while holding another could deadlock.
-        let Some(lock) = lock_within(&profile.join(LOCK), wait)? else {
-            done.skipped.push(profile);
-            continue;
-        };
-        // Again: a build may have started or ended while this waited.
-        let groups = planned(&profile);
-        let names = records(&dir);
-        make_dir(&trash)?;
-        let mut moved: Vec<(String, PathBuf)> = Vec::new();
-        for g in &groups {
-            let name = match &g.owner {
-                Owner::Shared => "shared dependencies".to_string(),
-                Owner::Worktree(key) => match names.get(key) {
-                    Some((path, _)) => path.display().to_string(),
-                    None => format!("worktree {key}"),
-                },
-            };
-            for path in &g.paths {
-                let to = trash.join(moved.len().to_string());
-                if std::fs::rename(path, &to).is_err() {
-                    continue;
-                }
-                moved.push((name.clone(), to));
-                // The package's folder, when this was its last output.
-                if let Some(package) = path.parent().filter(|p| !p.ends_with("incremental")) {
-                    let _ = std::fs::remove_dir(package);
-                }
-            }
-        }
-        drop(lock);
-        for (name, path) in moved {
-            let size = dir_size(&path);
-            match done.removed.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, sum)) => *sum += size,
-                None => done.removed.push((name, size)),
-            }
-        }
-        remove_dir(&trash)?;
     }
 
     if old_layout(&dir) && dir_size(&dir) > cap {
@@ -484,14 +557,43 @@ fn trim(
     Ok(done)
 }
 
-/// `trim` of a real repo. Its cargo setup is written first, so that no cargo
+/// `trim` that waits at most `wait` for each profile folder.
+fn trim_now(root: &Path, cap: u64, wait: Duration, in_use: InUse) -> Result<Trimmed, String> {
+    trim(root, cap, in_use, &|profile, done| {
+        let Some(lock) = lock_within(&profile.join(LOCK), wait)? else {
+            done.skipped.push(profile.to_path_buf());
+            return Ok(());
+        };
+        for (name, size) in trim_locked(root, profile, cap, in_use, lock)? {
+            match done.removed.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, sum)) => *sum += size,
+                None => done.removed.push((name, size)),
+            }
+        }
+        Ok(())
+    })
+}
+
+/// `trim` that leaves the profile folders to `trim_later`.
+fn trim_behind(
+    root: &Path,
+    cap: u64,
+    in_use: impl Fn() -> Option<HashSet<String>> + Clone + Send + 'static,
+) -> Result<Trimmed, String> {
+    trim(root, cap, &in_use, &|profile, _| {
+        trim_later(root, profile, cap, in_use.clone());
+        Ok(())
+    })
+}
+
+/// Write the cargo setup, when the repo has one, before a trim: no cargo then
 /// goes to an old folder.
-fn trim_repo(repo: &Path, cap: u64) -> Result<Trimmed, String> {
-    if has_setup(repo) {
-        cargo_share::write_setup(repo)
-            .map_err(|e| format!("cannot write the cargo setup of {}: {e}", repo.display()))?;
+fn update_setup(repo: &Path) -> Result<(), String> {
+    if !has_setup(repo) {
+        return Ok(());
     }
-    trim(repo, cap, WAIT, &|| in_use(repo))
+    cargo_share::write_setup(repo)
+        .map_err(|e| format!("cannot write the cargo setup of {}: {e}", repo.display()))
 }
 
 fn has_setup(repo: &Path) -> bool {
@@ -502,7 +604,7 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Called by the watcher every 5 s: trims the shared build dir of every repo
-/// each `EVERY_SECS`, on a thread of its own, since it waits for builds.
+/// each `EVERY_SECS`, on a thread of its own, since it reads whole folders.
 pub fn tick(now: u64) {
     if now < NEXT.load(Ordering::SeqCst) || RUNNING.swap(true, Ordering::SeqCst) {
         return;
@@ -538,16 +640,23 @@ fn trim_all() -> Result<(), String> {
         if !has_setup(&repo) {
             continue;
         }
-        match trim_repo(&repo, CAP) {
-            Ok(done) if done.removed.is_empty() => {}
-            Ok(done) => crate::cleanup::log(&log_line(&repo, &done.removed)),
-            Err(e) => crate::watch::log(&format!(
-                "shared cargo folder of {} not trimmed: {e}",
-                repo.display()
-            )),
-        }
+        let root = repo.clone();
+        let trimmed =
+            update_setup(&repo).and_then(|()| trim_behind(&repo, CAP, move || in_use(&root)));
+        log_result(&repo, trimmed.map(|done| done.removed));
     }
     Ok(())
+}
+
+fn log_result(repo: &Path, trimmed: Result<Vec<(String, u64)>, String>) {
+    match trimmed {
+        Ok(removed) if removed.is_empty() => {}
+        Ok(removed) => crate::cleanup::log(&log_line(repo, &removed)),
+        Err(e) => crate::watch::log(&format!(
+            "shared cargo folder of {} not trimmed: {e}",
+            repo.display()
+        )),
+    }
 }
 
 fn log_line(repo: &Path, removed: &[(String, u64)]) -> String {
@@ -594,7 +703,8 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         }
     };
     let _lock = crate::lead::lock("cargo-trim")?;
-    let Trimmed { removed, skipped } = trim_repo(&repo, cap)?;
+    update_setup(&repo)?;
+    let Trimmed { removed, skipped } = trim_now(&repo, cap, WAIT, &|| in_use(&repo))?;
     for profile in &skipped {
         println!("skipped {}: a cargo is compiling", profile.display());
     }
@@ -610,6 +720,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     const SIZE: usize = 1000;
 
     /// A repo with a shared build dir that has one profile folder.
@@ -685,7 +796,7 @@ mod tests {
         cap: u64,
         in_use: &dyn Fn() -> Option<HashSet<String>>,
     ) -> Vec<(String, u64)> {
-        let done = trim(root, cap, WAIT, in_use).unwrap();
+        let done = trim_now(root, cap, WAIT, in_use).unwrap();
         assert_eq!(done.skipped, [] as [PathBuf; 0]);
         done.removed
     }
@@ -711,7 +822,7 @@ mod tests {
         assert!(!gone.exists() && !f.incremental("2").exists() && !f.record("2").exists());
         assert!(kept.exists() && f.incremental("1").exists() && f.record("1").exists());
         assert!(dep.exists());
-        assert!(!f.root().join(TRASH).exists());
+        assert_eq!(dir_size(&f.root().join(TRASH)), 0);
     }
 
     #[test]
@@ -815,7 +926,7 @@ mod tests {
             std::fs::create_dir_all(&profile).unwrap();
             let lock = File::create(profile.join(name)).unwrap();
             lock.lock().unwrap();
-            let done = trim(tmp.path(), CAP, WAIT, &|| Some(set(&[]))).unwrap();
+            let done = trim_now(tmp.path(), CAP, WAIT, &|| Some(set(&[]))).unwrap();
             assert_eq!(done.skipped, [profile], "{name}");
             assert!(done.removed.is_empty() && old.exists(), "{name}");
             drop(lock);
@@ -835,21 +946,64 @@ mod tests {
         std::fs::write(release.join(LOCK), "").unwrap();
         let lock = File::open(f.debug().join(LOCK)).unwrap();
         lock.lock().unwrap();
-        // The second pass finds the first one's thread still waiting.
-        for _ in 0..2 {
-            let short = Duration::from_millis(100);
-            let done = trim(f.root(), 0, short, &|| Some(set(&[]))).unwrap();
-            assert_eq!(done.skipped, [f.debug()]);
-            assert!(unit.exists() && !output.exists());
-        }
-        drop(lock);
-        // That thread frees the lock at once.
-        let gone = (0..100).any(|_| {
+        let short = Duration::from_millis(100);
+        let done = trim_now(f.root(), 0, short, &|| Some(set(&[]))).unwrap();
+        assert_eq!(done.skipped, [f.debug()]);
+        assert!(unit.exists() && !output.exists());
+    }
+
+    fn poll(mut ready: impl FnMut() -> bool) -> bool {
+        (0..500).any(|_| {
             std::thread::sleep(Duration::from_millis(20));
-            trim(f.root(), 0, WAIT, &|| Some(set(&[]))).unwrap();
-            !unit.exists()
-        });
-        assert!(gone);
+            ready()
+        })
+    }
+
+    /// Two timer passes while a cargo compiles start one thread; it trims when
+    /// the lock comes free, without another pass.
+    #[test]
+    fn the_timer_trims_once_the_lock_comes_free() {
+        let f = Fixture::new();
+        let unit = f.worktree("1", 0, true);
+        let lock = File::open(f.debug().join(LOCK)).unwrap();
+        lock.lock().unwrap();
+        // Who asks what is in use: the passes, and later each thread once.
+        let asked = Arc::new(AtomicU64::new(0));
+        let in_use = {
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::SeqCst);
+                Some(set(&[]))
+            }
+        };
+        for _ in 0..2 {
+            let done = trim_behind(f.root(), CAP, in_use.clone()).unwrap();
+            assert_eq!(done, Trimmed::default());
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(unit.exists());
+        let by_passes = asked.load(Ordering::SeqCst);
+        drop(lock);
+        assert!(poll(|| !unit.exists() && !f.incremental("1").exists()));
+        // A second thread would take the lock next.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(asked.load(Ordering::SeqCst) - by_passes, 1);
+        // The thread is done, so the next pass starts a new one.
+        let unit = f.worktree("2", 0, true);
+        trim_behind(f.root(), CAP, in_use).unwrap();
+        assert!(poll(|| !unit.exists()));
+    }
+
+    #[test]
+    fn a_lock_of_a_replaced_folder_does_not_count() {
+        let f = Fixture::new();
+        let unit = f.worktree("1", 0, true);
+        let stale = lock(&f.debug().join(LOCK)).unwrap();
+        std::fs::remove_file(f.debug().join(LOCK)).unwrap();
+        std::fs::write(f.debug().join(LOCK), "").unwrap();
+        let removed = trim_locked(f.root(), &f.debug(), 0, &|| Some(set(&[])), stale);
+        assert_eq!(removed.unwrap(), []);
+        assert!(unit.exists());
     }
 
     #[test]

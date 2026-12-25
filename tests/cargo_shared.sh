@@ -299,23 +299,23 @@ check "b builds again" "$RC" 0
 check "b has outputs again" "$(some "$(owned b)")" some
 check "the dependency is not compiled again" "$(grep -c 'Compiling dep ' "$HOME/trim-b1.out" || true)" 0
 
-# The watcher trims a worktree that was removed; its record goes too.
+# The watcher trims a worktree that was removed; the next pass takes its record.
 KEY_B="$(key_of b)"
 check "b's build script has an output" "$(some "$(scripts b)")" some
 git -C "$REPO" worktree remove --force "$WT/b"
 "$BIN" watch > "$HOME/watch.out" 2>&1 & pid_w=$!
-b_gone() { [ "$(owned_by "$KEY_B")" -eq 0 ] && [ ! -e "$CACHE/worktrees/$KEY_B" ]; }
+b_gone() { [ "$(owned_by "$KEY_B")" -eq 0 ] && [ "$(scripts b)" -eq 0 ]; }
 wait_for 30 b_gone || true
 check "watch: the outputs of a removed worktree go" "$(owned_by "$KEY_B")" 0
 check "watch: what its build script wrote goes" "$(scripts b)" 0
 check "watch: what a's build script wrote stays" "$(some "$(scripts a)")" some
-check "watch: its record goes" "$(there "$CACHE/worktrees/$KEY_B")" no
 check "watch: a's test still runs" "$(kill -0 "$pid_a" 2>/dev/null && echo yes || echo no)" yes
 kill "$pid_w" 2>/dev/null || true; wait "$pid_w" 2>/dev/null || true
 touch "$HOME/go"
 RC=0; wait "$pid_a" || RC=$?
 check "a's test run passes" "$RC" 0
 trim --cap 0 > "$HOME/trim2.out" 2>&1 || true
+check "b's record goes" "$(there "$CACHE/worktrees/$KEY_B")" no
 check "no cargo runs: a's outputs go" "$(owned a)" 0
 check "no cargo runs: the dependency goes" "$(there "$CACHE/debug/build/dep")" no
 RC=0; run a cargo test > "$HOME/trim-a2.out" 2>&1 || RC=$?
