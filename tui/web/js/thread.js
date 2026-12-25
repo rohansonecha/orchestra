@@ -43,7 +43,8 @@ export function UserText({ text }) {
       ${open ? 'Show less' : lines > FOLD_LINES ? `Show all ${lines} lines` : 'Show all'}</button>`}`;
 }
 
-const time = at => (at ? new Date(at * 1000).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+const CLOCK = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const time = at => (at ? CLOCK.format(new Date(at * 1000)) : '');
 
 const copy = async text => toast(await copyText(text) ? 'Copied' : 'Could not copy');
 const Under = ({ text, at }) => html`<div class="under">

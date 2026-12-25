@@ -1,6 +1,7 @@
 // actions.js — What the menus of a task, a chat and a project do. The sidebar
 // and the chat's header share it.
 import { del, path, post } from './api.js';
+import { gatesPassed } from './boardlogic.js';
 import { chatById, isDone, navigate, store } from './store.js';
 import { confirmDialog, openMenuAt, promptDialog, toast } from './ui.js';
 
@@ -23,11 +24,6 @@ export async function run(job, done) {
   }
 }
 
-/** The approvals that a move forward from phase `from` to `to` gives. */
-export function gatesPassed(phases, from, to) {
-  const at = key => phases.findIndex(p => p.key === key);
-  return phases.slice(at(from) + 1, at(to) + 1).map(p => p.gate).filter(Boolean);
-}
 const GATE = {
   plan: 'This passes the plan approval: moving it counts as your approval of the plan.',
   merge: 'This passes the merge approval: moving it counts as your approval to merge.',
