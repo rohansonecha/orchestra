@@ -2,6 +2,7 @@
 # runs tmux or the orchestra binary. Afterwards:
 #   - TMUX is unset, so nothing falls back to the server you work in;
 #   - HOME is a fresh temp dir (the real one is in ORCH_REAL_HOME);
+#   - ORCHESTRA_BIN_DIR is in that HOME, so no test links a command for real;
 #   - ORCHESTRA_TEST=1 and ORCHESTRA_TMUX_SOCKET=orchestra-test-<pid>, so
 #     the orchestra binary uses a private tmux server;
 #   - `tmux` is a function that always passes -L "$ORCHESTRA_TMUX_SOCKET".
@@ -23,6 +24,7 @@ if [ ! -d "$ORCH_TEST_HOME" ] || [ "$ORCH_TEST_HOME" -ef "$ORCH_REAL_HOME" ]; th
     exit 1
 fi
 export HOME="$ORCH_TEST_HOME"
+export ORCHESTRA_BIN_DIR="$ORCH_TEST_HOME/bin"
 tmux() { command tmux -L "$ORCHESTRA_TMUX_SOCKET" "$@"; }
 export -f tmux
 # tmux leaves the socket file behind when its server exits; remove it too.
