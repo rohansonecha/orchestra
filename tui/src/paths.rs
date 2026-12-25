@@ -99,6 +99,17 @@ pub fn codex_dir() -> PathBuf {
         .unwrap_or_else(|| home().join(".codex"))
 }
 
+/// Write `text` to `path` through a temp file next to it, so another
+/// process never reads half of it.
+pub fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let done = std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 /// The user's home in the user database, whatever $HOME says.
 fn real_home() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
@@ -143,6 +154,16 @@ pub fn test_mode_refusal() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_atomic_replaces_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state.json");
+        write_atomic(&file, "a").unwrap();
+        write_atomic(&file, "b").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "b");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn unit_tests_have_their_own_home() {
