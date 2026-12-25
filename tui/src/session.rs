@@ -983,6 +983,13 @@ pub fn current_claude_id(id: &str) -> String {
     sess.external_id.clone().unwrap_or_else(|| sess.id.clone())
 }
 
+/// Whether the agent of the session with this id has recorded no
+/// conversation yet, so that only its first command has its prompt.
+pub fn unstarted(id: &str) -> bool {
+    crate::spawn::find_session(id)
+        .is_some_and(|s| s.external_id.is_none() && crate::switch::native_transcript(&s).is_none())
+}
+
 /// The Claude session whose id, external id or former id is `id`.
 pub(crate) fn claimant<'a>(sessions: &'a mut [Session], id: &str) -> Option<&'a mut Session> {
     sessions.iter_mut().find(|s| {
@@ -1172,11 +1179,15 @@ fn agent_env_command(sess: &Session) -> String {
 /// Each start evaluates what `agent_env` prints in a subshell that becomes
 /// the agent: the pane's shell never holds a secret, and a key changed in
 /// ~/.orchestra/env is used when the agent restarts.
+///
+/// While `unstarted` succeeds, the agent has no conversation to reopen:
+/// `first`, which has the prompt, runs again instead of `restart`.
 fn wrapper_script(
     agent_env: &str,
     ready_check: &str,
     ready_marker: &str,
     cargo_env: &str,
+    unstarted: &str,
     first: &str,
     restart: &str,
 ) -> String {
@@ -1190,9 +1201,10 @@ fn wrapper_script(
             done
             touch {ready_marker}
         ) &
+        start_first() {{ exec {first}; }}
         started=$(date +%s)
         delay=30
-        ( eval \"$({agent_env})\"; exec {first} )
+        ( eval \"$({agent_env})\"; start_first )
         while true; do
             # An agent that exits right after starting would otherwise be
             # relaunched every second, flooding the pane with its error. Retry
@@ -1205,8 +1217,13 @@ fn wrapper_script(
                 delay=30
                 sleep 1
             fi
+            if {unstarted}; then again=first; else again=restart; fi
             started=$(date +%s)
-            ( eval \"$({agent_env})\"; exec {restart} )
+            if [ $again = first ]; then
+                ( eval \"$({agent_env})\"; start_first )
+            else
+                ( eval \"$({agent_env})\"; exec {restart} )
+            fi
         done"
     )
 }
@@ -1267,6 +1284,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         &ready_check,
         &ready_marker,
         &cargo_env_line(sess),
+        &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
         &launch.first,
         &launch.restart,
     );
@@ -1895,17 +1913,59 @@ pub fn stop_log_line(name: &str, stop: &Stop) -> String {
     )
 }
 
-/// Append a stop to `<logs_dir>/suspend.log`; errors are ignored.
-pub fn append_stop_log(logs_dir: &std::path::Path, name: &str, stop: &Stop) {
+/// Append `text` and a newline to `<logs_dir>/<file>`; errors are ignored.
+fn append_log(logs_dir: &Path, file: &str, text: &str) {
     use std::io::Write;
     let _ = std::fs::create_dir_all(logs_dir);
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(logs_dir.join("suspend.log"))
+        .open(logs_dir.join(file))
     {
-        let _ = writeln!(f, "{}", stop_log_line(name, stop));
+        let _ = writeln!(f, "{text}");
     }
+}
+
+/// Append a stop to `<logs_dir>/suspend.log`; errors are ignored.
+pub fn append_stop_log(logs_dir: &Path, name: &str, stop: &Stop) {
+    append_log(logs_dir, "suspend.log", &stop_log_line(name, stop));
+}
+
+/// Lines of a failed resume's screen kept in resume.log.
+const RESUME_LOG_LINES: usize = 40;
+
+/// Above this size resume.log is cut to its last half before a new entry.
+const RESUME_LOG_MAX: usize = 1_000_000;
+
+/// Keep only the last `max / 2` bytes of `path`, from the start of a line,
+/// when it is larger than `max`. Errors are ignored.
+fn trim_log(path: &Path, max: usize) {
+    if !std::fs::metadata(path).is_ok_and(|m| m.len() > max as u64) {
+        return;
+    }
+    if let Ok(bytes) = std::fs::read(path) {
+        let tail = &bytes[bytes.len().saturating_sub(max / 2)..];
+        let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+        let _ = std::fs::write(path, &tail[start..]);
+    }
+}
+
+/// Append a failed resume of session `name` to `<logs_dir>/resume.log`: the
+/// time, which try it was ("1/3"), and the end of the agent's `screen`
+/// (None: its tmux session was gone). Errors are ignored.
+pub fn append_resume_log(logs_dir: &Path, name: &str, attempt: &str, screen: Option<&str>) {
+    let mut text = format!(
+        "{}  session={name}  try={attempt}  agent exited",
+        local(unix_now()).format("%Y-%m-%d %H:%M:%S")
+    );
+    let screen = screen.unwrap_or("(no screen: the tmux session was gone)");
+    let lines: Vec<&str> = screen.lines().filter(|l| !l.trim().is_empty()).collect();
+    for l in &lines[lines.len().saturating_sub(RESUME_LOG_LINES)..] {
+        text.push_str("\n    ");
+        text.push_str(l.trim_end());
+    }
+    trim_log(&logs_dir.join("resume.log"), RESUME_LOG_MAX);
+    append_log(logs_dir, "resume.log", &text);
 }
 
 /// "1 idle minute" or "<n> idle minutes".
@@ -2202,7 +2262,15 @@ mod tests {
 
     #[test]
     fn wrapper_retries_on_a_timer() {
-        let s = wrapper_script("E", "true", "M", "export CARGO_X=1", "FIRST", "RESTART");
+        let s = wrapper_script(
+            "E",
+            "true",
+            "M",
+            "export CARGO_X=1",
+            "UNSTARTED",
+            "FIRST",
+            "RESTART",
+        );
         assert!(s.contains("read -r -t \"$delay\" _"), "{s}");
         assert!(!s.contains("read -r _"), "{s}");
         assert!(s.contains("exited right after starting"), "{s}");
@@ -2213,13 +2281,16 @@ mod tests {
 
     #[test]
     fn the_wrapper_never_sources_the_env_file() {
-        let s = wrapper_script("ENV_CMD", "true", "M", "", "FIRST", "RESTART");
+        let s = wrapper_script("ENV_CMD", "true", "M", "", "UNSTARTED", "FIRST", "RESTART");
         assert!(!s.contains("set -a"), "{s}");
-        for start in ["FIRST", "RESTART"] {
-            let line = format!("( eval \"$(ENV_CMD)\"; exec {start} )");
-            assert_eq!(s.matches(&line).count(), 1, "{s}");
-            assert_eq!(s.matches(start).count(), 1, "{s}");
-        }
+        let first = "( eval \"$(ENV_CMD)\"; start_first )";
+        assert_eq!(s.matches(first).count(), 2, "{s}");
+        let restart = "( eval \"$(ENV_CMD)\"; exec RESTART )";
+        assert_eq!(s.matches(restart).count(), 1, "{s}");
+        assert!(s.contains("start_first() { exec FIRST; }"), "{s}");
+        // A long prompt fits into tmux's command only once.
+        assert_eq!(s.matches("FIRST").count(), 1, "{s}");
+        assert!(s.contains("if UNSTARTED; then again=first"), "{s}");
     }
 
     #[test]
@@ -2241,7 +2312,15 @@ mod tests {
 
     #[test]
     fn wrapper_script_is_valid_bash() {
-        let s = wrapper_script("E", "true", "M", "export CARGO_X=1", "FIRST", "RESTART");
+        let s = wrapper_script(
+            "E",
+            "true",
+            "M",
+            "export CARGO_X=1",
+            "UNSTARTED",
+            "FIRST",
+            "RESTART",
+        );
         let path =
             std::env::temp_dir().join(format!("orchestra-wrapper-test-{}.sh", std::process::id()));
         std::fs::write(&path, &s).unwrap();
@@ -2380,6 +2459,33 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("session=a  reason=idle"));
         assert!(lines[1].contains("session=b  reason=/suspend"));
+    }
+
+    #[test]
+    fn append_resume_log_keeps_the_end_of_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let screen: String = (1..=50).map(|i| format!("line {i}\n\n")).collect();
+        append_resume_log(dir.path(), "a", "1/3", Some(&screen));
+        append_resume_log(dir.path(), "b", "2/3", None);
+        let text = std::fs::read_to_string(dir.path().join("resume.log")).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1 + 40 + 2);
+        assert!(lines[0].ends_with("session=a  try=1/3  agent exited"));
+        assert_eq!(lines[1], "    line 11");
+        assert_eq!(lines[40], "    line 50");
+        assert!(lines[41].ends_with("session=b  try=2/3  agent exited"));
+        assert!(lines[42].contains("no screen"));
+    }
+
+    #[test]
+    fn trim_log_keeps_whole_lines_of_the_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.log");
+        std::fs::write(&path, "aaaa\nbbbb\ncccc\ndddd\n").unwrap();
+        trim_log(&path, 20);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().len(), 20);
+        trim_log(&path, 19);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "dddd\n");
     }
 
     #[test]
