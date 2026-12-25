@@ -80,6 +80,8 @@ pub struct SessionScan {
     pub background: Option<String>,
     pub menu: Option<Vec<String>>,
     pub summary: Option<String>,
+    /// The API error its last turn ended on, while its agent runs and is idle.
+    pub error: Option<String>,
     pub looping: bool,
     pub attached: bool,
     pub codex_id: Option<String>,
@@ -186,13 +188,14 @@ pub fn start() -> Poller {
     std::thread::spawn(move || {
         let db = Db::open_default();
         let mut summaries = HashMap::new();
+        let mut errors = HashMap::new();
         while let Ok(req) = req_rx.recv() {
             let reply = match req {
                 Request::Refresh(names) => {
                     Reply::Refresh(Box::new(refresh(&db, &names, build.as_ref())))
                 }
                 Request::Activity(r) => {
-                    Reply::Activity(Box::new(activity(&db, *r, &mut summaries)))
+                    Reply::Activity(Box::new(activity(&db, *r, &mut summaries, &mut errors)))
                 }
             };
             if tx.send(reply).is_err() {
@@ -253,6 +256,7 @@ pub fn activity(
     db: &Db,
     req: ActivityRequest,
     summaries: &mut HashMap<PathBuf, (SystemTime, Option<String>)>,
+    errors: &mut HashMap<PathBuf, (SystemTime, Option<String>)>,
 ) -> ActivityScan {
     let mut summary_of =
         |backend: Backend, p: &std::path::Path| -> Option<(SystemTime, Option<String>)> {
@@ -375,6 +379,19 @@ pub fn activity(
             Some((m, sum)) => (Some(m), sum),
             None => (None, None),
         };
+        // Only while idle: an agent that is retrying also has the error as
+        // its last line. An unchanged transcript is read once.
+        let error = match (&path, mtime) {
+            (Some(p), Some(m)) if is_live && state == PaneState::Idle => match errors.get(p) {
+                Some((t, e)) if *t == m => e.clone(),
+                _ => {
+                    let e = crate::history::turn_error(s.backend, p);
+                    errors.insert(p.clone(), (m, e.clone()));
+                    e
+                }
+            },
+            _ => None,
+        };
         out.push(SessionScan {
             looping: live.contains_key(&crate::commands::loop_tmux_name(&s.name)),
             attached: live.get(&s.name).copied().unwrap_or(false),
@@ -387,6 +404,7 @@ pub fn activity(
             queued,
             menu,
             summary,
+            error,
             codex_id,
             claude_id,
             pane_reply,

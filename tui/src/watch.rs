@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::app::{pane_state, PaneState};
 use crate::commands::{self, SendError};
-use crate::db::Db;
+use crate::db::{Db, Member, TaskRecord};
 use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
 use crate::history;
@@ -312,7 +312,7 @@ pub fn tick(db: &Db, now: u64) {
         }
     }
     owed_replies(db, &phases, now);
-    stuck_prompts(db, &phases, now);
+    stopped_sessions(db, &phases, now);
     for (s, pending) in sends {
         set_delivering(&s.name, true);
         std::thread::spawn(move || {
@@ -426,12 +426,13 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
     }
 }
 
-/// Seconds a session is stopped at a prompt before the project's
-/// orchestrator is told.
-const ASK_NOTICE_SECS: u64 = 120;
+/// Seconds a session is stopped at a prompt, or failing, before the
+/// project's orchestrator is told.
+const STOPPED_NOTICE_SECS: u64 = 120;
 
-/// A prompt a task's session is stopped at, kept in the task's directory
-/// (`asking-<session>`) so a restarted watcher does not tell of it twice.
+/// A prompt a task's session is stopped at, or the API error its last turn
+/// ended on, kept in the task's directory (`asking-<session>` or
+/// `failing-<session>`) so a restarted watcher does not tell of it twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Asking {
     since: u64,
@@ -451,7 +452,7 @@ fn asking_next(old: Option<Asking>, prompt: &str, text: &str, now: u64) -> (Aski
         prompt: prompt.to_string(),
         text: text.to_string(),
     });
-    let tell = !a.told && now.saturating_sub(a.since) >= ASK_NOTICE_SECS;
+    let tell = !a.told && now.saturating_sub(a.since) >= STOPPED_NOTICE_SECS;
     a.told |= tell;
     (a, tell)
 }
@@ -489,9 +490,90 @@ fn write_asking(path: &Path, a: &Asking) -> std::io::Result<()> {
     )
 }
 
-/// A task's session stopped at a prompt for `ASK_NOTICE_SECS`: tell the
-/// project's orchestrator, once per prompt. Only Rohan can answer it.
-fn stuck_prompts(db: &Db, phases: &crate::phases::Phases, now: u64) {
+/// The middle part of the notice about a session stopped at `prompt`.
+fn asking_what(prompt: &str) -> String {
+    format!(
+        "stopped at a prompt for 2 minutes: \"{prompt}\". Rohan must answer it: open the \
+         task on the board."
+    )
+}
+
+/// The middle part of the notice about a session failing with `error`.
+fn failing_what(error: &str) -> String {
+    format!(
+        "failing for 2 minutes; its last turn ended in an API error: \"{error}\". It does \
+         nothing until someone acts: fix the cause or change its model, then send it a message."
+    )
+}
+
+/// The notice about session `session`; `what` says what is wrong with it.
+fn notice_text(
+    title: &str,
+    short: &str,
+    phase: &str,
+    role: &str,
+    session: &str,
+    what: &str,
+) -> String {
+    format!("[orchestra] {title} ({short}, {phase}): the {role} session {session} has been {what}")
+}
+
+/// Tell the project's orchestrator that `s` has been stopped for
+/// `STOPPED_NOTICE_SECS`, once per `text`. `path` holds the record, `name`
+/// is the prompt or error in short, and `what` the notice's middle part.
+#[allow(clippy::too_many_arguments)]
+fn tell_once(
+    db: &Db,
+    phases: &crate::phases::Phases,
+    t: &TaskRecord,
+    m: &Member,
+    s: &Session,
+    path: &Path,
+    name: &str,
+    text: &str,
+    now: u64,
+    what: &str,
+) {
+    let (mut record, tell) = asking_next(read_asking(path), name, text, now);
+    let lead_s = if tell {
+        lead::session(db, &t.project)
+    } else {
+        None
+    };
+    // No orchestrator yet: told once there is one.
+    if tell && lead_s.is_none() {
+        record.told = false;
+    }
+    // Written before sending, so a slow send is never repeated.
+    if let Err(e) = write_asking(path, &record) {
+        log(&format!("cannot write {}: {e}", path.display()));
+        return;
+    }
+    let Some(lead_s) = lead_s else { return };
+    let short = task::short_id(&t.id);
+    let notice = notice_text(
+        &lead::task_title(db, t),
+        &short,
+        phases.label(&t.phase),
+        m.role.as_str(),
+        &s.name,
+        what,
+    );
+    log(&format!(
+        "{short} {} is stopped ({name}); told {}",
+        s.name, lead_s.name
+    ));
+    std::thread::spawn(move || match outbox::notify_stored(&lead_s, &notice) {
+        Told::Sent => {}
+        Told::Held => log(&format!("notice held for {}", lead_s.name)),
+        Told::Failed(e) => log(&format!("notice to {}: {e}", lead_s.name)),
+    });
+}
+
+/// Tell the project's orchestrator of each task session that has been
+/// stopped at a prompt, which only Rohan can answer, or failing with an API
+/// error for `STOPPED_NOTICE_SECS`.
+fn stopped_sessions(db: &Db, phases: &crate::phases::Phases, now: u64) {
     for t in db.load_tasks().values() {
         if phases.is_last(&t.phase) {
             continue;
@@ -500,47 +582,26 @@ fn stuck_prompts(db: &Db, phases: &crate::phases::Phases, now: u64) {
             let Some(s) = spawn::find_session(&m.session_id) else {
                 continue;
             };
-            let path = paths::task_dir(&t.id).join(format!("asking-{}", s.name));
-            if agent(Some(&s)) != Agent::Asking {
-                let _ = std::fs::remove_file(&path);
-                continue;
-            }
-            let (prompt, menu) = crate::app::pane_prompt_and_text(&s.name);
-            let (mut record, tell) = asking_next(read_asking(&path), &prompt, &menu, now);
-            let lead_s = if tell {
-                lead::session(db, &t.project)
+            let dir = paths::task_dir(&t.id);
+            let asking = dir.join(format!("asking-{}", s.name));
+            let failing = dir.join(format!("failing-{}", s.name));
+            let state = agent(Some(&s));
+            if state == Agent::Asking {
+                let (prompt, menu) = crate::app::pane_prompt_and_text(&s.name);
+                let what = asking_what(&prompt);
+                tell_once(db, phases, t, &m, &s, &asking, &prompt, &menu, now, &what);
             } else {
-                None
-            };
-            // No orchestrator yet: told once there is one.
-            if tell && lead_s.is_none() {
-                record.told = false;
+                let _ = std::fs::remove_file(&asking);
             }
-            // Written before sending, so a slow send is never repeated.
-            if let Err(e) = write_asking(&path, &record) {
-                log(&format!("cannot write {}: {e}", path.display()));
-                continue;
+            let error = (state == Agent::Idle)
+                .then(|| switch::turn_error(&s))
+                .flatten();
+            if let Some(error) = error {
+                let what = failing_what(&error);
+                tell_once(db, phases, t, &m, &s, &failing, &error, &error, now, &what);
+            } else {
+                let _ = std::fs::remove_file(&failing);
             }
-            let Some(lead_s) = lead_s else { continue };
-            let short = task::short_id(&t.id);
-            let text = format!(
-                "[orchestra] {} ({short}, {}): the {} session {} has been stopped at a \
-                 prompt for 2 minutes: \"{prompt}\". Rohan must answer it: open the task \
-                 on the board.",
-                lead::task_title(db, t),
-                phases.label(&t.phase),
-                m.role.as_str(),
-                s.name,
-            );
-            log(&format!(
-                "{short} {} stopped at a prompt; told {}",
-                s.name, lead_s.name
-            ));
-            std::thread::spawn(move || match outbox::notify_stored(&lead_s, &text) {
-                Told::Sent => {}
-                Told::Held => log(&format!("prompt notice held for {}", lead_s.name)),
-                Told::Failed(e) => log(&format!("prompt notice to {}: {e}", lead_s.name)),
-            });
         }
     }
 }
@@ -666,6 +727,24 @@ mod tests {
         assert_eq!(owed(t, t + 61, Agent::Stopped), Owed::Forward);
         assert_eq!(owed(t, t + 61, Agent::Missing), Owed::Drop);
         assert_eq!(owed(t, t + OWED_MAX_SECS + 1, Agent::Working), Owed::Drop);
+    }
+
+    #[test]
+    fn failing_notice_names_the_session_and_the_error() {
+        assert_eq!(
+            notice_text(
+                "Fix login",
+                "01a2",
+                "Testing",
+                "tester",
+                "t-1",
+                &failing_what("400: too long")
+            ),
+            "[orchestra] Fix login (01a2, Testing): the tester session t-1 has been failing \
+             for 2 minutes; its last turn ended in an API error: \"400: too long\". It does \
+             nothing until someone acts: fix the cause or change its model, then send it a \
+             message."
+        );
     }
 
     #[test]

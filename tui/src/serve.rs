@@ -252,6 +252,7 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     match pane_state(&s.name) {
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
+        PaneState::Idle if switch::turn_error(s).is_some() => "failing",
         PaneState::Idle => "ready",
     }
 }
@@ -265,11 +266,20 @@ fn ask_text(role: Role, s: &Session) -> String {
     )
 }
 
+/// The line on a card for `s`, whose last turn ended in an API error.
+fn fail_text(role: Role, s: &Session) -> Option<String> {
+    let error = switch::turn_error(s)?;
+    Some(format!("{} failing: {error}", role.as_str()))
+}
+
 /// A task card's status from its orchestrator's (`own`) and every session
-/// of the task: waiting if any asks, working if any works, else its own.
+/// of the task: waiting if any asks, failing if any failed, working if any
+/// works, else its own.
 fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
     if own == "waiting" || all.contains(&"waiting") {
         "waiting"
+    } else if own == "failing" || all.contains(&"failing") {
+        "failing"
     } else if own == "working" || all.contains(&"working") {
         "working"
     } else {
@@ -352,6 +362,8 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
     let mut by_task: std::collections::HashMap<&str, Vec<&'static str>> = Default::default();
     // The prompts a task's sessions are stopped at.
     let mut asks: std::collections::HashMap<&str, Vec<String>> = Default::default();
+    // The API errors their last turns ended on.
+    let mut errors: std::collections::HashMap<&str, Vec<String>> = Default::default();
     for s in &sessions {
         if let Some(m) = members.get(&s.id) {
             let status = live_status(s, &live);
@@ -360,6 +372,12 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 asks.entry(m.task_id.as_str())
                     .or_default()
                     .push(ask_text(m.role, s));
+            }
+            if status == "failing" {
+                errors
+                    .entry(m.task_id.as_str())
+                    .or_default()
+                    .extend(fail_text(m.role, s));
             }
         }
     }
@@ -389,6 +407,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             "age": ago(s.last_activity.max(s.created_at)),
             "stuck": stuck.get(&t.id).and_then(|v| crate::docwatch::stuck_text(v)),
             "asks": asks.get(t.id.as_str()).cloned().unwrap_or_default(),
+            "errors": errors.get(t.id.as_str()).cloned().unwrap_or_default(),
         }));
     }
     let approvals = db.last_approvals();
@@ -423,13 +442,21 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 .filter(|t| t.project == l.project && !phases.is_last(&t.phase));
             let (mut need, mut running) = (0, 0);
             for t in open {
-                need +=
-                    usize::from(needs_rohan.contains(&&t.id) || asks.contains_key(t.id.as_str()));
+                need += usize::from(
+                    needs_rohan.contains(&&t.id)
+                        || asks.contains_key(t.id.as_str())
+                        || errors.contains_key(t.id.as_str()),
+                );
                 running += usize::from(working.contains(t.id.as_str()));
             }
             let status = live_status(s, &live);
             let asks: Vec<String> = (status == "waiting")
                 .then(|| ask_text(Role::Orchestrator, s))
+                .into_iter()
+                .collect();
+            let errors: Vec<String> = (status == "failing")
+                .then(|| fail_text(Role::Orchestrator, s))
+                .flatten()
                 .into_iter()
                 .collect();
             Some(json!({
@@ -438,6 +465,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
                 "title": s.display_title(),
                 "status": status,
                 "asks": asks,
+                "errors": errors,
                 "note": crate::render::lead_card_note(need, running, true),
             }))
         })
@@ -708,6 +736,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "phase": t.map(|r| r.phase.clone()).unwrap_or_else(|| db.phases().for_kind(IngestKind::Feature).key.clone()),
         "model": s.tag(),
         "status": status,
+        "error": (status == "failing").then(|| switch::turn_error(s)).flatten(),
         "lead": db.lead_of_session(&s.id),
         "task_id": t.map(|r| r.id.as_str()),
         "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),
@@ -1174,6 +1203,8 @@ mod tests {
             "working"
         );
         assert_eq!(card_status("ready", &["working", "waiting"]), "waiting");
+        assert_eq!(card_status("working", &["failing"]), "failing");
+        assert_eq!(card_status("ready", &["failing", "waiting"]), "waiting");
         assert_eq!(card_status("stopped", &["stopped"]), "stopped");
         assert_eq!(card_status("starting", &["ready"]), "starting");
     }

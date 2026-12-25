@@ -203,6 +203,8 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
             Status::Working
         } else if waiting(s) {
             Status::Waiting
+        } else if app.status_of(s) == Status::Failing {
+            Status::Failing
         } else {
             Status::Ready
         };
@@ -230,7 +232,10 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
                 Some(t) => format!("switching to {t}…"),
                 None if status == Status::Stopped => "enter resumes the conversation".to_string(),
                 None => act
-                    .and_then(|a| a.summary.clone())
+                    .and_then(|a| match status {
+                        Status::Failing => a.error.clone(),
+                        _ => a.summary.clone(),
+                    })
                     .unwrap_or_else(|| s.prompt.clone()),
             },
             meta: {
@@ -524,6 +529,15 @@ fn ask_of(app: &App, s: &Session, role: Role) -> Option<String> {
     Some(format!("{} asks: {prompt}", role.as_str()))
 }
 
+/// The line on a card for `s` when its last turn ended in an API error.
+fn fail_of(app: &App, s: &Session, role: Role) -> Option<String> {
+    if app.status_of(s) != agent_view::Status::Failing {
+        return None;
+    }
+    let error = app.activity.get(&s.name)?.error.as_deref()?;
+    Some(format!("{} failing: {error}", role.as_str()))
+}
+
 pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     use agent_view::Status;
 
@@ -627,10 +641,21 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                                 .collect()
                         })
                         .unwrap_or_default(),
+                    errors: t
+                        .map(|r| {
+                            app.task_sessions(&r.id)
+                                .into_iter()
+                                .filter_map(|j| {
+                                    let s = &app.sessions[j];
+                                    fail_of(app, s, app.role_of(s)?)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
                     note: None,
                 };
                 // The card's glyph is the whole task's: busy while any
-                // worker is, asking while any session asks.
+                // worker is, failing or asking while any session is.
                 card.status = kanban_view::task_status(card.status, &card.workers);
                 // A document waiting for Rohan asks for him even while idle.
                 if t.is_some_and(|r| app.needs_rohan.contains(&r.id))
@@ -678,10 +703,12 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     .iter()
                     .filter(|t| {
                         app.needs_rohan.contains(&t.id)
-                            || app
-                                .task_sessions(&t.id)
-                                .iter()
-                                .any(|&j| status_for(&app.sessions[j]) == Status::Waiting)
+                            || app.task_sessions(&t.id).iter().any(|&j| {
+                                matches!(
+                                    status_for(&app.sessions[j]),
+                                    Status::Waiting | Status::Failing
+                                )
+                            })
                     })
                     .count();
                 let Some(i) = slot else {
@@ -699,6 +726,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                         own_model: false,
                         stuck: None,
                         asks: Vec::new(),
+                        errors: Vec::new(),
                         note: Some(note),
                     };
                 };
@@ -721,6 +749,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
                     own_model: false,
                     stuck: None,
                     asks: ask_of(app, s, Role::Orchestrator).into_iter().collect(),
+                    errors: fail_of(app, s, Role::Orchestrator).into_iter().collect(),
                     note: Some(lead_card_note(need, running, true)),
                 }
             })
@@ -830,6 +859,11 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             } else {
                 "Needs input: click here to answer with ↑↓ Enter or a number · Enter opens the session".into()
             })
+        } else if status == Status::Failing {
+            app.activity
+                .get(&s.name)
+                .and_then(|a| a.error.as_deref())
+                .map(|e| format!("Failing: {e} · a reply starts a new turn"))
         } else {
             None
         };

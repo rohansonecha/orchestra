@@ -201,6 +201,8 @@ pub(crate) struct Activity {
     /// Rohan has its tmux session open.
     pub(crate) attached: bool,
     pub(crate) summary: Option<String>,
+    /// The API error its last turn ended on, while its agent is idle.
+    pub(crate) error: Option<String>,
     pub(crate) last_active: Option<u64>,
     /// Claude Code: background work left running after its turn, from its
     /// status bar, e.g. "2 shells, 1 monitor".
@@ -1571,6 +1573,13 @@ impl App {
             && !matches!(s.state, SessionState::Completed | SessionState::Failed)
         {
             Status::Waiting
+        } else if act.is_some_and(|a| a.error.is_some())
+            && !matches!(
+                s.state,
+                SessionState::Completed | SessionState::Failed | SessionState::Initializing
+            )
+        {
+            Status::Failing
         } else {
             match s.state {
                 SessionState::Initializing => Status::Starting,
@@ -2980,7 +2989,10 @@ impl App {
     /// so a repeated "yes" is drawn even when the last user line is "yes".
     pub(crate) fn rhs_chat_lines(&mut self, idx: usize) -> Vec<PreviewLine> {
         let mut lines = self.preview_lines_for(idx);
-        if self.status_of(&self.sessions[idx]) == agent_view::Status::Ready {
+        if matches!(
+            self.status_of(&self.sessions[idx]),
+            agent_view::Status::Ready | agent_view::Status::Failing
+        ) {
             if let Some(pr) = self
                 .pane_reply
                 .as_ref()
@@ -3248,7 +3260,12 @@ impl App {
                     .iter()
                     .any(|l| l.kind == kanban_view::PreviewKind::Queued)
             });
-        if status == agent_view::Status::Ready && shown_queue && interrupted.is_none() {
+        if matches!(
+            status,
+            agent_view::Status::Ready | agent_view::Status::Failing
+        ) && shown_queue
+            && interrupted.is_none()
+        {
             return EscAction::SendQueue;
         }
         let (_, delivered) = self.rhs_pending_texts(idx);
@@ -3666,7 +3683,8 @@ impl App {
             }
             None => {
                 let mut summaries = std::mem::take(&mut self.summaries);
-                let scan = crate::poller::activity(&self.db, req, &mut summaries);
+                let scan =
+                    crate::poller::activity(&self.db, req, &mut summaries, &mut HashMap::new());
                 self.summaries = summaries;
                 self.apply_activity(scan);
             }
@@ -3825,6 +3843,7 @@ impl App {
                     looping: s.looping,
                     attached: s.attached,
                     summary: s.summary,
+                    error: s.error,
                     last_active,
                     background: s.background,
                 },
@@ -4624,26 +4643,7 @@ impl App {
             return;
         };
         let now = session::unix_now();
-        let idle: Vec<usize> = (0..self.sessions.len())
-            .filter(|&i| {
-                let s = &self.sessions[i];
-                let recent_write = self
-                    .activity
-                    .get(&s.name)
-                    .and_then(|a| a.last_active)
-                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
-                matches!(
-                    s.state,
-                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
-                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
-                    && !recent_write
-                    && self
-                        .last_used
-                        .get(&s.name)
-                        .is_some_and(|t| t.elapsed() >= after)
-            })
-            .collect();
-        for i in idle {
+        for i in self.idle_sessions(after, now) {
             let used = self.idle_secs(i);
             // Read fresh: another window, the phone or the watcher may have
             // resumed it since the last scan.
@@ -4660,6 +4660,31 @@ impl App {
                 );
             }
         }
+    }
+
+    /// The sessions `suspend_idle` may stop: unused for `after`.
+    fn idle_sessions(&self, after: std::time::Duration, now: u64) -> Vec<usize> {
+        (0..self.sessions.len())
+            .filter(|&i| {
+                let s = &self.sessions[i];
+                let recent_write = self
+                    .activity
+                    .get(&s.name)
+                    .and_then(|a| a.last_active)
+                    .is_some_and(|t| now.saturating_sub(t) < after.as_secs());
+                matches!(
+                    s.state,
+                    SessionState::Working | SessionState::Idle | SessionState::NeedsInput
+                ) && crate::cleanup::session_may_stop(self.stop_facts(s))
+                    // A failing session stays up, so that the board keeps showing it.
+                    && self.status_of(s) != agent_view::Status::Failing
+                    && !recent_write
+                    && self
+                        .last_used
+                        .get(&s.name)
+                        .is_some_and(|t| t.elapsed() >= after)
+            })
+            .collect()
     }
 
     /// What `cleanup::session_may_stop` needs to know about a session.
@@ -6086,6 +6111,13 @@ fn claude_spinner_line(line: &str) -> bool {
         && (after.strip_prefix(" (").is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit())) || after.trim().is_empty())
 }
 
+/// pi's line while it waits to repeat a failed request, e.g.
+/// "⠹ Retrying (1/3) in 4s... (esc to cancel)".
+fn pi_retry_line(l: &str) -> bool {
+    l.split_once("Retrying (")
+        .is_some_and(|(_, after)| after.contains(") in "))
+}
+
 /// Claude Code's line while a turn waits on background subagents,
 /// e.g. "✻ Waiting for 3 background agents to finish". It has no "…",
 /// so `claude_spinner_line` does not match it. Claude draws it at
@@ -6326,7 +6358,7 @@ pub(crate) fn classify_pane(text: &str) -> PaneState {
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(12)
-        .any(|l| claude_spinner_line(l));
+        .any(|l| claude_spinner_line(l) || pi_retry_line(l));
     // Waiting on background subagents is still a running turn.
     // Claude leaves old waiting lines in the transcript, and prints agent
     // reports below a live one. So the waiting line counts only right above
@@ -6854,6 +6886,54 @@ mod tests {
         );
     }
 
+    fn failing() -> Activity {
+        Activity {
+            error: Some("400: too long".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_failing_task_counts_as_need_you() {
+        let (mut app, _) = board_app();
+        app.activity.insert("a".into(), failing());
+        let text = draw_rows(&mut app, 600, 40).join("\n");
+        assert!(text.contains("1 need you"), "{text}");
+        assert!(
+            text.contains("orchestrator failing: 400: too long"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_failing_session_is_not_ready() {
+        use agent_view::Status;
+        let (mut app, _) = board_app();
+        app.activity.insert("a".into(), failing());
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Failing);
+        app.activity.get_mut("a").unwrap().working = true;
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Working);
+        app.activity.get_mut("a").unwrap().working = false;
+        app.sessions[0].state = SessionState::Completed;
+        assert_eq!(app.status_of(&app.sessions[0]), Status::Stopped);
+    }
+
+    #[test]
+    fn a_failing_session_is_not_suspended() {
+        let (mut app, _) = board_app();
+        for name in ["a", "b"] {
+            app.last_used.insert(name.into(), Instant::now());
+        }
+        app.activity.insert("a".into(), failing());
+        app.activity.insert("b".into(), Activity::default());
+        let idle = app.idle_sessions(std::time::Duration::ZERO, session::unix_now());
+        let names: Vec<&str> = idle
+            .iter()
+            .map(|&i| app.sessions[i].name.as_str())
+            .collect();
+        assert_eq!(names, ["b"]);
+    }
+
     #[test]
     fn a_project_orchestrator_at_a_prompt_is_shown() {
         let (mut app, _) = board_app();
@@ -7017,6 +7097,7 @@ mod tests {
                 background: None,
                 menu: None,
                 summary: Some("did a thing".into()),
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -7057,6 +7138,7 @@ mod tests {
                 background: None,
                 menu: None,
                 summary: None,
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -7131,6 +7213,7 @@ mod tests {
                 background: None,
                 menu: None,
                 summary: None,
+                error: None,
                 looping: false,
                 attached: false,
                 codex_id: None,
@@ -10207,6 +10290,12 @@ mod pane_state_tests {
                 "{line}"
             );
         }
+        assert_eq!(classify_pane(pane), PaneState::Working);
+    }
+
+    #[test]
+    fn a_pi_retry_is_working() {
+        let pane = " ⠹ Retrying (1/3) in 4s... (esc to cancel)\n────────\n\n────────\n";
         assert_eq!(classify_pane(pane), PaneState::Working);
     }
 

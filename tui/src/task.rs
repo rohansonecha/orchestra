@@ -888,6 +888,7 @@ fn session_state(s: &Session) -> &'static str {
     match pane_state(&s.name) {
         PaneState::Working => "working",
         PaneState::Waiting => "waiting",
+        PaneState::Idle if crate::switch::turn_error(s).is_some() => "failing",
         PaneState::Idle => "ready",
     }
 }
@@ -1025,6 +1026,11 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
                         "",
                         crate::app::pane_prompt(&s.name)
                     ));
+                }
+                if state == "failing" {
+                    if let Some(error) = crate::switch::turn_error(&s) {
+                        out.push_str(&format!("{:17}⚠ its last turn failed: {error}\n", ""));
+                    }
                 }
                 if s.backend == session::Backend::Claude {
                     if let Some(u) = crate::switch::native_transcript(&s)

@@ -198,6 +198,13 @@ pub fn native_transcript(sess: &Session) -> Option<PathBuf> {
     }
 }
 
+/// The API error the session's last turn ended on. Only for a session whose
+/// agent runs and whose pane is idle: an agent that is retrying also has the
+/// error as its last line.
+pub fn turn_error(sess: &Session) -> Option<String> {
+    history::turn_error(sess.backend, &native_transcript(sess)?)
+}
+
 fn codex_rollouts(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let p = e.path();

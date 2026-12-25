@@ -187,6 +187,19 @@ kill "$WATCH"; wait "$WATCH" 2>/dev/null || true; WATCH=""
 check "told once" "$(count "$TOLD" "$HOME/fake-entered")" 1
 check "the notice names the session" "$(has "$ASKER" "$(grep -F "$TOLD" "$HOME/fake-entered" || true)")" yes
 check "recorded as told" "$(head -1 "$ASKING" | cut -d' ' -f2)" 1
+
+echo "--- a turn that ended in an API error ---"
+FAILING="orchestrator lead-web is failing: API Error: 400 too long"
+web_status() { "$BIN" project status --project web; }
+lead_fails() { web_status | grep -qF "$FAILING"; }
+lead_is_fine() { ! lead_fails; }
+echo '{"type":"assistant","uuid":"e1","isSidechain":false,"isApiErrorMessage":true,"message":{"role":"assistant","model":"<synthetic>","content":[{"type":"text","text":"API Error: 400 too long"}]}}' >> "$TRANSCRIPT"
+until_true 20 lead_fails || true
+check "project status: names the error" "$(has "$FAILING" "$(web_status)")" yes
+echo '{"type":"user","uuid":"u9","isSidechain":false,"message":{"role":"user","content":"again"}}' >> "$TRANSCRIPT"
+until_true 20 lead_is_fine || true
+check "project status: a newer prompt ends it" "$(lead_is_fine && echo yes || web_status)" yes
+
 echo "--- a refused prompt stays in the board's input ---"
 "$BIN" project create bare > /dev/null
 "$BIN" project repo "$REPO" --project default > /dev/null

@@ -44,16 +44,21 @@ pub struct TaskCard {
     pub stuck: Option<String>,
     /// Sessions stopped at a prompt, e.g. "implementer asks: Trust this folder? /root".
     pub asks: Vec<String>,
+    /// Sessions whose last turn failed, e.g. "implementer failing: 400: …".
+    pub errors: Vec<String>,
     /// Drawn in grey in place of the project/model/age/workers line.
     pub note: Option<String>,
 }
 
 /// A task's status from its orchestrator's and its workers': needs input
-/// if any session asks, working if any works, else the orchestrator's.
+/// if any session asks, failing if any failed, working if any works, else
+/// the orchestrator's.
 pub fn task_status(own: Status, workers: &[(String, Status)]) -> Status {
     let any = |st: Status| own == st || workers.iter().any(|(_, w)| *w == st);
     if any(Status::Waiting) {
         Status::Waiting
+    } else if any(Status::Failing) {
+        Status::Failing
     } else if any(Status::Working) {
         Status::Working
     } else {
@@ -667,12 +672,17 @@ fn note_lines(note: &str, w: usize) -> Vec<String> {
     lines
 }
 
-/// A session's prompt on a card, wrapped to the column (`w` wide) in at
-/// most 4 lines. A very narrow card leaves out who asks, or that would use
-/// up the lines; the worker dots and the panel show it.
+/// A session's prompt or error on a card, wrapped to the column (`w` wide)
+/// in at most 4 lines. A very narrow card leaves out whose it is, or that
+/// would use up the lines; the worker dots and the panel show it.
 fn ask_lines(ask: &str, w: usize) -> Vec<String> {
     let aw = w.saturating_sub(3).max(1);
-    let ask = match ask.split_once(" asks: ") {
+    // The first one: the text itself may hold the other.
+    let split = [" asks: ", " failing: "]
+        .iter()
+        .filter_map(|by| ask.split_once(by))
+        .min_by_key(|(who, _)| who.len());
+    let ask = match split {
         Some((_, prompt)) if aw < 24 => prompt,
         _ => ask,
     };
@@ -851,7 +861,7 @@ fn render_column(
                 }
             }
             // title lines + optional parent line + meta line (or note
-            // lines) + the prompts' lines + 1 blank separator
+            // lines) + the prompts' and errors' lines + 1 blank separator
             let meta_h = card
                 .note
                 .as_ref()
@@ -864,6 +874,7 @@ fn render_column(
                 + card
                     .asks
                     .iter()
+                    .chain(&card.errors)
                     .map(|a| ask_lines(a, w).len())
                     .sum::<usize>() as u16;
             (tlines, h)
@@ -1033,13 +1044,18 @@ fn render_column(
             y += 1;
         }
 
-        for al in card.asks.iter().flat_map(|a| ask_lines(a, w)) {
+        let asks = card.asks.iter().map(|a| (a, title_color()));
+        let errors = card.errors.iter().map(|e| (e, Color::Red));
+        for (al, color) in asks
+            .chain(errors)
+            .flat_map(|(a, color)| ask_lines(a, w).into_iter().map(move |l| (l, color)))
+        {
             if y >= bottom {
                 break;
             }
             let line = Line::from(Span::styled(
                 fit(&format!("   {al}"), w),
-                Style::default().fg(title_color()).bg(bg),
+                Style::default().fg(color).bg(bg),
             ))
             .style(Style::default().bg(bg));
             Paragraph::new(line).render(Rect::new(area.x, y, area.width, 1), buf);
@@ -1328,7 +1344,10 @@ fn render_rhs(
                     Style::default().fg(color),
                 ),
             ]));
-        } else if let (Some(bg), false) = (&prev.background, prev.status == Status::Waiting) {
+        } else if let (Some(bg), false) = (
+            &prev.background,
+            matches!(prev.status, Status::Waiting | Status::Failing),
+        ) {
             rendered.push(Line::from(vec![
                 Span::styled(" ◌ ", Style::default().fg(accent())),
                 Span::styled(
@@ -1426,7 +1445,12 @@ fn render_rhs(
                     }
                 }
             }
-        } else if prev.status == Status::Stopped {
+        } else if matches!(prev.status, Status::Stopped | Status::Failing) {
+            let (glyph, color) = if prev.status == Status::Failing {
+                (" ✗ ", Color::Red)
+            } else {
+                (" ∙ ", grey())
+            };
             if let Some(label) = prev.status_label.as_deref() {
                 for (i, l) in wrap_text(label, inner_w.saturating_sub(3))
                     .into_iter()
@@ -1434,10 +1458,10 @@ fn render_rhs(
                 {
                     rendered.push(Line::from(vec![
                         Span::styled(
-                            if i == 0 { " ∙ " } else { "   " },
-                            Style::default().fg(grey()),
+                            if i == 0 { glyph } else { "   " },
+                            Style::default().fg(color),
                         ),
-                        Span::styled(l, Style::default().fg(grey())),
+                        Span::styled(l, Style::default().fg(color)),
                     ]));
                 }
             }
@@ -2861,6 +2885,7 @@ mod tests {
                             own_model: false,
                             stuck: None,
                             asks: Vec::new(),
+                            errors: Vec::new(),
                             note: None,
                         }]
                     } else {
@@ -3377,6 +3402,28 @@ mod tests {
     }
 
     #[test]
+    fn card_shows_the_error_a_session_failed_on() {
+        let mut vm = sample_vm();
+        vm.rhs_hidden = true;
+        vm.columns
+            .iter_mut()
+            .find(|c| c.key == "plan")
+            .unwrap()
+            .cards[0]
+            .errors = vec!["implementer failing: 400: too long".into()];
+        let area = Rect::new(0, 0, 900, 30);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &vm);
+        let text = screen(&buf, area);
+        assert!(
+            text.contains("⚠ implementer failing: 400: too long"),
+            "{text}"
+        );
+        let narrow = ask_lines("implementer failing: 400: it asks: no", 26).join(" ");
+        assert_eq!(narrow, "⚠ 400: it asks: no");
+    }
+
+    #[test]
     fn a_narrow_card_wraps_the_prompt() {
         let ask = "orchestrator asks: Trust this folder? /root";
         let whole = format!("⚠ {ask}");
@@ -3676,6 +3723,14 @@ mod tests {
         );
         assert_eq!(
             task_status(Status::Working, &w(Status::Waiting)),
+            Status::Waiting
+        );
+        assert_eq!(
+            task_status(Status::Working, &w(Status::Failing)),
+            Status::Failing
+        );
+        assert_eq!(
+            task_status(Status::Failing, &w(Status::Waiting)),
             Status::Waiting
         );
         assert_eq!(

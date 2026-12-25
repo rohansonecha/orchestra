@@ -68,6 +68,8 @@ pub enum Status {
     Working,
     /// Stopped on a question or permission prompt until the user answers.
     Waiting,
+    /// Its last turn ended in an API error; nothing runs until someone acts.
+    Failing,
     Ready,
     Starting,
     /// A Claude Code / Codex session not (yet) in orchestra.
@@ -81,6 +83,7 @@ impl Status {
         match self {
             Status::Working => ("●", yellow()),
             Status::Waiting => ("◆", title_color()),
+            Status::Failing => ("✗", Color::Red),
             Status::Ready => ("✻", green()),
             Status::Starting => ("◌", accent()),
             Status::Elsewhere => ("∙", dim()),
@@ -91,6 +94,7 @@ impl Status {
         match self {
             Status::Working => ("Working", yellow()),
             Status::Waiting => ("Needs input", title_color()),
+            Status::Failing => ("Failing", Color::Red),
             Status::Ready => ("Ready", green()),
             Status::Starting => ("Starting", accent()),
             Status::Elsewhere => ("", grey()),

@@ -1,8 +1,9 @@
 // sail.rs — Keeps `providers.sail.models` in pi's models.json equal to what
-// Sail's `GET /models` offers. `orchestra watch` runs it once a day,
-// `orchestra models refresh` at once. It writes two files: models.json (the
-// old one is kept as models.json.orchestra-backup) and
-// ~/.orchestra/sail-models.json, which holds what Sail said last time.
+// Sail's `GET /models` offers, with `maxTokens` capped (`output_cap`).
+// `orchestra watch` runs it once a day, `orchestra models refresh` at once.
+// It writes two files: models.json (the old one is kept as
+// models.json.orchestra-backup) and ~/.orchestra/sail-models.json, which
+// holds what Sail said last time.
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
@@ -32,6 +33,10 @@ const RETRY_AFTER: u64 = 3600;
 const STALE_AFTER: u64 = 3 * 24 * 3600;
 const KEY_COMMAND_LIMIT: Duration = Duration::from_secs(30);
 const MAX_ID_CHARS: usize = 128;
+/// The most output tokens pi may ask for. Sail lists the whole context
+/// window for some models, and pi's request for it is refused: input plus
+/// output must stay below the window.
+const MAX_OUTPUT_TOKENS: u64 = 131_072;
 const FIELDS: [&str; 6] = [
     "name",
     "reasoning",
@@ -152,6 +157,12 @@ fn display_name(id: &str) -> String {
     id.rsplit('/').next().unwrap_or(id).replace('-', " ")
 }
 
+/// The output limit pi gets for a model: what Sail offers, capped so that
+/// three quarters of the context window stay for the conversation.
+fn output_cap(offered: u64, context: u64) -> u64 {
+    offered.min(MAX_OUTPUT_TOKENS).min(context / 4).max(1)
+}
+
 /// pi's model entry for Sail's model `m` at `tier`'s prices. None when a
 /// field is missing or wrong: nothing is guessed.
 fn entry(m: &Value, tier: &str) -> Option<Value> {
@@ -167,6 +178,7 @@ fn entry(m: &Value, tier: &str) -> Option<Value> {
         return None;
     }
     let count = |key: &str| m[key].as_u64().filter(|n| *n > 0);
+    let context = count("context_length")?;
     let prices = &m["pricing_usd_per_million_tokens"][tier];
     let price = |key: &str| {
         Some(&prices[key])
@@ -178,8 +190,8 @@ fn entry(m: &Value, tier: &str) -> Option<Value> {
         "name": display_name(id),
         "reasoning": reasoning,
         "input": input,
-        "contextWindow": count("context_length")?,
-        "maxTokens": count("max_completion_tokens")?,
+        "contextWindow": context,
+        "maxTokens": output_cap(count("max_completion_tokens")?, context),
         "cost": {
             "input": price("input")?,
             "output": price("output")?,
@@ -1068,7 +1080,7 @@ mod tests {
         // As text: the key order counts too.
         assert_eq!(
             entry.to_string(),
-            r#"{"id":"Amazon-FMR/Ergo-2","name":"Ergo 2","reasoning":true,"input":["text","image"],"contextWindow":200000,"maxTokens":64000,"cost":{"input":0.4,"output":1.2,"cacheRead":0.01,"cacheWrite":0}}"#
+            r#"{"id":"Amazon-FMR/Ergo-2","name":"Ergo 2","reasoning":true,"input":["text","image"],"contextWindow":200000,"maxTokens":50000,"cost":{"input":0.4,"output":1.2,"cacheRead":0.01,"cacheWrite":0}}"#
         );
     }
 
@@ -1157,7 +1169,61 @@ mod tests {
         let changes = env.sync(&[item("a/one")]);
         assert!(changes.updated.is_empty());
         assert_eq!(env.model("a/one")["name"], "My One");
-        assert_eq!(env.model("a/one")["maxTokens"], 64000, "a missing field");
+        assert_eq!(env.model("a/one")["maxTokens"], 50000, "a missing field");
+    }
+
+    #[test]
+    fn output_is_capped() {
+        for (offered, context, want) in [
+            (1_048_576, 1_048_576, 131_072),
+            (384_000, 1_048_576, 131_072),
+            (65_536, 1_048_576, 65_536),
+            (256_000, 256_000, 64_000),
+            (16_384, 262_144, 16_384),
+        ] {
+            assert_eq!(output_cap(offered, context), want, "{offered} of {context}");
+        }
+    }
+
+    /// models.json with one model whose `maxTokens` is `listed`, after an
+    /// older sync that wrote the whole window. Also Sail's item for it.
+    fn synced_without_a_cap(listed: u64) -> (Fixture, Value) {
+        let mut item = item("a/one");
+        item["context_length"] = json!(1_048_576);
+        item["max_completion_tokens"] = json!(1_048_576);
+        let mut old = entry(&item, "asap").unwrap();
+        old["maxTokens"] = json!(1_048_576);
+        let mut model = old.clone();
+        model["maxTokens"] = json!(listed);
+        let env = Fixture::new(json!([model]));
+        let state = State {
+            synced: BTreeMap::from([("a/one".to_string(), old)]),
+            ..Default::default()
+        };
+        save_state(&env.files.state, &state).unwrap();
+        (env, item)
+    }
+
+    #[test]
+    fn an_uncapped_model_is_corrected() {
+        let (env, item) = synced_without_a_cap(1_048_576);
+        let changes = env.sync(&[item]);
+        assert_eq!(env.model("a/one")["maxTokens"], 131_072);
+        assert_eq!(
+            changes.updated,
+            [("a/one".into(), vec!["maxTokens".into()])]
+        );
+    }
+
+    #[test]
+    fn a_limit_corrected_by_hand_is_taken_over() {
+        let (env, item) = synced_without_a_cap(131_072);
+        let before = env.text();
+        let changes = env.sync(&[item]);
+        assert!(changes.updated.is_empty());
+        assert_eq!(env.text(), before);
+        let state = load_state(&env.files.state);
+        assert_eq!(state.synced["a/one"]["maxTokens"], 131_072);
     }
 
     #[test]
