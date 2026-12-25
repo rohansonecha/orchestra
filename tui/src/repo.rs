@@ -230,6 +230,26 @@ pub(crate) mod tests {
         assert!(ok, "git {args:?} failed");
     }
 
+    /// Orchestra's worktree branches and worktree folders in `repo`.
+    pub fn orchestra_worktrees(repo: &Path) -> Vec<String> {
+        let mut found: Vec<String> = git(repo, &["branch", "--list", "worktree-*"])
+            .unwrap_or_default()
+            .lines()
+            .map(|l| l.trim_start_matches(['*', '+', ' ']).to_string())
+            .collect();
+        if let Ok(dir) = std::fs::read_dir(repo.join(".orchestra/worktrees")) {
+            found.extend(
+                dir.flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned()),
+            );
+        }
+        found
+    }
+
+    /// A prompt no agent can start with: the OS refuses a NUL byte in the
+    /// tmux command.
+    pub const UNSTARTABLE: &str = "fix\0it";
+
     /// origin (bare, default branch `trunk`) + a clone of it.
     pub fn clone_fixture(tmp: &Path) -> PathBuf {
         let origin = tmp.join("origin.git");
