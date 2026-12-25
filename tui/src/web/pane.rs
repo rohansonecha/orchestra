@@ -541,7 +541,7 @@ fn row_text(l: &str) -> (usize, &str) {
 }
 
 /// `2. Label` as its number and label.
-fn numbered(t: &str) -> Option<(usize, &str)> {
+pub(super) fn numbered(t: &str) -> Option<(usize, &str)> {
     let (n, label) = t.split_once(". ")?;
     let ok = !n.is_empty() && n.len() < 3 && n.bytes().all(|b| b.is_ascii_digit());
     ok.then(|| Some((n.parse().ok()?, label.trim())))?
@@ -562,7 +562,7 @@ fn is_line(l: &str) -> bool {
 }
 
 /// Claude Code's row of tabs over a form with several questions.
-fn is_tabs(l: &str) -> bool {
+pub(super) fn is_tabs(l: &str) -> bool {
     let t = l.trim();
     t.starts_with('←')
         || t.starts_with("Ask · ")

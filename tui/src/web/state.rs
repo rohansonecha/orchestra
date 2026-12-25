@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
-use super::{actions, auth, Resp};
+use super::{actions, auth, pane, Resp};
 use crate::app::{self, PaneState};
 use crate::config::Config;
 use crate::db::{BoardRead, Db, Member, Mode, TaskRecord};
@@ -202,8 +202,43 @@ fn pane_status(screen: &str) -> (&'static str, Option<String>) {
         PaneState::Idle => ("ready", None),
         PaneState::Waiting => {
             let menu = app::extract_menu(screen).unwrap_or_default();
-            ("waiting", Some(app::prompt_name(&menu)))
+            ("waiting", Some(prompt_text(&menu)))
         }
+    }
+}
+
+/// What the agent asks in `menu`, on one line: in Claude Code's question form
+/// the question, without the form's tabs; else the prompt's name.
+fn prompt_text(menu: &[String]) -> String {
+    let lines: Vec<String> = menu.iter().map(|l| app::strip_marks(l)).collect();
+    let question = lines
+        .iter()
+        .position(|l| pane::is_tabs(l))
+        .map(|tabs| {
+            lines[tabs + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .skip_while(|l| l.is_empty())
+                // Up to the options, or the answers to review.
+                .take_while(|l| {
+                    !l.is_empty() && !l.starts_with(['❯', '●']) && pane::numbered(l).is_none()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|q| !q.is_empty());
+    match question {
+        Some(q) => app::prompt_name(&[q]),
+        None => app::prompt_name(menu),
+    }
+}
+
+/// The line on a task's card: its own agent's question as it is, a worker's
+/// with who asks.
+fn ask_line(role: Role, prompt: &str) -> String {
+    match role {
+        Role::Orchestrator => prompt.to_string(),
+        _ => serve::ask_text(role, prompt),
     }
 }
 
@@ -354,7 +389,7 @@ impl Facts {
         let statuses: Vec<&'static str> = seen.iter().map(|(_, s)| s.status).collect();
         let asks: Vec<String> = seen
             .iter()
-            .filter_map(|(role, s)| Some(serve::ask_text(*role, s.prompt.as_deref()?)))
+            .filter_map(|(role, s)| Some(ask_line(*role, s.prompt.as_deref()?)))
             .collect();
         let mode = if self.board.autopilot.contains(&t.id) {
             Mode::Autopilot
@@ -584,5 +619,39 @@ mod tests {
         assert_eq!(status, "waiting");
         assert_eq!(prompt.unwrap(), "Bash command: rm -rf build");
         assert_eq!(pane_status("$ \n"), ("ready", None));
+    }
+
+    #[test]
+    fn a_question_form_reads_as_its_question() {
+        let ask = |form: &str| {
+            let rule = "─".repeat(16);
+            let screen = format!(
+                "work\n{rule}\n{form}\n\n  ↑/↓ to navigate · enter to select · esc to cancel\n"
+            );
+            let (status, prompt) = pane_status(&screen);
+            assert_eq!(status, "waiting", "{form}");
+            prompt.unwrap()
+        };
+        assert_eq!(
+            ask("  Ask · Bar color\n\n  Which color should the bar\n  have?\n  ❯ 1. Red\n    2. Blue"),
+            "Which color should the bar have?"
+        );
+        assert_eq!(
+            ask("  Ask  Color ✔   Toppings   Submit\n\n  Which toppings?\n    1. Ham\n  ❯ 2. Cheese"),
+            "Which toppings?"
+        );
+        assert_eq!(
+            ask("←  ☒ A  ☐ B  ✔ Submit  →\nPick one\n  1. X\n❯ 2. Y"),
+            "Pick one"
+        );
+    }
+
+    #[test]
+    fn only_a_workers_question_says_who_asks() {
+        assert_eq!(ask_line(Role::Orchestrator, "Which color?"), "Which color?");
+        assert_eq!(
+            ask_line(Role::Tester, "Which color?"),
+            "tester asks: Which color?"
+        );
     }
 }
