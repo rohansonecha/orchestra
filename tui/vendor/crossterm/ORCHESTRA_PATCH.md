@@ -11,7 +11,8 @@ Usually each keypress completes an event, so this goes unnoticed. But after a br
 ## The patch
 
 1. The read loop only reads again when `poll()` says the terminal has bytes waiting, so it returns to the caller's poll timeout instead of blocking.
-2. If an escape sequence is still incomplete 500 ms after its last byte, the parser gives up on it: a bracketed paste is delivered as received, and anything else (a mouse report cut off after `ESC[<`, for example) is dropped. Otherwise a lost end would swallow all later input, including arrows and Ctrl+C.
+2. If an escape sequence is still incomplete 500 ms after its last byte, the parser gives up on it: a bracketed paste is delivered as received, and anything else (a mouse report cut off after `ESC[<`, for example) is dropped. Otherwise a lost end would swallow all later input, including arrows and Ctrl+C. The time does not count while more bytes are already waiting: the program may have been stalled.
 3. When the terminal has hung up, reading events returns an error. Before, the read loop spun at full CPU for ever if SIGHUP did not end the process.
+4. Before it waits, the reader asks the terminal whether bytes are already there. mio reports the terminal only when new bytes arrive, and the reader returns after one read of at most 1,024 bytes, so the rest of a larger burst of keys stayed unread until the next key. The terminal is also handled after the resize signal, so neither hides the other. Test: `tests/key_burst.sh`.
 
-To update crossterm, replace this directory with the new version and reapply all three changes, or drop the patch once upstream fixes the reader.
+To update crossterm, replace this directory with the new version and reapply all four changes, or drop the patch once upstream fixes the reader.

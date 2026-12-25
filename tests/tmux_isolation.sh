@@ -52,11 +52,13 @@ if [ -d /proc/self ]; then
 fi
 
 # Source check. e2e.sh runs neither tmux nor orchestra itself, only the other
-# scripts, each with its own isolation.
+# scripts, each with its own isolation. gh_credential.sh and
+# install_token.sh run neither: they only name orchestra's files and repo.
 for f in "$TESTS_DIR"/*.sh; do
     name="$(basename "$f")"
     [ "$name" = "tmux_isolation.sh" ] && continue
-    if [ "$name" != e2e.sh ] && grep -qE 'tmux|orchestra|\$BIN' "$f"; then
+    case "$name" in e2e.sh|gh_credential.sh|install_token.sh) needs_lib=no ;; *) needs_lib=yes ;; esac
+    if [ "$needs_lib" = yes ] && grep -qE 'tmux|orchestra|\$BIN' "$f"; then
         if grep -qE '^[[:space:]]*(source|\.)[[:space:]].*lib/tmux-isolation\.sh' "$f"; then pass "$name sources lib/tmux-isolation.sh"; else fail "$name sources lib/tmux-isolation.sh"; fi
     fi
     if grep -q 'kill-server' "$f"; then fail "$name has no kill-server"; else pass "$name has no kill-server"; fi
