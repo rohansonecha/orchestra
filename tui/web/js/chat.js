@@ -1,7 +1,7 @@
 // chat.js — One chat: its header, the messages, the bar for approvals and
 // questions, and the composer.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
-import { path, post } from './api.js';
+import { path, post, sendApproval } from './api.js';
 import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, useStore } from './store.js';
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
@@ -233,7 +233,7 @@ function ApprovalBar({ task, state, onReply }) {
   const doc = task.docs.find(d => d.key === need.doc);
   const approve = async () => {
     setBusy(true);
-    if (await run(() => post(path('tasks', task.id, 'approve'), { gate: need.gate }), '')) setSent(key);
+    if (await run(() => sendApproval(task.id, need.gate), '')) setSent(key);
     setBusy(false);
   };
   const next = need.gate && state.phases.find(p => p.gate === need.gate);

@@ -45,6 +45,28 @@ export const put = send('PUT');
 export const patch = send('PATCH');
 export const del = path => request(`api/v2/${path}`, { method: 'DELETE' });
 
+// Approvals sent without an answer, by task and gate: {id, at}.
+const unanswered = new Map();
+const SAME_MS = 2 * 60 * 1000; // later it is the approval of another round
+/** Approve what a task waits for. Pressed again soon after no answer it is the
+ *  same message, so the agent does not hear it twice. */
+export async function sendApproval(taskId, gate) {
+  const key = `${taskId}/${gate}`;
+  let sent = unanswered.get(key);
+  if (!sent || Date.now() - sent.at > SAME_MS) {
+    sent = { id: `approve-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`, at: Date.now() };
+    unanswered.set(key, sent);
+  }
+  try {
+    const answer = await post(path('tasks', taskId, 'approve'), { gate, msg_id: sent.id });
+    unanswered.delete(key);
+    return answer;
+  } catch (e) {
+    if (e.status) unanswered.delete(key);
+    throw e;
+  }
+}
+
 /** Upload one JPEG; answers {id}. */
 export const upload = blob => request('api/uploads', {
   method: 'POST',

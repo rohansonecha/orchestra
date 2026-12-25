@@ -1,6 +1,6 @@
 // docs.js — A task's documents, for reading and approving.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
-import { get, path, post } from './api.js';
+import { get, path, sendApproval } from './api.js';
 import { navigate, taskById, useStore } from './store.js';
 import { Badge, Button, EmptyState, Icon, IconButton, isTouch, usePhone } from './ui.js';
 import { Markdown } from './md.js';
@@ -92,7 +92,7 @@ function ApproveBar({ task, doc, label }) {
   if (sent === key) return html`<div class="doc-bar"><span class="doc-bar-text">Approved. The orchestrator carries on.</span></div>`;
   const approve = async () => {
     setBusy(true);
-    if (await run(() => post(`${path('tasks', task.id)}/approve`, { gate: need.gate }))) setSent(key);
+    if (await run(() => sendApproval(task.id, need.gate))) setSent(key);
     setBusy(false);
   };
   return html`<div class="doc-bar" role="region" aria-label="Approval">

@@ -13,17 +13,27 @@ cmd="$1"; mkdir -p "$2"; dir="$(cd "$2" && pwd)"; shift 2
 real="${ORCH_REAL_HOME:-$HOME}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 bin="${BIN:-$root/tui/target/debug/orchestra}"
-home="$dir/home"; socket="try-$(basename "$dir")"
+home="$dir/home"
+# Two testers may both call their directory "lap": the path tells them apart.
+# A world started before that keeps its old name until it is started again.
+socket="try-$(basename "$dir")-$(cksum <<<"$dir" | cut -d' ' -f1)"
+[ "$home" != "$real" ] || { echo "not in the real home"; exit 1; }
 case "$home" in "$real"/.orchestra*) echo "not in the real orchestra"; exit 1;; esac
 world() {
-    env -u TMUX -u TMUX_PANE -u CLAUDE_CODE_SESSION_ID -u CLAUDECODE HOME="$home" \
+    ${EXEC:-} env -u TMUX -u TMUX_PANE -u CLAUDE_CODE_SESSION_ID -u CLAUDECODE HOME="$home" \
         CARGO_HOME="$real/.cargo" RUSTUP_HOME="$real/.rustup" PATH="$home/bin:$PATH" \
         ORCHESTRA_TEST=1 ORCHESTRA_TMUX_SOCKET="$socket" ORCHESTRA_WEB_DIR="$root/tui/web" "$@"
 }
 end() {
-    [ ! -f "$dir/serve.pid" ] || kill "$(cat "$dir/serve.pid")" 2>/dev/null || true
+    # Only a server of this world: the pid may be another program's by now.
+    pid="$(cat "$dir/serve.pid" 2>/dev/null || true)"
+    if [ -n "$pid" ] && tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -qxF "HOME=$home"; then kill "$pid" || true; fi
     rm -f "$dir/serve.pid"
     env -u TMUX tmux -L "$socket" kill-server 2>/dev/null || true
+    old="try-$(basename "$dir")"
+    if [ "$(env -u TMUX tmux -L "$old" show-environment -g HOME 2>/dev/null)" = "HOME=$home" ]; then
+        env -u TMUX tmux -L "$old" kill-server 2>/dev/null || true
+    fi
 }
 case "$cmd" in
 start)
@@ -56,7 +66,8 @@ PY
         git -C "$dir/repo" push -q -u origin main
     fi
     (cd "$dir/repo"; set -a; . "$home/.orchestra/env"; set +a
-     world "$bin" serve "127.0.0.1:$port" > "$dir/serve.log" 2>&1 < /dev/null & echo $! > "$dir/serve.pid")
+     # exec: $! is then the server and not a shell around it.
+     EXEC=exec world "$bin" serve "127.0.0.1:$port" > "$dir/serve.log" 2>&1 < /dev/null & echo $! > "$dir/serve.pid")
     for _ in $(seq 50); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 0.1; done
     world "$bin" web token > /dev/null
     echo "http://127.0.0.1:$port  token in $home/.orchestra/web-token  repo $dir/repo";;
