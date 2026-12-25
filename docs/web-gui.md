@@ -15,6 +15,8 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/events.rs` | the event stream |
 | `tui/src/web/actions.rs` | everything that changes something |
 | `tui/src/artifact.rs` | artifacts on Sailboxes, `orchestra artifact` |
+| `tui/src/artifact_gate.py` | the web server on an artifact's Sailbox |
+| `tui/src/sailbox.rs` | a client for Sail's Sailbox API |
 | `tui/web/` | the page: Preact + htm modules, no build step |
 
 A file added to `tui/web/` must be added to `FILES` in `web/mod.rs`. With
@@ -142,11 +144,17 @@ when nothing else is set. `PUT /phases/<key>/model {model|null}`.
 
 | Request | Answer |
 |---|---|
-| `POST /artifacts/<id>/open` | `{url, status}`: the address to put in a frame, with its secret; starts the Sailbox again if Sail ended it |
+| `POST /artifacts/<id>/open` | `{url, status}`: the address to put in a frame, with its secret; starts the Sailbox again if Sail ended it. When that takes long: `{url: null, status: "publishing"}`; ask again once the state says `live`. Can take 20 s |
 | `DELETE /artifacts/<id>` | `{ok}` |
 
 `GET /a/<id>` (not under `/api`) redirects to that address: agents put
 `<GUI address>/a/<id>` in their replies, and the GUI opens such links in its viewer.
+
+An artifact ends when its task is Done or deleted, its session (when in no task)
+is deleted, or its project orchestrator is forgotten: `orchestra watch` checks
+every 5 s. A task moved back from Done does not bring it back; the agent
+publishes again. Each has its own Sailbox, whose web server
+(`tui/src/artifact_gate.py`) answers only requests with the artifact's secret.
 
 ### Signing in
 
