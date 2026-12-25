@@ -1445,7 +1445,7 @@ fn render_rhs(
                     }
                 }
             }
-        } else if matches!(prev.status, Status::Stopped | Status::Failing) {
+        } else {
             let (glyph, color) = if prev.status == Status::Failing {
                 (" ✗ ", Color::Red)
             } else {
