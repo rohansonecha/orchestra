@@ -127,13 +127,16 @@ CREATE TABLE IF NOT EXISTS remote_boxes (
     saved_at INTEGER NOT NULL DEFAULT 0,
     end_wanted INTEGER NOT NULL DEFAULT 0,
     note TEXT NOT NULL DEFAULT '',
-    ready_at INTEGER NOT NULL DEFAULT 0 -- filled, so an agent may have run in it
+    ready_at INTEGER NOT NULL DEFAULT 0, -- filled, so an agent may have run in it
+    -- Asleep, with every transcript and document of it here; 0: some may be missing.
+    files_at INTEGER NOT NULL DEFAULT 0,
+    files_tries INTEGER NOT NULL DEFAULT 0 -- failed tries to fetch them at its end
 );
 ";
 
 const REMOTE_COLUMNS: &str = "external_id, session_id, box_id, state, error, created_at, \
     ended_at, cost_nanos, cost_at, ran_at, policy_id, repo_root, worktree, branch, last_head, \
-    last_tree, saved_at, end_wanted, note, ready_at";
+    last_tree, saved_at, end_wanted, note, ready_at, files_at, files_tries";
 
 fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
     let num = |i: usize| r.get::<_, i64>(i).map(|n| n.max(0) as u64);
@@ -158,6 +161,8 @@ fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
         end_wanted: num(17)?,
         note: crate::remote::plain(&r.get::<_, String>(18)?),
         ready_at: num(19)?,
+        files_at: num(20)?,
+        files_tries: num(21)?,
     })
 }
 
@@ -1222,6 +1227,7 @@ impl Db {
         let awake = state == crate::remote::RUNNING;
         self.conn.execute(
             "UPDATE remote_boxes SET state = ?2, error = ?3,
+                 files_at = CASE WHEN ?4 THEN 0 ELSE files_at END,
                  ran_at = CASE WHEN ?4 OR (?2 = ?6 AND state <> ?6) THEN ?5 ELSE ran_at END
              WHERE external_id = ?1 AND ended_at = 0",
             params![
@@ -1291,6 +1297,25 @@ impl Db {
             params![external_id, head, tree, now as i64],
         )?;
         Ok(())
+    }
+
+    /// The box sleeps, and its transcripts and documents are all here.
+    pub fn remote_files_here(&self, external_id: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET files_at = ?2 WHERE external_id = ?1",
+            params![external_id, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// They could not be fetched; how often that was tried by now.
+    pub fn remote_files_failed(&self, external_id: &str) -> rusqlite::Result<u64> {
+        self.conn.query_row(
+            "UPDATE remote_boxes SET files_tries = files_tries + 1 WHERE external_id = ?1
+             RETURNING files_tries",
+            params![external_id],
+            |r| r.get::<_, i64>(0).map(|n| n as u64),
+        )
     }
 
     /// The box is filled: an agent may start in it.

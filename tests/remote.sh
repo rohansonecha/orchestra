@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy branch" # the longest first
+PARTS="web life unlinked aside heads pair ignored quiet link lost done upgrade calls waking busy fetch branch" # the longest first
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -537,6 +537,16 @@ print(*(s['name'] for s in every if s['id'] != '$one'))")"
     done
 }
 
+# What a turn writes at its end, after <seconds>: a file, a line in a document, a new document.
+last_words() { # last_words <seconds>
+    mkdir -p "$O/tasks/$T"; echo "do it" > "$O/tasks/$T/brief.md"
+    local docs="\$HOME/.orchestra/tasks/$T"
+    send "run: (sleep $1; echo last > last.txt; echo done >> $docs/brief.md; echo new > $docs/notes.md) > /dev/null 2>&1 &"
+}
+words_here() { # what `last_words` and the reply after it left here
+    echo "$(tail -1 "$O/tasks/$T/brief.md") $(cat "$O/tasks/$T/notes.md" 2>&1) $(grep -c '\] worked' "$LOG")"
+}
+
 test_busy() {
     echo "--- Done, while an agent works whose pane is gone ---"
     # Longer than the time between two notes of the box on its agent.
@@ -544,7 +554,7 @@ test_busy() {
     start "begin"
     answers "[1] you said: begin" 40 || true
     # `work` draws all the time, as a real agent does; `run` is quiet.
-    send "run: (sleep 22; echo last > last.txt) > /dev/null 2>&1 &"
+    last_words 22
     send "work 26"
     sleep 1
     local branch; branch="$(field branch)"
@@ -556,6 +566,56 @@ test_busy() {
     ok "then the box ends" until_true 60 is sb_1 terminated
     ok "and the worktree goes" until_true 30 test ! -e "$WT"
     check "the last of its work is on the branch" "$(git -C "$REPO" show "$branch:last.txt" 2>&1)" last
+    check "its documents and its reply are here" "$(words_here)" "done new 1"
+    check "no pane is left" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
+}
+
+test_fetch() {
+    echo "--- remote end, after the pane of a working agent went ---"
+    export ORCHESTRA_TEST_SLEEP_SECS=10 # as in test_busy
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    last_words 6
+    send "work 8"
+    sleep 1
+    tmux kill-session -t "=$S"
+    sleep 10
+    local state; state="$(field state)"
+    ok "remote end ends the box" "$BIN" remote end "$S"
+    check "at Sail" "$(box sb_1)" terminated
+    check "its work is here" "$(cat "$WT/last.txt")" last
+    check "its documents and its reply too" "$(words_here)" "done new 1"
+    check "no pane is left" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
+    check "the session is as it was" "$(field state)" "$state"
+    check "the agent got no message" "$(grep -c '"type": "user"' "$LOG")" 3
+    echo "--- the same without the worktree ---"
+    TITLE=Gone start "begin"
+    answers "[1] you said: begin" 40 || true
+    last_words 3
+    send "work 4"
+    tmux kill-session -t "=$S"
+    sleep 6
+    git -C "$REPO" worktree remove --force "$WT"
+    "$BIN" remote end "$S" > "$HOME/ended" 2>&1 || true
+    check "documents and reply are here" "$(words_here)" "done new 1"
+    ok "no worktree was made" test ! -e "$WT"
+    echo "--- when they cannot be fetched ---"
+    TITLE=Held start "begin"
+    answers "[1] you said: begin" 40 || true
+    last_words 1
+    send "work 2"
+    tmux kill-session -t "=$S"
+    sleep 3
+    local n; n="$(sql "select box_id from remote_boxes where session_id='$ID'")"
+    exec 8>> "$O/locks/deliver-$S.lock"; flock -s 8 # as a message on its way
+    for i in 1 2; do ok "try $i: the box stays" sh -c "! '$BIN' remote end '$S' 2>&1 | grep -q Ended"; done
+    check "and was not ended" "$(box "$n" | sed 's/sleeping/running/')" running
+    ok "the third time it ends" "$BIN" remote end "$S"
+    exec 8>&-
+    check "at Sail" "$(box "$n")" terminated
+    check "with its git work" "$(cat "$WT/last.txt")" last
+    ok "and says what is missing" grep -q "$S: its last documents or messages could not be fetched" "$O/logs/remote.log"
+    check "in its row too" "$(sql "select note from remote_boxes where box_id='$n'")" "its last documents or messages could not be fetched"
 }
 
 test_waking() {

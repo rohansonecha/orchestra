@@ -358,6 +358,8 @@ struct Host {
     session: Option<Start>,
     ring: Ring,
     in_from: u64,
+    /// Pings to answer once every file there was is on its way.
+    pings: Vec<u64>,
     askers: Vec<Asker>,
     /// How much of each `log/` file the link has.
     logs: BTreeMap<String, u64>,
@@ -390,6 +392,7 @@ impl Host {
             session: None,
             ring: Ring::default(),
             in_from: 0,
+            pings: Vec::new(),
             askers: Vec::new(),
             logs: BTreeMap::new(),
             docs: HashMap::new(),
@@ -440,6 +443,7 @@ impl Host {
         self.read_terminal();
         self.write_terminal();
         self.read_link();
+        self.answer_pings();
         self.take_calls();
         if self.scanned.elapsed() >= SCAN {
             self.scanned = Instant::now();
@@ -612,7 +616,7 @@ impl Host {
             Frame::Resize(c, r) => self.resize(c, r),
             Frame::File(h, b) => self.take_file(&h, &b),
             Frame::CallReply(r) => self.answer(r),
-            Frame::Ping(n) => self.send(&Frame::Pong(n)),
+            Frame::Ping(n) => self.pings.push(n),
             _ => {}
         }
     }
@@ -622,7 +626,23 @@ impl Host {
         self.in_from + self.agent.as_ref().map_or(0, |a| a.typed.len() as u64)
     }
 
+    /// An answer comes after the documents and transcripts of that moment: with
+    /// it the link has them all.
+    fn answer_pings(&mut self) {
+        if self.pings.is_empty() {
+            return;
+        }
+        self.scan();
+        // Else a transcript may have a rest: at the next step.
+        if self.queued() < QUEUE {
+            for n in std::mem::take(&mut self.pings) {
+                self.send(&Frame::Pong(n));
+            }
+        }
+    }
+
     fn greet(&mut self, h: LinkHello) {
+        self.pings.clear();
         self.resize(h.cols, h.rows);
         let (out_from, _) = self.ring.read(h.out_from, 0);
         let hello = HostHello {

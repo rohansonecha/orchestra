@@ -42,6 +42,8 @@ const SAVE_PATIENCE: Duration = Duration::from_secs(300);
 const SAVE_RETRY: Duration = Duration::from_secs(30);
 /// A message waits this long for a job that runs, to bring files with it.
 const JOB_PATIENCE: Duration = Duration::from_secs(20);
+/// A sleep waits this long for the files the box still has.
+const FLUSH_WAIT: Duration = Duration::from_secs(10);
 const FIRST_DELAY: Duration = Duration::from_secs(30);
 const MOST_DELAY: Duration = Duration::from_secs(300);
 /// Attempts to connect again before the pane shows an error.
@@ -370,6 +372,13 @@ struct Link {
     worked: bool,
 
     ping: u64,
+    /// The last ping that was answered.
+    ponged: u64,
+    /// The ping before a sleep, and when it was sent: its answer says that
+    /// every transcript and document is here.
+    flush: Option<(u64, Instant)>,
+    /// A document of this connection could not be written here.
+    doc_failed: bool,
     waiters: Vec<Waiter>,
     pushed: Vec<(PathBuf, u64)>,
 
@@ -544,6 +553,9 @@ impl Link {
             looked: now,
             worked: false,
             ping: 0,
+            ponged: 0,
+            flush: None,
+            doc_failed: false,
             waiters: Vec::new(),
             pushed: Vec::new(),
             save_wanted: None,
@@ -685,6 +697,7 @@ impl Link {
         self.conn = None;
         self.parts = Assembler::default();
         self.pushed.clear();
+        self.flush = None;
         for w in &mut self.waiters {
             w.ping = None;
         }
@@ -704,11 +717,24 @@ impl Link {
         }
         let Some(row) = self.row.clone() else {
             let sess = self.sess.clone_for_read();
+            let fetch = self.spec.fetch;
             return self.start_job(Job::Box, move |tx| {
                 let db = match Db::open_default() {
                     Ok(db) => db,
                     Err(e) => return Event::Boxed(Err(e)),
                 };
+                if fetch {
+                    // The box as it is; its worktree may be gone.
+                    let row = db
+                        .remote_of(&sess.id)
+                        .and_then(|r| r.ok_or("no box".into()));
+                    let ready = |row| setup::Ready {
+                        row,
+                        new: false,
+                        replaced: None,
+                    };
+                    return Event::Boxed(row.map(|row| Box::new(ready(row))));
+                }
                 let tx = tx.clone();
                 let say = move |line: &str| {
                     let _ = tx.send(Event::Say(line.to_string()));
@@ -743,13 +769,33 @@ impl Link {
         if self.save_wanted.is_some() && Instant::now() >= self.save_after {
             return self.start_save();
         }
-        if self.sleep_next.is_some() && self.save_wanted.is_none() {
+        if self.sleep_next.is_none() {
+            self.flush = None;
+        } else if self.save_wanted.is_none() && self.flushed() {
             self.start_sleep();
         }
     }
 
+    /// Whether the files the box had after the last save are here, or were
+    /// waited for long enough. A document among them wants another save first.
+    fn flushed(&mut self) -> bool {
+        if let Some((_, since)) = self.flush {
+            return self.files_came() || since.elapsed() > FLUSH_WAIT;
+        }
+        self.send_ping();
+        if self.conn.is_some() {
+            self.flush = Some((self.ping, Instant::now()));
+        }
+        false
+    }
+
+    fn files_came(&self) -> bool {
+        self.flush.is_some_and(|(n, _)| self.ponged >= n)
+    }
+
     fn start_save(&mut self) {
         self.save_wanted = None;
+        self.flush = None;
         let sess = self.sess.clone_for_read();
         let started = Instant::now();
         self.start_job(Job::Save, move |_| {
@@ -770,6 +816,10 @@ impl Link {
             return;
         }
         let saved = self.save_failing.is_none();
+        let files_here = self.files_came()
+            && self.docs.is_empty()
+            && !self.doc_failed
+            && self.conn.as_ref().is_some_and(|c| !c.refused);
         // A tunnel that ends while the box sleeps would wake it.
         self.drop_connection();
         self.start_job(Job::Sleep, move |_| {
@@ -782,6 +832,9 @@ impl Link {
                     } else {
                         db.remote_set_state(&row.external_id, super::SLEEPING, "")
                     };
+                    if files_here {
+                        let _ = db.remote_files_here(&row.external_id, session::unix_now());
+                    }
                 }
             }
             Event::Slept(slept.map_err(setup::said))
@@ -938,6 +991,7 @@ impl Link {
                 self.set_state(super::RUNNING, "");
                 self.active = Instant::now();
                 self.doc_seen.clear();
+                self.doc_failed = false;
                 self.drop_connection();
                 self.conn = Some(Connection {
                     tunnel: *tunnel,
@@ -959,6 +1013,9 @@ impl Link {
                 self.drop_connection();
                 if let Some(row) = self.row.take() {
                     super::lost(&self.db, &row, &why);
+                }
+                if self.spec.fetch {
+                    std::process::exit(1);
                 }
                 self.asleep = false;
                 self.wanted = true;
@@ -1325,8 +1382,10 @@ impl Link {
             Some("save") => Ask::Save,
             Some("sleep") => Ask::Sleep,
             _ => {
+                let known = self.conn.as_ref().is_some_and(|c| c.greeted && c.known);
                 let state = json!({
                     "ok": true,
+                    "connected": self.agent && self.shown && (known || self.asleep),
                     "asleep": self.asleep,
                     "error": self.error,
                     "job": self.job.map(|j| format!("{j:?}")),
@@ -1453,6 +1512,7 @@ impl Link {
     }
 
     fn pong(&mut self, n: u64) {
+        self.ponged = self.ponged.max(n);
         self.pushed.retain(|(file, ping)| {
             if *ping <= n {
                 let _ = std::fs::remove_file(file);
@@ -1720,6 +1780,8 @@ impl Link {
                 };
                 if free && write_whole(&path, &d.bytes).is_ok() {
                     self.set_base(name, theirs);
+                } else {
+                    self.doc_failed = true;
                 }
             }
         }

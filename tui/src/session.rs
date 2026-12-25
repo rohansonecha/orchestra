@@ -1510,12 +1510,38 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     started
 }
 
+/// Start only the pane of `sess`, to fetch what its agent on a Sailbox left
+/// there: the agent gets no message, and the saved session stays as it is. The
+/// worktree may be gone and is not made again: a cleanup may be removing it. So
+/// this never goes through `resume`.
+pub fn attach(sess: &Session) -> std::io::Result<()> {
+    let mut resumed = sess.clone_for_read();
+    // Never with its first prompt, also when no transcript came here.
+    resumed.origin = Origin::Resumed;
+    if resumed.backend == Backend::Claude {
+        resumed.external_id.get_or_insert_with(|| sess.id.clone());
+    }
+    let there = |p: &&str| Path::new(p).is_dir();
+    let repo = sess.repo_root.as_deref().unwrap_or_default();
+    let dir = [sess.worktree_path.as_str(), repo].into_iter().find(there);
+    let Some(dir) = dir else {
+        return Err(std::io::Error::other("its repository is gone"));
+    };
+    spawn_in(&resumed, dir, Some(sess))
+}
+
 fn spawn_agent(sess: &Session) -> std::io::Result<()> {
+    spawn_in(sess, &sess.worktree_path, None)
+}
+
+/// `spawn_agent` with the pane in `dir`. `fetch`: as `attach`, for this session
+/// as it is saved.
+fn spawn_in(sess: &Session, dir: &str, fetch: Option<&Session>) -> std::io::Result<()> {
     // tmux starts in another folder, without an error, when -c names a missing one.
-    if !Path::new(&sess.worktree_path).is_dir() {
+    if !Path::new(dir).is_dir() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            format!("the directory {} does not exist", sess.worktree_path),
+            format!("the directory {dir} does not exist"),
         ));
     }
     let prompt = first_prompt(sess);
@@ -1604,8 +1630,9 @@ fn spawn_agent(sess: &Session) -> std::io::Result<()> {
             again: wrapper_script(&again),
             cwd: sess.worktree_path.clone(),
             env: crate::remote::link::agent_vars(),
+            fetch: fetch.is_some(),
         };
-        crate::remote::link::prepare(sess, &spec)?
+        crate::remote::link::prepare(fetch.unwrap_or(sess), &spec)?
     } else {
         // Without its files PATH would name a folder that is missing.
         let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
@@ -1673,7 +1700,7 @@ bind-key -n C-c detach-client
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    if let Err(e) = new_tmux_session(name, &sess.worktree_path, &cmd_str) {
+    if let Err(e) = new_tmux_session(name, dir, &cmd_str) {
         discard_prompt(&prompt_file);
         return Err(e);
     }

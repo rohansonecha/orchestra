@@ -61,6 +61,11 @@ pub struct RemoteBox {
     pub note: String,
     /// When it was filled and an agent could start in it; 0 before.
     pub ready_at: u64,
+    /// When it fell asleep with all its transcripts and documents here; 0
+    /// while some may be missing.
+    pub files_at: u64,
+    /// Failed tries to fetch those when it was to end.
+    pub files_tries: u64,
 }
 
 impl RemoteBox {
@@ -468,14 +473,19 @@ fn settle_aside(db: &Db, row: &RemoteBox) {
 /// Say that the work of a box that has ended waits to be merged: to the task's
 /// orchestrator, or to the project's when that one had a box itself.
 pub fn tell_aside(db: &Db, row: &RemoteBox) {
-    let sess = crate::spawn::find_session(&row.session_id);
-    let task = db.task_for_session(&row.session_id).map(|(t, _)| t);
     let text = format!(
         "its work is saved as {0}/head and {0}/wip on the main machine, in {1}, but not in {2}, because files changed there too or ignored ones are in its way. Merge it by hand.",
         namespace(&row.session_id),
         row.repo_root,
         row.worktree
     );
+    tell(db, row, &text);
+}
+
+/// Tell the orchestrator of the task `row` belongs to, or else its project's.
+pub fn tell(db: &Db, row: &RemoteBox, text: &str) {
+    let sess = crate::spawn::find_session(&row.session_id);
+    let task = db.task_for_session(&row.session_id).map(|(t, _)| t);
     let title = sess.map_or("A deleted session".into(), |s| s.display_title());
     let orch = task
         .as_ref()
@@ -490,7 +500,7 @@ pub fn tell_aside(db: &Db, row: &RemoteBox) {
         return log(&format!("nobody to tell about {title}: {text}"));
     };
     let text = match &task {
-        Some(t) => crate::lead::notice_text(&title, &t.id, db.phases().label(&t.phase), &text),
+        Some(t) => crate::lead::notice_text(&title, &t.id, db.phases().label(&t.phase), text),
         None => format!("[orchestra] {title}: {text}"),
     };
     crate::outbox::hold(db, &lead, &text);
@@ -662,6 +672,9 @@ pub struct StartSpec {
     pub again: String,
     pub cwd: String,
     pub env: BTreeMap<String, String>,
+    /// Only to fetch what the box still has: a lost one is not replaced.
+    #[serde(default)]
+    pub fetch: bool,
 }
 
 /// Names an agent, its model and its conversation.

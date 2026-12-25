@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{link, setup, RemoteBox, Saved};
 use crate::config::Config;
@@ -29,13 +29,109 @@ const END_RETRY: u64 = 600;
 /// A younger box may be one that is just being made.
 const YOUNG: u64 = 600;
 
-/// The box is saved and ended; its row says so. When its work cannot be saved
-/// it stays.
+/// Time to fetch the last files of a box,
+const FETCH_LIMIT: Duration = Duration::from_secs(120);
+/// and the tries, one at each try to end it, before it ends without them.
+const FETCH_TRIES: u64 = 3;
+const NOT_FETCHED: &str = "its last documents or messages could not be fetched";
+
+/// The box is saved and ended, its last transcript and documents fetched
+/// first; its row says so. When that or saving its work fails it stays.
 pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
-    match db.remote_of(&sess.id)? {
-        Some(row) => end_box(db, &row, true),
-        None => Ok(ended_before(&sess.id)),
+    let _lock = end_lock(&sess.id)?;
+    let Some(row) = db.remote_of(&sess.id)? else {
+        return Ok(ended_before(&sess.id));
+    };
+    let missing = files_missing(&row)?;
+    let fetched = match missing.then(|| fetch_files(db, sess)) {
+        None | Some(Ok(())) => true,
+        Some(Err(e)) => {
+            super::log(&format!("{}: files not fetched: {e}", sess.name));
+            fetch_failed(db, &row, &e)?;
+            false
+        }
+    };
+    let saved = end_locked(db, &row, true)?;
+    if !fetched {
+        let _ = db.remote_set_note(&row.external_id, NOT_FETCHED);
+        super::log(&format!("{}: {NOT_FETCHED}", sess.name));
+        super::tell(
+            db,
+            &row,
+            &format!("{NOT_FETCHED} before its Sailbox ended."),
+        );
     }
+    Ok(saved)
+}
+
+/// `cleanup_done` and `end_done_boxes` run on two threads of the watcher.
+fn end_lock(session_id: &str) -> Result<crate::lead::LockFile, String> {
+    crate::lead::lock(&format!("remote-end-{session_id}"))
+}
+
+/// Whether the box may have transcripts or documents that are not here, and no
+/// link that brings them.
+fn files_missing(row: &RemoteBox) -> Result<bool, String> {
+    if row.box_id.is_empty() || row.ready_at == 0 || row.files_at > 0 {
+        return Ok(false);
+    }
+    if link::open_lock(&row.session_id)?.0.try_lock().is_err() {
+        return Ok(false);
+    }
+    match Sail::open().and_then(|s| s.get(&row.box_id)) {
+        Ok(b) => Ok(!b.ended()),
+        Err(e) if e.not_found() => Ok(false),
+        Err(e) => Err(setup::said(e)),
+    }
+}
+
+/// Count a failed try; an error while there are tries left.
+fn fetch_failed(db: &Db, row: &RemoteBox, why: &str) -> Result<(), String> {
+    let tries = db
+        .remote_files_failed(&row.external_id)
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    if tries < FETCH_TRIES {
+        return Err(format!(
+            "{NOT_FETCHED} (try {tries} of {FETCH_TRIES}): {why}"
+        ));
+    }
+    Ok(())
+}
+
+/// Only a link brings the transcript and the documents of a box: start one for
+/// that long, and put the box to sleep through it.
+fn fetch_files(db: &Db, sess: &Session) -> Result<(), String> {
+    // Nobody types into the pane meanwhile: it ends at once.
+    let _quiet =
+        crate::commands::try_stop_lock(&sess.name).ok_or("a message is on its way to it")?;
+    session::attach(sess).map_err(|e| e.to_string())?;
+    let fetched = sleep_through_link(sess);
+    session::kill_tmux(&sess.name);
+    let _ = std::fs::remove_file(session::ready_marker(&sess.name));
+    fetched?;
+    let row = db.remote_of(&sess.id)?;
+    if row.is_none_or(|r| r.files_at == 0) {
+        return Err("not all of them came".into());
+    }
+    Ok(())
+}
+
+fn sleep_through_link(sess: &Session) -> Result<(), String> {
+    let started = Instant::now();
+    loop {
+        let why = match super::ask(sess, "status", Duration::from_secs(5)) {
+            Ok(v) if v["connected"] == true => break,
+            Ok(v) => v["error"].as_str().unwrap_or("no connection").to_string(),
+            Err(e) if !session::tmux_alive(&sess.name) => return Err(e),
+            Err(e) => e,
+        };
+        if started.elapsed() > FETCH_LIMIT {
+            return Err(why);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let left = FETCH_LIMIT.saturating_sub(started.elapsed());
+    super::ask(sess, "sleep", left.max(Duration::from_secs(10))).map(|_| ())
 }
 
 /// What the end of a box that another process ended came to.
@@ -47,10 +143,14 @@ fn ended_before(session_id: &str) -> Saved {
     }
 }
 
-/// `end` for a box whose session may be gone. `apply` as in `save_box`.
+/// `end` for a box whose session may be gone: only its git work is saved.
+/// `apply` as in `save_box`.
 pub fn end_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
-    // `cleanup_done` and `end_done_boxes` run on two threads of the watcher.
-    let _lock = crate::lead::lock(&format!("remote-end-{}", row.session_id))?;
+    let _lock = end_lock(&row.session_id)?;
+    end_locked(db, row, apply)
+}
+
+fn end_locked(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
     let live = db.remote_of(&row.session_id)?;
     if live.is_none_or(|r| r.external_id != row.external_id) {
         return Ok(ended_before(&row.session_id));
@@ -521,6 +621,34 @@ fn list_text(db: &Db) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_box_ends_without_its_last_files_after_three_tries() {
+        let db = Db::open_in_memory().unwrap();
+        let row = RemoteBox {
+            external_id: "x".into(),
+            session_id: "s".into(),
+            state: super::super::RUNNING.into(),
+            ..Default::default()
+        };
+        db.remote_add(&row).unwrap();
+        for n in 1..=2 {
+            let e = fetch_failed(&db, &row, "no Sail").unwrap_err();
+            assert!(
+                e.contains(&format!("try {n} of 3")) && e.contains("no Sail"),
+                "{e}"
+            );
+        }
+        assert_eq!(fetch_failed(&db, &row, "no Sail"), Ok(()));
+        // Files are here only as long as the box sleeps.
+        let files = |db: &Db| db.remote_of("s").unwrap().unwrap().files_at;
+        db.remote_files_here("x", 7).unwrap();
+        db.remote_set_state("x", super::super::SLEEPING, "")
+            .unwrap();
+        assert_eq!(files(&db), 7);
+        db.remote_set_state("x", super::super::RUNNING, "").unwrap();
+        assert_eq!(files(&db), 0);
+    }
 
     #[test]
     fn the_watcher_waits_for_work_but_not_when_it_hangs() {
