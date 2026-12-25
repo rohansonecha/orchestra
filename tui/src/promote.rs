@@ -105,7 +105,7 @@ pub fn promote(
     let mut old = sess.clone_for_read();
     let old_dir = PathBuf::from(&old.worktree_path);
     let place = place(&sess, worktree, &session::load_sessions())?;
-    let brief = brief_in_prompt(&sess.prompt);
+    let brief = brief_of(db, &parent.id, &sess);
     let parent_title = lead::task_title(db, parent);
     let parent_session = db.orchestrator_of(&parent.id).unwrap_or_default();
     // Only a worker that gets a new worktree leaves edits behind.
@@ -344,6 +344,15 @@ fn uncommitted_files(dir: &Path) -> usize {
     repo::git(dir, &["status", "--porcelain"]).map_or(0, |s| s.lines().count())
 }
 
+/// The brief `sess` was last handed as a worker of `task_id`.
+fn brief_of(db: &Db, task_id: &str, sess: &Session) -> Option<PathBuf> {
+    db.worker_briefs(task_id)
+        .into_iter()
+        .rfind(|b| b.session_id == sess.id)
+        .map(|b| PathBuf::from(b.path))
+        .or_else(|| brief_in_prompt(&sess.prompt))
+}
+
 /// The brief a worker's first prompt names (`task::worker_prompt`).
 fn brief_in_prompt(prompt: &str) -> Option<PathBuf> {
     prompt
@@ -421,6 +430,7 @@ fn message(title: &str, parent: &str, plan: &Path, was_working: bool) -> String 
 mod tests {
     use super::*;
     use crate::classify::IngestKind;
+    use crate::db::WorkerBrief;
     use crate::repo::tests::sh;
 
     fn sess(name: &str, dir: &Path) -> Session {
@@ -452,6 +462,25 @@ mod tests {
         let prompt = crate::task::worker_prompt(Role::Implementer, "T", "t1", brief);
         assert_eq!(brief_in_prompt(&prompt).as_deref(), Some(brief));
         assert_eq!(brief_in_prompt("do x"), None);
+    }
+
+    #[test]
+    fn brief_of_prefers_the_one_handed_last() {
+        let mut db = Db::open_in_memory().unwrap();
+        let task = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let mut worker = sess("w", Path::new("/r"));
+        worker.prompt = "Your brief: /x/first.md\n".into();
+        let brief = |db: &Db| brief_of(db, &task.id, &worker).unwrap();
+        assert_eq!(brief(&db), Path::new("/x/first.md"));
+        let handed = WorkerBrief {
+            path: "/x/second.md".into(),
+            role: Role::Implementer,
+            session_id: worker.id.clone(),
+        };
+        db.set_worker_brief(&task.id, &handed).unwrap();
+        assert_eq!(brief(&db), Path::new("/x/second.md"));
     }
 
     #[test]

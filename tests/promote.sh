@@ -64,9 +64,9 @@ transcript() { # transcript <session>: the conversation Claude Code would have
 talk() { cat "$HOME"/.claude/projects/*/"$(field "$1" id)".jsonl; }
 heard() { talk "$1" | grep -qF -- "$2"; }
 promote() { run_in "$HOME" task worker promote "$@" --task "$PARENT"; }
-worker() { # worker: starts another implementer and prints its name
+worker() { # worker [<brief>]: starts another implementer and prints its name
     sleep 1.1 # workers are named after the current second
-    run_in "$HOME" task worker start --task "$PARENT" --role implementer --brief "$BRIEF" --parallel
+    run_in "$HOME" task worker start --task "$PARENT" --role implementer --brief "${1:-$BRIEF}" --parallel
     sed -n 's/^Started implementer \([^ ]*\) .*/\1/p' <<<"$OUT"
 }
 ready() { [ -e "$HOME/.orchestra/sessions/$1.ready" ]; }
@@ -91,8 +91,10 @@ SHARED="$(field "$ORCH" worktree_path)"
 BRIEF="$HOME/.orchestra/tasks/$PARENT/impl-plan.md"
 mkdir -p "$(dirname "$BRIEF")"
 printf '> status: in_progress; waiting_for: none; round: 1\n\n# the brief\n' > "$BRIEF"
-W1="$(worker)"; W2="$(worker)"; W3="$(worker)"
-for s in "$ORCH" "$W1" "$W2" "$W3"; do transcript "$s"; wait_ready "$s"; done
+CHAT="$(dirname "$BRIEF")/brief-chat.md"
+printf '> status: in_progress; waiting_for: none; round: 1\n\n# the chat\n' > "$CHAT"
+W1="$(worker)"; W2="$(worker)"; W3="$(worker)"; W4="$(worker "$CHAT")"
+for s in "$ORCH" "$W1" "$W2" "$W3" "$W4"; do transcript "$s"; wait_ready "$s"; done
 echo two > "$SHARED/a.txt"
 echo new > "$SHARED/new.txt"
 
@@ -177,6 +179,20 @@ until_true 60 heard "$ORCH" "$REPORT" || true
 check "report: entered" "$(has "$REPORT" "$(cat "$HOME/fake-entered")")" yes
 check "report: to the parent's orchestrator" "$(heard "$ORCH" "$REPORT" && echo yes)" yes
 check "report: not to the sub-task" "$(heard "$W1" "$REPORT" && echo yes || echo no)" no
+
+echo "--- a worker with a brief of its own ---"
+promote "$W4"
+check "own brief: exit 0" "$RC" 0
+check "own brief: plan.md names it" \
+    "$(has "$CHAT" "$(cat "$HOME/.orchestra/tasks/$(task_of "$W4")/plan.md")")" yes
+sed -i '1s/.*/> status: done; waiting_for: orchestrator; round: 1/' "$CHAT"
+REPORT="brief-chat.md is done and waiting for you"
+until_true 60 heard "$ORCH" "$REPORT" || true
+check "own brief: its status reaches the parent" "$(heard "$ORCH" "$REPORT" && echo yes)" yes
+run_in "$HOME" task worker start --task "$PARENT" --role implementer --brief "$CHAT"
+check "own brief: the next round goes to the sub-task" "$RC $OUT" "0 Sent the brief to implementer $W4."
+
+echo "--- the parent hears of Done ---"
 run_in "$HOME" task move done --task "$SUB"
 check "done: exit 0" "$RC" 0
 DONE_NOTICE='reached Done. Run orchestra task status'
