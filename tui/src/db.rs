@@ -1200,7 +1200,9 @@ impl Db {
         self.remote_rows("WHERE ended_at = 0 ORDER BY created_at, rowid", [])
     }
 
-    /// A box seen in `state` now. One that ended keeps its state.
+    /// A box seen in `state` now. One that ended keeps its state. `ran_at`
+    /// is after every save so far while it runs, and when it is found asleep
+    /// without us: then it ran until some time we do not know.
     pub fn remote_set_state(
         &self,
         external_id: &str,
@@ -1210,9 +1212,16 @@ impl Db {
         let awake = state == crate::remote::RUNNING;
         self.conn.execute(
             "UPDATE remote_boxes SET state = ?2, error = ?3,
-                 ran_at = CASE WHEN ?4 THEN ?5 ELSE ran_at END
+                 ran_at = CASE WHEN ?4 OR (?2 = ?6 AND state <> ?6) THEN ?5 ELSE ran_at END
              WHERE external_id = ?1 AND ended_at = 0",
-            params![external_id, state, error, awake, session::unix_now() as i64],
+            params![
+                external_id,
+                state,
+                error,
+                awake,
+                session::unix_now() as i64 + 1,
+                crate::remote::SLEEPING
+            ],
         )?;
         Ok(())
     }

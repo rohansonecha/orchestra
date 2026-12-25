@@ -1136,7 +1136,8 @@ pub(crate) fn followed(sess: &Session, procs: &[ClaudeProc]) -> Session {
 }
 
 fn follow_claude_rotation_in(procs: &[ClaudeProc], sess: &mut Session) -> bool {
-    if sess.backend != Backend::Claude {
+    // The link follows a remote session (remote/link.rs).
+    if sess.backend != Backend::Claude || sess.remote {
         return false;
     }
     let current = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
@@ -1353,6 +1354,7 @@ fn agent_env_command(sess: &Session) -> String {
 }
 
 /// The shell pieces `wrapper_script` puts together.
+#[derive(Clone, Copy)]
 struct Wrapper<'a> {
     agent_env: &'a str,
     ready_check: &'a str,
@@ -1520,17 +1522,6 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Backend::Pi => format!("tmux capture-pane -t {name} -p 2>/dev/null | grep -qE '[%?]/'"),
         _ => format!("[ \"$(tmux capture-pane -t {name} -p 2>/dev/null | grep -c .)\" -ge 3 ]"),
     };
-    // Without its files PATH would name a folder that is missing.
-    let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
-        Some((repo, _)) => match crate::cargo_share::write_setup(&repo) {
-            Ok(()) => cargo_env_line(sess),
-            Err(e) => {
-                eprintln!("cargo setup for {}: {e}", repo.display());
-                String::new()
-            }
-        },
-        None => String::new(),
-    };
     // `*`: a rename moves the folder while the wrapper runs.
     let read_prompt = match prompt {
         Some(_) => format!(
@@ -1544,17 +1535,57 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
         Some(_) => format!("{} forget-prompt {}", sq(&orchestra_bin()), sq(&sess.id)),
         None => "true".to_string(),
     };
-    let cmd_str = wrapper_script(&Wrapper {
+    let wrapper = Wrapper {
         agent_env: &agent_env_command(sess),
         ready_check: &ready_check,
         ready_marker: &ready_marker,
-        cargo_env: &cargo_env,
+        cargo_env: "",
         unstarted: &format!("{} unstarted {}", sq(&orchestra_bin()), sq(&sess.id)),
         read_prompt: &read_prompt,
         forget_prompt: &forget_prompt,
         first: &launch.first,
         restart: &launch.restart,
-    });
+    };
+    let cmd_str = if sess.remote {
+        // The script runs in the box, which shares no cargo folder; the link
+        // here touches the marker.
+        let there = Wrapper {
+            ready_check: "true",
+            ready_marker: "/tmp/orchestra-ready",
+            ..wrapper
+        };
+        // A conversation that has begun needs no prompt.
+        let again = Wrapper {
+            read_prompt: "",
+            forget_prompt: "true",
+            first: &launch.restart,
+            ..there
+        };
+        let spec = crate::remote::StartSpec {
+            run: crate::remote::run_name(sess),
+            script: wrapper_script(&there),
+            again: wrapper_script(&again),
+            cwd: sess.worktree_path.clone(),
+            env: crate::remote::link::agent_vars(),
+        };
+        crate::remote::link::prepare(sess, &spec)?
+    } else {
+        // Without its files PATH would name a folder that is missing.
+        let cargo_env = match crate::worktree::enclosing(Path::new(&sess.worktree_path)) {
+            Some((repo, _)) => match crate::cargo_share::write_setup(&repo) {
+                Ok(()) => cargo_env_line(sess),
+                Err(e) => {
+                    eprintln!("cargo setup for {}: {e}", repo.display());
+                    String::new()
+                }
+            },
+            None => String::new(),
+        };
+        wrapper_script(&Wrapper {
+            cargo_env: &cargo_env,
+            ..wrapper
+        })
+    };
 
     // Write ~/.tmux.conf if it doesn't exist. The tmux server reads this
     // file on startup (before creating any sessions), so settings like
@@ -2380,6 +2411,13 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
                 crate::watch::log(&format!("{} not stopped: {e}", sess.name));
                 return false;
             }
+        }
+    }
+    if sess.remote && tmux_alive(&sess.name) {
+        // Its work comes here first. One that fails is saved at the box's end.
+        let slept = crate::remote::ask(sess, "sleep", std::time::Duration::from_secs(30));
+        if let Err(e) = slept {
+            crate::remote::log(&format!("{}: stopped without sleep: {e}", sess.name));
         }
     }
     // Another board may have stopped it just before this one got the lock.

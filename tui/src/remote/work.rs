@@ -278,8 +278,13 @@ pub fn apply(dir: &Path, snap: &Snap, last: Option<(&str, &str)>) -> Result<Appl
     if now.same_work(&snap.head, &snap.tree) {
         return Ok(Applied::Same);
     }
-    if last.is_some_and(|(head, tree)| !now.same_work(head, tree)) {
-        return Ok(Applied::Changed);
+    if let Some((head, tree)) = last {
+        // Work that `snap` was merged with is in it: nothing is lost.
+        let within = |a: &str, b: &str| git(dir, &["merge-base", "--is-ancestor", a, b]).is_ok();
+        let merged = within(&now.wip, &snap.wip) && !within(&now.wip, head);
+        if !now.same_work(head, tree) && !merged {
+            return Ok(Applied::Changed);
+        }
     }
     // With every file in the index, those `snap` does not have are removed.
     git(dir, &["read-tree", &now.tree])?;
@@ -382,6 +387,25 @@ mod tests {
             git(&a, &["rev-parse", &format!("{NS}/head")]).unwrap(),
             snap.head
         );
+        // Merged by hand here, it goes back and nothing is left to do.
+        sh(&a, &["commit", "-q", "-am", "ours"]);
+        sh(&a, &["merge", "-q", "-X", "ours", "-m", "both", &snap.wip]);
+        assert_eq!(carry(&a, &b, &start).1, Applied::Done);
+        assert_eq!(status(&b), "");
+        assert_eq!(std::fs::read_to_string(b.join("edit")).unwrap(), "ours");
+    }
+
+    #[test]
+    fn a_branch_moved_back_here_is_left_alone() {
+        let (_tmp, a, b) = two();
+        std::fs::write(a.join("x"), "x").unwrap();
+        sh(&a, &["add", "."]);
+        sh(&a, &["commit", "-q", "-m", "x"]);
+        let start = snapshot(&b).unwrap();
+        let (one, _) = carry(&a, &b, &start);
+        sh(&a, &["reset", "-q", "--hard", "HEAD~1"]);
+        std::fs::write(b.join("edit"), "more").unwrap();
+        assert_eq!(carry(&b, &a, &one).1, Applied::Changed);
     }
 
     #[test]

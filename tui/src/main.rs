@@ -328,6 +328,9 @@ fn main() -> anyhow::Result<()> {
             "remote-host" => {
                 return remote::host::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
             }
+            "remote-link" => {
+                return remote::link::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
+            }
             "remote-snapshot" | "remote-apply" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 let done = if cmd == "remote-apply" {

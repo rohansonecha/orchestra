@@ -2834,6 +2834,21 @@ impl App {
             return true;
         }
         #[cfg_attr(test, allow(unreachable_code))]
+        if self.sessions[idx].remote {
+            // Its box may have to wake first.
+            let (sess, key) = (self.sessions[idx].clone_for_read(), key.to_string());
+            std::thread::spawn(move || {
+                if let Err(e) = crate::remote::wake(&sess) {
+                    crate::remote::log(&format!("{}: key not sent: {e}", sess.name));
+                    return;
+                }
+                let _ = crate::tmux::cmd(["send-keys", "-t", &exact_pane(&sess.name), &key])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            });
+            return true;
+        }
         let ok = crate::tmux::cmd(["send-keys", "-t", &exact_pane(&name), key])
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -4409,6 +4424,7 @@ impl App {
                                 mode: None,
                                 said: None,
                                 model: task_model,
+                                remote: crate::remote::by_default(&project),
                             },
                         )?;
                         let said = format!(
@@ -4795,7 +4811,15 @@ impl App {
         reason: session::StopReason,
         idle_minutes: u64,
     ) -> bool {
-        let stopped = self.change_session(idx, |s| session::stop(s, reason, idle_minutes));
+        let s = &self.sessions[idx];
+        let stopped = if s.remote && !cfg!(test) {
+            // Its box saves the work first: not on the main loop.
+            let mut copy = s.clone_for_read();
+            std::thread::spawn(move || session::stop(&mut copy, reason, idle_minutes));
+            true
+        } else {
+            self.change_session(idx, |s| session::stop(s, reason, idle_minutes))
+        };
         if stopped {
             self.reloaded_here = Some(Instant::now());
         }

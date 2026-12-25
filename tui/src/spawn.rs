@@ -11,6 +11,7 @@ use crate::db::Db;
 use crate::message::Message;
 use crate::paths;
 use crate::phases::Phases;
+use crate::remote;
 use crate::repo;
 use crate::session::{self, Session};
 use crate::switch::{self, Target};
@@ -41,6 +42,8 @@ pub struct Request {
     pub said: Option<String>,
     /// The whole task's model; None = each phase's.
     pub model: Option<Target>,
+    /// Run its agent on a Sailbox.
+    pub remote: bool,
 }
 
 /// Footer appended to a spawned task's prompt so the new agent knows where
@@ -222,10 +225,19 @@ pub fn create(db: &mut Db, req: &Request) -> Result<(Session, Vec<String>), Stri
         db.phase_target(&req.phase).as_ref(),
         &config,
     );
+    if req.remote {
+        if req.no_repo.is_some() {
+            return Err("a remote agent needs a git repository: drop --no-repo".into());
+        }
+        if let Some(e) = remote::setup::refusal_for(target.backend) {
+            return Err(e);
+        }
+    }
     let title = req.title.clone().filter(|t| !t.trim().is_empty());
     let name = session::generate_name(title.as_deref().unwrap_or(prompt));
     let mut sess = Session::new(name, prompt.to_string(), String::new(), target.backend);
     sess.model = target.model.clone();
+    sess.remote = req.remote;
     sess.title = title;
 
     let repo = match &req.no_repo {
@@ -285,6 +297,7 @@ fn start(db: &mut Db, req: &Request, sess: &Session, label: &str) -> Result<(), 
             session::spawn(sess).map_err(|e| format!("{} spawn failed: {e}", sess.backend.as_str()))
         });
     if started.is_err() {
+        let _ = db.remote_want_end(&sess.id);
         let _ = db.delete_task(&rec.id);
     }
     started
@@ -353,6 +366,10 @@ Start a Kanban task from the current orchestra session (or --from).
                       the origin's repo comes last)
   --no-repo           run in the current directory without a repo or
                       worktree; without it, a task with no repo is refused
+  --remote            run the agent on its own Sailbox, which sleeps while it
+                      waits; needs a repo and SAIL_API_KEY (claude or pi)
+  --local             run it here (default, unless the project is in
+                      remote.projects of ~/.orchestra/config.json)
   --title <title>     card title, and the session's name from its first words
                       (default: generated; the name from the prompt)
   --autopilot         the orchestrator passes the approval points itself
@@ -374,6 +391,8 @@ pub struct CliArgs {
     pub project: Option<String>,
     pub repo: Option<PathBuf>,
     pub no_repo: bool,
+    /// --remote or --local; None: as the project says.
+    pub remote: Option<bool>,
     pub title: Option<String>,
     pub from: Option<String>,
     pub autopilot: bool,
@@ -412,6 +431,8 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
             "--autopilot" => a.autopilot = true,
             "--loop" => a.r#loop = true,
             "--no-repo" => a.no_repo = true,
+            "--remote" => a.remote = Some(true),
+            "--local" => a.remote = Some(false),
             "--phase" => {
                 let v = val("--phase")?;
                 a.phase = Some(
@@ -448,6 +469,9 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
     }
     if a.no_repo && a.repo.is_some() {
         return Err("pick one of --repo and --no-repo".into());
+    }
+    if a.no_repo && a.remote == Some(true) {
+        return Err("a remote agent needs a git repository: drop --no-repo".into());
     }
     Ok(a)
 }
@@ -531,6 +555,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
     let what = if a.sub { "sub-task" } else { "task" };
 
+    let remote = a
+        .remote
+        .unwrap_or_else(|| !a.no_repo && remote::by_default(&project));
+
     let title = a.title.clone().or_else(|| classify::short_title(&a.prompt));
     let (sess, warnings) = create(
         &mut db,
@@ -547,6 +575,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             mode: a.mode(),
             said: a.said.clone(),
             model,
+            remote,
         },
     )?;
     for w in &warnings {
@@ -557,7 +586,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         .map(|(t, _)| db.task_mode(&t.id).mode)
         .unwrap_or_default();
     println!(
-        "Started {what} \"{}\" ({}) in {project} · {} · {} · {}{}",
+        "Started {what} \"{}\" ({}) in {project} · {} · {} · {}{}{}",
         sess.display_title(),
         sess.name,
         phases.label(&phase),
@@ -571,6 +600,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             .as_deref()
             .map(|b| format!(" · branch {b}"))
             .unwrap_or_else(|| format!(" · no worktree, runs in {}", sess.worktree_path)),
+        remote::on_a_box(&sess),
     );
     Ok(())
 }
@@ -801,6 +831,7 @@ mod tests {
                 mode: None,
                 said: None,
                 model: None,
+                remote: false,
             },
         )
         .unwrap_err();

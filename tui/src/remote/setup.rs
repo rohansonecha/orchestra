@@ -54,16 +54,21 @@ pub struct Ready {
     pub replaced: bool,
 }
 
-/// Why `sess` cannot run on a Sailbox; checked before anything is made.
-pub fn refusal(sess: &Session) -> Option<String> {
-    if sess.backend == Backend::Codex {
+/// Why no agent of this kind can run on a Sailbox.
+pub fn refusal_for(backend: Backend) -> Option<String> {
+    if backend == Backend::Codex {
         return Some("Codex cannot run on a Sailbox yet: use claude or pi".into());
     }
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Some("remote agents need orchestra on Linux x86_64".into());
     }
-    if let Err(e) = Sail::open() {
-        return Some(said(e));
+    Sail::open().err().map(said)
+}
+
+/// Why `sess` cannot run on a Sailbox; checked before anything is made.
+pub fn refusal(sess: &Session) -> Option<String> {
+    if let Some(e) = refusal_for(sess.backend) {
+        return Some(e);
     }
     if !repo::is_inside_repo(Path::new(&sess.worktree_path)) {
         return Some(format!(
