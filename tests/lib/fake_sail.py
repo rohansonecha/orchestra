@@ -30,6 +30,8 @@ HOME = os.environ["HOME"]
 KEY = os.environ["FAKE_SAIL_KEY"]
 LOCK = threading.RLock()
 BOXES, POLICIES, SECRETS, LOG = {}, {}, {}, []
+CALLS = []  # method and path of every request but the tests' own
+REFUSE = {"create": 0, "file": 0, "policy": 0}  # how many of the next ones fail
 
 
 def unshare_command():
@@ -175,6 +177,14 @@ class Box:
         }
 
 
+def refused(what):
+    with LOCK:
+        REFUSE[what] -= 1
+        if REFUSE[what] >= 0:
+            LOG.append(f"refused: {what}")
+        return REFUSE[what] >= 0
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -206,6 +216,8 @@ class Handler(BaseHTTPRequestHandler):
         if path[0] != "_test" and self.headers.get("Authorization") != f"Bearer {KEY}":
             return self.fail(401, "bad key")
         method = self.command
+        if path[0] != "_test":
+            CALLS.append(f"{method} {url.path}")
         body = lambda: json.loads(data or b"{}")
         match (method, *path):
             case ("POST", "apps", "find"):
@@ -218,6 +230,8 @@ class Handler(BaseHTTPRequestHandler):
                             return self.answer(200, x.json())
                     if b.get("egress_policy") not in POLICIES:
                         return self.fail(400, "no such policy")
+                    if refused("create"):
+                        return self.fail(400, "no box today")
                     x = Box(b)
                     BOXES[x.id] = x
                 return self.answer(201, x.json())
@@ -250,15 +264,20 @@ class Handler(BaseHTTPRequestHandler):
             case ("DELETE", "egress-policies", i):
                 if any(b.policy == i and b.status in ("running", "sleeping") for b in BOXES.values()):
                     return self.fail(409, "in use")
+                if refused("policy"):
+                    return self.fail(409, "in use elsewhere")
                 POLICIES.pop(i, None)
                 return self.answer(200)
             case ("GET", "_test", "state"):
                 boxes = {i: {**b.json(), "wakes": b.wakes, "dir": b.dir} for i, b in BOXES.items()}
                 return self.answer(200, {
-                    "boxes": boxes, "secrets": sorted(SECRETS), "log": LOG,
+                    "boxes": boxes, "secrets": sorted(SECRETS), "log": LOG, "calls": CALLS,
                     "policies": [p["name"] for p in POLICIES.values()]})
             case ("POST", "_test", "lose", box):
                 BOXES[box].end("failed")
+                return self.answer(200)
+            case ("POST", "_test", "refuse", what, n):
+                REFUSE[what] = int(n)
                 return self.answer(200)
             case ("POST", "_test", "reboot", box):
                 # As after a move to another machine: the disk, no processes.
@@ -304,6 +323,8 @@ class Handler(BaseHTTPRequestHandler):
                          json.dumps({"type": "exit", "return_code": r.returncode})]
                 return self.answer(200, raw="\n".join(lines).encode())
             case ("PUT", "files"):
+                if refused("file"):
+                    return self.fail(400, "no file today")
                 script = 'mkdir -p "$(dirname "$1")" && cat > "$1" && chmod "$2" "$1"'
                 r = x.run(["sh", "-c", script, "sh", q["path"], oct(int(q["mode"]))[2:], "file"], stdin=data)
                 return self.answer(200) if r.returncode == 0 else self.fail(500, r.stderr.decode())

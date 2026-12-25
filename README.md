@@ -279,9 +279,11 @@ It needs `SAIL_API_KEY` in `~/.orchestra/env` and a git repo, and works for Clau
 
 The session behaves like a local one: the same pane, board, messages, approvals and phone page. Paths in the box are the same as here. Around it:
 
-- **Work comes back by itself.** Commits, uncommitted and untracked files arrive in the session's worktree after every turn, and before a document or an `orchestra task` command of the agent takes effect. Files you change here are sent before the next message. When both sides changed, nothing is overwritten: the agent's work is kept under `refs/orchestra/remote/<id>/`, and the task's orchestrator is told.
+- **Work comes back by itself.** Commits, uncommitted and untracked files arrive in the session's worktree after every turn, and before a document or an `orchestra task` command of the agent takes effect. Files you change here are sent before the next message. When both sides changed, nothing is overwritten: the agent is given your version to merge in its box, and its own is also kept here under `refs/orchestra/remote/<id>/` until then.
 - **It sleeps while it waits.** A minute after the agent stopped to wait, its box sleeps, and a message, a key in the pane or an answer to its question wakes it within a few seconds. Looking at the board or the pane does not. The row, the card and `orchestra task status` show `☁ asleep · $0.12`; the cost is Sail's estimate and lags a few minutes.
 - **It ends with the task.** Moving a task to Done, or deleting the session, saves the work and ends the box. `orchestra watch` also ends boxes of this machine that no session uses. A box that is lost is replaced, with the work and the conversation as they were at the last save.
+- **`orchestra watch` looks after boxes**: it reads costs, renews tokens, and ends what nobody uses. `orchestra spawn --remote`, `orchestra remote` and `orchestra task` start it, like the board and `orchestra serve`.
+- **A copy runs where the original runs.** `/branch`, a fork, `/spawn` and `/subtask` of a session on a Sailbox start one on its own Sailbox, with the work so far.
 
 | A box | |
 |---|---|

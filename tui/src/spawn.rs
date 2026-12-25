@@ -602,6 +602,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             .unwrap_or_else(|| format!(" · no worktree, runs in {}", sess.worktree_path)),
         remote::on_a_box(&sess),
     );
+    if sess.remote {
+        // It reads costs, renews tokens and ends boxes nobody uses.
+        crate::watch::ensure();
+    }
     Ok(())
 }
 

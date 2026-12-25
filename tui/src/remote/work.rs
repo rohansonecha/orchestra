@@ -233,9 +233,65 @@ pub fn bundle(
     Ok(true)
 }
 
+/// What `import` must not lose: work that its refs name and nothing else has.
+pub struct Keep<'a> {
+    /// The refs such work gets: `<under>/<unix time>/head` and `/wip`.
+    pub under: String,
+    /// The worktree this is about, if it is there.
+    pub worktree: Option<&'a Path>,
+    /// The tree both sides had last.
+    pub agreed: &'a str,
+}
+
+impl Keep<'_> {
+    /// Keep what `<ns>/head` and `<ns>/wip` name now, unless it is part of
+    /// `new` or of the worktree, or both sides went on from it.
+    fn old(&self, repo: &Path, ns: &str, new: &Snap) -> Result<(), String> {
+        let find = |name: String| git(repo, &["rev-parse", "--verify", "--quiet", &name]).ok();
+        let (Some(head), Some(wip)) = (find(format!("{ns}/head")), find(format!("{ns}/wip")))
+        else {
+            return Ok(());
+        };
+        let within = |a: &str, b: &str| git(repo, &["merge-base", "--is-ancestor", a, b]).is_ok();
+        let mut here = None;
+        let mut safe = |commit: &str| -> Result<bool, String> {
+            let tree = git(repo, &["rev-parse", &format!("{commit}^{{tree}}")])?;
+            if within(commit, &new.wip) || tree == new.tree || tree == self.agreed {
+                return Ok(true);
+            }
+            let Some(dir) = self.worktree else {
+                return Ok(false);
+            };
+            if here.is_none() {
+                here = Some(snapshot(dir)?);
+            }
+            let Some(now) = &here else { return Ok(false) };
+            Ok(tree == now.tree || within(commit, &now.wip))
+        };
+        if safe(&wip)? && safe(&head)? {
+            return Ok(());
+        }
+        let mut at = crate::session::unix_now();
+        while find(format!("{}/{at}/wip", self.under)).is_some() {
+            at += 1;
+        }
+        for (name, hash) in [("head", &head), ("wip", &wip)] {
+            let to = format!("{}/{at}/{name}", self.under);
+            git(repo, &["update-ref", &to, hash])?;
+        }
+        Ok(())
+    }
+}
+
 /// Take `snap` into `repo` as `<ns>/head` and `<ns>/wip`. `bundle` is None
-/// when it held nothing new.
-pub fn import(repo: &Path, bundle: Option<&Path>, ns: &str, snap: &Snap) -> Result<(), String> {
+/// when it held nothing new. `keep`: what these refs named must stay.
+pub fn import(
+    repo: &Path,
+    bundle: Option<&Path>,
+    ns: &str,
+    snap: &Snap,
+    keep: Option<&Keep>,
+) -> Result<(), String> {
     snap.check()?;
     if let Some(b) = bundle {
         let file = b.to_string_lossy();
@@ -244,7 +300,7 @@ pub fn import(repo: &Path, bundle: Option<&Path>, ns: &str, snap: &Snap) -> Resu
         let specs: Vec<String> = ["head", "wip"]
             .iter()
             .filter(|n| heads.lines().any(|l| l.ends_with(&format!(" {OUT}/{n}"))))
-            .map(|n| format!("+{OUT}/{n}:{ns}/{n}"))
+            .map(|n| format!("{OUT}/{n}"))
             .collect();
         let mut args = vec![
             "-c",
@@ -259,12 +315,14 @@ pub fn import(repo: &Path, bundle: Option<&Path>, ns: &str, snap: &Snap) -> Resu
         args.extend(specs.iter().map(String::as_str));
         git(repo, &args)?;
     }
+    if git(repo, &["rev-parse", &format!("{}^{{tree}}", snap.wip)])? != snap.tree {
+        return Err("the Sailbox sent a bad snapshot".into());
+    }
+    if let Some(k) = keep {
+        k.old(repo, ns, snap)?;
+    }
     for (name, hash) in [("head", &snap.head), ("wip", &snap.wip)] {
         git(repo, &["update-ref", &format!("{ns}/{name}"), hash])?;
-    }
-    let tree = git(repo, &["rev-parse", &format!("{ns}/wip^{{tree}}")])?;
-    if tree != snap.tree {
-        return Err("the Sailbox sent a bad snapshot".into());
     }
     Ok(())
 }
@@ -326,7 +384,7 @@ mod tests {
         let have = [last.head.clone(), last.wip.clone(), "f".repeat(40)];
         let new = bundle(from, &snap, &have, &[], &f.0).unwrap();
         assert_eq!(new, f.0.exists());
-        import(to, new.then_some(&f.0), NS, &snap).unwrap();
+        import(to, new.then_some(&f.0), NS, &snap, None).unwrap();
         let applied = apply(to, &snap, Some((&last.head, &last.tree))).unwrap();
         (snap, applied)
     }
@@ -441,6 +499,41 @@ mod tests {
     }
 
     #[test]
+    fn work_that_is_nowhere_else_is_kept() {
+        let (_tmp, a, b) = two();
+        let kept = |agreed: &str, worktree: Option<&Path>, new: &Snap| {
+            let k = Keep {
+                under: "refs/orchestra/kept/x".into(),
+                worktree,
+                agreed,
+            };
+            import(&b, None, NS, new, Some(&k)).unwrap();
+            let refs = git(&b, &["for-each-ref", "--format=%(objectname)", &k.under]).unwrap();
+            refs.lines().map(str::to_string).collect::<Vec<_>>()
+        };
+        let first = snapshot(&b).unwrap();
+        std::fs::write(a.join("edit"), "from the box").unwrap();
+        let aside = snapshot(&a).unwrap();
+        let f = Temp::new("bundle");
+        bundle(&a, &aside, &[], &[], &f.0).unwrap();
+        import(&b, Some(&f.0), NS, &aside, None).unwrap();
+        // The same again, or what both sides had: nothing to keep.
+        assert!(kept("", Some(&b), &aside).is_empty());
+        assert!(kept(&aside.tree, None, &first).is_empty());
+        // Refs that name the older work now: it is part of the worktree.
+        assert!(kept("", Some(&b), &aside).is_empty());
+        std::fs::write(b.join("edit"), "from here").unwrap();
+        let here = snapshot(&b).unwrap();
+        assert_eq!(
+            kept("", Some(&b), &here),
+            [aside.head.clone(), aside.wip.clone()]
+        );
+        // Twice in the same second.
+        import(&b, None, NS, &aside, None).unwrap();
+        assert_eq!(kept("", Some(&b), &here).len(), 4);
+    }
+
+    #[test]
     fn hooks_in_the_tree_do_not_run() {
         use std::os::unix::fs::PermissionsExt;
         let (tmp, a, b) = two();
@@ -473,7 +566,7 @@ mod tests {
                 wip: bad.into(),
                 ..good.clone()
             };
-            assert!(import(&a, None, NS, &snap).is_err());
+            assert!(import(&a, None, NS, &snap, None).is_err());
             assert!(apply(&a, &snap, None).is_err());
         }
         // Hashes that do not belong together.
@@ -481,6 +574,6 @@ mod tests {
             tree: "a".repeat(40),
             ..good
         };
-        assert!(import(&a, None, NS, &snap).is_err());
+        assert!(import(&a, None, NS, &snap, None).is_err());
     }
 }

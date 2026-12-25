@@ -50,8 +50,8 @@ pub struct Ready {
     pub row: RemoteBox,
     /// It is new.
     pub new: bool,
-    /// It replaces one that was lost.
-    pub replaced: bool,
+    /// It replaces one that was lost, whose work was saved here at this time.
+    pub replaced: Option<u64>,
 }
 
 /// Why no agent of this kind can run on a Sailbox.
@@ -92,8 +92,9 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             Err(e) if e.not_found() => false,
             Err(e) => return Err(said(e)),
         };
-        if known && row.saved_at > 0 {
-            let (new, replaced) = (false, false);
+        if known && row.ready_at > 0 {
+            let replaced = lost_before(db, &row).map(|r| r.saved_at);
+            let new = false;
             return Ok(Ready { row, new, replaced });
         }
         if !known {
@@ -101,7 +102,6 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
         }
     }
     let before = db.remote_all_of(&sess.id);
-    let replaced = before.last().is_some_and(|r| r.state == super::LOST);
     let row = match db.remote_of(&sess.id) {
         Some(row) => row, // one whose making was cut short
         None => {
@@ -137,7 +137,11 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             row
         }
     };
-    let made = make(&sail, db, sess, &row, replaced, say);
+    let replaced = lost_before(db, &row);
+    let made = make(&sail, db, sess, &row, replaced.as_ref(), say).and_then(|()| {
+        db.remote_set_ready(&row.external_id, session::unix_now())
+            .map_err(|e| format!("DB write failed: {e}"))
+    });
     match made {
         Ok(()) => {
             let _ = db.remote_set_state(&row.external_id, super::RUNNING, "");
@@ -145,7 +149,7 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
             Ok(Ready {
                 row,
                 new: true,
-                replaced,
+                replaced: replaced.map(|r| r.saved_at),
             })
         }
         Err(e) => {
@@ -155,17 +159,29 @@ pub fn ensure_box(db: &Db, sess: &Session, say: &dyn Fn(&str)) -> Result<Ready, 
     }
 }
 
+/// The box that `row` replaces: the last one an agent ran in, if it was lost.
+/// Tries that did not get that far do not count.
+fn lost_before(db: &Db, row: &RemoteBox) -> Option<RemoteBox> {
+    let all = db.remote_all_of(&row.session_id);
+    all.into_iter()
+        .rev()
+        .find(|r| r.ready_at > 0 && r.external_id != row.external_id)
+        .filter(|r| r.state == super::LOST)
+}
+
 fn make(
     sail: &Sail,
     db: &Db,
     sess: &Session,
     row: &RemoteBox,
-    replaced: bool,
+    replaced: Option<&RemoteBox>,
     say: &dyn Fn(&str),
 ) -> Result<(), String> {
     let wt = Path::new(&sess.worktree_path);
     // First what can fail here, before a machine is started.
-    let (snap, bundle) = pack_repo(sess, replaced)?;
+    // Work of the lost box that is not in the worktree goes on, not what is.
+    let aside = replaced.filter(|_| super::kept_aside(&sess.id));
+    let (snap, bundle) = pack_repo(sess, aside.is_some())?;
     let files = pack_files(sess)?;
     let c = Config::load().remote;
     say(&format!(
@@ -245,16 +261,24 @@ fn make(
     }
     setup_scripts(sail, id, sess, row, say)?;
     start_host(sail, id)?;
-    // Both sides have this work now.
     let ns = super::namespace(&sess.id);
-    work::import(wt, None, &ns, &snap)?;
-    db.remote_set_saved(
-        &row.external_id,
-        &snap.head,
-        &snap.tree,
-        session::unix_now(),
-    )
-    .map_err(|e| format!("DB write failed: {e}"))
+    let keep = work::Keep {
+        under: super::kept_namespace(&sess.id),
+        worktree: Some(wt),
+        agreed: "",
+    };
+    work::import(wt, None, &ns, &snap, Some(&keep))?;
+    // Both sides have this work now. With work kept aside it is what they had
+    // before each changed it: so the agent is given our version to merge.
+    let (head, tree) = match aside {
+        Some(r) => (&r.last_head, &r.last_tree),
+        None => {
+            super::settle_aside(db, row);
+            (&snap.head, &snap.tree)
+        }
+    };
+    db.remote_set_saved(&row.external_id, head, tree, session::unix_now())
+        .map_err(|e| format!("DB write failed: {e}"))
 }
 
 /// git asks it for a password; the box has only a placeholder for one.
@@ -295,7 +319,7 @@ fn unpack(tar: &str) -> String {
 
 /// Put this program in the box.
 pub fn put_binary(sail: &Sail, id: &str) -> Result<(), String> {
-    let here = std::env::current_exe().map_err(|e| e.to_string())?;
+    let here = super::own_exe();
     let to = paths::state_dir().join("bin/orchestra");
     let to = to.to_string_lossy();
     // Renamed into place: the old one may be running.
@@ -395,26 +419,26 @@ fn setup_scripts(
 // ---------------------------------------------------------------------------
 
 /// The session's work and the history under it, as a bundle.
-fn pack_repo(sess: &Session, replaced: bool) -> Result<(work::Snap, work::Temp), String> {
+/// `aside`: the work kept aside, in place of what is in the worktree.
+fn pack_repo(sess: &Session, aside: bool) -> Result<(work::Snap, work::Temp), String> {
     let wt = Path::new(&sess.worktree_path);
     if work::git(wt, &["rev-parse", "--is-shallow-repository"])? == "true" {
         return Err("this repo is a shallow clone; run git fetch --unshallow first".into());
     }
     let mut snap = work::snapshot(wt)?;
-    // Work of the lost box that is not in the worktree goes on, not what is.
-    if replaced && super::kept_aside(&sess.id) {
+    if aside {
         let ns = super::namespace(&sess.id);
         let rev = |r: &str| work::git(wt, &["rev-parse", "--verify", &format!("{ns}/{r}")]);
         snap.head = rev("head")?;
         snap.wip = rev("wip")?;
         snap.tree = rev("wip^{tree}")?;
     }
-    let base = sess
-        .base_ref
-        .clone()
-        .or_else(|| repo::detect(wt).map(|r| r.base_ref))
+    // The base of a branched session is a commit, not a branch of the remote.
+    let base = [sess.base_ref.clone(), repo::detect(wt).map(|r| r.base_ref)]
+        .into_iter()
+        .flatten()
         .map(|b| format!("refs/remotes/{b}"))
-        .filter(|b| work::git(wt, &["rev-parse", "--verify", "--quiet", b]).is_ok());
+        .find(|b| work::git(wt, &["rev-parse", "--verify", "--quiet", b]).is_ok());
     let also: Vec<&str> = base.as_deref().into_iter().collect();
     let out = work::Temp::new("bundle");
     {
@@ -1008,6 +1032,46 @@ pub fn withdraw_access(sail: &Sail) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_box_is_replaced_over_failed_tries() {
+        let db = Db::open_in_memory().unwrap();
+        let add = |n: u32| {
+            let r = RemoteBox {
+                external_id: format!("i:s:{n}"),
+                session_id: "s".into(),
+                state: crate::remote::STARTING.into(),
+                created_at: 100 + u64::from(n),
+                ..Default::default()
+            };
+            db.remote_add(&r).unwrap();
+            r
+        };
+        let lost = |x: &str| {
+            db.remote_set_state(x, crate::remote::LOST, "").unwrap();
+            db.remote_ended(x, 200).unwrap();
+        };
+        let one = add(1);
+        assert_eq!(lost_before(&db, &one), None);
+        db.remote_set_ready(&one.external_id, 150).unwrap();
+        db.remote_set_saved(&one.external_id, "h", "t", 160)
+            .unwrap();
+        lost(&one.external_id);
+        // Never filled, and lost too.
+        let two = add(2);
+        assert_eq!(lost_before(&db, &two).unwrap().saved_at, 160);
+        lost(&two.external_id);
+        let three = add(3);
+        assert_eq!(
+            lost_before(&db, &three).unwrap().external_id,
+            one.external_id
+        );
+        db.remote_set_ready(&three.external_id, 300).unwrap();
+        assert!(lost_before(&db, &three).is_some());
+        // Ended by us: the next one replaces nothing.
+        db.remote_ended(&three.external_id, 400).unwrap();
+        assert_eq!(lost_before(&db, &add(4)), None);
+    }
 
     #[test]
     fn policy_for_claude_with_github() {

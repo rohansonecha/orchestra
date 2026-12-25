@@ -690,7 +690,10 @@ impl Link {
         let sess = self.sess.clone_for_read();
         let started = Instant::now();
         self.start_job(Job::Save, move |_| {
-            Event::Saved(started, Db::open_default().and_then(|db| super::save(&db, &sess)))
+            Event::Saved(
+                started,
+                Db::open_default().and_then(|db| super::save(&db, &sess)),
+            )
         });
     }
 
@@ -845,16 +848,16 @@ impl Link {
     }
 
     fn boxed(&mut self, r: setup::Ready) {
-        if r.replaced && r.new {
-            let boxes = self.db.remote_all_of(&self.sess.id);
-            let saved = boxes.iter().rev().nth(1).map_or(0, |b| b.saved_at);
-            let at = chrono::DateTime::from_timestamp(saved as i64, 0)
-                .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
-                .unwrap_or_default();
+        // Once for each box, also when this link ended before it could say so.
+        let marker = self.dir.join("replaced");
+        let told = std::fs::read_to_string(&marker).unwrap_or_default();
+        if let Some(saved) = r.replaced.filter(|_| told != r.row.external_id) {
+            let at = super::clock(saved);
             let text = format!(
                 "[orchestra] Your Sailbox was lost and replaced. Files are as they were at {at}; check them, then go on."
             );
             outbox::hold(&self.db, &self.sess, &text);
+            let _ = write_whole(&marker, r.row.external_id.as_bytes());
         }
         self.prepared = r.new;
         self.updated = r.new;

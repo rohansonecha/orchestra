@@ -4427,7 +4427,7 @@ impl App {
                                 mode: None,
                                 said: None,
                                 model: task_model,
-                                remote: crate::remote::by_default(&project),
+                                remote: origin.remote || crate::remote::by_default(&project),
                             },
                         )?;
                         let said = format!(
@@ -4543,6 +4543,7 @@ impl App {
             src.backend,
         );
         dst.model = src.model.clone();
+        dst.remote = src.remote;
         dst.title = Some(if name.is_empty() {
             format!("{} (branch)", src.display_title())
         } else {
@@ -4629,6 +4630,7 @@ impl App {
         };
         let mut dst = Session::new(name.clone(), src.prompt.clone(), String::new(), src.backend);
         dst.model = src.model.clone();
+        dst.remote = src.remote;
         dst.title = Some(format!("{} ({prefix})", src.display_title()));
         dst.segments = src.segments.clone();
         let target = target.clone();

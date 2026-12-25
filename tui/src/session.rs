@@ -879,6 +879,11 @@ pub fn orchestra_bin() -> String {
             .unwrap_or_else(|| "orchestra".into());
     }
     let dst = paths::state_dir().join("bin").join("orchestra");
+    // Its file was replaced while it runs: what is installed now is newer.
+    let replaced = |e: &PathBuf| e.to_string_lossy().ends_with(" (deleted)");
+    if exe.as_ref().is_some_and(replaced) && dst.exists() {
+        return dst.to_string_lossy().to_string();
+    }
     if let Some(exe) = &exe {
         let bin = if install_copy(exe, &dst).is_ok() {
             &dst

@@ -16,9 +16,7 @@ pub const PORT: u16 = 7391;
 /// Which program this is; a box whose program differs gets this one when no
 /// agent runs there.
 pub fn version() -> String {
-    let size = std::env::current_exe()
-        .and_then(std::fs::metadata)
-        .map_or(0, |m| m.len());
+    let size = std::fs::metadata(super::own_exe()).map_or(0, |m| m.len());
     format!("{}-{size}", env!("ORCHESTRA_GIT_COMMIT"))
 }
 

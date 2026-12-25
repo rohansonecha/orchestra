@@ -59,9 +59,13 @@ pub fn ensure() {
     if session::tmux_alive(&name) {
         session::kill_tmux(&name);
     }
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(mut exe) = std::env::current_exe() else {
         return;
     };
+    // Its file was replaced: a Sailbox's link runs for days.
+    if !exe.exists() {
+        exe = session::orchestra_bin().into();
+    }
     let _ = crate::tmux::cmd([
         OsStr::new("new-session"),
         OsStr::new("-d"),

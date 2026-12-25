@@ -55,6 +55,8 @@ pub struct RemoteBox {
     pub saved_at: u64,
     pub end_wanted: u64,
     pub note: String,
+    /// When it was filled and an agent could start in it; 0 before.
+    pub ready_at: u64,
 }
 
 impl RemoteBox {
@@ -74,6 +76,13 @@ pub fn state_of(status: &str) -> Option<&'static str> {
         "failed" | "terminating" | "terminated" => LOST,
         _ => return None,
     })
+}
+
+/// This program, also after its file was replaced or deleted (then
+/// `current_exe` names a file that is not there). With the process id: other
+/// programs read it too.
+pub fn own_exe() -> PathBuf {
+    PathBuf::from(format!("/proc/{}/exe", std::process::id()))
 }
 
 /// The app orchestra's boxes are in.
@@ -137,7 +146,32 @@ pub fn namespace(session_id: &str) -> String {
 /// Whether the last work saved for a session is only under its `namespace`,
 /// because its worktree had changed.
 pub fn kept_aside(session_id: &str) -> bool {
-    dir(session_id).join("kept-aside").exists()
+    aside_marker(session_id).exists()
+}
+
+fn aside_marker(session_id: &str) -> PathBuf {
+    dir(session_id).join("kept-aside")
+}
+
+/// Where work is kept that a newer version would have replaced in
+/// `namespace` although it is nowhere else.
+fn kept_namespace(session_id: &str) -> String {
+    let short: String = session_id.chars().take(8).collect();
+    format!("refs/orchestra/kept/{short}")
+}
+
+/// How many such versions there are, for a list; empty for none.
+pub fn kept_note(row: &RemoteBox) -> String {
+    let under = kept_namespace(&row.session_id);
+    let refs = work::git(
+        Path::new(&row.repo_root),
+        &["for-each-ref", "--format=%(refname)", &under],
+    )
+    .unwrap_or_default();
+    match refs.lines().filter(|l| l.ends_with("/wip")).count() {
+        0 => String::new(),
+        n => format!("{n} older version(s) of its work under {under}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -161,12 +195,24 @@ fn lock_work(session_id: &str) -> Result<crate::lead::LockFile, String> {
     crate::lead::lock(&format!("remote-save-{session_id}"))
 }
 
-/// Bring the work of a session's box here, uncommitted files too.
+/// Bring the work of a session's box here, uncommitted files too. When both
+/// sides changed, its agent gets the version here, to merge it in its box: the
+/// result comes with a later save.
 pub fn save(db: &Db, sess: &Session) -> Result<Saved, String> {
-    match db.remote_of(&sess.id) {
-        Some(row) => save_box(db, &row, true),
-        None => Ok(Saved::Same),
+    let Some(row) = db.remote_of(&sess.id) else {
+        return Ok(Saved::Same);
+    };
+    let saved = save_box(db, &row, true)?;
+    if saved == Saved::Aside {
+        let pushed = Sail::open()
+            .map_err(setup::said)
+            .and_then(|sail| push_work(db, &sail, sess));
+        // The next wake tries again.
+        if let Err(e) = pushed {
+            log(&format!("{}: work not sent: {e}", sess.name));
+        }
     }
+    Ok(saved)
 }
 
 /// `save` for a box whose session may be gone. `apply`: put it in the
@@ -179,8 +225,8 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
     else {
         return Ok(Saved::Same);
     };
-    // Without a first save it was never filled, so no agent ran in it.
-    if row.box_id.is_empty() || row.saved_at == 0 || row.all_saved() {
+    // No agent ran in one that was never filled.
+    if row.box_id.is_empty() || row.ready_at == 0 || row.all_saved() {
         return Ok(Saved::Same);
     }
     let wt = Path::new(&row.worktree);
@@ -228,7 +274,18 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
         sail.get_file(&row.box_id, &from.to_string_lossy(), &file.0, MAX_WORK)
             .map_err(setup::said)?;
     }
-    work::import(repo, new.then_some(file.0.as_path()), &ns, &snap)?;
+    let keep = work::Keep {
+        under: kept_namespace(&row.session_id),
+        worktree: wt.is_dir().then_some(wt),
+        agreed: &row.last_tree,
+    };
+    work::import(
+        repo,
+        new.then_some(file.0.as_path()),
+        &ns,
+        &snap,
+        Some(&keep),
+    )?;
     if !apply || !wt.is_dir() {
         return done(Saved::Done);
     }
@@ -239,8 +296,34 @@ pub fn save_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> 
             let note = format!("its work is at {ns}/wip, not in the worktree");
             db.remote_kept_aside(&row.external_id, started, &note)
                 .map_err(|e| format!("DB write failed: {e}"))?;
-            tell_aside(db, &row, &ns, &snap);
+            let _ = host::write_whole(&aside_marker(&row.session_id), snap.head.as_bytes());
             Ok(Saved::Aside)
+        }
+    }
+}
+
+/// Bring the work of `sess` here before another session is made from it. What
+/// to say when that did not go as it should; empty for a local session.
+pub fn save_for_copy(sess: &Session) -> String {
+    if !sess.remote {
+        return String::new();
+    }
+    let db = match Db::open_default() {
+        Ok(db) => db,
+        Err(e) => return format!(" (its Sailbox was not asked for newer work: {e})"),
+    };
+    match save(&db, sess) {
+        Ok(Saved::Aside) => format!(
+            " (its newest work is only at {}/wip: files changed here too)",
+            namespace(&sess.id)
+        ),
+        Ok(_) => String::new(),
+        Err(e) => {
+            log(&format!("{}: not saved before a copy: {e}", sess.name));
+            match db.remote_of(&sess.id).map_or(0, |r| r.saved_at) {
+                0 => " without the work in its Sailbox".into(),
+                at => format!(" with its work as of {}", clock(at)),
+            }
         }
     }
 }
@@ -252,32 +335,40 @@ fn box_bin() -> String {
 }
 
 fn settle_aside(db: &Db, row: &RemoteBox) {
-    let marker = dir(&row.session_id).join("kept-aside");
-    if std::fs::remove_file(marker).is_ok() {
+    if std::fs::remove_file(aside_marker(&row.session_id)).is_ok() {
         let _ = db.remote_set_note(&row.external_id, "");
     }
 }
 
-/// Say once for each commit that the work waits to be merged.
-fn tell_aside(db: &Db, row: &RemoteBox, ns: &str, snap: &work::Snap) {
-    let marker = dir(&row.session_id).join("kept-aside");
-    if std::fs::read_to_string(&marker).is_ok_and(|t| t == snap.head) {
-        return;
-    }
-    let _ = host::write_whole(&marker, snap.head.as_bytes());
-    let Some(sess) = crate::spawn::find_session(&row.session_id) else {
-        return;
-    };
-    let to = db
-        .task_for_session(&sess.id)
-        .and_then(|(t, _)| db.orchestrator_of(&t.id))
-        .and_then(|id| crate::spawn::find_session(&id));
+/// Say that the work of a box that has ended waits to be merged: to the task's
+/// orchestrator, or to the project's when that one had a box itself.
+pub fn tell_aside(db: &Db, row: &RemoteBox) {
+    let sess = crate::spawn::find_session(&row.session_id);
+    let task = db.task_for_session(&row.session_id).map(|(t, _)| t);
     let text = format!(
-        "[orchestra] {}: its work is saved as {ns}/head and {ns}/wip but not in {}, because files changed there too. Merge it by hand.",
-        sess.display_title(),
+        "its work is saved as {0}/head and {0}/wip on the main machine, in {1}, but not in {2}, because files changed there too. Merge it by hand.",
+        namespace(&row.session_id),
+        row.repo_root,
         row.worktree
     );
-    crate::outbox::hold(db, to.as_ref().unwrap_or(&sess), &text);
+    let title = sess.map_or("A deleted session".into(), |s| s.display_title());
+    let orch = task
+        .as_ref()
+        .and_then(|t| db.orchestrator_of(&t.id))
+        .and_then(|id| crate::spawn::find_session(&id))
+        .filter(|s| !s.remote);
+    if let Some(s) = orch {
+        return crate::outbox::hold(db, &s, &format!("[orchestra] {title}: {text}"));
+    }
+    let project = task.as_ref().map_or("default", |t| t.project.as_str());
+    let Some(lead) = crate::lead::session(db, project) else {
+        return log(&format!("nobody to tell about {title}: {text}"));
+    };
+    let text = match &task {
+        Some(t) => crate::lead::notice_text(&title, &t.id, db.phases().label(&t.phase), &text),
+        None => format!("[orchestra] {title}: {text}"),
+    };
+    crate::outbox::hold(db, &lead, &text);
 }
 
 /// Bring what changed in the worktree here to the box, before its agent goes
@@ -289,12 +380,13 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
         return Ok(());
     };
     let snap = work::snapshot(wt)?;
-    if row.saved_at == 0 || snap.same_work(&row.last_head, &row.last_tree) {
+    if row.ready_at == 0 || snap.same_work(&row.last_head, &row.last_tree) {
         return Ok(());
     }
     let refused = dir(&sess.id).join("push-refused");
-    let state = format!("{} {}", snap.head, snap.tree);
-    if std::fs::read_to_string(&refused).is_ok_and(|t| t == state) && !merged_since(&row) {
+    let state = format!("{} {} {}", row.external_id, snap.head, snap.tree);
+    let told = std::fs::read_to_string(&refused).is_ok_and(|t| t == state);
+    if told && !merged_since(&row) {
         return Ok(());
     }
     let ns = namespace(&sess.id);
@@ -329,8 +421,11 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
     let answer = setup::run(sail, &row.box_id, &script, 150)?;
     if answer.trim() == work::Applied::Changed.as_str() {
         let _ = host::write_whole(&refused, state.as_bytes());
+        if told {
+            return Ok(());
+        }
         let text = format!(
-            "[orchestra] Files in {} changed on the main machine and here. The main machine's work is at {}/wip in this repo: run git merge {1}/wip, resolve what conflicts, then go on.",
+            "[orchestra] Files in {} changed on the main machine and here. The main machine's work is at {}/wip in this repo: commit your work, run git merge {1}/wip, resolve what conflicts, then go on.",
             row.worktree,
             host::IN
         );
@@ -338,7 +433,12 @@ pub fn push_work(db: &Db, sail: &Sail, sess: &Session) -> Result<(), String> {
         return Ok(());
     }
     let _ = std::fs::remove_file(refused);
-    work::import(wt, None, &ns, &snap)?;
+    let keep = work::Keep {
+        under: kept_namespace(&sess.id),
+        worktree: Some(wt),
+        agreed: &row.last_tree,
+    };
+    work::import(wt, None, &ns, &snap, Some(&keep))?;
     settle_aside(db, &row);
     db.remote_set_saved(&row.external_id, &snap.head, &snap.tree, unix_now())
         .map_err(|e| format!("DB write failed: {e}"))
@@ -480,6 +580,13 @@ pub fn on_a_box(sess: &Session) -> &'static str {
     } else {
         ""
     }
+}
+
+/// A unix time as `HH:MM` here.
+pub fn clock(at: u64) -> String {
+    chrono::DateTime::from_timestamp(at as i64, 0)
+        .map(|t| t.with_timezone(&chrono::Local).format("%H:%M").to_string())
+        .unwrap_or_default()
 }
 
 /// Append a line to ~/.orchestra/logs/remote.log; errors are ignored.

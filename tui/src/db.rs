@@ -126,13 +126,14 @@ CREATE TABLE IF NOT EXISTS remote_boxes (
     last_head TEXT NOT NULL DEFAULT '', last_tree TEXT NOT NULL DEFAULT '',
     saved_at INTEGER NOT NULL DEFAULT 0,
     end_wanted INTEGER NOT NULL DEFAULT 0,
-    note TEXT NOT NULL DEFAULT ''
+    note TEXT NOT NULL DEFAULT '',
+    ready_at INTEGER NOT NULL DEFAULT 0 -- filled, so an agent may have run in it
 );
 ";
 
 const REMOTE_COLUMNS: &str = "external_id, session_id, box_id, state, error, created_at, \
     ended_at, cost_nanos, cost_at, ran_at, policy_id, repo_root, worktree, branch, last_head, \
-    last_tree, saved_at, end_wanted, note";
+    last_tree, saved_at, end_wanted, note, ready_at";
 
 fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
     let num = |i: usize| r.get::<_, i64>(i).map(|n| n.max(0) as u64);
@@ -156,6 +157,7 @@ fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
         saved_at: num(16)?,
         end_wanted: num(17)?,
         note: r.get(18)?,
+        ready_at: num(19)?,
     })
 }
 
@@ -1279,6 +1281,15 @@ impl Db {
             "UPDATE remote_boxes SET last_head = ?2, last_tree = ?3, saved_at = ?4
              WHERE external_id = ?1",
             params![external_id, head, tree, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The box is filled: an agent may start in it.
+    pub fn remote_set_ready(&self, external_id: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE remote_boxes SET ready_at = ?2 WHERE external_id = ?1",
+            params![external_id, now as i64],
         )?;
         Ok(())
     }

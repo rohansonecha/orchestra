@@ -57,7 +57,7 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
             .create(true)
             .append(true)
             .open(paths::state_dir().join("remote-host.log"))?;
-        let mut c = Command::new(std::env::current_exe()?);
+        let mut c = Command::new(super::own_exe());
         c.args(["remote-host", "--serve"])
             .env(IN_BOX, "1")
             .current_dir("/")
@@ -145,14 +145,14 @@ pub fn apply_cli(args: &[String]) -> Result<(), String> {
     let snap: work::Snap = serde_json::from_str(snap).map_err(|e| e.to_string())?;
     let bundle = Some(Path::new(bundle)).filter(|b| *b != Path::new("-"));
     if dir.join(".git").exists() {
-        work::import(dir, bundle, IN, &snap)?;
+        work::import(dir, bundle, IN, &snap, None)?;
         let last = (!head.is_empty()).then_some((head.as_str(), tree.as_str()));
         println!("{}", work::apply(dir, &snap, last)?.as_str());
         return Ok(());
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     work::git(dir, &["init", "--quiet"])?;
-    work::import(dir, bundle, IN, &snap)?;
+    work::import(dir, bundle, IN, &snap, None)?;
     if let Some(b) = bundle {
         let file = b.to_string_lossy();
         if work::git(dir, &["bundle", "list-heads", &file])?.contains(" refs/remotes/") {

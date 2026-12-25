@@ -50,6 +50,11 @@ pub fn end_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
     }
     db.remote_ended(&row.external_id, unix_now())
         .map_err(|e| format!("DB write failed: {e}"))?;
+    // Maybe set aside by an earlier save, with nothing new since.
+    if apply && super::kept_aside(&row.session_id) {
+        super::tell_aside(db, row);
+        saved = Saved::Aside;
+    }
     Ok(saved)
 }
 
@@ -130,6 +135,8 @@ struct Times {
     listed: u64,
     cost: u64,
     orphans: u64,
+    /// The end of the box after which our access was last taken back.
+    withdrawn: u64,
     /// External id to the last failed end.
     ends: HashMap<String, u64>,
 }
@@ -196,7 +203,15 @@ fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
         t.orphans = now;
         sweep(db, &Sail::open().map_err(setup::said)?)?;
     }
-    if db.remote_live().is_empty() && setup::has_access() {
+    // Right after our last box ended, then only now and then: another
+    // installation with a box keeps the access from being taken back.
+    let last_end = db.remote_all().iter().map(|r| r.ended_at).max();
+    let last_end = last_end.unwrap_or_default();
+    if (orphans_due || t.withdrawn != last_end)
+        && db.remote_live().is_empty()
+        && setup::has_access()
+    {
+        t.withdrawn = last_end;
         setup::withdraw_access(&Sail::open().map_err(setup::said)?)?;
     }
     Ok(())
@@ -209,7 +224,7 @@ fn states(db: &Db, rows: &[RemoteBox]) -> Result<(), String> {
     let boxes = sail.list(&app).map_err(setup::said)?;
     for row in rows.iter().filter(|r| !r.box_id.is_empty()) {
         // A box being filled is `starting` until its link says otherwise.
-        if row.state == super::STARTING && row.saved_at == 0 {
+        if row.state == super::STARTING && row.ready_at == 0 {
             continue;
         }
         let found = boxes.iter().find(|b| b.id == row.box_id);
@@ -292,6 +307,9 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         ),
         _ => format!("its work is in {}", s.worktree_path),
     };
+    if matches!(words.as_slice(), ["wake" | "sleep" | "save" | "end", _]) {
+        crate::watch::ensure();
+    }
     match words.as_slice() {
         ["list"] => print!("{}", list_text(&db)),
         ["wake", key] => {
@@ -366,7 +384,7 @@ fn list_text(db: &Db) -> String {
             });
         let id = if r.box_id.is_empty() { "-" } else { &r.box_id };
         out += &format!("{name}  {id}  {}  {cost}  {saved}", r.state);
-        for note in [&r.error, &r.note] {
+        for note in [&r.error, &r.note, &super::kept_note(&r)] {
             if !note.is_empty() {
                 out += &format!("  · {note}");
             }

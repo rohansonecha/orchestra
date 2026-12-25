@@ -7,7 +7,7 @@
 #   bash tests/remote.sh life lost    only these
 #   bash tests/remote.sh --list       the names of the parts
 set -euo pipefail
-PARTS="life calls link lost done"
+PARTS="life calls link lost done upgrade aside branch quiet"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -105,8 +105,15 @@ state() { sql "select state from remote_boxes where session_id='$ID' order by ro
 S=""
 start() { # start <prompt> [options]: sets S (session), ID, WT, T (task), LOG
     local prompt="$1"; shift
-    ( cd "$REPO" && "$BIN" spawn --remote --model claude:haiku --title "${TITLE:-Job}" "$@" "$prompt" ) > "$HOME/started" || { cat "$HOME/started"; return 1; }
-    S="$(sed -n 's/^Started [a-z-]* "[^"]*" (\([^)]*\)).*/\1/p' "$HOME/started")"
+    spawn_remote "$prompt" "$@" > "$HOME/started" || { cat "$HOME/started"; return 1; }
+    use "$(sed -n 's/^Started [a-z-]* "[^"]*" (\([^)]*\)).*/\1/p' "$HOME/started")"
+}
+spawn_remote() { # spawn_remote <prompt> [options]
+    local prompt="$1"; shift
+    ( cd "$REPO" && "$BIN" spawn --remote --model claude:haiku --title "${TITLE:-Job}" "$@" "$prompt" ) 2>&1
+}
+use() { # use <session>: sets what `start` sets
+    S="$1"
     ID="$(field id)"; WT="$(field worktree_path)"
     T="$(sql "select task_id from task_sessions where session_id='$ID'")"
     LOG="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9]#-#g' <<<"$WT")/$ID.jsonl"
@@ -115,6 +122,9 @@ field() { python3 -c "import json,sys; print(json.load(open('$O/sessions/$S/stat
 send() { timeout 40 "$BIN" send "$S" "$1" > "$HOME/sent" 2>&1; }
 says() { grep -qF -- "$1" "$LOG" 2>/dev/null; } # in the transcript here
 answers() { until_true "${2:-20}" says "$1"; }
+calls() { sail "len(s['calls'])"; }
+refused() { [ "$(sail "log.count('refused: $1')")" -gt 0 ]; }
+retry_now() { tmux send-keys -t "=$S:" Enter; } # the link waits 30 s after an error
 asleep() { is "$1" sleeping && [ "$(state)" = sleeping ]; }
 
 # --- parts ---
@@ -253,6 +263,96 @@ assert t['remote']['box'] == t['agents'][0]['remote']['box'] == 'sb_1'\" 2>/dev/
     check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
     check "remote list is empty" "$("$BIN" remote list)" "No session has a Sailbox."
     ok "the secrets are taken back" until_true 30 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"secrets\": \[\]'"
+}
+
+test_upgrade() {
+    echo "--- a failed start, three at once, orchestra replaced while an agent runs ---"
+    # What the link needs cannot be written: the session does not start.
+    touch "$O/remote"
+    ok "a start that fails says why" sh -c "! ( cd '$REPO' && '$BIN' spawn --remote --model claude:haiku --title Bad bad ) > '$HOME/bad' 2>&1 && grep -q 'spawn failed: ' '$HOME/bad'"
+    check "and leaves no worktree" "$(ls "$REPO/.orchestra/worktrees" 2>/dev/null)" ""
+    check "no box and no task" "$(sail "len(s['boxes'])") $(sql 'select count(*) from tasks')" "0 0"
+    rm "$O/remote"
+    # Each puts its own copy of orchestra in place, also under a link that runs.
+    local t pids=""
+    for t in one two three; do TITLE=$t spawn_remote "I am $t" > "$HOME/started-$t" & pids="$pids $!"; done
+    wait $pids || true
+    ok "orchestra watch runs after a plain spawn" tmux has-session -t =orchestra-watch
+    for t in one two three; do
+        ok "session $t of three started at once answers" until_true 40 grep -rqsF "you said: I am $t" "$HOME/.claude/projects"
+    done
+    use "$(sed -n 's/^Started [a-z-]* "[^"]*" (\([^)]*\)).*/\1/p' "$HOME/started-one")"
+    # As an upgrade does it.
+    cp "$BIN" "$O/bin/orchestra.new"; mv "$O/bin/orchestra.new" "$O/bin/orchestra"
+    send "run: orchestra task status"
+    ok "a call from a box works after an upgrade" answers "Sailbox running"
+    "$BIN" remote wake "$S" > /dev/null || true
+    sail_do "lose/$(sql "select box_id from remote_boxes where session_id='$ID'")"
+    ok "and a lost box is replaced" answers "Your Sailbox was lost and replaced" 40
+    no_secrets
+}
+
+test_aside() {
+    echo "--- both sides change a file, and the box is lost ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: sleep 2; echo theirs > both.txt; echo written"
+    echo ours > "$WT/both.txt"
+    answers "[2] exit 0: written" || true
+    ok "the agent that did the work is told where the other version is" answers "refs/orchestra/in/wip" 25
+    check "nobody is told to merge by hand" "$(sql "select count(*) from outbox where text like '%by hand%'")$(grep -c 'by hand' "$LOG" || true)" 00
+    check "the worktree keeps its version" "$(cat "$WT/both.txt")" ours
+    local n
+    for n in 1 2; do
+        # The first try to make a new one fails: no box, then a half filled one.
+        local what; what="$([ $n = 1 ] && echo create || echo file)"
+        "$BIN" remote wake "$S" > /dev/null || true # one that sleeps is only missed later
+        sail_do "refuse/$what/1"
+        sail_do "lose/$(sql "select box_id from remote_boxes where session_id='$ID' order by rowid desc limit 1")"
+        ok "a new box fails ($what)" until_true 20 refused "$what"
+        sleep 1; retry_now
+        ok "the agent is told that its box was replaced" \
+            until_true 40 sh -c "[ \"\$(grep -c '\"type\": \"user\".*lost and replaced' '$LOG')\" = $n ]"
+    done
+    send "run: cat both.txt; git show refs/orchestra/in/wip:both.txt"
+    ok "the new box has the agent's version, and the other one to merge" answers "exit 0: theirs\\nours" 30
+    send "run: git add -A && git commit -qm mine && git merge -q -X ours refs/orchestra/in/wip 2>&1; git status --short; cat both.txt; echo merged"
+    ok "it merges them" answers "theirs\\nmerged" 30
+    ok "and the worktree here gets the result" until_true 25 grep -q theirs "$WT/both.txt"
+    ok "nothing is left aside" sh -c "! '$BIN' remote list | grep -q 'not in the worktree'"
+}
+
+test_branch() {
+    echo "--- /branch of an agent on a Sailbox ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: echo loose > loose.txt"
+    answers "[2] exit 0" || true
+    tmux new-session -d -s board -x 200 -y 50 -c "$REPO" "exec $BIN"
+    until_true 15 sh -c "command tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -t =board: | grep -q Job" || true
+    tmux send-keys -t =board: -l "/branch twin"; sleep 0.5; tmux send-keys -t =board: Enter
+    ok "a branch starts" until_true 30 test -f "$O/sessions/twin/state.json"
+    [ -f "$O/sessions/twin/state.json" ] || { tmux capture-pane -p -t =board: | grep -v '^\s*$'; return; }
+    use twin
+    check "on a Sailbox too" "$(field remote)" True
+    ok "which is its own" until_true 30 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"sb_2\"'"
+    until_true 40 sh -c "command tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -t =twin: | grep -q 'auto mode on'" || true
+    LOG="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9]#-#g' <<<"$WT")/$(field external_id).jsonl"
+    send "run: cat loose.txt"
+    ok "it has the uncommitted file and the conversation" answers "[3] exit 0: loose" 30
+}
+
+test_quiet() {
+    echo "--- another installation still uses the access: Sail is left alone ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    sail_do refuse/policy/1000
+    ok "remote end ends the box" "$BIN" remote end "$S"
+    ok "taking the access back is tried" until_true 20 refused policy
+    sleep 2
+    local before; before="$(calls)"
+    sleep 15
+    check "and then no call is made" "$(sail "s['calls'][$before:]")" "[]"
 }
 
 no_secrets() {
