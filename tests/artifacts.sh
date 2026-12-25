@@ -128,7 +128,8 @@ PORT=$(python3 -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0));
 "$BIN" serve "127.0.0.1:$PORT" >/dev/null 2>&1 & SERVE=$!
 for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:$PORT/ && break; sleep 0.1; done
 # The link leads to the artifact's secret, so it is for who is signed in.
-AUTH="Authorization: Bearer $("$BIN" web token)"
+# "refused" above left something else in the token's file.
+AUTH="Authorization: Bearer $("$BIN" web token --new)"
 visit() { curl -s -H "$AUTH" -o "$HOME/body" -w '%{http_code} %{redirect_url}' "http://127.0.0.1:$PORT/a/$1"; }
 same "the link leads to the page" "$(visit "$PAGE")" "302 $URL/~$SECRET/"
 BOX=$(field "$PAGE" box_id); fake "end?id=$BOX" >/dev/null
