@@ -285,16 +285,7 @@ fn budget_chars(t: &Target) -> usize {
 
 /// Context window (tokens) of a pi model, from `pi --list-models`.
 fn pi_context_window(model: &str) -> Option<usize> {
-    let out = std::process::Command::new("pi")
-        .args(["--offline", "--list-models", model])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = config::pi_list_models(Some(model)).ok()?;
     let (provider, id) = model.split_once('/')?;
     text.lines().find_map(|l| {
         let cols: Vec<&str> = l.split_whitespace().collect();

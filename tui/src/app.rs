@@ -282,10 +282,7 @@ pub(crate) enum Overlay {
         body: String,
     },
     /// /issue draft waiting for Enter to file it.
-    Bug {
-        title: String,
-        body: String,
-    },
+    Bug(commands::BugDraft),
 }
 
 /// A finished switch or fork, from its worker thread. Converting a long
@@ -456,6 +453,9 @@ pub(crate) struct App {
     /// Finished /spawn and /subtask workers: a status line or an error.
     pub(crate) spawn_tx: std::sync::mpsc::Sender<SpawnDone>,
     pub(crate) spawn_rx: std::sync::mpsc::Receiver<SpawnDone>,
+    /// Finished /issue filings, as status lines.
+    pub(crate) filed_tx: std::sync::mpsc::Sender<String>,
+    pub(crate) filed_rx: std::sync::mpsc::Receiver<String>,
     /// Replies typed in the RHS that are still being delivered, by session
     /// name, each with its send state (`commands::SEND_PENDING` …); shown in
     /// the preview until the agent takes them.
@@ -659,6 +659,7 @@ impl App {
         let (title_tx, title_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
         let (spawn_tx, spawn_rx) = std::sync::mpsc::channel();
+        let (filed_tx, filed_rx) = std::sync::mpsc::channel();
         let (sent_tx, sent_rx) = std::sync::mpsc::channel();
         let (pulled_tx, pulled_rx) = std::sync::mpsc::channel();
         let (lead_route_tx, lead_route_rx) = std::sync::mpsc::channel();
@@ -707,6 +708,8 @@ impl App {
             side_rx: None,
             spawn_tx,
             spawn_rx,
+            filed_tx,
+            filed_rx,
             sending: HashMap::new(),
             sending_rows: Vec::new(),
             pulling: None,
@@ -1004,10 +1007,10 @@ impl App {
 
     /// Take a loaded list of pi models, and say what a reload changed.
     fn take_pi_models(&mut self, new: Vec<(String, String, String)>) {
+        if new.is_empty() {
+            return; // pi failed: the next picker tries again
+        }
         if let Some(old) = &self.pi_models {
-            if new.is_empty() && !old.is_empty() {
-                return; // pi failed to run
-            }
             let missing_in = |from: &[(String, String, String)],
                               list: &[(String, String, String)]| {
                 from.iter()
@@ -1029,6 +1032,25 @@ impl App {
             }
         }
         self.pi_models = Some(new);
+        self.refresh_picker();
+    }
+
+    /// Give an open model picker the loaded models. The highlighted choice
+    /// stays highlighted.
+    fn refresh_picker(&mut self) {
+        let Some(Overlay::Picker(p)) = &mut self.overlay else {
+            return;
+        };
+        if matches!(p.purpose, PickPurpose::MoveProject(_)) {
+            return;
+        }
+        let chosen = p.visible().get(p.selected).map(|o| o.target.clone());
+        p.options = model_options(self.pi_models.as_deref().unwrap_or_default());
+        p.selected = p
+            .visible()
+            .iter()
+            .position(|o| Some(&o.target) == chosen.as_ref())
+            .unwrap_or(0);
     }
 
     /// Take a reload read by the poller (see `refresh_sessions`).
@@ -3810,9 +3832,29 @@ impl App {
         }
     }
 
+    /// File an /issue draft on a thread: gh and the versions can take long.
+    pub(crate) fn file_issue(&mut self, draft: commands::BugDraft) {
+        self.status_message = "Filing the issue…".into();
+        let tx = self.filed_tx.clone();
+        std::thread::spawn(move || {
+            let line = match commands::file_bug(&draft.title, &draft.full_body()) {
+                Ok(url) => format!("Filed {url}"),
+                Err(e) => format!("gh issue create failed: {e}"),
+            };
+            let _ = tx.send(line);
+        });
+    }
+
+    pub(crate) fn poll_filed(&mut self) {
+        while let Ok(line) = self.filed_rx.try_recv() {
+            self.status_message = line;
+        }
+    }
+
     pub(crate) fn refresh_activity(&mut self) {
         crate::health::timed("poll_side_answer", || self.poll_side_answer());
         crate::health::timed("poll_spawns", || self.poll_spawns());
+        crate::health::timed("poll_filed", || self.poll_filed());
         crate::health::timed("poll_lead_routes", || self.poll_lead_routes());
         crate::health::timed("poll_leads", || self.poll_leads());
         crate::health::timed("poll_sent", || self.poll_sent());
@@ -4288,7 +4330,10 @@ impl App {
                     self.status_message = "usage: /btw <question>".into();
                     return false;
                 }
-                let Some(model) = commands::side_model(self.config.model_for(Backend::Pi)) else {
+                let Some(model) = commands::side_model(
+                    self.config.model_for(Backend::Pi),
+                    self.pi_models.as_deref().unwrap_or_default(),
+                ) else {
                     self.status_message =
                         "/btw needs a pi model (add one to ~/.pi/agent/models.json)".into();
                     return false;
@@ -4353,7 +4398,10 @@ impl App {
                     .unwrap_or_else(|| "default".into());
                 let parent_task = origin_task.as_ref().map(|t| t.id.clone());
                 let origin_project = origin_task.as_ref().map(|t| t.project.clone());
-                let model = commands::side_model(self.config.model_for(Backend::Pi));
+                let model = commands::side_model(
+                    self.config.model_for(Backend::Pi),
+                    self.pi_models.as_deref().unwrap_or_default(),
+                );
                 let tx = self.spawn_tx.clone();
                 let what = if sub { "sub-task" } else { "follow-up" };
                 self.status_message = format!(
@@ -4481,8 +4529,9 @@ impl App {
                     return false;
                 }
                 let sel = selected.map(|i| &self.sessions[i]);
-                let (title, body) = commands::bug_draft(args, sel, "");
-                self.overlay = Some(Overlay::Bug { title, body });
+                let draft = commands::BugDraft::new(args, sel);
+                draft.read_versions();
+                self.overlay = Some(Overlay::Bug(draft));
             }
             "suspend" => {
                 let Some(i) = need(self) else { return false };
@@ -4651,14 +4700,13 @@ impl App {
         }
     }
 
-    /// The options of the model picker.
+    /// The options of the model picker. Never waits for pi: its models join
+    /// an open picker when they arrive (`refresh_picker`).
     pub(crate) fn pick_options(&mut self) -> Vec<PickOption> {
-        if self.pi_models.is_none() {
-            // Still loading: wait for the background load rather than
-            // starting a second one.
-            self.pi_models = self.pi_models_rx.take().and_then(|rx| rx.recv().ok());
+        if self.pi_models.is_none() && self.pi_models_rx.is_none() {
+            self.load_pi_models();
         }
-        model_options(self.pi_models.get_or_insert_with(config::pi_models_table))
+        model_options(self.pi_models.as_deref().unwrap_or_default())
     }
 
     pub(crate) fn open_picker(&mut self, purpose: PickPurpose) {
@@ -10298,6 +10346,27 @@ mod tests {
     }
 
     #[test]
+    fn an_open_picker_gets_the_models_when_they_arrive() {
+        let (mut app, _) = board_app();
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.pi_models_rx = Some(rx);
+        app.open_picker(PickPurpose::Default);
+        let picker = |app: &App| match &app.overlay {
+            Some(Overlay::Picker(p)) => p.clone(),
+            o => panic!("no picker: {o:?}"),
+        };
+        let at = |app: &App, name: &str| picker(app).visible().iter().position(|o| o.name == name);
+        assert!(at(&app, "Claude Code · opus").is_some());
+        let codex = at(&app, "Codex").unwrap();
+        if let Some(Overlay::Picker(p)) = &mut app.overlay {
+            p.selected = codex;
+        }
+        app.take_pi_models(vec![("sail".into(), "a/new".into(), "200K".into())]);
+        assert!(at(&app, "pi · a/new").is_some());
+        assert_eq!(Some(picker(&app).selected), at(&app, "Codex"));
+    }
+
+    #[test]
     fn models_mtime_first_seen_does_not_reload() {
         let (mut app, _) = board_app();
         let t = SystemTime::UNIX_EPOCH;
@@ -11041,6 +11110,14 @@ mod reply_command_tests {
         assert_eq!(app.input, "half typed");
         assert_eq!(app.cursor_pos, 4);
         assert!(app.rhs_input.is_empty());
+    }
+
+    #[test]
+    fn a_filed_issue_is_shown_in_the_status_line() {
+        let (mut app, _) = reply_app();
+        app.filed_tx.send("Filed x".into()).unwrap();
+        app.poll_filed();
+        assert_eq!(app.status_message, "Filed x");
     }
 
     #[test]
