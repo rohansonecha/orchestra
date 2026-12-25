@@ -1,23 +1,8 @@
 // widgets.js — Pieces the board, documents, settings and projects share.
 import { html, useState } from '../vendor/preact-htm.js';
-import { del, path, post } from './api.js';
-import { chatById, navigate, useStore } from './store.js';
-import { Button, Icon, IconButton, Modal, confirmDialog, copyText as copy, toast } from './ui.js';
+import { navigate } from './store.js';
+import { Button, Icon, IconButton, Modal, copyText as copy, toast } from './ui.js';
 import { ModelPicker } from './modelpicker.js';
-import { gatesPassed } from './boardlogic.js';
-
-/// Do `job`; say what went wrong. Answers whether it worked.
-export async function run(job, done) {
-  try {
-    const r = await job();
-    const text = typeof done === 'function' ? done(r || {}) : done;
-    if (text) toast(text);
-    return true;
-  } catch (e) {
-    toast(e.message);
-    return false;
-  }
-}
 
 export async function copyText(text, done = 'Copied') {
   toast(await copy(text) ? done : 'Could not copy');
@@ -135,60 +120,3 @@ export function TextModal({ title, label, note, value = '', placeholder, confirm
     </form>
   <//>`;
 }
-
-// ---- deleting and moving ----
-
-/// Delete with a question first. When orchestra answers that work would be
-/// lost, its text is shown and asked about again. Answers whether it is gone.
-export async function deleteAsking(where, { title, text, confirm = 'Delete' }) {
-  if (!await confirmDialog({ title, text, confirm, danger: true })) return false;
-  let force = false;
-  for (;;) {
-    try {
-      const r = await del(where + (force ? '?force=1' : ''));
-      toast((r && r.message) || 'Deleted');
-      return true;
-    } catch (e) {
-      if (e.status !== 409 || force) { toast(e.message); return false; }
-      force = await confirmDialog({
-        title: 'There is unsaved work', text: e.message, confirm: 'Delete anyway', danger: true,
-      });
-      if (!force) return false;
-    }
-  }
-}
-
-export const deleteTask = task => deleteAsking(path('tasks', task.id), {
-  title: `Delete “${task.title}”?`,
-  text: 'Its agents stop, and their chats, worktrees, documents and artifacts are removed.',
-});
-
-export const forgetLead = project => deleteAsking(path('chats', project.lead), {
-  title: `Forget the ${project.name} orchestrator?`,
-  text: 'It stops, and its artifacts end. The project’s tasks go on. Your next message to it starts a new one with an empty memory.',
-  confirm: 'Forget',
-});
-
-const GATE = {
-  plan: 'This passes the plan approval: moving it counts as your approval of the plan.',
-  merge: 'This passes the merge approval: moving it counts as your approval to merge.',
-};
-
-/// Move a task to a phase; asks first when that gives an approval. `began` is
-/// called when the move is really on its way.
-export async function moveTask(phases, task, key, began = () => {}) {
-  if (key === task.phase) return false;
-  const to = phases.find(p => p.key === key);
-  const gates = gatesPassed(phases, task.phase, key);
-  if (gates.length) {
-    const yes = await confirmDialog({
-      title: `Move to ${to.label}?`, text: gates.map(g => GATE[g] || `This passes the ${g} approval.`).join(' '),
-      confirm: 'Approve and move',
-    });
-    if (!yes) return false;
-  }
-  began();
-  return run(() => post(`${path('tasks', task.id)}/move`, { phase: key }), `Moved to ${to.label}`);
-}
-
-export const useChat = id => useStore(s => chatById(s.state, id));

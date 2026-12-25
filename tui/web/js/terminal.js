@@ -203,7 +203,7 @@ export function TerminalView({ chat: id }) {
       <button type="button" class=${`term-fit ${font ? '' : 'on'}`} onClick=${() => setFont(null)}>Fit</button>
       <${IconButton} icon="plus" label="Larger text" onClick=${() => zoom(1)} />
     <//>
-    <div class=${`term-screen ${focused ? 'focused' : ''}`} ref=${box} tabindex="0" role="textbox"
+    <div class=${`term-screen ${focused ? 'focused' : ''}`} ref=${box} tabindex="0" data-keys role="textbox"
       aria-label="The agent's terminal" aria-multiline="true"
       onFocus=${() => setFocused(true)} onBlur=${() => setFocused(false)}
       onKeyDown=${onKey} onPaste=${onPaste}>

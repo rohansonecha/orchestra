@@ -3,7 +3,8 @@ import { html, useState } from '../vendor/preact-htm.js';
 import { patch, path, post } from './api.js';
 import { artifactById, chatById, navigate, projectTasks, useStore } from './store.js';
 import { Button, EmptyState, Icon, Modal, StatusDot, openLayer, timeAgo, toast } from './ui.js';
-import { MODES, PageHead, Row, Section, Skeleton, TextModal, deleteAsking, forgetLead, run } from './widgets.js';
+import { deleteAsking, deleteChat, run } from './actions.js';
+import { MODES, PageHead, Row, Section, Skeleton, TextModal } from './widgets.js';
 import { ArtifactCard } from './artifacts.js';
 
 const enc = encodeURIComponent;
@@ -99,7 +100,7 @@ export function ProjectView({ name }) {
               <span class="pn-row-note">${lead.model_label} · ${timeAgo(lead.last_activity)}</span></div>
             <div class="pn-row-control pn-quiet"><${Icon} name="chevron-right" /></div></a>
           <${Row} label="Forget it" note="Stops it. The next message starts a new one with an empty memory.">
-            <${Button} size="small" kind="danger" onClick=${() => forgetLead(project)}>Forget<//><//>`
+            <${Button} size="small" kind="danger" onClick=${() => deleteChat(lead)}>Forget<//><//>`
           : html`<${Row} label="Not running" note="Your first message starts it.">
             <${Button} size="small" onClick=${() => navigate(`#/new?project=${enc(name)}&to=lead`)}>Message it<//><//>`}
       <//>
