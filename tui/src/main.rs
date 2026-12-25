@@ -15,7 +15,7 @@ use std::io;
 use std::process::Command;
 use std::time::Instant;
 
-use crossterm::event::{self, Event, KeyCode};
+use crossterm::event::{self, Event};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -74,8 +74,8 @@ mod watch;
 mod web;
 mod worktree;
 
-use app::{pane_working, App, InputMode};
-use keys::{handle_key, handle_mouse};
+use app::{pane_working, App};
+use keys::{handle_key, handle_mouse, may_be_pasted_enter};
 use render::ui;
 
 /// `orchestra rename <old> <new>` — rename a session from the CLI.
@@ -617,11 +617,8 @@ fn main() -> anyhow::Result<()> {
                     // Without bracketed paste, a pasted newline arrives as
                     // Enter in the same burst as more text: keep it as a
                     // newline instead of submitting each line.
-                    let more = key.code == KeyCode::Enter
-                        && key.modifiers.is_empty()
-                        && app.input_mode == InputMode::Dispatch
-                        && !app.input.is_empty()
-                        && event::poll(std::time::Duration::ZERO)?;
+                    let more =
+                        may_be_pasted_enter(&app, &key) && event::poll(std::time::Duration::ZERO)?;
                     if more {
                         app.paste("\n");
                     } else if key.kind != event::KeyEventKind::Release && handle_key(&mut app, key)

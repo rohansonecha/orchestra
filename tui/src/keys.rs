@@ -36,6 +36,17 @@ fn legacy_ctrl(key: event::KeyEvent) -> event::KeyEvent {
     }
 }
 
+/// Whether this key can be the line break of a paste without bracketed
+/// paste: Enter in the bottom box with text typed and no overlay open. It
+/// is one only if more input is already waiting.
+pub(crate) fn may_be_pasted_enter(app: &App, key: &event::KeyEvent) -> bool {
+    key.code == KeyCode::Enter
+        && key.modifiers.is_empty()
+        && app.input_mode == InputMode::Dispatch
+        && !app.input.is_empty()
+        && app.overlay.is_none()
+}
+
 pub(crate) fn handle_key(app: &mut App, key: event::KeyEvent) -> bool {
     let key = legacy_ctrl(key);
     app.sync_rhs_draft();

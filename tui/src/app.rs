@@ -11225,6 +11225,31 @@ mod reply_command_tests {
     }
 
     #[test]
+    fn an_enter_over_an_overlay_is_not_a_pasted_line_break() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let (mut app, _) = reply_app();
+        app.input_mode = InputMode::Dispatch;
+        app.input = "hello".into();
+        assert!(crate::keys::may_be_pasted_enter(&app, &enter));
+        app.overlay = Some(Overlay::Help);
+        assert!(!crate::keys::may_be_pasted_enter(&app, &enter));
+    }
+
+    #[test]
+    fn the_agent_view_footer_names_the_overlay_keys_during_a_rename() {
+        let (mut app, b) = reply_app();
+        app.mode = ViewMode::Agent;
+        app.rename_session = Some(app.sessions[b].name.clone());
+        app.input_mode = InputMode::Rename;
+        app.status_message.clear();
+        let footer = crate::render::view_model(&app).footer;
+        assert!(footer.starts_with("rename"), "{footer}");
+        app.overlay = Some(Overlay::Help);
+        assert_eq!(crate::render::view_model(&app).footer, "any key to close");
+    }
+
+    #[test]
     fn reply_box_keeps_text_on_usage_error() {
         let (mut app, _) = reply_app();
         app.rhs_input = "/spawn".into();

@@ -416,7 +416,10 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         ),
     };
     let overlay = build_overlay(app);
-    let renaming = app.rename_session.is_some() && app.input_mode == InputMode::Rename;
+    // An open overlay has the keys, so the footer names those.
+    let renaming = app.rename_session.is_some()
+        && app.input_mode == InputMode::Rename
+        && app.overlay.is_none();
     let footer_is_status = !app.status_message.is_empty() && !renaming;
     let footer = if renaming {
         "rename — enter to save · esc to cancel · empty resets to the default name".into()
