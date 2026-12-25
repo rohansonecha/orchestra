@@ -2,6 +2,8 @@
 
 This is crossterm 0.28.1 from crates.io with one file changed, `src/event/source/unix/mio.rs` (plus the rustix `event` feature in `Cargo.toml`). It is used through `[patch.crates-io]` in `tui/Cargo.toml`.
 
+It is a member of the workspace in `tui/Cargo.toml`, so `Cargo.toml` also turns clippy off (`[lints.clippy.all]`) and `rustfmt.toml` turns formatting off. Its dev dependencies, its `[[example]]` entries and the `examples` folder are removed: nothing here builds them, and they would fill `tui/Cargo.lock`.
+
 ## The bug
 
 The Unix event reader reads the terminal in a loop until a read fails with `WouldBlock`. The terminal file descriptor is blocking, so that never happens: once the bytes read so far don't make a complete event, the next `read()` blocks until more input arrives, ignoring the poll timeout. The program's main loop stops, so nothing is redrawn and no keys are handled.

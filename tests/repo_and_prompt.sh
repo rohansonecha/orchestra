@@ -227,6 +227,19 @@ worker_model() {
     if [ -n "$name" ]; then field "$name" model; else echo "not started: $OUT"; fi
 }
 check "task model: a worker uses it" "$(worker_model)" opus
+sleep 1.1
+run_in "$HOME" task worker start --task "$MODEL_TASK" --role tester --brief "$HOME/brief.md"
+WORKER="$(sed -n 's/^Started tester \([^ ]*\) .*/\1/p' <<<"$OUT")"
+worker_path() { # the first folder on the PATH of a child of the worker's pane
+    local pane pid
+    pane="$(tmux display-message -p -t "=$WORKER:" '#{pane_pid}')" || return 0
+    for pid in $(pgrep -P "$pane"); do
+        tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^PATH=\([^:]*\):.*/\1/p'
+    done
+}
+has_launcher() { worker_path | grep -qxF -- "$REPO/.orchestra/bin"; }
+until_true 20 has_launcher || true
+check "a worker's PATH starts with orchestra's cargo" "$(has_launcher && echo yes || echo "no: $(worker_path) $OUT")" yes
 check "worker --model wins" "$(worker_model --parallel --model claude:sonnet)" sonnet
 "$BIN" task model none --task "$MODEL_TASK" > /dev/null
 check "no task model: the phase's" "$(worker_model --parallel)" haiku
