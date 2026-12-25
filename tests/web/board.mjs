@@ -1,7 +1,8 @@
 // What the board shows (tui/web/js/boardlogic.js).
 //   node tests/web/board.mjs
 import assert from 'node:assert';
-import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId, startsAs } from '../../tui/web/js/boardlogic.js';
+import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId, shownRows, startsAs, taskRows } from '../../tui/web/js/boardlogic.js';
+import { needsRohan } from '../../tui/web/js/store.js';
 
 const phases = [
   { key: 'investigate', label: 'Investigate', gate: null },
@@ -86,5 +87,28 @@ assert.notEqual(messageId(first, 'hello!', fresh).id, first.id);
 assert.match(startsAs(phases[1], 'loop'), /asks you before/);
 assert.match(startsAs(phases[1], 'autopilot'), /by itself/);
 assert.equal(startsAs(phases[2], 'loop'), 'An agent starts on it in Implementation.');
+
+// The sidebar: a task is one row until one of its chats is open.
+const nested = {
+  phases,
+  chats: [{ id: 'cp', status: 'ready' }, { id: 'wp', status: 'waiting' }, { id: 'cs', status: 'ready' }, { id: 'cg', status: 'ready' }, { id: 'cq', status: 'ready' }],
+  tasks: [
+    task('p', 'plan', { created_at: 9, chats: ['cp', 'wp'] }),
+    task('s', 'plan', { created_at: 8, chats: ['cs'], parent_id: 'p' }),
+    task('g', 'plan', { created_at: 7, chats: ['cg'], parent_id: 's', needs_rohan: { doc: 'plan', gate: 'plan' } }),
+    task('q', 'plan', { created_at: 6, chats: ['cq'] }),
+    task('z', 'done', { created_at: 5, chats: ['cz'] }),
+    task('o', 'plan', { created_at: 4, chats: ['co'], parent_id: 'z', stuck: 'no answer' }),
+  ],
+};
+const asks = new Set(needsRohan(nested).map(n => n.id));
+assert.deepEqual([...asks].sort(), ['g', 'o', 'p'], 'a question of a worker counts for its task');
+const { rows: every } = taskRows(nested, 'default');
+const side = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}${r.depth}${r.open ? ' open' : ''}${r.waits ? ` ${r.waits}` : ''}`);
+assert.deepEqual(side(null), ['p0 2', 'q0', 'o0 1'], 'one row each; a sub-task of a finished task stands alone');
+assert.deepEqual(side('cq'), ['p0 2', 'q0 open', 'o0 1']);
+assert.deepEqual(side('cp'), ['p0 open 1', 's1 1', 'q0', 'o0 1'], 'the number goes to the row that hides it');
+assert.deepEqual(side('wp'), side('cp'), 'a worker is in its task');
+assert.deepEqual(side('cg'), ['p0 open 1', 's1 open', 'g2 open 1', 'q0', 'o0 1'], 'the tasks above stay open');
 
 console.log('board: ok');
