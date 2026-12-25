@@ -273,6 +273,26 @@ WATCH_LOG="$HOME/.orchestra/logs/watch.log"
 NOTICE="brief-chat.md Notice to $CHAT_WORKER (implementer)"
 until_true 60 grep -qsF "$NOTICE" "$WATCH_LOG" || true
 check "a brief that is ready: its own worker is told" "$(has "$NOTICE" "$(cat "$WATCH_LOG")")" yes
+# A stuck brief that is deleted: nothing waits any more.
+GONE="$DOCS/brief-gone.md"
+sql "insert into worker_briefs (task_id, path, role, session_id) values ('$MODEL_TASK', '$GONE', 'implementer', 'gone');
+     insert into doc_waits (task_id, doc, line, role, state, at) values ('$MODEL_TASK', '$GONE', 'x', 'implementer', 'stuck', 1);"
+gone_waits() { sql "select count(*) from doc_waits where doc = '$GONE'"; }
+gone_cleared() { [ "$(gone_waits)" = 0 ]; }
+until_true 15 gone_cleared || true
+check "a deleted brief is no longer stuck" "$(gone_waits)" 0
+# Past Implementation, only the worker whose own brief is done is stopped.
+STATE_WORKER="$(sql "select session_id from worker_briefs where path = '$STATE'")"
+STATE_WORKER="$(basename "$(dirname "$(grep -lF "$STATE_WORKER" "$HOME"/.orchestra/sessions/*/state.json)")")"
+printf '> status: done; waiting_for: none; round: 1\n' > "$DOCS/impl-plan.md"
+sed -i '1s/.*/> status: in_progress; waiting_for: none; round: 2/' "$CHAT"
+sed -i '1s/.*/> status: done; waiting_for: none; round: 1/' "$STATE"
+runs() { tmux has-session -t "=$1" 2>/dev/null && echo yes || echo no; }
+check "before the move: both workers run" "$(runs "$CHAT_WORKER") $(runs "$STATE_WORKER")" "yes yes"
+run_in "$HOME" task move testing --task "$MODEL_TASK"
+check "the card moves to testing" "$(sql "select phase from tasks where id = '$MODEL_TASK'")" testing
+check "a worker with an unfinished brief keeps running" "$(runs "$CHAT_WORKER")" yes
+check "a worker with a finished brief is stopped" "$(runs "$STATE_WORKER")" no
 # A tmux that cannot start a session.
 mkdir -p "$HOME/shim"
 cat > "$HOME/shim/tmux" <<EOF
@@ -283,11 +303,14 @@ EOF
 chmod +x "$HOME/shim/tmux"
 rows() { sql "select (select count(*) from session_log), (select count(*) from task_sessions)"; }
 ROWS="$(rows)"
+prompts() { ls "$HOME/.orchestra/prompts" | wc -l; }
+PROMPTS="$(prompts)"
 RC=0; OUT="$(PATH="$HOME/shim:$PATH" "$BIN" task worker start --task "$MODEL_TASK" \
     --role implementer --parallel --brief "$STATE" 2>&1)" || RC=$?
 check "failed start: non-zero exit" "$([ "$RC" -ne 0 ] && echo yes || echo no)" yes
 check "failed start: says so" "$(has "spawn failed" "$OUT")" yes
 check "failed start: no rows left" "$(rows)" "$ROWS"
+check "failed start: no prompt file left" "$(prompts)" "$PROMPTS"
 STATUS="$("$BIN" task status --task "$MODEL_TASK")"
 check "failed start: not in task status" "$(grep -qF deleted <<<"$STATUS" && echo "$STATUS" || echo no)" no
 [ "$FAIL" -eq 0 ] || tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true

@@ -864,6 +864,8 @@ fn new_worker(
         .map_err(|e| format!("task DB write failed: {e}"))?;
     if let Err(e) = session::spawn(&sess) {
         let _ = db.forget_member(&sess.id);
+        // Written by `session::spawn` before it starts tmux.
+        let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", sess.id)));
         return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
     }
     session::save_session(&sess);

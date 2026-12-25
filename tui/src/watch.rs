@@ -224,6 +224,11 @@ pub fn tick(db: &Db, now: u64) {
         let dir = paths::task_dir(&t.id);
         for docs::Watched { key, path } in docs::watched(&dir, &db.worker_briefs(&t.id)) {
             let Some(st) = docs::read_status(&path) else {
+                // Deleted: nothing waits any more. A file without a status
+                // line may be half written, so its row stays.
+                if matches!(path.try_exists(), Ok(false)) && db.doc_wait(&t.id, &key).is_some() {
+                    db.clear_doc_wait(&t.id, &key);
+                }
                 continue;
             };
             let Some(changed) = mtime(&path) else {
