@@ -386,7 +386,7 @@ fn strip_dim(screen_e: &str) -> String {
 }
 
 /// `strip_escapes` with dim text kept.
-fn strip_codes(screen_e: &str) -> String {
+pub(crate) fn strip_codes(screen_e: &str) -> String {
     strip_escapes(screen_e, false)
 }
 
@@ -621,6 +621,43 @@ pub fn interrupt(name: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("no tmux session named {name}"))
+    }
+}
+
+/// What `send_keys` sends.
+pub enum Keys<'a> {
+    /// tmux key names, such as "Enter".
+    Named(&'a [&'a str]),
+    /// Typed as it is; text with line breaks is pasted.
+    Text(&'a str),
+}
+
+/// Keys pressed by a person who looks at session `name`'s terminal. They
+/// never land in the middle of a message being typed. `still` is asked just
+/// before: false when the terminal shows something else by now, and then
+/// nothing is sent and the answer is false.
+pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<bool, String> {
+    let _stay = delivery_lock(name);
+    let _guard = send_lock(name);
+    if !still() {
+        return Ok(false);
+    }
+    let ok = match keys {
+        // An agent can miss a key that comes together with the one before.
+        Keys::Named(keys) => keys.iter().enumerate().all(|(i, k)| {
+            if i > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            press(name, &[k])
+        }),
+        Keys::Text(text) if text.contains('\n') => paste_text(name, text),
+        Keys::Text(text) => typed_chunks(text)
+            .iter()
+            .all(|chunk| type_text(name, chunk, false)),
+    };
+    match ok {
+        true => Ok(true),
+        false => Err(format!("no tmux session named {name}")),
     }
 }
 
@@ -1896,7 +1933,8 @@ pub fn side_model(configured: Option<String>) -> Option<String> {
     })
 }
 
-fn pi_settings_default() -> Option<String> {
+/// The model pi's own settings name, as `provider/id`.
+pub(crate) fn pi_settings_default() -> Option<String> {
     let v = crate::config::pi_settings()?;
     Some(format!(
         "{}/{}",

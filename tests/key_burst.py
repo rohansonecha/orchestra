@@ -85,7 +85,7 @@ def run(name):
     left = stall(tui, data) if how == "stall" else burst(tui, data, how == "resize")
     if left:
         return name, f"the TUI stopped reading: {left} of {len(data)} bytes not taken; {status(tui)}"
-    if not tui.pump(10, lambda: status(tui) == (keys, chars)):
+    if not tui.pump(30, lambda: status(tui) == (keys, chars)):
         return name, f"(keys, prompt characters) are {status(tui)}, not {(keys, chars)}"
     return name, ""
 

@@ -12,7 +12,7 @@ use std::time::SystemTime;
 
 use serde_json::{json, Value};
 
-use crate::app::{pane_state, PaneState};
+use crate::app::{pane_prompt, pane_state, PaneState};
 use crate::classify::{self, IngestKind};
 use crate::db::Db;
 use crate::docs;
@@ -26,11 +26,22 @@ use crate::session::{self, Session, SessionState};
 use crate::switch;
 use crate::task::{self, Caller, Role};
 use crate::uploads;
+use crate::web::{self, Req, Resp};
 
 const PWA_HTML: &str = include_str!("pwa.html");
 
 /// The largest JSON body taken.
 const MAX_BODY: usize = 2 * 1024 * 1024;
+/// The request line and all headers.
+const MAX_HEAD: u64 = 64 * 1024;
+/// For answers that do not set their own. No other site may frame a page:
+/// through Tailscale it would be signed in, and take the user's clicks.
+const DEFAULT_HEADERS: [(&str, &str); 4] = [
+    ("Cache-Control", "no-store"),
+    ("X-Frame-Options", "DENY"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("Referrer-Policy", "no-referrer"),
+];
 /// More than this of a refused body is not read.
 const MAX_DRAIN: u64 = 16 * 1024 * 1024;
 const UPLOAD_PATH: &str = "/api/uploads";
@@ -61,6 +72,8 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(bind)?;
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
+    web::auth::listening(listener.local_addr()?.port());
+    web::actions::refresh_models();
     crate::watch::ensure();
     std::thread::spawn(|| loop {
         std::thread::sleep(std::time::Duration::from_secs(60));
@@ -85,80 +98,168 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .ok();
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return write_resp(&mut stream, 400, "text/plain", b"Bad Request");
-    }
-    let method = parts[0];
-    let path = parts[1].split('?').next().unwrap_or(parts[1]);
-
-    let mut content_len = 0usize;
-    let mut from_page = false;
-    loop {
-        let mut h = String::new();
-        if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
-            break;
+    let mut req = match read_head(&mut reader, stream.peer_addr()?.ip())? {
+        Head::Req(req) => req,
+        Head::Nothing => return Ok(()),
+        Head::Bad(answer) => {
+            write_resp(&mut stream, &answer)?;
+            // Read on, so the client gets the answer and not a closed connection.
+            stream.shutdown(std::net::Shutdown::Write)?;
+            let _ = std::io::copy(&mut reader.take(MAX_DRAIN), &mut std::io::sink());
+            return Ok(());
         }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            } else if k.trim().eq_ignore_ascii_case(PAGE_HEADER) {
-                from_page = true;
-            }
-        }
-    }
+    };
+    let path = req.path.clone();
+    let path = path.as_str();
+    let content_len: usize = req
+        .header("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let max = if path == UPLOAD_PATH {
         uploads::MAX_BYTES
     } else {
         MAX_BODY
     };
-    if content_len > max {
-        // Read on, so the browser gets the answer and not a closed connection.
-        let mut refused = reader.by_ref().take(MAX_DRAIN.min(content_len as u64));
-        let _ = std::io::copy(&mut refused, &mut std::io::sink());
-        let (status, ct, payload) = json_err(413, "too large");
-        return write_resp(&mut stream, status, ct, &payload);
-    }
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader.read_exact(&mut body)?;
-    }
-
-    let (status, ct, payload) = if path == UPLOAD_PATH {
-        api_upload(&crate::paths::uploads_dir(), method, from_page, &body)
+    let refused = if content_len > max {
+        Some(json_err(413, "too large").into())
     } else {
-        route(method, path, &body)
+        web::auth::refuse(&req)
     };
-    write_resp(&mut stream, status, ct, &payload)
+    if let Some(answer) = refused {
+        // Read on, so the browser gets the answer and not a closed connection.
+        let mut rest = reader.by_ref().take(MAX_DRAIN.min(content_len as u64));
+        let _ = std::io::copy(&mut rest, &mut std::io::sink());
+        return write_resp(&mut stream, &answer);
+    }
+    req.body = vec![0u8; content_len];
+    if content_len > 0 {
+        reader.read_exact(&mut req.body)?;
+    }
+    if (req.method.as_str(), path) == ("GET", "/api/v2/events") {
+        return web::events::stream(&req, stream);
+    }
+    write_resp(&mut stream, &answer(&req))
 }
 
-fn write_resp(
-    stream: &mut TcpStream,
-    status: u16,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let reason = match status {
+enum Head {
+    Req(Req),
+    Bad(Resp),
+    Nothing,
+}
+
+/// The request line and headers. Anyone can send them, so at most `MAX_HEAD`
+/// bytes are kept.
+fn read_head(reader: impl BufRead, peer: std::net::IpAddr) -> std::io::Result<Head> {
+    let mut reader = reader.take(MAX_HEAD);
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line)? == 0 {
+        return Ok(Head::Nothing);
+    }
+    let too_large = || Head::Bad(json_err(431, "the headers are too large").into());
+    if reader.limit() == 0 {
+        return Ok(too_large());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        let answer = Resp::new(400, "text/plain", "Bad Request");
+        return Ok(Head::Bad(answer));
+    }
+    let (path, query) = parts[1].split_once('?').unwrap_or((parts[1], ""));
+    let mut req = Req {
+        method: parts[0].to_string(),
+        path: path.to_string(),
+        query: query
+            .split('&')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (percent_decode(k), percent_decode(v)))
+            .collect(),
+        headers: Default::default(),
+        body: Vec::new(),
+        peer,
+    };
+    loop {
+        let mut h = String::new();
+        let n = reader.read_line(&mut h)?;
+        if h == "\r\n" || h == "\n" {
+            break;
+        }
+        if reader.limit() == 0 {
+            return Ok(too_large());
+        }
+        if n == 0 {
+            break;
+        }
+        if let Some((k, v)) = h.split_once(':') {
+            req.headers
+                .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    Ok(Head::Req(req))
+}
+
+/// The answer to a request that may be answered.
+fn answer(req: &Req) -> Resp {
+    if let Some(rest) = req.path.strip_prefix("/api/v2/") {
+        return web::route(req, rest);
+    }
+    if let Some(id) = req.path.strip_prefix("/a/").filter(|_| req.method == "GET") {
+        return crate::artifact::page(&percent_decode(id));
+    }
+    let name = req.path.trim_start_matches('/');
+    let name = if name.is_empty() { "index.html" } else { name };
+    if let Some(file) = web::file_once(req, name).filter(|_| req.method == "GET") {
+        return file;
+    }
+    if req.path == UPLOAD_PATH {
+        let from_page = req.header(PAGE_HEADER).is_some();
+        let dir = crate::paths::uploads_dir();
+        return api_upload(&dir, &req.method, from_page, &req.body).into();
+    }
+    route(&req.method, &req.path, &req.body).into()
+}
+
+fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
+    let reason = match resp.status {
         200 => "OK",
+        302 => "Found",
+        304 => "Not Modified",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         409 => "Conflict",
         413 => "Content Too Large",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "OK",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
+    let mut head = format!(
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nConnection: close\r\n",
+        resp.status, resp.content_type,
     );
+    // With a 304 it would be the length of the file it stands for.
+    if resp.status != 304 {
+        head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+    }
+    for (k, v) in DEFAULT_HEADERS {
+        if !resp.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+    }
+    for (k, v) in &resp.headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
+    stream.write_all(&resp.body)?;
     stream.flush()
+}
+
+impl From<Response> for Resp {
+    fn from((status, content_type, body): Response) -> Self {
+        Resp::new(status, content_type, body)
+    }
 }
 
 fn json_ok(v: Value) -> (u16, &'static str, Vec<u8>) {
@@ -184,7 +285,7 @@ fn open_db() -> Result<Db, Response> {
 
 fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     match (method, path) {
-        ("GET", "/") | ("GET", "/index.html") => (
+        ("GET", "/classic") => (
             200,
             "text/html; charset=utf-8",
             PWA_HTML.as_bytes().to_vec(),
@@ -233,14 +334,16 @@ fn route(method: &str, path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
     }
 }
 
-fn percent_decode(s: &str) -> String {
+pub fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let b = s.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(hex) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(hex);
+        // Bytes, not `s[..]`: the next two may be half a character.
+        if let [b'%', hi, lo, ..] = b[i..] {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hex(hi), hex(lo)) {
+                out.push((hi * 16 + lo) as u8);
                 i += 3;
                 continue;
             }
@@ -265,18 +368,14 @@ fn live_status(s: &Session, live: &std::collections::HashMap<String, bool>) -> &
     }
 }
 
-/// The line on a card for `s`, which is stopped at a prompt.
-fn ask_text(role: Role, s: &Session) -> String {
-    format!(
-        "{} asks: {}",
-        role.as_str(),
-        crate::app::pane_prompt(&s.name)
-    )
+/// The line on a card for a session stopped at `prompt`.
+pub(crate) fn ask_text(role: Role, prompt: &str) -> String {
+    format!("{} asks: {prompt}", role.as_str())
 }
 
 /// A task card's status from its orchestrator's (`own`) and every session
 /// of the task: waiting if any asks, working if any works, else its own.
-fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
+pub(crate) fn card_status(own: &'static str, all: &[&'static str]) -> &'static str {
     if own == "waiting" || all.contains(&"waiting") {
         "waiting"
     } else if own == "working" || all.contains(&"working") {
@@ -297,7 +396,7 @@ fn phases_json(phases: &Phases) -> Vec<Value> {
 
 /// A task id from a URL: letters, digits and dashes only, so it can never
 /// name a path outside `~/.orchestra/tasks/`.
-fn valid_task_id(id: &str) -> bool {
+pub(crate) fn valid_task_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
@@ -329,7 +428,7 @@ fn read_doc(dir: &Path, spec: &docs::DocSpec) -> Option<(Option<docs::DocStatus>
 
 /// Every document of the task in `dir`, in `docs::DOCS` order, for the
 /// detail view's chips: `{key, label, exists, status}`.
-fn docs_list(dir: &Path, phases: &Phases) -> Vec<Value> {
+pub(crate) fn docs_list(dir: &Path, phases: &Phases) -> Vec<Value> {
     docs::DOCS
         .iter()
         .map(|spec| {
@@ -371,7 +470,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             if status == "waiting" {
                 asks.entry(m.task_id.as_str())
                     .or_default()
-                    .push(ask_text(m.role, s));
+                    .push(ask_text(m.role, &pane_prompt(&s.name)));
             }
         }
     }
@@ -441,7 +540,7 @@ fn api_board() -> (u16, &'static str, Vec<u8>) {
             }
             let status = live_status(s, &live);
             let asks: Vec<String> = (status == "waiting")
-                .then(|| ask_text(Role::Orchestrator, s))
+                .then(|| ask_text(Role::Orchestrator, &pane_prompt(&s.name)))
                 .into_iter()
                 .collect();
             Some(json!({
@@ -483,7 +582,7 @@ fn pick_lead_project(
 }
 
 /// The message in a posted `{text, parts: [{text, pasted}]}`.
-fn posted_message(v: &Value) -> Message {
+pub(crate) fn posted_message(v: &Value) -> Message {
     let text = |v: &Value| {
         v.get("text")
             .and_then(Value::as_str)
@@ -502,7 +601,7 @@ fn posted_message(v: &Value) -> Message {
 }
 
 /// `message` with the uploaded images named in a posted `{images: [id]}`.
-fn with_images(dir: &Path, message: Message, v: &Value) -> Result<Message, String> {
+pub(crate) fn with_images(dir: &Path, message: Message, v: &Value) -> Result<Message, String> {
     let Some(images) = v.get("images") else {
         return Ok(message);
     };
@@ -562,8 +661,8 @@ fn api_lead(body: &[u8]) -> Response {
     }
 }
 
-/// `api_lead` once the message is checked. An orchestrator that exists gets
-/// it through the outbox; one that does not is started with it.
+/// `api_lead` once the message is checked: pick the project and tell its
+/// orchestrator.
 fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     let mut db = match open_db() {
         Ok(db) => db,
@@ -580,14 +679,49 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     if text.is_empty() {
         note = "no text to classify".into();
     }
+    match tell_lead(&mut db, id, message, &project) {
+        Ok(told) => {
+            let mut answer = json!({
+                "ok": true,
+                "project": project,
+                "started": told.started,
+                "message": format!("{note} · {} the {project} orchestrator", told.what),
+            });
+            if let Some(id) = told.session_id {
+                answer["id"] = json!(id);
+            }
+            json_ok(answer)
+        }
+        Err((status, e)) => json_err(status, &e),
+    }
+}
+
+/// What `tell_lead` did.
+pub(crate) struct LeadTold {
+    /// None for a message sent again whose orchestrator is gone since.
+    pub session_id: Option<String>,
+    pub started: bool,
+    /// "sending to", "sent to" or "started".
+    what: &'static str,
+}
+
+/// Send `message` to `project`'s orchestrator. One that exists gets it
+/// through the outbox; one that does not is started with it. Safe to repeat
+/// with the same `id`. The error has an HTTP status.
+pub(crate) fn tell_lead(
+    db: &mut Db,
+    id: &str,
+    message: &Message,
+    project: &str,
+) -> Result<LeadTold, (u16, String)> {
     // Read before the row below: the first request stores its row, then its
     // orchestrator, so a repeat that finds the one also finds the other.
-    let orchestrator = lead::session(&db, &project);
+    let orchestrator = lead::session(db, project);
     let still_starting = || {
-        json_err(
+        Err((
             409,
-            &format!("The {project} orchestrator is still starting; press send again in a moment."),
-        )
+            format!("The {project} orchestrator is still starting; press send again in a moment."),
+        ))
     };
     // A row of no session: an earlier request with this id started it.
     if let Some(row) = db.outbox_row(id).filter(|r| r.session_id.is_empty()) {
@@ -597,16 +731,12 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
         }
     }
     if let Some(s) = orchestrator {
-        return match send_from_outbox(id, &s.id, message) {
-            Ok(()) => json_ok(json!({
-                "ok": true,
-                "id": s.id,
-                "project": project,
-                "started": false,
-                "message": format!("{note} · sending to the {project} orchestrator"),
-            })),
-            Err(e) => json_err(500, &e),
-        };
+        send_from_outbox(id, &s.id, message).map_err(|e| (500, e))?;
+        return Ok(LeadTold {
+            session_id: Some(s.id),
+            started: false,
+            what: "sending to",
+        });
     }
     // Starting one can outlast the page's 15 s: the row, of no session yet,
     // refuses the id when the page sends it again meanwhile.
@@ -621,15 +751,14 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
         if db.outbox_row(id).is_some_and(|r| r.session_id.is_empty()) {
             return still_starting();
         }
-        return json_ok(json!({
-            "ok": true,
-            "project": project,
-            "started": false,
-            "message": format!("{note} · sent to the {project} orchestrator"),
-        }));
+        return Ok(LeadTold {
+            session_id: None,
+            started: false,
+            what: "sent to",
+        });
     }
     let fallback = std::env::current_dir().unwrap_or_else(|_| crate::paths::home());
-    let sent = lead::ensure(&mut db, &project, &fallback, message);
+    let sent = lead::ensure(db, project, &fallback, message);
     let settled = match &sent {
         Ok(_) => db.outbox_delivered(id, session::unix_now()),
         // The page keeps the text and may send it again.
@@ -638,26 +767,21 @@ fn send_to_lead(id: &str, message: &Message, v: &Value) -> Response {
     if let Err(e) = settled {
         eprintln!("outbox {id}: {e}");
     }
-    match sent {
-        Ok((s, started)) => {
-            let what = if started { "started" } else { "sent to" };
-            json_ok(json!({
-                "ok": true,
-                "id": s.id,
-                "project": project,
-                "started": started,
-                "message": format!("{note} · {what} the {project} orchestrator"),
-            }))
-        }
-        Err(e) => json_err(
+    let (s, started) = sent.map_err(|e| {
+        (
             500,
-            &format!("Could not reach the {project} orchestrator: {e}"),
-        ),
-    }
+            format!("Could not reach the {project} orchestrator: {e}"),
+        )
+    })?;
+    Ok(LeadTold {
+        session_id: Some(s.id),
+        started,
+        what: if started { "started" } else { "sent to" },
+    })
 }
 
 /// The session's messages that did not reach its agent yet.
-fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
+pub(crate) fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
     db.outbox_rows()
         .iter()
         .filter(|r| r.session_id == session_id)
@@ -678,7 +802,10 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
     s.refresh_state(&live);
     // Claude Code may have moved the session to a new id: read that one.
     if session::follow_claude_rotation(s) {
-        session::save_session(s);
+        // On the session as saved now: it may have been switched meanwhile.
+        session::update(s, |s| {
+            session::follow_claude_rotation(s);
+        });
     }
     let task = db.task_for_session(&s.id).map(|(t, _)| t);
     let t = task.as_ref();
@@ -736,7 +863,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
 
 /// `GET api/docs/<task id>/<key>`: one of the task's own documents, read-only.
 /// Only `docs::DOCS` keys and known task ids; nothing else is read.
-fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
+pub(crate) fn api_doc(task_id: &str, key: &str) -> (u16, &'static str, Vec<u8>) {
     let Some(spec) = docs::spec(key) else {
         return json_err(404, "unknown document");
     };
@@ -776,12 +903,12 @@ fn api_doc_in(
     }))
 }
 
-type Response = (u16, &'static str, Vec<u8>);
+pub(crate) type Response = (u16, &'static str, Vec<u8>);
 
 /// The page's id for a message (8 to 64 characters of `[A-Za-z0-9-]`), or a
 /// new one when it sent none. The page sends the same id again when it got
 /// no answer, so a message is never taken twice.
-fn message_id(v: &Value) -> Result<String, String> {
+pub(crate) fn message_id(v: &Value) -> Result<String, String> {
     let Some(id) = v.get("msg_id") else {
         return Ok(uuid::Uuid::new_v4().to_string());
     };
@@ -794,7 +921,11 @@ fn message_id(v: &Value) -> Result<String, String> {
 
 /// Put a phone message for `session_id` in the outbox and send it from a
 /// thread. An id the outbox knows is not sent again.
-fn send_from_outbox(id: &str, session_id: &str, message: &Message) -> Result<(), String> {
+pub(crate) fn send_from_outbox(
+    id: &str,
+    session_id: &str,
+    message: &Message,
+) -> Result<(), String> {
     let added = Db::open_default().and_then(|db| {
         db.outbox_add(&OutRow::new(
             id.into(),
@@ -818,7 +949,7 @@ fn deliver_on_thread(id: &str) {
 
 /// `POST /api/tasks/<session id>/reply {text, parts, images, msg_id}`: answers at once; the
 /// chat shows the message as sending until the agent has it.
-fn api_reply(session_id: &str, body: &[u8]) -> Response {
+pub(crate) fn api_reply(session_id: &str, body: &[u8]) -> Response {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return json_err(400, "invalid json");
     };
@@ -870,21 +1001,26 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
         Ok(db) => db,
         Err(answer) => return answer,
     };
+    let word = v.get("phase").and_then(Value::as_str).unwrap_or("");
+    let task_id = db.task_for_session(id).map(|(t, _)| t.id);
+    match move_card(&mut db, task_id.as_deref(), word, "PWA") {
+        Ok(v) => json_ok(v),
+        Err((status, e)) => json_err(status, &e),
+    }
+}
+
+/// Move a task to the phase `word` names, as Rohan in `src`, and tell its
+/// orchestrator. Returns the answer, or an HTTP status and why not.
+pub(crate) fn move_card(
+    db: &mut Db,
+    task_id: Option<&str>,
+    word: &str,
+    src: &'static str,
+) -> Result<Value, (u16, String)> {
     let phases = db.phases();
-    let Some(to_phase) = v
-        .get("phase")
-        .and_then(Value::as_str)
-        .and_then(|w| phases.find(w))
-    else {
-        return json_err(400, "invalid phase");
-    };
-    let Some((t, _)) = db.task_for_session(id) else {
-        return json_err(404, "task not found");
-    };
-    let moved = match task::move_task(&mut db, &t.id, &to_phase.key, &Caller::Human("PWA")) {
-        Ok(m) => m,
-        Err(e) => return json_err(400, &e),
-    };
+    let to = phases.find(word).ok_or((400, "invalid phase".into()))?;
+    let id = task_id.ok_or((404, "task not found".into()))?;
+    let moved = task::move_task(db, id, &to.key, &Caller::Human(src)).map_err(|e| (400, e))?;
     for n in [moved.notice, moved.lead_notice].into_iter().flatten() {
         outbox::notify_on_thread(n);
     }
@@ -892,7 +1028,7 @@ fn api_move_phase(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
     if let Some(n) = moved.note {
         message.push_str(&format!(" — {n}"));
     }
-    json_ok(json!({ "ok": true, "phase": moved.to, "message": message }))
+    Ok(json!({ "ok": true, "phase": moved.to, "message": message }))
 }
 
 fn api_move_project(id: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
@@ -941,7 +1077,7 @@ mod tests {
     #[test]
     fn board_composer_only_tells_an_orchestrator() {
         assert_eq!(route("POST", "/api/ingest", b"{\"prompt\": \"x\"}").0, 404);
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         assert!(!page.contains("taskToggle"));
         assert!(!page.contains("api/ingest"));
@@ -1022,6 +1158,67 @@ mod tests {
         }
     }
 
+    /// What the server answers to `sent`, over a real connection.
+    fn exchange(sent: &[u8]) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let server = std::thread::spawn(move || handle_conn(stream));
+        client.write_all(sent).unwrap();
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut answer = String::new();
+        client.read_to_string(&mut answer).unwrap();
+        server.join().unwrap().unwrap();
+        answer
+    }
+
+    #[test]
+    fn a_large_head_is_refused_and_not_kept() {
+        let peer = [127, 0, 0, 1].into();
+        let endless = |start: &'static str| {
+            let mut reader = BufReader::new(start.as_bytes().chain(std::io::repeat(b'a')));
+            matches!(read_head(&mut reader, peer), Ok(Head::Bad(r)) if r.status == 431)
+        };
+        assert!(endless("GET /"));
+        assert!(endless("GET / HTTP/1.1\r\nX: "));
+        let many = format!("GET / HTTP/1.1\r\n{}\r\n", "X: a\r\n".repeat(20_000));
+        let answer = exchange(many.as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 431 "), "{answer}");
+        // Cookies and a long address fit.
+        let long = format!("GET /x HTTP/1.1\r\nCookie: {}\r\n\r\n", "a".repeat(32_000));
+        assert!(matches!(
+            read_head(long.as_bytes(), peer),
+            Ok(Head::Req(r)) if r.headers["cookie"].len() == 32_000
+        ));
+    }
+
+    #[test]
+    fn no_answer_can_be_framed() {
+        // Before sign-in, and for a request that is not one.
+        for sent in ["GET /classic HTTP/1.1\r\n\r\n", "GET\r\n\r\n"] {
+            let answer = exchange(sent.as_bytes());
+            for (k, v) in DEFAULT_HEADERS {
+                assert_eq!(answer.matches(&format!("{k}: {v}\r\n")).count(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn percent_decode_takes_any_text() {
+        for (from, to) in [
+            ("%41b%2fc", "Ab/c"),
+            ("%C3%A9", "é"),
+            ("%aé", "%aé"),
+            ("%é", "%é"),
+            ("%+1%4", "%+1%4"),
+            ("%", "%"),
+        ] {
+            assert_eq!(percent_decode(from), to);
+        }
+        let answer = exchange("GET /x?a=%aé HTTP/1.1\r\n\r\n".as_bytes());
+        assert!(answer.starts_with("HTTP/1.1 401 "), "{answer}");
+    }
+
     #[test]
     fn large_bodies_are_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1042,7 +1239,7 @@ mod tests {
 
     #[test]
     fn page_has_an_image_button_left_of_each_text_box() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         for id in ["ingestInput", "replyInput"] {
             let button = page.find(&format!("data-box=\"{id}\"")).unwrap();
@@ -1072,7 +1269,7 @@ mod tests {
 
     #[test]
     fn page_drops_the_id_of_an_edited_message() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         let (_, listener) = page.split_once("el.addEventListener('input'").unwrap();
         let (listener, _) = listener.split_once("});").unwrap();
@@ -1081,7 +1278,7 @@ mod tests {
 
     #[test]
     fn page_shows_undelivered_messages() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         for needle in ["data-outbox", "Not delivered:", "msg_id", "AbortController"] {
             assert!(page.contains(needle), "{needle}");
@@ -1174,7 +1371,7 @@ mod tests {
 
     #[test]
     fn page_opens_task_documents() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         for needle in [
             "fetch(`api/docs/",
@@ -1218,14 +1415,14 @@ mod tests {
             .map(|p| p["id"].as_str().unwrap())
             .collect();
         assert_eq!(hidden, vec!["done"]);
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         assert!(String::from_utf8_lossy(&body).contains("let PHASES = [];"));
     }
 
     #[test]
     fn page_fetches_use_relative_paths() {
         // The page is served behind path prefixes (code-server's /proxy/<port>/).
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         assert!(
             !page.contains("fetch('/") && !page.contains("fetch(`/") && !page.contains("fetch(\"/")
@@ -1249,7 +1446,7 @@ mod tests {
 
     #[test]
     fn phone_page_hides_model_name() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let page = String::from_utf8_lossy(&body);
         // Split so the no-model-name grep over user-facing strings stays clean.
         for name in [concat!("Sub", "Q"), concat!("Sn", "ap"), "Haiku"] {
@@ -1260,7 +1457,7 @@ mod tests {
 
     #[test]
     fn serves_pwa_and_manifest() {
-        let (st, ct, body) = route("GET", "/", b"");
+        let (st, ct, body) = route("GET", "/classic", b"");
         assert_eq!(st, 200);
         assert!(ct.contains("text/html"));
         assert!(String::from_utf8_lossy(&body).contains("orchestra"));
@@ -1272,7 +1469,7 @@ mod tests {
 
     #[test]
     fn pwa_keeps_composer_above_ios_keyboard() {
-        let (_, _, body) = route("GET", "/", b"");
+        let (_, _, body) = route("GET", "/classic", b"");
         let html = String::from_utf8_lossy(&body);
         assert!(html.contains("visualViewport"));
         assert!(html.contains("var(--app-h, 100dvh)"));

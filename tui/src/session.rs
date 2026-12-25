@@ -180,6 +180,12 @@ impl Session {
             .expect("session deserializes")
     }
 
+    /// Set the name shown; an empty one goes back to the prompt's first line.
+    pub fn set_title(&mut self, title: &str) {
+        let title = title.trim();
+        self.title = (!title.is_empty()).then(|| title.to_string());
+    }
+
     /// What the list shows: the title if one was set, else the first line
     /// of the prompt (for adopted sessions, the title Claude Code / Codex
     /// gave them), tidied up.
@@ -1106,7 +1112,7 @@ pub fn at_input_start(line: &str, cursor_x: usize) -> bool {
 }
 
 /// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...\x07`/`\x1b\\`) escapes.
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut it = s.chars().peekable();
     while let Some(c) = it.next() {
