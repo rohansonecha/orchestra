@@ -192,6 +192,19 @@ strip_url_tokens() {
   done < <(git -C "$ORCHESTRA_HOME" config --local --name-only --get-regexp '^remote\..*\.(url|pushurl)$' | sort -u)
 }
 
+# git before 2.28 also wrote the clone URL, with the token, to the reflog.
+strip_log_tokens() {
+  local dir file clean
+  [ -e "$ORCHESTRA_HOME/.git" ] || return 0
+  dir="$(cd "$ORCHESTRA_HOME" && cd "$(git rev-parse --git-common-dir)" && pwd)" || return 0
+  [ -d "$dir/logs" ] || return 0
+  while IFS= read -r file; do
+    clean="$(sed -E 's#(clone: from https?://)[^/@ ]*@(github\.com/)#\1\2#' "$file")"
+    printf '%s\n' "$clean" > "$file" || die "Could not remove the GitHub token from $file"
+    warn "removed a GitHub token from $file; revoke the token if others could read that file"
+  done < <(grep -rlE 'clone: from https?://[^/@ ]*:[^/@ ]*@github\.com/' "$dir/logs")
+}
+
 # git with $token as the password for github.com. It is passed in the
 # environment, so it is not in .git/config, the arguments or a stored login:
 # the empty helper drops the configured ones, which git would tell to save it.
@@ -208,6 +221,7 @@ git_with_token() {
 }
 
 strip_url_tokens
+strip_log_tokens
 
 if [ "$IN_CLONE" = "0" ]; then
   step "Fetching orchestra repo → $ORCHESTRA_HOME"

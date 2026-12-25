@@ -44,7 +44,9 @@ opts=()
 args=("\$@")
 while [ "\${1:-}" = "-c" ]; do opts+=(-c "\$2"); shift 2; done
 case " \$* " in *" clone "*|*" pull "*)
-  printf 'protocol=https\nhost=github.com\n\n' | "$REAL_GIT" "\${opts[@]}" credential fill > "$T/login" 2>/dev/null || true ;;
+  printf 'protocol=https\nhost=github.com\n\n' | "$REAL_GIT" "\${opts[@]}" credential fill > "$T/login" 2>/dev/null || true
+  # What git does after a login that worked: offer it to the helpers to save.
+  "$REAL_GIT" "\${opts[@]}" credential approve < "$T/login" || true ;;
 esac
 exec "$REAL_GIT" "\${args[@]}"
 SH
@@ -130,3 +132,15 @@ rm -rf "$T/clone"
 install "$T/install.sh"
 [ "$(urls remote.origin.url)" = "$CLEAN" ] || fail "unexpected remote URL after a clone without a token"
 echo "ok: clone without a token"
+
+# --- 8 ---
+log="$T/clone/.git/logs/HEAD"
+cp "$log" "$T/log.before"
+sed "s#\(	clone: from \).*#\1$LEAKED#" "$T/log.before" > "$log"
+grep -qF "clone: from $LEAKED" "$log" || fail "the test did not put the token in the reflog"
+install "$T/clone/install.sh"
+grep -qF "clone: from $CLEAN" "$log" || fail "unexpected clone message in the reflog"
+[ "$(wc -l < "$log")" = "$(wc -l < "$T/log.before")" ] || fail "the reflog has another number of lines"
+git -C "$T/clone" reflog > "$T/reflog" || fail "git cannot read the reflog"
+grep -qF "clone: from $CLEAN" "$T/reflog" || fail "git does not show the clone in the reflog"
+echo "ok: token removed from the reflog"
