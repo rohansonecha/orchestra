@@ -396,6 +396,7 @@ pub fn move_task_said(
         .filter(|_| phases.is_last(&to.key))
         .and_then(|id| db.task(id))
         .filter(|parent| !phases.is_last(&parent.phase))
+        .filter(|parent| parent_hears_done(caller, &parent.id))
         .and_then(|parent| orchestrator_session(db, &parent.id))
         .map(|o| (o, subtask_done_text(&title, task_id)));
     Ok(Moved {
@@ -1608,6 +1609,12 @@ fn lead_hears_done(caller: &Caller, task_project: &str) -> bool {
     !matches!(caller, Caller::Lead(p) if p == task_project)
 }
 
+/// Whether the orchestrator of the task `parent` is told its sub-task reached
+/// the last phase: always, except when it moved the sub-task itself.
+fn parent_hears_done(caller: &Caller, parent: &str) -> bool {
+    !matches!(caller, Caller::Parent(id) if id == parent)
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut db = Db::open_default()?;
     let (cmd, key) = parse_cli(args, &db.phases())?;
@@ -2618,6 +2625,16 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Sub-tasks"), "{text}");
+    }
+
+    #[test]
+    fn done_notice_skips_the_parent_that_moved_it() {
+        assert!(!parent_hears_done(&Caller::Parent("p1".into()), "p1"));
+        // A task further up moved it: the direct parent still hears of it.
+        assert!(parent_hears_done(&Caller::Parent("top".into()), "p1"));
+        assert!(parent_hears_done(&Caller::Human("TUI"), "p1"));
+        let own = Caller::Member(Role::Orchestrator);
+        assert!(parent_hears_done(&own, "p1"));
     }
 
     #[test]
