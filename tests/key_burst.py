@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """tests/key_burst.py: write many keystrokes to a real orchestra TUI at once,
 as a paste without bracketed paste or a slow ssh connection does, and send
-nothing after them. Every key must be handled. One case stalls the TUI in the
+nothing after them. Every key must be handled. Two cases stall the TUI in the
 middle of a paste.
 
 The counts come from the TUI's own status file (tui/src/health.rs), which it
@@ -24,7 +24,8 @@ PASTE = b"\x1b[200~" + text(40) + b"\x1b[201~"
 CUT = len(b"\x1b[200~") + 20  # half of the pasted text
 
 # name: (bytes, keys in them, characters the prompt then holds, "resize" with
-# the bytes, or "stall" the TUI between the halves of the paste)
+# the bytes, or "stall" the TUI between the halves of the paste: at any moment,
+# or "stall after a wait", just after a wait for input ended without any)
 CASES = {
     "one read": (text(500), 500, 500, ""),
     "one byte more than a read": (text(READ + 1), READ + 1, READ + 1, ""),
@@ -35,6 +36,14 @@ CASES = {
     "3,000 keys and a resize": (text(3000), 3000, 3000, "resize"),
     "a paste cut by a stall": (PASTE, 0, 40, "stall"),
 }
+# Built by key_burst.sh, on Linux only: stops the TUI at that moment.
+STOP_LIB = os.environ.get("STOP_LIB")
+if STOP_LIB:
+    CASES["a paste cut by a stall after a wait"] = (PASTE, 0, 40, "stall after a wait")
+STOP_FILE = f"{os.environ['HOME']}/stop-now"
+GIVE_UP = 0.5  # INCOMPLETE_TIMEOUT in mio.rs
+TRIES = 3  # of a case whose stall came too late to prove anything
+TOO_LATE = "the TUI rightly gave up on the paste: it was stopped too late"
 
 
 def status(tui):
@@ -63,43 +72,77 @@ def burst(tui, data, resize):
     return len(data)
 
 
-def stall(tui, data):
+def stopped(tui):
+    return os.waitpid(tui.pid, os.WUNTRACED | os.WNOHANG)[0] == tui.pid
+
+
+def stall(tui, data, after_wait):
     """Write data in two halves; the second arrives while the TUI is stopped,
-    for longer than it waits for the end of a sequence (500 ms)."""
+    for longer than it waits for the end of a sequence. Returns the seconds
+    from the first half to the stop, or None if the TUI never stopped."""
+    start = time.monotonic()
     os.write(tui.fd, data[:CUT])
-    tui.pump(0.2)
-    os.kill(tui.pid, signal.SIGSTOP)
+    tui.pump(0.1)  # let it read the first half
+    if after_wait:
+        open(STOP_FILE, "w").close()
+    else:
+        os.kill(tui.pid, signal.SIGSTOP)
+    if not tui.pump(10, lambda: stopped(tui)):
+        return None
+    took = time.monotonic() - start
     try:
         os.write(tui.fd, data[CUT:])
-        time.sleep(0.8)
+        time.sleep(GIVE_UP + 0.3)
     finally:
         os.kill(tui.pid, signal.SIGCONT)
-    return 0
+    return took
 
 
-def run(name):
+def start(name):
+    if CASES[name][3] != "stall after a wait":
+        return Tui(os.environ["BIN"])
+    return Tui(os.environ["BIN"], env={"LD_PRELOAD": STOP_LIB, "STOP_FILE": STOP_FILE})
+
+
+def run(name, tui):
     data, keys, chars, how = CASES[name]
-    tui = tuis[name]
     if not tui.pump(20, lambda: status(tui)):
         return name, "the TUI wrote no status"
-    left = stall(tui, data) if how == "stall" else burst(tui, data, how == "resize")
-    if left:
-        return name, f"the TUI stopped reading: {left} of {len(data)} bytes not taken; {status(tui)}"
+    took = 0
+    if how.startswith("stall"):
+        took = stall(tui, data, how == "stall after a wait")
+        if took is None:
+            return name, "the TUI did not stop"
+    else:
+        left = burst(tui, data, how == "resize")
+        if left:
+            return name, f"the TUI stopped reading: {left} of {len(data)} bytes not taken; {status(tui)}"
     if not tui.pump(30, lambda: status(tui) == (keys, chars)):
+        if took >= GIVE_UP:
+            return name, TOO_LATE
         return name, f"(keys, prompt characters) are {status(tui)}, not {(keys, chars)}"
     return name, ""
 
 
-if __name__ == "__main__":
-    require_test_world("tests/key_burst.sh")
-    # Fork before any thread exists.
-    tuis = {name: Tui(os.environ["BIN"]) for name in CASES}
+def run_all(names):
+    """{name: what is wrong, or ""}. Forks every TUI before any thread exists."""
+    tuis = {name: start(name) for name in names}
     try:
-        with ThreadPoolExecutor(len(CASES)) as pool:
-            results = list(pool.map(run, CASES))
+        with ThreadPoolExecutor(len(tuis)) as pool:
+            return dict(pool.map(run, tuis, tuis.values()))
     finally:
         for tui in tuis.values():
             tui.close()
-    for name, problem in results:
+
+
+if __name__ == "__main__":
+    require_test_world("tests/key_burst.sh")
+    results = run_all(CASES)
+    for _ in range(TRIES - 1):
+        late = [name for name, problem in results.items() if problem == TOO_LATE]
+        if late:
+            print(f"again, stopped too late: {', '.join(late)}")
+            results.update(run_all(late))
+    for name, problem in results.items():
         print(f"FAIL {name}: {problem}" if problem else f"ok {name}")
-    sys.exit(any(problem for _, problem in results))
+    sys.exit(any(results.values()))
