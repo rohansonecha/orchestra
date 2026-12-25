@@ -178,7 +178,7 @@ function onRoute() {
   follow(location.hash || '#/');
   const route = parseRoute(location.hash);
   const patch = { route };
-  if (route.name === 'chat' || route.name === 'terminal') Object.assign(patch, select(route.args[0]));
+  if (route.name === 'chat') Object.assign(patch, select(route.args[0]));
   store.set(patch);
 }
 

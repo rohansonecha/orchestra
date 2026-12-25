@@ -17,7 +17,9 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  the message above it; an Enter there goes in $HOME/fake-approved
   chat           `box`, and it answers "You said: <text>", also to the prompt
                  a new session starts with; while the file $HOME/fake-drop
-                 exists it is `drop`
+                 exists it is `drop`. The text "open a panel" opens one
+                 without options until a lone Esc closes it; what else is
+                 typed there goes in $HOME/fake-panel-keys
   busy           `box`, but the row is a `queue-operation` enqueue
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
@@ -169,6 +171,18 @@ def permission_prompt(message, typed):
                 f.write("Enter\n")
 
 
+def chat_panel(sid, text):
+    """A panel without options, open until a lone Esc."""
+    write(sid, type="user", uuid="u", message={"role": "user", "content": text})
+    draw(f"❯ {text}", "", RULE, "  Usage", "  Total cost: $1.23", "  esc to cancel")
+    # Not through `keys`, which holds a lone Esc back.
+    while (key := os.read(0, 64)) != b"\x1b":
+        with open(f"{HOME}/fake-panel-keys", "ab") as f:
+            f.write(key)
+    answer = [{"type": "text", "text": "Panel closed"}]
+    write(sid, type="assistant", uuid="a", message={"role": "assistant", "content": answer})
+
+
 def box(sid, mode, typed):
     # `text` goes in the transcript, `shown` on the screen.
     text, shown, enters, pastes = "", "", 0, 0
@@ -195,6 +209,8 @@ def box(sid, mode, typed):
                 continue
             if mode == "busy":
                 write(sid, type="queue-operation", operation="enqueue", content=text)
+            elif mode == "chat" and text == "open a panel":
+                chat_panel(sid, text)
             elif mode == "chat":
                 if not os.path.exists(f"{HOME}/fake-drop"):
                     say(sid, text)

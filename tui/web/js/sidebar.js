@@ -90,7 +90,7 @@ export function Sidebar({ onClose, onSearch, phone }) {
   const folds = useFolds();
   useTick(60000); // "5m"
   const openChat = useStore(s => s.openChat);
-  const chatId = ['chat', 'terminal', 'artifact', 'doc'].includes(route.name) ? openChat : null;
+  const chatId = ['chat', 'artifact', 'doc'].includes(route.name) ? openChat : null;
   const wants = useMemo(() => needsRohan(state), [state]);
   const needs = useMemo(() => new Set(wants.map(n => n.id)), [wants]);
   const list = useRef(null);
