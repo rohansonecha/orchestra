@@ -1550,9 +1550,9 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let left_check = left_key_check();
     let tmux_conf = paths::home().join(".tmux.conf");
     if !tmux_conf.exists() {
-        std::fs::write(
+        paths::write_atomic(
             &tmux_conf,
-            format!(
+            &format!(
                 "\
 set -g default-terminal \"screen-256color\"
 set -ga terminal-overrides \",*256col*:Tc\"
