@@ -1,10 +1,10 @@
 // board.js — The Kanban board: a column per phase, a card per task.
 import { html, useState, useEffect, useRef, useMemo, useCallback } from '../vendor/preact-htm.js';
 import { path, post } from './api.js';
-import { navigate, useStore } from './store.js';
+import { isDone, navigate, useStore } from './store.js';
 import { Button, Icon, IconButton, Menu, StatusDot, local, openMenuAt, timeAgo, usePhone } from './ui.js';
 import { LEADS, boxLabel, cardFacts, columns, count, kindLabel } from './boardlogic.js';
-import { deleteChat, deleteTask, renameChat, moveTask, run } from './actions.js';
+import { deleteChat, deleteTask, onOff, renameChat, moveTask, run } from './actions.js';
 import { ChoiceModal, MODES, ModelModal, PageHead, Skeleton, modelLabel } from './widgets.js';
 
 const FOLDED = 'board.folded';
@@ -97,6 +97,7 @@ function Card({ state, task, showProject, move, drag }) {
     { label: 'Model for next agents…', icon: 'model', note: modelLabel(task.model), onClick: () => setDialog('task-model') },
     { label: 'Mode…', icon: 'mode', note: task.mode === 'autopilot' ? 'Autopilot' : 'In the loop', onClick: () => setDialog('mode') },
     { label: 'Project…', icon: 'folder', note: task.project, onClick: () => setDialog('project') },
+    chat && !isDone(state, task) && onOff(chat),
     { divider: true },
     { label: 'Delete', icon: 'trash', danger: true, onClick: () => deleteTask(task) },
   ].filter(Boolean);
@@ -139,6 +140,7 @@ function LeadCard({ project, chat }) {
   const items = [
     { label: 'Open chat', icon: 'chat', onClick: () => navigate(chatHref(chat.id)) },
     { label: 'Project settings', icon: 'settings', onClick: () => navigate(`#/project/${enc(project.name)}`) },
+    onOff(chat),
     { label: 'Forget', icon: 'trash', danger: true, onClick: () => deleteChat(chat) },
   ];
   return html`<article class="bd-card lead">

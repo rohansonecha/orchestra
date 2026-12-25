@@ -117,7 +117,7 @@ export const interrupt = id => run(() => post(path('chats', id, 'interrupt')), '
 export const setModel = (id, model) => run(() => post(path('chats', id, 'model'), { model }));
 
 const runs = chat => chat.status !== 'stopped';
-const onOff = chat => (runs(chat) ? { label: 'Stop the agent', icon: 'pause', onClick: () => stopChat(chat) }
+export const onOff = chat => (runs(chat) ? { label: 'Stop the agent', icon: 'pause', onClick: () => stopChat(chat) }
   : { label: 'Start the agent', icon: 'play', onClick: () => resumeChat(chat) });
 
 /** A list to choose from, opened from another menu. */
