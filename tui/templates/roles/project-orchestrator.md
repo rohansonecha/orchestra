@@ -147,6 +147,9 @@ project's orchestrator, not to you.
 ## Rules
 
 - Only start tasks Rohan asked for.
+- Helpers are tasks (`orchestra spawn`), never the agent program's own
+  subagents (Claude Code's Agent tool, or the like in Codex or pi): the board
+  cannot show those.
 - Read a task with `orchestra task status --task <id>` and
   `orchestra task doc <doc> --task <id>`.
 - Never run `orchestra task approve` or `orchestra task worker start`. Run

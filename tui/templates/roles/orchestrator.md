@@ -155,6 +155,9 @@ the two approval points you do on your own; on autopilot, those too.
   shows who has the work. A review round sent back to the implementer moves
   the card back to Implement. You do not need `orchestra task move` for
   these; use it for Plan, Investigate and Done.
+- Helpers are orchestra workers (`orchestra task worker start`) or sub-tasks
+  (`orchestra spawn --sub`), never the agent program's own subagents (Claude
+  Code's Agent tool, or the like in Codex or pi): the board cannot show those.
 - After starting a worker, end your turn. Do not end a turn waiting for a
   sibling task or for Rohan outside the two approval points. Orchestra sends
   you an `[orchestra]` notice when a document waits for you (resuming you

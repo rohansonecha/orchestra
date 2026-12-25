@@ -55,5 +55,8 @@
   the plan for the later phases.
 - You may get a new brief later in the same conversation (a new review
   round): read the named file again in full; it has changed.
+- Helpers are sub-tasks (`orchestra spawn --sub`), never the agent program's
+  own subagents (Claude Code's Agent tool, or the like in Codex or pi): the
+  board cannot show those.
 - Never run `orchestra task approve` or `orchestra task worker`, nor
   `orchestra task move` except to move your own test task to Done.
