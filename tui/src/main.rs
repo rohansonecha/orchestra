@@ -27,6 +27,7 @@ mod agent_view;
 mod app;
 mod bugreport;
 mod classify;
+mod claude_policy;
 mod cleanup;
 mod command;
 mod commands;
@@ -95,6 +96,19 @@ fn rename_cli() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `orchestra claude-new [claude args...]`: what an orchestra pane runs to
+/// start a new Claude Code session. The wrapper may run it again after a
+/// Claude Code update, so the policy is decided each time.
+fn claude_new_cli() -> anyhow::Result<()> {
+    use std::os::unix::process::CommandExt;
+    let err = Command::new("claude")
+        .args(claude_policy::args())
+        .args(std::env::args().skip(2))
+        .exec();
+    // exec only returns on failure.
+    Err(anyhow::anyhow!("cannot run claude: {err}"))
+}
+
 /// `orchestra claude-open <session-id> [claude args...]` — what an
 /// orchestra tmux pane runs to reopen a Claude Code session. `claude
 /// --resume` refuses a session that is running as a Claude Code background
@@ -124,6 +138,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
         None => Command::new("claude")
             .arg("--resume")
             .arg(id)
+            .args(claude_policy::args())
             .args(extra)
             .exec(),
     };
@@ -218,7 +233,13 @@ fn main() -> anyhow::Result<()> {
     let subcommand = std::env::args().nth(1);
     // These become an agent, or print for one: with the whole env file loaded
     // they would hand it every credential.
-    let for_agent = ["agent-env", "pi-open", "claude-open", "codex-open"];
+    let for_agent = [
+        "agent-env",
+        "pi-open",
+        "claude-new",
+        "claude-open",
+        "codex-open",
+    ];
     if !subcommand
         .as_deref()
         .is_some_and(|c| for_agent.contains(&c))
@@ -271,6 +292,7 @@ fn main() -> anyhow::Result<()> {
                 std::process::exit(i32::from(!session::forget_prompt(&id)));
             }
             "pi-open" => return pi_open_cli(),
+            "claude-new" => return claude_new_cli(),
             "claude-open" => return claude_open_cli(),
             "codex-open" => return codex_open_cli(),
             "roi" => {
@@ -434,6 +456,10 @@ fn main() -> anyhow::Result<()> {
 
     std::fs::create_dir_all(paths::sessions_dir()).ok();
 
+    // Before the screen is taken over, so the error stays in the shell.
+    let open_db = || db::Db::open_default().map_err(anyhow::Error::msg);
+    let (board_db, poller_db) = (open_db()?, open_db()?);
+
     // Put the terminal back even if orchestra panics.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -455,10 +481,10 @@ fn main() -> anyhow::Result<()> {
     let backend = term_frame::FrameBackend::new(term_frame::unbuffered_stdout()?);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = App::new();
+    let mut app = App::new(board_db);
     // File, tmux and sqlite reads run on the poller's threads; the loop
     // only applies their results, so a slow read never holds up a key.
-    app.poller = Some(poller::start());
+    app.poller = Some(poller::start(poller_db));
     app.view_saver = Some(view_state::spawn_saver(view_state::file()));
     health::start();
     selection::ensure_tmux_clipboard();

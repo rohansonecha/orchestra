@@ -41,16 +41,32 @@ pub struct Config {
 
 impl Config {
     pub fn load() -> Self {
-        std::fs::read_to_string(paths::config_file())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        Self::read(&paths::config_file()).unwrap_or_default()
     }
 
-    pub fn save(&self) {
-        let _ = std::fs::create_dir_all(paths::state_dir());
+    /// The settings in `path`; None when it is missing or not valid.
+    pub fn read(path: &std::path::Path) -> Option<Self> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
+
+    /// Make `change` to the settings on disk, and take the rest from there:
+    /// another process may have changed them since this copy was read.
+    pub fn update(&mut self, change: impl FnOnce(&mut Config)) {
+        self.update_at(&paths::state_dir(), change);
+    }
+
+    fn update_at(&mut self, dir: &std::path::Path, change: impl FnOnce(&mut Config)) {
+        let lock = crate::lead::open_lock(&dir.join("locks"), "config").ok();
+        if let Some(l) = &lock {
+            let _ = l.0.lock();
+        }
+        let path = dir.join("config.json");
+        if let Some(saved) = Self::read(&path) {
+            *self = saved;
+        }
+        change(self);
         if let Ok(s) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(paths::config_file(), s);
+            let _ = paths::write_atomic(&path, &s);
         }
     }
 
@@ -231,6 +247,37 @@ fn parse_list_models(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_what_another_process_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut a, mut b) = (Config::default(), Config::default());
+        a.update_at(dir.path(), |c| {
+            c.default_backend = Backend::Codex;
+            c.set_model(Backend::Codex, Some("gpt-6".into()));
+        });
+        b.update_at(dir.path(), |c| c.pinned.push("session:x".into()));
+        let saved = Config::read(&dir.path().join("config.json")).unwrap();
+        assert_eq!(saved.default_backend, Backend::Codex);
+        assert_eq!(saved.model_for(Backend::Codex).as_deref(), Some("gpt-6"));
+        assert_eq!(saved.pinned, ["session:x"]);
+        assert_eq!(b, saved);
+    }
+
+    #[test]
+    fn a_broken_file_does_not_reset_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.json");
+        std::fs::write(&file, "{not json").unwrap();
+        let mut c = Config {
+            theme: Some("light".into()),
+            ..Config::default()
+        };
+        c.update_at(dir.path(), |c| c.kanban_rhs_pct = Some(50));
+        let saved = Config::read(&file).unwrap();
+        assert_eq!(saved.theme.as_deref(), Some("light"));
+        assert_eq!(saved.kanban_rhs_pct, Some(50));
+    }
 
     #[test]
     fn test_idle_limit_only_in_test_mode() {

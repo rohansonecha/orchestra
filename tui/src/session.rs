@@ -223,6 +223,22 @@ impl Session {
         None
     }
 
+    /// For a new session that failed to start: remove the worktree and
+    /// branch made for it, and its system prompt file. Only a session given a new worktree records both
+    /// `repo_root` and `branch`; one that runs in an existing folder keeps it.
+    /// Returns `error`, with a note when the worktree could not be removed.
+    pub fn discard_new_worktree(&self, error: String) -> String {
+        let (Some(repo), Some(branch)) = (&self.repo_root, &self.branch) else {
+            return error;
+        };
+        let _ = std::fs::remove_file(paths::prompts_dir().join(format!("{}.md", self.id)));
+        let wt = Path::new(&self.worktree_path);
+        match crate::worktree::remove_worktree(Path::new(repo), wt, branch) {
+            Ok(()) => error,
+            Err(e) => format!("{error} (its new worktree was not removed: {e})"),
+        }
+    }
+
     pub fn pi_session_dir(&self) -> PathBuf {
         paths::pi_sessions_dir().join(&self.id)
     }
@@ -444,7 +460,11 @@ fn prompt_role(db: &crate::db::Db, id: &str) -> PromptRole {
 
 /// Write the system prompt for session `id` into one file for
 /// --append-system-prompt. Returns its path.
-fn write_system_prompt(id: &str) -> Option<PathBuf> {
+fn write_system_prompt(
+    id: &str,
+    role: PromptRole,
+    phases: &crate::phases::Phases,
+) -> Option<PathBuf> {
     let mut skills = Vec::new();
     if let Ok(rd) = std::fs::read_dir(paths::skills_dir()) {
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -460,9 +480,7 @@ fn write_system_prompt(id: &str) -> Option<PathBuf> {
             }
         }
     }
-    let db = crate::db::Db::open_default();
-    let role = prompt_role(&db, id);
-    let content = system_prompt_text(role, &skills, &db.phases());
+    let content = system_prompt_text(role, &skills, phases);
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -641,7 +659,8 @@ pub fn launch_commands(
                 },
                 None => Launch {
                     first: format!(
-                        "claude --session-id {}{model}{st}{sp}{prompt_arg}",
+                        "{} claude-new --session-id {}{model}{st}{sp}{prompt_arg}",
+                        sq(&orchestra_bin()),
                         sq(&sess.id)
                     ),
                     restart: open(&sess.id),
@@ -1270,6 +1289,9 @@ struct Wrapper<'a> {
 ///
 /// The first prompt is read from its file at each start of `first`, and the
 /// file is deleted in the background once the agent has a conversation.
+///
+/// Claude Code's feedback survey is off: a message that starts with a digit
+/// could answer it.
 fn wrapper_script(w: &Wrapper) -> String {
     let Wrapper {
         agent_env,
@@ -1283,7 +1305,7 @@ fn wrapper_script(w: &Wrapper) -> String {
         restart,
     } = w;
     format!(
-        "export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1
+        "export COLORTERM=truecolor PI_SKIP_VERSION_CHECK=1 CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
         {cargo_env}
         (
             for i in $(seq 1 30); do
@@ -1368,6 +1390,9 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     if let Some(why) = prompt.and_then(prompt_refusal) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
     }
+    // Without the database the agent would start without its role.
+    let db = crate::db::Db::open_default().map_err(std::io::Error::other)?;
+    let role = prompt_role(&db, &sess.id);
     // A tmux session whose agent exited (wrapper at its retry prompt, or a
     // dead pane) is not running: replace it.
     crate::commands::clear_stale(&sess.name);
@@ -1386,13 +1411,12 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     // A marker left by an earlier run would say the new agent is ready
     // before it has drawn anything.
     let _ = std::fs::remove_file(sess.ready_path());
+    let claude_settings =
+        (role == PromptRole::TaskOrchestrator).then_some(crate::merge::CLAUDE_SETTINGS);
     let system_prompt = match sess.backend {
-        Backend::Pi | Backend::Claude => write_system_prompt(&sess.id),
+        Backend::Pi | Backend::Claude => write_system_prompt(&sess.id, role, &db.phases()),
         Backend::Codex => None,
     };
-    let claude_settings = (prompt_role(&crate::db::Db::open_default(), &sess.id)
-        == PromptRole::TaskOrchestrator)
-        .then_some(crate::merge::CLAUDE_SETTINGS);
     let launch = launch_commands(sess, system_prompt.as_deref(), claude_settings);
     let name = &sess.name;
     let ready_marker = sq(&sess.ready_path().to_string_lossy());
@@ -2022,12 +2046,100 @@ pub fn tmux_alive(name: &str) -> bool {
 /// dispatch so that the session survives TUI crashes/upgrades — the
 /// TUI process is the control plane and can be killed at any time,
 /// but the session state must persist so a restarted TUI can find it.
+/// It writes the whole session; use `update` to change one that is saved.
 pub fn save_session(sess: &Session) {
-    let dir = paths::sessions_dir().join(&sess.name);
-    std::fs::create_dir_all(&dir).ok();
+    let _lock = state_lock(&crate::lead::locks_dir(), &sess.id);
+    let dir = paths::sessions_dir();
+    std::fs::create_dir_all(dir.join(&sess.name)).ok();
+    write_state(&dir, sess);
+}
+
+/// Held while a session's state.json is read, changed and written, or
+/// written whole. Never hold it during a tmux call.
+fn state_lock(locks: &Path, id: &str) -> Option<crate::lead::LockFile> {
+    let lock = crate::lead::open_lock(locks, &format!("state-{id}")).ok()?;
+    lock.0.lock().ok()?;
+    Some(lock)
+}
+
+/// The caller holds `state_lock`.
+fn write_state(sessions: &Path, sess: &Session) {
     if let Ok(json) = serde_json::to_string_pretty(sess) {
-        std::fs::write(dir.join("state.json"), json).ok();
+        paths::write_atomic(&sessions.join(&sess.name).join("state.json"), &json).ok();
     }
+}
+
+/// Make `change` to the session as it is saved now, and take the rest from
+/// there: another process may have switched or renamed it since `sess` was
+/// read. Only `state` stays as `sess` has it. False when the session was
+/// deleted: then `sess` alone changes and nothing is written.
+pub fn update(sess: &mut Session, change: impl FnOnce(&mut Session)) -> bool {
+    update_in(
+        &paths::sessions_dir(),
+        &crate::lead::locks_dir(),
+        sess,
+        change,
+    )
+}
+
+fn update_in(
+    sessions: &Path,
+    locks: &Path,
+    sess: &mut Session,
+    change: impl FnOnce(&mut Session),
+) -> bool {
+    let _lock = state_lock(locks, &sess.id);
+    let saved = saved_in(sessions, sess);
+    let found = saved.is_some();
+    if let Some(saved) = saved {
+        take_saved(sess, saved);
+    }
+    change(sess);
+    if found {
+        write_state(sessions, sess);
+    }
+    found
+}
+
+/// `sess` as it is saved now, also under another name; None when deleted.
+fn saved_in(sessions: &Path, sess: &Session) -> Option<Session> {
+    crate::spawn::find_session_in(sessions, &sess.name)
+        .filter(|s| s.id == sess.id)
+        .or_else(|| crate::spawn::find_session_in(sessions, &sess.id))
+}
+
+fn deleted_error(sess: &Session) -> String {
+    format!("'{}' was deleted", sess.display_title())
+}
+
+/// Save what starting its agent decided about `sess`: the agent, its
+/// conversation and that it runs. Its name, title and folder stay as saved,
+/// since it may have been renamed meanwhile, and a session deleted meanwhile
+/// is not written back: false, and the caller stops the agent it started.
+#[must_use]
+pub fn save_agent(sess: &mut Session) -> bool {
+    save_agent_in(&paths::sessions_dir(), &crate::lead::locks_dir(), sess)
+}
+
+fn save_agent_in(sessions: &Path, locks: &Path, sess: &mut Session) -> bool {
+    let started = sess.clone_for_read();
+    update_in(sessions, locks, sess, |s| {
+        s.backend = started.backend;
+        s.model = started.model;
+        s.origin = started.origin;
+        s.external_id = started.external_id;
+        s.former_ids = started.former_ids;
+        s.segments = started.segments;
+        s.state = started.state;
+        s.stopped = started.stopped;
+    })
+}
+
+/// Replace `sess` with `saved`, except its `state`, which comes from tmux.
+fn take_saved(sess: &mut Session, saved: Session) {
+    let state = sess.state;
+    *sess = saved;
+    sess.state = state;
 }
 
 fn local(at: u64) -> chrono::DateTime<chrono::Local> {
@@ -2163,29 +2275,39 @@ pub fn stop(sess: &mut Session, reason: StopReason, idle_minutes: u64) -> bool {
             None => return false,
         }
     };
-    if reason != StopReason::Command && crate::db::Db::open_default().outbox_waits(&sess.id) {
-        return false;
+    if reason != StopReason::Command {
+        match crate::db::Db::open_default() {
+            Ok(db) if !db.outbox_waits(&sess.id) => {}
+            Ok(_) => return false,
+            // A message may be waiting for it.
+            Err(e) => {
+                crate::watch::log(&format!("{} not stopped: {e}", sess.name));
+                return false;
+            }
+        }
     }
     kill_tmux(&sess.name);
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
-    sess.state = SessionState::Completed;
     let stop = Stop {
         at: unix_now(),
         reason,
         idle_minutes,
     };
     append_stop_log(&paths::state_dir().join("logs"), &sess.name, &stop);
-    sess.stopped = Some(stop);
-    save_session(sess);
+    update(sess, |s| {
+        s.state = SessionState::Completed;
+        s.stopped = Some(stop);
+    });
     true
 }
 
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
-/// same name, and save it. A session renamed since `sess` was read is
-/// started under its new name.
+/// same name, and save it. A session renamed or switched since `sess` was
+/// read is started as it is saved; one deleted since is not started.
 pub fn resume(sess: &mut Session) -> Result<(), String> {
-    crate::commands::take_rename(sess, crate::spawn::find_session(&sess.id));
+    let saved = saved_in(&paths::sessions_dir(), sess).ok_or_else(|| deleted_error(sess))?;
+    take_saved(sess, saved);
     if !Path::new(&sess.worktree_path).is_dir() {
         return Err(format!(
             "{} can't resume: its directory {} is gone",
@@ -2220,14 +2342,20 @@ pub fn resume(sess: &mut Session) -> Result<(), String> {
     // dead pane) is not running: replace it.
     crate::commands::clear_stale(&sess.name);
     if tmux_sessions().contains_key(&sess.name) {
-        // Already resumed by someone else: keep its agent and its marker.
-        save_session(sess);
+        // Already resumed by someone else: keep its agent and its marker. What
+        // was read above may be older than a switch that started it.
+        update(sess, |s| s.stopped = None);
         return Ok(());
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
     sess.state = SessionState::Initializing;
     spawn(sess).map_err(|e| format!("Resume failed: {e}"))?;
-    save_session(sess);
+    if !save_agent(sess) {
+        // Deleted while it started: no list would show it.
+        kill_tmux(&sess.name);
+        let _ = std::fs::remove_file(ready_marker(&sess.name));
+        return Err(deleted_error(sess));
+    }
     Ok(())
 }
 
@@ -2300,6 +2428,91 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_a_switch_made_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, locks) = (dir.path().join("sessions"), dir.path().join("locks"));
+        let mut mine = Session::new("a".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        mine.state = SessionState::Working;
+        let mut other = mine.clone_for_read();
+        other.name = "a2".into();
+        other.backend = Backend::Codex;
+        other.model = Some("gpt-6".into());
+        other.external_id = Some("thread-1".into());
+        other.state = SessionState::Completed;
+        std::fs::create_dir_all(sessions.join("a2")).unwrap();
+        write_state(&sessions, &other);
+
+        let title = |s: &mut Session| s.title = Some("new".into());
+        assert!(update_in(&sessions, &locks, &mut mine, title));
+        let saved = crate::spawn::find_session_in(&sessions, "a2").unwrap();
+        for s in [&mine, &saved] {
+            assert_eq!(s.name, "a2");
+            assert_eq!(s.title.as_deref(), Some("new"));
+            assert_eq!(s.backend, Backend::Codex);
+            assert_eq!(s.model.as_deref(), Some("gpt-6"));
+            assert_eq!(s.external_id.as_deref(), Some("thread-1"));
+            assert_eq!(s.state, SessionState::Working);
+        }
+        assert!(!sessions.join("a").exists());
+    }
+
+    #[test]
+    fn saving_a_started_agent_keeps_a_rename_made_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, locks) = (dir.path().join("sessions"), dir.path().join("locks"));
+        let mut mine = Session::new("a".into(), "p".into(), "/w/a".into(), Backend::Claude);
+        let mut renamed = mine.clone_for_read();
+        renamed.name = "a2".into();
+        renamed.title = Some("new".into());
+        renamed.worktree_path = "/w/a2".into();
+        renamed.branch = Some("worktree-a2".into());
+        std::fs::create_dir_all(sessions.join("a2")).unwrap();
+        write_state(&sessions, &renamed);
+
+        mine.backend = Backend::Codex;
+        mine.model = Some("gpt-6".into());
+        mine.state = SessionState::Initializing;
+        assert!(save_agent_in(&sessions, &locks, &mut mine));
+        let saved = crate::spawn::find_session_in(&sessions, "a2").unwrap();
+        for s in [&mine, &saved] {
+            assert_eq!(s.name, "a2");
+            assert_eq!(s.title.as_deref(), Some("new"));
+            assert_eq!(s.worktree_path, "/w/a2");
+            assert_eq!(s.branch.as_deref(), Some("worktree-a2"));
+            assert_eq!(s.backend, Backend::Codex);
+            assert_eq!(s.model.as_deref(), Some("gpt-6"));
+            assert_eq!(s.state, SessionState::Initializing);
+        }
+
+        std::fs::remove_dir_all(sessions.join("a2")).unwrap();
+        assert!(!save_agent_in(&sessions, &locks, &mut mine));
+        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_deleted_session_is_not_resumed() {
+        // Its folder exists: only the missing state.json stops it.
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().to_string_lossy().into_owned();
+        let mut s = Session::new("gone-1".into(), "p".into(), folder, Backend::Claude);
+        s.title = Some("Gone".into());
+        assert_eq!(resume(&mut s), Err("'Gone' was deleted".into()));
+        assert!(!paths::sessions_dir().join("gone-1").exists());
+    }
+
+    #[test]
+    fn an_update_does_not_bring_back_a_deleted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sessions, locks) = (dir.path().join("sessions"), dir.path().join("locks"));
+        std::fs::create_dir_all(&sessions).unwrap();
+        let mut mine = Session::new("a".into(), "p".into(), "/tmp".into(), Backend::Claude);
+        let title = |s: &mut Session| s.title = Some("new".into());
+        assert!(!update_in(&sessions, &locks, &mut mine, title));
+        assert_eq!(mine.title.as_deref(), Some("new"));
+        assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+    }
 
     #[test]
     fn names_made_in_the_same_second_differ() {
@@ -2537,6 +2750,7 @@ mod tests {
             .success();
         let _ = std::fs::remove_file(&path);
         assert!(ok, "{s}");
+        assert!(s.contains("CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1"), "{s}");
     }
 
     fn ts(d: u32, h: u32, m: u32, sec: u32) -> u64 {
@@ -2826,7 +3040,10 @@ mod tests {
         );
         assert_eq!(
             l.first,
-            "claude --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- \"$orchestra_prompt\""
+            format!(
+                "{} claude-new --session-id 'ID' --append-system-prompt \"$(cat '/sp.md')\" -- \"$orchestra_prompt\"",
+                sq(&orchestra_bin())
+            )
         );
         assert!(
             l.restart
@@ -2854,6 +3071,22 @@ mod tests {
                 ),
                 "{cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn a_new_claude_starts_through_claude_new() {
+        let l = launch_commands(&sess(Backend::Claude, "do x"), None, None);
+        assert!(l.first.contains(" claude-new --session-id "), "{}", l.first);
+        assert!(l.restart.contains(" claude-open "), "{}", l.restart);
+        for cmd in [&l.first, &l.restart] {
+            assert!(!cmd.contains("--managed-settings"), "{cmd}");
+        }
+        for backend in [Backend::Pi, Backend::Codex] {
+            let l = launch_commands(&sess(backend, "do x"), None, None);
+            for cmd in [&l.first, &l.restart] {
+                assert!(!cmd.contains("claude-new"), "{cmd}");
+            }
         }
     }
 
@@ -3013,7 +3246,10 @@ mod tests {
         let pi = launch_commands(&sess(Backend::Pi, p), None, None).first;
         assert!(pi.ends_with(" -- \"$orchestra_prompt\""), "{pi}");
         let claude = launch_commands(&sess(Backend::Claude, p), None, None).first;
-        assert_eq!(claude, "claude --session-id 'ID' -- \"$orchestra_prompt\"");
+        assert!(
+            claude.ends_with(" claude-new --session-id 'ID' -- \"$orchestra_prompt\""),
+            "{claude}"
+        );
         let codex = launch_commands(&sess(Backend::Codex, p), None, None).first;
         assert_eq!(codex, "codex -- \"$orchestra_prompt\"");
     }
@@ -3042,6 +3278,39 @@ mod tests {
         assert!(legacy.owned_worktree().is_some());
         legacy.origin = Origin::Resumed;
         assert!(legacy.owned_worktree().is_none());
+    }
+
+    #[test]
+    fn a_failed_start_removes_the_prompt_file_of_a_new_worktree_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = sess(Backend::Pi, "p");
+        s.id = uuid::Uuid::new_v4().to_string();
+        s.worktree_path = tmp.path().join("gone").to_string_lossy().into();
+        let file = paths::prompts_dir().join(format!("{}.md", s.id));
+        std::fs::create_dir_all(paths::prompts_dir()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        s.discard_new_worktree("boom".into());
+        assert!(file.exists(), "a session in an existing folder keeps it");
+        s.repo_root = Some(tmp.path().to_string_lossy().into());
+        s.branch = Some("worktree-n".into());
+        s.discard_new_worktree("boom".into());
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn a_worktree_that_cannot_be_removed_is_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = sess(Backend::Pi, "p");
+        s.worktree_path = tmp.path().join("gone").to_string_lossy().into();
+        s.repo_root = Some(tmp.path().to_string_lossy().into());
+        s.branch = Some("worktree-n".into());
+        let msg = s.discard_new_worktree("boom".into());
+        assert!(
+            msg.starts_with("boom (its new worktree was not removed: "),
+            "{msg}"
+        );
+        s.branch = None;
+        assert_eq!(s.discard_new_worktree("boom".into()), "boom");
     }
 
     #[test]

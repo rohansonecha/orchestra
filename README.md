@@ -122,6 +122,7 @@ Type `/task <prompt>` and press Enter (a plain prompt goes to the project orches
 - `/claude <prompt>` or `/codex <prompt>` starts that agent for one task; `/backend codex` makes it the default.
 - `/model` opens a picker for the default agent and model of new sessions.
 - A multi-line paste stays in the prompt as a `[Pasted text #1 +12 lines]` token and is sent in full. The reply box does the same. Claude Code gets your typed words as typed and your pastes as pasted; text sent with the CLI (`orchestra send`, `resume`, `project tell`) counts as pasted.
+- Claude Code's plugin recommendations are off in the sessions orchestra starts, and orchestra answers "Not now" if one still appears; your own Claude Code sessions keep them. To use a plugin from the official marketplace, install it from a normal terminal: sessions started or restarted after that load it.
 
 ### 4. Watch and steer a session
 
@@ -305,6 +306,8 @@ curl -fsSL https://raw.githubusercontent.com/rohansonecha/orchestra/main/install
 This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/orchestra`, builds the `orchestra` binary, puts it on your PATH, and installs the pi look (extension, themes and settings). Install Claude Code and Codex separately if you want to use them. pi needs Node 22.19 or newer (24 recommended); the installer stops with a message if your Node is older. tmux 3.6 or newer is recommended. Re-running the command upgrades everything, and `orchestra upgrade` does the same from an existing install. Existing config in `~/.orchestra` is never overwritten.
 
 `orchestra upgrade` restarts `orchestra serve` and `orchestra watch` on the new build when they run in their tmux sessions (`orchestra-serve`, `orchestra-watch`), with the command each was started with. An open board keeps running the old build and says so in its header (`new version installed, restart orchestra`): press Ctrl+C and run `orchestra` again. After an upgrade that changes the database, an older TUI still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`.
+
+When `~/.orchestra/orchestra.db` cannot be opened (a full disk, for example), every command, `orchestra serve`, `orchestra watch` and the board say why and exit with an error. A running `serve` answers requests with the error until the database opens again.
 
 ## Running on a devbox
 

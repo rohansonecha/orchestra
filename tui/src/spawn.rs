@@ -66,6 +66,10 @@ pub fn origin_footer(origin: &Session, sub: bool) -> String {
 
 /// Load an orchestra session by tmux name or by id.
 pub fn find_session(key: &str) -> Option<Session> {
+    find_session_in(&paths::sessions_dir(), key)
+}
+
+pub(crate) fn find_session_in(dir: &Path, key: &str) -> Option<Session> {
     let key = key.trim();
     if key.is_empty() {
         return None;
@@ -75,10 +79,10 @@ pub fn find_session(key: &str) -> Option<Session> {
             .ok()
             .and_then(|c| serde_json::from_str::<Session>(&c).ok())
     };
-    if let Some(s) = read(&paths::sessions_dir().join(key).join("state.json")) {
+    if let Some(s) = read(&dir.join(key).join("state.json")) {
         return Some(s);
     }
-    std::fs::read_dir(paths::sessions_dir())
+    std::fs::read_dir(dir)
         .ok()?
         .flatten()
         .filter_map(|e| read(&e.path().join("state.json")))
@@ -258,47 +262,8 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         (None, None) => return Err(no_repo_error(&req.project, &req.repo_dirs)),
     }
 
-    // The task exists before the agent starts, so the session's role is
-    // known when its system prompt is written.
-    let label = target.label();
-    let rec = db
-        .create_task(&sess.id, &req.project, req.kind, &req.phase, Some(&label))
-        .map_err(|e| format!("task DB write failed: {e}"))?;
-    if let Some(mode) = req.mode {
-        let flag = match mode {
-            crate::db::Mode::Autopilot => "started with orchestra spawn --autopilot",
-            crate::db::Mode::Loop => "started with orchestra spawn --loop",
-        };
-        let said = req
-            .said
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(flag);
-        if let Err(e) = db.set_task_mode(&rec.id, mode, said) {
-            let _ = db.delete_task(&rec.id);
-            return Err(format!("task DB write failed: {e}"));
-        }
-    }
-    if req.model.is_some() {
-        if let Err(e) = db.set_task_target(&rec.id, req.model.as_ref()) {
-            let _ = db.delete_task(&rec.id);
-            return Err(format!("task DB write failed: {e}"));
-        }
-    }
-    if req.parent_id.is_some() || req.spawned_from.is_some() {
-        if let Err(e) = db.set_lineage(
-            &rec.id,
-            req.parent_id.as_deref(),
-            req.spawned_from.as_deref(),
-        ) {
-            let _ = db.delete_task(&rec.id);
-            return Err(format!("task DB write failed: {e}"));
-        }
-    }
-    if let Err(e) = session::spawn(&sess) {
-        let _ = db.delete_task(&rec.id);
-        return Err(format!("{} spawn failed: {e}", sess.backend.as_str()));
+    if let Err(e) = start(db, req, &sess, &target.label()) {
+        return Err(sess.discard_new_worktree(e));
     }
     session::save_session(&sess);
 
@@ -312,6 +277,52 @@ pub fn create(db: &mut Db, req: &Request) -> Result<Session, String> {
         });
     }
     Ok(sess)
+}
+
+/// Create the task of `sess` and start its agent; no task is left on failure.
+fn start(db: &mut Db, req: &Request, sess: &Session, label: &str) -> Result<(), String> {
+    // The task exists before the agent starts, so the session's role is
+    // known when its system prompt is written.
+    let rec = db
+        .create_task(&sess.id, &req.project, req.kind, &req.phase, Some(label))
+        .map_err(|e| format!("task DB write failed: {e}"))?;
+    let started = set_task_options(db, req, &rec.id)
+        .map_err(|e| format!("task DB write failed: {e}"))
+        .and_then(|()| {
+            session::spawn(sess).map_err(|e| format!("{} spawn failed: {e}", sess.backend.as_str()))
+        });
+    if started.is_err() {
+        let _ = db.delete_task(&rec.id);
+    }
+    started
+}
+
+/// Record the mode, model and lineage `req` asks for.
+fn set_task_options(db: &Db, req: &Request, task_id: &str) -> rusqlite::Result<()> {
+    if let Some(mode) = req.mode {
+        let flag = match mode {
+            crate::db::Mode::Autopilot => "started with orchestra spawn --autopilot",
+            crate::db::Mode::Loop => "started with orchestra spawn --loop",
+        };
+        let said = req
+            .said
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(flag);
+        db.set_task_mode(task_id, mode, said)?;
+    }
+    if req.model.is_some() {
+        db.set_task_target(task_id, req.model.as_ref())?;
+    }
+    if req.parent_id.is_some() || req.spawned_from.is_some() {
+        db.set_lineage(
+            task_id,
+            req.parent_id.as_deref(),
+            req.spawned_from.as_deref(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Write a generated title into a session's state.json unless the user or
@@ -449,7 +460,7 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
 }
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
-    let mut db = Db::open_default();
+    let mut db = Db::open_default()?;
     let phases = db.phases();
     let a = parse_cli(args, &phases)?;
     let model = a.model.as_deref().map(switch::resolve_target).transpose()?;
@@ -571,6 +582,52 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repo::tests::{clone_fixture, orchestra_worktrees, UNSTARTABLE};
+
+    /// A request whose agent cannot start, in a worktree of `repo`.
+    fn request(repo: &Path) -> Request {
+        Request {
+            prompt: UNSTARTABLE.into(),
+            project: "default".into(),
+            kind: IngestKind::Feature,
+            phase: "plan".into(),
+            parent_id: None,
+            spawned_from: None,
+            repo_dirs: vec![repo.to_path_buf()],
+            no_repo: None,
+            title: Some("t".into()),
+            mode: None,
+            said: None,
+            model: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_start_leaves_no_worktree_or_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let mut db = Db::open_in_memory().unwrap();
+        let err = create(&mut db, &request(&clone)).unwrap_err();
+        assert!(err.contains("spawn failed"), "{err}");
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert!(db.load_tasks().is_empty());
+    }
+
+    #[test]
+    fn a_failed_task_write_leaves_no_worktree_or_task() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let mut db = Db::open_in_memory().unwrap();
+        db.break_task_modes_for_test();
+        let req = Request {
+            mode: Some(crate::db::Mode::Autopilot),
+            ..request(&clone)
+        };
+        let err = create(&mut db, &req).unwrap_err();
+        assert!(err.contains("task DB write failed"), "{err}");
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+        assert!(db.load_tasks().is_empty());
+    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()

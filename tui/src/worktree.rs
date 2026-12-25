@@ -142,7 +142,16 @@ pub fn create_worktree_from(
 
     let path = parent.join(name);
     let path_s = path.to_string_lossy().to_string();
-    run(
+    // `git worktree add` can fail (a hook, a filter) after it made the branch
+    // or the folder. Undo that, but never touch one that was here before.
+    let branch_ref = format!("refs/heads/{branch}");
+    let fresh = !path.exists()
+        && git(
+            &repo.root,
+            &["rev-parse", "--verify", "--quiet", &branch_ref],
+        )
+        .is_none();
+    let added = run(
         &repo.root,
         &[
             "worktree",
@@ -154,7 +163,13 @@ pub fn create_worktree_from(
             &path_s,
             base_ref,
         ],
-    )?;
+    );
+    if let Err(e) = added {
+        if fresh {
+            let _ = remove_worktree(&repo.root, &path, &branch);
+        }
+        return Err(e);
+    }
 
     warnings.extend(copy_worktree_includes(&repo.root, &path));
     Ok(Worktree {
@@ -485,7 +500,34 @@ pub fn is_merged(repo_root: &Path, branch: &str, base_ref: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repo::{detect, tests::clone_fixture};
+    use crate::repo::{
+        detect,
+        tests::{clone_fixture, orchestra_worktrees},
+    };
+
+    #[test]
+    fn a_failed_add_leaves_no_worktree_or_branch() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let hook = clone.join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(create_worktree(&detect(&clone).unwrap(), "a").is_err());
+        assert_eq!(orchestra_worktrees(&clone), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_taken_name_keeps_the_worktree_that_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let repo = detect(&clone).unwrap();
+        let first = create_worktree(&repo, "a").unwrap();
+        assert!(create_worktree(&repo, "a").is_err());
+        assert!(first.path.join("README").exists());
+        assert_eq!(orchestra_worktrees(&clone), ["worktree-a", "a"]);
+    }
 
     #[test]
     fn creates_nested_worktree_off_default_branch() {
