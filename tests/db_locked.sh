@@ -37,7 +37,7 @@ slow_frames() { awk 'match($0, /total [0-9]+ ms/) { split(substr($0, RSTART), w,
 # scenario finished: the worker's document says done during the lock.
 # scenario idle: nobody uses the worker for 8 s.
 scenario() {
-    local name="$1" env="" locker slow
+    local name="$1" env="" locker locked slow
     if [ "$name" = idle ]; then env="ORCHESTRA_TEST_SUSPEND_SECS=8"; fi
 
     # A task in Testing whose implementer still runs; its document is not done yet.
@@ -55,14 +55,15 @@ JSON
     within 20 shows "default" || { echo "the board did not start"; screen; exit 1; }
     sleep 3
 
-    # Add a task that has long been Done, and at once hold the write lock until
-    # $HOME/release exists, so that no cleanup comes in between.
+    # Add a task that is due for cleanup 10 s from now (120 s after its move to
+    # Done), and at once hold the write lock until $HOME/release exists: no pass
+    # that began before the lock cleans it.
     python3 - "$DB" "$HOME" "$DONE_TASK" <<'PY' &
 import os, sqlite3, sys, time
 c = sqlite3.connect(sys.argv[1], timeout=10, isolation_level=None)
 c.execute("BEGIN IMMEDIATE")
 c.execute("INSERT INTO tasks (id, project, phase, created_at, updated_at) VALUES (?, 'default', 'done', 1, 1)", sys.argv[3:])
-c.execute("INSERT INTO phase_transitions (task_id, from_phase, to_phase, created_at) VALUES (?, 'review', 'done', 1)", sys.argv[3:])
+c.execute("INSERT INTO phase_transitions (task_id, from_phase, to_phase, created_at) VALUES (?, 'review', 'done', ?)", (sys.argv[3], int(time.time()) - 110))
 c.execute("COMMIT")
 c.execute("BEGIN IMMEDIATE")
 open(sys.argv[2] + "/locked", "w").close()
@@ -72,6 +73,7 @@ c.execute("COMMIT")
 PY
     locker=$!
     within 15 test -e "$HOME/locked" || { echo "could not lock the database"; exit 1; }
+    locked=$SECONDS
     : > "$FRAMES"
     if worker_gone; then echo "$name: the worker was stopped before the lock"; exit 1; fi
     if [ "$name" = finished ]; then echo "> status: done; waiting_for: none; round: 1" > "$DOC"; fi
@@ -82,8 +84,10 @@ PY
     if ! grep -q 'total [0-9]* ms' "$FRAMES"; then bad "$name: the main loop never stalled" "no frame was logged"
     elif [ -n "$slow" ]; then bad "$name: the main loop never stalled" "$slow"
     else ok "$name: the main loop never stalled"; fi
-    # The pass that stopped the worker has seen the Done task too.
+    # Due 10 s into the lock, and a pass comes every 15 s: after 35 s one has
+    # seen the Done task when it was due.
     if [ "$name" = finished ]; then
+        while [ $((SECONDS - locked)) -lt 35 ]; do sleep 0.5; done
         if done_cleaned; then bad "$name: the Done task waits for the lock" "$(cat "$STATE/logs/cleanup.log")"
         else ok "$name: the Done task waits for the lock"; fi
     fi
