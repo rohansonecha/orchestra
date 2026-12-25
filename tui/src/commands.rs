@@ -1453,11 +1453,16 @@ fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
     Some(procs)
 }
 
-/// Commands the tmux wrapper (see `session::spawn`) runs itself; any
-/// other process under the pane is the agent.
+/// Commands the tmux wrapper (see `session::spawn`) runs itself; any other
+/// process under the pane is the agent, except orchestra running one of
+/// `WRAPPER_COMMANDS`.
 pub(crate) const WRAPPER_PROCS: &[&str] = &[
     "bash", "sh", "sleep", "seq", "date", "tmux", "grep", "touch", "cat",
 ];
+
+/// Subcommands of orchestra that the wrapper runs as helpers. The others
+/// it runs (`claude-open`, …) become the agent.
+const WRAPPER_COMMANDS: &[&str] = &["agent-env", "unstarted", "forget-prompt"];
 
 /// Seconds after its tmux session is created that a session counts as
 /// running its agent even when none shows yet (two resumes at once must
@@ -1465,14 +1470,21 @@ pub(crate) const WRAPPER_PROCS: &[&str] = &[
 pub const AGENT_START_SECS: u64 = 10;
 
 /// Whether the pane in `procs` runs an agent: the pane is not dead and a
-/// process below the pane's own (the wrapper) is not a wrapper helper.
+/// process below the pane's own (the wrapper) is not a wrapper helper: one
+/// of `WRAPPER_PROCS`, or orchestra running one of `WRAPPER_COMMANDS`.
 pub fn runs_agent(procs: &PaneProcs) -> bool {
     !procs.dead
         && procs.argv.iter().skip(1).any(|argv| {
             argv.first()
                 .and_then(|a0| Path::new(a0).file_name())
                 .and_then(|f| f.to_str())
-                .is_some_and(|name| !WRAPPER_PROCS.contains(&name))
+                .is_some_and(|name| {
+                    let helper = name == "orchestra"
+                        && argv
+                            .get(1)
+                            .is_some_and(|c| WRAPPER_COMMANDS.contains(&c.as_str()));
+                    !helper && !WRAPPER_PROCS.contains(&name)
+                })
         })
 }
 
@@ -2166,6 +2178,19 @@ mod tests {
             &["bash", "-c", "…"],
             &["/root/.orchestra/bin/orchestra", "claude-open", "x"]
         ])));
+    }
+
+    #[test]
+    fn runs_agent_ignores_orchestras_own_helpers() {
+        for command in ["agent-env", "unstarted", "forget-prompt"] {
+            assert!(
+                !runs_agent(&procs(&[
+                    &["bash", "-c", "…"],
+                    &["/root/.orchestra/bin/orchestra", command, "x"]
+                ])),
+                "{command}"
+            );
+        }
     }
 
     #[test]
