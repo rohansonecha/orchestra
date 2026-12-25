@@ -91,9 +91,22 @@ jobs:
         run: cargo build
         working-directory: tui
       - name: Playwright with Chromium and WebKit
+        # Takes 1 minute. The runner's apt mirror (azure.archive.ubuntu.com) at
+        # times sends 0.2 MB/s, for 217 MB of system packages: after 3 minutes,
+        # go on from the main Ubuntu archive. Packages already here are kept.
+        # `timeout` runs as root, else it cannot stop apt.
+        timeout-minutes: 9
         run: |
           npm install --prefix "$PLAYWRIGHT" --no-audit --no-fund playwright@1.49.1
-          "$PLAYWRIGHT/node_modules/.bin/playwright" install --with-deps --only-shell chromium webkit
+          playwright="$PLAYWRIGHT/node_modules/.bin/playwright"
+          deps() { sudo env "PATH=$PATH" timeout -k 10 "$1" "$playwright" install-deps chromium webkit; }
+          deps 3m || {
+            echo "::warning::system packages failed or took over 3 minutes; trying again from archive.ubuntu.com"
+            sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt
+            sudo dpkg --configure -a
+            deps 4m
+          }
+          "$playwright" install --only-shell chromium webkit
       - name: the web GUI in real browsers
         run: SHOTS=/tmp/shots bash tests/web/browser.sh
       - uses: actions/upload-artifact@v4
