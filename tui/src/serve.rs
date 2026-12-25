@@ -207,7 +207,7 @@ fn answer(req: &Req) -> Resp {
     }
     let name = req.path.trim_start_matches('/');
     let name = if name.is_empty() { "index.html" } else { name };
-    if let Some(file) = web::file(name).filter(|_| req.method == "GET") {
+    if let Some(file) = web::file_once(req, name).filter(|_| req.method == "GET") {
         return file;
     }
     if req.path == UPLOAD_PATH {
@@ -235,11 +235,13 @@ fn write_resp(stream: &mut TcpStream, resp: &Resp) -> std::io::Result<()> {
         _ => "OK",
     };
     let mut head = format!(
-        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
-        resp.status,
-        resp.content_type,
-        resp.body.len()
+        "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nConnection: close\r\n",
+        resp.status, resp.content_type,
     );
+    // With a 304 it would be the length of the file it stands for.
+    if resp.status != 304 {
+        head.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
+    }
     for (k, v) in DEFAULT_HEADERS {
         if !resp.headers.iter().any(|(h, _)| h.eq_ignore_ascii_case(k)) {
             head.push_str(&format!("{k}: {v}\r\n"));

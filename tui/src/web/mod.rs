@@ -1,7 +1,9 @@
 // web/mod.rs — The web GUI (docs/web-gui.md): the routes of /api/v2 and the
 // page's files, which are embedded in the binary. serve.rs owns the sockets.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 
 use serde_json::{json, Value};
@@ -159,6 +161,24 @@ pub fn file(path: &str) -> Option<Resp> {
             .with("X-Content-Type-Options", "nosniff")
             .with("Referrer-Policy", "no-referrer"),
     )
+}
+
+/// `file` for a browser that may have it from last time: it asks each time,
+/// and gets the file only when it changed.
+pub fn file_once(req: &Req, path: &str) -> Option<Resp> {
+    let mut resp = file(path)?;
+    let mut h = DefaultHasher::new();
+    resp.body.hash(&mut h);
+    let tag = format!("\"{:016x}\"", h.finish());
+    // A proxy may have put `W/` before it.
+    if req
+        .header("if-none-match")
+        .is_some_and(|t| t.contains(&tag))
+    {
+        resp.status = 304;
+        resp.body.clear();
+    }
+    Some(resp.with("ETag", &tag).with("Cache-Control", "no-cache"))
 }
 
 /// The file from `$ORCHESTRA_WEB_DIR`, so a test sees an edit without a build.

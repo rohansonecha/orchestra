@@ -85,6 +85,9 @@ check "the cookie of the right one" "$(code -H "Cookie: $COOKIE" "$URL/api/v2/ch
 check "the old page" "$(code -H "$ME" "$URL/classic")" 200
 
 check "no other site can frame it" "$(for p in / /classic /a/x /api/board /api/v2/state; do curl -s -D - -o /dev/null -H "$ME" "$URL$p" | grep -ci '^x-frame-options: DENY'; done | xargs)" "1 1 1 1 1"
+TAG="$(curl -s -D - -o /dev/null -H "$ME" "$URL/js/main.js" | tr -d '\r' | sed -n 's/^ETag: //p')"
+check "a file the browser has is not sent again" "$(curl -s -o "$HOME/again" -w '%{http_code} %{size_download}' -H "$ME" -H "If-None-Match: $TAG" "$URL/js/main.js") $(code -H "$ME" -H 'If-None-Match: "0"' "$URL/js/main.js")" "304 0 200"
+check "nor told about without a login" "$(code -H "If-None-Match: $TAG" "$URL/js/main.js")" 401
 CONFIG="$(cat "$S/config.json" 2>/dev/null || echo '{}')"
 echo '{"web_users": [' > "$S/config.json"
 check "a broken config: no login, but the token" "$(code -H "$ME" "$URL/api/board") $(code -H "Authorization: Bearer $TOKEN" "$URL/api/board") $(grep -c 'nobody may sign in through Tailscale' "$HOME/serve.log")" "401 200 1"
