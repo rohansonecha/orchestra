@@ -15,6 +15,9 @@
   it.
 - In later rounds, answer each issue's thread and set its status to resolved,
   withdrawn, or keep it open.
+- Use only the statuses open, resolved, withdrawn and needs-you:
+  `orchestra task merge` refuses any other, such as "fixed". Put notes that
+  are not issues under "## Notes", not under "## Issues".
 - Test orchestra itself against a temporary HOME
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
