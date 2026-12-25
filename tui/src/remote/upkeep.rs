@@ -1,0 +1,426 @@
+// upkeep.rs — What keeps going without a pane: `orchestra watch` reads the
+// states and costs of the boxes, ends those that are to end and those nobody
+// owns, and renews tokens. Also `orchestra remote`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use super::{setup, RemoteBox, Saved};
+use crate::db::Db;
+use crate::paths;
+use crate::sailbox::{BoxInfo, Sail};
+use crate::session::{self, unix_now, Session, StopReason};
+use crate::spawn;
+
+const LIST_EVERY: u64 = 30;
+const COST_EVERY: u64 = 300;
+const ORPHANS_EVERY: u64 = 600;
+const ORPHANS_IDLE: u64 = 3600;
+/// An end that failed is tried again after this long.
+const END_RETRY: u64 = 600;
+/// A younger box may be one that is just being made.
+const YOUNG: u64 = 600;
+
+/// The box is saved and ended; its row says so. When its work cannot be saved
+/// it stays.
+pub fn end(db: &Db, sess: &Session) -> Result<Saved, String> {
+    match db.remote_of(&sess.id) {
+        Some(row) => end_box(db, &row, true),
+        None => Ok(Saved::Same),
+    }
+}
+
+/// `end` for a box whose session may be gone. `apply` as in `save_box`.
+pub fn end_box(db: &Db, row: &RemoteBox, apply: bool) -> Result<Saved, String> {
+    let mut saved = Saved::Same;
+    if !row.box_id.is_empty() {
+        let sail = Sail::open().map_err(setup::said)?;
+        let there = match sail.get(&row.box_id) {
+            Ok(b) => !b.ended(),
+            Err(e) if e.not_found() => false,
+            Err(e) => return Err(setup::said(e)),
+        };
+        if there {
+            saved = super::save_box(db, row, apply)?;
+            sail.terminate(&row.box_id).map_err(setup::said)?;
+            super::log(&format!("ended {} of {}", row.box_id, row.session_id));
+        }
+    }
+    db.remote_ended(&row.external_id, unix_now())
+        .map_err(|e| format!("DB write failed: {e}"))?;
+    Ok(saved)
+}
+
+/// The boxes to end although nobody asked: ours by their external id, and
+/// without a live row or a session.
+fn to_end<'a>(
+    boxes: &'a [BoxInfo],
+    rows: &[RemoteBox],
+    session_ids: &HashSet<String>,
+    install_id: &str,
+    own_box: Option<&str>,
+    now: u64,
+) -> Vec<&'a BoxInfo> {
+    let ours = format!("{install_id}:");
+    boxes
+        .iter()
+        .filter(|b| b.external_id.starts_with(&ours) && own_box != Some(b.id.as_str()))
+        .filter(|b| b.created_at > 0 && now.saturating_sub(b.created_at) > YOUNG)
+        .filter(|b| {
+            let row = rows
+                .iter()
+                .find(|r| r.external_id == b.external_id && r.ended_at == 0);
+            row.is_none_or(|r| !session_ids.contains(&r.session_id))
+        })
+        .collect()
+}
+
+/// The ids of all sessions; None when they cannot be read, so that nothing is
+/// taken for an orphan.
+fn session_ids() -> Option<HashSet<String>> {
+    let mut ids = HashSet::new();
+    for e in std::fs::read_dir(paths::sessions_dir()).ok()?.flatten() {
+        let file = e.path().join("state.json");
+        if !file.exists() {
+            continue;
+        }
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+        ids.insert(v["id"].as_str()?.to_string());
+    }
+    Some(ids)
+}
+
+/// End the orphans; what was ended, one line each.
+fn sweep(db: &Db, sail: &Sail) -> Result<Vec<String>, String> {
+    let app = sail.app_id(super::app_name()).map_err(setup::said)?;
+    // Read first: a box made after this has a row the list cannot miss.
+    let boxes = sail.list(&app).map_err(setup::said)?;
+    let ids = session_ids().ok_or("cannot read the sessions")?;
+    let rows = db.remote_live();
+    let own = std::env::var("SAILBOX_ID").ok();
+    let mut out = Vec::new();
+    for b in to_end(
+        &boxes,
+        &rows,
+        &ids,
+        &super::install_id()?,
+        own.as_deref(),
+        unix_now(),
+    ) {
+        let row = rows.iter().find(|r| r.external_id == b.external_id);
+        let done = match row {
+            Some(r) => end_box(db, r, false).map(|_| ()),
+            None => sail.terminate(&b.id).map_err(setup::said),
+        };
+        let line = match done {
+            Ok(()) => format!("ended {} ({}): no session uses it", b.id, b.name),
+            Err(e) => format!("kept {} ({}): {e}", b.id, b.name),
+        };
+        super::log(&line);
+        out.push(line);
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct Times {
+    listed: u64,
+    cost: u64,
+    orphans: u64,
+    /// External id to the last failed end.
+    ends: HashMap<String, u64>,
+}
+
+static TIMES: Mutex<Option<Times>> = Mutex::new(None);
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+/// Called by the watcher every 5 s. Works on a thread, one at a time.
+pub fn tick(now: u64) {
+    // Without this file no box was ever made here: Sail is never asked.
+    if !paths::state_dir().join("install-id").exists() || BUSY.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let db = Db::open_default();
+        let mut times = TIMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        if let Err(e) = work(&db, &mut times, now) {
+            super::log(&format!("upkeep: {e}"));
+        }
+        *TIMES.lock().unwrap_or_else(|e| e.into_inner()) = Some(times);
+        BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+fn work(db: &Db, t: &mut Times, now: u64) -> Result<(), String> {
+    let live = db.remote_live();
+    let since = |at: u64| now.saturating_sub(at);
+    for row in live.iter().filter(|r| r.end_wanted > 0) {
+        if t.ends
+            .get(&row.external_id)
+            .is_some_and(|at| since(*at) < END_RETRY)
+        {
+            continue;
+        }
+        if let Err(e) = end_box(db, row, false) {
+            super::log(&format!("{} not ended: {e}", row.box_id));
+            let _ = db.remote_set_note(&row.external_id, &format!("not ended: {e}"));
+            t.ends.insert(row.external_id.clone(), now);
+        }
+    }
+    let orphans = if live.is_empty() {
+        ORPHANS_IDLE
+    } else {
+        ORPHANS_EVERY
+    };
+    let list_due = !live.is_empty() && since(t.listed) >= LIST_EVERY;
+    let cost_due = since(t.cost) >= COST_EVERY;
+    let orphans_due = since(t.orphans) >= orphans;
+    if list_due {
+        t.listed = now;
+        states(db, &live)?;
+        if let Err(e) = setup::refresh_tokens(db) {
+            super::log(&format!("tokens not renewed: {e}"));
+        }
+    }
+    if cost_due {
+        t.cost = now;
+        costs(db, now)?;
+    }
+    if orphans_due {
+        t.orphans = now;
+        sweep(db, &Sail::open().map_err(setup::said)?)?;
+    }
+    if db.remote_live().is_empty() && setup::has_access() {
+        setup::withdraw_access(&Sail::open().map_err(setup::said)?)?;
+    }
+    Ok(())
+}
+
+/// Note the states Sail lists; a list wakes no box.
+fn states(db: &Db, rows: &[RemoteBox]) -> Result<(), String> {
+    let sail = Sail::open().map_err(setup::said)?;
+    let app = sail.app_id(super::app_name()).map_err(setup::said)?;
+    let boxes = sail.list(&app).map_err(setup::said)?;
+    for row in rows.iter().filter(|r| !r.box_id.is_empty()) {
+        // A box being filled is `starting` until its link says otherwise.
+        if row.state == super::STARTING && row.saved_at == 0 {
+            continue;
+        }
+        let found = boxes.iter().find(|b| b.id == row.box_id);
+        let Some(state) = found.and_then(|b| super::state_of(&b.status)) else {
+            let gone = match sail.get(&row.box_id) {
+                Ok(b) => b.ended(),
+                Err(e) => e.not_found(),
+            };
+            if gone && db.remote_of(&row.session_id).is_some() {
+                super::lost(db, row, "Sail no longer has it");
+            }
+            continue;
+        };
+        if state != row.state && state != super::STARTING {
+            // Not when the link has written since: it knows better.
+            let _ = db.remote_seen(&row.external_id, &row.state, state);
+        }
+    }
+    Ok(())
+}
+
+/// Read what each box has cost that ran, or ended, since the last time.
+fn costs(db: &Db, now: u64) -> Result<(), String> {
+    let due = |r: &RemoteBox| {
+        let changed = r.cost_at == 0
+            || r.ran_at > r.cost_at
+            || r.ended_at > r.cost_at
+            || r.state == super::RUNNING;
+        !r.box_id.is_empty() && changed && (r.ended_at == 0 || now < r.ended_at + 24 * 3600)
+    };
+    let rows: Vec<RemoteBox> = db.remote_all().into_iter().filter(due).collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let sail = Sail::open().map_err(setup::said)?;
+    for r in rows {
+        let from = r.created_at.saturating_sub(60);
+        let nanos = sail
+            .cost_nanos_since(&r.box_id, from)
+            .map_err(setup::said)?;
+        let _ = db.remote_set_cost(&r.external_id, nanos, now);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `orchestra remote`
+// ---------------------------------------------------------------------------
+
+const USAGE: &str = "\
+usage: orchestra remote <command>
+
+Sessions that run on Sailboxes (orchestra spawn --remote).
+
+  list              every box that has not ended: session, box, state, cost,
+                    when its work was saved, and a note
+  wake <session>    wake its box; a message does this by itself
+  sleep <session>   save its work and put its box to sleep now
+  save <session>    bring its work here now
+  end <session>     stop its agent, save its work and end its box; the session
+                    gets a new box when it goes on
+  sweep             end boxes of this machine that no session uses";
+
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let db = Db::open_default();
+    let find = |key: &str| {
+        let s = spawn::find_session(key).ok_or_else(|| format!("no orchestra session {key}"))?;
+        if s.remote {
+            Ok(s)
+        } else {
+            Err(format!("{} does not run on a Sailbox", s.name))
+        }
+    };
+    let said = |saved: Saved, s: &Session| match saved {
+        Saved::Aside => format!(
+            "its work is at {}/wip, not in {}: files changed there too",
+            super::namespace(&s.id),
+            s.worktree_path
+        ),
+        _ => format!("its work is in {}", s.worktree_path),
+    };
+    match words.as_slice() {
+        ["list"] => print!("{}", list_text(&db)),
+        ["wake", key] => {
+            let s = find(key)?;
+            if !session::tmux_alive(&s.name) {
+                return Err(format!("{0} is stopped; run orchestra resume {0}", s.name));
+            }
+            super::wake(&s)?;
+            println!("The Sailbox of {} is awake.", s.name);
+        }
+        ["sleep", key] => {
+            let s = find(key)?;
+            if session::tmux_alive(&s.name) {
+                super::ask(&s, "sleep", Duration::from_secs(120))?;
+            } else {
+                let row = db.remote_of(&s.id).ok_or("it has no Sailbox")?;
+                super::save(&db, &s)?;
+                Sail::open()
+                    .and_then(|x| x.sleep(&row.box_id))
+                    .map_err(setup::said)?;
+                let _ = db.remote_slept(&row.external_id);
+            }
+            println!("The Sailbox of {} sleeps.", s.name);
+        }
+        ["save", key] => {
+            let s = find(key)?;
+            println!("Saved: {}.", said(super::save(&db, &s)?, &s));
+        }
+        ["end", key] => {
+            let mut s = find(key)?;
+            if session::tmux_alive(&s.name) {
+                session::stop(&mut s, StopReason::Command, 0);
+            }
+            println!(
+                "Ended the Sailbox of {}; {}.",
+                s.name,
+                said(end(&db, &s)?, &s)
+            );
+        }
+        ["sweep"] => {
+            let ended = sweep(&db, &Sail::open().map_err(setup::said)?)?;
+            for line in &ended {
+                println!("{line}");
+            }
+            if ended.is_empty() {
+                println!("Every Sailbox of this machine is in use.");
+            }
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn list_text(db: &Db) -> String {
+    let rows = db.remote_live();
+    if rows.is_empty() {
+        return "No session has a Sailbox.\n".into();
+    }
+    let mut out = String::new();
+    for r in rows {
+        let name = spawn::find_session(&r.session_id).map_or("(deleted)".into(), |s| s.name);
+        let cost = if r.cost_at > 0 {
+            format!("${:.2}", r.cost_nanos as f64 / 1e9)
+        } else {
+            "-".into()
+        };
+        let saved = chrono::DateTime::from_timestamp(r.saved_at as i64, 0)
+            .filter(|_| r.saved_at > 0)
+            .map_or("not saved yet".into(), |t| {
+                let t = t.with_timezone(&chrono::Local);
+                format!("saved {}", t.format("%Y-%m-%d %H:%M"))
+            });
+        let id = if r.box_id.is_empty() { "-" } else { &r.box_id };
+        out += &format!("{name}  {id}  {}  {cost}  {saved}", r.state);
+        for note in [&r.error, &r.note] {
+            if !note.is_empty() {
+                out += &format!("  · {note}");
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_our_boxes_without_a_session_end() {
+        let now = 10_000;
+        let info = |id: &str, external: &str, age: u64| BoxInfo {
+            id: id.into(),
+            external_id: external.into(),
+            created_at: now - age,
+            ..Default::default()
+        };
+        let row = |external: &str, session: &str, ended: u64| RemoteBox {
+            external_id: external.into(),
+            session_id: session.into(),
+            ended_at: ended,
+            ..Default::default()
+        };
+        let boxes = [
+            info("live", "me:s1:1", 5000),
+            info("foreign", "you:s1:1", 5000),
+            info("foreign2", "me2:s1:1", 5000),
+            info("unnamed", "", 5000),
+            info("own", "me:s9:1", 5000),
+            info("young", "me:s9:2", 60),
+            info("no-row", "me:s9:3", 5000),
+            info("ended-row", "me:s1:0", 5000),
+            info("no-session", "me:gone:1", 5000),
+            BoxInfo {
+                created_at: 0,
+                ..info("unknown-age", "me:s9:4", 0)
+            },
+        ];
+        let rows = [
+            row("me:s1:1", "s1", 0),
+            row("me:s1:0", "s1", 50),
+            row("me:gone:1", "gone", 0),
+        ];
+        let ids = HashSet::from(["s1".to_string()]);
+        let ended: Vec<&str> = to_end(&boxes, &rows, &ids, "me", Some("own"), now)
+            .iter()
+            .map(|b| b.id.as_str())
+            .collect();
+        assert_eq!(ended, ["no-row", "ended-row", "no-session"]);
+    }
+}

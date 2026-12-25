@@ -430,6 +430,9 @@ option.
 Sessions that belong to a Kanban task can see it with `orchestra task status`.
 ";
 
+/// Instead of `ORCHESTRA_NOTE` for a session on a Sailbox.
+const REMOTE_NOTE: &str = include_str!("../templates/roles/remote.md");
+
 /// The system prompt of a project's orchestrator ("lead").
 const LEAD_NOTE: &str = include_str!("../templates/roles/project-orchestrator.md");
 
@@ -448,8 +451,10 @@ pub(crate) fn system_prompt_text(
     role: PromptRole,
     skills: &[String],
     phases: &crate::phases::Phases,
+    remote: bool,
 ) -> String {
-    let mut parts: Vec<String> = vec![ORCHESTRA_NOTE.to_string()];
+    let note = if remote { REMOTE_NOTE } else { ORCHESTRA_NOTE };
+    let mut parts: Vec<String> = vec![note.to_string()];
     match role {
         PromptRole::Plain => {}
         PromptRole::TaskOrchestrator => parts.push(crate::task::orchestrator_note(phases)),
@@ -506,13 +511,14 @@ fn prompt_role(db: &crate::db::Db, id: &str) -> PromptRole {
     }
 }
 
-/// Write the system prompt for session `id` into one file for
+/// Write the system prompt of `sess` into one file for
 /// --append-system-prompt. Returns its path.
 fn write_system_prompt(
-    id: &str,
+    sess: &Session,
     role: PromptRole,
     phases: &crate::phases::Phases,
 ) -> Option<PathBuf> {
+    let id = &sess.id;
     let mut skills = Vec::new();
     if let Ok(rd) = std::fs::read_dir(paths::skills_dir()) {
         let mut entries: Vec<_> = rd.flatten().map(|e| e.path()).collect();
@@ -528,7 +534,7 @@ fn write_system_prompt(
             }
         }
     }
-    let content = system_prompt_text(role, &skills, phases);
+    let content = system_prompt_text(role, &skills, phases, sess.remote);
     let dir = paths::prompts_dir();
     std::fs::create_dir_all(&dir).ok()?;
     let path = dir.join(format!("{id}.md"));
@@ -1511,7 +1517,7 @@ pub fn spawn(sess: &Session) -> std::io::Result<()> {
     let _ = std::fs::remove_file(sess.ready_path());
     let settings = claude_settings(&sess.id, &role);
     let system_prompt = match sess.backend {
-        Backend::Pi | Backend::Claude => write_system_prompt(&sess.id, role, &db.phases()),
+        Backend::Pi | Backend::Claude => write_system_prompt(sess, role, &db.phases()),
         Backend::Codex => None,
     };
     let launch = launch_commands(sess, system_prompt.as_deref(), Some(&settings));
@@ -3128,7 +3134,7 @@ mod tests {
     #[test]
     fn system_prompt_role_notes() {
         let seed = crate::phases::Phases::seed();
-        let with = system_prompt_text(PromptRole::TaskOrchestrator, &["S".into()], &seed);
+        let with = system_prompt_text(PromptRole::TaskOrchestrator, &["S".into()], &seed, false);
         let note = with
             .find("# You are the orchestrator of this Kanban task")
             .unwrap();
@@ -3140,10 +3146,10 @@ mod tests {
         assert!(!with.contains("{{PHASES}}"));
         assert!(with.contains("orchestra project notify"));
         assert!(with.contains("orchestra task merge <pr> --head"));
-        let plain = system_prompt_text(PromptRole::Plain, &[], &seed);
+        let plain = system_prompt_text(PromptRole::Plain, &[], &seed, false);
         assert!(!plain.contains("You are the orchestrator"));
         assert!(!plain.contains("project orchestrator of"));
-        let lead = system_prompt_text(PromptRole::Lead("orchestra".into()), &[], &seed);
+        let lead = system_prompt_text(PromptRole::Lead("orchestra".into()), &[], &seed, false);
         assert!(lead.contains("# You are the project orchestrator of orchestra"));
         assert!(lead.contains("any task of any project"));
         assert!(!lead.contains("never spawn tasks in another project"));

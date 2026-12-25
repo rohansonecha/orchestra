@@ -268,7 +268,7 @@ enum Reached {
 
 enum Event {
     Say(String),
-    Boxed(Result<setup::Ready, String>),
+    Boxed(Result<Box<setup::Ready>, String>),
     Reached(Reached),
     Prepared(Result<(), String>),
     Saved(Instant, Result<Saved, String>),
@@ -521,7 +521,7 @@ impl Link {
             fds.extend(asking.iter().map(|(s, _)| pollfd(s.as_raw_fd(), false)));
             // Safety: `fds` is a live slice of its own length.
             unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, 250) };
-            let mut signals = [0; 256];
+            let mut signals = [0u8; 256];
             // Safety: reads into a live buffer of that size.
             let n = unsafe { libc::read(wake, signals.as_mut_ptr().cast(), signals.len()) };
             for s in &signals[..n.max(0) as usize] {
@@ -646,7 +646,7 @@ impl Link {
                     let _ = tx.send(Event::Say(line.to_string()));
                     poke(0);
                 };
-                Event::Boxed(setup::ensure_box(&db, &sess, &say))
+                Event::Boxed(setup::ensure_box(&db, &sess, &say).map(Box::new))
             });
         };
         if self.conn.is_none() && (self.wanted || !self.asleep) {
@@ -731,7 +731,7 @@ impl Link {
             if self.row_seen.elapsed() > Duration::from_secs(30) {
                 self.row_seen = Instant::now();
                 let row = self.db.remote_of(&self.sess.id);
-                if row.is_none_or(|r| r.state == super::RUNNING) {
+                if row.is_some_and(|r| r.state == super::RUNNING) {
                     self.wanted = true;
                 }
             }
@@ -813,7 +813,7 @@ impl Link {
         }
         match e {
             Event::Say(line) => self.say(&line),
-            Event::Boxed(Ok(r)) => self.boxed(r),
+            Event::Boxed(Ok(r)) => self.boxed(*r),
             Event::Boxed(Err(e)) => self.fail(e),
             Event::Reached(r) => self.reached(r),
             Event::Prepared(Ok(())) => self.prepared = true,
@@ -886,9 +886,7 @@ impl Link {
                 }
                 self.asleep = false;
                 self.wanted = true;
-                self.agent = false;
-                self.shown = false;
-                self.ready = false;
+                self.agent_gone();
                 self.save_wanted = None;
                 self.sleep_next = None;
                 self.say("\r\n[orchestra] The Sailbox is gone; making a new one …");
@@ -901,6 +899,18 @@ impl Link {
                 }
                 self.retry_soon();
             }
+        }
+    }
+
+    /// The agent on the screen no longer runs. Its input box must go too: a
+    /// message would be typed into it.
+    fn agent_gone(&mut self) {
+        self.agent = false;
+        self.ready = false;
+        if self.shown {
+            self.shown = false;
+            let _ = std::fs::remove_file(session::ready_marker(&self.sess.name));
+            show(b"\x1b[2J\x1b[H");
         }
     }
 
@@ -1105,7 +1115,7 @@ impl Link {
             self.input.sent = 0;
             self.replay_to = None;
             self.out = h.out_to;
-            self.shown = false;
+            self.agent_gone();
             let start = self.start_frame();
             self.send(&Frame::Start(start));
             let _ = write_whole(&self.dir.join("started"), this_start.as_bytes());
@@ -1307,6 +1317,7 @@ impl Link {
         let up = !self.dozing()
             && !self.wanted
             && self.agent
+            && self.shown
             && self.filter.is_none()
             && self.replay_to.is_none()
             && self.conn.as_ref().is_some_and(|c| c.greeted && c.known);

@@ -471,6 +471,10 @@ impl Host {
             self.docs.clear();
         }
         self.claude_id = None;
+        // An agent writes its documents there, also the first one.
+        if let Some(t) = s.session.task.as_deref().filter(|t| proto::safe_name(t)) {
+            let _ = std::fs::create_dir_all(paths::task_dir(t));
+        }
         self.session = Some(s.clone());
         match open_terminal(&s) {
             Ok((child, tty)) => {
@@ -524,11 +528,8 @@ impl Host {
 
     fn take(&mut self, f: Frame) {
         match f {
-            Frame::LinkHello(h) => return self.greet(h),
-            _ if !self.greeted() => {
-                self.link = None;
-                return;
-            }
+            Frame::LinkHello(h) => self.greet(h),
+            _ if !self.greeted() => self.link = None,
             Frame::Start(s) => self.start(s),
             Frame::Input(offset, bytes) => {
                 if let Some(a) = &mut self.agent {

@@ -77,10 +77,12 @@ check() { # check <name> <got> <want>
 ok() { local name="$1"; shift; if "$@"; then check "$name" yes yes; else check "$name" no yes; fi; }
 trouble() {
     tmux capture-pane -p -t "=$S:" 2>/dev/null | grep -v '^\s*$' | tail -15 || true
+    echo "  --- last send: $(tail -2 "$HOME/sent" 2>/dev/null)"
     echo "  --- link: $(printf '{"cmd":"status"}\n' | python3 -c "
 import socket, sys
 s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect('$O/remote/$ID/link.sock')
 s.sendall(sys.stdin.buffer.read()); print(s.recv(4096).decode().strip())" 2>&1 | tail -1)"
+    echo "  --- outbox"; sql "select kind, state, error, tried_at, substr(text, 1, 60) from outbox"; tail -4 "$O/logs/watch.log" 2>/dev/null || true
     echo "  --- remote.log"; tail -15 "$O/logs/remote.log" 2>/dev/null || true
     echo "  --- sail"; tail -5 "$HOME/sail.err"; sail log | tail -5
 }
@@ -144,6 +146,104 @@ test_life() {
     tmux send-keys -t "=$S:" 2
     ok "an answer typed in the pane wakes it" answers "chose coffee"
     no_secrets
+}
+
+test_calls() {
+    echo "--- orchestra in the box, and the task's documents ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: orchestra task status"
+    ok "orchestra task status works in the box" answers "Job"
+    send "run: orchestra project notify 'word from the box'"
+    ok "orchestra project notify reaches the main machine" answers "The default project has no orchestrator"
+    send "run: orchestra spawn 'another one'"
+    ok "orchestra spawn is refused" until_true 20 grep -qE '\[4\] exit [1-9]' "$LOG"
+    check "and started nothing" "$(sql 'select count(*) from tasks')" 1
+    send "run: orchestra task status --task some-other-task"
+    ok "another task is refused" until_true 20 grep -qE '\[5\] exit [1-9]' "$LOG"
+    local docs="$O/tasks/$T"
+    send "run: echo 'from the box' > ~/.orchestra/tasks/$T/there.md"
+    ok "a document written in the box appears here" until_true 20 grep -qs "from the box" "$docs/there.md"
+    mkdir -p "$docs"
+    echo "from the main machine" > "$docs/here.md"
+    send "run: cat ~/.orchestra/tasks/$T/here.md"
+    ok "and the other way round" answers "[7] exit 0: from the main machine"
+    ln -s /etc/passwd "$docs/link.md"
+    send "run: ls ~/.orchestra/tasks/$T; ls -a ~/.orchestra; env"
+    ok "it sees its documents" answers "there.md"
+    ok "but no link out of them" sh -c "! grep -F '[8]' '$LOG' | grep -q link.md"
+    no_secrets
+}
+
+test_link() {
+    echo "--- the link ends and comes back ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "work 6"
+    sleep 1
+    tmux kill-session -t "=$S"
+    sleep 1
+    ( cd "$REPO" && "$BIN" resume "$S" "after the break" ) > "$HOME/resumed" 2>&1 || cat "$HOME/resumed"
+    ok "work went on without the pane" answers "[2] worked" 30
+    ok "a message sent on resume is answered once" answers "[3] you said: after the break" 30
+    ok "by the same agent" sh -c "! tmux -L $ORCHESTRA_TMUX_SOCKET capture-pane -p -S - -t '=$S:' | grep -q 'resumed after'"
+    sail_do cut/sb_1
+    ok "a message after the tunnel broke is taken" send "still there?"
+    ok "and answered once" answers "[4] you said: still there?" 30
+    # Ended while the box sleeps, too.
+    ok "it falls asleep" until_true 25 asleep sb_1
+    ok "and wakes" send "good morning"
+    ok "to answer" answers "[5] you said: good morning"
+    check "no message came twice" "$(grep -c '"type": "user"' "$LOG")" 5
+    check "in one box" "$(sail "len(s['boxes'])")" 1
+}
+
+test_lost() {
+    echo "--- the box is lost ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: echo kept > kept.txt && git add . && git commit -qm kept && echo loose > loose.txt"
+    ok "its work is saved" until_true 20 test -f "$WT/loose.txt"
+    sail_do reboot/sb_1
+    ok "a box that started again without its processes answers" send "after a reboot"
+    ok "with its conversation" answers "[3] you said: after a reboot" 40
+    sail_do lose/sb_1
+    ok "there is a new box" until_true 40 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"sb_2\"'"
+    ok "which tells the agent" answers "Your Sailbox was lost and replaced" 40
+    send "run: cat kept.txt loose.txt; git log -1 --format=%s"
+    ok "it has the work" answers "kept\\nloose\\nkept" 30
+    ok "and the conversation" grep -q '\[5\] exit 0' "$LOG"
+    no_secrets
+}
+
+test_done() {
+    echo "--- the end, and boxes nobody owns ---"
+    start "begin"
+    answers "[1] you said: begin" 40 || true
+    send "run: echo committed > c.txt && git add . && git commit -qm c"
+    ok "it works" answers "[2] exit 0"
+    local mine; mine="$(cat "$O/install-id")"
+    sail_do add "{\"external_id\":\"$mine:gone:1\",\"age\":5000}"   # sb_2: an orphan
+    sail_do add "{\"external_id\":\"$mine:young:1\",\"age\":5}"     # sb_3: just made
+    sail_do add '{"external_id":"other:gone:1","age":5000}'            # sb_4: not ours
+    sail_do add "{\"external_id\":\"$mine:gone:2\",\"age\":5000}"   # sb_5: this machine
+    SAILBOX_ID=sb_5 "$BIN" remote sweep > "$HOME/swept"
+    check "an orphan ends; a young, a foreign, the own and a used box do not" \
+        "$(for b in 1 2 3 4 5; do box sb_$b; done | tr '\n' ' ')" "running terminated running running running "
+    ok "remote list shows the box" sh -c "'$BIN' remote list | grep -q 'sb_1  running'"
+    send "run: echo late > late.txt"
+    answers "[3] exit 0" || true
+    "$BIN" task move done --task "$T" --said "test-cleanup rule" > "$HOME/moved" 2>&1 || cat "$HOME/moved"
+    # The board cleans up two minutes after the move.
+    sql "update phase_transitions set created_at = created_at - 130"
+    tmux new-session -d -s board -x 200 -y 50 -c "$HOME" "exec $BIN"
+    ok "Done ends the box" until_true 40 is sb_1 terminated
+    ok "and removes the worktree" until_true 20 test ! -e "$WT"
+    local branch; branch="$(field branch)"
+    check "the branch has the commit" "$(git -C "$REPO" show "$branch:c.txt" 2>&1)" committed
+    check "and what was not committed" "$(git -C "$REPO" show "$branch:late.txt" 2>&1)" late
+    check "remote list is empty" "$("$BIN" remote list)" "No session has a Sailbox."
+    ok "the secrets are taken back" until_true 30 sh -c "curl -s $ORCHESTRA_SAIL_API/_test/state | grep -q '\"secrets\": \[\]'"
 }
 
 no_secrets() {

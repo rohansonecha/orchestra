@@ -475,6 +475,7 @@ impl Sail {
     }
 
     /// Publish `port` over HTTPS and wait at most `secs` for its address.
+    #[allow(dead_code)]
     pub fn expose(&self, id: &str, port: u16, secs: u64) -> Result<String> {
         let body = json!({"guest_port": port, "protocol": "http"});
         let url = self.at(id, "/listeners");
@@ -487,6 +488,7 @@ impl Sail {
 
     /// The HTTPS address of a published port, waiting at most `secs` until
     /// Sail routes to it.
+    #[allow(dead_code)]
     pub fn address(&self, id: &str, port: u16, secs: u64) -> Result<String> {
         let until = Instant::now() + Duration::from_secs(secs);
         loop {
@@ -505,6 +507,7 @@ impl Sail {
 
     /// What the box has cost this month, in billionths of a dollar. An
     /// estimate that lags a few minutes.
+    #[allow(dead_code)]
     pub fn cost_nanos(&self, id: &str) -> Result<u64> {
         let url = format!("{}/sailboxes/spend?sailbox_id={id}&limit=0", self.boxes);
         let v = self.retried("GET", &url, &Body::None, None, QUICK)?;
@@ -702,7 +705,10 @@ impl Tunnel {
         use tungstenite::client::IntoClientRequest;
         use tungstenite::http::HeaderValue;
         let failed = |e: String| SailError::new(0, sail.clean(&format!("cannot reach Sail: {e}")));
-        // Fails when it was installed already.
+        // Fails when it was installed already. rustls marks ring as deprecated
+        // for its lack of post-quantum key exchange, which Sail does not ask
+        // for; the other provider needs a C toolchain to build.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let url = url.replacen("http", "ws", 1);
         let mut request = url

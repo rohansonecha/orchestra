@@ -328,6 +328,14 @@ fn main() -> anyhow::Result<()> {
             "remote-host" => {
                 return remote::host::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
             }
+            "remote" => {
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                if let Err(e) = remote::upkeep::run_cli(&a) {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
             "remote-link" => {
                 return remote::link::run_cli(&std::env::args().skip(2).collect::<Vec<_>>())
             }

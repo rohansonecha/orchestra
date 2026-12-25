@@ -11,6 +11,7 @@ pub mod host;
 pub mod link;
 pub mod proto;
 pub mod setup;
+pub mod upkeep;
 pub mod work;
 
 use std::path::{Path, PathBuf};

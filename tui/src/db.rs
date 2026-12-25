@@ -1226,6 +1226,23 @@ impl Db {
         Ok(())
     }
 
+    /// `remote_set_state` for what a list shows, unless the row has changed
+    /// from `was` since that list was asked for.
+    pub fn remote_seen(&self, external_id: &str, was: &str, state: &str) -> rusqlite::Result<()> {
+        let now_is: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT state FROM remote_boxes WHERE external_id = ?1",
+                params![external_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if now_is.as_deref() == Some(was) {
+            self.remote_set_state(external_id, state, "")?;
+        }
+        Ok(())
+    }
+
     /// The box was put to sleep right after its work was saved: there is
     /// nothing to save until it runs again.
     pub fn remote_slept(&self, external_id: &str) -> rusqlite::Result<()> {

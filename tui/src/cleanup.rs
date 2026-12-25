@@ -16,6 +16,7 @@ use crate::docs::{self, DocStatus};
 use crate::docwatch;
 use crate::paths;
 use crate::phases::Phases;
+use crate::remote::Saved;
 use crate::session::{self, Session, StopReason};
 use crate::spawn;
 use crate::task::Role;
@@ -713,15 +714,27 @@ fn remove_build_dirs(root: &Path, cap: u64, cargo_running: bool) -> Vec<(PathBuf
 /// and the one older versions used (`cargo_share::OLD_DIR`) whatever its size.
 /// Session state files, transcripts, documents and DB rows are never touched.
 pub fn cleanup_done(db: &Db, task_id: &str) -> Report {
-    cleanup_with(db, task_id, spawn::find_session)
+    cleanup_with(db, task_id, spawn::find_session, |s| {
+        crate::remote::upkeep::end(db, s)
+    })
 }
 
 /// `cleanup_done` with the session lookup passed in (tests).
-fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) -> Report {
+/// `end` as `remote::upkeep::end`.
+fn cleanup_with(
+    db: &Db,
+    task_id: &str,
+    find: impl Fn(&str) -> Option<Session>,
+    end: impl Fn(&Session) -> Result<Saved, String>,
+) -> Report {
     let mut r = Report::default();
     let s = short(task_id);
     let mut fetched: Vec<(PathBuf, String)> = Vec::new();
     let mut roots: Vec<PathBuf> = Vec::new();
+    // Several sessions can share a worktree: all of them stop, and all work on
+    // Sailboxes comes back, before one is removed.
+    let mut stopped: Vec<Session> = Vec::new();
+    let mut in_use: Vec<String> = Vec::new();
     for m in db.members_of(task_id) {
         let Some(mut sess) = find(&m.session_id) else {
             continue;
@@ -733,9 +746,36 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
                     "{} ({}): a message is on its way to it, or another orchestra process is changing it",
                     sess.worktree_path, sess.name
                 ));
+                in_use.push(sess.worktree_path);
                 continue;
             }
             r.stopped.push(sess.name.clone());
+        }
+        if sess.remote {
+            match end(&sess) {
+                Ok(Saved::Aside) => r.branches_kept.push(format!(
+                    "{}/wip: work of {} that is not in its worktree",
+                    crate::remote::namespace(&sess.id),
+                    sess.name
+                )),
+                Ok(_) => {}
+                Err(e) => {
+                    r.kept.push(format!(
+                        "{} ({}): its Sailbox did not end: {e}",
+                        sess.worktree_path, sess.name
+                    ));
+                    in_use.push(sess.worktree_path);
+                    continue;
+                }
+            }
+        }
+        stopped.push(sess);
+    }
+    // Work from any box may be in a worktree the task shares.
+    let received = stopped.iter().any(|s| s.remote);
+    for sess in stopped {
+        if in_use.contains(&sess.worktree_path) {
+            continue;
         }
         let Some((repo_root, wt, branch)) = sess.owned_worktree() else {
             continue;
@@ -767,7 +807,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
             Some(head) => head,
             None => {
                 let saved = format!("{branch}-saved");
-                match worktree::save_detached(&wt, &saved) {
+                match worktree::save_detached(&wt, &saved, received) {
                     Ok(()) => saved,
                     Err(e) => {
                         r.kept.push(format!(
@@ -784,7 +824,7 @@ fn cleanup_with(db: &Db, task_id: &str, find: impl Fn(&str) -> Option<Session>) 
         // so `git add -A` cannot pick up an unignored target dir.
         worktree::remove_cargo_targets(&wt);
         if !worktree::is_clean(&wt) {
-            if let Err(e) = worktree::commit_wip(&wt, short_id) {
+            if let Err(e) = worktree::commit_wip(&wt, short_id, received) {
                 r.kept.push(format!(
                     "{} ({work}): uncommitted changes, WIP commit failed: {e}",
                     wt.display()
@@ -1389,7 +1429,10 @@ mod tests {
         db.add_member(&t.id, "cleanup-test-impl-x1", Role::Implementer)
             .unwrap();
         assert_eq!(db.cleanup_row(&t.id), None);
-        assert_eq!(cleanup_with(&db, &t.id, |_| None), Report::default());
+        assert_eq!(
+            cleanup_with(&db, &t.id, |_| None, |_| Ok(Saved::Same)),
+            Report::default()
+        );
         assert_eq!(db.cleanup_row(&t.id).unwrap().kept, "");
     }
 
@@ -1569,6 +1612,17 @@ mod tests {
         clone: &std::path::Path,
         wts: &[(&str, PathBuf)],
     ) -> (String, Report) {
+        run_cleanup_ending(db, clone, wts, false, |_| Ok(Saved::Same))
+    }
+
+    /// The same for sessions that are `remote`, whose boxes end by `end`.
+    fn run_cleanup_ending(
+        db: &mut Db,
+        clone: &std::path::Path,
+        wts: &[(&str, PathBuf)],
+        remote: bool,
+        end: impl Fn(&Session) -> Result<Saved, String>,
+    ) -> (String, Report) {
         let t = db
             .create_task(
                 "cleanup-fixture-orch-x1",
@@ -1586,22 +1640,28 @@ mod tests {
             )
             .unwrap();
         }
-        let r = cleanup_with(db, &t.id, |id| {
-            let (name, path) = wts
-                .iter()
-                .find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
-            let mut s = Session::new(
-                id.into(),
-                String::new(),
-                path.to_string_lossy().into(),
-                crate::session::Backend::Pi,
-            );
-            s.id = id.into();
-            s.repo_root = Some(clone.to_string_lossy().into());
-            s.branch = Some(format!("b-{name}"));
-            s.base_ref = Some("origin/trunk".into());
-            Some(s)
-        });
+        let r = cleanup_with(
+            db,
+            &t.id,
+            |id| {
+                let (name, path) = wts
+                    .iter()
+                    .find(|(n, _)| id == format!("cleanup-fixture-{n}-x1"))?;
+                let mut s = Session::new(
+                    id.into(),
+                    String::new(),
+                    path.to_string_lossy().into(),
+                    crate::session::Backend::Pi,
+                );
+                s.id = id.into();
+                s.remote = remote;
+                s.repo_root = Some(clone.to_string_lossy().into());
+                s.branch = Some(format!("b-{name}"));
+                s.base_ref = Some("origin/trunk".into());
+                Some(s)
+            },
+            end,
+        );
         (t.id, r)
     }
 
@@ -1679,6 +1739,33 @@ mod tests {
         assert_eq!(branch_tip(&clone, "b-ext"), None);
         assert_eq!(r.branches_kept.len(), 3, "{:?}", r.branches_kept);
         assert_eq!(db.cleanup_row(&id).unwrap().kept, "");
+    }
+
+    #[test]
+    fn cleanup_ends_the_box_before_the_worktree() {
+        use crate::repo::tests::clone_fixture;
+        let tmp = tempfile::tempdir().unwrap();
+        let clone = clone_fixture(tmp.path());
+        let wt = worktree_fixture(tmp.path(), &clone, "box");
+        let wts = [("box", wt.clone())];
+        // Its work cannot come back now: nothing is removed.
+        let mut db = Db::open_in_memory().unwrap();
+        let (id, r) = run_cleanup_ending(&mut db, &clone, &wts, true, |_| Err("no Sail".into()));
+        assert!(wt.exists());
+        assert!(r.kept[0].contains("no Sail"), "{:?}", r.kept);
+        assert!(db.cleanup_row(&id).unwrap().kept.contains("no Sail"));
+        // What the end brings back is on the branch, and no hook of it ran.
+        let mut db = Db::open_in_memory().unwrap();
+        let (_, r) = run_cleanup_ending(&mut db, &clone, &wts, true, |s| {
+            std::fs::write(PathBuf::from(&s.worktree_path).join("late"), "work").unwrap();
+            Ok(Saved::Done)
+        });
+        assert!(r.kept.is_empty(), "{:?}", r.kept);
+        assert!(!wt.exists());
+        assert_eq!(
+            crate::repo::git(&clone, &["show", "b-box:late"]).as_deref(),
+            Some("work")
+        );
     }
 
     #[test]

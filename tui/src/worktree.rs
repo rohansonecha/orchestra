@@ -457,20 +457,35 @@ pub fn current_branch(worktree: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// git options that keep the repo's own hooks from running, for `received`
+/// files.
+fn hooks(received: bool) -> &'static [&'static str] {
+    if received {
+        &["-c", "core.hooksPath=/dev/null"]
+    } else {
+        &[]
+    }
+}
+
 /// Put a detached worktree on a new `branch` at its HEAD (`git switch -c`),
 /// keeping uncommitted changes, so a later commit lands on that branch.
 /// Fails when `branch` already exists.
-pub fn save_detached(worktree: &Path, branch: &str) -> Result<(), String> {
-    run_inside(worktree, &["switch", "--quiet", "-c", branch]).map(|_| ())
+/// `received` as for `commit_wip`.
+pub fn save_detached(worktree: &Path, branch: &str, received: bool) -> Result<(), String> {
+    let mut args = hooks(received).to_vec();
+    args.extend(["switch", "--quiet", "-c", branch]);
+    run_inside(worktree, &args).map(|_| ())
 }
 
 /// Commit every change in the worktree, untracked files included. Uses the
 /// configured identity; falls back to an orchestra one when none is set.
-pub fn commit_wip(worktree: &Path, task_short: &str) -> Result<(), String> {
+/// `received`: the files came from a Sailbox, so none may run as a hook.
+pub fn commit_wip(worktree: &Path, task_short: &str, received: bool) -> Result<(), String> {
     run_inside(worktree, &["add", "-A"])?;
     let msg = format!("orchestra: WIP saved when task {task_short} moved to Done");
     // A WIP save must not fail on a signing setup with no agent reachable.
-    let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
+    let mut args: Vec<&str> = hooks(received).to_vec();
+    args.extend(["-c", "commit.gpgsign=false"]);
     if run_inside(worktree, &["config", "user.email"]).is_err() {
         args.extend([
             "-c",
@@ -859,7 +874,7 @@ mod tests {
         crate::repo::tests::sh(&clone, &["config", "gpg.program", "false"]);
         std::fs::write(wt.path.join("untracked"), "x").unwrap();
         assert!(!is_clean(&wt.path));
-        commit_wip(&wt.path, "abcd1234").unwrap();
+        commit_wip(&wt.path, "abcd1234", false).unwrap();
         assert!(is_clean(&wt.path));
         let subject = git(&wt.path, &["log", "-1", "--format=%s"]).unwrap();
         assert!(subject.starts_with("orchestra: WIP saved"), "{subject}");

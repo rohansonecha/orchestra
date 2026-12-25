@@ -975,6 +975,11 @@ pub fn refresh_tokens(db: &Db) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether tokens of this machine are stored at Sail.
+pub fn has_access() -> bool {
+    !Stored::load().0.is_empty()
+}
+
 /// After the last box ended: remove our policies and, when none is left, the
 /// tokens. Another installation with the same account may still use them.
 pub fn withdraw_access(sail: &Sail) -> Result<(), String> {
