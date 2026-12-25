@@ -6,8 +6,7 @@
 // zero extra HTTP/TLS crates to Cargo.toml.
 
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -534,37 +533,6 @@ fn structured_output(raw: &str) -> Result<String, String> {
         .ok_or_else(|| "Haiku gave no valid answer".into())
 }
 
-/// Run `cmd` and collect its stdout. It gets its own process group, so a
-/// timeout kills it and anything it started.
-fn output_within(cmd: &mut Command, limit: Duration) -> Result<Output, String> {
-    use std::os::unix::process::CommandExt;
-    let child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("failed to run claude: {e}"))?;
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    // wait_with_output drains stdout while waiting, so a long reply never blocks.
-    std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    match rx.recv_timeout(limit) {
-        Ok(r) => r.map_err(|e| format!("claude failed: {e}")),
-        Err(_) => {
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            Err(format!("Haiku timed out after {}s", limit.as_secs()))
-        }
-    }
-}
-
 /// Ask Claude Haiku `prompt`; returns its answer, a JSON object that fits `schema`.
 fn run_haiku(prompt: &str, schema: &Value) -> Result<String, String> {
     let mut cmd = Command::new("claude");
@@ -582,7 +550,11 @@ fn run_haiku(prompt: &str, schema: &Value) -> Result<String, String> {
         "--",
         prompt,
     ]);
-    let out = output_within(&mut cmd, Duration::from_secs(HAIKU_TIMEOUT_SECS))?;
+    let limit = Duration::from_secs(HAIKU_TIMEOUT_SECS);
+    let out = crate::proc::output_within(&mut cmd, limit).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => format!("Haiku timed out after {HAIKU_TIMEOUT_SECS}s"),
+        _ => format!("failed to run claude: {e}"),
+    })?;
     let raw = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() {
         return Err(exit_error(&raw, out.status));
@@ -1071,32 +1043,6 @@ mod tests {
             Some("Fix Auth Race".into())
         );
         assert_eq!(clean_title("   \n  "), None);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn timeout_kills_the_whole_process_group() {
-        let dir = tempfile::tempdir().unwrap();
-        let pid_file = dir.path().join("pid");
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 30 & echo $! > \"$0\"; wait"])
-            .arg(&pid_file);
-        let e = output_within(&mut cmd, Duration::from_secs(1)).unwrap_err();
-        assert!(e.contains("timed out"), "{e}");
-        let pid = std::fs::read_to_string(&pid_file).unwrap();
-        let stat = format!("/proc/{}/stat", pid.trim());
-        // An unreaped zombie counts as gone.
-        let gone = || match std::fs::read_to_string(&stat) {
-            Ok(s) => s
-                .rsplit_once(") ")
-                .is_some_and(|(_, rest)| rest.starts_with('Z')),
-            Err(_) => true,
-        };
-        let start = std::time::Instant::now();
-        while !gone() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        assert!(gone(), "process {} still runs", pid.trim());
     }
 
     #[test]

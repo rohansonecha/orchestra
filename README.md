@@ -399,6 +399,7 @@ orchestra/
 │   ├── worktree.rs      # worktrees, .worktreeinclude
 │   ├── repo.rs          # finds the repo and its default branch
 │   ├── line_edit.rs     # prompt editing keys
+│   ├── proc.rs          # run a program with a time limit
 │   ├── config.rs        # ~/.orchestra/config.json
 │   ├── sail.rs          # daily sync of Sail's models into pi's models.json; orchestra models
 │   ├── artifact.rs      # orchestra artifact: pages and apps on Sailboxes; artifact_gate.py serves them there
