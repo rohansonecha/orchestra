@@ -5,7 +5,9 @@
 // one before it ended.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { createRequire } from 'node:module';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
@@ -92,8 +94,16 @@ async function openMenu() {
     await show(page.locator('.drawer-open .side'));
   }
 }
-async function openChat(title) {
+/** Opens the list of projects and each named one in it; the sidebar is on screen. */
+async function unfold(...names) {
+  const open = async l => { if (await l.getAttribute('aria-expanded') === 'false') await l.click(); };
+  await open(page.locator('.projects-toggle'));
+  for (const name of names) await open(group(name).locator('.group-toggle'));
+}
+const group = name => page.locator('.projects .project', { has: page.locator('.group-toggle .ellipsis', { hasText: new RegExp(`^${name}$`) }) });
+async function openChat(title, project = 'web') {
   await openMenu();
+  await unfold(project);
   await page.locator('.side-list .project .row a', { hasText: title }).click();
   await show(page.locator('.chat-head h1', { hasText: title }));
   if (phone) await gone(page.locator('.drawer-open'));
@@ -101,6 +111,53 @@ async function openChat(title) {
 async function pickModel(name) {
   await page.getByLabel('Search models').fill(name);
   await page.locator('.mp-list [role=option]', { hasText: name }).first().click();
+}
+
+// ---- a small app, to be a space ----
+
+const APP_PAGE = `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Demo</title>
+<h1>Demo app</h1><ul id="out"></ul><input placeholder="Type here"><script src="/app.js"></script>`;
+const APP_SCRIPT = `
+const out = (what, text) => { document.getElementById('out').append(Object.assign(document.createElement('li'), { textContent: what + ': ' + text })); };
+fetch('/api/hello').then(r => r.text()).then(t => out('fetch', t));
+fetch('/api/echo', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ n: 42 }) }).then(r => r.json()).then(j => out('echo', j.n));
+const ticks = new EventSource('/api/ticks');
+ticks.onmessage = e => { if (e.data === 'two') out('ticks', e.data); };
+new WebSocket(location.origin.replace('http', 'ws') + '/ws').onmessage = e => out('socket', e.data);`;
+
+/** An app that knows nothing of orchestra: {address, seen, stop}; `seen` has the headers it got. */
+async function startApp() {
+  const seen = [], sockets = new Set();
+  const server = http.createServer((req, res) => {
+    seen.push({ path: req.url, method: req.method, headers: req.headers });
+    const say = (type, body, more) => { res.writeHead(200, { 'Content-Type': type, ...more }); res.end(body); };
+    if (req.url === '/') {
+      say('text/html', APP_PAGE, { 'X-Frame-Options': 'DENY', 'Set-Cookie': 'sid=1; Path=/',
+        // Inline styles only for Playwright, which adds one for each picture.
+        'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'" });
+    } else if (req.url === '/app.js') say('text/javascript', APP_SCRIPT);
+    else if (req.url === '/api/hello') say('text/plain', 'hello');
+    else if (req.url === '/api/echo') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      req.pipe(res);
+    } else if (req.url === '/api/ticks') {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.write('data: one\n\n');
+      setTimeout(() => res.write('data: two\n\n'), 100); // and it stays open
+    } else { res.writeHead(404); res.end(); }
+  });
+  server.on('upgrade', (req, socket) => {
+    seen.push({ path: req.url, method: req.method, headers: req.headers });
+    const key = createHash('sha1').update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${key}\r\n\r\n`);
+    socket.write(Buffer.concat([Buffer.from([0x81, 2]), Buffer.from('hi')]));
+  });
+  server.on('connection', s => { s.on('error', () => {}); sockets.add(s); s.on('close', () => sockets.delete(s)); });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  return {
+    address: `127.0.0.1:${server.address().port}`, seen,
+    stop: () => { server.close(); sockets.forEach(s => s.destroy()); },
+  };
 }
 
 // ---- the server, asked beside the page ----
@@ -122,6 +179,8 @@ const sendAgain = root => page.evaluate(([r, text]) => new Promise(done => {
 }), [root, KEPT]);
 
 // ---- the steps ----
+
+let app = null;
 
 try {
   await step('sign in', async () => {
@@ -565,11 +624,11 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
   });
 
   await step('a view that does not load has a way out', async () => {
-    await page.route('**/js/artifacts.js', route => route.abort(), { times: 1 });
-    await go('#/artifacts');
+    await page.route('**/js/spaces.js', route => route.abort(), { times: 1 });
+    await go('#/spaces');
     await show(page.getByText('This page did not load'));
     await button('Reload').click();
-    await show(page.getByText('No artifacts yet'));
+    await show(page.getByText('No spaces yet'));
   });
 
   await step('the board asks before a move that approves', async () => {
@@ -639,7 +698,7 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     const gamma = (await tasks('Gamma part'))[0].chats[0];
     const pages = [
       ['#/board', top('Board'), page.locator('.top-row.active', { hasText: 'Board' })],
-      ['#/artifacts', top('Artifacts'), page.locator('.top-row.active', { hasText: 'Artifacts' })],
+      ['#/spaces', top('Spaces'), page.locator('.top-row.active', { hasText: 'Spaces' })],
       ['#/settings', top('Settings'), page.locator('.top-row.active', { hasText: 'Settings' })],
       ['#/new', top('New task'), page.locator('.top-row.active', { hasText: 'New task' })],
       [`#/chat/${gamma}`, page.locator('.want', { hasText: 'Gamma part' }), page.locator('.want.active', { hasText: 'Gamma part' })],
@@ -770,6 +829,153 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await show(answer('still there?'));
   });
 
+  await step('the projects open one by one', async () => {
+    const reload = async () => { await page.reload(); await openMenu(); await show(page.locator('.projects-toggle')); };
+    const names = () => page.locator('.projects .group-toggle .ellipsis').allInnerTexts();
+    const rows = page.locator('.projects .row:not(.new-project)');
+    await page.evaluate(() => localStorage.removeItem('orchestra.folds'));
+    await reload();
+    const top = await page.locator('.side-top .top-row, .projects-toggle').evaluateAll(all => all.map(a => a.querySelector('span:not(.space-icon)').textContent));
+    assert.deepEqual(top, ['New task', 'Search', 'Spaces', 'Board', 'Projects']);
+    assert.deepEqual(await names(), []);
+    assert.equal(await rows.count(), 0);
+    await shot('projects closed');
+    await page.locator('.projects-toggle').click();
+    await show(group('web'));
+    assert.deepEqual(await names(), ['default', 'web']);
+    assert.equal(await rows.count(), 0);
+    await show(page.locator('.has-active', { hasText: 'web' })); // the open chat is in it
+    await group('web').locator('.group-toggle').click();
+    const web = async () => {
+      await show(group('web').locator('.row', { hasText: 'Alpha task' }));
+      await show(group('web').locator('.row', { hasText: 'Beta task' }));
+      assert.equal(await group('default').locator('.row').count(), 0);
+      assert.equal(await page.locator('.has-active').count(), 0);
+    };
+    await web();
+    await reload();
+    await web();
+  });
+
+  const stage = page.locator('.space-stage');
+  const demo = stage.locator('iframe').contentFrame();
+  const spaceRow = page.locator('.space-row', { hasText: 'Demo' });
+
+  await step('a space is a page of orchestra', async () => {
+    app = await startApp();
+    await go('#/spaces');
+    await button('Create a space', page.locator('.pn-head')).click();
+    const form = page.getByRole('dialog', { name: 'Create a space' });
+    await form.getByLabel('Name').fill('Demo');
+    await form.getByLabel('Icon').fill('🧪');
+    await form.getByLabel('Address').fill('example.com:80');
+    await button('Create', form).click();
+    await show(form.getByText('Give an address on this machine'));
+    await form.getByLabel('Address').fill(app.address);
+    await button('Create', form).click();
+    await gone(form);
+    for (const line of ['fetch: hello', 'echo: 42', 'ticks: two', 'socket: hi']) await show(demo.getByText(line, { exact: true }));
+    assert.equal(await page.evaluate(() => location.hash), '#/space/demo');
+    assert.doesNotMatch(JSON.stringify(app.seen), /orchestra_token/);
+    for (const { path, headers } of app.seen) {
+      assert.equal(headers.host, app.address, path);
+      assert.ok(!headers.origin || headers.origin === `http://${app.address}`, `${path}: ${headers.origin}`);
+    }
+    for (const path of ['/api/echo', '/ws']) assert.ok(app.seen.find(r => r.path === path).headers.origin, `${path} has an Origin`);
+    // The preview may have asked for the page too, before there was a cookie.
+    for (const { path, headers } of app.seen.filter(r => r.path !== '/')) assert.equal(headers.cookie, 'sid=1', path);
+    if (!phone) { await show(spaceRow); await show(page.locator('.space-row.active', { hasText: 'Demo' })); return; }
+    const frame = await stage.locator('iframe').boundingBox();
+    assert.deepEqual([frame.x, frame.width], [0, page.viewportSize().width]);
+    // The home bar of an iPhone, which the browser here does not have.
+    const inset = px => page.evaluate(v => {
+      if (v) document.documentElement.style.setProperty('--safe-b', v); else document.documentElement.style.removeProperty('--safe-b');
+    }, px);
+    await inset('34px');
+    const above = await stage.locator('iframe').boundingBox();
+    assert.equal(above.y + above.height, page.viewportSize().height - 34, 'the app ends above the home bar');
+    await inset(null);
+    await shot('a space on the phone');
+    await button('Spaces', stage).click();
+    await until('back on the page of spaces', async () => await page.evaluate(() => location.hash) === '#/spaces');
+    await show(page.getByRole('heading', { name: 'Recent' }));
+    // Also after a step inside the app, which is one in the browser's history.
+    await page.locator('.space-card-link', { hasText: 'Demo' }).click();
+    await show(demo.getByRole('heading', { name: 'Demo app' }));
+    await demo.locator('body').evaluate(() => history.pushState(null, '', '/detail'));
+    await button('Spaces', stage).click();
+    await show(page.getByRole('heading', { name: 'Recent' }));
+    assert.equal(await page.evaluate(() => location.hash), '#/spaces');
+  });
+
+  await step('a space keeps its place', async () => {
+    const open = async () => { await openMenu(); await spaceRow.click(); await show(demo.getByPlaceholder('Type here')); };
+    await open();
+    await demo.getByPlaceholder('Type here').fill('half a thought');
+    const loads = app.seen.length;
+    await go('#/board');
+    await show(page.locator('.pn-head h1', { hasText: 'Board' }));
+    assert.ok(await stage.isHidden());
+    await open();
+    assert.equal(await demo.getByPlaceholder('Type here').inputValue(), 'half a thought');
+    assert.equal(app.seen.length, loads, 'the app was not loaded again');
+  });
+
+  await step('the page of spaces', async () => {
+    await go('#/spaces');
+    const card = page.locator('.space-card', { hasText: 'Demo' });
+    await show(card.getByText('Space · just now'));
+    await show(card.locator('iframe').contentFrame().getByText('ticks: two'));
+    await shot('the spaces');
+    await card.locator('.space-preview').click();
+    await show(demo.getByRole('heading', { name: 'Demo app' }));
+    assert.equal(await page.evaluate(() => location.hash), '#/space/demo');
+  });
+
+  const { port } = (await api('state')).spaces[0];
+
+  await step('nobody gets in without the sign-in', async () => {
+    const at = `http://127.0.0.1:${port}`;
+    const status = async (path, headers = {}, method = 'GET') => (await fetch(at + path, { method, headers })).status;
+    const cookie = `orchestra_token=${TOKEN}`;
+    assert.equal(await status('/'), 401);
+    assert.equal(await status('/favicon.ico'), 401);
+    assert.equal(await status('/', { 'Tailscale-User-Login': 'x@evil' }), 401);
+    assert.equal(await status('/', { cookie }), 200);
+    assert.equal(await status('/api/echo', { cookie, Origin: 'http://evil.example' }, 'POST'), 403);
+    const socket = origin => new Promise((done, failed) => {
+      const headers = { cookie, Origin: origin, Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13', 'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==' };
+      const r = http.request(`${at}/ws`, { headers });
+      r.on('response', a => { a.resume(); done(a.statusCode); });
+      r.on('upgrade', (a, s) => { s.destroy(); done(a.statusCode); });
+      r.on('error', failed);
+      r.end();
+    });
+    assert.equal(await socket('http://evil.example'), 403);
+    assert.equal(await socket(at), 101);
+    // Listening sockets (state 0A) on this port, as local address.
+    const hex = port.toString(16).toUpperCase().padStart(4, '0');
+    const open = ['tcp', 'tcp6'].flatMap(f => (existsSync(`/proc/net/${f}`) ? readFileSync(`/proc/net/${f}`, 'utf8').split('\n') : []))
+      .map(l => l.trim().split(/\s+/)).filter(l => l[3] === '0A' && l[1].endsWith(`:${hex}`)).map(l => l[1]);
+    assert.deepEqual(open, [`0100007F:${hex}`]);
+  });
+
+  await step('a space that is off, and removed', async () => {
+    app.stop();
+    if (phone) {
+      await button('More', stage).click();
+      await page.getByRole('menuitem', { name: 'Reload' }).click();
+    } else await button('Reload', stage).click();
+    await show(demo.getByRole('heading', { name: 'Demo is not running' }));
+    await shot('a space that is off');
+    await go('#/settings');
+    await button('Remove Demo').click();
+    await button('Remove', page.getByRole('dialog')).click();
+    await gone(spaceRow);
+    await gone(stage);
+    await until('the port is closed', () => fetch(`http://127.0.0.1:${port}/`).then(() => false, () => true), 5000);
+  });
+
   await step('the old page', async () => {
     await page.goto(`${BASE}/classic`);
     await show(page.getByText('Beta task').first());
@@ -785,4 +991,5 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
 } finally {
   await browser.close();
   if (again) again.kill();
+  if (app) app.stop();
 }

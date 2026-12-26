@@ -4,6 +4,15 @@ import { navigate, store } from './store.js';
 import { Button, Icon, IconButton, Modal, copyText as copy, toast } from './ui.js';
 import { ModelPicker } from './modelpicker.js';
 
+/// For the frame of an artifact or a space. It has another origin than this
+/// page, so `allow-same-origin` gives it only its own storage; without
+/// `allow-top-navigation` it cannot put another page in place of this one.
+export const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups '
+  + 'allow-popups-to-escape-sandbox allow-modals allow-downloads';
+
+/// Here and not in spaces.js, which the sidebar does not load for it.
+export const SpaceIcon = ({ space }) => html`<span class="space-icon" aria-hidden="true">${space.icon || html`<${Icon} name="app" />`}</span>`;
+
 export async function copyText(text, done = 'Copied') {
   toast(await copy(text) ? done : 'Could not copy');
 }

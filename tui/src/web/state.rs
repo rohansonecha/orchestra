@@ -118,6 +118,7 @@ fn read() -> rusqlite::Result<Value> {
     let config = Config::load();
     let mut v = facts.json();
     v["user"] = json!(auth::owner());
+    v["spaces"] = super::spaces::json();
     v["host"] = json!(host());
     v["pi_model"] = json!(pi_model());
     v["default_model"] = json!(target_spec(&switch::start_target(
@@ -325,6 +326,7 @@ impl Facts {
         tasks.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
         json!({
             "user": null,
+            "spaces": [],
             "host": null,
             "default_model": null,
             "pi_model": null,

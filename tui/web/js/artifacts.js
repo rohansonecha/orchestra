@@ -1,14 +1,13 @@
-// artifacts.js — Pages and apps the agents published: the viewer and the
-// gallery. The shell owns the split pane on a laptop and the layer on a phone.
+// artifacts.js — Pages and apps the agents published: the viewer, and the card
+// a project's page shows. The shell owns the split pane on a laptop and the
+// layer on a phone.
 import { html, useState, useEffect, useRef } from '../vendor/preact-htm.js';
 import { del, path, request } from './api.js';
 import { artifactById, chatById, navigate, taskById, useStore } from './store.js';
-import { Button, EmptyState, Icon, IconButton, Menu, Spinner, confirmDialog, timeAgo, usePhone } from './ui.js';
+import { Button, Icon, IconButton, Menu, Spinner, confirmDialog, timeAgo, usePhone } from './ui.js';
 import { run } from './actions.js';
-import { PageHead, Skeleton, copyText } from './widgets.js';
+import { SANDBOX, copyText } from './widgets.js';
 
-const SANDBOX = 'allow-scripts allow-same-origin allow-forms allow-popups '
-  + 'allow-popups-to-escape-sandbox allow-modals allow-downloads';
 const kindLabel = a => (a.kind === 'app' ? 'App' : 'Page');
 const link = id => new URL(`a/${encodeURIComponent(id)}`, location.href.split('#')[0]).href;
 
@@ -149,10 +148,10 @@ export function ArtifactPanel({ id, onClose }) {
   </section>`;
 }
 
-// ---- the gallery ----
+// ---- the card ----
 
-export function ArtifactCard({ artifact: a, chat, showProject }) {
-  const meta = [showProject && a.project, a.version > 1 && `Version ${a.version}`, timeAgo(a.updated_at)].filter(Boolean);
+export function ArtifactCard({ artifact: a, chat }) {
+  const meta = [a.version > 1 && `Version ${a.version}`, timeAgo(a.updated_at)].filter(Boolean);
   const items = [
     { label: 'Open', icon: 'artifact', onClick: () => navigate(`#/artifact/${a.id}`) },
     { label: 'Open in a new tab', icon: 'external', onClick: () => window.open(link(a.id), '_blank', 'noopener') },
@@ -173,42 +172,5 @@ export function ArtifactCard({ artifact: a, chat, showProject }) {
       </span>
     </a>
     <${Menu} items=${items} trigger=${html`<${IconButton} icon="more" label=${`More for ${a.title}`} />`} />
-  </div>`;
-}
-
-/// The artifacts by the task they belong to, the latest group first.
-export function groupArtifacts(state) {
-  const groups = new Map();
-  for (const a of [...state.artifacts].sort((x, y) => y.updated_at - x.updated_at)) {
-    const task = taskById(state, a.task_id);
-    const chat = chatById(state, a.chat_id);
-    const key = task ? task.id : `chat:${a.chat_id}`;
-    if (!groups.has(key)) {
-      groups.set(key, {
-        key, chat, project: a.project, items: [],
-        title: task ? task.title : chat ? chat.title || chat.name : 'No task',
-        chatId: task ? task.chats[0] : chat && chat.id,
-      });
-    }
-    groups.get(key).items.push({ artifact: a, chat });
-  }
-  return [...groups.values()];
-}
-
-export function ArtifactsView() {
-  const state = useStore(s => s.state);
-  if (!state) return html`<div class="pn-page"><${PageHead} title="Artifacts" /><${Skeleton} /></div>`;
-  const groups = groupArtifacts(state);
-  return html`<div class="pn-page">
-    <${PageHead} title="Artifacts" />
-    <div class="pn-scroll"><div class="pn-wide">
-      ${!groups.length && html`<${EmptyState} icon="artifact" title="No artifacts yet"
-        text="When an agent makes a page, a chart or a small app for you, it shows up here and opens beside the chat." />`}
-      ${groups.map(g => html`<section class="art-group" key=${g.key}>
-        <h2><span class="art-group-project">${g.project}</span>
-          ${g.chatId ? html`<a href=${`#/chat/${g.chatId}`}>${g.title}</a>` : g.title}</h2>
-        <div class="art-grid">${g.items.map(x => html`<${ArtifactCard} key=${x.artifact.id} ...${x} />`)}</div>
-      </section>`)}
-    </div></div>
   </div>`;
 }

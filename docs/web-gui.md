@@ -10,6 +10,8 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/serve.rs` | the HTTP server and the old API |
 | `tui/src/web/mod.rs` | routes of `/api/v2`, the embedded files |
 | `tui/src/web/auth.rs` | who may use the server |
+| `tui/src/web/spaces.rs` | the list of spaces, `orchestra space` |
+| `tui/src/web/gate.rs` | the port of each space: sign-in, then on to the app |
 | `tui/src/web/state.rs` | `GET state`: projects, tasks, chats |
 | `tui/src/web/chat.rs` | one chat: items, keys |
 | `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
@@ -69,7 +71,9 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",
                "cost_usd": 0.12|null} | null            // the agent runs on a Sailbox
   }],
-  "artifacts": [Artifact]
+  "artifacts": [Artifact],
+  "spaces": [{"id": "finance", "name": "Finance", "icon": "💰",   // icon: may be ""
+              "address": "127.0.0.1:8765", "port": 8451}]         // the app; its gate, which the page frames
 }
 ```
 
@@ -211,6 +215,49 @@ is deleted, or its project orchestrator is forgotten: `orchestra watch` checks
 every 5 s. A task moved back from Done does not bring it back; the agent
 publishes again. Each has its own Sailbox, whose web server
 (`tui/src/artifact_gate.py`) answers only requests with the artifact's secret.
+
+### Spaces
+
+A space is an app on this machine that opens as a page of the GUI.
+
+| Request | Body | Answer |
+|---|---|---|
+| `POST /spaces` | `{name, icon?, address}` | `{ok, id, port, note}`; `address`: `8765`, `127.0.0.1:8765` or `localhost:8765`. `note`: what Rohan has to do himself, or null. 409: the address is orchestra's own or has a space |
+| `DELETE /spaces/<id>` | | `{ok, note}`; the app keeps running |
+
+The list is `~/.orchestra/spaces.json`; `orchestra space list|add|remove` changes
+it too, and a running server follows within 2 s. An entry that is not valid is
+left out, and a file that cannot be read is never written over.
+
+**The gate.** Each space has a port from 8451 to 8499, on 127.0.0.1 only
+(`web/gate.rs`). The page frames `<its own host>:<port>`: another origin than
+orchestra's, so an app cannot use orchestra's API. The gate takes the same
+sign-in as orchestra, with no public files; a write and a websocket need the
+app's own `Origin`. When orchestra is on the tailnet, adding a space runs
+`tailscale serve --bg --https=<port> http://127.0.0.1:<port>`, and removing it
+turns that off.
+
+After the check, everything passes unchanged but these headers:
+
+| Header | What the gate does |
+|---|---|
+| `Host`, `Origin`, `Referer` | name the app's own address: the one `tailscale serve` has for it when the caller came through Tailscale, else `http://<address>`. An `Origin` of another site stays, so that the app can refuse it |
+| `Cookie`, `Set-Cookie` | the app's cookies have the prefix `space_<id>_` in the browser, which shares cookies between the ports of a host. The app gets only its own, without the prefix |
+| `Authorization` | dropped when it is orchestra's token |
+| `Tailscale-*` | dropped unless the caller came in with them |
+| `X-Frame-Options`, `frame-ancestors` | replaced: only orchestra's page may frame a space |
+| `Location` | the app's own address becomes a path |
+
+An app that is off, or that hangs up before it answers, gives a 502 page that
+says so (a websocket: 502 without a page). One connection carries one request.
+Once the client has closed its side, the app has 60 s to finish the answer; a
+websocket ends at once. A cookie that an app's own script sets
+(`document.cookie`) has no prefix, so it does not reach the app.
+
+The search for a free port begins at `8451 + <the app's port> % 49`, so an app
+added again gets its old port if that is free. Another app can still get the
+port of a removed one, and with it what the browser stored for that port: local
+storage, databases, a service worker.
 
 ### Signing in
 

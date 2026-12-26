@@ -33,7 +33,7 @@ const PWA_HTML: &str = include_str!("pwa.html");
 /// The largest JSON body taken.
 const MAX_BODY: usize = 2 * 1024 * 1024;
 /// The request line and all headers.
-const MAX_HEAD: u64 = 64 * 1024;
+pub(crate) const MAX_HEAD: u64 = 64 * 1024;
 /// For answers that do not set their own. No other site may frame a page:
 /// through Tailscale it would be signed in, and take the user's clicks.
 const DEFAULT_HEADERS: [(&str, &str); 4] = [
@@ -43,7 +43,7 @@ const DEFAULT_HEADERS: [(&str, &str); 4] = [
     ("Referrer-Policy", "no-referrer"),
 ];
 /// More than this of a refused body is not read.
-const MAX_DRAIN: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_DRAIN: u64 = 16 * 1024 * 1024;
 const UPLOAD_PATH: &str = "/api/uploads";
 /// The page sends this header with an upload. A browser asks a server first
 /// before it lets another website send it, and orchestra never says yes.
@@ -73,6 +73,7 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
     web::auth::listening(listener.local_addr()?.port());
+    web::gate::start();
     web::actions::refresh_models();
     crate::watch::ensure();
     std::thread::spawn(|| loop {
@@ -141,7 +142,7 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
     write_resp(&mut stream, &answer(&req))
 }
 
-enum Head {
+pub(crate) enum Head {
     Req(Req),
     Bad(Resp),
     Nothing,
@@ -149,7 +150,7 @@ enum Head {
 
 /// The request line and headers. Anyone can send them, so at most `MAX_HEAD`
 /// bytes are kept.
-fn read_head(reader: impl BufRead, peer: std::net::IpAddr) -> std::io::Result<Head> {
+pub(crate) fn read_head(reader: impl BufRead, peer: std::net::IpAddr) -> std::io::Result<Head> {
     let mut reader = reader.take(MAX_HEAD);
     let mut request_line = String::new();
     if reader.read_line(&mut request_line)? == 0 {

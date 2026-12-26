@@ -43,12 +43,57 @@ pub fn refuse(req: &Req) -> Option<Resp> {
     }
     match decide(req, &users, stored_token().as_deref()) {
         Verdict::Allow => None,
-        Verdict::OtherOrigin => Some(Resp::err(
-            403,
-            "refused: this request did not come from the orchestra page",
-        )),
+        Verdict::OtherOrigin => Some(other_origin()),
         Verdict::Unknown => Some(sign_in(req)),
     }
+}
+
+fn other_origin() -> Resp {
+    Resp::err(
+        403,
+        "refused: this request did not come from the orchestra page",
+    )
+}
+
+/// How someone who may use a space got in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Access {
+    pub by_tailscale: bool,
+    /// The Authorization header is orchestra's token, not the app's.
+    pub by_token_header: bool,
+}
+
+/// Whether `req` may go on to the app of a space (see gate.rs). Unlike
+/// orchestra's own page, an app has no files that anyone may read.
+pub fn space_access(req: &Req, upgrade: bool) -> Result<Access, Resp> {
+    access(req, upgrade, &users, stored_token().as_deref())
+}
+
+fn access(
+    req: &Req,
+    upgrade: bool,
+    users: &dyn Fn() -> Vec<String>,
+    token: Option<&str>,
+) -> Result<Access, Resp> {
+    match decide(req, users, token) {
+        Verdict::Unknown => {
+            let page = "<!doctype html><meta charset=\"utf-8\"><title>Sign in</title>\
+                <p style=\"font: 16px system-ui; margin: 32px\">Sign in to orchestra first, then reload.</p>";
+            return Err(Resp::new(401, "text/html; charset=utf-8", page));
+        }
+        Verdict::OtherOrigin => return Err(other_origin()),
+        Verdict::Allow => {}
+    }
+    // A websocket starts as a GET, and the browser lets any website open and
+    // read one.
+    if upgrade && !same_origin(req) {
+        return Err(other_origin());
+    }
+    let is_token = |given: &str| token.is_some_and(|t| same(given, t));
+    Ok(Access {
+        by_tailscale: by_tailscale(req, users),
+        by_token_header: bearer(req).is_some_and(is_token),
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -147,7 +192,7 @@ fn sign_in(req: &Req) -> Resp {
     page
 }
 
-fn escape(s: &str) -> String {
+pub(super) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -159,10 +204,7 @@ pub fn login(req: &Req) -> Resp {
     // One wrong token a second, for everyone together.
     static WRONG: Mutex<()> = Mutex::new(());
     if req.header("origin").is_some() && !same_origin(req) {
-        return Resp::err(
-            403,
-            "refused: this request did not come from the orchestra page",
-        );
+        return other_origin();
     }
     let body = match req.json() {
         Ok(v) => v,
@@ -410,7 +452,7 @@ pub fn listening(port: u16) {
     }
 }
 
-fn port() -> u16 {
+pub fn port() -> u16 {
     std::fs::read_to_string(port_file())
         .ok()
         .and_then(|s| s.trim().parse().ok())
@@ -420,13 +462,80 @@ fn port() -> u16 {
 /// The GUI's address on the tailnet, without a slash at the end: `web_url` in
 /// config.json, else what `tailscale serve` says.
 pub fn base_url() -> Option<String> {
-    static SERVED: Kept<String> = Kept::new();
     if let Some(url) = Config::load().web_url.filter(|u| !u.trim().is_empty()) {
         return Some(url.trim().trim_end_matches('/').to_string());
     }
-    SERVED.get(Duration::from_secs(60), TAILSCALE_WAIT, || {
-        served_url(&tailscale(&["serve", "status", "--json"])?, port())
+    served_address(port())
+}
+
+static STATUS: Kept<Value> = Kept::new();
+
+/// What `tailscale serve` passes on, as it was at most a minute ago.
+fn serve_status() -> Option<Value> {
+    STATUS.get(Duration::from_secs(60), TAILSCALE_WAIT, read_serve_status)
+}
+
+fn read_serve_status() -> Option<Value> {
+    // Unit tests do not depend on this machine's tailnet.
+    if cfg!(test) {
+        return None;
+    }
+    tailscale(&["serve", "status", "--json"])
+}
+
+/// The address on the tailnet of what listens on local port `port`.
+pub fn served_address(port: u16) -> Option<String> {
+    served_url(&serve_status()?, port)
+}
+
+/// The ports `tailscale serve` has taken on the tailnet.
+pub fn tailscale_ports() -> Vec<u16> {
+    serve_status().map_or_else(Vec::new, |serve| ports_in(&serve))
+}
+
+fn ports_in(serve: &Value) -> Vec<u16> {
+    let foreground = serve.get("Foreground").and_then(Value::as_object);
+    std::iter::once(serve)
+        .chain(foreground.into_iter().flat_map(|f| f.values()))
+        .filter_map(|c| c.get("TCP")?.as_object())
+        .flat_map(|tcp| tcp.keys().filter_map(|port| port.parse().ok()))
+        .collect()
+}
+
+/// Put the gate of a space on the tailnet, at the same port, when orchestra
+/// itself is there. The answer tells Rohan what is left to do, if anything.
+pub fn expose(port: u16) -> Option<String> {
+    // Without the file no server ran in this home: a test's home must not
+    // change what the real machine serves.
+    if !port_file().exists() {
+        return None;
+    }
+    served_address(self::port())?;
+    let https = format!("--https={port}");
+    let to = format!("http://127.0.0.1:{port}");
+    let args = ["serve", "--bg", &https, &to];
+    (!tailscale_does(&args)).then(|| {
+        format!(
+            "It is not on the tailnet yet. Run: tailscale {}",
+            args.join(" ")
+        )
     })
+}
+
+/// Take the gate of a removed space off the tailnet, when it is there.
+pub fn unexpose(port: u16) -> Option<String> {
+    served_url(&read_serve_status()?, port)?;
+    let https = format!("--https={port}");
+    let args = ["serve", &https, "off"];
+    (!tailscale_does(&args)).then(|| format!("Run: tailscale {}", args.join(" ")))
+}
+
+/// Run a `tailscale serve` that changes something; whether it worked.
+fn tailscale_does(args: &[&str]) -> bool {
+    let mut c = Command::new("tailscale");
+    let done = crate::proc::output_within(c.args(args), Duration::from_secs(10));
+    STATUS.put(read_serve_status());
+    done.is_ok_and(|out| out.status.success())
 }
 
 /// The address whose `/` `tailscale serve` passes on to local port `port`.
@@ -627,6 +736,61 @@ mod tests {
         assert_eq!(verdict("GET", "127.0.0.1", &[ME, THEIRS]), Verdict::Allow);
     }
 
+    fn space(
+        method: &str,
+        path: &str,
+        upgrade: bool,
+        headers: &[(&str, &str)],
+    ) -> Result<Access, u16> {
+        let mut r = req(method, "127.0.0.1", headers);
+        r.path = path.into();
+        let users = || vec!["me@example.com".to_string()];
+        access(&r, upgrade, &users, Some(TOKEN)).map_err(|refused| refused.status)
+    }
+
+    #[test]
+    fn a_space_has_no_public_files() {
+        for (method, path) in [
+            ("GET", "/"),
+            ("GET", "/favicon.ico"),
+            ("GET", "/icons/x.png"),
+            ("POST", LOGIN_PATH),
+        ] {
+            assert_eq!(
+                space(method, path, false, &[HOST, OURS]),
+                Err(401),
+                "{path}"
+            );
+            let forged = [HOST, OURS, (TAILSCALE_LOGIN, "x@evil")];
+            assert_eq!(space(method, path, false, &forged), Err(401), "{path}");
+        }
+        let way = |by_tailscale, by_token_header| {
+            Ok(Access {
+                by_tailscale,
+                by_token_header,
+            })
+        };
+        assert_eq!(space("GET", "/", false, &[ME]), way(true, false));
+        assert_eq!(space("GET", "/", false, &[COOKIE_OK]), way(false, false));
+        let bearer = ("authorization", "Bearer ab12");
+        assert_eq!(space("POST", "/", false, &[bearer]), way(false, true));
+        // The app's own token stays the app's.
+        let theirs = ("authorization", "Bearer other");
+        assert_eq!(space("GET", "/", false, &[ME, theirs]), way(true, false));
+        let post = [COOKIE_OK, HOST, THEIRS];
+        assert_eq!(space("POST", "/", false, &post), Err(403));
+    }
+
+    #[test]
+    fn a_websocket_needs_its_own_page() {
+        for who in [ME, COOKIE_OK] {
+            assert!(space("GET", "/ws", true, &[who, HOST, OURS]).is_ok());
+            assert_eq!(space("GET", "/ws", true, &[who, HOST, THEIRS]), Err(403));
+            assert_eq!(space("GET", "/ws", true, &[who, HOST]), Err(403));
+        }
+        assert_eq!(space("GET", "/ws", true, &[HOST, OURS]), Err(401));
+    }
+
     #[test]
     fn the_cookie_is_secure_over_https() {
         let plain = set_cookie(&req("POST", "127.0.0.1", &[]), TOKEN);
@@ -692,6 +856,7 @@ mod tests {
         assert_eq!(url(3000).as_deref(), Some("http://box.ts.net"));
         assert_eq!(url(420), None);
         assert_eq!(served_url(&json!({}), 8420), None);
+        assert_eq!(ports_in(&serve), [443, 8443, 80]);
     }
 
     #[test]

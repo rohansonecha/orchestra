@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use super::{state, Req, Resp};
+use super::{gate, spaces, state, Req, Resp};
 use crate::artifact;
 use crate::commands;
 use crate::config::{self, Config};
@@ -79,6 +79,11 @@ fn handle(req: &Req, parts: &[&str]) -> Answer {
         ("POST", ["projects"]) => create_project(&db()?, &body(req)?),
         ("PATCH", ["projects", name]) => change_project(&mut db()?, name, &body(req)?),
         ("DELETE", ["projects", name]) => delete_project(&mut db()?, name),
+
+        ("POST", ["spaces"]) => add_space(&body(req)?),
+        ("DELETE", ["spaces", id]) => spaces::remove(id)
+            .map(|note| json!({ "ok": true, "note": note }))
+            .map_err(refuse),
 
         ("POST", ["artifacts", id, "open"]) => artifact::open(&db()?, id).map_err(failed),
         ("DELETE", ["artifacts", id]) => artifact::delete(&db()?, id)
@@ -191,6 +196,19 @@ fn known_project(db: &Db, name: &str) -> Result<(), Resp> {
         return Ok(());
     }
     Err(Resp::err(404, &format!("There is no project {name}.")))
+}
+
+fn add_space(v: &Value) -> Answer {
+    let of = |key| text(v, key).map(Option::unwrap_or_default);
+    let added = spaces::add(of("name")?, of("icon")?, of("address")?).map_err(refuse)?;
+    // At once: the page opens it as soon as it has the answer.
+    gate::adopt(added.space.port, added.listener);
+    Ok(json!({
+        "ok": true,
+        "id": added.space.id,
+        "port": added.space.port,
+        "note": added.note,
+    }))
 }
 
 // ---------------------------------------------------------------------------
