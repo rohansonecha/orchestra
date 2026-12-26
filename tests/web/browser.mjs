@@ -899,6 +899,13 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await button('Spaces', stage).click();
     await until('back on the page of spaces', async () => await page.evaluate(() => location.hash) === '#/spaces');
     await show(page.getByRole('heading', { name: 'Recent' }));
+    // Also after a step inside the app, which is one in the browser's history.
+    await page.locator('.space-card-link', { hasText: 'Demo' }).click();
+    await show(demo.getByRole('heading', { name: 'Demo app' }));
+    await demo.locator('body').evaluate(() => history.pushState(null, '', '/detail'));
+    await button('Spaces', stage).click();
+    await show(page.getByRole('heading', { name: 'Recent' }));
+    assert.equal(await page.evaluate(() => location.hash), '#/spaces');
   });
 
   await step('a space keeps its place', async () => {

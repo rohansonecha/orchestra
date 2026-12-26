@@ -2,7 +2,7 @@
 // is shown in a frame from its gate (web/gate.rs), on a port of its own.
 import { html, useState, useEffect, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
 import { del, path, post } from './api.js';
-import { navigate, previousRoute, refresh, useStore } from './store.js';
+import { navigate, refresh, useStore } from './store.js';
 import { Button, EmptyState, Icon, IconButton, Menu, Modal, Spinner, confirmDialog, local, openLayer, timeAgo, toast, usePhone, useTick } from './ui.js';
 import { run } from './actions.js';
 import { PageHead, SANDBOX, Skeleton, SpaceIcon } from './widgets.js';
@@ -157,10 +157,8 @@ export function SpaceView({ id, shown, before }) {
     return () => clearInterval(t);
   }, [id, shown, there]);
   const reload = () => setTurn(n => n + 1);
-  const back = () => {
-    if (previousRoute() === '#/spaces') history.back();
-    else navigate('#/spaces', { replace: true });
-  };
+  // Not history.back(): the pages visited inside the app are steps of it too.
+  const back = () => navigate('#/spaces', { replace: true });
   const items = [
     { label: 'Reload', icon: 'refresh', onClick: reload },
     { label: 'Open in a new tab', icon: 'external', onClick: () => openTab(space) },

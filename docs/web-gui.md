@@ -249,8 +249,15 @@ After the check, everything passes unchanged but these headers:
 | `Location` | the app's own address becomes a path |
 
 An app that is off, or that hangs up before it answers, gives a 502 page that
-says so (a websocket: 502 without a page). One connection carries one request. A cookie that an app's own script sets
+says so (a websocket: 502 without a page). One connection carries one request.
+Once the client has closed its side, the app has 60 s to finish the answer; a
+websocket ends at once. A cookie that an app's own script sets
 (`document.cookie`) has no prefix, so it does not reach the app.
+
+The search for a free port begins at `8451 + <the app's port> % 49`, so an app
+added again gets its old port if that is free. Another app can still get the
+port of a removed one, and with it what the browser stored for that port: local
+storage, databases, a service worker.
 
 ### Signing in
 

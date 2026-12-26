@@ -103,6 +103,19 @@ fn parse_address(s: &str) -> Result<String, String> {
     }
 }
 
+/// The gate's ports in the order to try them. They begin at one that depends on
+/// the app: a browser keeps what an app stores by port, so the next space must
+/// not simply get the port of the one removed last.
+fn ports_for(address: &str) -> impl Iterator<Item = u16> {
+    let (first, count) = (*PORTS.start(), PORTS.len() as u16);
+    let app: u16 = address
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(0);
+    (0..count).map(move |n| first + (app % count + n) % count)
+}
+
 fn slug(name: &str) -> String {
     let name = name.to_lowercase();
     let words = name.split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit()));
@@ -160,7 +173,7 @@ fn add_at(
         .chain((2..).map(|n| format!("{base}-{n}")))
         .find(free)
         .unwrap_or(base);
-    let (port, listener) = PORTS
+    let (port, listener) = ports_for(&address)
         .filter(|p| !taken.contains(p) && !spaces.iter().any(|s| s.port == *p) && !is_port(*p))
         .find_map(|p| Some((p, TcpListener::bind(("127.0.0.1", p)).ok()?)))
         .ok_or_else(|| {
@@ -277,6 +290,17 @@ mod tests {
         ] {
             assert_eq!(parse_address(given), Err(BAD_ADDRESS.into()), "{given}");
         }
+    }
+
+    #[test]
+    fn an_app_gets_its_own_port_again() {
+        let first = |address| ports_for(address).next().unwrap();
+        assert_eq!(first("127.0.0.1:8765"), 8494);
+        assert_eq!(first("127.0.0.1:8430"), 8453);
+        let mut all: Vec<u16> = ports_for("127.0.0.1:8765").collect();
+        assert_eq!(all[5..7], [8499, 8451]);
+        all.sort();
+        assert_eq!(all, PORTS.collect::<Vec<_>>());
     }
 
     #[test]

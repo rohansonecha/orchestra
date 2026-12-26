@@ -25,6 +25,9 @@ const FUNNEL: &str = "tailscale-funnel-request";
 const HTML: &str = "text/html; charset=utf-8";
 const CSP: &str = "content-security-policy";
 
+/// How long an app may go on answering a client that has closed its side.
+const ANSWER_TIME: Duration = Duration::from_secs(60);
+
 type Check<'a> = &'a dyn Fn(&Req, bool) -> Result<Access, Resp>;
 
 // ---------------------------------------------------------------------------
@@ -83,7 +86,7 @@ pub fn adopt(port: u16, listener: TcpListener) {
                 break;
             };
             std::thread::spawn(move || {
-                let _ = handle(stream, &space, &auth::space_access);
+                let _ = handle(stream, &space, &auth::space_access, ANSWER_TIME);
             });
         }
         drop(listener);
@@ -95,7 +98,7 @@ pub fn adopt(port: u16, listener: TcpListener) {
 // One connection
 // ---------------------------------------------------------------------------
 
-fn handle(client: TcpStream, space: &Space, check: Check) -> std::io::Result<()> {
+fn handle(client: TcpStream, space: &Space, check: Check, limit: Duration) -> std::io::Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(10)))?;
     client.set_nodelay(true)?;
     let mut from_client = BufReader::new(client.try_clone()?);
@@ -127,14 +130,25 @@ fn handle(client: TcpStream, space: &Space, check: Check) -> std::io::Result<()>
     client.set_read_timeout(None)?;
 
     let up_app = app.try_clone()?;
+    // Each side drops its sender when it is done.
     let (sending, sent) = mpsc::channel::<()>();
+    let (_answering, answered) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         // From the reader: it may hold the start of the body.
         send_up(from_client, &up_app);
         drop(sending);
+        // A client may be done sending and still wait for its answer, but it
+        // may as well be gone, and the app may never notice. A websocket has
+        // no answer to wait for.
+        if !upgrade {
+            let _ = up_app.shutdown(Shutdown::Write);
+            let _ = answered.recv_timeout(limit);
+        }
+        // Wakes the reader of the answer, which a read timeout would not.
+        let _ = up_app.shutdown(Shutdown::Both);
     });
     let mut from_app = BufReader::new(&app);
-    let answered = match answer_head(&mut from_app) {
+    let passed = match answer_head(&mut from_app) {
         Ok(head) => pass_answer(&head, from_app, &client, &to),
         // Nothing went to the client yet, so it can still be told.
         Err(_) => {
@@ -151,15 +165,16 @@ fn handle(client: TcpStream, space: &Space, check: Check) -> std::io::Result<()>
             told
         }
     };
-    close(&client, &app);
-    answered
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = app.shutdown(Shutdown::Both);
+    passed
 }
 
-/// Copy what the client sends to the app.
+/// Copy what the client sends to the app, until one of them ends.
 fn send_up(mut client: impl BufRead, mut app: &TcpStream) {
     loop {
         let n = match client.fill_buf() {
-            Ok([]) => break,
+            Ok([]) => return,
             Ok(bytes) if app.write_all(bytes).is_err() => {
                 // The app takes no more, and may have answered: read on, or
                 // the client gets a closed connection instead of the answer.
@@ -176,13 +191,6 @@ fn send_up(mut client: impl BufRead, mut app: &TcpStream) {
         };
         client.consume(n);
     }
-    // Only this half: a client may be done sending and wait for its answer.
-    let _ = app.shutdown(Shutdown::Write);
-}
-
-fn close(a: &TcpStream, b: &TcpStream) {
-    let _ = a.shutdown(Shutdown::Both);
-    let _ = b.shutdown(Shutdown::Both);
 }
 
 fn connect(address: &str) -> std::io::Result<TcpStream> {
@@ -230,15 +238,23 @@ fn head_bytes(from: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+/// Each byte is one char (Latin-1), and `latin1` turns it back: a header may
+/// hold bytes that are not UTF-8.
 fn answer_head(from_app: &mut impl BufRead) -> std::io::Result<String> {
     loop {
         let head = head_bytes(from_app)?.ok_or(ErrorKind::InvalidData)?;
-        let raw = String::from_utf8_lossy(&head).into_owned();
+        let raw: String = head.into_iter().map(char::from).collect();
         // "100 Continue" and the like come before the answer itself.
         if !(100..200).contains(&status(&raw)) || status(&raw) == 101 {
             return Ok(raw);
         }
     }
+}
+
+fn latin1(head: &str) -> Vec<u8> {
+    head.chars()
+        .map(|c| u8::try_from(c).unwrap_or(b'?'))
+        .collect()
 }
 
 /// Send on what the app answers, until it ends.
@@ -248,7 +264,7 @@ fn pass_answer(
     mut client: &TcpStream,
     to: &Target,
 ) -> std::io::Result<()> {
-    client.write_all(response_head(raw, to, &ancestors()).as_bytes())?;
+    client.write_all(&latin1(&response_head(raw, to, &ancestors())))?;
     std::io::copy(&mut from_app, &mut client)?;
     Ok(())
 }
@@ -261,11 +277,15 @@ fn status(head: &str) -> u16 {
 /// Who may show a space in a frame: orchestra's page and no other site.
 fn ancestors() -> String {
     let port = auth::port();
-    let here = format!("http://127.0.0.1:{port} http://localhost:{port}");
-    match auth::base_url() {
-        Some(url) => format!("{url} {here}"),
-        None => here,
-    }
+    ancestors_at(auth::base_url(), auth::served_address(port), port)
+}
+
+/// `web_url` in config.json can name another address than the tailnet has.
+fn ancestors_at(base: Option<String>, served: Option<String>, port: u16) -> String {
+    let served = served.filter(|url| base.as_ref() != Some(url));
+    let here = ["127.0.0.1", "localhost"].map(|host| format!("http://{host}:{port}"));
+    let all = base.into_iter().chain(served).chain(here);
+    all.collect::<Vec<_>>().join(" ")
 }
 
 // ---------------------------------------------------------------------------
@@ -372,13 +392,22 @@ impl Target {
     }
 }
 
+/// Not trim(): in an answer's head, a char such as U+00A0 is part of a word.
+const BLANK: [char; 3] = [' ', '\t', '\r'];
+
 /// The header lines of a head as (name in lower case, name, value).
 fn headers(raw: &str) -> impl Iterator<Item = (String, &str, &str)> {
     raw.lines()
         .skip(1)
         .filter(|l| !l.starts_with([' ', '\t']))
         .filter_map(|l| l.split_once(':'))
-        .map(|(k, v)| (k.trim().to_ascii_lowercase(), k.trim(), v.trim()))
+        .map(|(k, v)| {
+            (
+                k.trim().to_ascii_lowercase(),
+                k.trim(),
+                v.trim_matches(BLANK),
+            )
+        })
 }
 
 fn request_head(raw: &str, to: &Target) -> String {
@@ -691,6 +720,16 @@ mod tests {
         }
     }
 
+    fn space_at(app: &TcpListener) -> Space {
+        Space {
+            id: "app".into(),
+            name: "My <app>".into(),
+            icon: String::new(),
+            address: app.local_addr().unwrap().to_string(),
+            port: 0,
+        }
+    }
+
     /// What `app` makes of one connection, and what a client gets that sends
     /// `request` through the gate.
     fn through(
@@ -699,13 +738,7 @@ mod tests {
         check: Check,
     ) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let space = Space {
-            id: "app".into(),
-            name: "My <app>".into(),
-            icon: String::new(),
-            address: listener.local_addr().unwrap().to_string(),
-            port: 0,
-        };
+        let space = space_at(&listener);
         let app = std::thread::spawn(move || app(listener.accept().unwrap().0));
         let answer = pass(request, &space, check);
         app.join().unwrap();
@@ -713,17 +746,28 @@ mod tests {
     }
 
     fn pass(request: &[u8], space: &Space, check: Check) -> String {
+        String::from_utf8(pass_bytes(request, space, check)).unwrap()
+    }
+
+    fn pass_bytes(request: &[u8], space: &Space, check: Check) -> Vec<u8> {
         let gate = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(gate.local_addr().unwrap()).unwrap();
         client.write_all(request).unwrap();
-        // The client is done sending, and still gets its answer.
-        client.shutdown(Shutdown::Write).unwrap();
-        let _ = handle(gate.accept().unwrap().0, space, check);
-        let mut answer = String::new();
-        client.read_to_string(&mut answer).unwrap();
-        answer
+        // The client is done sending, and still gets its answer. A websocket
+        // that closes gets none.
+        if !request.windows(8).any(|w| w == b"Upgrade:") {
+            client.shutdown(Shutdown::Write).unwrap();
+        }
+        let reading = std::thread::spawn(move || {
+            let mut answer = Vec::new();
+            client.read_to_end(&mut answer).unwrap();
+            answer
+        });
+        let _ = handle(gate.accept().unwrap().0, space, check, LIMIT);
+        reading.join().unwrap()
     }
 
+    const LIMIT: Duration = Duration::from_secs(20);
     const ANYONE: Check = &|_, _| Ok(COOKIE);
 
     #[test]
@@ -779,6 +823,72 @@ mod tests {
     }
 
     #[test]
+    fn a_header_that_is_not_utf8_passes_unchanged() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let space = space_at(&listener);
+        // "é" in Latin-1, and "à" in UTF-8 at the end, whose last byte is A0.
+        let line = b"\r\nContent-Disposition: filename=\"caf\xe9.csv\"\r\nX-Name: \xc3\xa0\r\n";
+        let app = std::thread::spawn(move || {
+            let mut app = listener.accept().unwrap().0;
+            head_bytes(&mut BufReader::new(&app)).unwrap();
+            app.write_all(&[b"HTTP/1.1 200 OK", &line[..], b"\r\n"].concat())
+                .unwrap();
+        });
+        let answer = pass_bytes(b"GET / HTTP/1.1\r\nHost: a:1\r\n\r\n", &space, ANYONE);
+        app.join().unwrap();
+        assert!(answer.windows(line.len()).any(|w| w == line), "{answer:?}");
+    }
+
+    #[test]
+    fn a_connection_ends_after_its_client() {
+        let get = "GET / HTTP/1.1\r\nHost: a:1\r\n\r\n";
+        let upgrade = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let short = Duration::from_millis(100);
+        for (request, answer, limit) in [
+            (get, "", short),
+            (get, "HTTP/1.1 200 OK\r\n\r\ndata: one\n\n", short),
+            // At once, however long an answer may take.
+            (upgrade, "HTTP/1.1 101 Switching Protocols\r\n\r\n", LIMIT),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let gate = TcpListener::bind("127.0.0.1:0").unwrap();
+            let space = space_at(&listener);
+            let mut client = TcpStream::connect(gate.local_addr().unwrap()).unwrap();
+            client.write_all(request.as_bytes()).unwrap();
+            let stream = gate.accept().unwrap().0;
+            let (done, ended) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = handle(stream, &space, ANYONE, limit);
+                let _ = done.send(());
+            });
+            // The app stays silent from here on, and never closes.
+            let mut app = listener.accept().unwrap().0;
+            app.write_all(answer.as_bytes()).unwrap();
+            assert!(
+                ended.recv_timeout(short * 3).is_err(),
+                "the client is there"
+            );
+            drop(client);
+            let ended = ended.recv_timeout(Duration::from_secs(10));
+            assert!(ended.is_ok(), "{request} {answer}");
+        }
+    }
+
+    #[test]
+    fn every_address_of_orchestra_may_frame_a_space() {
+        let url = |s: &str| Some(s.to_string());
+        let here = "http://127.0.0.1:8420 http://localhost:8420";
+        let (a, b) = ("https://a.example", "https://b.ts.net:8443");
+        assert_eq!(ancestors_at(None, None, 8420), here);
+        assert_eq!(ancestors_at(url(b), url(b), 8420), format!("{b} {here}"));
+        assert_eq!(
+            ancestors_at(url(a), url(b), 8420),
+            format!("{a} {b} {here}")
+        );
+        assert_eq!(ancestors_at(url(a), None, 8420), format!("{a} {here}"));
+    }
+
+    #[test]
     fn an_app_that_hangs_up_says_so() {
         fn read_then(app: TcpStream, answer: &str) {
             head_bytes(&mut BufReader::new(&app)).unwrap();
@@ -814,13 +924,7 @@ mod tests {
     #[test]
     fn an_app_that_is_off_says_so() {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-        let space = Space {
-            id: "app".into(),
-            name: "My <app>".into(),
-            icon: String::new(),
-            address: closed.local_addr().unwrap().to_string(),
-            port: 0,
-        };
+        let space = space_at(&closed);
         drop(closed);
         let request = b"GET / HTTP/1.1\r\nHost: a:1\r\n\r\n";
         let answer = pass(request, &space, ANYONE);
