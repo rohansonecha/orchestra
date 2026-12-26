@@ -837,6 +837,7 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await reload();
     const top = await page.locator('.side-top .top-row, .projects-toggle').evaluateAll(all => all.map(a => a.querySelector('span:not(.space-icon)').textContent));
     assert.deepEqual(top, ['New task', 'Search', 'Spaces', 'Board', 'Projects']);
+    assert.equal(await button('List of spaces').count(), 0, 'no arrow without spaces');
     assert.deepEqual(await names(), []);
     assert.equal(await rows.count(), 0);
     await shot('projects closed');
@@ -919,6 +920,79 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await open();
     assert.equal(await demo.getByPlaceholder('Type here').inputValue(), 'half a thought');
     assert.equal(app.seen.length, loads, 'the app was not loaded again');
+  });
+
+  await step('the list of spaces folds', async () => {
+    // An open space has no Menu button on the phone; the shortcut opens the menu there too.
+    const openMenu = async () => {
+      if (!phone) return;
+      // The page may not listen yet, or still close the menu for the page before: again until it stays open.
+      const open = async () => await page.locator('.drawer-open').count() > 0;
+      await until('the menu is open', async () => {
+        if (!await open()) {
+          await page.evaluate(() => document.activeElement && document.activeElement.blur());
+          await page.keyboard.press('Control+b');
+        }
+        await page.locator('.drawer').evaluate(el => Promise.allSettled(el.getAnimations().map(a => a.finished)));
+        return open();
+      });
+    };
+    const name = page.locator('.spaces-head a'), arrow = button('List of spaces');
+    const state = () => arrow.getAttribute('aria-expanded');
+    const hash = () => page.evaluate(() => location.hash);
+    const turned = async expected => {
+      const transform = await arrow.locator('.icon').evaluate(async el => {
+        await Promise.all(el.getAnimations().map(a => a.finished));
+        return getComputedStyle(el).transform;
+      });
+      assert.equal(transform !== 'none', expected, `the arrow has ${expected ? '' : 'not '}turned: ${transform}`);
+    };
+    const folded = async () => {
+      await gone(spaceRow);
+      assert.equal(await state(), 'false');
+      await show(page.locator('.spaces-head .top-row.active')); // the open space is in it
+      assert.equal(await name.getAttribute('aria-current'), 'true');
+      await turned(false);
+    };
+    const unfolded = async () => {
+      await show(page.locator('.space-row.active', { hasText: 'Demo' }));
+      assert.equal(await state(), 'true');
+      assert.equal(await page.locator('.spaces-head .top-row.active').count(), 0);
+      assert.equal(await name.getAttribute('aria-current'), null);
+      await turned(true);
+    };
+    await openMenu();
+    await unfolded(); // so it is at first
+    await arrow.click();
+    await folded();
+    assert.equal(await hash(), '#/space/demo', 'the arrow opens no page');
+    await shot('spaces folded');
+    const at = await arrow.boundingBox(), row = await name.boundingBox();
+    const middle = b => b.x + b.width / 2;
+    assert.ok(Math.abs(middle(at) - middle(await page.locator('.projects-toggle .turn').boundingBox())) <= 1, 'the arrows are in one line');
+    if (phone) assert.ok(Math.min(at.width, at.height, row.height) >= 44, 'large enough for a finger');
+    await page.reload();
+    await openMenu();
+    await folded();
+    // The name opens the page and leaves the list as it is.
+    await name.click();
+    await show(page.getByRole('heading', { name: 'Spaces', exact: true }));
+    assert.equal(await hash(), '#/spaces');
+    await openMenu();
+    assert.equal(await name.getAttribute('aria-current'), 'page');
+    assert.equal(await state(), 'false');
+    // By the keyboard.
+    await arrow.press('Enter');
+    await show(spaceRow);
+    await arrow.press('Space');
+    await gone(spaceRow);
+    await arrow.press('Enter');
+    await spaceRow.click();
+    await show(demo.getByRole('heading', { name: 'Demo app' }));
+    if (phone) await gone(page.locator('.drawer-open'));
+    await openMenu();
+    await unfolded();
+    if (phone) await button('Close', page.locator('.drawer')).click();
   });
 
   await step('the page of spaces', async () => {
