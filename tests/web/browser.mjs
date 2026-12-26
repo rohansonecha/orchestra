@@ -887,6 +887,14 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     if (!phone) { await show(spaceRow); await show(page.locator('.space-row.active', { hasText: 'Demo' })); return; }
     const frame = await stage.locator('iframe').boundingBox();
     assert.deepEqual([frame.x, frame.width], [0, page.viewportSize().width]);
+    // The home bar of an iPhone, which the browser here does not have.
+    const inset = px => page.evaluate(v => {
+      if (v) document.documentElement.style.setProperty('--safe-b', v); else document.documentElement.style.removeProperty('--safe-b');
+    }, px);
+    await inset('34px');
+    const above = await stage.locator('iframe').boundingBox();
+    assert.equal(above.y + above.height, page.viewportSize().height - 34, 'the app ends above the home bar');
+    await inset(null);
     await shot('a space on the phone');
     await button('Spaces', stage).click();
     await until('back on the page of spaces', async () => await page.evaluate(() => location.hash) === '#/spaces');

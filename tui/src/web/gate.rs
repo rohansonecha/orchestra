@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::auth::{self, Access};
@@ -116,26 +116,68 @@ fn handle(client: TcpStream, space: &Space, check: Check) -> std::io::Result<()>
         Err(refused) => return refuse(client, from_client, &refused),
     };
     let Ok(app) = connect(&space.address) else {
-        return refuse(client, from_client, &off(space));
+        let why = format!("Nothing answers at {} on this machine.", space.address);
+        let refused = problem(space, "is not running", &why);
+        return refuse(client, from_client, &refused);
     };
     app.set_nodelay(true)?;
     let to = Target::new(space, &req, access, upgrade);
-    (&app).write_all(request_head(&raw, &to).as_bytes())?;
+    // An app that is gone already shows when its answer is read.
+    let _ = (&app).write_all(request_head(&raw, &to).as_bytes());
     client.set_read_timeout(None)?;
 
-    let (up_client, up_app) = (client.try_clone()?, app.try_clone()?);
+    let up_app = app.try_clone()?;
+    let (sending, sent) = mpsc::channel::<()>();
     std::thread::spawn(move || {
         // From the reader: it may hold the start of the body.
-        let copied = std::io::copy(&mut from_client, &mut &up_app);
-        // Only this half: a client may be done sending and wait for its answer.
-        let _ = up_app.shutdown(Shutdown::Write);
-        if copied.is_err() {
-            close(&up_client, &up_app);
-        }
+        send_up(from_client, &up_app);
+        drop(sending);
     });
-    let answered = pass_answer(&app, &client, &to);
+    let mut from_app = BufReader::new(&app);
+    let answered = match answer_head(&mut from_app) {
+        Ok(head) => pass_answer(&head, from_app, &client, &to),
+        // Nothing went to the client yet, so it can still be told.
+        Err(_) => {
+            let refused = if upgrade {
+                Resp::new(502, "text/plain", "")
+            } else {
+                let why = format!("The app at {} closed the connection.", space.address);
+                problem(space, "did not answer", &why)
+            };
+            let _ = app.shutdown(Shutdown::Both);
+            let told = tell(&client, &refused);
+            // Until the client is done: closing earlier can cut the page off.
+            let _ = sent.recv_timeout(Duration::from_secs(10));
+            told
+        }
+    };
     close(&client, &app);
     answered
+}
+
+/// Copy what the client sends to the app.
+fn send_up(mut client: impl BufRead, mut app: &TcpStream) {
+    loop {
+        let n = match client.fill_buf() {
+            Ok([]) => break,
+            Ok(bytes) if app.write_all(bytes).is_err() => {
+                // The app takes no more, and may have answered: read on, or
+                // the client gets a closed connection instead of the answer.
+                let _ = std::io::copy(&mut client.take(serve::MAX_DRAIN), &mut std::io::sink());
+                return;
+            }
+            Ok(bytes) => bytes.len(),
+            Err(e) if e.kind() == ErrorKind::Interrupted => 0,
+            Err(_) => {
+                // The client is gone: nobody waits for the answer.
+                let _ = app.shutdown(Shutdown::Both);
+                return;
+            }
+        };
+        client.consume(n);
+    }
+    // Only this half: a client may be done sending and wait for its answer.
+    let _ = app.shutdown(Shutdown::Write);
 }
 
 fn close(a: &TcpStream, b: &TcpStream) {
@@ -188,18 +230,25 @@ fn head_bytes(from: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Send on what the app answers, until it ends.
-fn pass_answer(app: &TcpStream, mut client: &TcpStream, to: &Target) -> std::io::Result<()> {
-    let mut from_app = BufReader::new(app);
-    let raw = loop {
-        let head = head_bytes(&mut from_app)?.ok_or(ErrorKind::InvalidData)?;
+fn answer_head(from_app: &mut impl BufRead) -> std::io::Result<String> {
+    loop {
+        let head = head_bytes(from_app)?.ok_or(ErrorKind::InvalidData)?;
         let raw = String::from_utf8_lossy(&head).into_owned();
         // "100 Continue" and the like come before the answer itself.
         if !(100..200).contains(&status(&raw)) || status(&raw) == 101 {
-            break raw;
+            return Ok(raw);
         }
-    };
-    client.write_all(response_head(&raw, to, &ancestors()).as_bytes())?;
+    }
+}
+
+/// Send on what the app answers, until it ends.
+fn pass_answer(
+    raw: &str,
+    mut from_app: impl Read,
+    mut client: &TcpStream,
+    to: &Target,
+) -> std::io::Result<()> {
+    client.write_all(response_head(raw, to, &ancestors()).as_bytes())?;
     std::io::copy(&mut from_app, &mut client)?;
     Ok(())
 }
@@ -223,21 +272,30 @@ fn ancestors() -> String {
 // The gate's own answers
 // ---------------------------------------------------------------------------
 
-fn off(space: &Space) -> Resp {
-    let (name, address) = (auth::escape(&space.name), auth::escape(&space.address));
+/// The page for an app that gives none, such as "Finance is not running".
+fn problem(space: &Space, what: &str, why: &str) -> Resp {
+    let (name, why) = (auth::escape(&space.name), auth::escape(why));
     let page = format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
          <title>{name}</title><style>:root {{ color-scheme: light dark }} \
          body {{ font: 16px system-ui; margin: 20vh 24px; text-align: center }}</style>\
-         <h1>{name} is not running</h1><p>Nothing answers at {address} on this machine.</p>\
+         <h1>{name} {what}</h1><p>{why}</p>\
          <p><a href=\"\">Try again</a></p>"
     );
     Resp::new(502, HTML, page)
 }
 
-/// Answer without the app. Not with `serve::write_resp`: its X-Frame-Options
-/// would keep the page out of orchestra's frame.
-fn refuse(mut client: TcpStream, rest: impl Read, resp: &Resp) -> std::io::Result<()> {
+/// Answer without the app.
+fn refuse(client: TcpStream, rest: impl Read, resp: &Resp) -> std::io::Result<()> {
+    tell(&client, resp)?;
+    // Read on, so the browser gets the answer and not a closed connection.
+    let _ = std::io::copy(&mut rest.take(serve::MAX_DRAIN), &mut std::io::sink());
+    Ok(())
+}
+
+/// Not with `serve::write_resp`: its X-Frame-Options would keep the page out
+/// of orchestra's frame.
+fn tell(mut client: &TcpStream, resp: &Resp) -> std::io::Result<()> {
     let reason = match resp.status {
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -256,10 +314,7 @@ fn refuse(mut client: TcpStream, rest: impl Read, resp: &Resp) -> std::io::Resul
     );
     client.write_all(head.as_bytes())?;
     client.write_all(&resp.body)?;
-    client.shutdown(Shutdown::Write)?;
-    // Read on, so the browser gets the answer and not a closed connection.
-    let _ = std::io::copy(&mut rest.take(serve::MAX_DRAIN), &mut std::io::sink());
-    Ok(())
+    client.shutdown(Shutdown::Write)
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +776,39 @@ mod tests {
         let answer = through(request, app, &check);
         assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
         assert!(answer.ends_with("\r\n\r\npong"), "{answer}");
+    }
+
+    #[test]
+    fn an_app_that_hangs_up_says_so() {
+        fn read_then(app: TcpStream, answer: &str) {
+            head_bytes(&mut BufReader::new(&app)).unwrap();
+            (&app).write_all(answer.as_bytes()).unwrap();
+        }
+        let get: &[u8] = b"GET / HTTP/1.1\r\nHost: a:1\r\n\r\n";
+        let mut upload = b"POST / HTTP/1.1\r\nHost: a:1\r\nContent-Length: 200000\r\n\r\n".to_vec();
+        upload.resize(upload.len() + 200_000, b'x');
+        let half = |app| read_then(app, "HTTP/1.1 200 OK\r\nContent-Type: te");
+        for answer in [
+            through(get, drop, ANYONE),
+            through(&upload, drop, ANYONE),
+            through(get, half, ANYONE),
+        ] {
+            assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+            assert!(answer.contains("My &lt;app&gt; did not answer"));
+            assert!(answer.contains("The app at 127.0.0.1:"));
+            assert!(answer.contains(" closed the connection."));
+            assert!(answer.contains("Try again"));
+            assert!(lines(&answer, "x-frame-options").is_empty());
+        }
+        let upgrade = b"GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n";
+        let answer = through(upgrade, drop, ANYONE);
+        assert!(answer.starts_with("HTTP/1.1 502 "), "{answer}");
+        assert!(answer.ends_with("\r\n\r\n"), "{answer}");
+        // Once the answer has begun, nothing is added.
+        let cut = |app| read_then(app, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc");
+        let answer = through(get, cut, ANYONE);
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(answer.ends_with("\r\n\r\nabc"), "{answer}");
     }
 
     #[test]

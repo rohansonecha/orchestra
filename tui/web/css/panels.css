@@ -154,7 +154,9 @@
 .art-close { justify-self: start; display: inline-flex; align-items: center; gap: 2px; min-height: 44px; padding: 0 10px 0 2px; border: 0; background: none; color: var(--accent-strong); font: inherit; font-size: 16px; cursor: pointer; }
 .art-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .art-stale { flex: none; padding: 7px 16px; background: var(--hover); color: var(--muted); font-size: 13px; }
-.art-frames { position: relative; flex: 1; min-height: 0; }
+/* iOS does not tell a frame of another origin about the home bar. */
+.art-frames { position: relative; flex: 1; min-height: 0; margin-bottom: var(--safe-b); }
+.kb .art-frames { margin-bottom: 0; }
 .art-frames iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; background: #fff; }
 .art-frames iframe.loading { opacity: 0; pointer-events: none; }
 .art-notice { position: absolute; inset: 0; display: grid; place-items: center; padding: 24px; background: var(--bg); }

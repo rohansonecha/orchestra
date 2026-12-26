@@ -248,7 +248,8 @@ After the check, everything passes unchanged but these headers:
 | `X-Frame-Options`, `frame-ancestors` | replaced: only orchestra's page may frame a space |
 | `Location` | the app's own address becomes a path |
 
-One connection carries one request. A cookie that an app's own script sets
+An app that is off, or that hangs up before it answers, gives a 502 page that
+says so (a websocket: 502 without a page). One connection carries one request. A cookie that an app's own script sets
 (`document.cookie`) has no prefix, so it does not reach the app.
 
 ### Signing in
