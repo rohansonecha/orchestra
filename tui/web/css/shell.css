@@ -21,6 +21,12 @@
 .top-row > span:first-of-type { flex: 1; }
 .top-row kbd { font: 11px var(--font); color: var(--dim); }
 .top-row.active { background: var(--press); }
+/* The name opens the page, the arrow over its right end folds the list. */
+.spaces-head { position: relative; }
+.spaces-head > .top-row { padding-right: 44px; }
+.spaces-head > .spaces-toggle { position: absolute; right: 0; top: 0; width: 34px; height: 34px; color: var(--dim); }
+.spaces-head > .spaces-toggle > .icon { transition: transform .14s; }
+.spaces-head > .spaces-toggle[aria-expanded="true"] > .icon { transform: rotate(90deg); }
 .space-row { padding-left: 28px; font-weight: 450; }
 .space-icon { flex: none; display: inline-grid; place-items: center; width: 18px; height: 18px; font: 15px/1 var(--font), "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji"; color: var(--muted); }
 .top-row > span.space-icon { flex: none; }
@@ -83,6 +89,7 @@
   .row-more .icon-btn { width: 38px; height: 38px; color: var(--dim); }
   .group-head .icon-btn { width: 40px; height: 40px; }
   .top-row { min-height: 44px; font-size: 16px; } .top-row > .icon { width: 20px; height: 20px; } .projects-toggle > .turn { width: 16px; height: 16px; }
+  .spaces-head > .spaces-toggle { right: -4px; width: 44px; height: 44px; } .spaces-head > .spaces-toggle > .icon { width: 16px; height: 16px; }
   .side { font-size: 15px; }
   .row > a, .new-project { min-height: 42px; } .row.worker > a { min-height: 38px; } .group-toggle, .done-toggle { min-height: 40px; font-size: 13.5px; }
   .row:has(.row-more) > a { padding-right: 0; }

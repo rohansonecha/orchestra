@@ -120,6 +120,8 @@ export function Sidebar({ onClose, onSearch, phone }) {
     <${Icon} name=${icon} size=${18} /><span>${label}</span>${extra}</a>`;
   const othersOpen = folds.open('others', true);
   const projectsOpen = folds.open('projects', false);
+  const spacesOpen = folds.open('spaces', true);
+  const inFolded = at('space') && !spacesOpen; // the open space has no row to show it
   const spaceRow = s => {
     const active = at('space') && route.args[0] === s.id;
     return html`<a key=${s.id} class=${cx('top-row', 'space-row', active && 'active')} href=${`#/space/${enc(s.id)}`} aria-current=${active ? 'page' : undefined}>
@@ -134,8 +136,13 @@ export function Sidebar({ onClose, onSearch, phone }) {
     <div class="side-top">
       ${top('#/new', 'plus', 'New task', 'new')}
       <button type="button" class="top-row" onClick=${onSearch}><${Icon} name="search" size=${18} /><span>Search</span>${!isTouch() && html`<kbd>${keyName('K')}</kbd>`}</button>
-      ${top('#/spaces', 'app', 'Spaces', 'spaces')}
-      ${state && state.spaces.map(spaceRow)}
+      <div class="spaces-head">
+        <a class=${cx('top-row', (at('spaces') || inFolded) && 'active')} href="#/spaces" aria-current=${at('spaces') ? 'page' : inFolded ? 'true' : undefined}>
+          <${Icon} name="app" size=${18} /><span>Spaces</span></a>
+        ${state && state.spaces.length > 0 && html`<${IconButton} icon="chevron-right" class="spaces-toggle" size=${14} label="List of spaces"
+          aria-expanded=${String(spacesOpen)} onClick=${() => folds.toggle('spaces', true)} />`}
+      </div>
+      ${state && spacesOpen && state.spaces.map(spaceRow)}
       ${top('#/board', 'board', 'Board', 'board')}
     </div>
     <div class="side-list" ref=${list}>
