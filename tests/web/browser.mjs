@@ -133,7 +133,8 @@ async function startApp() {
     const say = (type, body, more) => { res.writeHead(200, { 'Content-Type': type, ...more }); res.end(body); };
     if (req.url === '/') {
       say('text/html', APP_PAGE, { 'X-Frame-Options': 'DENY', 'Set-Cookie': 'sid=1; Path=/',
-        'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'" });
+        // Inline styles only for Playwright, which adds one for each picture.
+        'Content-Security-Policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'" });
     } else if (req.url === '/app.js') say('text/javascript', APP_SCRIPT);
     else if (req.url === '/api/hello') say('text/plain', 'hello');
     else if (req.url === '/api/echo') {
@@ -881,7 +882,8 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
       assert.ok(!headers.origin || headers.origin === `http://${app.address}`, `${path}: ${headers.origin}`);
     }
     for (const path of ['/api/echo', '/ws']) assert.ok(app.seen.find(r => r.path === path).headers.origin, `${path} has an Origin`);
-    assert.equal(app.seen[1].headers.cookie, 'sid=1');
+    // The preview may have asked for the page too, before there was a cookie.
+    for (const { path, headers } of app.seen.filter(r => r.path !== '/')) assert.equal(headers.cookie, 'sid=1', path);
     if (!phone) { await show(spaceRow); await show(page.locator('.space-row.active', { hasText: 'Demo' })); return; }
     const frame = await stage.locator('iframe').boundingBox();
     assert.deepEqual([frame.x, frame.width], [0, page.viewportSize().width]);
