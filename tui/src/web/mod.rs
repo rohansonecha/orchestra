@@ -13,7 +13,9 @@ pub mod ask;
 pub mod auth;
 pub mod chat;
 pub mod events;
+pub mod gate;
 mod pane;
+pub mod spaces;
 pub mod state;
 mod tools;
 mod transcript;
@@ -125,6 +127,7 @@ files![
     "js/prefs.js",
     "js/project.js",
     "js/settings.js",
+    "js/spaces.js",
     "js/widgets.js",
     "vendor/preact-htm.js",
     "vendor/marked.js",
@@ -144,11 +147,30 @@ fn content_type(path: &str) -> &'static str {
     }
 }
 
+const CSP: &str = "Content-Security-Policy";
+
 /// What the page may load. Artifacts are shown in a frame from their own
-/// Sailbox; nothing else comes from outside.
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
-    img-src 'self' data: blob:; connect-src 'self'; frame-src https://*.sail.box; \
-    frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+/// Sailbox, spaces from another port of `host`, which the page came from;
+/// nothing else comes from outside.
+fn csp(host: Option<&str>) -> String {
+    let spaces = host.map_or(String::new(), |h| format!(" {h}:*"));
+    format!(
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; \
+         img-src 'self' data: blob:; connect-src 'self'; frame-src https://*.sail.box{spaces}; \
+         frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    )
+}
+
+/// The host the browser asked, without its port; None when it is not a plain
+/// name or address, which must not get into a policy.
+fn page_host(req: &Req) -> Option<&str> {
+    let host = req
+        .header("x-forwarded-host")
+        .or_else(|| req.header("host"))?;
+    let name = host.rsplit_once(':').map_or(host, |(name, _)| name);
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    (!name.is_empty() && name.chars().all(plain)).then_some(name)
+}
 
 /// The page's file at `path` (no leading slash).
 pub fn file(path: &str) -> Option<Resp> {
@@ -156,7 +178,7 @@ pub fn file(path: &str) -> Option<Resp> {
     let body = dev_file(name).unwrap_or_else(|| embedded.to_vec());
     Some(
         Resp::new(200, content_type(name), body)
-            .with("Content-Security-Policy", CSP)
+            .with(CSP, &csp(None))
             .with("X-Content-Type-Options", "nosniff")
             .with("Referrer-Policy", "no-referrer"),
     )
@@ -166,8 +188,12 @@ pub fn file(path: &str) -> Option<Resp> {
 /// and gets the file only when it changed.
 pub fn file_once(req: &Req, path: &str) -> Option<Resp> {
     let mut resp = file(path)?;
+    let policy = csp(page_host(req));
+    resp.headers.retain(|(name, _)| name != CSP);
     let mut h = DefaultHasher::new();
     resp.body.hash(&mut h);
+    // WebKit keeps the old policy of a page answered with 304.
+    policy.hash(&mut h);
     let tag = format!("\"{:016x}\"", h.finish());
     // A proxy may have put `W/` before it.
     if req
@@ -177,7 +203,11 @@ pub fn file_once(req: &Req, path: &str) -> Option<Resp> {
         resp.status = 304;
         resp.body.clear();
     }
-    Some(resp.with("ETag", &tag).with("Cache-Control", "no-cache"))
+    Some(
+        resp.with(CSP, &policy)
+            .with("ETag", &tag)
+            .with("Cache-Control", "no-cache"),
+    )
 }
 
 /// The file from `$ORCHESTRA_WEB_DIR`, so a test sees an edit without a build.
@@ -204,6 +234,48 @@ pub fn route(req: &Req, rest: &str) -> Resp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_may_frame_ports_of_its_own_host() {
+        let page = |headers: &[(&str, &str)]| {
+            let req = Req {
+                method: "GET".into(),
+                path: "/".into(),
+                query: Default::default(),
+                headers: headers
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                body: Vec::new(),
+                peer: "127.0.0.1".parse().unwrap(),
+            };
+            let resp = file_once(&req, "index.html").unwrap();
+            let all = |name: &str| -> Vec<String> {
+                let of = resp.headers.iter().filter(|(k, _)| k == name);
+                of.map(|(_, v)| v.clone()).collect()
+            };
+            assert_eq!(all(CSP).len(), 1);
+            (all(CSP).remove(0), all("ETag").remove(0))
+        };
+        let frames = |host: &str| {
+            let (policy, _) = page(&[("host", host)]);
+            let part = policy.split("; ").find(|p| p.starts_with("frame-src"));
+            part.unwrap().to_string()
+        };
+        let none = "frame-src https://*.sail.box";
+        assert_eq!(
+            frames("life.x.ts.net:8443"),
+            format!("{none} life.x.ts.net:*")
+        );
+        assert_eq!(frames("localhost"), format!("{none} localhost:*"));
+        for host in ["", ":80", "a;script-src *:80", "a b:80", "[::1]:80", "*:80"] {
+            assert_eq!(frames(host), none, "{host}");
+        }
+        assert_eq!(page(&[]).0, csp(None));
+        let behind = [("host", "127.0.0.1:8420"), ("x-forwarded-host", "a.b:8443")];
+        assert!(page(&behind).0.contains(" a.b:*;"));
+        assert_ne!(page(&[("host", "a")]).1, page(&[("host", "b")]).1);
+    }
 
     #[test]
     fn every_file_of_the_page_is_embedded() {

@@ -319,6 +319,9 @@ fn main() -> anyhow::Result<()> {
             "web" => {
                 return web::auth::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
             }
+            "space" => {
+                return web::spaces::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
+            }
             "version" | "--version" | "-V" => {
                 println!(
                     "orchestra {} ({})",

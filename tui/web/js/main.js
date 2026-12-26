@@ -97,7 +97,7 @@ function plan(route, state, openChat) {
       return chat ? { chat, panel: props } : { view: props };
     }
     case 'board': return { view: { file: 'board.js', name: 'BoardView', project: a || null, key: 'board' } };
-    case 'artifacts': return { view: { file: 'artifacts.js', name: 'ArtifactsView', key: 'artifacts' } };
+    case 'spaces': return { view: { file: 'spaces.js', name: 'SpacesView', key: 'spaces' } };
     case 'settings': return { view: { file: 'settings.js', name: 'SettingsView', key: 'settings' } };
     case 'project': return { view: { file: 'project.js', name: 'ProjectView', project: a, key: `project-${a}` } };
     default: return { view: { file: 'newtask.js', name: 'NewTaskView', project: route.query.project || null, key: 'new' } };
@@ -122,7 +122,7 @@ function Stage({ before }) {
   // not open it again afterwards.
   const close = () => {
     const under = previousRoute();
-    if (under && (under === chatHref(chat) || under === '#/artifacts')) history.back();
+    if (under && under === chatHref(chat)) history.back();
     else navigate(chat ? chatHref(chat) : '#/', { replace: true });
   };
   const onPanel = artifacts => {
@@ -222,14 +222,15 @@ function useDrawer(ref, on, open, setOpen) {
 
 // ---- the page ----
 
-const PAGE = { board: 'Board', artifacts: 'Artifacts', settings: 'Settings', new: 'New task', home: 'New task' };
+const PAGE = { board: 'Board', spaces: 'Spaces', settings: 'Settings', new: 'New task', home: 'New task' };
 function useTitle() {
   const title = useStore(s => {
     const n = needsRohan(s.state).length;
     const [a] = s.route.args;
     const chat = s.route.name === 'chat' && chatById(s.state, a);
     const art = s.route.name === 'artifact' && artifactById(s.state, a);
-    const name = chat ? chatTitle(chat, taskById(s.state, chat.task_id)) : art ? art.title : s.route.name === 'project' ? a : PAGE[s.route.name];
+    const space = s.route.name === 'space' && s.state && s.state.spaces.find(x => x.id === a);
+    const name = space ? space.name : chat ? chatTitle(chat, taskById(s.state, chat.task_id)) : art ? art.title : s.route.name === 'project' ? a : PAGE[s.route.name];
     return `${n ? `(${n}) ` : ''}${name ? `${name} · ` : ''}Orchestra`;
   });
   useEffect(() => { document.title = title; }, [title]);
@@ -241,6 +242,14 @@ function App() {
   const [shown, setShown] = useState(() => local.get('sidebar', true));
   // Beside a panel on a small laptop the sidebar gives way to the chat.
   const tight = useMedia('(min-width: 900px) and (max-width: 1179px)') && (route.name === 'artifact' || route.name === 'doc');
+  // The last space stays in the page while another page is open, so that the app
+  // keeps its place. Its key keeps it where it is when the Stage comes and
+  // goes: a frame that is moved loads again.
+  const inSpace = route.name === 'space';
+  const lastSpace = useRef(null);
+  if (inSpace) lastSpace.current = route.args[0];
+  const forgotten = useStore(s => !!s.state && !s.state.spaces.some(x => x.id === lastSpace.current));
+  if (forgotten && !inSpace) lastSpace.current = null;
   const [insist, setInsist] = useState(false);
   useEffect(() => { if (!tight) setInsist(false); }, [tight]);
   const visible = tight ? insist : shown;
@@ -289,7 +298,9 @@ function App() {
   return html`<div class=${cx('app', phone && 'phone', !phone && !visible && 'no-side', drawer && 'drawer-open')} ref=${root}>
     ${phone ? html`<div class="drawer-scrim" onClick=${() => setDrawer(false)} /><div class="drawer" inert=${!drawer} onClick=${onDrawerClick}>${side}</div>`
       : html`<div class="side-box" inert=${!visible}>${side}</div>`}
-    <${Stage} before=${before} />
+    ${!inSpace && html`<${Stage} key="stage" before=${before} />`}
+    ${lastSpace.current && html`<main key="space" class="stage space-stage" hidden=${!inSpace}>
+      <${View} view=${{ file: 'spaces.js', name: 'SpaceView', id: lastSpace.current, shown: inSpace, before: inSpace && before }} /></main>`}
     ${search && html`<${Search} onClose=${() => setSearch(false)} />`}
   </div>`;
 }

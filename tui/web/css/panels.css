@@ -1,4 +1,5 @@
-/* panels.css — Board, documents, settings, projects, new task, artifacts.
+/* panels.css — Board, documents, settings, projects, new task, artifacts,
+   spaces.
    Tokens and controls come from base.css. */
 
 /* ---- pages ---- */
@@ -161,10 +162,6 @@
 .art-notice p { margin: 0 0 8px; color: var(--muted); overflow-wrap: anywhere; }
 .art-notice strong { font-weight: 600; }
 .art-notice-icon { color: var(--dim); }
-.art-group { margin-bottom: 36px; }
-.art-group h2 { display: flex; gap: 8px; margin: 0 0 12px; font-size: 14.5px; font-weight: 600; min-width: 0; }
-.art-group h2 a { color: inherit; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.art-group-project { flex: none; font-weight: 400; color: var(--dim); }
 .art-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
 .art-card { position: relative; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); overflow: hidden; }
 .art-card-link { display: block; color: inherit; text-decoration: none; }
@@ -178,10 +175,31 @@
 .art-card-text > span { font-size: 12.5px; color: var(--dim); }
 .art-card > .menu-anchor { position: absolute; right: 6px; top: 6px; }
 
+/* ---- spaces ---- */
+.space-recent { margin: 8px 0 14px; font-size: 15px; font-weight: 600; }
+.space-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 18px; }
+.space-card { position: relative; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); overflow: hidden; }
+.space-card-link { display: block; color: inherit; text-decoration: none; }
+.space-card-link:focus-visible { outline-offset: -2px; border-radius: 16px; }
+.space-preview { position: relative; display: block; aspect-ratio: 16 / 10; overflow: hidden; border-bottom: 1px solid var(--border); background: var(--side); }
+.space-preview iframe { position: absolute; left: 0; top: 0; width: 1280px; height: 800px; border: 0; background: #fff; transform: scale(var(--preview, .2)); transform-origin: 0 0; pointer-events: none; }
+.space-card-row { display: flex; align-items: center; gap: 12px; min-height: 68px; padding: 12px 52px 12px 16px; }
+.space-card .space-icon { width: 34px; height: 34px; font-size: 28px; }
+.space-card .space-icon .icon { width: 26px; height: 26px; }
+.space-card-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; font-size: 14.5px; }
+.space-card-text > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.space-card-text strong { font-weight: 600; }
+.space-card-text > span { font-size: 13px; color: var(--dim); }
+.space-card > .menu-anchor { position: absolute; right: 10px; bottom: 17px; }
+.space-title { flex-direction: row; align-items: center; gap: 8px; }
+.art-head.phone .space-title { justify-content: center; }
+.art-title .space-icon { font-size: 15px; }
+.space-label { display: inline-flex; align-items: center; gap: 9px; }
+
 @media (hover: hover) {
   .pn-row.link:hover, .pn-choice:hover, .pn-pick:hover, .pn-chip:hover, .bd-rail:hover { background: var(--hover); }
-  .bd-card:hover, .art-card:hover { border-color: var(--border-strong); }
-  .bd-workers a:hover, .bd-meta a:hover, .doc-tabs a:hover, .art-group h2 a:hover { color: var(--text); }
+  .bd-card:hover, .art-card:hover, .space-card:hover { border-color: var(--border-strong); }
+  .bd-workers a:hover, .bd-meta a:hover, .doc-tabs a:hover { color: var(--text); }
 }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
@@ -209,6 +227,7 @@
   .new-in { padding: calc(8vh + var(--safe-t)) 16px 32px; }
   .new-in h1 { font-size: 24px; }
   .art-grid { grid-template-columns: 1fr 1fr; gap: 10px; }
+  .space-grid { grid-template-columns: 1fr; }
   .art-thumb { height: 84px; }
   .art-card-text strong { white-space: normal; }
 }
@@ -225,7 +244,6 @@
   .head-title h1:has(.title-btn) { overflow: visible; }
   .title-btn { padding-top: 11px; padding-bottom: 11px; margin: -11px 0; }
   .head-sub { pointer-events: none; } .head-sub a { pointer-events: auto; }
-  .art-group h2 a { padding: 12px 0; margin: -12px 0; }
   .cbox textarea { min-height: 44px; }
   .title-input, .search-field input { font-size: 16px; }
   .doc-tabs a { padding: 12px 0; }

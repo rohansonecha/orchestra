@@ -129,7 +129,7 @@ function Card({ state, task, showProject, move, drag }) {
       ${task.mode === 'autopilot' && html`<span>Autopilot</span>`}
       ${apart > 0 && html`<span>${apart} sub-task${apart > 1 ? 's' : ''}</span>`}
       ${boxes.map(c => html`<span key=${c.id} class=${`bd-box ${c.remote.state}`} title=${c.remote.box}><${Icon} name="cloud" />${boxLabel(c.remote)}</span>`)}
-      ${artifacts.length > 0 && html`<a class="bd-arts" href=${artifacts.length === 1 ? `#/artifact/${enc(artifacts[0].id)}` : '#/artifacts'}
+      ${artifacts.length > 0 && html`<a class="bd-arts" href=${artifacts.length === 1 ? `#/artifact/${enc(artifacts[0].id)}` : chat ? chatHref(chat.id) : `#/project/${enc(task.project)}`}
         title=${artifacts.map(a => a.title).join(', ')}><${Icon} name="artifact" />${artifacts.length}</a>`}
       <time>${timeAgo((chat && chat.last_activity) || task.updated_at)}</time>
     </div>

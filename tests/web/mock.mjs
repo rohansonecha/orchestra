@@ -24,7 +24,7 @@ const TYPES = {
 };
 // As in web/mod.rs, but artifacts come from this server.
 const CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; "
-  + `connect-src 'self'; frame-src https://*.sail.box http://127.0.0.1:${PORT} http://localhost:${PORT}; `
+  + `connect-src 'self'; frame-src https://*.sail.box ${[0, 1, 2].map(n => `http://127.0.0.1:${PORT + n} http://localhost:${PORT + n}`).join(' ')}; `
   + "frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 // ---- the data ----
@@ -57,6 +57,11 @@ const projects = [
   { name: 'orchestra', repo: '/root/orchestra', mode: 'loop', lead: 'lead-orchestra' },
   { name: 'finance', repo: '/root/code/finance-tracker', mode: 'autopilot', lead: 'lead-finance' },
   { name: 'website', repo: '/root/code/website', mode: 'loop', lead: null },
+];
+
+let spaces = [
+  { id: 'finance', name: 'Finance', icon: '💰', address: '127.0.0.1:8765', port: PORT + 1 },
+  { id: 'chess-coach', name: 'Chess coach', icon: '♟️', address: '127.0.0.1:8430', port: PORT + 2 },
 ];
 
 let chats = [];
@@ -282,7 +287,7 @@ const docBody = (t, key) => `# ${DOCS.find(d => d[0] === key)[1]}: ${t.title}
 const taskOf = id => tasks.find(t => t.id === id);
 const chatOf = id => chats.find(c => c.id === id);
 const state = () => ({ user: 'rohan', host: 'mock', default_model: defaultModel, pi_model: 'sail/open-model-1',
-  repos: projects.map(p => p.repo).filter(Boolean), phases, projects, tasks, chats, artifacts });
+  repos: projects.map(p => p.repo).filter(Boolean), phases, projects, tasks, chats, artifacts, spaces });
 
 function chatBody(id, limit = 150) {
   const c = chatOf(id);
@@ -523,6 +528,14 @@ const API = {
     tasks.forEach(t => { if (t.project === name) t.project = 'default'; });
     return ok('Deleted');
   },
+  // A new one shows the page of the first port.
+  'POST spaces': (_, b) => {
+    const id = b.name.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    if (spaces.some(s => s.id === id)) throw new Bad(409, `${b.name} already shows that address.`);
+    spaces.push({ id, name: b.name, icon: b.icon || '', address: b.address, port: PORT + 1 });
+    return { ok: true, id, port: PORT + 1, note: null };
+  },
+  'DELETE spaces': id => { need(spaces.find(s => s.id === id), 'space'); spaces = spaces.filter(s => s.id !== id); return { ok: true, note: null }; },
   'POST artifacts/open': id => { need(artifacts.find(x => x.id === id), 'artifact'); return { url: `http://127.0.0.1:${PORT}/mock/page/${id}`, status: 'live' }; },
   'DELETE artifacts': id => { artifacts.splice(artifacts.findIndex(x => x.id === id), 1); return ok(); },
 };
@@ -634,3 +647,13 @@ http.createServer(async (req, res) => {
     json(res, e.status || 500, { error: e.message });
   }
 }).listen(PORT, '127.0.0.1', () => console.log(`mock orchestra on http://127.0.0.1:${PORT}`));
+
+// The apps of the two spaces.
+for (const n of [1, 2]) {
+  http.createServer((req, res) => {
+    const space = spaces.find(s => s.port === PORT + n) || { name: 'Removed' };
+    res.writeHead(200, { 'Content-Type': TYPES['.html'] });
+    res.end(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width"><title>${space.name}</title>
+<style>body{font:16px system-ui;margin:32px;color:#223;background:#fff}</style><h1>${space.name}</h1><p>A small app on its own port.</p><input placeholder="Type here">`);
+  }).listen(PORT + n, '127.0.0.1');
+}

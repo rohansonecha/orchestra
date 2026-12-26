@@ -55,6 +55,11 @@ pub fn config_file() -> PathBuf {
     state_dir().join("config.json")
 }
 
+/// The apps the web GUI shows as pages (see web/spaces.rs).
+pub fn spaces_file() -> PathBuf {
+    state_dir().join("spaces.json")
+}
+
 pub fn db_file() -> PathBuf {
     state_dir().join("orchestra.db")
 }

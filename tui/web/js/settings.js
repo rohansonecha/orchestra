@@ -1,18 +1,19 @@
-// settings.js — Models, projects, and how this browser shows the page.
+// settings.js — Models, projects, spaces, and how this browser shows the page.
 import { html, useState } from '../vendor/preact-htm.js';
 import { path, put } from './api.js';
 import { useStore } from './store.js';
 import { Button, Icon, Toggle, isTouch } from './ui.js';
 import { run } from './actions.js';
-import { ModelButton, PageHead, Row, Section, Skeleton } from './widgets.js';
+import { ModelButton, PageHead, Row, Section, Skeleton, SpaceIcon } from './widgets.js';
 import { notifyOn, notifyState, setNotify, setTheme, theme } from './prefs.js';
 import { openNewProject } from './project.js';
+import { openNewSpace, removeSpace } from './spaces.js';
 
 const THEMES = [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']];
 const MAC = /Mac|iP(hone|ad)/.test(navigator.platform);
 const MOD = MAC ? '⌘' : 'Ctrl';
 const SHORTCUTS = [
-  [[MOD, 'K'], 'Search chats, tasks and projects'],
+  [[MOD, 'K'], 'Search chats, tasks, projects and spaces'],
   [[MOD, 'B'], 'Show or hide the sidebar'],
   [['Enter'], 'Send'],
   [['Shift', 'Enter'], 'New line'],
@@ -71,6 +72,14 @@ export function SettingsView() {
               <span class="pn-row-note">${p.repo || 'No repository set'}</span></div>
             <div class="pn-row-control pn-quiet">${open ? `${open} open` : ''}<${Icon} name="chevron-right" /></div></a>`;
         })}
+      <//>
+
+      <${Section} title="Spaces" note="Apps on this machine that open as pages in orchestra."
+        action=${html`<${Button} size="small" onClick=${openNewSpace}>Create a space<//>`}>
+        ${state.spaces.length ? state.spaces.map(s => html`<${Row} key=${s.id} note=${s.address}
+          label=${html`<span class="space-label"><${SpaceIcon} space=${s} />${s.name}</span>`}>
+          <${Button} size="small" kind="danger" aria-label=${`Remove ${s.name}`} onClick=${() => removeSpace(s)}>Remove<//><//>`)
+          : html`<p class="pn-none">None yet</p>`}
       <//>
 
       <${Section} title="This browser">
