@@ -4,7 +4,8 @@
 //   node tests/lib/fake-push.mjs <dir>
 // The second writes to <dir>: `port`, `subscription.json` (what a browser gives
 // the page) and one line of JSON to `pushes` per request. <dir>/status, when it
-// exists, is the status it answers with.
+// exists, is the status it answers with. A request below /silent/ gets no
+// answer; its topic is a line in <dir>/silent.
 import assert from 'node:assert/strict';
 import { createDecipheriv, createECDH, createPublicKey, hkdfSync, randomBytes, verify } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -48,12 +49,13 @@ function sender(header, origin) {
 
 /** {origin, subscription, pushes: [{data, claims, key, headers} | {error}], status, stop}.
  *  `seen` is called with each push. */
-export async function startPush({ port = 0, status = () => 201, seen = () => {} } = {}) {
+export async function startPush({ port = 0, status = () => 201, seen = () => {}, silent = () => {} } = {}) {
   const browser = createECDH('prime256v1'), auth = randomBytes(16);
   browser.generateKeys();
   const path = `/push/${b64(randomBytes(24))}`;
   const push = { pushes: [], status };
   const server = http.createServer(async (req, res) => {
+    if (req.url.startsWith('/silent/')) { silent(req.headers.topic); return; }
     const parts = [];
     for await (const p of req) parts.push(p);
     let got;
@@ -80,6 +82,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const read = (name, otherwise) => (existsSync(file(name)) ? Number(readFileSync(file(name), 'utf8')) : otherwise);
   const push = await startPush({
     status: () => read('status', 201), seen: got => appendFileSync(file('pushes'), `${JSON.stringify(got)}\n`),
+    silent: topic => appendFileSync(file('silent'), `${topic}\n`),
   });
   writeFileSync(file('subscription.json'), JSON.stringify(push.subscription));
   writeFileSync(file('port.new'), String(push.port));

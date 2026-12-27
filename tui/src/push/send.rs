@@ -208,56 +208,88 @@ fn outcome(host: &str, status: u16, answer: &str) -> Outcome {
     }
 }
 
-/// Send `payload` to `device`, again after a while when its push service is
-/// busy, and record the result.
-pub fn deliver(db: &Db, device: &Device, payload: &[u8], topic: &str) -> Result<(), String> {
-    tries(db, device, topic, WAITS, &|| post(device, payload, topic))
+/// What a push service gets for a device.
+pub struct Message {
+    pub payload: Vec<u8>,
+    pub topic: String,
+}
+
+/// Send `first` to `device`, again after a while when its push service is
+/// busy, and record the result. `tried` is called after the first try, when
+/// others need not wait any longer. `again` gives what a later try sends: none
+/// when it is over by then; the same as before when that cannot be read.
+pub fn deliver(
+    db: &Db,
+    device: &Device,
+    first: Message,
+    tried: impl FnOnce(),
+    again: &dyn Fn() -> Result<Option<Message>, String>,
+) -> Result<(), String> {
+    let post = |m: &Message| post(device, &m.payload, &m.topic);
+    tries(db, device, first, WAITS, &post, tried, again)
 }
 
 /// `deliver` with one try, for someone who waits for the result.
-pub fn deliver_now(db: &Db, device: &Device, payload: &[u8], topic: &str) -> Result<(), String> {
-    tries(db, device, topic, &[], &|| post(device, payload, topic))
+pub fn deliver_now(db: &Db, device: &Device, message: Message) -> Result<(), String> {
+    let post = |m: &Message| post(device, &m.payload, &m.topic);
+    tries(db, device, message, &[], &post, || (), &|| Ok(None))
 }
 
 fn tries(
     db: &Db,
     device: &Device,
-    topic: &str,
+    mut message: Message,
     waits: &[u64],
-    post: &dyn Fn() -> Outcome,
+    post: &dyn Fn(&Message) -> Outcome,
+    tried: impl FnOnce(),
+    again: &dyn Fn() -> Result<Option<Message>, String>,
 ) -> Result<(), String> {
-    let log = |why: &str| {
+    let log = |topic: &str, why: &str| {
         crate::watch::log(&format!("notification {topic} to {}: {why}", device.id));
     };
+    let mut tried = Some(tried);
     let mut waits = waits.iter();
     let result = loop {
-        match post() {
+        let outcome = post(&message);
+        if let Some(tried) = tried.take() {
+            tried();
+        }
+        let topic = &message.topic;
+        match outcome {
             Outcome::Sent => break Ok(()),
             Outcome::Gone => {
                 let why = "The subscription of this device has expired.";
-                log("expired");
+                log(topic, "expired");
                 if let Err(e) = db.expire_push_device(&device.id, &device.endpoint, unix_now()) {
-                    log(&format!("not recorded: {e}"));
+                    log(topic, &format!("not recorded: {e}"));
                 }
                 return Err(why.into());
             }
             Outcome::Refused(why) => {
-                log(&why);
+                log(topic, &why);
                 break Err(why);
             }
             Outcome::Later(why, after) => {
-                log(&why);
+                log(topic, &why);
                 let Some(wait) = waits.next() else {
                     break Err(why);
                 };
                 std::thread::sleep(Duration::from_secs(after.unwrap_or(*wait)));
+                match again() {
+                    Ok(Some(next)) => message = next,
+                    Ok(None) => {
+                        log(topic, "no longer needed");
+                        return Err(why);
+                    }
+                    Err(e) => log(topic, &format!("not looked at again: {e}")),
+                }
             }
         }
     };
     let sent_at = result.is_ok().then(unix_now);
     let error = result.as_ref().err().map_or("", String::as_str);
     if let Err(e) = db.set_push_result(&device.id, sent_at, error) {
-        log(&format!("not recorded: {e}"));
+        log(&message.topic, &format!("not recorded: {e}"));
     }
     result
 }
@@ -363,9 +395,17 @@ mod tests {
         };
         db.add_push_device(&device).unwrap();
         let stored = || db.push_devices().unwrap().remove(0);
+        let message = |topic: &str| Message {
+            payload: Vec::new(),
+            topic: topic.into(),
+        };
+        let needed = Cell::new(true);
         let run = |waits: &[u64], answers: &[u8]| {
             let nr = Cell::new(0);
-            let result = tries(&db, &device, "t", waits, &|| {
+            let first_over = Cell::new(false);
+            let post = |m: &Message| {
+                assert_eq!(first_over.get(), nr.get() > 0);
+                assert_eq!(m.topic, if nr.get() == 0 { "first" } else { "again" });
                 nr.set(nr.get() + 1);
                 match answers[nr.get() - 1] {
                     0 => Outcome::Later("busy".into(), Some(0)),
@@ -373,7 +413,10 @@ mod tests {
                     2 => Outcome::Refused("no".into()),
                     _ => Outcome::Gone,
                 }
-            });
+            };
+            let tried = || first_over.set(true);
+            let again = || Ok(needed.get().then(|| message("again")));
+            let result = tries(&db, &device, message("first"), waits, &post, tried, &again);
             (result, nr.get())
         };
         assert_eq!(run(&[0, 0], &[0, 0, 0]), (Err("busy".into()), 3));
@@ -382,6 +425,9 @@ mod tests {
         assert!(stored().sent_at > 0 && stored().error.is_empty());
         assert_eq!(run(&[0, 0], &[2]), (Err("no".into()), 1));
         assert_eq!(run(&[], &[0]), (Err("busy".into()), 1));
+        // Answered while it waited for the next try.
+        needed.set(false);
+        assert_eq!(run(&[0, 0], &[0]).1, 1);
         assert_eq!(run(&[0, 0], &[3]).1, 1);
         assert_eq!(stored().endpoint, "");
     }

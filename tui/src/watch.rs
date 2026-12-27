@@ -204,7 +204,7 @@ pub fn run() -> anyhow::Result<()> {
 /// hang: an exit or exec would end its thread halfway.
 fn halfway(now: u64) -> bool {
     let cleaning = crate::cleanup::busy() && !crate::cleanup::stuck(now);
-    cleaning || crate::push::busy() || crate::remote::upkeep::busy(now)
+    cleaning || crate::push::busy(now) || crate::remote::upkeep::busy(now)
 }
 
 /// How long Claude Code gets to redraw after a declined recommendation.

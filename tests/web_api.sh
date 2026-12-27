@@ -246,7 +246,7 @@ mkdir -p "${PLAN%/*}"
 waits() { printf '> status: %s; round: %s\n# secret-plan\n' "$1" "$2" > "$PLAN"; }
 watch_with 1
 waits "ready; waiting_for: rohan" 1
-soon "a plan that waits notifies" 20 pushed 2
+soon "a plan that waits notifies" 40 pushed 2
 is "what it says" "$(push 2 "[v['data'][k] for k in ('title', 'href', 'count')]")" "[\"Fix the clock\", \"#/chat/$CHAT\", 1]"
 is "nothing of the texts" "$(grep -c secret- "$HOME/push/pushes" || true)" 0
 stop "$SERVE"; serve; watch_with 1
@@ -257,18 +257,37 @@ is "not again after a restart" "$(pushes)" 2
 waits "done; waiting_for: none" 1
 watch_with 8
 noted() { [ "$(sql "select count(*) from push_items where $1")" = "$2" ]; }
-soon "the answer is seen" 20 noted 'sent_at > 0 and gone_at = 0' 0
+soon "the answer is seen" 40 noted 'sent_at > 0 and gone_at = 0' 0
 waits "ready; waiting_for: rohan" 2
-soon "the next plan is seen" 20 noted 'sent_at = 0' 1
+soon "the next plan is seen" 40 noted 'sent_at = 0' 1
 waits "done; waiting_for: none" 2
 sleep 9
 is "answered in time: nothing sent" "$(pushes)" 2
 
+# A question, and a push service that does not answer: what comes next still
+# gets to the other device soon. All tries of the first would take 95 s.
+watch_with 1
+soon "the question's watcher runs" 40 noted 'sent_at > 0 and gone_at = 0' 0
+SLOW="$(sed 's#/push/[^"]*#/silent/x#' <<<"$SUB")"
+SLOW_ID="$(json "$(api POST push/devices "$(device "$SLOW")")" "v['id']")"
+has "an orchestrator asks" "$(as_orch project ask "secret-question")" "Rohan is asked"
+soon "its question notifies" 40 pushed 3
+is "what it says of the question" "$(push 3 "v['data']['body']")" "Has a question for you"
+ASKED="$(push 3 "v['headers']['topic']")"
+as_orch project ask --clear > /dev/null
+waits "ready; waiting_for: rohan" 3
+soon "the next thing does not wait for the slow one" 60 pushed 4
+is "it is the plan" "$(push 4 "v['data']['body']")" "Approve the plan"
+sleep 6
+is "what is over is not tried again" "$(grep -cxF -- "$ASKED" "$HOME/push/silent")" 1
+is "the slow one goes" "$(code "$(api DELETE "push/devices/$SLOW_ID")")" 200
+waits "done; waiting_for: none" 3
+
 # The browser gave the permission up.
 echo 410 > "$HOME/push/status"
 watch_with 1
-waits "ready; waiting_for: rohan" 3
-soon "the push service is asked" 20 pushed 3
+waits "ready; waiting_for: rohan" 4
+soon "the push service is asked" 40 pushed 5
 gone() { [ "$(json "$(api GET push)" "v['devices']")" = "[]" ]; }
 soon "an expired device leaves the list" 10 gone
 is "it is told to renew" "$(json "$(api GET "push?id=$DEVICE")" "v['renew']")" true

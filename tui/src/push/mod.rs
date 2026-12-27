@@ -5,9 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{json, Value};
 
+use crate::cleanup;
 use crate::db::Db;
 use crate::idle;
 use crate::web::state::{self, Need};
@@ -191,32 +193,60 @@ pub fn baseline(db: &Db) -> rusqlite::Result<()> {
     db.update_push_items(&put, &[])
 }
 
-static BUSY: AtomicBool = AtomicBool::new(false);
+/// When each pass and each delivery that still runs began.
+static RUNNING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Clears `BUSY`, also when the pass panics.
-struct Pass;
+fn running() -> MutexGuard<'static, Vec<u64>> {
+    RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-impl Drop for Pass {
-    fn drop(&mut self) {
-        BUSY.store(false, Ordering::SeqCst);
+/// In `RUNNING` as long as it lives, also when its thread panics.
+struct Running(u64);
+
+impl Running {
+    fn since(now: u64) -> Self {
+        running().push(now);
+        Running(now)
     }
 }
 
-/// A pass is running: a restart would lose what it is sending.
-pub fn busy() -> bool {
-    BUSY.load(Ordering::SeqCst)
+impl Drop for Running {
+    fn drop(&mut self) {
+        let mut all = running();
+        if let Some(i) = all.iter().position(|at| *at == self.0) {
+            all.swap_remove(i);
+        }
+    }
+}
+
+/// Something is being sent, and does not hang: a restart would lose it.
+pub fn busy(now: u64) -> bool {
+    running().iter().any(|at| !cleanup::overdue(*at, now))
+}
+
+static PASSING: AtomicBool = AtomicBool::new(false);
+
+/// Clears `PASSING`, also when the pass panics.
+struct Pass(#[allow(dead_code)] Running);
+
+impl Drop for Pass {
+    fn drop(&mut self) {
+        PASSING.store(false, Ordering::SeqCst);
+    }
 }
 
 /// Called by `orchestra watch` at each of its ticks.
 pub fn tick(now: u64) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    if now.saturating_sub(LAST.load(Ordering::SeqCst)) < EVERY || BUSY.swap(true, Ordering::SeqCst)
+    if now.saturating_sub(LAST.load(Ordering::SeqCst)) < EVERY
+        || PASSING.swap(true, Ordering::SeqCst)
     {
         return;
     }
+    let pass_ = Pass(Running::since(now));
     LAST.store(now, Ordering::SeqCst);
     std::thread::spawn(move || {
-        let _pass = Pass;
+        let _pass = pass_;
         if let Err(e) = pass(now) {
             crate::watch::log(&format!("notifications: {e}; this pass is skipped"));
         }
@@ -252,20 +282,71 @@ fn pass(now: u64) -> Result<(), String> {
         return Ok(());
     }
     LAST_SENT.store(now, Ordering::SeqCst);
-    let payload = payload(&d.send, &needs);
-    let topic = payload["tag"].as_str().unwrap_or_default();
-    let bytes = payload.to_string();
-    std::thread::scope(|scope| {
-        for device in &devices {
-            let bytes = bytes.as_bytes();
-            scope.spawn(move || match Db::open_default() {
-                // It logs and records its failures.
-                Ok(db) => drop(send::deliver(&db, device, bytes, topic)),
-                Err(e) => crate::watch::log(&format!("notification to {}: {e}", device.id)),
-            });
+    let sent: Vec<String> = d.send.iter().map(|n| n.key.clone()).collect();
+    let jobs = devices.into_iter().map(|device| {
+        let first = message(&d.send, &needs);
+        let sent = sent.clone();
+        move |tried: Tried| {
+            let db = match Db::open_default() {
+                Ok(db) => db,
+                Err(e) => {
+                    return crate::watch::log(&format!("notification to {}: {e}", device.id));
+                }
+            };
+            let again = || still(&db, &device, &sent);
+            // It logs and records its failures.
+            let _ = send::deliver(&db, &device, first, || drop(tried), &again);
         }
     });
+    first_tries(now, jobs);
     Ok(())
+}
+
+/// Dropped by a delivery after its first try.
+type Tried = mpsc::Sender<()>;
+
+/// Run each of `jobs` on a thread, and return once each is over its first try:
+/// a push service that is slow must not hold up what comes next for the others.
+fn first_tries<J: FnOnce(Tried) + Send + 'static>(now: u64, jobs: impl Iterator<Item = J>) {
+    let (tried, all_tried) = mpsc::channel();
+    for job in jobs {
+        let (tried, running) = (tried.clone(), Running::since(now));
+        std::thread::spawn(move || {
+            let _running = running;
+            job(tried);
+        });
+    }
+    drop(tried);
+    // Nothing is sent: it fails when the last one is dropped.
+    let _ = all_tried.recv();
+}
+
+fn message(send: &[Need], needs: &[Need]) -> send::Message {
+    let payload = payload(send, needs);
+    send::Message {
+        topic: payload["tag"].as_str().unwrap_or_default().into(),
+        payload: payload.to_string().into_bytes(),
+    }
+}
+
+/// What another try sends of `keys`: only what still waits, with what else
+/// waits by now. None when there is nothing left or the device is gone.
+fn still(db: &Db, device: &Device, keys: &[String]) -> Result<Option<send::Message>, String> {
+    let failed = |e: rusqlite::Error| e.to_string();
+    let here = |d: &Device| d.id == device.id && d.endpoint == device.endpoint;
+    if !db.push_devices().map_err(failed)?.iter().any(here) {
+        return Ok(None);
+    }
+    Ok(left(keys, &waiting(db).map_err(failed)?))
+}
+
+fn left(keys: &[String], needs: &[Need]) -> Option<send::Message> {
+    let send: Vec<Need> = needs
+        .iter()
+        .filter(|n| keys.contains(&n.key))
+        .cloned()
+        .collect();
+    (!send.is_empty()).then(|| message(&send, needs))
 }
 
 #[cfg(test)]
@@ -407,6 +488,40 @@ mod tests {
         w.pass(1030, &["doc:t:plan:plan:1"]);
         w.pass(1100, &["doc:t:plan:plan:2"]);
         assert_eq!(w.pass(1130, &["doc:t:plan:plan:2"]), ["doc:t:plan:plan:2"]);
+    }
+
+    #[test]
+    fn a_slow_device_holds_up_nobody() {
+        let (go, wait) = mpsc::channel::<()>();
+        let (told, heard) = mpsc::channel();
+        type Job = Box<dyn FnOnce(Tried) + Send>;
+        let slow: Job = Box::new(move |tried| {
+            drop(tried);
+            let _ = wait.recv(); // between its tries
+        });
+        let good: Job = Box::new(move |_| told.send(()).unwrap());
+        let broken: Job = Box::new(|_| std::panic::resume_unwind(Box::new(())));
+        let now = 5_000_000;
+        first_tries(now, [slow, good, broken].into_iter());
+        heard.recv().unwrap();
+        assert!(busy(now), "the slow one is not lost by a restart");
+        assert!(!busy(now + 3600), "one that hangs does not hold it up");
+        drop(go);
+        while busy(now) {
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn another_try_sends_what_still_waits() {
+        let keys = ["a".to_string(), "b".to_string()];
+        let topic = |needs: &[Need]| left(&keys, needs).map(|m| m.topic);
+        assert_eq!(topic(&[need("a"), need("b")]).unwrap(), "need-group");
+        assert_eq!(topic(&[need("b"), need("c")]).unwrap(), "need-b");
+        let m = left(&keys, &[need("b"), need("c")]).unwrap();
+        // Else sw.js would take the notification of `c` away.
+        assert!(String::from_utf8(m.payload).unwrap().contains("need-c"));
+        assert!(topic(&[need("c")]).is_none());
     }
 
     #[test]

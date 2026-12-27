@@ -286,7 +286,9 @@ chat is on screen; what comes within 60 s of a notification waits, and then come
 together. The tables `push_items` and `push_devices` keep that over restarts.
 A prompt with a countdown ("will automatically block this request in 0:59") is
 sent after 5 s and does not wait for others, so that there is time to answer it.
-What waits when the first device is added does not notify.
+What waits when the first device is added does not notify. When a push service
+does not answer or is busy, there are two more tries within about 3 minutes, for
+that device alone, and only as long as the thing still waits.
 
 - **Addresses:** a subscription's endpoint is an address the server sends to, so
   only those of Google (`fcm.googleapis.com`), Mozilla

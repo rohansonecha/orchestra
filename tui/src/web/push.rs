@@ -141,8 +141,11 @@ fn test(db: &Db, id: &str) -> Answer {
         "tag": "test",
         "href": "#/settings",
     });
-    send::deliver_now(db, device, payload.to_string().as_bytes(), "test")
-        .map_err(|why| Resp::err(502, &why))?;
+    let message = send::Message {
+        payload: payload.to_string().into_bytes(),
+        topic: "test".into(),
+    };
+    send::deliver_now(db, device, message).map_err(|why| Resp::err(502, &why))?;
     Ok(json!({ "ok": true }))
 }
 
