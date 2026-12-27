@@ -17,7 +17,7 @@ const SLOW: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 struct Record {
-    /// "reply", "board", "notice", "held", or "direct" for one that has no
+    /// "reply", "board", "notice", "held", "moved", or "direct" for one that has no
     /// outbox row of its own.
     what: String,
     id: String,
@@ -45,13 +45,15 @@ thread_local! {
     static OPEN: RefCell<Option<Record>> = const { RefCell::new(None) };
 }
 
-/// Ends the record when the delivery did not: it panicked.
+/// Ends the record when the delivery did not: it panicked. Then the record
+/// that was open before goes on.
 #[must_use]
-pub struct Guard(());
+pub struct Guard(Option<Record>);
 
 impl Drop for Guard {
     fn drop(&mut self) {
         end("failed: panic");
+        OPEN.set(self.0.take());
     }
 }
 
@@ -69,8 +71,7 @@ pub fn start(what: &str, id: &str, session: &str, since: Instant) -> Guard {
         tmux_calls: 0,
         slowest: None,
     };
-    OPEN.set(Some(record));
-    Guard(())
+    Guard(OPEN.replace(Some(record)))
 }
 
 /// `start` for a delivery that began now, unless this thread has a record

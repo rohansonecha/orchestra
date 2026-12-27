@@ -927,24 +927,21 @@ const UNSENT_SECS: u64 = 7 * 24 * 3600;
 /// it is sent and closes it with a `remove` (taken in, or taken back for
 /// editing), `popAll`, or a `dequeue` and then the prompt's own row. Its queue
 /// is only in memory: a message still here when it ends is lost, until
-/// `orchestra claude-open` sends it again (`claude_unsent`).
+/// `orchestra claude-open` sends it again, or a switch hands it to the next
+/// agent (`claude_unsent`).
 pub fn claude_pending(path: &Path) -> Vec<String> {
-    claude_pending_from(path, 0)
-}
-
-/// `claude_pending` of the messages sent after the first `from` lines.
-pub fn claude_pending_from(path: &Path, from: usize) -> Vec<String> {
-    claude_queue(path, from).pending()
+    claude_queue(path, 0).pending()
 }
 
 /// `claude_pending` of a Claude Code that has ended, to send again: only what
-/// was sent in the 7 days before `now` (unix seconds).
-pub fn claude_unsent(path: &Path, now: u64) -> Vec<String> {
+/// was sent after the first `from` lines and in the 7 days before `now` (unix
+/// seconds).
+pub fn claude_unsent(path: &Path, from: usize, now: u64) -> Vec<String> {
     let recent = |q: &&Queued| {
         chrono::DateTime::parse_from_rfc3339(&q.at)
             .is_ok_and(|t| t.timestamp() >= now.saturating_sub(UNSENT_SECS) as i64)
     };
-    let queue = claude_queue(path, 0);
+    let queue = claude_queue(path, from);
     queue
         .typed()
         .filter(recent)
@@ -1115,7 +1112,7 @@ fn prompt_text(e: &Value) -> Option<String> {
         _ => return None,
     };
     let text = text.trim();
-    (!text.starts_with("[Request interrupted by user")).then(|| text.to_string())
+    (!text.starts_with(CLAUDE_INTERRUPT)).then(|| text.to_string())
 }
 
 /// The `operation` of the newest queue-operation entry in a Claude Code
@@ -1529,7 +1526,8 @@ pub fn turn_error(backend: Backend, path: &Path) -> Option<String> {
                 }
                 let ended = match v.pointer("/payload/type").and_then(Value::as_str)? {
                     "task_complete" | "turn_complete" => true,
-                    "task_started" | "turn_started" | "turn_aborted" => false,
+                    "task_started" | "turn_started" => false,
+                    _ if is_interrupt(backend, v) => false,
                     _ => return None,
                 };
                 (
@@ -1545,6 +1543,62 @@ pub fn turn_error(backend: Backend, path: &Path) -> Option<String> {
         .rev()
         .find_map(outcome)??;
     Some(error_line(&error))
+}
+
+/// How the row starts that Claude Code writes when a turn is stopped with Esc.
+const CLAUDE_INTERRUPT: &str = "[Request interrupted by user";
+
+/// Whether the row `e` says that the user stopped a turn.
+fn is_interrupt(backend: Backend, e: &Value) -> bool {
+    let is = |at: &str, want: &str| e.pointer(at).and_then(Value::as_str) == Some(want);
+    match backend {
+        Backend::Pi => {
+            is("/type", "message")
+                && is("/message/role", "assistant")
+                && is("/message/stopReason", "aborted")
+        }
+        Backend::Claude => {
+            is("/type", "user")
+                && e.get("isSidechain").and_then(Value::as_bool) != Some(true)
+                && result_text(&e["message"]["content"])
+                    .trim_start()
+                    .starts_with(CLAUDE_INTERRUPT)
+        }
+        Backend::Codex => is("/type", "event_msg") && is("/payload/type", "turn_aborted"),
+    }
+}
+
+/// The text of the row `e` when it is a message of the user, as `read` gives it.
+fn row_user_text(backend: Backend, e: &Value) -> Option<String> {
+    let is = |at: &str, want: &str| e.pointer(at).and_then(Value::as_str) == Some(want);
+    match backend {
+        Backend::Pi => (is("/type", "message") && is("/message/role", "user"))
+            .then(|| result_text(&e["message"]["content"])),
+        Backend::Claude if e.get("isSidechain").and_then(Value::as_bool) == Some(true) => None,
+        Backend::Claude if is("/type", "attachment") => queued_prompt(e),
+        Backend::Claude => is("/type", "user").then(|| claude_user_text(e)).flatten(),
+        Backend::Codex => (is("/type", "response_item")
+            && is("/payload/type", "message")
+            && is("/payload/role", "user"))
+        .then(|| codex_user_text(e))
+        .flatten(),
+    }
+}
+
+/// Whether the user stopped a turn after the newest message `text`. `read`
+/// leaves out the rows that say so.
+pub fn interrupted_after(backend: Backend, path: &Path, text: &str) -> bool {
+    let plain = |t: &str| crate::commands::squash(&crate::message::without_tags(t));
+    let text = plain(text);
+    let mut interrupted = false;
+    for e in read_lines(path).unwrap_or_default() {
+        if is_interrupt(backend, &e) {
+            interrupted = true;
+        } else if row_user_text(backend, &e).is_some_and(|t| plain(&t) == text) {
+            interrupted = false;
+        }
+    }
+    interrupted
 }
 
 /// An API error's text as one line of at most 200 chars. An error body in
@@ -2764,8 +2818,9 @@ mod tests {
             .unwrap()
             .timestamp() as u64;
         let day = 24 * 3600;
-        assert_eq!(claude_unsent(&cc, sent + 6 * day), ["dated"]);
-        assert!(claude_unsent(&cc, sent + 8 * day).is_empty());
+        assert_eq!(claude_unsent(&cc, 0, sent + 6 * day), ["dated"]);
+        assert!(claude_unsent(&cc, 1, sent + 6 * day).is_empty());
+        assert!(claude_unsent(&cc, 0, sent + 8 * day).is_empty());
         assert_eq!(claude_pending(&cc), ["dated", "undated"]);
     }
 

@@ -616,7 +616,7 @@ function outboxHtml(rows) {
     rows.filter(m => m.state === 'failed').map(m =>
       `<div class="msg-user failed">${userHtml(m.text)}</div>` +
       `<div class="not-delivered">Not delivered: ${esc(m.error)}</div>` +
-      `<div class="outbox-actions">${button(m, 'resend', 'Resend')}${button(m, 'discard', 'Discard')}</div>`
+      `<div class="outbox-actions">${m.kind === 'command' ? '' : button(m, 'resend', 'Resend')}${button(m, 'discard', 'Discard')}</div>`
     ).join('') +
     pinned('sending', 'Sending…');
 }

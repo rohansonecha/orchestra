@@ -183,7 +183,7 @@ fn claude_open_cli() -> anyhow::Result<()> {
 fn unsent_args(id: &str) -> Vec<String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let texts = switch::claude_transcript(&cwd.to_string_lossy(), id)
-        .map(|path| history::claude_unsent(&path, session::unix_now()))
+        .map(|path| history::claude_unsent(&path, 0, session::unix_now()))
         .unwrap_or_default();
     if texts.is_empty() {
         return Vec::new();

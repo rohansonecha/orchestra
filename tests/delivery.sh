@@ -8,11 +8,12 @@
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
 #                                     marks, suspend, broken, stall, stop,
-#                                     queued)
+#                                     queued, switched, switched_held,
+#                                     switched_twice)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued switched switched_held switched_twice"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -33,6 +34,8 @@ export LC_ALL=C.UTF-8
 unset CLAUDE_CODE_SESSION_ID
 # No classifier outside this machine.
 unset SUBQ_API_KEY
+# The fake Codex keeps its files in the test's HOME.
+unset CODEX_HOME
 
 ID=aaaaaaaa-1111-2222-3333-444444444444
 WORK="$HOME/proj"
@@ -45,15 +48,25 @@ cat > "$HOME/bin/claude" <<EOF
 #!/bin/bash
 exec -a claude python3 "$TESTS/lib/fake-claude.py" "\$@"
 EOF
-# A new project orchestrator runs pi, with its first message as last argument.
-cat > "$HOME/bin/pi" <<'EOF'
+# A new project orchestrator runs pi, with its first message as last argument;
+# a session that was switched to pi continues its conversation.
+cat > "$HOME/bin/pi" <<EOF
 #!/bin/bash
-case "$*" in *--list-models*) printf 'provider model context\nsail zai/GLM 1M\n'; exit ;; esac
+case "\$*" in
+*--list-models*) printf 'provider model context\nsail zai/GLM 1M\n'; exit ;;
+*--session-dir*--continue*) exec python3 "$TESTS/lib/fake-agent.py" pi "\$@" ;;
+esac
+EOF
+cat >> "$HOME/bin/pi" <<'EOF'
 echo "${!#}" >> "$HOME/fake-entered"
 printf '%s\n' hello pi box
 exec sleep 600
 EOF
-chmod +x "$HOME/bin/claude" "$HOME/bin/pi"
+cat > "$HOME/bin/codex" <<EOF
+#!/bin/bash
+exec python3 "$TESTS/lib/fake-agent.py" codex "\$@"
+EOF
+chmod +x "$HOME/bin/claude" "$HOME/bin/pi" "$HOME/bin/codex"
 export PATH="$HOME/bin:$PATH"
 printf 'PATH=%q\n' "$PATH" > "$HOME/.orchestra/env"
 
@@ -799,9 +812,10 @@ test_stop() {
     thaw
     check "i: switched after it" "$(until_true 30 field_is backend pi && echo yes || field backend)" yes
     check "i: queued in the old transcript once" "$(grep -F enqueue "$TRANSCRIPT" | grep -cF "queued before the other agent" || true)" 1
-    # Case g left its own file there.
-    check "i: in the new transcript once" \
-        "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -oF "queued before the other agent" | wc -l | tr -d ' ')" 1
+    # Typed into pi once it runs. Case g left its own file there.
+    until_true 40 agent_rows_are 1 pi user "queued before the other agent" || true
+    sleep 2
+    check "i: in the new transcript once" "$(agent_rows pi user "queued before the other agent")" 1
     until_true 30 chat_field_is switching None || true
 
     # The first message of a new chat makes its transcript during the wait.
@@ -889,6 +903,231 @@ test_queued() {
     wait "$mending"
     check "broken start: it failed first" "$(has "session=fake  try=1/3" "$(cat "$log")")" yes
     check "broken start: sent again once" "$(settled_rows "through a broken start")" 1
+}
+# agent_rows <pi|codex|claude> <user|assistant> <text>...: the rows of that role
+# in the files of that agent that hold every <text>; of Claude Code in the file
+# it has now.
+agent_rows() {
+    python3 - "$HOME" "$ID" "$(field external_id)" "$@" <<'EOF'
+import glob, json, sys
+home, sid, now, agent, role, *texts = sys.argv[1:]
+files = {
+    "pi": f"{home}/.orchestra/pi-sessions/{sid}/*.jsonl",
+    "codex": f"{home}/.codex/sessions/**/*.jsonl",
+    "claude": f"{home}/.claude/projects/*/{now}.jsonl",
+}[agent]
+found = 0
+for path in glob.glob(files, recursive=True):
+    for line in open(path):
+        row = json.loads(line)
+        message = row.get("message") or row.get("payload") or {}
+        if message.get("role") == role:
+            content = message["content"]
+            if not isinstance(content, str):
+                content = "\n".join(part.get("text", "") for part in content)
+            found += all(t in content for t in texts)
+print(found)
+EOF
+}
+agent_rows_are() { [ "$(agent_rows "${@:2}")" = "$1" ]; } # agent_rows_are <n> <agent> <role> <text>...
+entered() { cat "$HOME/fake-entered" 2>/dev/null || true; }
+entered_is() { [ "$(entered)" = "$1" ]; }
+screen_has() { grep -qF -- "$1" <<<"$(screen)"; }
+pi_is_idle() { [ ! -e "$HOME/fake-abort" ] && screen_has "?/1M" && ! screen_has "Working..."; }
+# A busy Claude Code with <text>... in its queue. Each case has its own texts:
+# the other agents keep the files of the cases before.
+ready_to_switch() { # ready_to_switch <text>...
+    until_true 30 chat_field_is switching None || true
+    outbox "delete from outbox" 2>/dev/null || true
+    queue_in_busy "$@"
+    rm "$HOME/fake-entered"
+}
+switch_to() { # switch_to <case> <model>
+    until_true 30 chat_field_is switching None || true
+    check "$1: switch to $2" "$(chat_post model "{\"model\":\"$2\"}")" yes
+}
+rows_left() { until_true 30 outbox_is "1=1" 0 || true; outbox "select kind, state, error from outbox"; }
+# prompt_for <text>: what the next agent is told when the answer to <text> is missing.
+prompt_for() { echo "[orchestra] A switch cut off the answer to my message that begins \"$1\". Answer it now, and anything I wrote after it that has no answer yet; do not repeat work that is already done."; }
+# <agent> got one prompt that names "one <case>", and answered it. Of the two
+# rows with that text the other is the message.
+one_prompt_answered() { # one_prompt_answered <case> <agent>
+    local prompt; prompt="$(prompt_for "one $1")"
+    until_true 40 agent_rows_are 1 "$2" assistant "You said: $prompt" || true
+    check "$1: $2 answers one prompt" "$(entered)" "$prompt"
+    check "$1: the message once, the prompt once, one answer" \
+        "$(agent_rows "$2" user "one $1") $(agent_rows "$2" user "$prompt") $(agent_rows "$2" assistant "You said: $prompt")" "2 1 1"
+    check "$1: no row left" "$(rows_left)" ""
+}
+# Switch to a pi that exits at once, until the message is held for it.
+held_for_pi() { # held_for_pi <case>
+    ready_to_switch "one $1" "two $1"
+    mv "$HOME/bin/pi" "$HOME/bin/pi.good"
+    printf '#!/bin/bash\necho "pi: broken" >&2\nexit 1\n' > "$HOME/bin/pi.bad"
+    chmod +x "$HOME/bin/pi.bad"
+    mv "$HOME/bin/pi.bad" "$HOME/bin/pi"
+    switch_to "$1" pi
+    # It waits a minute for pi's input box, then starts pi three times.
+    until_true 180 outbox_is "kind='moved' and state='held'" 1 || true
+    mv "$HOME/bin/pi.good" "$HOME/bin/pi"
+    check "$1: held, nothing typed" "$(outbox "select kind, state from outbox") $(entered)" "moved|held "
+}
+# <agent> is in the middle of answering "one <case>", which was queued.
+answering() { # answering <case> <agent>
+    ready_to_switch "one $1"
+    touch "$HOME/fake-hold"
+    switch_to "$1" "$2"
+    until_true 40 screen_has "Working..." || true
+    check "$1: $2 has the message" "$(rows_left) $(entered)" " one $1"
+    rm "$HOME/fake-entered"
+}
+
+test_switched() {
+    echo "--- a queued message goes to the next agent ---"
+    start_serve
+    local agent c both id
+
+    for agent in pi codex; do
+        c="to $agent"; both="one $c"$'\n\n'"two $c"
+        ready_to_switch "one $c" "two $c"
+        switch_to "$c" "$agent"
+        until_true 40 agent_rows_are 1 "$agent" assistant "You said: $both" || true
+        check "$c: answered" "$(agent_rows "$agent" assistant "You said: $both")" 1
+        check "$c: no row left" "$(rows_left)" ""
+        check "$c: typed once, in order" "$(entered)" "$both"
+        check "$c: one user row" "$(agent_rows "$agent" user "one $c") $(agent_rows "$agent" user "two $c")" "1 1"
+    done
+
+    ready_to_switch "one c" "/compact" "two c"
+    switch_to c pi
+    until_true 40 agent_rows_are 1 pi assistant "one c" "two c" || true
+    until_true 10 outbox_is "kind='moved'" 0 || true
+    check "c: typed without the command" "$(entered)" $'one c\n\ntwo c'
+    check "c: the command is not in pi's files" \
+        "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -c /compact || true)" 0
+    check "c: it is listed as not run" "$(outbox "select kind, state, text, error from outbox")" \
+        "command|failed|/compact|a command for Claude Code; it was not run"
+    id="$(outbox "select id from outbox")"
+    check "c: resend is refused" \
+        "$(api -o /dev/null -w '%{http_code}' -X POST -d '{}' "http://127.0.0.1:$PORT/api/outbox/$id/resend")" 409
+    check "c: discard" "$(post "outbox/$id/discard" '{}') $(outbox "select count(*) from outbox")" '{"ok":true} 0'
+
+    # The switch cuts off pi's answer: the next agent gives it.
+    for agent in codex claude; do
+        c=d; [ "$agent" = codex ] || c=e
+        answering "$c" pi
+        echo chat > "$HOME/fake-mode"
+        switch_to "$c" "$agent"
+        until_true 30 field_is backend "$agent" || true
+        until_true 30 chat_field_is switching None || true
+        rm "$HOME/fake-hold"
+        one_prompt_answered "$c" "$agent"
+    done
+    stop_fake
+    "$BIN" resume fake > /dev/null
+    check "e: a restart runs" "$(until_true 30 box_drawn && echo yes)" yes
+    sleep 3
+    check "e: a restart sends nothing again" "$(entered)" "$(prompt_for "one e")"
+
+    # pi fails on the message, and is idle.
+    ready_to_switch "one k"
+    touch "$HOME/fake-error"
+    switch_to k pi
+    until_true 40 entered_is "one k" || true
+    check "k: pi has the message" "$(rows_left) $(entered)" " one k"
+    rm "$HOME/fake-entered" "$HOME/fake-error"
+    switch_to k codex
+    one_prompt_answered k codex
+
+    # Claude Code answers a moved message, has another one in its queue, and
+    # gets a new model.
+    answering l pi
+    echo chat > "$HOME/fake-mode"
+    touch "$HOME/fake-busy"
+    switch_to l claude
+    until_true 40 entered_is "$(prompt_for "one l")" || true
+    check "l: Claude Code works on it" "$(rows_left) $(until_true 10 screen_has "esc to interrupt" && echo yes)" " yes"
+    rm "$HOME/fake-hold"
+    reply "queued l" switched-msg-l > /dev/null
+    until_true 30 entered_is "$(prompt_for "one l")"$'\nqueued l' || true
+    check "l: another one is queued" "$(rows_left) $(entered)" " $(prompt_for "one l")"$'\nqueued l'
+    rm "$HOME/fake-entered" "$HOME/fake-busy"
+    switch_to l claude:haiku
+    until_true 40 agent_rows_are 1 claude assistant "You said: $(prompt_for "one l")" || true
+    check "l: the queue, then a prompt that names the first message" "$(entered)" "queued l"$'\n'"$(prompt_for "one l")"
+    check "l: no row left" "$(rows_left)" ""
+
+    # Rohan stops pi's answer, and pi works on something else at the switch.
+    answering m pi
+    touch "$HOME/fake-abort"
+    until_true 10 pi_is_idle || true
+    check "m: pi is stopped" "$(pi_is_idle && echo yes)" yes
+    reply "do this instead m" switched-msg-m > /dev/null
+    until_true 30 entered_is "do this instead m" || true
+    check "m: pi works on the newer message" \
+        "$(rows_left) $(entered) $(until_true 10 screen_has "Working..." && echo yes)" " do this instead m yes"
+    rm "$HOME/fake-entered"
+    switch_to m codex
+    until_true 30 field_is backend codex || true
+    until_true 30 chat_field_is switching None || true
+    rm "$HOME/fake-hold"
+    check "m: codex runs" "$(until_true 30 screen_has "? for shortcuts" && echo yes)" yes
+    sleep 5
+    check "m: codex is asked nothing" "$(rows_left) $(entered)" " "
+    check "m: it has both messages" "$(agent_rows codex user "one m") $(agent_rows codex user "do this instead m")" "1 1"
+
+    ready_to_switch "one h" "two h"
+    switch_to h pi
+    until_true 10 field_is backend pi || true
+    check "h: a reply during the switch" "$(has '"ok":true' "$(reply "three h" switched-msg-h)")" yes
+    until_true 60 agent_rows_are 1 pi assistant "You said: three h" || true
+    check "h: no row left" "$(rows_left)" ""
+    check "h: the queue first, each once" "$(entered)" $'one h\n\ntwo h\nthree h'
+    check "h: one user row each" "$(agent_rows pi user "one h") $(agent_rows pi user "three h")" "1 1"
+
+    ready_to_switch "one i"
+    switch_to i pi
+    until_true 40 agent_rows_are 1 pi assistant "one i" || true
+    check "i: no row left" "$(rows_left)" ""
+    switch_to i codex
+    until_true 30 field_is backend codex || true
+    until_true 30 screen_has "›" || true
+    sleep 5
+    check "i: answered already: no prompt" "$(entered) $(outbox "select count(*) from outbox")" "one i 0"
+
+    ready_to_switch "one j"
+    touch "$HOME/fake-late"
+    switch_to j pi
+    until_true 30 field_is backend pi || true
+    check "j: stored, not typed" "$(outbox "select kind, state from outbox") $(entered)" "moved|sending "
+    stop_serve; start_serve
+    until_true 30 outbox_is "state='failed'" 1 || true
+    check "j: not delivered, and why" \
+        "$(outbox "select kind, state from outbox") $(has "check the chat" "$(outbox "select error from outbox")")" "moved|failed yes"
+    rm "$HOME/fake-late"
+    sleep 5
+    check "j: nothing typed" "$(entered)" ""
+}
+
+# Each a part of its own: it takes two minutes until pi is given up.
+test_switched_held() {
+    echo "--- a queued message for an agent that does not start ---"
+    start_serve
+    held_for_pi f
+    "$BIN" resume fake > /dev/null
+    check "f: delivered within 15 s" "$(until_true 15 entered_is $'one f\n\ntwo f' && echo yes || entered)" yes
+    check "f: no row left" "$(rows_left)" ""
+    check "f: one user row" "$(agent_rows pi user "one f" "two f")" 1
+}
+test_switched_twice() {
+    echo "--- the same, and then another agent ---"
+    start_serve
+    held_for_pi g
+    switch_to g codex
+    until_true 40 agent_rows_are 1 codex assistant "one g" "two g" || true
+    check "g: no row left" "$(rows_left)" ""
+    check "g: typed once" "$(entered)" $'one g\n\ntwo g'
+    check "g: one user row" "$(agent_rows codex user "one g" "two g")" 1
 }
 arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 

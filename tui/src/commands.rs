@@ -933,7 +933,7 @@ fn compacted(sess: &Session, m: &Mark) -> bool {
 
 /// Whether Claude Code may write no transcript row for `text`: a `!` shell
 /// line, or a slash command (`/name`, `/plugin:name`), but not a path.
-fn leaves_no_row(text: &str) -> bool {
+pub(crate) fn leaves_no_row(text: &str) -> bool {
     let first = text.split_whitespace().next().unwrap_or("");
     first.starts_with('!')
         || first.strip_prefix('/').is_some_and(|name| {
@@ -1065,7 +1065,24 @@ pub(crate) fn take_rename(sess: &mut Session, saved: Option<Session>) -> bool {
 /// since `sess` was read is followed to its new name. Orchestra does not
 /// stop the session in between, but Rohan may: that stop stays. When something
 /// else ended the agent before it took the message, it does both once more.
+///
+/// A message that a switch moved to this agent goes first.
 pub fn resume_and_send(
+    sess: &mut Session,
+    message: &Message,
+    state: &AtomicU8,
+) -> Result<(), SendError> {
+    // A switch that runs now holds this lock until its message is stored.
+    drop(delivery_lock(&sess.name));
+    crate::outbox::moved_first(sess);
+    resume_and_send_only(sess, message, state)
+}
+
+/// Resume `sess` when it is stopped, then send it `message`. A session renamed
+/// or switched since `sess` was read is followed. Orchestra does not stop the
+/// session in between, but Rohan may: that stop stays. When something else
+/// ended the agent before it took the message, it does both once more.
+pub(crate) fn resume_and_send_only(
     sess: &mut Session,
     message: &Message,
     state: &AtomicU8,
@@ -1094,6 +1111,12 @@ fn resume_and_send_now(
     // A rename holds the lock too, so the name is settled once it is ours.
     while take_rename(sess, crate::spawn::find_session(&sess.id)) {
         _delivery = delivery_lock(&sess.name);
+    }
+    // Its pane runs another agent when it was switched since.
+    let switched =
+        |s: &Session| s.backend != sess.backend || s.segments.len() != sess.segments.len();
+    if let Some(now) = crate::spawn::find_session(&sess.id).filter(switched) {
+        *sess = now;
     }
     delivery_log::step("lock");
     let alive = |sess: &mut Session| {

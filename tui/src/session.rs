@@ -126,6 +126,10 @@ pub struct Session {
     /// the first switch). See switch.rs.
     #[serde(default)]
     pub segments: Vec<Segment>,
+    /// The text of the last message a switch handed to a new agent (`MOVED`
+    /// in outbox.rs); a later switch looks whether it was answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carried: Option<String>,
     /// Display name shown in the list (Ctrl+R / /rename). Independent of
     /// `name`, which is the tmux session, worktree and branch identity.
     #[serde(default)]
@@ -190,6 +194,7 @@ impl Session {
             external_id: None,
             former_ids: Vec::new(),
             segments: Vec::new(),
+            carried: None,
             title: None,
             stopped: None,
             left_branch: None,
@@ -2337,6 +2342,7 @@ fn save_agent_in(sessions: &Path, locks: &Path, sess: &mut Session) -> bool {
         s.external_id = started.external_id;
         s.former_ids = started.former_ids;
         s.segments = started.segments;
+        s.carried = started.carried;
         s.state = started.state;
         s.stopped = started.stopped;
     })
@@ -2749,6 +2755,7 @@ mod tests {
         mine.backend = Backend::Codex;
         mine.model = Some("gpt-6".into());
         mine.state = SessionState::Initializing;
+        mine.carried = Some("still waiting".into());
         assert!(save_agent_in(&sessions, &locks, &mut mine));
         let saved = crate::spawn::find_session_in(&sessions, "a2").unwrap();
         for s in [&mine, &saved] {
@@ -2758,6 +2765,7 @@ mod tests {
             assert_eq!(s.branch.as_deref(), Some("worktree-a2"));
             assert_eq!(s.backend, Backend::Codex);
             assert_eq!(s.model.as_deref(), Some("gpt-6"));
+            assert_eq!(s.carried.as_deref(), Some("still waiting"));
             assert_eq!(s.state, SessionState::Initializing);
         }
 

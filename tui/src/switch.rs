@@ -12,6 +12,12 @@
 //   that agent's original transcript is copied and only what happened
 //   since is appended — so switching Claude → pi → Claude gives Claude its
 //   own untouched history back, plus the pi turns translated.
+//
+//   What waited in Claude Code's queue is not part of the history: the new
+//   agent would not answer it. It goes through the outbox (outbox.rs, `MOVED`)
+//   and is typed into the new agent first of all. When a later switch cuts off
+//   the answer to such a message, or the answer failed, the next agent is asked
+//   to give it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +26,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands;
 use crate::config::{self, Config};
+use crate::db::Db;
 use crate::history::{self, Block, Msg, Reader, Role};
+use crate::message::without_tags;
+use crate::outbox;
 use crate::paths;
 use crate::session::{self, Backend, ClaudeProc, Origin, Segment, Session};
 use crate::spawn;
@@ -378,18 +387,14 @@ fn parse_tokens(s: &str) -> Option<usize> {
     num.parse::<f64>().ok().map(|n| (n * mul) as usize)
 }
 
-/// The whole conversation so far, in order, from every segment,
-/// with the messages an earlier Claude Code left in its queue. The last
-/// segment is the agent in use, whose queue `switch` adds itself.
+/// The whole conversation so far, in order, from every segment. What waited in
+/// a Claude Code's queue is not in it (see `Switched::queued`).
 fn gather(segments: &[Segment], reader: Reader) -> std::io::Result<Vec<Msg>> {
     let mut all = Vec::new();
-    for (i, seg) in segments.iter().enumerate() {
+    for seg in segments {
         let path = Path::new(&seg.path);
         if path.exists() {
             all.extend(history::read(seg.backend, path, seg.seed, reader)?);
-            if i + 1 < segments.len() && seg.backend == Backend::Claude {
-                all.extend(still_queued(path, Some(seg)));
-            }
         }
     }
     Ok(all)
@@ -567,8 +572,12 @@ pub enum SwitchError {
 
 /// `switch` the saved session of `sess` and restart its agent, but not while a
 /// message is on its way to the old one, for at most `MESSAGE_WAIT`: the new
-/// agent gets that message with the history. `waits` is called once, when it
-/// has to wait. A session stopped meanwhile stays stopped, on the new agent.
+/// agent gets that message with the history, or, when it waited in the queue
+/// of Claude Code, as its first message, sent on a thread of its own. The same
+/// for a prompt to answer such a message when this switch cuts off its answer,
+/// or its answer failed.
+/// `waits` is called once, when it has to wait. A session stopped meanwhile
+/// stays stopped, on the new agent; its messages are held until it runs.
 /// Returns a one-line summary.
 pub fn switch_when_free(
     sess: &mut Session,
@@ -580,7 +589,7 @@ pub fn switch_when_free(
     let stopped = saved()?.stopped;
     let deadline = Instant::now() + MESSAGE_WAIT;
     let mut waits = Some(waits);
-    let _lock = loop {
+    let lock = loop {
         // By its name now: it may be renamed meanwhile.
         let name = saved()?.name;
         let lock = commands::try_stop_lock(&name);
@@ -597,25 +606,222 @@ pub fn switch_when_free(
         std::thread::sleep(Duration::from_millis(250));
     };
     *sess = saved()?;
-    let summary = switch(sess, target).map_err(SwitchError::Failed)?;
+    let cut = cut_off(sess);
+    let Switched { summary, queued } = switch(sess, target).map_err(SwitchError::Failed)?;
     // After the time limit nothing holds the lock: it may have changed again.
     let now = saved()?;
     keep_name(sess, &now);
     // `orchestra rename` moves the worktree and its branch too.
     sess.worktree_path = now.worktree_path;
     sess.branch = now.branch;
+    let not_kept =
+        |e: String| SwitchError::Failed(format!("could not keep the queued messages: {e}"));
+    let db = Db::open_default().map_err(not_kept)?;
+    if cut {
+        // The agent had that message: only its answer is missing.
+        forget_failed(&db, sess);
+    }
+    // Before the session is saved and the old agent stops, whose queue ends
+    // with it.
+    let prompt = (sess.carried.as_deref())
+        .filter(|_| cut)
+        .map(continue_prompt);
+    let moved = outbox::store_moved(&db, &sess.id, &queued, prompt.as_deref())
+        .map_err(|e| not_kept(e.to_string()))?;
+    let moved = moved.map(|(id, text)| {
+        sess.carried = Some(text);
+        id
+    });
+    let hold = || {
+        if let Some(id) = &moved {
+            outbox::hold_moved(&db, id);
+        }
+    };
+    let deleted = || {
+        let _ = db.outbox_remove_session(&id);
+        SwitchError::Deleted
+    };
     if now.stopped.is_some() && now.stopped != stopped {
         sess.stopped = now.stopped;
         sess.state = session::SessionState::Completed;
         if !session::save_agent(sess) {
-            return Err(SwitchError::Deleted);
+            return Err(deleted());
         }
+        hold();
         return Ok(format!("{summary} (stopped, as you asked)"));
     }
     match restart(sess) {
-        Ok(()) => Ok(summary),
-        Err(RestartError::Deleted) => Err(SwitchError::Deleted),
-        Err(RestartError::NotStarted(error)) => Err(SwitchError::NotStarted { summary, error }),
+        Ok(()) => {}
+        Err(RestartError::Deleted) => return Err(deleted()),
+        Err(RestartError::NotStarted(error)) => {
+            hold();
+            return Err(SwitchError::NotStarted { summary, error });
+        }
+    }
+    // One that the agent before did not take goes before the new one.
+    let older = (db.outbox_moved(&id).iter()).any(|r| moved.as_deref() != Some(r.id.as_str()));
+    if older {
+        hold();
+    }
+    // Sending takes this lock too.
+    drop(lock);
+    match moved {
+        Some(row) if !older => {
+            std::thread::spawn(move || outbox::send_moved(&id, &row));
+        }
+        _ if older => {
+            let mut sess = sess.clone_for_read();
+            std::thread::spawn(move || outbox::moved_first(&mut sess));
+        }
+        _ => {}
+    }
+    Ok(summary)
+}
+
+/// How `continue_prompt` starts.
+const CUT_OFF: &str = "[orchestra] A switch cut off the answer";
+/// How many characters of the message it names.
+const NAMED_CHARS: usize = 100;
+
+/// What the next agent is told when a switch cut off the answer to the moved
+/// message `carried`, which its history has: one line. When `carried` is such
+/// a prompt itself, the same one: it names the message that has no answer.
+fn continue_prompt(carried: &str) -> String {
+    if carried.starts_with(CUT_OFF) {
+        return carried.lines().next().unwrap_or_default().to_string();
+    }
+    let text = crate::app::flat(carried);
+    let mut start: String = text.chars().take(NAMED_CHARS).collect();
+    if start.len() < text.len() {
+        start.push('…');
+    }
+    format!(
+        "{CUT_OFF} to my message that begins \"{start}\". Answer it now, and anything I wrote \
+         after it that has no answer yet; do not repeat work that is already done."
+    )
+}
+
+/// What an agent did with the message that a switch handed to it.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    /// Its conversation has no message of the user yet.
+    NoPrompt,
+    /// The last message is another one.
+    Other,
+    /// It has the message, and nothing after it.
+    Untouched,
+    /// It wrote something after the message.
+    Begun,
+    /// It took in a newer message before it had answered.
+    Steered,
+}
+
+fn turn_of(msgs: &[Msg], carried: &str) -> Turn {
+    // Every text of the user, by message and block, newest first.
+    let mut texts = msgs.iter().enumerate().rev().flat_map(|(m, msg)| {
+        let blocks = msg.blocks.iter().enumerate().rev();
+        blocks.filter_map(move |(b, block)| match block {
+            Block::Text(t) if msg.role == Role::User => Some((m, b, t)),
+            _ => None,
+        })
+    });
+    let same = |t: &str| commands::squash(&without_tags(t));
+    let carried = same(carried);
+    let Some((last, b, text)) = texts.next() else {
+        return Turn::NoPrompt;
+    };
+    if same(text) == carried {
+        let nothing_after = last + 1 == msgs.len() && b + 1 == msgs[last].blocks.len();
+        return match nothing_after {
+            true => Turn::Untouched,
+            false => Turn::Begun,
+        };
+    }
+    let Some((first, ..)) = texts.find(|(_, _, t)| same(t) == carried) else {
+        return Turn::Other;
+    };
+    // An answer that ends in text ended the turn; before a tool call it goes on.
+    let answered = msgs[first..last]
+        .iter()
+        .any(|m| m.role == Role::Assistant && matches!(m.blocks.last(), Some(Block::Text(_))));
+    match answered {
+        true => Turn::Other,
+        false => Turn::Steered,
+    }
+}
+
+/// How long `cut_off` waits for an agent that just got the message.
+const TURN_WAIT: Duration = Duration::from_secs(3);
+
+/// Whether stopping the agent of `sess` now leaves the message that a switch
+/// handed to it without an answer: it is at work on it, or it failed on it.
+fn cut_off(sess: &Session) -> bool {
+    let Some(carried) = &sess.carried else {
+        return false;
+    };
+    // Not typed yet: the next agent gets the message itself.
+    let waits = Db::open_default().is_ok_and(|db| !db.outbox_moved(&sess.id).is_empty());
+    if waits || !commands::agent_alive(&sess.name) {
+        return false;
+    }
+    let seed = (sess.segments.last())
+        .filter(|s| s.backend == sess.backend)
+        .map_or(0, |s| s.seed);
+    let deadline = Instant::now() + TURN_WAIT;
+    loop {
+        let path = native_transcript(sess);
+        let idle = || crate::app::pane_state(&sess.name) == crate::app::PaneState::Idle;
+        let cut = path.and_then(|p| cut_off_at(sess.backend, &p, seed, carried, idle));
+        if let Some(cut) = cut {
+            return cut;
+        }
+        // Its transcript or its screen may be a moment behind.
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// `cut_off` by the transcript at `path`, whose own turns start at `seed`, and
+/// by whether the agent is `idle`, asked after the transcript was read. None
+/// when it cannot be told yet.
+fn cut_off_at(
+    backend: Backend,
+    path: &Path,
+    seed: usize,
+    carried: &str,
+    idle: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let msgs = history::read(backend, path, seed, Reader::Agent).ok()?;
+    let turn = turn_of(&msgs, carried);
+    match turn {
+        Turn::NoPrompt => return None,
+        Turn::Other => return Some(false),
+        // Rohan stopped the answer, then wrote the newer message.
+        Turn::Steered if history::interrupted_after(backend, path, carried) => {
+            return Some(false);
+        }
+        Turn::Untouched | Turn::Begun | Turn::Steered => {}
+    }
+    // Not after an interrupt of Rohan: that is no error.
+    if !idle() || history::turn_error(backend, path).is_some() {
+        return Some(true);
+    }
+    (turn != Turn::Untouched).then_some(false)
+}
+
+/// Drop the rows of the message that `sess`'s agent had although orchestra
+/// could not see that it took it.
+fn forget_failed(db: &Db, sess: &Session) {
+    for r in db.outbox_rows() {
+        let had = r.session_id == sess.id
+            && r.kind == outbox::MOVED
+            && r.state == outbox::FAILED
+            && Some(r.message().plain()) == sess.carried;
+        if had {
+            let _ = db.outbox_remove(&r.id);
+        }
     }
 }
 
@@ -623,22 +829,25 @@ pub fn switch_when_free(
 /// is `path`: its history does not have them. `segment` is the part of the
 /// conversation that is in it; what was queued before that part began went
 /// along with an earlier switch.
-fn still_queued(path: &Path, segment: Option<&Segment>) -> Vec<Msg> {
+fn still_queued(path: &Path, segment: Option<&Segment>) -> Vec<String> {
     let from = segment
         .filter(|s| s.backend == Backend::Claude)
         .map_or(0, |s| s.seed);
-    history::claude_pending_from(path, from)
-        .into_iter()
-        .map(|text| Msg {
-            role: Role::User,
-            blocks: vec![Block::Text(text)],
-        })
-        .collect()
+    history::claude_unsent(path, from, session::unix_now())
+}
+
+/// What `switch` did.
+pub struct Switched {
+    /// One line for the status bar.
+    pub summary: String,
+    /// What waited in the queue of the Claude Code that is left, oldest first:
+    /// not in the new history. Empty for the same agent, which gets it when it
+    /// starts again (`orchestra claude-open`).
+    pub queued: Vec<String>,
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
-/// Returns a one-line summary for the status bar.
-pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
+pub fn switch(sess: &mut Session, target: &Target) -> Result<Switched, String> {
     let refused = sess
         .remote
         .then(|| crate::remote::setup::refusal_for(target.backend));
@@ -665,10 +874,10 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             }
         }
         sess.model = target.model.clone();
-        return Ok(format!(
-            "{from} → {}: same conversation, new model",
-            target.label()
-        ));
+        return Ok(Switched {
+            summary: format!("{from} → {}: same conversation, new model", target.label()),
+            queued: Vec::new(),
+        });
     }
 
     let current = native_transcript(sess);
@@ -704,17 +913,10 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
         Some(i) => (Some(sess.segments[i].clone()), &sess.segments[i + 1..]),
         None => (None, &sess.segments[..]),
     };
-    // `fork_claude` leaves the queue of the transcript it copies behind.
-    let mut msgs = match &base {
-        Some(b) if b.backend == Backend::Claude => still_queued(Path::new(&b.path), Some(b)),
-        _ => Vec::new(),
-    };
-    msgs.extend(gather(later, Reader::Agent).map_err(|e| format!("reading history: {e}"))?);
+    let mut msgs = gather(later, Reader::Agent).map_err(|e| format!("reading history: {e}"))?;
     if base.is_none() {
         msgs = history::fit_budget(history::normalize(msgs), budget_chars(target));
     }
-    // After the cut to size, which must not take them.
-    msgs.extend(queued.iter().cloned());
     msgs.extend(history::handoff_note(&from, &target.label()));
     let msgs = history::normalize(msgs);
     let n_msgs = msgs.len();
@@ -786,7 +988,6 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             let msgs = if base.is_some() {
                 let mut all = gather(&sess.segments, Reader::Agent).map_err(|e| e.to_string())?;
                 all = history::fit_budget(history::normalize(all), budget_chars(target));
-                all.extend(queued);
                 all.extend(history::handoff_note(&from, &target.label()));
                 history::normalize(all)
             } else {
@@ -812,10 +1013,10 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
     sess.segments.push(new_seg);
     sess.backend = target.backend;
     sess.model = target.model.clone();
-    Ok(format!(
-        "{from} → {}: {n_msgs} messages ({how})",
-        target.label()
-    ))
+    Ok(Switched {
+        summary: format!("{from} → {}: {n_msgs} messages ({how})", target.label()),
+        queued,
+    })
 }
 
 #[cfg(test)]
@@ -829,113 +1030,372 @@ mod tests {
         assert!(!paths::sessions_dir().join("gone-2").exists());
     }
 
-    #[test]
-    fn messages_queued_in_claude_go_along_once() {
-        let tmp = tempfile::tempdir().unwrap();
-        // A folder of its own under the tests' home.
-        let cwd = tmp.path().to_string_lossy().to_string();
-        let dir = history::claude_project_dir(&cwd);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut s = Session::new("queued-1".into(), "p".into(), cwd, Backend::Claude);
-        let row = |v: serde_json::Value| format!("{v}\n");
-        let user = |uuid: &str, text: &str| {
-            row(serde_json::json!({"type": "user", "uuid": uuid,
-                "message": {"role": "user", "content": text}}))
-        };
-        let queue = |operation: &str, text: &str| {
-            row(serde_json::json!({"type": "queue-operation",
-                "operation": operation, "content": text}))
-        };
-        let rows = [
-            user("u1", "start"),
-            queue("enqueue", "taken in"),
-            queue("enqueue", "still waiting"),
-            queue("remove", "taken in"),
-            user("u2", "taken in"),
-        ];
-        std::fs::write(dir.join(format!("{}.jsonl", s.id)), rows.concat()).unwrap();
-
-        let pi = Target::parse("pi").unwrap();
-        switch(&mut s, &pi).unwrap();
-        let first = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
-        // The copy that Claude gets back has it as a message, not in a queue.
-        switch(&mut s, &Target::parse("claude").unwrap()).unwrap();
-        switch(&mut s, &pi).unwrap();
-        let again = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
-        std::fs::remove_dir_all(&dir).unwrap();
-        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
-
-        let count = |text: &str, what: &str| text.matches(what).count();
-        assert_eq!(count(&first, "taken in"), 1);
-        assert_eq!(count(&first, "still waiting"), 1);
-        let at = |what: &str| first.find(what).unwrap();
-        assert!(at("taken in") < at("still waiting"));
-        assert!(at("still waiting") < at("This conversation was moved"));
-        assert_eq!(count(&again, "taken in"), 1);
-        assert_eq!(count(&again, "still waiting"), 1);
+    /// A row of Claude Code's queue, written now.
+    fn queue_row(operation: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "queue-operation", "operation": operation,
+            "timestamp": chrono::Utc::now().to_rfc3339(), "content": text})
     }
 
-    /// A Claude session in `tmp` with "still waiting" in its queue.
-    fn claude_with_a_queue(name: &str, tmp: &Path) -> Session {
+    fn user_row(uuid: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "user", "uuid": uuid,
+            "message": {"role": "user", "content": text}})
+    }
+
+    /// A Claude session in `tmp`, a folder of its own under the tests' home.
+    fn claude_with(name: &str, tmp: &Path, rows: &[serde_json::Value]) -> Session {
         let cwd = tmp.to_string_lossy().to_string();
         let dir = history::claude_project_dir(&cwd);
         std::fs::create_dir_all(&dir).unwrap();
         let s = Session::new(name.into(), "p".into(), cwd, Backend::Claude);
-        let rows = [
-            serde_json::json!({"type": "user", "uuid": "u1",
-                "message": {"role": "user", "content": "start"}}),
-            serde_json::json!({"type": "queue-operation",
-                "operation": "enqueue", "content": "still waiting"}),
-        ];
         let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
         std::fs::write(dir.join(format!("{}.jsonl", s.id)), text).unwrap();
         s
     }
 
-    /// Switch `s` to `target`; the new agent's file.
-    fn switched(s: &mut Session, target: &str) -> PathBuf {
-        switch(s, &Target::parse(target).unwrap()).unwrap();
-        PathBuf::from(&s.segments.last().unwrap().path)
+    /// One with "still waiting" in its queue.
+    fn claude_with_a_queue(name: &str, tmp: &Path) -> Session {
+        let rows = [
+            user_row("u1", "start"),
+            queue_row("enqueue", "still waiting"),
+        ];
+        claude_with(name, tmp, &rows)
     }
 
-    fn times_waiting(file: &Path) -> usize {
-        let text = std::fs::read_to_string(file).unwrap();
-        text.matches("still waiting").count()
+    /// Switch `s` to `target`: what was queued, the new agent's file and what
+    /// is in it.
+    fn switched(s: &mut Session, target: &str) -> (Vec<String>, PathBuf, String) {
+        let done = switch(s, &Target::parse(target).unwrap()).unwrap();
+        let path = PathBuf::from(&s.segments.last().unwrap().path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        (done.queued, path, text)
+    }
+
+    fn remove_files(s: &Session) {
+        std::fs::remove_dir_all(history::claude_project_dir(&s.worktree_path)).unwrap();
+        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
+    }
+
+    #[test]
+    fn messages_queued_in_claude_go_along_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rows = [
+            user_row("u1", "start"),
+            queue_row("enqueue", "taken in"),
+            queue_row("enqueue", "still waiting"),
+            queue_row("remove", "taken in"),
+            user_row("u2", "taken in"),
+        ];
+        let mut s = claude_with("queued-1", tmp.path(), &rows);
+        // `user_row` has no time, so it does not close the later message.
+        let (first, _, pi) = switched(&mut s, "pi");
+        let (second, _, claude) = switched(&mut s, "claude");
+        let (third, _, again) = switched(&mut s, "pi");
+        remove_files(&s);
+        assert_eq!(first, ["still waiting"]);
+        assert!(second.is_empty() && third.is_empty());
+        for text in [&pi, &claude, &again] {
+            assert_eq!(text.matches("still waiting").count(), 0);
+        }
+        assert_eq!(pi.matches("taken in").count(), 1);
+        assert_eq!(again.matches("taken in").count(), 1);
     }
 
     #[test]
     fn a_queued_message_reaches_a_third_agent() {
+        // Through the outbox, not through the histories.
         let tmp = tempfile::tempdir().unwrap();
         let mut s = claude_with_a_queue("queued-2", tmp.path());
-        switched(&mut s, "pi");
-        let codex = switched(&mut s, "codex");
-        let times = times_waiting(&codex);
-        std::fs::remove_file(&codex).unwrap();
-        std::fs::remove_dir_all(history::claude_project_dir(&s.worktree_path)).unwrap();
-        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
-        assert_eq!(times, 1);
+        let (first, _, pi) = switched(&mut s, "pi");
+        let (second, file, codex) = switched(&mut s, "codex");
+        std::fs::remove_file(&file).unwrap();
+        remove_files(&s);
+        assert_eq!(first, ["still waiting"]);
+        assert!(second.is_empty());
+        assert!(!pi.contains("still waiting") && !codex.contains("still waiting"));
     }
 
     #[test]
     fn a_queued_message_comes_back_to_claude() {
         let tmp = tempfile::tempdir().unwrap();
         let mut s = claude_with_a_queue("queued-3", tmp.path());
-        switched(&mut s, "pi");
-        let claude = switched(&mut s, "claude");
-        let rows = std::fs::read_to_string(&claude).unwrap();
-        let types: Vec<_> = rows
-            .lines()
-            .filter(|l| l.contains("still waiting"))
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].clone())
-            .collect();
-        let pending = history::claude_pending(&claude);
-        let again = times_waiting(&switched(&mut s, "pi"));
-        std::fs::remove_dir_all(history::claude_project_dir(&s.worktree_path)).unwrap();
-        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
-        assert_eq!(types, ["user"]);
-        assert_eq!(rows.matches("still waiting").count(), 1);
+        let (first, _, _) = switched(&mut s, "pi");
+        let (second, file, claude) = switched(&mut s, "claude");
+        let pending = history::claude_pending(&file);
+        let (third, _, pi) = switched(&mut s, "pi");
+        remove_files(&s);
+        assert_eq!(first, ["still waiting"]);
+        assert!(second.is_empty() && third.is_empty());
+        assert!(!claude.contains("still waiting") && !pi.contains("still waiting"));
         assert!(pending.is_empty(), "{pending:?}");
-        assert_eq!(again, 1);
+    }
+
+    #[test]
+    fn what_became_of_a_moved_message() {
+        let text = |role, t: &str| Msg {
+            role,
+            blocks: vec![Block::Text(t.into())],
+        };
+        let user = |t: &str| text(Role::User, t);
+        let agent = |t: &str| text(Role::Assistant, t);
+        let result = Msg {
+            role: Role::User,
+            blocks: vec![Block::Result {
+                id: "c".into(),
+                output: "ok".into(),
+                is_error: false,
+            }],
+        };
+        let two = |first: &str, second: &str| Msg {
+            role: Role::User,
+            blocks: vec![Block::Text(first.into()), Block::Text(second.into())],
+        };
+        let call = |t: &str| Msg {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Text(t.into()),
+                Block::Call {
+                    id: "c".into(),
+                    tool: history::Tool::Shell {
+                        command: "ls".into(),
+                    },
+                },
+            ],
+        };
+        let steered = Msg {
+            role: Role::User,
+            blocks: vec![result.blocks[0].clone(), Block::Text("two".into())],
+        };
+        let tagged = "see\n\n<pasted_content id=\"f00d\">\na\nb\n</pasted_content id=\"f00d\">\n";
+        let prompt = continue_prompt("one");
+        for (msgs, carried, want) in [
+            (vec![], "one", Turn::NoPrompt),
+            (vec![agent("hello")], "one", Turn::NoPrompt),
+            (vec![user("two")], "one", Turn::Other),
+            (
+                vec![user("one"), agent("ok"), user("two")],
+                "one",
+                Turn::Other,
+            ),
+            (vec![user("one\n\ntwo")], "one\ntwo", Turn::Untouched),
+            (vec![two("cut", "one")], "one", Turn::Untouched),
+            (vec![two("one", "two")], "one", Turn::Steered),
+            (
+                vec![user("one"), call("I look"), steered.clone()],
+                "one",
+                Turn::Steered,
+            ),
+            (
+                vec![user("one"), call("I look"), steered.clone(), agent("so")],
+                "one",
+                Turn::Steered,
+            ),
+            (
+                vec![
+                    user("one"),
+                    call("I look"),
+                    result.clone(),
+                    agent("done"),
+                    user("two"),
+                ],
+                "one",
+                Turn::Other,
+            ),
+            (vec![user(tagged)], "seea\nb", Turn::Untouched),
+            (vec![user("one"), agent("wo")], "one", Turn::Begun),
+            (vec![user("one"), agent(""), result], "one", Turn::Begun),
+            (vec![user(&prompt), agent("wo")], &prompt, Turn::Begun),
+        ] {
+            assert_eq!(turn_of(&msgs, carried), want, "{msgs:?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_names_the_message() {
+        let rest = "Answer it now, and anything I wrote after it that has no answer yet; \
+                    do not repeat work that is already done.";
+        let naming = |start: &str| {
+            format!("[orchestra] A switch cut off the answer to my message that begins \"{start}\". {rest}")
+        };
+        assert_eq!(continue_prompt("fix it"), naming("fix it"));
+        assert_eq!(continue_prompt("fix\n\n  it"), naming("fix it"));
+        assert_eq!(continue_prompt(&"é".repeat(100)), naming(&"é".repeat(100)));
+        let long = format!("{}…", "é".repeat(100));
+        assert_eq!(continue_prompt(&"é".repeat(101)), naming(&long));
+        // Cut off again, with a queued message behind it.
+        let again = format!("{}\n\nand this", naming("fix it"));
+        assert_eq!(continue_prompt(&again), naming("fix it"));
+    }
+
+    #[test]
+    fn a_failed_answer_is_cut_off_and_an_interrupted_one_is_not() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        let pi = |stop: &str| {
+            json!({"type": "message", "id": "b", "parentId": "a", "message": {"role": "assistant",
+                "content": [], "stopReason": stop, "errorMessage": "429 limit"}})
+        };
+        let pi_user = json!({"type": "message", "id": "a", "parentId": null,
+            "message": {"role": "user", "content": [{"type": "text", "text": "one"}]}});
+        let claude_user = user_row("u1", "one");
+        let codex_user = json!({"type": "response_item", "payload": {"type": "message",
+            "role": "user", "content": [{"type": "input_text", "text": "one"}]}});
+        let codex = |payload: serde_json::Value| json!({"type": "event_msg", "payload": payload});
+        let failed = json!({"type": "task_complete", "error": {"message": "limit"}});
+        for (backend, user, end, error) in [
+            (Backend::Pi, &pi_user, pi("error"), true),
+            (Backend::Pi, &pi_user, pi("aborted"), false),
+            (
+                Backend::Claude,
+                &claude_user,
+                serde_json::from_str(FAILED).unwrap(),
+                true,
+            ),
+            (
+                Backend::Claude,
+                &claude_user,
+                user_row("u2", "[Request interrupted by user]"),
+                false,
+            ),
+            (Backend::Codex, &codex_user, codex(failed), true),
+            (
+                Backend::Codex,
+                &codex_user,
+                codex(json!({"type": "turn_aborted"})),
+                false,
+            ),
+        ] {
+            std::fs::write(&path, format!("{user}\n{end}\n")).unwrap();
+            let cut = |idle: bool| cut_off_at(backend, &path, 0, "one", || idle);
+            assert_eq!(cut(true) == Some(true), error, "{end}");
+            // Claude Code's row of an interrupt counts at once, whatever its
+            // screen still shows.
+            let stopped = backend == Backend::Claude && !error;
+            assert_eq!(cut(false), Some(!stopped), "at work: {end}");
+            // Another message is not continued.
+            assert_eq!(cut_off_at(backend, &path, 0, "two", || true), Some(false));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_rohan_stopped_is_not_asked_for_again() {
+        use serde_json::{json, Value};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        // Rows of each agent: a user's message, a text and a tool call of the
+        // agent, the call's result, and the rows of an interrupt.
+        type Rows = Vec<Value>;
+        let pi = |role: &str, content: Value, stop: &str| {
+            vec![json!({"type": "message", "message":
+                {"role": role, "content": content, "stopReason": stop, "toolCallId": "c"}})]
+        };
+        let claude = |kind: &str, content: Value| {
+            vec![json!({"type": kind, "message": {"role": kind, "content": content}})]
+        };
+        let item = |payload: Value| vec![json!({"type": "response_item", "payload": payload})];
+        let text = |t: &str| json!([{"type": "text", "text": t}]);
+        let user = |b: Backend, t: &str| -> Rows {
+            match b {
+                Backend::Pi => pi("user", text(t), ""),
+                Backend::Claude => claude("user", json!(t)),
+                Backend::Codex => item(json!({"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": t}]})),
+            }
+        };
+        let says = |b: Backend, t: &str| -> Rows {
+            match b {
+                Backend::Pi => pi("assistant", text(t), "stop"),
+                Backend::Claude => claude("assistant", text(t)),
+                Backend::Codex => item(json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": t}]})),
+            }
+        };
+        let call = |b: Backend| -> Rows {
+            match b {
+                Backend::Pi => pi(
+                    "assistant",
+                    json!([{"type": "toolCall", "id": "c", "name": "bash",
+                        "arguments": {"command": "ls"}}]),
+                    "toolUse",
+                ),
+                Backend::Claude => claude(
+                    "assistant",
+                    json!([{"type": "tool_use", "id": "c", "name": "Bash",
+                        "input": {"command": "ls"}}]),
+                ),
+                Backend::Codex => item(json!({"type": "function_call", "call_id": "c",
+                    "name": "shell", "arguments": "{\"command\":\"ls\"}"})),
+            }
+        };
+        let result = |b: Backend| -> Rows {
+            match b {
+                Backend::Pi => pi("toolResult", text("out"), ""),
+                Backend::Claude => claude(
+                    "user",
+                    json!([{"type": "tool_result", "tool_use_id": "c", "content": "out"}]),
+                ),
+                Backend::Codex => item(json!({"type": "function_call_output", "call_id": "c",
+                    "output": "out"})),
+            }
+        };
+        let esc = |b: Backend, tool: bool| -> Rows {
+            match b {
+                Backend::Pi => pi("assistant", json!([]), "aborted"),
+                Backend::Claude if tool => {
+                    claude("user", text("[Request interrupted by user for tool use]"))
+                }
+                Backend::Claude => claude("user", text("[Request interrupted by user]")),
+                Backend::Codex => {
+                    vec![json!({"type": "event_msg", "payload": {"type": "turn_aborted"}})]
+                }
+            }
+        };
+        for b in [Backend::Pi, Backend::Claude, Backend::Codex] {
+            let (one, two) = (|| user(b, "one"), || user(b, "two"));
+            let tool = || [call(b), result(b)].concat();
+            for (what, rows, want) in [
+                ("before text", vec![one(), esc(b, false), two()], false),
+                (
+                    "at a tool call",
+                    vec![one(), tool(), esc(b, true), two()],
+                    false,
+                ),
+                (
+                    "after text",
+                    vec![one(), says(b, "I"), esc(b, false), two()],
+                    false,
+                ),
+                (
+                    "at work on the newer one",
+                    vec![one(), esc(b, false), two(), tool()],
+                    false,
+                ),
+                ("steered", vec![one(), tool(), two()], true),
+                (
+                    "stopped before the message",
+                    vec![user(b, "zero"), esc(b, false), one(), tool(), two()],
+                    true,
+                ),
+                (
+                    "sent again after the stop",
+                    vec![one(), esc(b, false), one(), tool(), two()],
+                    true,
+                ),
+            ] {
+                let mut rows = rows.concat();
+                if b == Backend::Pi {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        row["id"] = json!(i.to_string());
+                        row["parentId"] = i.checked_sub(1).map(|p| p.to_string()).into();
+                    }
+                }
+                let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+                let cut = |idle: bool| cut_off_at(b, &path, 0, "one", || idle);
+                assert_eq!(cut(false), Some(want), "{b:?}, at work: {what}");
+                assert_eq!(cut(true), Some(false), "{b:?}, idle: {what}");
+            }
+        }
     }
 
     const FAILED: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 400"}]}}"#;

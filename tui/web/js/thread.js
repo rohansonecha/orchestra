@@ -178,7 +178,7 @@ export const Pending = memo(function Pending({ id, ready, queued, outbox }) {
           await new Promise(done => setTimeout(done, 600)); // it closes
           await outboxAct(m.id, 'resend');
         }, 'Sending…')}>Press Esc and resend</button>`}
-        <button type="button" onClick=${() => act(m, 'resend')}>Resend</button>
+        ${m.kind !== 'command' && html`<button type="button" onClick=${() => act(m, 'resend')}>Resend</button>`}
         <button type="button" onClick=${() => act(m, 'discard')}>Discard</button></div>`}</div>`)}
     ${label && html`<div class="pending-label">${label}</div>`}</div>`;
   return html`<div class="pendings">

@@ -151,7 +151,7 @@ sidebar until it is sent or edited.
       "card": {"title", "note", "agent", "kind": "command|file|diff|text|plan|", "path", "body", "reasons": [],
           "left": 60|null, "back": false, "cut": false}} | null,
   "queued": ["text"],                                     // the agent takes these at its next step
-  "outbox": [{"id","kind","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
+  "outbox": [{"id","kind":"reply|notice|moved|command","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
 }
 ```
 
@@ -186,7 +186,9 @@ When two different ones fit, the card is the screen's: Claude Code asks for
 read-only calls of one message at once. Of plans only an agent's newest counts.
 
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
-characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. Images:
+characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. A `moved`
+message waited in Claude Code's queue when the chat switched to another agent; a
+`command` from that queue is always `failed`, and `resend` answers 409. Images:
 `POST /api/uploads` (JPEG body, header `X-Orchestra-Page: 1`) answers `{id}`.
 
 ### Models
