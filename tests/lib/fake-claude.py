@@ -35,7 +35,12 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
 Like Claude Code, it tells pasted from typed text by how it arrives (see
 `keys`) and puts long pastes between tags in the row it writes.
 
-Every text entered with Enter in a box is also appended to $HOME/fake-entered.
+Resumed with a prompt (`--resume <id> ... -- <prompt>`), it takes the prompt in
+once the input box is first drawn, and writes the queue's rows and the `user`
+row that Claude Code writes for it.
+
+Every text entered with Enter in a box, and such a prompt, is also appended to
+$HOME/fake-entered.
 """
 
 import codecs
@@ -317,6 +322,20 @@ def ask(sid, text):
     write_answer(sid, f"answered {key}")
 
 
+def entered(text):
+    with open(f"{HOME}/fake-entered", "a") as f:
+        f.write(text + "\n")
+
+
+def take_prompt(sid, argv):
+    """The prompt a session is resumed with; `start_chat` has a new one's."""
+    if "--resume" in argv and "--" in argv:
+        write(sid, type="queue-operation", operation="enqueue")
+        write(sid, type="queue-operation", operation="dequeue")
+        write_user(sid, argv[-1])
+        entered(argv[-1])
+
+
 def box(sid, mode, typed):
     # `text` goes in the transcript, `shown` on the screen.
     text, shown, enters, pastes = "", "", 0, 0
@@ -327,6 +346,7 @@ def box(sid, mode, typed):
         draw(top, "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on")
 
     show()
+    take_prompt(sid, sys.argv)
     if mode == "stalled":
         # Not from the start: orchestra waits a few seconds before it types.
         select.select([0], [], [])
@@ -336,8 +356,7 @@ def box(sid, mode, typed):
             enters += 1
             if mode == "slow-enter" and enters == 1:
                 continue
-            with open(f"{HOME}/fake-entered", "a") as f:
-                f.write(text + "\n")
+            entered(text)
             if mode == "panel":
                 draw("hello", RULE, "  Usage", "  Total cost: $0.00", "  esc to cancel")
                 continue

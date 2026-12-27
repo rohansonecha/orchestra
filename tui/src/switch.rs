@@ -178,17 +178,8 @@ pub fn native_transcript(sess: &Session) -> Option<PathBuf> {
     match sess.backend {
         Backend::Pi => newest(jsonl_in(&sess.pi_session_dir())),
         Backend::Claude => {
-            let id = sess.external_id.clone().unwrap_or_else(|| sess.id.clone());
-            let direct =
-                history::claude_project_dir(&sess.worktree_path).join(format!("{id}.jsonl"));
-            if direct.exists() {
-                return Some(direct);
-            }
-            std::fs::read_dir(paths::claude_projects_dir())
-                .ok()?
-                .flatten()
-                .map(|d| d.path().join(format!("{id}.jsonl")))
-                .find(|p| p.exists())
+            let id = sess.external_id.as_ref().unwrap_or(&sess.id);
+            claude_transcript(&sess.worktree_path, id)
         }
         Backend::Codex => {
             let mut files = Vec::new();
@@ -201,6 +192,20 @@ pub fn native_transcript(sess: &Session) -> Option<PathBuf> {
             }
         }
     }
+}
+
+/// The transcript of the Claude Code session `id`: in the folder of `cwd`, or
+/// of any other directory.
+pub fn claude_transcript(cwd: &str, id: &str) -> Option<PathBuf> {
+    let direct = history::claude_project_dir(cwd).join(format!("{id}.jsonl"));
+    if direct.exists() {
+        return Some(direct);
+    }
+    std::fs::read_dir(paths::claude_projects_dir())
+        .ok()?
+        .flatten()
+        .map(|d| d.path().join(format!("{id}.jsonl")))
+        .find(|p| p.exists())
 }
 
 /// Seconds before a transcript that was not found is looked for again.
@@ -373,13 +378,18 @@ fn parse_tokens(s: &str) -> Option<usize> {
     num.parse::<f64>().ok().map(|n| (n * mul) as usize)
 }
 
-/// The whole conversation so far, in order, from every segment.
+/// The whole conversation so far, in order, from every segment,
+/// with the messages an earlier Claude Code left in its queue. The last
+/// segment is the agent in use, whose queue `switch` adds itself.
 fn gather(segments: &[Segment], reader: Reader) -> std::io::Result<Vec<Msg>> {
     let mut all = Vec::new();
-    for seg in segments {
+    for (i, seg) in segments.iter().enumerate() {
         let path = Path::new(&seg.path);
         if path.exists() {
             all.extend(history::read(seg.backend, path, seg.seed, reader)?);
+            if i + 1 < segments.len() && seg.backend == Backend::Claude {
+                all.extend(still_queued(path, Some(seg)));
+            }
         }
     }
     Ok(all)
@@ -694,7 +704,12 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
         Some(i) => (Some(sess.segments[i].clone()), &sess.segments[i + 1..]),
         None => (None, &sess.segments[..]),
     };
-    let mut msgs = gather(later, Reader::Agent).map_err(|e| format!("reading history: {e}"))?;
+    // `fork_claude` leaves the queue of the transcript it copies behind.
+    let mut msgs = match &base {
+        Some(b) if b.backend == Backend::Claude => still_queued(Path::new(&b.path), Some(b)),
+        _ => Vec::new(),
+    };
+    msgs.extend(gather(later, Reader::Agent).map_err(|e| format!("reading history: {e}"))?);
     if base.is_none() {
         msgs = history::fit_budget(history::normalize(msgs), budget_chars(target));
     }
@@ -843,7 +858,7 @@ mod tests {
         let pi = Target::parse("pi").unwrap();
         switch(&mut s, &pi).unwrap();
         let first = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
-        // The copy that Claude gets back has the row of the queue too.
+        // The copy that Claude gets back has it as a message, not in a queue.
         switch(&mut s, &Target::parse("claude").unwrap()).unwrap();
         switch(&mut s, &pi).unwrap();
         let again = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
@@ -858,6 +873,69 @@ mod tests {
         assert!(at("still waiting") < at("This conversation was moved"));
         assert_eq!(count(&again, "taken in"), 1);
         assert_eq!(count(&again, "still waiting"), 1);
+    }
+
+    /// A Claude session in `tmp` with "still waiting" in its queue.
+    fn claude_with_a_queue(name: &str, tmp: &Path) -> Session {
+        let cwd = tmp.to_string_lossy().to_string();
+        let dir = history::claude_project_dir(&cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Session::new(name.into(), "p".into(), cwd, Backend::Claude);
+        let rows = [
+            serde_json::json!({"type": "user", "uuid": "u1",
+                "message": {"role": "user", "content": "start"}}),
+            serde_json::json!({"type": "queue-operation",
+                "operation": "enqueue", "content": "still waiting"}),
+        ];
+        let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+        std::fs::write(dir.join(format!("{}.jsonl", s.id)), text).unwrap();
+        s
+    }
+
+    /// Switch `s` to `target`; the new agent's file.
+    fn switched(s: &mut Session, target: &str) -> PathBuf {
+        switch(s, &Target::parse(target).unwrap()).unwrap();
+        PathBuf::from(&s.segments.last().unwrap().path)
+    }
+
+    fn times_waiting(file: &Path) -> usize {
+        let text = std::fs::read_to_string(file).unwrap();
+        text.matches("still waiting").count()
+    }
+
+    #[test]
+    fn a_queued_message_reaches_a_third_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = claude_with_a_queue("queued-2", tmp.path());
+        switched(&mut s, "pi");
+        let codex = switched(&mut s, "codex");
+        let times = times_waiting(&codex);
+        std::fs::remove_file(&codex).unwrap();
+        std::fs::remove_dir_all(history::claude_project_dir(&s.worktree_path)).unwrap();
+        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
+        assert_eq!(times, 1);
+    }
+
+    #[test]
+    fn a_queued_message_comes_back_to_claude() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = claude_with_a_queue("queued-3", tmp.path());
+        switched(&mut s, "pi");
+        let claude = switched(&mut s, "claude");
+        let rows = std::fs::read_to_string(&claude).unwrap();
+        let types: Vec<_> = rows
+            .lines()
+            .filter(|l| l.contains("still waiting"))
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["type"].clone())
+            .collect();
+        let pending = history::claude_pending(&claude);
+        let again = times_waiting(&switched(&mut s, "pi"));
+        std::fs::remove_dir_all(history::claude_project_dir(&s.worktree_path)).unwrap();
+        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
+        assert_eq!(types, ["user"]);
+        assert_eq!(rows.matches("still waiting").count(), 1);
+        assert!(pending.is_empty(), "{pending:?}");
+        assert_eq!(again, 1);
     }
 
     const FAILED: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 400"}]}}"#;

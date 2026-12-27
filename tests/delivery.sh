@@ -7,11 +7,12 @@
 #   bash tests/delivery.sh            every part
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
-#                                     marks, suspend, broken, stall, stop)
+#                                     marks, suspend, broken, stall, stop,
+#                                     queued)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -815,6 +816,67 @@ test_stop() {
     exec 9>&-
     check "h: switched" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
     check "h: goes on with that transcript" "$(field external_id) $(field origin)" "$ID {'kind': 'resumed'}"
+}
+# user_rows <text>...: the `user` rows that hold every <text>.
+user_rows() {
+    python3 - "$TRANSCRIPT" "$@" <<'EOF'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+texts = [r["message"]["content"] for r in rows if r["type"] == "user"]
+print(sum(all(t in text for t in sys.argv[2:]) for text in texts))
+EOF
+}
+user_rows_are() { [ "$(user_rows "${@:2}")" = "$1" ]; } # user_rows_are <n> <text>...
+# A busy agent with <text>... in its queue; the next one starts in mode `box`.
+queue_in_busy() { # queue_in_busy <text>...
+    local text
+    reset busy
+    for text in "$@"; do send "$text"; done
+    check "queued: no user row yet" "$(user_rows "$1") $(count "$1" "$TRANSCRIPT")" "0 1"
+    echo box > "$HOME/fake-mode"
+}
+box_drawn() { grep -qF "auto mode on" <<<"$(screen)"; }
+# Wait for the first row; a second one would come within the seconds after it.
+settled_rows() { until_true 30 user_rows_are 1 "$@" || true; sleep 3; user_rows "$@"; }
+
+test_queued() {
+    echo "--- a message in the queue of a Claude Code that ends ---"
+    queue_in_busy "wait for me"
+    stop_fake
+    "$BIN" resume fake > /dev/null
+    check "stopped: sent again once" "$(settled_rows "wait for me")" 1
+    stop_fake
+    "$BIN" resume fake > /dev/null
+    check "stopped again: runs" "$(until_true 30 box_drawn && echo yes)" yes
+    check "stopped again: not sent again" "$(settled_rows "wait for me")" 1
+
+    queue_in_busy "number one" "number two"
+    stop_fake
+    send "number three"
+    check "a new reply: exit 0" "$RC $OUT" "0 Resumed fake."
+    check "a new reply: the queue goes in as one" "$(settled_rows "number one" "number two")" 1
+    check "a new reply: each text once" \
+        "$(user_rows "number one") $(user_rows "number two") $(user_rows "number three")" "1 1 1"
+    check "a new reply: after the queue" \
+        "$(grep -F '"type": "user"' "$TRANSCRIPT" | tail -2 | grep -o 'number one\|number three' | paste -sd' ')" \
+        "number one number three"
+
+    start_serve
+    queue_in_busy "new model please"
+    check "new model: switch" "$(chat_post model '{"model":"claude:haiku"}')" yes
+    check "new model: switched" "$(until_true 30 field_is model haiku && echo yes || field model)" yes
+    check "new model: sent again once" "$(settled_rows "new model please")" 1
+
+    local log="$HOME/.orchestra/logs/resume.log"
+    queue_in_busy "through a broken start"
+    stop_fake
+    rm -f "$log"; break_claude
+    (until [ -s "$log" ]; do sleep 0.2; done; mend_claude) &
+    local mending=$!
+    "$BIN" resume fake > /dev/null || true
+    wait "$mending"
+    check "broken start: it failed first" "$(has "session=fake  try=1/3" "$(cat "$log")")" yes
+    check "broken start: sent again once" "$(settled_rows "through a broken start")" 1
 }
 arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 

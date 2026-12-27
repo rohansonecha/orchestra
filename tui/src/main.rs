@@ -143,7 +143,8 @@ fn claude_new_cli() -> anyhow::Result<()> {
 /// orchestra tmux pane runs to reopen a Claude Code session. `claude
 /// --resume` refuses a session that is running as a Claude Code background
 /// session, so attach to those instead; a session open in another terminal
-/// is reported rather than resumed twice.
+/// is reported rather than resumed twice. Messages that waited in the queue of
+/// a Claude Code that ended are its first prompt.
 fn claude_open_cli() -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let args: Vec<String> = std::env::args().skip(2).collect();
@@ -170,10 +171,52 @@ fn claude_open_cli() -> anyhow::Result<()> {
             .arg(id)
             .args(claude_policy::args())
             .args(extra)
+            .args(unsent_args(id))
             .exec(),
     };
     // exec only returns on failure.
     Err(anyhow::anyhow!("cannot run claude: {err}"))
+}
+
+/// The arguments that send the messages lost with the last Claude Code of
+/// session `id` again. Its transcript closes them once they are in it.
+fn unsent_args(id: &str) -> Vec<String> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let texts = switch::claude_transcript(&cwd.to_string_lossy(), id)
+        .map(|path| history::claude_unsent(&path, session::unix_now()))
+        .unwrap_or_default();
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    match resend_prompt(&texts, &paths::uploads_dir()) {
+        Ok(prompt) => {
+            eprintln!(
+                "[orchestra] Sending {} queued message(s) again.",
+                texts.len()
+            );
+            vec!["--".into(), prompt]
+        }
+        Err(e) => {
+            eprintln!("[orchestra] could not send the queued messages again: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// The longest prompt passed as an argument, in bytes: Linux allows 131,072.
+const MAX_PROMPT_ARG: usize = 100_000;
+
+/// The prompt that sends `texts` again. A longer one goes in a file in `dir`,
+/// which the prompt names.
+fn resend_prompt(texts: &[String], dir: &std::path::Path) -> std::io::Result<String> {
+    let text = history::resend_text(texts);
+    if text.len() <= MAX_PROMPT_ARG {
+        return Ok(text);
+    }
+    let path = dir.join(format!("queued-{}.md", uuid::Uuid::new_v4()));
+    session::write_prompt(&path, &text)?;
+    let (start, path) = (history::QUEUE_FILE, path.display());
+    Ok(format!("{start}{path}. Read it and answer them."))
 }
 
 /// `orchestra pi-open <session-dir> [pi args...]` — what the pane runs to
@@ -1007,6 +1050,22 @@ mod tests {
             .file_type()
             .is_symlink());
         assert_eq!(std::fs::read_to_string(&light).unwrap(), "{}");
+    }
+
+    #[test]
+    fn a_long_queue_goes_through_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("uploads");
+        assert_eq!(resend_prompt(&["short".into()], &dir).unwrap(), "short");
+        assert!(!dir.exists());
+
+        let long = "x".repeat(100_001);
+        let prompt = resend_prompt(std::slice::from_ref(&long), &dir).unwrap();
+        assert!(prompt.starts_with(history::QUEUE_FILE), "{prompt}");
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(files.len(), 1);
+        assert!(prompt.contains(&*files[0].path().to_string_lossy()));
+        assert_eq!(std::fs::read_to_string(files[0].path()).unwrap(), long);
     }
 
     #[test]
