@@ -1755,31 +1755,26 @@ impl App {
         }
     }
 
-    /// How a session is doing, for cards, tabs and the panel.
+    /// How a session is doing: its one status, for the Sessions list and its
+    /// counts, cards, tabs and the panel. A stopped session is Stopped even
+    /// while `activity` still holds what its pane showed before the stop.
     pub(crate) fn status_of(&self, s: &Session) -> crate::agent_view::Status {
         use crate::agent_view::Status;
         let act = self.activity.get(&s.name);
         if self.switching.contains_key(&s.name) {
             Status::Starting
+        } else if matches!(s.state, SessionState::Completed | SessionState::Failed) {
+            Status::Stopped
         } else if act.is_some_and(|a| a.working) {
             Status::Working
-        } else if act.is_some_and(|a| a.waiting)
-            && !matches!(s.state, SessionState::Completed | SessionState::Failed)
-        {
+        } else if act.is_some_and(|a| a.waiting) {
             Status::Waiting
-        } else if act.is_some_and(|a| a.error.is_some())
-            && !matches!(
-                s.state,
-                SessionState::Completed | SessionState::Failed | SessionState::Initializing
-            )
-        {
+        } else if s.state == SessionState::Initializing {
+            Status::Starting
+        } else if act.is_some_and(|a| a.error.is_some()) {
             Status::Failing
         } else {
-            match s.state {
-                SessionState::Initializing => Status::Starting,
-                SessionState::Completed | SessionState::Failed => Status::Stopped,
-                _ => Status::Ready,
-            }
+            Status::Ready
         }
     }
 
@@ -7216,6 +7211,37 @@ pub(crate) mod tests {
         app.activity.get_mut("a").unwrap().working = false;
         app.sessions[0].state = SessionState::Completed;
         assert_eq!(app.status_of(&app.sessions[0]), Status::Stopped);
+    }
+
+    // Right after /suspend, `activity` still says the session works: it was
+    // counted as working and as stopped, and the ready count went below zero.
+    #[test]
+    fn a_session_suspended_while_busy_is_only_stopped() {
+        use agent_view::Status;
+        for (working, waiting) in [(true, false), (false, true)] {
+            let (mut app, _) = board_app();
+            app.sessions.push(session("chat", SessionState::Completed));
+            app.sessions[0].state = SessionState::Completed; // a task's card
+            for name in ["chat", "a"] {
+                app.activity.insert(
+                    name.into(),
+                    Activity {
+                        working,
+                        waiting,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(app.status_of(&app.sessions[3]), Status::Stopped);
+            assert_eq!(app.status_of(&app.sessions[0]), Status::Stopped);
+            let vm = crate::render::view_model(&app);
+            assert!(
+                vm.subtitle
+                    .starts_with("0 working · 0 ready · 1 stopped · "),
+                "{}",
+                vm.subtitle
+            );
+        }
     }
 
     #[test]

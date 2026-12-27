@@ -13,7 +13,7 @@ use crate::commands;
 use crate::import::ExternalSession;
 use crate::kanban_view;
 use crate::phases::{Phase, ORCHESTRATE_KEY};
-use crate::session::{self, Backend, Session, SessionState};
+use crate::session::{self, Backend, Session};
 use crate::switch;
 use crate::task::Role;
 
@@ -196,27 +196,47 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
     }
 }
 
+/// The counts in the Sessions header. Each session is counted once, under
+/// its one status, so the numbers add up to the number of sessions.
+/// `working` and `ready` always show; the others only when non-zero.
+fn status_counts(statuses: impl Iterator<Item = agent_view::Status>) -> String {
+    use agent_view::Status;
+    let (mut working, mut waiting, mut failing) = (0, 0, 0);
+    let (mut starting, mut ready, mut stopped) = (0, 0, 0);
+    for status in statuses {
+        match status {
+            Status::Working => working += 1,
+            Status::Waiting => waiting += 1,
+            Status::Failing => failing += 1,
+            Status::Starting => starting += 1,
+            Status::Ready => ready += 1,
+            Status::Stopped => stopped += 1,
+            // Not in orchestra: listed in its own groups.
+            Status::Elsewhere => {}
+        }
+    }
+    [
+        (working, "working", true),
+        (waiting, "need input", false),
+        (failing, "failing", false),
+        (starting, "starting", false),
+        (ready, "ready", true),
+        (stopped, "stopped", false),
+    ]
+    .into_iter()
+    .filter(|&(n, _, always)| always || n > 0)
+    .map(|(n, word, _)| format!("{n} {word}"))
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
 /// Build what the main list shows this frame.
 pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     use agent_view::{Group, Row, Status};
-    let working = |s: &Session| app.activity.get(&s.name).is_some_and(|a| a.working);
-    let waiting = |s: &Session| app.activity.get(&s.name).is_some_and(|a| a.waiting);
     let session_row = |s: &Session| -> Row {
         let act = app.activity.get(&s.name);
         let switching = app.switching.get(&s.name);
-        let status = if s.state == SessionState::Completed || s.state == SessionState::Failed {
-            Status::Stopped
-        } else if switching.is_some() || s.state == SessionState::Initializing {
-            Status::Starting
-        } else if working(s) {
-            Status::Working
-        } else if waiting(s) {
-            Status::Waiting
-        } else if app.status_of(s) == Status::Failing {
-            Status::Failing
-        } else {
-            Status::Ready
-        };
+        let status = app.status_of(s);
         let agent = switch::Target {
             backend: s.backend,
             model: s
@@ -386,23 +406,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
         external_group(Backend::Codex, "Codex"),
         external_group(Backend::Pi, "pi"),
     ];
-    let n_working = qq_sessions.iter().filter(|s| working(s)).count();
-    let n_stopped = qq_sessions
-        .iter()
-        .filter(|s| matches!(s.state, SessionState::Completed | SessionState::Failed))
-        .count();
-    let n_waiting = qq_sessions
-        .iter()
-        .filter(|s| {
-            waiting(s) && !matches!(s.state, SessionState::Completed | SessionState::Failed)
-        })
-        .count();
-    let n_ready = qq_sessions.len() - n_working - n_waiting - n_stopped;
-    let stopped = if n_stopped > 0 {
-        format!(" · {n_stopped} stopped")
-    } else {
-        String::new()
-    };
+    let counts = status_counts(qq_sessions.iter().map(|s| app.status_of(s)));
     let task_count = app.sessions.iter().filter(|s| app.is_task(s)).count();
     let default = switch::Target {
         backend: app.config.default_backend,
@@ -446,14 +450,7 @@ pub(crate) fn view_model(app: &App) -> agent_view::ViewModel {
     agent_view::ViewModel {
         title,
         new_build: app.new_build,
-        subtitle: format!(
-            "{n_working} working{} · {n_ready} ready{stopped} · {place}",
-            if n_waiting > 0 {
-                format!(" · {n_waiting} need input")
-            } else {
-                String::new()
-            }
-        ),
+        subtitle: format!("{counts} · {place}"),
         hint: format!(
             "enter opens · ctrl+s switches · tab → kanban ({task_count} items) · ? for shortcuts"
         ),
@@ -1131,6 +1128,18 @@ pub(crate) fn panel_meta(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn status_counts_counts_each_session_once() {
+        use crate::agent_view::Status::*;
+        let counts = |s: &[crate::agent_view::Status]| super::status_counts(s.iter().copied());
+        assert_eq!(counts(&[]), "0 working · 0 ready");
+        assert_eq!(counts(&[Stopped]), "0 working · 0 ready · 1 stopped");
+        assert_eq!(
+            counts(&[Working, Waiting, Failing, Starting, Ready, Ready, Stopped]),
+            "1 working · 1 need input · 1 failing · 1 starting · 2 ready · 1 stopped"
+        );
+    }
+
     #[test]
     fn panel_meta_names_the_tmux_session() {
         let m = |held| {
