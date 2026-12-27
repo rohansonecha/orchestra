@@ -400,17 +400,17 @@ fn switch_chat(id: &str, v: &Value) -> Answer {
 }
 
 /// Switch `s`, which keeps running until its new transcript is written, and
-/// restart it. On an error in the first part nothing has changed.
+/// restart it.
 fn run_switch(mut s: Session, target: &Target) -> Result<(), String> {
-    switch::switch(&mut s, target).map_err(|e| format!("Not switched: {e}"))?;
-    // Not while a message is on its way to the old agent: it would be lost.
     let id = s.id.clone();
-    switch::restart_when_free(&mut s, || set_waits(&id)).map_err(|e| match e {
-        switch::RestartError::Deleted => "Not switched: the chat was deleted".into(),
-        switch::RestartError::NotStarted(e) => {
-            format!("Switched, but the agent did not start: {e}")
+    match switch::switch_when_free(&mut s, target, || set_waits(&id)) {
+        Ok(_) => Ok(()),
+        Err(switch::SwitchError::Failed(e)) => Err(format!("Not switched: {e}")),
+        Err(switch::SwitchError::Deleted) => Err("Not switched: the chat was deleted".into()),
+        Err(switch::SwitchError::NotStarted { error, .. }) => {
+            Err(format!("Switched, but the agent did not start: {error}"))
         }
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------

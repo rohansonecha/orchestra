@@ -47,6 +47,7 @@ EOF
 # A new project orchestrator runs pi, with its first message as last argument.
 cat > "$HOME/bin/pi" <<'EOF'
 #!/bin/bash
+case "$*" in *--list-models*) printf 'provider model context\nsail zai/GLM 1M\n'; exit ;; esac
 echo "${!#}" >> "$HOME/fake-entered"
 printf '%s\n' hello pi box
 exec sleep 600
@@ -778,6 +779,30 @@ test_stop() {
     check "f: the model is unchanged" "$(field model)" None
     check "f: a new switch" "$(chat_post model "$haiku")" yes
     check "f: switched within 15 s" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
+    until_true 30 chat_field_is switching None || true
+
+    typed_to_frozen "before the other agent" stop-msg-g
+    check "g: switch to pi" "$(chat_post model '{"model":"pi"}')" yes
+    check "g: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    thaw
+    check "g: switched after it" "$(until_true 30 field_is backend pi && echo yes || field backend)" yes
+    check "g: in the old transcript once" "$(count "before the other agent" "$TRANSCRIPT")" 1
+    check "g: in the new transcript once" \
+        "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -cF "before the other agent" || true)" 1
+    until_true 30 chat_field_is switching None || true
+
+    # The first message of a new chat makes its transcript during the wait.
+    outbox "delete from outbox"
+    reset box
+    sed -i 's/"external_id":"[^"]*",//' "$STATE"
+    mv "$TRANSCRIPT" "$HOME/first.jsonl"
+    exec 9>"$HOME/.orchestra/locks/deliver-fake.lock"; flock -s 9
+    check "h: switch" "$(chat_post model "$haiku")" yes
+    check "h: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    mv "$HOME/first.jsonl" "$TRANSCRIPT"
+    exec 9>&-
+    check "h: switched" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
+    check "h: goes on with that transcript" "$(field external_id) $(field origin)" "$ID {'kind': 'resumed'}"
 }
 arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 

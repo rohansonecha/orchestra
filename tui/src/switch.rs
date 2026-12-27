@@ -494,7 +494,7 @@ pub fn keep_name(switched: &mut Session, now: &Session) {
 
 /// Why `restart` left no agent running.
 #[derive(Debug, PartialEq, Eq)]
-pub enum RestartError {
+enum RestartError {
     /// The session was deleted meanwhile.
     Deleted,
     /// Saved on its new agent, which did not start.
@@ -502,7 +502,7 @@ pub enum RestartError {
 }
 
 /// Save a switched session and restart it on its new agent.
-pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
+fn restart(sess: &mut Session) -> Result<(), RestartError> {
     sess.state = session::SessionState::Initializing;
     sess.stopped = None;
     // Before the old agent stops: whoever resumes the session in between
@@ -544,26 +544,63 @@ pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
 /// How long a switch waits for a message on its way to the old agent.
 const MESSAGE_WAIT: Duration = Duration::from_secs(60);
 
-/// `restart`, but not while a message is on its way to the old agent, for at
-/// most `MESSAGE_WAIT`. `waits` is called once, when it has to wait.
-pub fn restart_when_free(sess: &mut Session, waits: impl FnOnce()) -> Result<(), RestartError> {
+/// Why `switch_when_free` did not end with the new agent running.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwitchError {
+    /// Not switched: the session is as it was.
+    Failed(String),
+    /// The session was deleted meanwhile.
+    Deleted,
+    /// Switched and saved, but the new agent did not start.
+    NotStarted { summary: String, error: String },
+}
+
+/// `switch` the saved session of `sess` and restart its agent, but not while a
+/// message is on its way to the old one, for at most `MESSAGE_WAIT`: the new
+/// agent gets that message with the history. `waits` is called once, when it
+/// has to wait. A session stopped meanwhile stays stopped, on the new agent.
+/// Returns a one-line summary.
+pub fn switch_when_free(
+    sess: &mut Session,
+    target: &Target,
+    waits: impl FnOnce(),
+) -> Result<String, SwitchError> {
+    let id = sess.id.clone();
+    let saved = || spawn::find_session(&id).ok_or(SwitchError::Deleted);
+    let stopped = saved()?.stopped;
     let deadline = Instant::now() + MESSAGE_WAIT;
     let mut waits = Some(waits);
-    loop {
-        // Renamed or deleted meanwhile, here or by another process.
-        let now = spawn::find_session(&sess.id).ok_or(RestartError::Deleted)?;
-        keep_name(sess, &now);
-        // `orchestra rename` moves the worktree and its branch too.
-        sess.worktree_path = now.worktree_path;
-        sess.branch = now.branch;
-        let lock = commands::try_stop_lock(&sess.name);
+    let _lock = loop {
+        // By its name now: it may be renamed meanwhile.
+        let lock = commands::try_stop_lock(&saved()?.name);
         if lock.is_some() || Instant::now() >= deadline {
-            return restart(sess);
+            break lock;
         }
         if let Some(waits) = waits.take() {
             waits();
         }
         std::thread::sleep(Duration::from_millis(250));
+    };
+    *sess = saved()?;
+    let summary = switch(sess, target).map_err(SwitchError::Failed)?;
+    // After the time limit nothing holds the lock: it may have changed again.
+    let now = saved()?;
+    keep_name(sess, &now);
+    // `orchestra rename` moves the worktree and its branch too.
+    sess.worktree_path = now.worktree_path;
+    sess.branch = now.branch;
+    if now.stopped.is_some() && now.stopped != stopped {
+        sess.stopped = now.stopped;
+        sess.state = session::SessionState::Completed;
+        if !session::save_agent(sess) {
+            return Err(SwitchError::Deleted);
+        }
+        return Ok(format!("{summary} (stopped, as you asked)"));
+    }
+    match restart(sess) {
+        Ok(()) => Ok(summary),
+        Err(RestartError::Deleted) => Err(SwitchError::Deleted),
+        Err(RestartError::NotStarted(error)) => Err(SwitchError::NotStarted { summary, error }),
     }
 }
 

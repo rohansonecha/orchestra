@@ -309,7 +309,7 @@ pub(crate) struct ResumeDone {
 }
 
 pub(crate) enum SwitchResult {
-    /// Switched, and its new agent runs.
+    /// Switched, and its new agent runs, unless it was stopped meanwhile.
     Switched(String),
     /// Switched and saved, but the new agent did not start.
     NotStarted(String),
@@ -327,15 +327,12 @@ fn switch_and_restart(
     target: &switch::Target,
     waits: impl FnOnce(),
 ) -> SwitchResult {
-    let summary = match switch::switch(sess, target) {
-        Ok(summary) => summary,
-        Err(e) => return SwitchResult::Failed(e),
-    };
-    match switch::restart_when_free(sess, waits) {
-        Ok(()) => SwitchResult::Switched(summary),
-        Err(switch::RestartError::Deleted) => SwitchResult::Deleted,
-        Err(switch::RestartError::NotStarted(e)) => {
-            SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}"))
+    match switch::switch_when_free(sess, target, waits) {
+        Ok(summary) => SwitchResult::Switched(summary),
+        Err(switch::SwitchError::Failed(e)) => SwitchResult::Failed(e),
+        Err(switch::SwitchError::Deleted) => SwitchResult::Deleted,
+        Err(switch::SwitchError::NotStarted { summary, error }) => {
+            SwitchResult::NotStarted(format!("{summary} — but restarting failed: {error}"))
         }
     }
 }
@@ -3555,10 +3552,18 @@ impl App {
             !l.is_empty()
         });
         while let Ok(done) = self.sent_rx.try_recv() {
+            // Up removes the row of a message it takes back, also of one that
+            // had failed before this was read.
+            let taken_back = done
+                .row
+                .as_ref()
+                .is_some_and(|row| !self.sending_rows.iter().any(|(_, id)| id == row));
             self.sending_rows
                 .retain(|(_, id)| Some(id) != done.row.as_ref());
             // Taken back by Up: already out of `sending` and in the reply box.
-            if matches!(done.result, Err(commands::SendError::Cancelled)) {
+            if matches!(done.result, Err(commands::SendError::Cancelled))
+                || (taken_back && done.result.is_err())
+            {
                 self.mark_preview_stale(&done.sid);
                 self.activity_scanned = None;
                 continue;
@@ -9290,6 +9295,8 @@ pub(crate) mod tests {
         app.rhs_owner = Some(sid.clone());
         let row = app.store_reply(&sid, &Message::typed("more"));
         assert!(row.is_some() && app.db.outbox_waits(&sid));
+        app.sending_rows
+            .push((queued_state(commands::SEND_TYPING), row.clone().unwrap()));
         app.sent_tx
             .send(SentReply {
                 session: app.sessions[idx].name.clone(),
@@ -9305,6 +9312,36 @@ pub(crate) mod tests {
         app.poll_sent();
         assert_eq!(app.rhs_input, "more");
         assert!(app.db.outbox_rows().is_empty());
+    }
+
+    #[test]
+    fn a_failed_reply_that_up_took_is_in_the_reply_box_once() {
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
+        let text = Message::typed("edit me");
+        let row = app.store_reply(&sid, &text).unwrap();
+        // The send has failed, and the board has not read that yet.
+        let state = queued_state(commands::SEND_PENDING);
+        app.sending
+            .insert(name.clone(), vec![(text.clone(), state.clone())]);
+        app.sending_rows.push((state, row.clone()));
+        app.sent_tx
+            .send(SentReply {
+                session: name,
+                sid,
+                title: "t".into(),
+                text,
+                before: 0,
+                result: Err(commands::SendError::NotTyped("stopped".into())),
+                typed: None,
+                row: Some(row),
+            })
+            .unwrap();
+        app.pull_back_queued();
+        app.poll_sent();
+        assert_eq!(app.rhs_input, "edit me");
+        assert!(app.sending.is_empty() && app.db.outbox_rows().is_empty());
     }
 
     #[test]
