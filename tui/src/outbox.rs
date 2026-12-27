@@ -257,6 +257,11 @@ pub enum IfGone {
     Refuse,
 }
 
+/// Why a switch does not send what was in the queue of a Codex whose turn
+/// cannot be ended.
+const MAY_HAVE_IT: &str =
+    "Codex may still have this message; check the chat before sending it again";
+
 /// Store what an agent that ends had in its queue, `queued`: the texts as one
 /// `MOVED` message in `state`, each command as a `COMMAND`. Of a busy pi or
 /// Codex, `from` are the `QUEUED` rows of these texts, which this replaces.
@@ -300,6 +305,9 @@ pub fn store_moved(
         // A second earlier: the agent had these before anything that is still
         // to be sent, also what was stored in the same second.
         moved.created_at = oldest.map_or(moved.created_at, |at| at.saturating_sub(1));
+        if state == FAILED {
+            moved.error = MAY_HAVE_IT.into();
+        }
         moved
     });
     rows.extend(moved.clone());
@@ -1274,6 +1282,20 @@ mod tests {
         ] {
             assert_eq!(taken(&one, &[text]), [false], "{text}");
         }
+    }
+
+    #[test]
+    fn a_message_that_codex_may_still_have_is_not_sent() {
+        let db = Db::open_in_memory().unwrap();
+        let queued = ["a".to_string(), "b".to_string()];
+        store_moved(&db, "s", &queued, &[], None, FAILED, IfGone::Insert).unwrap();
+        let rows = db.outbox_rows();
+        assert_eq!(texts(&rows), ["a\n\nb"]);
+        assert_eq!(
+            (rows[0].state.as_str(), rows[0].error.as_str()),
+            (FAILED, MAY_HAVE_IT)
+        );
+        assert!(db.outbox_moved("s").is_empty());
     }
 
     /// A pi session with a transcript of its own, removed when dropped.

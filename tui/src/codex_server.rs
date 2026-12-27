@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -171,7 +172,7 @@ fn ended(child: &mut Child) -> bool {
 /// The thread of a local Codex session, None when it has none yet. An error
 /// when it can be the one of another session: Codex picks the id, and orchestra
 /// can only guess it by the folder until it is saved.
-fn own_thread(sess: &Session) -> Result<Option<String>, &'static str> {
+pub fn own_thread(sess: &Session) -> Result<Option<String>, &'static str> {
     if sess.remote || sess.backend != Backend::Codex {
         return Ok(None);
     }
@@ -213,6 +214,54 @@ fn own_thread_of(
         return Err("the thread of its folder can be another session's");
     }
     Ok(Some(id.clone()))
+}
+
+/// How often `save_thread_ids` looks.
+const SAVE_EVERY_SECS: u64 = 10;
+static NEXT_SAVE: AtomicU64 = AtomicU64::new(0);
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+/// Called by the watcher every 5 s: saves the thread id of each running Codex
+/// session that has none yet, before a later chat in its folder makes the guess
+/// unclear. On a thread of its own, since it reads Codex's files.
+pub fn save_thread_ids(now: u64) {
+    if now < NEXT_SAVE.load(Ordering::SeqCst) || SAVING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    NEXT_SAVE.store(now + SAVE_EVERY_SECS, Ordering::SeqCst);
+    std::thread::spawn(|| {
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                SAVING.store(false, Ordering::SeqCst);
+            }
+        }
+        let _done = Done;
+        let live = session::tmux_sessions();
+        for mut sess in session::load_sessions_with(&live) {
+            if lacks_thread_id(&sess) && live.contains_key(&sess.name) {
+                if let Ok(Some(id)) = own_thread(&sess) {
+                    save_thread_id(&mut sess, &id);
+                }
+            }
+        }
+    });
+}
+
+fn lacks_thread_id(sess: &Session) -> bool {
+    !sess.remote && sess.backend == Backend::Codex && sess.external_id.is_none()
+}
+
+/// Save `id` as the thread of `sess`, unless it was switched or got one
+/// meanwhile, or another session has that thread now.
+fn save_thread_id(sess: &mut Session, id: &str) {
+    session::update(sess, |s| {
+        let others = session::load_sessions_with(&HashMap::new());
+        let mut others = others.iter().filter(|o| o.id != s.id);
+        if lacks_thread_id(s) && !others.any(|o| o.external_id.as_deref() == Some(id)) {
+            s.external_id = Some(id.to_string());
+        }
+    });
 }
 
 /// The turn that the daemon runs for `sess`.

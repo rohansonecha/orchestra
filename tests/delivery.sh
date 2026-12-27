@@ -1235,6 +1235,28 @@ fake_agent_pid() {
     done
 }
 
+forget_thread() {
+    python3 - "$STATE" <<'EOF'
+import json, os, sys
+with open(sys.argv[1]) as f:
+    state = json.load(f)
+state["external_id"] = None
+with open(sys.argv[1] + ".new", "w") as f:
+    json.dump(state, f)
+os.rename(sys.argv[1] + ".new", sys.argv[1])
+EOF
+}
+later_chat() { # another Codex chat in the folder of the session
+    python3 - "$HOME" "$(field worktree_path)" <<'EOF'
+import json, sys
+home, cwd = sys.argv[1:]
+thread, at = "0197cccc-1111-7222-8333-444444444444", "2026-12-02T00:00:00.000Z"
+meta = {"id": thread, "timestamp": at, "cwd": cwd, "source": "cli"}
+with open(f"{home}/.codex/sessions/2026/12/01/rollout-2026-12-02T00-00-00-{thread}.jsonl", "w") as f:
+    f.write(json.dumps({"timestamp": at, "type": "session_meta", "payload": meta}) + "\n")
+EOF
+}
+
 # pi and Codex keep a message in memory until their next step.
 test_memory() {
     echo "--- a message in the queue of a pi or Codex that ends ---"
@@ -1302,6 +1324,27 @@ test_memory() {
             "turn/interrupt thread/backgroundTerminals/clean"
     done
     rm "$HOME/fake-daemon"
+
+    # A session that has not saved the thread that Codex picked.
+    busy_agent l codex; queue_up "one l"
+    local thread_l; thread_l="$(field external_id)"
+    forget_thread
+    until_true 40 field_is external_id "$thread_l" || true
+    check "l: the watcher saves the thread" "$(field external_id)" "$thread_l"
+    later_chat
+    sleep 12
+    check "l: also with a later chat in the folder" "$(field external_id)" "$thread_l"
+    # Unclear now: Codex may go on with the message.
+    forget_thread
+    sleep 12
+    check "l: an unclear thread is not saved" "$(field external_id)" None
+    rm "$HOME/fake-entered"
+    switched_to l pi backend pi
+    sleep 6
+    check "l: not sent" "$(queued_rows) $(entered)" "moved|failed|one l "
+    check "l: why" "$(outbox "select error from outbox")" \
+        "Codex may still have this message; check the chat before sending it again"
+    outbox "delete from outbox"
 
     busy_agent i pi; queue_up "one i"
     stop_busy i

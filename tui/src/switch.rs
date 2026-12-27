@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::codex_server;
 use crate::commands;
 use crate::config::{self, Config};
 use crate::db::Db;
@@ -638,6 +639,9 @@ pub fn switch_when_free(
     *sess = saved()?;
     let cut = cut_off(sess);
     let mut old = sess.clone_for_read();
+    // Its thread is unclear: its turn is not ended, and Codex goes on to what is
+    // in its queue.
+    let goes_on = codex_server::own_thread(sess).is_err();
     let done = switch(sess, target).map_err(SwitchError::Failed)?;
     let Switched {
         summary,
@@ -663,16 +667,17 @@ pub fn switch_when_free(
     let prompt = (sess.carried.as_deref())
         .filter(|_| cut)
         .map(continue_prompt);
-    let moved = outbox::store_moved(
-        &db,
-        &sess.id,
-        &queued,
-        &from,
-        prompt.as_deref(),
-        outbox::SENDING,
-        outbox::IfGone::Insert,
-    )
-    .map_err(|e| not_kept(e.to_string()))?;
+    let store = |queued: &[String], from: &[outbox::OutRow], prompt: Option<&str>, state: &str| {
+        let insert = outbox::IfGone::Insert;
+        outbox::store_moved(&db, &sess.id, queued, from, prompt, state, insert)
+            .map_err(|e| not_kept(e.to_string()))
+    };
+    let moved = if goes_on && !from.is_empty() {
+        store(&queued, &from, None, outbox::FAILED)?;
+        store(&[], &[], prompt.as_deref(), outbox::SENDING)?
+    } else {
+        store(&queued, &from, prompt.as_deref(), outbox::SENDING)?
+    };
     let moved = moved.map(|(id, text)| {
         sess.carried = Some(text);
         id
