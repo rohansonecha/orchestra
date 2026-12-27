@@ -148,6 +148,9 @@ is "rename" "$(code "$(api POST "chats/$CHAT/rename" '{"title":"Login"}')")" 200
 is "renamed" "$(state "v['tasks'][0]['title']")" Login
 
 echo "--- stop, resume, switch ---"
+# A stop while one is being typed leaves its delivery, and the switch, waiting for a minute.
+none_waits() { [ "$(sql "select count(*) from outbox")" = 0 ]; }
+soon "the agent has its notices" 30 none_waits
 is "stop" "$(code "$(api POST "chats/$CHAT/stop")")" 200
 is "stopped" "$(state "v['chats'][0]['status']")" stopped
 is "resume" "$(code "$(api POST "chats/$CHAT/resume")")" 200
