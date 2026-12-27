@@ -42,7 +42,7 @@ jobs:
           left="$(ls -A "$TMPDIR")"
           [ -z "$left" ] || { echo "tests left in the temp dir:"; echo "$left"; exit 1; }
       - name: phone page
-        run: for t in ../tests/pwa_*.mjs ../tests/web/*.mjs; do case "${t##*/}" in mock.mjs|browser.mjs) ;; *) node "$t" || exit 1 ;; esac; done
+        run: for t in ../tests/pwa_*.mjs ../tests/web/*.mjs; do case "${t##*/}" in mock.mjs|browser.mjs|push_real.mjs) ;; *) node "$t" || exit 1 ;; esac; done
       - name: pi extension
         run: node ../tests/image_limit.mjs
       - name: artifact gate
@@ -113,7 +113,7 @@ jobs:
             sudo sed -i '/azure/d' /etc/apt/apt-mirrors.txt
             download 4m
           }
-          "$playwright" install --with-deps --only-shell chromium webkit
+          "$playwright" install --with-deps chromium webkit
       - name: the web GUI in real browsers
         run: SHOTS=/tmp/shots bash tests/web/browser.sh
       - uses: actions/upload-artifact@v4

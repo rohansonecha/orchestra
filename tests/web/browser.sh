@@ -63,7 +63,10 @@ for _ in $(seq 100); do [ -s "$HOME/sail/port" ] && break; sleep 0.1; done
 ORCHESTRA_SAIL_API="http://127.0.0.1:$(cat "$HOME/sail/port")"
 export ORCHESTRA_SAIL_API SAILBOX_ID=sb_self ORCHESTRA_WEB_DIR="$TESTS/../tui/web"
 
-PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+PUSH_PORT="$(free_port)" # browser.mjs has the push service
+export PUSH_PORT ORCHESTRA_PUSH_TEST_ORIGIN="http://127.0.0.1:$PUSH_PORT"
+PORT="$(free_port)"
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 & SERVE=$!
 URL="http://127.0.0.1:$PORT"
 for _ in $(seq 100); do curl -sf -o /dev/null "$URL/manifest.json" && break; sleep 0.1; done

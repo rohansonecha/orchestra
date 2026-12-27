@@ -286,7 +286,20 @@ const docBody = (t, key) => `# ${DOCS.find(d => d[0] === key)[1]}: ${t.title}
 
 const taskOf = id => tasks.find(t => t.id === id);
 const chatOf = id => chats.find(c => c.id === id);
-const state = () => ({ user: 'rohan', host: 'mock', default_model: defaultModel, pi_model: 'sail/open-model-1',
+/** In short what `Facts::needs` in src/web/state.rs does. */
+function needs() {
+  const need = (id, title, why, kind, taskId, chatId) => ({ id, title, why, kind, task_id: taskId, chat_id: chatId, push: kind !== 'stuck', tag: `need-${id}` });
+  const open = tasks.filter(t => !phases.find(p => p.key === t.phase).hidden).map(t => {
+    const asking = t.chats.map(chatOf).find(c => c.status === 'waiting');
+    const n = t.needs_rohan;
+    if (n) return need(t.id, t.title, `Approve the ${n.gate}`, 'approve', t.id, t.chats[0]);
+    if (asking || t.asks.length) return need(t.id, t.title, t.asks[0] || 'Asks a question', 'answer', t.id, asking ? asking.id : t.chats[0]);
+    return t.stuck && need(t.id, t.title, `Stuck: ${t.stuck}`, 'stuck', t.id, t.chats[0]);
+  });
+  const alone = chats.filter(c => !c.task_id && c.status === 'waiting').map(c => need(c.id, c.title, 'Asks a question', 'answer', null, c.id));
+  return [...open.filter(Boolean), ...alone];
+}
+const state = () => ({ needs: needs(), user: 'rohan', host: 'mock', default_model: defaultModel, pi_model: 'sail/open-model-1',
   repos: projects.map(p => p.repo).filter(Boolean), phases, projects, tasks, chats, artifacts, spaces });
 
 function chatBody(id, limit = 150) {
@@ -429,6 +442,7 @@ function dropTask(t) {
 const API = {
   'GET state': state,
   // pi's list is not there at the first question.
+  'GET push': () => ({ key: '', renew: false, devices: [{ id: 'd1', name: 'iPhone', created_at: ago(9000), sent_at: ago(42), error: '' }] }),
   'GET models': () => ({ groups: modelsAsked++ ? models.groups : models.groups.slice(0, 2), loading: modelsAsked === 1 }),
   'PUT default-model': (_, b) => { defaultModel = b.model; return ok(); },
   'PUT phases/model': (key, b) => { need(phases.find(p => p.key === key), 'phase').model = b.model; return ok(); },
