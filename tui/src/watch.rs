@@ -118,7 +118,7 @@ const LEASE_TRIES: u64 = 8;
 pub fn run() -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     let built = mtime(&exe);
-    let db = Db::open_default().map_err(|e| {
+    let mut db = Db::open_default().map_err(|e| {
         log(&format!("{e}; exiting"));
         anyhow::Error::msg(e)
     })?;
@@ -127,8 +127,27 @@ pub fn run() -> anyhow::Result<()> {
     let mut refused = 0;
     let mut sweeping = false;
     let mut was_stuck = false;
+    let mut lost = false;
     let mut env_backup = crate::env_backup::EnvBackup::default();
     loop {
+        // Writes to a lost file would be seen by nobody.
+        if db.file_lost() {
+            match Db::open_default() {
+                Ok(new) => {
+                    log("the database file was replaced; opened the new one");
+                    db = new;
+                }
+                Err(e) => {
+                    if !lost {
+                        log(&format!("{e}; waiting for it"));
+                    }
+                    lost = true;
+                    std::thread::sleep(Duration::from_secs(TICK_SECS));
+                    continue;
+                }
+            }
+        }
+        lost = false;
         let now = session::unix_now();
         // Then no cleanup and no work on the Sailboxes starts in this pass:
         // the restart waits for them, and work started in every pass would

@@ -67,6 +67,27 @@ rmdir "$DB"; mv "$DB.kept" "$DB"
 if api -sf -o /dev/null "$URL/api/board"; then ok "serve works again with the database back"; else bad "serve works again with the database back" ""; fi
 kill "$SERVE"; wait "$SERVE" 2>/dev/null || true
 
+echo "watch, database lost while it runs"
+orch_test_tmux_reset # a watcher that serve started would hold the lease
+LOG="$HOME/.orchestra/logs/watch.log"
+leased() { [ "$(sqlite3 -cmd '.timeout 5000' "$DB" "select pid from watcher_lease" 2>/dev/null)" = "$WATCH" ]; }
+logged() { grep -qF -- "$1" "$LOG"; }
+rm -f "$DB"*
+"$BIN" phase list > /dev/null
+mkdir -p "$(dirname "$LOG")"; : > "$LOG"
+"$BIN" watch > /dev/null 2>&1 &
+WATCH=$!
+if within 20 leased; then ok "the watcher has the lease"; else bad "the watcher has the lease" "$(cat "$LOG")"; fi
+rm -f "$DB"
+if within 20 logged "$WHY: the file is gone"; then ok "the watcher logs that the file is gone"; else bad "the watcher logs that the file is gone" "$(cat "$LOG")"; fi
+if [ -e "$DB" ]; then bad "the watcher creates no database" "$(ls -la "$HOME/.orchestra")"; else ok "the watcher creates no database"; fi
+rm -f "$DB"*
+"$BIN" phase list > /dev/null
+if within 20 logged "the database file was replaced"; then ok "the watcher logs the new file"; else bad "the watcher logs the new file" "$(cat "$LOG")"; fi
+if within 20 leased; then ok "the watcher has the lease in the new database"; else bad "the watcher has the lease in the new database" "$(cat "$LOG")"; fi
+kill "$WATCH"; wait "$WATCH" 2>/dev/null || true
+: > "$LOG" # "watch logs why" below must not pass on these lines
+
 echo "a database that cannot be opened"
 orch_test_tmux_reset
 rm -f "$DB"*; mkdir "$DB"

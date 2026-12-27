@@ -635,6 +635,8 @@ pub struct Db {
     conn: Connection,
     /// The database file; None in memory.
     path: Option<PathBuf>,
+    /// Device and inode of `path` when it was opened.
+    file_id: Option<(u64, u64)>,
 }
 
 /// Everything the board shows, as `Db::read_board` read it.
@@ -686,6 +688,13 @@ fn created_marker(path: &Path) -> PathBuf {
     let mut marker = path.as_os_str().to_owned();
     marker.push(".created");
     marker.into()
+}
+
+/// Device and inode of the file at `path`.
+fn file_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.dev(), meta.ino()))
 }
 
 impl Db {
@@ -740,17 +749,21 @@ impl Db {
                 if known && matches!(path.try_exists(), Ok(false)) =>
             {
                 let why = format!(
-                    "the file is gone. Put it back, or delete {} to start with an empty one",
-                    marker.display()
+                    "the file is gone. Put it back, or delete {} to start with an empty one. \
+                     Before you restore a backup, stop orchestra and delete {path}-wal and {path}-shm",
+                    marker.display(),
+                    path = path.display()
                 );
                 rusqlite::Error::SqliteFailure(code, Some(why))
             }
             e => e,
         })?;
+        let file_id = file_id(path);
         conn.busy_timeout(Duration::from_secs(5))?;
         let mut db = Self {
             conn,
             path: Some(path.into()),
+            file_id,
         };
         db.init(Some(path))?;
         // A commit then does not wait for the disk while it holds the write
@@ -764,11 +777,23 @@ impl Db {
         Ok(db)
     }
 
+    /// The database file is gone or another one took its place: this
+    /// connection still works, on a file nobody else sees.
+    pub fn file_lost(&self) -> bool {
+        self.path
+            .as_deref()
+            .is_some_and(|p| file_id(p) != self.file_id)
+    }
+
     /// An empty database for tests.
     #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let mut db = Self { conn, path: None };
+        let mut db = Self {
+            conn,
+            path: None,
+            file_id: None,
+        };
         db.init(None)?;
         Ok(db)
     }
@@ -3651,6 +3676,23 @@ mod tests {
         std::fs::remove_file(created_marker(&path)).unwrap();
         let new = Db::open(&path).unwrap().try_list_projects().unwrap();
         assert_eq!(new, ["default"]);
+    }
+
+    #[test]
+    fn an_open_database_knows_its_file_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        let kept = dir.path().join("kept");
+        let copy = dir.path().join("copy");
+        let db = Db::open(&path).unwrap();
+        assert!(!db.file_lost());
+        std::fs::rename(&path, &kept).unwrap();
+        assert!(db.file_lost());
+        std::fs::rename(&kept, &path).unwrap();
+        assert!(!db.file_lost());
+        std::fs::copy(&path, &copy).unwrap();
+        std::fs::rename(&copy, &path).unwrap();
+        assert!(db.file_lost());
     }
 
     #[test]
