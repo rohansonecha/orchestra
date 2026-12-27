@@ -2,8 +2,9 @@
 stdin and stdout to a daemon with the thread that is asked for and a subagent of
 it.
 
-The turn of each runs until its `turn/interrupt`. Each call goes to $HOME/fake-proxy-calls,
-its method and its parameters as JSON.
+The turn of each runs until its `turn/interrupt`, which takes 2 seconds while
+$HOME/fake-slow exists. Each call goes to $HOME/fake-proxy-calls, its method and
+its parameters as JSON.
 """
 
 import base64
@@ -12,6 +13,7 @@ import json
 import os
 import struct
 import sys
+import time
 
 LOG = os.path.expanduser("~/fake-proxy-calls")
 SUBAGENT = "0197bbbb-1111-7222-8333-444444444444"
@@ -77,6 +79,8 @@ while True:
                 "turns": [{"id": "turn-1", "status": "interrupted" if ended else "inProgress"}],
             }
         }
+    elif call["method"] == "turn/interrupt" and os.path.exists(os.path.expanduser("~/fake-slow")):
+        time.sleep(2)
     elif call["method"] == "thread/list":
         result = {"data": [{"id": SUBAGENT, "status": {"type": "active"}}]}
     send({"id": call["id"], "result": result})

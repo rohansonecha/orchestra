@@ -835,6 +835,26 @@ test_stop() {
     exec 9>&-
     check "h: switched" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
     check "h: goes on with that transcript" "$(field external_id) $(field origin)" "$ID {'kind': 'resumed'}"
+
+    # A reply while Codex's daemon still ends the turn: the pane is gone, and the
+    # stop is not saved yet.
+    touch "$HOME/fake-daemon" "$HOME/fake-slow"
+    busy_agent j codex
+    rm -f "$HOME/fake-proxy-calls"
+    chat_post stop > "$HOME/stopped" &
+    local stopping=$!
+    until_true 10 grep -qsF turn/interrupt "$HOME/fake-proxy-calls" || true
+    let_go
+    reply "during the stop" stop-msg-j > /dev/null
+    check "j: the stop still goes on" "$(kill -0 "$stopping" && echo yes) $(field stopped)" "yes None"
+    wait "$stopping"
+    check "j: stopped" "$(cat "$HOME/stopped")" yes
+    until_true 40 agent_rows_are 1 codex assistant "You said: during the stop" || true
+    check "j: answered once" \
+        "$(agent_rows codex user "during the stop") $(agent_rows codex assistant "You said: during the stop")" "1 1"
+    check "j: no row left" "$(rows_left)" ""
+    check "j: runs, and is not saved as stopped" "$(fake_runs) $(field stopped)" "yes None"
+    rm "$HOME/fake-daemon" "$HOME/fake-slow"
 }
 # user_rows <text>...: the `user` rows that hold every <text>.
 user_rows() {

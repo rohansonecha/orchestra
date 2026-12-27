@@ -38,9 +38,11 @@ use crate::commands::{self, Mark, SendError};
 use crate::db::Db;
 use crate::delivery_log;
 use crate::history;
+use crate::lead::LockFile;
 use crate::message::Message;
 use crate::session::{self, Session};
 use crate::spawn;
+use crate::switch;
 
 /// Seconds before a held notice is tried again.
 const RETRY_SECS: u64 = 60;
@@ -244,13 +246,24 @@ pub fn settle(id: &str, sent: &Result<(), String>) {
     });
 }
 
+/// What `store_moved` does when a row it replaces is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfGone {
+    /// Store the message all the same. For a switch, which has read the text
+    /// and holds `switch::try_lock`, so that nobody else moves it: the old
+    /// agent took it in, but the history for the new one may not have it.
+    Insert,
+    /// Store nothing: another process has moved it.
+    Refuse,
+}
+
 /// Store what an agent that ends had in its queue, `queued`: the texts as one
 /// `MOVED` message in `state`, each command as a `COMMAND`. Of a busy pi or
 /// Codex, `from` are the `QUEUED` rows of these texts, which this replaces.
 /// `cut_off` goes first: the prompt for an agent whose turn on an earlier moved
 /// message the switch cut off. The new message's id and its plain text; None
-/// when nothing is to be sent, or another process has moved `from`. On an error
-/// nothing stays stored.
+/// when nothing is to be sent, or a row of `from` is gone and `if_gone` refuses
+/// that. On an error nothing stays stored.
 pub fn store_moved(
     db: &Db,
     session_id: &str,
@@ -258,6 +271,7 @@ pub fn store_moved(
     from: &[OutRow],
     cut_off: Option<&str>,
     state: &str,
+    if_gone: IfGone,
 ) -> rusqlite::Result<Option<(String, String)>> {
     let (commands, texts): (Vec<String>, Vec<String>) = queued
         .iter()
@@ -290,7 +304,7 @@ pub fn store_moved(
     });
     rows.extend(moved.clone());
     let from: Vec<String> = from.iter().map(|r| r.id.clone()).collect();
-    if rows.is_empty() || !db.outbox_replace(&from, &rows)? {
+    if rows.is_empty() || !db.outbox_replace(&from, &rows, if_gone)? {
         return Ok(None);
     }
     Ok(moved.map(|m| (m.id.clone(), m.message().plain())))
@@ -521,6 +535,13 @@ pub enum Queue {
     Later,
     /// It ended without them: they are one `MOVED` message now, `HELD`.
     Moved,
+    /// A switch is at work, which settles them itself.
+    Switching,
+}
+
+/// The right to switch `sess`; None while a switch has it.
+fn switching(sess: &Session) -> Option<LockFile> {
+    switch::try_lock(&sess.id).ok().flatten()
 }
 
 /// Settle the queued messages of `sess`, and take back those of an agent that
@@ -529,6 +550,9 @@ pub fn requeue(db: &Db, sess: &Session) -> Queue {
     let rows = db.outbox_queued(&sess.id);
     if rows.is_empty() {
         return Queue::Empty;
+    }
+    if switching(sess).is_none() {
+        return Queue::Switching;
     }
     let later = || match settle_queued(db, sess).is_empty() {
         true => Queue::Empty,
@@ -564,12 +588,17 @@ pub fn requeue(db: &Db, sess: &Session) -> Queue {
             };
         }
     }
+    // Held until they are stored: a switch that began in between would store
+    // them a second time.
+    let Some(_lock) = switching(sess) else {
+        return Queue::Switching;
+    };
     let left = settle_queued(db, sess);
     if left.is_empty() {
         return Queue::Empty;
     }
     let texts: Vec<String> = left.iter().map(|r| r.message().plain()).collect();
-    match store_moved(db, &sess.id, &texts, &left, None, HELD) {
+    match store_moved(db, &sess.id, &texts, &left, None, HELD, IfGone::Refuse) {
         // None: another process has just moved them.
         Ok(_) => {
             crate::watch::ensure();
@@ -638,7 +667,16 @@ pub fn moved_first(sess: &mut Session) {
         return;
     };
     let ending = Instant::now() + ENDING_WAIT;
-    while requeue(&db, sess) == Queue::Later && still_ending(&db, sess) && Instant::now() < ending {
+    loop {
+        let wait = match requeue(&db, sess) {
+            Queue::Later => still_ending(&db, sess),
+            // Its lock is let go just after its messages are to be sent.
+            Queue::Switching => true,
+            Queue::Empty | Queue::Moved => false,
+        };
+        if !wait || Instant::now() >= ending {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(250));
     }
     let deadline = Instant::now() + MOVED_WAIT;
@@ -1054,7 +1092,7 @@ mod tests {
     fn moved(queued: &[&str], cut_off: Option<&str>) -> (Option<String>, Vec<OutRow>) {
         let db = Db::open_in_memory().unwrap();
         let queued: Vec<String> = queued.iter().map(|t| t.to_string()).collect();
-        let stored = store_moved(&db, "s", &queued, &[], cut_off, SENDING).unwrap();
+        let stored = store_moved(&db, "s", &queued, &[], cut_off, SENDING, IfGone::Refuse).unwrap();
         let rows = db.outbox_rows();
         if let Some((id, text)) = &stored {
             let row = db.outbox_row(id).unwrap();
@@ -1103,7 +1141,16 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let s = Session::new("m".into(), "p".into(), "/tmp".into(), Backend::Pi);
         assert!(!keeps_notice(&db, &s, true));
-        store_moved(&db, &s.id, &["a".to_string()], &[], None, SENDING).unwrap();
+        store_moved(
+            &db,
+            &s.id,
+            &["a".to_string()],
+            &[],
+            None,
+            SENDING,
+            IfGone::Refuse,
+        )
+        .unwrap();
         assert!(keeps_notice(&db, &s, true));
         assert_eq!(notify(&db, &s, "news"), Told::Held);
         let states: Vec<_> = db
@@ -1241,9 +1288,48 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let s = PiSession::new("same-second");
         s.typed(&db, "one", "1 0");
-        store_moved(&db, &s.0.id, &[], &[], Some("go on"), HELD).unwrap();
+        store_moved(&db, &s.0.id, &[], &[], Some("go on"), HELD, IfGone::Refuse).unwrap();
         assert_eq!(requeue(&db, &s.0), Queue::Moved);
         assert_eq!(texts(&db.outbox_moved(&s.0.id)), ["one", "go on"]);
+    }
+
+    #[test]
+    fn a_switch_stores_a_message_that_was_settled_meanwhile() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("settled-in-a-switch");
+        s.typed(&db, "one", "1 0");
+        s.typed(&db, "two", "1 0");
+        let from = settle_queued(&db, &s.0);
+        let queued: Vec<String> = texts(&from).iter().map(|t| t.to_string()).collect();
+        s.takes("one");
+        assert_eq!(texts(&settle_queued(&db, &s.0)), ["two"]);
+        let store = |if_gone| {
+            let prompt = Some("go on");
+            store_moved(&db, &s.0.id, &queued, &from, prompt, SENDING, if_gone).unwrap()
+        };
+        assert_eq!(store(IfGone::Refuse), None);
+        assert_eq!(texts(&db.outbox_rows()), ["two"]);
+        let (_, text) = store(IfGone::Insert).unwrap();
+        assert_eq!(text, "go on\n\none\n\ntwo");
+        assert_eq!(texts(&db.outbox_rows()), [text]);
+    }
+
+    #[test]
+    fn a_switch_settles_the_queue_alone() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("queue-in-a-switch");
+        s.typed(&db, "one", "1 0");
+        s.typed(&db, "two", "1 0");
+        s.takes("one");
+        let lock = switch::try_lock(&s.0.id).unwrap().unwrap();
+        let before = db.outbox_rows();
+        assert_eq!(requeue(&db, &s.0), Queue::Switching);
+        assert_eq!(db.outbox_rows(), before);
+        drop(lock);
+        assert_eq!(requeue(&db, &s.0), Queue::Moved);
+        assert_eq!(texts(&db.outbox_rows()), ["two"]);
+        // Free again for the next switch.
+        assert!(switch::try_lock(&s.0.id).unwrap().is_some());
     }
 
     #[test]

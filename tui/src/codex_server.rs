@@ -3,8 +3,10 @@
 // session, through `codex app-server proxy`: a WebSocket on the program's stdin
 // and stdout.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
-use crate::session::{Backend, Session};
+use crate::session::{self, Backend, Session};
 use crate::switch;
 use crate::watch;
 
@@ -166,21 +168,60 @@ fn ended(child: &mut Child) -> bool {
     }
 }
 
-/// The thread of a local Codex session.
-fn thread_id(sess: &Session) -> Option<String> {
+/// The thread of a local Codex session, None when it has none yet. An error
+/// when it can be the one of another session: Codex picks the id, and orchestra
+/// can only guess it by the folder until it is saved.
+fn own_thread(sess: &Session) -> Result<Option<String>, &'static str> {
     if sess.remote || sess.backend != Backend::Codex {
-        return None;
+        return Ok(None);
     }
-    let from_file = || switch::codex_id(&switch::native_transcript(sess)?);
-    sess.external_id.clone().or_else(from_file)
+    let mut others = session::load_sessions_with(&HashMap::new());
+    others.retain(|s| s.id != sess.id);
+    own_thread_of(sess, &others, || switch::codex_threads(&sess.worktree_path))
+}
+
+/// The pure part: `others` are the other sessions, `threads` the top-level
+/// threads of the session's folder.
+fn own_thread_of(
+    sess: &Session,
+    others: &[Session],
+    threads: impl FnOnce() -> Vec<(i64, String, PathBuf)>,
+) -> Result<Option<String>, &'static str> {
+    let taken = |id: &str| others.iter().any(|s| s.external_id.as_deref() == Some(id));
+    if let Some(id) = &sess.external_id {
+        return match taken(id) {
+            true => Err("another session has the same thread"),
+            false => Ok(Some(id.clone())),
+        };
+    }
+    let mut fit = threads();
+    fit.retain(|(ts, _, _)| switch::may_have_started(sess.created_at, *ts));
+    let (ts, id) = match fit.as_slice() {
+        [] => return Ok(None),
+        [(ts, id, _)] => (*ts, id),
+        _ => return Err("more than one thread of its folder can be its own"),
+    };
+    // One made after this one, and before the thread, has it more likely.
+    let newer = |s: &Session| {
+        s.backend == Backend::Codex
+            && s.external_id.is_none()
+            && s.worktree_path == sess.worktree_path
+            && s.created_at >= sess.created_at
+            && switch::may_have_started(s.created_at, ts)
+    };
+    if taken(id) || others.iter().any(newer) {
+        return Err("the thread of its folder can be another session's");
+    }
+    Ok(Some(id.clone()))
 }
 
 /// The turn that the daemon runs for `sess`.
 pub fn turn(sess: &Session) -> Turn {
-    let Some(id) = thread_id(sess) else {
-        return Turn::None;
-    };
-    with_server(ANSWER_WAIT, move |s| s.turn(&id)).unwrap_or_else(|turn| turn)
+    match own_thread(sess) {
+        Ok(Some(id)) => with_server(ANSWER_WAIT, move |s| s.turn(&id)).unwrap_or_else(|turn| turn),
+        Ok(None) => Turn::None,
+        Err(_) => Turn::Unknown,
+    }
 }
 
 /// The pure part: the turn in the reply to `thread/read`.
@@ -204,8 +245,16 @@ fn running_turn(reply: &Value) -> Turn {
 /// End what the daemon runs for `sess`: its turn with the queue, its commands,
 /// and the same for its subagents.
 pub fn end_session(sess: &Session) {
-    let Some(id) = thread_id(sess) else {
-        return;
+    let id = match own_thread(sess) {
+        Ok(Some(id)) => id,
+        Ok(None) => return,
+        Err(why) => {
+            watch::log(&format!(
+                "{}: what Codex's daemon runs is not ended: {why}",
+                sess.name
+            ));
+            return;
+        }
     };
     let ended = with_server(END_ALL_WAIT, move |server| {
         end_thread(server, &id)?;
@@ -287,6 +336,45 @@ mod tests {
         assert_eq!(thread("notLoaded", turns), Turn::None);
         let error = json!({"id": 2, "error": {"code": -32600, "message": "no such thread"}});
         assert_eq!(running_turn(&error), Turn::Unknown);
+    }
+
+    fn codex(created_at: u64, thread: Option<&str>) -> Session {
+        let mut s = Session::new("s".into(), "p".into(), "/w".into(), Backend::Codex);
+        s.created_at = created_at;
+        s.external_id = thread.map(str::to_string);
+        s
+    }
+
+    fn own(sess: &Session, others: &[Session], threads: &[(i64, &str)]) -> Option<String> {
+        let threads = threads
+            .iter()
+            .map(|(ts, id)| (*ts, id.to_string(), PathBuf::new()));
+        own_thread_of(sess, others, || threads.collect())
+            .ok()
+            .flatten()
+    }
+
+    #[test]
+    fn a_thread_that_two_sessions_have_is_not_ended() {
+        let (a, b) = (codex(100, Some("t1")), codex(100, Some("t1")));
+        assert_eq!(own(&a, &[b], &[]), None);
+        let c = codex(100, Some("t2"));
+        assert_eq!(own(&a, &[c], &[]).as_deref(), Some("t1"));
+        // Only a guess, and saved by another one.
+        assert_eq!(own(&codex(100, None), &[a], &[(101, "t1")]), None);
+    }
+
+    #[test]
+    fn a_guessed_thread_must_be_the_only_one_that_fits() {
+        let s = codex(100, None);
+        let one = [(50, "before"), (101, "t1")];
+        assert_eq!(own(&s, &[], &one).as_deref(), Some("t1"));
+        assert_eq!(own(&s, &[], &[(101, "t1"), (102, "t2")]), None);
+        assert_eq!(own(&s, &[], &[(50, "before")]), None);
+        // A session that never got a message, and a chat started there later.
+        let later = codex(200, None);
+        assert_eq!(own(&s, &[later.clone_for_read()], &[(201, "t2")]), None);
+        assert_eq!(own(&later, &[s], &[(201, "t2")]).as_deref(), Some("t2"));
     }
 
     #[test]

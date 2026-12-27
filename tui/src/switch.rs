@@ -305,6 +305,25 @@ fn discover_codex_thread_in(
     cwd: &str,
     created_at: u64,
 ) -> Option<(String, PathBuf)> {
+    codex_threads_in(codex_home, cwd)
+        .into_iter()
+        .filter(|(ts, _, _)| may_have_started(created_at, *ts))
+        .min_by_key(|(ts, _, _)| *ts)
+        .map(|(_, id, p)| (id, p))
+}
+
+/// Whether a session made at `created_at` can have started a thread at `ts`. A
+/// little slack: the session's clock starts just before codex.
+pub(crate) fn may_have_started(created_at: u64, ts: i64) -> bool {
+    ts + 5 >= created_at as i64
+}
+
+/// The top-level Codex threads started in `cwd`: when, id and file.
+pub(crate) fn codex_threads(cwd: &str) -> Vec<(i64, String, PathBuf)> {
+    codex_threads_in(&paths::codex_dir(), cwd)
+}
+
+fn codex_threads_in(codex_home: &Path, cwd: &str) -> Vec<(i64, String, PathBuf)> {
     // Codex may record the real path of a folder reached through a symlink.
     let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     let real_cwd = real(cwd);
@@ -330,15 +349,13 @@ fn discover_codex_thread_in(
             let ts = chrono::DateTime::parse_from_rfc3339(m.get("timestamp")?.as_str()?)
                 .ok()?
                 .timestamp();
-            // A little slack: the session's clock starts just before codex.
             let id = m.get("id")?.as_str()?.to_string();
-            (ts + 5 >= created_at as i64).then_some((ts, id, p))
+            Some((ts, id, p))
         })
-        .min_by_key(|(ts, _, _)| *ts)
-        .map(|(_, id, p)| (id, p))
+        .collect()
 }
 
-pub(crate) fn codex_id(p: &Path) -> Option<String> {
+fn codex_id(p: &Path) -> Option<String> {
     codex_meta(p, "/payload/id")
 }
 
@@ -496,9 +513,21 @@ pub fn branch_from_path(
 /// The right to switch session `id`, held until dropped; None while any
 /// process (another window, the web GUI) switches it. Hold it from before
 /// the session is read until its agent is restarted and saved.
+///
+/// Tried for `LOCK_WAIT`: `outbox::requeue` holds it for a moment too.
 pub fn try_lock(id: &str) -> Result<Option<crate::lead::LockFile>, String> {
-    crate::lead::try_lock(&format!("switch-{id}"))
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let lock = crate::lead::try_lock(&format!("switch-{id}"))?;
+        if lock.is_some() || Instant::now() >= deadline {
+            return Ok(lock);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
+
+/// How long `try_lock` waits before it takes the lock as held by a switch.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
 
 /// Give `switched` the name and title its session has now (`now`): it may
 /// have been renamed during the switch.
@@ -641,6 +670,7 @@ pub fn switch_when_free(
         &from,
         prompt.as_deref(),
         outbox::SENDING,
+        outbox::IfGone::Insert,
     )
     .map_err(|e| not_kept(e.to_string()))?;
     let moved = moved.map(|(id, text)| {

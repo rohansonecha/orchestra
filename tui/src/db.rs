@@ -14,7 +14,7 @@ use rusqlite::{
 use crate::artifact::Artifact;
 use crate::classify::IngestKind;
 use crate::docwatch::{Wait, WaitState};
-use crate::outbox::OutRow;
+use crate::outbox::{IfGone, OutRow};
 use crate::paths;
 use crate::phases::{target_spec, Phase, Phases};
 use crate::push::{Device, Item};
@@ -1441,16 +1441,22 @@ impl Db {
     }
 
     /// Put the rows `add` in place of the queued rows `remove`, and on the
-    /// disk. False, with nothing changed, when one of those is not there any
-    /// more: another process has moved or settled it.
-    pub fn outbox_replace(&self, remove: &[String], add: &[OutRow]) -> rusqlite::Result<bool> {
+    /// disk. When one of those is not there any more, because another process
+    /// has moved or settled it, `if_gone` decides: false, with nothing changed,
+    /// for `Refuse`.
+    pub fn outbox_replace(
+        &self,
+        remove: &[String],
+        add: &[OutRow],
+        if_gone: IfGone,
+    ) -> rusqlite::Result<bool> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         for id in remove {
             let gone = tx.execute(
                 "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'",
                 params![id],
             )?;
-            if gone == 0 {
+            if gone == 0 && if_gone == IfGone::Refuse {
                 // Dropped without a commit: rolled back.
                 return Ok(false);
             }
@@ -3311,14 +3317,20 @@ mod tests {
         assert!(db.outbox_row("q3").is_none());
 
         let ids = ["q1".to_string(), "q2".to_string()];
-        assert!(db.outbox_replace(&ids, &[row("m1", HELD)]).unwrap());
-        assert!(!db.outbox_replace(&ids, &[row("m2", HELD)]).unwrap());
+        assert!(db
+            .outbox_replace(&ids, &[row("m1", HELD)], IfGone::Refuse)
+            .unwrap());
+        assert!(!db
+            .outbox_replace(&ids, &[row("m2", HELD)], IfGone::Refuse)
+            .unwrap());
         let left: Vec<_> = db.outbox_rows().into_iter().map(|r| r.id).collect();
         assert_eq!(left, ["m1"]);
         // One of two is gone: the other one stays.
         db.outbox_add(&row("q4", QUEUED)).unwrap();
         let ids = ["q4".to_string(), "q1".to_string()];
-        assert!(!db.outbox_replace(&ids, &[row("m3", HELD)]).unwrap());
+        assert!(!db
+            .outbox_replace(&ids, &[row("m3", HELD)], IfGone::Refuse)
+            .unwrap());
         assert!(db.outbox_row("q4").is_some() && db.outbox_row("m3").is_none());
     }
 
