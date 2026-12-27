@@ -603,7 +603,7 @@ pub(crate) fn prompt_file_name(id: &str) -> String {
 }
 
 /// Write `prompt` to `path`, readable by this user only.
-fn write_prompt(path: &Path, prompt: &str) -> std::io::Result<()> {
+pub(crate) fn write_prompt(path: &Path, prompt: &str) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {

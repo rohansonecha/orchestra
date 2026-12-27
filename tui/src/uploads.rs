@@ -64,14 +64,19 @@ pub fn ids(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Delete the images in `dir` last written more than `KEEP` before `now`.
+/// Delete the images in `dir`, and the files with queued messages that
+/// `orchestra claude-open` puts there (`queued-*.md`), last written more than
+/// `KEEP` before `now`.
 pub fn forget_old(dir: &Path, now: SystemTime) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_none_or(|e| e != "jpg") {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let queued = name.starts_with("queued-") && name.ends_with(".md");
+        if !queued && !name.ends_with(".jpg") {
             continue;
         }
         let age = entry
@@ -192,14 +197,21 @@ mod tests {
     fn forget_old_keeps_new_and_other_files() {
         let tmp = tempfile::tempdir().unwrap();
         let id = save(tmp.path(), JPEG).unwrap();
-        let note = tmp.path().join("note.txt");
-        std::fs::write(&note, "x").unwrap();
         let days = |n: u64| SystemTime::now() + Duration::from_secs(n * 24 * 3600);
+        let write = |name: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let (note, other) = (write("note.txt"), write("other.md"));
+        let (queued, new) = (write("queued-x.md"), write("queued-new.md"));
+        let new_file = std::fs::File::options().write(true).open(&new).unwrap();
+        new_file.set_modified(days(30)).unwrap();
         forget_old(tmp.path(), days(29));
-        assert!(file(tmp.path(), &id).is_some());
+        assert!(file(tmp.path(), &id).is_some() && queued.exists());
         forget_old(tmp.path(), days(31));
-        assert!(file(tmp.path(), &id).is_none());
-        assert!(note.exists());
+        assert!(file(tmp.path(), &id).is_none() && !queued.exists());
+        assert!(note.exists() && other.exists() && new.exists());
     }
 
     #[test]

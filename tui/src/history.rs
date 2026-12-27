@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use crate::commands::squash;
 use crate::import::{claude_user_text, codex_content_text, codex_user_text, strip_tagged};
 use crate::message::Message;
 use crate::session::Backend;
@@ -914,63 +915,207 @@ fn cut_at(msgs: &mut Vec<Msg>, (n, blocks): Cut) {
     }
 }
 
+/// The start of the prompt that names a file with the lost messages, for
+/// messages too long for an argument.
+pub const QUEUE_FILE: &str = "My messages that waited when you were restarted are in the file ";
+
+/// How old a lost message may be to be sent again, as in the outbox.
+const UNSENT_SECS: u64 = 7 * 24 * 3600;
+
 /// Messages the user sent to a busy Claude Code session that it has not
 /// taken in yet, oldest first. Claude Code logs each as an `enqueue` when
 /// it is sent and closes it with a `remove` (taken in, or taken back for
-/// editing), a `dequeue` (delivered as the next turn) or `popAll`.
+/// editing), `popAll`, or a `dequeue` and then the prompt's own row. Its queue
+/// is only in memory: a message still here when it ends is lost, until
+/// `orchestra claude-open` sends it again (`claude_unsent`).
 pub fn claude_pending(path: &Path) -> Vec<String> {
     claude_pending_from(path, 0)
 }
 
 /// `claude_pending` of the messages sent after the first `from` lines.
 pub fn claude_pending_from(path: &Path, from: usize) -> Vec<String> {
+    claude_queue(path, from).pending()
+}
+
+/// `claude_pending` of a Claude Code that has ended, to send again: only what
+/// was sent in the 7 days before `now` (unix seconds).
+pub fn claude_unsent(path: &Path, now: u64) -> Vec<String> {
+    let recent = |q: &&Queued| {
+        chrono::DateTime::parse_from_rfc3339(&q.at)
+            .is_ok_and(|t| t.timestamp() >= now.saturating_sub(UNSENT_SECS) as i64)
+    };
+    let queue = claude_queue(path, 0);
+    queue
+        .typed()
+        .filter(recent)
+        .map(|q| q.text.clone())
+        .collect()
+}
+
+/// The prompt that sends `texts` again: one message, a blank line between
+/// them. Several never start with a command, which would take the rest as its
+/// arguments.
+pub fn resend_text(texts: &[String]) -> String {
+    let joined = texts.join("\n\n");
+    if texts.len() > 1 && joined.starts_with(['/', '!']) {
+        return format!("Sent before you were restarted:\n\n{joined}");
+    }
+    joined
+}
+
+fn claude_queue(path: &Path, from: usize) -> ClaudeQueue {
     let mut queue = ClaudeQueue::default();
     for e in read_lines(path).unwrap_or_default().iter().skip(from) {
         queue.line(e);
     }
-    queue.pending()
+    queue
 }
 
-/// `claude_pending`, line by line.
+/// `claude_pending`, line by line. It takes every row of the transcript: a
+/// prompt's row says which messages Claude Code took in, also the ones that
+/// orchestra sent again after a restart.
 #[derive(Default)]
 pub struct ClaudeQueue {
-    /// Empty for what the user did not type (task notifications).
-    open: Vec<String>,
+    /// Also what the user did not type (task notifications).
+    open: Vec<Queued>,
+    /// A `dequeue` whose prompt row has not come yet.
+    dequeued: bool,
+}
+
+struct Queued {
+    text: String,
+    /// The row's `timestamp`; empty when it has none.
+    at: String,
 }
 
 impl ClaudeQueue {
     pub fn line(&mut self, e: &Value) {
-        if e.get("type").and_then(Value::as_str) != Some("queue-operation") {
-            return;
+        match e.get("type").and_then(Value::as_str) {
+            Some("queue-operation") => self.operation(e),
+            Some("user") => {
+                if let Some(text) = prompt_text(e) {
+                    self.prompt(&text, &timestamp(e));
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn operation(&mut self, e: &Value) {
         let content = e
             .get("content")
             .and_then(Value::as_str)
             .map(str::trim)
             .unwrap_or("");
         match e.get("operation").and_then(Value::as_str) {
-            Some("enqueue") => self.open.push(enqueued_prompt(e).unwrap_or_default()),
+            Some("enqueue") => self.open.push(Queued {
+                text: content.to_string(),
+                at: timestamp(e),
+            }),
             Some("remove") => {
-                let find = |text: &str| self.open.iter().position(|o| o == text);
-                if let Some(p) = find(content).or_else(|| find("")) {
+                let same = self.open.iter().position(|q| q.text == content);
+                let other = || self.open.iter().position(|q| !is_typed(&q.text));
+                if let Some(p) = same.or_else(other) {
                     self.open.remove(p);
                 }
             }
-            Some("dequeue") if !self.open.is_empty() => {
-                self.open.remove(0);
-            }
+            // The prompt's row says which entry it was.
+            Some("dequeue") => self.dequeued = true,
             Some("popAll") => self.open.clear(),
             _ => {}
         }
     }
 
-    pub fn pending(&self) -> Vec<String> {
-        self.open
-            .iter()
-            .filter(|t| !t.is_empty())
-            .cloned()
-            .collect()
+    /// Close what the prompt `text`, written at `at`, took in.
+    fn prompt(&mut self, text: &str, at: &str) {
+        let dequeued = std::mem::take(&mut self.dequeued);
+        let got = squash(text);
+        let typed = self.pending();
+        // Messages over 7 days old are not sent again, so it can hold only
+        // the last ones.
+        let resent = || {
+            got.starts_with(&squash(QUEUE_FILE))
+                || (0..typed.len()).any(|from| got == squash(&resend_text(&typed[from..])))
+        };
+        // A command's row names it. One sent again often has no `dequeue`.
+        let command = text
+            .split_once("<command-name>")
+            .and_then(|(_, rest)| rest.split_once("</command-name>"))
+            .map(|(name, _)| name.trim());
+        let ran = |q: &Queued| {
+            command.is_some() && is_typed(&q.text) && q.text.split_whitespace().next() == command
+        };
+        if let Some(p) = self.open.iter().position(|q| squash(&q.text) == got) {
+            let closed = self.open.remove(p);
+            if dequeued && is_typed(&closed.text) {
+                self.close_empty();
+            }
+        } else if let Some(p) = self.open.iter().position(ran) {
+            self.open.remove(p);
+            if dequeued {
+                self.close_empty();
+            }
+        } else if !typed.is_empty() && resent() {
+            self.open.retain(|q| !is_typed(&q.text));
+            if dequeued {
+                self.close_empty();
+            }
+        } else if dequeued {
+            // A slash command's row differs from what was typed.
+            if !self.open.is_empty() {
+                self.open.remove(0);
+            }
+        } else if !text.starts_with('<') {
+            // Lost at an earlier restart: a live queue goes in first.
+            self.open.retain(|q| q.at.as_str() >= at);
+        }
     }
+
+    /// Close the entry of a prompt that was an argument: Claude Code logs its
+    /// `enqueue` without the text.
+    fn close_empty(&mut self) {
+        if let Some(p) = self.open.iter().position(|q| q.text.is_empty()) {
+            self.open.remove(p);
+        }
+    }
+
+    fn typed(&self) -> impl Iterator<Item = &Queued> {
+        self.open.iter().filter(|q| is_typed(&q.text))
+    }
+
+    pub fn pending(&self) -> Vec<String> {
+        self.typed().map(|q| q.text.clone()).collect()
+    }
+}
+
+fn timestamp(e: &Value) -> String {
+    s(e, "timestamp").unwrap_or_default()
+}
+
+/// The text of a `user` row that is a prompt: not a tool's result, nor a row
+/// Claude Code adds itself, such as `[Request interrupted by user]` after Esc,
+/// which comes between a `dequeue` and the row of its prompt.
+fn prompt_text(e: &Value) -> Option<String> {
+    let is = |k: &str| e.get(k).and_then(Value::as_bool) == Some(true);
+    if is("isMeta") || is("isSidechain") || is("isCompactSummary") {
+        return None;
+    }
+    let content = e.pointer("/message/content")?;
+    if has_tool_result(content) {
+        return None;
+    }
+    let text = match content {
+        Value::String(t) => t.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.starts_with("[Request interrupted by user")).then(|| text.to_string())
 }
 
 /// The `operation` of the newest queue-operation entry in a Claude Code
@@ -985,21 +1130,13 @@ pub fn claude_last_queue_op(path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The text of an `enqueue` queue operation the user typed (not a task
+/// Whether the user typed this text of an `enqueue` (it is not a task
 /// notification or agent message, which also pass through the queue).
-fn enqueued_prompt(e: &Value) -> Option<String> {
-    if e.get("operation").and_then(Value::as_str) != Some("enqueue") {
-        return None;
-    }
-    let t = e.get("content").and_then(Value::as_str)?.trim();
-    if t.is_empty()
-        || t.starts_with("<task-notification")
-        || t.starts_with("<agent-message")
-        || t.starts_with("<system")
-    {
-        return None;
-    }
-    Some(t.to_string())
+fn is_typed(text: &str) -> bool {
+    !(text.is_empty()
+        || text.starts_with("<task-notification")
+        || text.starts_with("<agent-message")
+        || text.starts_with("<system"))
 }
 
 /// The text of a message the user typed while Claude Code was mid-turn
@@ -1888,7 +2025,8 @@ pub fn claude_leaf(file: &Path) -> Option<String> {
 /// never touches the original (it may still be open somewhere). Streams
 /// the file once, replacing the old session id (the file name) byte for
 /// byte — no JSON re-encoding, so an 83 MB transcript copies in about a
-/// second instead of minutes.
+/// second instead of minutes. The rows of the queue stay behind: the messages
+/// in the original's queue are the original's.
 pub fn fork_claude(src: &Path, dst: &Path, new_id: &str) -> std::io::Result<()> {
     use std::io::{BufRead, Write};
     if let Some(d) = dst.parent() {
@@ -1906,6 +2044,9 @@ pub fn fork_claude(src: &Path, dst: &Path, new_id: &str) -> std::io::Result<()> 
         line.clear();
         if input.read_until(b'\n', &mut line)? == 0 {
             break;
+        }
+        if line.starts_with(br#"{"type":"queue-operation""#) {
+            continue;
         }
         if old.is_empty() || !line.windows(old.len()).any(|w| w == old) {
             out.write_all(&line)?;
@@ -2457,6 +2598,202 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec!["fix it", "still waiting"]);
+    }
+
+    /// Rows of a transcript, `minute` minutes after the first.
+    fn queue_row(operation: &str, content: Option<&str>, minute: u32) -> Value {
+        let mut v = json!({"type":"queue-operation","operation":operation,
+            "timestamp":format!("2026-12-20T10:{minute:02}:00.000Z")});
+        if let Some(c) = content {
+            v["content"] = json!(c);
+        }
+        v
+    }
+    fn user_row(content: &str, minute: u32) -> Value {
+        json!({"type":"user","timestamp":format!("2026-12-20T10:{minute:02}:00.000Z"),
+            "message":{"role":"user","content":content}})
+    }
+    fn pending_after(rows: &[Value]) -> Vec<String> {
+        let mut queue = ClaudeQueue::default();
+        rows.iter().for_each(|r| queue.line(r));
+        queue.pending()
+    }
+
+    #[test]
+    fn a_resent_queue_is_closed_by_its_prompt() {
+        let sent = ["/compact".to_string(), "and\nthis".to_string()];
+        let mut rows = vec![
+            queue_row("enqueue", Some(&sent[0]), 1),
+            queue_row("enqueue", Some(&sent[1]), 2),
+            queue_row("enqueue", None, 3),
+            queue_row("dequeue", None, 3),
+        ];
+        assert_eq!(pending_after(&rows), sent);
+        rows.push(user_row(&resend_text(&sent), 3));
+        assert!(pending_after(&rows).is_empty());
+        *rows.last_mut().unwrap() = user_row(&format!("{QUEUE_FILE}/q.md. Read it."), 3);
+        assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn a_notification_dequeued_first_leaves_the_lost_messages() {
+        let note = "<task-notification>x</task-notification>";
+        let rows = [
+            queue_row("enqueue", Some("a"), 1),
+            queue_row("enqueue", Some(note), 2),
+            queue_row("dequeue", None, 3),
+            user_row(note, 3),
+        ];
+        assert_eq!(pending_after(&rows), ["a"]);
+    }
+
+    #[test]
+    fn messages_dequeued_one_by_one_close_one_by_one() {
+        let rows = [
+            queue_row("enqueue", Some("a"), 1),
+            queue_row("enqueue", Some("b"), 1),
+            queue_row("enqueue", Some("c"), 1),
+            queue_row("dequeue", None, 2),
+            queue_row("dequeue", None, 2),
+            user_row("a", 2),
+            json!({"type":"user","timestamp":"2026-12-20T10:02:00.000Z",
+                "message":{"content":[{"type":"text","text":"b"}]}}),
+        ];
+        assert_eq!(pending_after(&rows), ["c"]);
+    }
+
+    #[test]
+    fn a_later_prompt_closes_a_lost_message() {
+        let lost = queue_row("enqueue", Some("lost"), 5);
+        let after = |row: Value| pending_after(&[lost.clone(), row]);
+        assert!(after(user_row("something else", 6)).is_empty());
+        assert_eq!(after(user_row("something else", 4)), ["lost"]);
+        assert_eq!(after(user_row("<bash-input>ls</bash-input>", 6)), ["lost"]);
+        let mut result = user_row("", 6);
+        result["message"]["content"] = json!([{"type":"tool_result","content":"ok"}]);
+        assert_eq!(after(result), ["lost"]);
+        for flag in ["isMeta", "isSidechain", "isCompactSummary"] {
+            let mut row = user_row("something else", 6);
+            row[flag] = json!(true);
+            assert_eq!(after(row), ["lost"], "{flag}");
+        }
+    }
+
+    #[test]
+    fn a_dequeued_command_is_closed_by_its_row() {
+        let rows = [
+            queue_row("enqueue", Some("/compact"), 1),
+            queue_row("dequeue", None, 2),
+            user_row("<command-name>/compact</command-name>", 2),
+        ];
+        assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn a_command_after_a_resent_message_is_closed() {
+        let rows = [
+            queue_row("enqueue", Some("lost"), 1),
+            queue_row("enqueue", None, 2),
+            queue_row("dequeue", None, 2),
+            user_row("lost", 2),
+            queue_row("enqueue", Some("/compact"), 3),
+            queue_row("dequeue", None, 4),
+            user_row("<command-name>/compact</command-name>", 4),
+        ];
+        assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_leaves_a_waiting_command() {
+        // Esc with both queued: Claude Code takes in the text first.
+        let rows = [
+            queue_row("enqueue", Some("Write a story"), 1),
+            queue_row("enqueue", Some("/compact"), 2),
+            queue_row("dequeue", None, 3),
+            user_row("[Request interrupted by user]", 3),
+            user_row("Write a story", 3),
+        ];
+        assert_eq!(pending_after(&rows), ["/compact"]);
+    }
+
+    #[test]
+    fn an_interrupt_is_not_a_prompt() {
+        for row in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let rows = [queue_row("enqueue", Some("waits"), 1), user_row(row, 2)];
+            assert_eq!(pending_after(&rows), ["waits"], "{row}");
+        }
+    }
+
+    #[test]
+    fn a_resent_command_is_closed_by_its_row() {
+        // As Claude Code writes it for a prompt given at the start.
+        let row = "<command-message>compact</command-message>\n\
+                   <command-name>/compact</command-name>";
+        let after = |queued: &str| {
+            pending_after(&[queue_row("enqueue", Some(queued), 1), user_row(row, 2)])
+        };
+        assert!(after("/compact").is_empty());
+        assert!(after("/compact keep the names").is_empty());
+        assert_eq!(after("/clear"), ["/clear"]);
+    }
+
+    #[test]
+    fn a_resend_without_the_old_messages_closes_all() {
+        let rows = [
+            queue_row("enqueue", Some("old"), 1),
+            queue_row("enqueue", Some("b"), 2),
+            queue_row("enqueue", Some("c"), 3),
+            queue_row("enqueue", None, 4),
+            queue_row("dequeue", None, 4),
+            user_row(&resend_text(&["b".to_string(), "c".to_string()]), 4),
+        ];
+        assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn unsent_messages_are_at_most_a_week_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cc = tmp.path().join("cc.jsonl");
+        let mut undated = queue_row("enqueue", Some("undated"), 0);
+        undated.as_object_mut().unwrap().remove("timestamp");
+        write_jsonl(&cc, &[queue_row("enqueue", Some("dated"), 0), undated]);
+        let sent = chrono::DateTime::parse_from_rfc3339("2026-12-20T10:00:00Z")
+            .unwrap()
+            .timestamp() as u64;
+        let day = 24 * 3600;
+        assert_eq!(claude_unsent(&cc, sent + 6 * day), ["dated"]);
+        assert!(claude_unsent(&cc, sent + 8 * day).is_empty());
+        assert_eq!(claude_pending(&cc), ["dated", "undated"]);
+    }
+
+    #[test]
+    fn several_texts_never_start_a_command() {
+        let texts = ["/compact".to_string(), "x".to_string()];
+        assert_eq!(resend_text(&texts[..1]), "/compact");
+        assert!(resend_text(&texts).starts_with("Sent before"));
+    }
+
+    #[test]
+    fn a_fork_leaves_the_queue_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, dst) = (tmp.path().join("old.jsonl"), tmp.path().join("new.jsonl"));
+        // Claude Code writes `type` first.
+        let queued = r#"{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-20T10:03:00.000Z","content":"waits"}"#;
+        let rows = [
+            user_row("one", 1).to_string(),
+            user_row("two", 2).to_string(),
+        ];
+        std::fs::write(&src, format!("{}\n{queued}\n{}\n", rows[0], rows[1])).unwrap();
+        assert_eq!(claude_pending(&src), ["waits"]);
+        fork_claude(&src, &dst, "new").unwrap();
+        assert!(claude_pending(&dst).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&dst).unwrap(),
+            format!("{}\n", rows.join("\n"))
+        );
     }
 
     #[test]
