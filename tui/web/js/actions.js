@@ -176,6 +176,6 @@ export function holdMenu(items, title) {
     onContextMenu: e => { e.preventDefault(); if (!document.querySelector('.layer .backdrop')) open(e.clientX, e.clientY); },
     // iOS sends no contextmenu event.
     onTouchStart: e => { const t = e.touches[0]; end(); timer = setTimeout(() => open(t.clientX, t.clientY), 480); },
-    onTouchMove: end, onTouchEnd: e => { if (!timer && document.querySelector('.layer .backdrop')) e.preventDefault(); end(); }, onTouchCancel: end,
+    onTouchMove: end, onTouchEnd: e => { if (!timer && e.cancelable && document.querySelector('.layer .backdrop')) e.preventDefault(); end(); }, onTouchCancel: end,
   };
 }
