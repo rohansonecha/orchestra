@@ -1384,14 +1384,45 @@ fn paste_text(target: &str, text: &str) -> Typed {
     tmux_input(target, &[&paste[..], &["-t", target]].concat())
 }
 
+/// A line that is nothing but the path of an image.
+fn is_image_path(line: &str) -> bool {
+    let lower = line.to_lowercase();
+    line.starts_with('/')
+        && !line.contains(char::is_whitespace)
+        && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+            .iter()
+            .any(|end| lower.ends_with(end))
+}
+
+/// `text` as Codex gets it. Codex attaches an image when a paste is nothing
+/// but its path, so such a line is a paste of its own. The space at its end
+/// closes the list of suggestions that a last word such as `$x` or `@file`
+/// opens: that list would take the Enter. Codex removes the space.
+fn codex_pastes(text: &str) -> Vec<String> {
+    let mut pastes = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        let path = line.strip_suffix('\n').unwrap_or(line);
+        if is_image_path(path) {
+            pastes.push(std::mem::take(&mut current));
+            pastes.push(path.to_string());
+            current.push_str(&line[path.len()..]);
+        } else {
+            current.push_str(line);
+        }
+    }
+    current.push(' ');
+    pastes.push(current);
+    pastes.retain(|p| !p.is_empty());
+    pastes
+}
+
 /// What to put into the agent's input box, in order: each text and whether it
 /// goes in as a paste. Only Claude Code tells its model what was pasted. pi
-/// gets all of it typed. Codex gets all of it as one paste: Codex 0.180.0
-/// draws its box before it is ready and until then loses every typed `?`, for
-/// 0.3 s or, when its background server has to start, over 2 s. It also
-/// ignores the Enter after a long typed line. The space at its end closes the
-/// list of suggestions that a last word such as `$x` or `@file` opens: that
-/// list would take the Enter. Codex removes the space.
+/// gets all of it typed. Codex gets all of it as pastes (see `codex_pastes`):
+/// Codex 0.180.0 draws its box before it is ready and until then loses every
+/// typed `?`, for 0.3 s or, when its background server has to start, over 2 s.
+/// It also ignores the Enter after a long typed line.
 fn pieces(backend: Backend, message: &Message) -> Vec<(String, bool)> {
     match backend {
         Backend::Claude => message
@@ -1406,7 +1437,10 @@ fn pieces(backend: Backend, message: &Message) -> Vec<(String, bool)> {
             })
             .collect(),
         Backend::Pi => vec![(message.plain(), false)],
-        Backend::Codex => vec![(format!("{} ", message.plain()), true)],
+        Backend::Codex => codex_pastes(&message.plain())
+            .into_iter()
+            .map(|t| (t, true))
+            .collect(),
     }
 }
 
@@ -3030,7 +3064,7 @@ mod tests {
     }
 
     #[test]
-    fn codex_gets_everything_as_one_paste() {
+    fn codex_gets_everything_pasted() {
         let message = Message::from_parts([("why? ".into(), false), ("a\nb?".into(), true)]);
         let whole = "why? a\nb?".to_string();
         assert_eq!(
@@ -3042,6 +3076,25 @@ mod tests {
             pieces(Backend::Claude, &message),
             [("why? ".to_string(), false), ("a\nb?".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn an_image_path_is_a_paste_of_its_own() {
+        let cases: [(&str, &[&str]); 7] = [
+            ("why?", &["why? "]),
+            ("a\nb", &["a\nb "]),
+            ("/w/x.png", &["/w/x.png", " "]),
+            ("see?\n/w/x.PNG", &["see?\n", "/w/x.PNG", " "]),
+            (
+                "/w/x.png\n/w/y.jpg\nend",
+                &["/w/x.png", "\n", "/w/y.jpg", "\nend "],
+            ),
+            ("see /w/x.png", &["see /w/x.png "]),
+            ("/w/a b.png", &["/w/a b.png "]),
+        ];
+        for (text, pastes) in cases {
+            assert_eq!(codex_pastes(text), pastes, "{text:?}");
+        }
     }
 
     #[test]
