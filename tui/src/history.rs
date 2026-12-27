@@ -1093,7 +1093,8 @@ fn timestamp(e: &Value) -> String {
 }
 
 /// The text of a `user` row that is a prompt: not a tool's result, nor a row
-/// Claude Code adds itself.
+/// Claude Code adds itself, such as `[Request interrupted by user]` after Esc,
+/// which comes between a `dequeue` and the row of its prompt.
 fn prompt_text(e: &Value) -> Option<String> {
     let is = |k: &str| e.get(k).and_then(Value::as_bool) == Some(true);
     if is("isMeta") || is("isSidechain") || is("isCompactSummary") {
@@ -1113,7 +1114,8 @@ fn prompt_text(e: &Value) -> Option<String> {
             .join("\n"),
         _ => return None,
     };
-    Some(text.trim().to_string())
+    let text = text.trim();
+    (!text.starts_with("[Request interrupted by user")).then(|| text.to_string())
 }
 
 /// The `operation` of the newest queue-operation entry in a Claude Code
@@ -2699,6 +2701,30 @@ mod tests {
             user_row("<command-name>/compact</command-name>", 4),
         ];
         assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn an_interrupt_leaves_a_waiting_command() {
+        // Esc with both queued: Claude Code takes in the text first.
+        let rows = [
+            queue_row("enqueue", Some("Write a story"), 1),
+            queue_row("enqueue", Some("/compact"), 2),
+            queue_row("dequeue", None, 3),
+            user_row("[Request interrupted by user]", 3),
+            user_row("Write a story", 3),
+        ];
+        assert_eq!(pending_after(&rows), ["/compact"]);
+    }
+
+    #[test]
+    fn an_interrupt_is_not_a_prompt() {
+        for row in [
+            "[Request interrupted by user]",
+            "[Request interrupted by user for tool use]",
+        ] {
+            let rows = [queue_row("enqueue", Some("waits"), 1), user_row(row, 2)];
+            assert_eq!(pending_after(&rows), ["waits"], "{row}");
+        }
     }
 
     #[test]
