@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::commands;
 use crate::config::{self, Config};
-use crate::history::{self, Msg, Reader};
+use crate::history::{self, Block, Msg, Reader, Role};
 use crate::paths;
 use crate::session::{self, Backend, ClaudeProc, Origin, Segment, Session};
 use crate::spawn;
@@ -572,7 +572,12 @@ pub fn switch_when_free(
     let mut waits = Some(waits);
     let _lock = loop {
         // By its name now: it may be renamed meanwhile.
-        let lock = commands::try_stop_lock(&saved()?.name);
+        let name = saved()?.name;
+        let lock = commands::try_stop_lock(&name);
+        if lock.is_some() && saved()?.name != name {
+            // Renamed in between: this lock is on the old name.
+            continue;
+        }
         if lock.is_some() || Instant::now() >= deadline {
             break lock;
         }
@@ -602,6 +607,23 @@ pub fn switch_when_free(
         Err(RestartError::Deleted) => Err(SwitchError::Deleted),
         Err(RestartError::NotStarted(error)) => Err(SwitchError::NotStarted { summary, error }),
     }
+}
+
+/// The messages that wait in the queue of a busy Claude Code, whose transcript
+/// is `path`: its history does not have them. `segment` is the part of the
+/// conversation that is in it; what was queued before that part began went
+/// along with an earlier switch.
+fn still_queued(path: &Path, segment: Option<&Segment>) -> Vec<Msg> {
+    let from = segment
+        .filter(|s| s.backend == Backend::Claude)
+        .map_or(0, |s| s.seed);
+    history::claude_pending_from(path, from)
+        .into_iter()
+        .map(|text| Msg {
+            role: Role::User,
+            blocks: vec![Block::Text(text)],
+        })
+        .collect()
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
@@ -657,6 +679,11 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
         }
     }
 
+    let queued = match &current {
+        Some(p) if sess.backend == Backend::Claude => still_queued(p, sess.segments.last()),
+        _ => Vec::new(),
+    };
+
     let cwd = sess.worktree_path.clone();
     // Reuse the target agent's own earlier transcript if there is one.
     let reuse = sess
@@ -671,6 +698,8 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
     if base.is_none() {
         msgs = history::fit_budget(history::normalize(msgs), budget_chars(target));
     }
+    // After the cut to size, which must not take them.
+    msgs.extend(queued.iter().cloned());
     msgs.extend(history::handoff_note(&from, &target.label()));
     let msgs = history::normalize(msgs);
     let n_msgs = msgs.len();
@@ -742,6 +771,7 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             let msgs = if base.is_some() {
                 let mut all = gather(&sess.segments, Reader::Agent).map_err(|e| e.to_string())?;
                 all = history::fit_budget(history::normalize(all), budget_chars(target));
+                all.extend(queued);
                 all.extend(history::handoff_note(&from, &target.label()));
                 history::normalize(all)
             } else {
@@ -782,6 +812,52 @@ mod tests {
         let mut s = Session::new("gone-2".into(), "p".into(), "/tmp".into(), Backend::Claude);
         assert_eq!(restart(&mut s), Err(RestartError::Deleted));
         assert!(!paths::sessions_dir().join("gone-2").exists());
+    }
+
+    #[test]
+    fn messages_queued_in_claude_go_along_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder of its own under the tests' home.
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let dir = history::claude_project_dir(&cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new("queued-1".into(), "p".into(), cwd, Backend::Claude);
+        let row = |v: serde_json::Value| format!("{v}\n");
+        let user = |uuid: &str, text: &str| {
+            row(serde_json::json!({"type": "user", "uuid": uuid,
+                "message": {"role": "user", "content": text}}))
+        };
+        let queue = |operation: &str, text: &str| {
+            row(serde_json::json!({"type": "queue-operation",
+                "operation": operation, "content": text}))
+        };
+        let rows = [
+            user("u1", "start"),
+            queue("enqueue", "taken in"),
+            queue("enqueue", "still waiting"),
+            queue("remove", "taken in"),
+            user("u2", "taken in"),
+        ];
+        std::fs::write(dir.join(format!("{}.jsonl", s.id)), rows.concat()).unwrap();
+
+        let pi = Target::parse("pi").unwrap();
+        switch(&mut s, &pi).unwrap();
+        let first = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
+        // The copy that Claude gets back has the row of the queue too.
+        switch(&mut s, &Target::parse("claude").unwrap()).unwrap();
+        switch(&mut s, &pi).unwrap();
+        let again = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
+
+        let count = |text: &str, what: &str| text.matches(what).count();
+        assert_eq!(count(&first, "taken in"), 1);
+        assert_eq!(count(&first, "still waiting"), 1);
+        let at = |what: &str| first.find(what).unwrap();
+        assert!(at("taken in") < at("still waiting"));
+        assert!(at("still waiting") < at("This conversation was moved"));
+        assert_eq!(count(&again, "taken in"), 1);
+        assert_eq!(count(&again, "still waiting"), 1);
     }
 
     const FAILED: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 400"}]}}"#;

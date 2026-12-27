@@ -705,9 +705,9 @@ fake_runs() { tmux has-session -t =fake 2>/dev/null && echo yes || echo no; }
 row() { outbox "select state, error from outbox where id='$1'"; }
 row_is() { [ "$(outbox "select state from outbox where id='$1'")" = "$2" ]; } # "" for no row
 # A running agent that is frozen, with <text> typed into its pane.
-typed_to_frozen() { # typed_to_frozen <text> <msg_id>
+typed_to_frozen() { # typed_to_frozen <text> <msg_id> [mode]
     outbox "delete from outbox" 2>/dev/null || true
-    reset box; "$BIN" resume fake > /dev/null; sleep 2
+    reset "${3:-box}"; "$BIN" resume fake > /dev/null; sleep 2
     start_serve
     stop_pid "$(agent_pid)"
     reply "$1" "$2" > /dev/null
@@ -789,6 +789,18 @@ test_stop() {
     check "g: in the old transcript once" "$(count "before the other agent" "$TRANSCRIPT")" 1
     check "g: in the new transcript once" \
         "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -cF "before the other agent" || true)" 1
+    until_true 30 chat_field_is switching None || true
+
+    # A busy agent only queues the message.
+    typed_to_frozen "queued before the other agent" stop-msg-i busy
+    check "i: switch to pi" "$(chat_post model '{"model":"pi"}')" yes
+    check "i: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    thaw
+    check "i: switched after it" "$(until_true 30 field_is backend pi && echo yes || field backend)" yes
+    check "i: queued in the old transcript once" "$(grep -F enqueue "$TRANSCRIPT" | grep -cF "queued before the other agent" || true)" 1
+    # Case g left its own file there.
+    check "i: in the new transcript once" \
+        "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -oF "queued before the other agent" | wc -l | tr -d ' ')" 1
     until_true 30 chat_field_is switching None || true
 
     # The first message of a new chat makes its transcript during the wait.
