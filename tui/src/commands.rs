@@ -1409,7 +1409,7 @@ fn paste_text(target: &str, text: &str) -> Typed {
 /// A line that may be the path of an image. Codex takes more forms than a
 /// plain path (quoted, escaped, `file://`), so it decides; a paste that is not
 /// a path stays text.
-fn ends_in_image(line: &str) -> bool {
+pub(crate) fn ends_in_image(line: &str) -> bool {
     let line = line.trim_end();
     let line = line.strip_suffix(['\'', '"']).unwrap_or(line);
     let lower = line.to_lowercase();

@@ -407,24 +407,59 @@ pub fn has_taken(sess: &Session, mark: &Mark, text: &str) -> bool {
 /// The lines of `text` to compare by. Of each only its letters and digits:
 /// Codex can lose a typed `?`. A line that has none counts without its
 /// whitespace.
-fn lines(text: &str) -> Vec<String> {
+fn lines(text: &str) -> Vec<Line<'_>> {
     text.lines()
-        .map(|l| {
-            let words: String = l.chars().filter(|c| c.is_alphanumeric()).collect();
-            match words.is_empty() {
-                true => commands::squash(l),
+        .map(|raw| {
+            let words: String = raw.chars().filter(|c| c.is_alphanumeric()).collect();
+            let key = match words.is_empty() {
+                true => commands::squash(raw),
                 false => words,
-            }
+            };
+            Line { key, raw }
         })
-        .filter(|l| !l.is_empty())
+        .filter(|l| !l.key.is_empty())
         .collect()
+}
+
+/// Whether `line` is nothing but the path of an image, in a form that Codex
+/// 0.180.0 attaches: plain, quoted, with escaped spaces or as `file://`.
+fn is_image_path(line: &str) -> bool {
+    let line = line.trim();
+    let quoted = line.starts_with(['\'', '"']);
+    let one_word = !line.replace("\\ ", "").contains(char::is_whitespace);
+    commands::ends_in_image(line) && (quoted || one_word)
+}
+
+/// Whether `line` is what Codex writes in the place of such a path:
+/// `[Image #1]`.
+fn is_image_mark(line: &str) -> bool {
+    let number = line.trim().strip_prefix("[Image #");
+    let number = number.and_then(|l| l.strip_suffix(']'));
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A line of a message or row: what to compare it by (see `lines`), and the
+/// line itself.
+struct Line<'a> {
+    key: String,
+    raw: &'a str,
+}
+
+impl Line<'_> {
+    /// Whether the row's line `row` shows this line of a message.
+    fn is_in(&self, row: &Line) -> bool {
+        self.key == row.key || (is_image_path(self.raw) && is_image_mark(row.raw))
+    }
 }
 
 /// Which of the messages `queued` are in `rows`, the texts of a transcript's
 /// `user` rows: as a whole row, else as whole lines of one, since the agent can
 /// take several messages in as one row. Each line of a row proves one message.
 fn taken(rows: &[String], queued: &[String]) -> Vec<bool> {
-    let mut rows: Vec<Vec<String>> = rows.iter().map(|r| lines(r)).collect();
+    let same = |row: &[Line], want: &[Line]| {
+        row.len() == want.len() && want.iter().zip(row).all(|(w, r)| w.is_in(r))
+    };
+    let mut rows: Vec<Vec<Line>> = rows.iter().map(|r| lines(r)).collect();
     queued
         .iter()
         .map(|text| {
@@ -432,12 +467,12 @@ fn taken(rows: &[String], queued: &[String]) -> Vec<bool> {
             if want.is_empty() {
                 return true;
             }
-            if let Some(row) = rows.iter_mut().find(|r| **r == want) {
+            if let Some(row) = rows.iter_mut().find(|r| same(r, &want)) {
                 row.clear();
                 return true;
             }
             rows.iter_mut().any(|row| {
-                let at = row.windows(want.len()).position(|w| w == want);
+                let at = row.windows(want.len()).position(|w| same(w, &want));
                 if let Some(at) = at {
                     row.drain(at..at + want.len());
                 }
@@ -1181,6 +1216,64 @@ mod tests {
         assert_eq!(taken(&["a\nb", "a"], &["a", "a\nb"]), [true, true]);
         assert_eq!(taken(&["is it done"], &["is it done?"]), [true]);
         assert_eq!(taken(&["!!"], &["??"]), [false]);
+    }
+
+    #[test]
+    fn an_image_path_is_taken_as_codex_shows_it() {
+        // The rows of Codex 0.180.0.
+        let row = |text: &str| {
+            let image =
+                "<image name=[Image #1] path=\"/tmp/codex-clipboard-o4NkT9.png\">\n</image>";
+            format!("{image}\n{text}")
+        };
+        let taken = |rows: &[String], queued: &[&str]| {
+            super::taken(
+                rows,
+                &queued.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+            )
+        };
+        let cases = [
+            ("[Image #1]", "/w/a.png"),
+            (
+                "C2 before\n[Image #1] \nC2 after",
+                "C2 before\n/w/a.png\nC2 after",
+            ),
+            (
+                "C4 two\n[Image #1] \n[Image #2]",
+                "C4 two\n/w/a.png\n/w/c.gif",
+            ),
+            ("C5 upper\n[Image #1]", "C5 upper\n/w/B.PNG"),
+            ("C7 quoted\n[Image #1]", "C7 quoted\n'/w/a b.png'"),
+            ("C8 url\n[Image #1]", "C8 url\nfile:///w/a.png"),
+            ("C9 escaped\n[Image #1]", "C9 escaped\n/w/a\\ b.png"),
+            ("C10 jpg\n[Image #1]", "C10 jpg\n/w/as.jpg"),
+            ("C11 jpeg\n[Image #1]", "C11 jpeg\n/w/as.jpeg"),
+            ("C12 webp\n[Image #1]", "C12 webp\n/w/as.webp"),
+        ];
+        for (shown, text) in cases {
+            assert_eq!(taken(&[row(shown)], &[text]), [true], "{text}");
+        }
+        // These stay text.
+        for text in [
+            "C3 text\n[Attached image: /w/a.png]",
+            "C6 spaces\n/w/a b.png",
+            "C13 bmp\n/w/as.bmp",
+            "C14 missing\n/w/none.png",
+            "C15 inline /w/a.png",
+        ] {
+            assert_eq!(taken(&[text.to_string()], &[text]), [true], "{text}");
+        }
+        // One row proves one message, and only a path becomes an image.
+        let one = [row("[Image #1]")];
+        assert_eq!(taken(&one, &["/w/a.png", "/w/b.png"]), [true, false]);
+        for text in [
+            "see /w/a.png",
+            "[Attached image: /w/a.png]",
+            "/w/a.bmp",
+            "yes",
+        ] {
+            assert_eq!(taken(&one, &[text]), [false], "{text}");
+        }
     }
 
     /// A pi session with a transcript of its own, removed when dropped.
