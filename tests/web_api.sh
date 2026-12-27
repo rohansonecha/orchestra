@@ -6,8 +6,8 @@ set -euo pipefail
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="$(realpath "${BIN:-$TESTS/../tui/target/debug/orchestra}")"
 source "$TESTS/lib/tmux-isolation.sh"
-SERVE=""
-cleanup() { [ -z "$SERVE" ] || kill "$SERVE" 2>/dev/null || true; orch_test_cleanup; }
+SERVE=""; PUSH=""
+cleanup() { kill $SERVE $PUSH 2>/dev/null || true; orch_test_cleanup; }
 trap cleanup EXIT
 [ "$("$BIN" tmux-socket)" = "$ORCHESTRA_TMUX_SOCKET" ] || { echo "BIN ignores the test socket"; exit 1; }
 export LC_ALL=C.UTF-8
@@ -76,10 +76,20 @@ state() { json "$(api GET state)" "$1"; }
 chat_is() { [ "$(state "[c['$2'] for c in v['chats'] if c['id']=='$1'][0]")" = "$3" ]; }
 sql() { sqlite3 -cmd '.timeout 5000' "$DB" "$1"; }
 
+# A push service, for "notifications" below.
+mkdir "$HOME/push"
+node "$TESTS/lib/fake-push.mjs" "$HOME/push" & PUSH=$!
+until_true 10 [ -s "$HOME/push/port" ]
+ORCHESTRA_PUSH_TEST_ORIGIN="http://127.0.0.1:$(cat "$HOME/push/port")"
+export ORCHESTRA_PUSH_TEST_ORIGIN
+
 PORT="${PORT:-$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')}"
-"$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
-SERVE=$!
-until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
+serve() {
+    "$BIN" serve "127.0.0.1:$PORT" >> "$HOME/serve.log" 2>&1 &
+    SERVE=$!
+    until_true 10 curl -sf -o /dev/null "http://127.0.0.1:$PORT/manifest.json"
+}
+serve
 
 echo "--- models and projects ---"
 R="$(api GET models)"
@@ -138,6 +148,9 @@ is "rename" "$(code "$(api POST "chats/$CHAT/rename" '{"title":"Login"}')")" 200
 is "renamed" "$(state "v['tasks'][0]['title']")" Login
 
 echo "--- stop, resume, switch ---"
+# A stop while one is being typed leaves its delivery, and the switch, waiting for a minute.
+none_waits() { [ "$(sql "select count(*) from outbox")" = 0 ]; }
+soon "the agent has its notices" 30 none_waits
 is "stop" "$(code "$(api POST "chats/$CHAT/stop")")" 200
 is "stopped" "$(state "v['chats'][0]['status']")" stopped
 is "resume" "$(code "$(api POST "chats/$CHAT/resume")")" 200
@@ -192,6 +205,111 @@ is "off the page" "$(state "v['tasks']")" "[]"
 is "sent once more after it" "$(code "$(api POST tasks "$NEW")")" 409
 is "gone" "$(code "$(api DELETE "tasks/$TASK")")" 404
 is "the project" "$(code "$(api DELETE projects/site)")" 200
+
+echo "--- notifications ---"
+stop() { kill "$1"; wait "$1" 2>/dev/null || true; }
+# Restarts the watcher that the server started, to notify after <seconds>. The
+# lease of the one before would hold the new one up for half a minute.
+watch_with() {
+    tmux respawn-pane -k -t "=orchestra-watch:" "ORCHESTRA_PUSH_GRACE=$1 exec '$BIN' watch 2>> '$HOME/watch.out'"
+    sql "delete from watcher_lease"
+}
+pushes() { [ ! -e "$HOME/push/pushes" ] || wc -l < "$HOME/push/pushes" | tr -d ' '; }
+pushed() { [ "$(pushes)" = "$1" ]; }
+push() { json "$(sed -n "$1p" "$HOME/push/pushes")" "$2"; } # push <n> <python expression over v>
+SUB="$(cat "$HOME/push/subscription.json")"
+device() { echo '{"name":"Laptop","subscription":'"$1"'}'; }
+AT="http://127.0.0.1:$PORT/api/v2/push"
+for r in "GET $AT" "POST $AT/devices" "PUT $AT/devices/x" "DELETE $AT/devices/x" "POST $AT/devices/x/test"; do
+    set -- $r
+    is "$1 ${2#"$AT"}: not without the sign-in" "$(curl -s -o /dev/null -w '%{http_code}' -X "$1" "$2")" 401
+    [ "$1" = GET ] || is "$1 ${2#"$AT"}: not from another page" "$(curl -s -o /dev/null -w '%{http_code}' -X "$1" \
+        -H "Cookie: orchestra_token=$TOKEN" -H "Origin: http://evil.example" -d "$(device "$SUB")" "$2")" 403
+done
+is "an address that is no push service" "$(code "$(api POST push/devices "$(device "$(sed 's#http://[^/]*/#https://127.0.0.1/#' <<<"$SUB")")")")" 400
+is "no device yet" "$(json "$(api GET push)" "v['devices']")" "[]"
+is "the private key is private" "$(stat -c %a "$HOME/.orchestra/push/vapid.pk8" 2>/dev/null || stat -f %Lp "$HOME/.orchestra/push/vapid.pk8")" 600
+
+is "a project" "$(code "$(api POST projects '{"name":"push","repo":"~/repo"}')")" 200
+R="$(api POST tasks '{"project":"push","text":"secret-prompt","title":"Fix the clock","model":"claude:opus","msg_id":"task-0002"}')"
+TASK="$(json "$R" "v['task_id']")"; CHAT="$(json "$R" "v['chat_id']")"
+soon "its agent is ready" 30 chat_is "$CHAT" status ready
+R="$(api POST push/devices "$(device "$SUB")")"
+is "a device" "$(code "$R")" 200
+DEVICE="$(json "$R" "v['id']")"
+is "the same browser again" "$(json "$(api POST push/devices "$(device "$SUB")")" "v['id']")" "$DEVICE"
+is "it is listed" "$(json "$(api GET push)" "[[d['name'], d['sent_at'], d['error']] for d in v['devices']]")" '[["Laptop", 0, ""]]'
+is "a test" "$(code "$(api POST "push/devices/$DEVICE/test")")" 200
+is "it arrives" "$(push 1 "v['data']['body']")" "Notifications work on this device."
+is "signed with the key the page has" "$(push 1 "v['key']")" "$(json "$(api GET push)" "v['key']")"
+is "its headers" "$(push 1 "[v['headers'][k] for k in ('ttl', 'urgency')]")" '["43200", "high"]'
+
+PLAN="$HOME/.orchestra/tasks/$TASK/plan.md"
+mkdir -p "${PLAN%/*}"
+waits() { printf '> status: %s; round: %s\n# secret-plan\n' "$1" "$2" > "$PLAN"; }
+watch_with 1
+waits "ready; waiting_for: rohan" 1
+soon "a plan that waits notifies" 40 pushed 2
+is "what it says" "$(push 2 "[v['data'][k] for k in ('title', 'href', 'count')]")" "[\"Fix the clock\", \"#/chat/$CHAT\", 1]"
+is "nothing of the texts" "$(grep -c secret- "$HOME/push/pushes" || true)" 0
+stop "$SERVE"; serve; watch_with 1
+sleep 7
+is "not again after a restart" "$(pushes)" 2
+
+# Answered while it still waits to be sent.
+waits "done; waiting_for: none" 1
+watch_with 8
+noted() { [ "$(sql "select count(*) from push_items where $1")" = "$2" ]; }
+soon "the answer is seen" 40 noted 'sent_at > 0 and gone_at = 0' 0
+waits "ready; waiting_for: rohan" 2
+soon "the next plan is seen" 40 noted 'sent_at = 0' 1
+waits "done; waiting_for: none" 2
+sleep 9
+is "answered in time: nothing sent" "$(pushes)" 2
+
+# A question, and a push service that does not answer: what comes next still
+# gets to the other device soon. All tries of the first would take 95 s.
+watch_with 1
+soon "the question's watcher runs" 40 noted 'sent_at > 0 and gone_at = 0' 0
+SLOW="$(sed 's#/push/[^"]*#/silent/x#' <<<"$SUB")"
+SLOW_ID="$(json "$(api POST push/devices "$(device "$SLOW")")" "v['id']")"
+has "an orchestrator asks" "$(as_orch project ask "secret-question")" "Rohan is asked"
+soon "its question notifies" 40 pushed 3
+is "what it says of the question" "$(push 3 "v['data']['body']")" "Has a question for you"
+ASKED="$(push 3 "v['headers']['topic']")"
+as_orch project ask --clear > /dev/null
+waits "ready; waiting_for: rohan" 3
+soon "the next thing does not wait for the slow one" 60 pushed 4
+is "it is the plan" "$(push 4 "v['data']['body']")" "Approve the plan"
+sleep 6
+is "what is over is not tried again" "$(grep -cxF -- "$ASKED" "$HOME/push/silent")" 1
+is "the slow one goes" "$(code "$(api DELETE "push/devices/$SLOW_ID")")" 200
+waits "done; waiting_for: none" 3
+
+# The browser gave the permission up.
+echo 410 > "$HOME/push/status"
+watch_with 1
+waits "ready; waiting_for: rohan" 4
+soon "the push service is asked" 40 pushed 5
+gone() { [ "$(json "$(api GET push)" "v['devices']")" = "[]" ]; }
+soon "an expired device leaves the list" 10 gone
+is "it is told to renew" "$(json "$(api GET "push?id=$DEVICE")" "v['renew']")" true
+rm "$HOME/push/status"
+is "renewed" "$(code "$(api PUT "push/devices/$DEVICE" "$(device "$SUB")")")" 200
+is "listed again" "$(json "$(api GET push)" "len(v['devices'])")" 1
+is "removed" "$(code "$(api DELETE "push/devices/$DEVICE")")" 200
+is "removed stays removed" "$(code "$(api PUT "push/devices/$DEVICE" "$(device "$SUB")")")" 404
+is "every push could be read" "$(grep -c '"error"' "$HOME/push/pushes" || true)" 0
+LOGS=("$HOME/serve.log" "$HOME/watch.out" "$HOME/.orchestra/logs/"*)
+for secret in "$(json "$SUB" "v['endpoint'].split('/')[-1]")" "$(json "$SUB" "v['keys']['auth']")" "$(json "$SUB" "v['keys']['p256dh']")" "vapid t="; do
+    is "not in a log" "$(cat "${LOGS[@]}" | grep -cF -- "$secret" || true)" 0
+done
+is "the private key is in no log" "$(cat "${LOGS[@]}" | python3 -c '
+import base64, sys
+key, logs = open(sys.argv[1], "rb").read(), sys.stdin.buffer.read()
+forms = [key, key.hex().encode(), base64.b64encode(key), base64.urlsafe_b64encode(key).rstrip(b"=")]
+print(any(f in logs for f in forms))' "$HOME/.orchestra/push/vapid.pk8")" False
+is "the task goes" "$(code "$(api DELETE "tasks/$TASK?force=1")")" 200
 
 echo "--- a turn that ended in an API error ---"
 SAID="$HOME/.claude/projects/-tmp/id-f1.jsonl"

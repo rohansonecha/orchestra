@@ -4,6 +4,7 @@ import { html, render, useState, useEffect, useLayoutEffect, useRef } from '../v
 import { artifactById, chatById, followChat, navigate, needsRohan, previousRoute, start, taskById, useRoute, useStore } from './store.js';
 import { chatHref } from './actions.js';
 import { ChatView, chatTitle } from './chat.js';
+import { startPush } from './push.js';
 import { Search, Sidebar, keyName } from './sidebar.js';
 import { Button, EmptyState, IconButton, Spinner, cx, closeMenus, dialogOpen, layerOpen, local, useMedia, usePhone } from './ui.js';
 
@@ -98,6 +99,7 @@ function plan(route, state, openChat) {
     }
     case 'board': return { view: { file: 'board.js', name: 'BoardView', project: a || null, key: 'board' } };
     case 'spaces': return { view: { file: 'spaces.js', name: 'SpacesView', key: 'spaces' } };
+    case 'needs': return { view: { file: 'needs.js', name: 'NeedsView', key: 'needs' } };
     case 'settings': return { view: { file: 'settings.js', name: 'SettingsView', key: 'settings' } };
     case 'project': return { view: { file: 'project.js', name: 'ProjectView', project: a, key: `project-${a}` } };
     default: return { view: { file: 'newtask.js', name: 'NewTaskView', project: route.query.project || null, key: 'new' } };
@@ -222,7 +224,7 @@ function useDrawer(ref, on, open, setOpen) {
 
 // ---- the page ----
 
-const PAGE = { board: 'Board', spaces: 'Spaces', settings: 'Settings', new: 'New task', home: 'New task' };
+const PAGE = { board: 'Board', needs: 'Needs you', spaces: 'Spaces', settings: 'Settings', new: 'New task', home: 'New task' };
 function useTitle() {
   const title = useStore(s => {
     const n = needsRohan(s.state).length;
@@ -305,6 +307,26 @@ function App() {
   </div>`;
 }
 
+const OFF_MS = 5000; // less is normal, as when a phone wakes up
+/** A line over the page while orchestra does not answer. */
+function NoConnection() {
+  const connected = useStore(s => s.connected);
+  const [off, setOff] = useState(false);
+  useEffect(() => {
+    let timer = null;
+    const wait = () => {
+      clearTimeout(timer);
+      setOff(false);
+      if (!connected && document.visibilityState === 'visible') timer = setTimeout(() => setOff(true), OFF_MS);
+    };
+    wait();
+    document.addEventListener('visibilitychange', wait);
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', wait); };
+  }, [connected]);
+  const hint = location.hostname.endsWith('.ts.net') ? ' Is Tailscale on?' : '';
+  return html`<div class=${cx('no-net', off && 'on')} role="status">${off && `No connection to orchestra.${hint}`}</div>`;
+}
+
 function MenuButton({ phone, onClick }) {
   const n = useStore(s => needsRohan(s.state).length);
   return html`<span class="menu-btn"><${IconButton} icon=${phone ? 'menu' : 'sidebar'} size=${phone ? 21 : 18}
@@ -358,6 +380,5 @@ function restoreRoute() {
 fitViewport();
 restoreRoute();
 start();
-// Theme and notifications.
-import('./prefs.js').catch(() => {});
-render(html`<${App} />`, document.getElementById('app'));
+startPush();
+render(html`<${NoConnection} /><${App} />`, document.getElementById('app'));

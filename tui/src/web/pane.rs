@@ -787,7 +787,7 @@ fn countdown(words: &[&str]) -> Option<(usize, usize)> {
 
 /// `text` without the time left. Only that time: two commands can differ in
 /// another one. The lines wrap elsewhere when it gets shorter.
-fn without_countdown(text: &str) -> String {
+pub(super) fn without_countdown(text: &str) -> String {
     let mut words: Vec<&str> = text.split_whitespace().collect();
     if let Some((from, to)) = countdown(&words) {
         words.drain(from..to);

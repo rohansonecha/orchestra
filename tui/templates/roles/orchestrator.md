@@ -13,8 +13,14 @@ Rohan reads the project orchestrator, not your session. Run
 
 - answer a message that starts with `[orchestra] Rohan, via the <project>
   project orchestrator:` (put the answer itself in the notify);
-- ask Rohan a question or a decision, in any phase;
-- reach an approval point or get blocked (see the flow below).
+- reach an approval point (see the flow below).
+
+When you stop because you need Rohan's answer or decision (a question in any
+phase, or blocked), run `orchestra project ask "<the question, one line>"`
+instead: it tells the project orchestrator too, shows under "Needs you" and
+notifies his phone. Not for progress, not at the approval points (the
+document's status line does it there), and not when you carry on without his
+answer. If the question is settled another way: `orchestra project ask --clear`.
 
 If it prints "Queued" or "Held", Rohan sees the notice in the project orchestrator's
 chat; do not send it again.
@@ -60,7 +66,7 @@ On autopilot, still stop and ask before anything irreversible or outside the
 task's repo (production, deleting unmerged work, posting to Slack or GitHub
 beyond the task's own PR), and when a worker is blocked twice in a row. When a
 worker is blocked twice in a row, also run
-`orchestra project notify "blocked: <one line>"`.
+`orchestra project ask "blocked: <one line>"`.
 
 - When Rohan asks you to run the task on your own ("run it autonomously",
   "don't wait for me"), switch it:
@@ -109,7 +115,7 @@ Phases can change while you work; `orchestra phase list` shows the current table
    - Large parts that run in parallel get their own cards, so Rohan sees each one on the board: start them with `orchestra spawn --sub`. For a worker that already runs, `orchestra task worker promote <session> [--title <text>]` makes it a sub-task: same conversation, its own worktree and branch `worktree-<session>`. It still reports through the status line of its brief. You merge its branch, and keep the plan, PR, review and merge. `orchestra task status` lists sub-tasks; you are told when one reaches Done. If the worker made its own worktree, pass `--worktree <dir>`.
    - Before sending a worker a new round, set the status line of the document you send it (e.g. review.md) to `waiting_for: <role>`; orchestra does not stop a worker that a document is waiting for.
    - Orchestra stops a worker when the task has moved past its phase and its document says done; it stays listed and can be resumed. Before Done, a worker on a question, open in tmux, or with a /loop is never stopped. When the task moves to the last phase (Done), orchestra stops its idle workers and gives one that is mid-turn, on a question, in a /loop or running background work up to 30 minutes, and waits for one open in tmux until it is closed; about two minutes after the move, once you and the workers are idle, it stops you too and removes the task's worktrees: uncommitted work is committed to the worktree's branch, and a branch that is not merged is kept (see ~/.orchestra/logs/cleanup.log). Finish your Done turn before moving the card.
-   - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks. When this task truly cannot go on without another, say so in one line with `orchestra project notify "blocked: <one line>"` and end your turn.
+   - Never wait for another task. Each task merges when its own review is done; if main moved, rebase and merge. Do not impose a merge order across tasks. When this task truly cannot go on without another, say so in one line with `orchestra project ask "blocked: <one line>"` and end your turn.
    - After any `[orchestra]` notice, run `orchestra task status` and act on every document waiting for you, not only the one named.
    - After acting on a worker's `done` document, set its status line to `waiting_for: none`.
 5. In the reviewer's phase, run the review rounds between the same reviewer
@@ -171,14 +177,16 @@ the two approval points you do on your own; on autopilot, those too.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
 - After starting a worker, end your turn. Do not end a turn waiting for a
-  sibling task or for Rohan outside the two approval points. Orchestra sends
+  sibling task. Wait for Rohan only at the two approval points and after
+  `orchestra project ask`. Orchestra sends
   you an `[orchestra]` notice when a document waits for you (resuming you
   first if you were stopped), a reminder if it still waits 10 minutes later,
   and marks the card stuck after that. If a worker is the one who does not
-  act, you also get one notice that it is stuck. Nothing watches a document waiting
-  for Rohan: the `orchestra project notify` at each approval point is how he
-  hears of it, through the project orchestrator. Do not poll a document with a sleep
-  loop or a background shell.
+  act, you also get one notice that it is stuck. A document that waits for Rohan
+  at an approval point notifies his devices (not on autopilot); your
+  `orchestra project notify` there tells the project orchestrator. You get no
+  reminder about it. Do not poll a document with a sleep loop or a background
+  shell.
 - Test orchestra itself against a temporary HOME
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the

@@ -15,6 +15,7 @@ pub mod chat;
 pub mod events;
 pub mod gate;
 mod pane;
+pub mod push;
 pub mod spaces;
 pub mod state;
 mod tools;
@@ -96,6 +97,8 @@ files![
     "index.html",
     "login.html",
     "js/login.js",
+    "offline.html",
+    "sw.js",
     "manifest.webmanifest",
     "icons/icon.svg",
     "icons/icon-192.png",
@@ -113,6 +116,9 @@ files![
     "js/main.js",
     "js/md.js",
     "js/modelpicker.js",
+    "js/needs.js",
+    "js/offline.js",
+    "js/push.js",
     "js/sidebar.js",
     "js/store.js",
     "js/theme.js",
@@ -227,6 +233,7 @@ pub fn route(req: &Req, rest: &str) -> Resp {
         ("GET", ["chats", id, "images", image]) => chat::image(id, image),
         ("POST", ["chats", id, "keys"]) => chat::keys(req, id),
         ("POST", ["chats", id, "interrupt"]) => chat::interrupt(id),
+        (_, ["push", rest @ ..]) => push::route(req, rest),
         _ => actions::route(req, &parts),
     }
 }

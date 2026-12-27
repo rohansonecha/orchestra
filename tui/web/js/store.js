@@ -100,40 +100,16 @@ export const phaseOf = (state, key) => (state && state.phases.find(p => p.key ==
 /** A task in a hidden phase (Done) is finished. */
 export const isDone = (state, task) => { const p = phaseOf(state, task.phase); return !!(p && p.hidden); };
 
-/** What waits for Rohan, one entry per task or chat:
- *  {id, title, why, href, task, chat, kind: "approve"|"answer"|"stuck"}. */
+/** What waits for Rohan, one entry per task or chat, as the server decides it
+ *  (src/web/state.rs): {id, title, why, kind: "approve"|"answer"|"stuck", push,
+ *  tag, behind, task, chat, href}. `push`: it notifies, under the name `tag`.
+ *  `behind`: the tags of what comes up once this is answered. */
 export function needsRohan(state) {
-  if (!state) return [];
-  const out = [];
-  const seen = new Set();
-  for (const task of state.tasks) {
-    if (isDone(state, task)) continue;
-    const chats = task.chats.map(id => chatById(state, id)).filter(Boolean);
-    const menu = chats.find(c => c.status === 'waiting');
-    const first = chats[0] || null;
-    const add = (why, kind, chat) => out.push({
-      id: task.id, title: task.title, why, kind, task, chat,
-      href: chat ? `#/chat/${chat.id}` : `#/board/${encodeURIComponent(task.project)}`,
-    });
-    const n = task.needs_rohan;
-    if (n) {
-      add(n.gate === 'merge' ? 'Approve the merge' : n.gate ? `Approve the ${n.doc || n.gate}`
-        : n.doc ? `Read the ${n.doc}` : 'Waiting for you', 'approve', first);
-    } else if (menu) add('Asks a question', 'answer', menu);
-    else if (task.asks && task.asks.length) add(task.asks[0], 'answer', first);
-    else if (task.errors && task.errors.length) add(task.errors[0], 'stuck', chats.find(c => c.status === 'failing') || first);
-    else if (task.stuck) add(`Stuck: ${task.stuck}`, 'stuck', first);
-    else continue;
-    chats.forEach(c => seen.add(c.id));
-  }
-  for (const chat of state.chats) {
-    const failing = chat.status === 'failing';
-    if (!(failing || chat.status === 'waiting') || seen.has(chat.id) || chat.task_id) continue;
-    out.push({ id: chat.id, title: chat.title || chat.name,
-      why: failing ? `Failing: ${chat.error}` : 'Asks a question', kind: failing ? 'stuck' : 'answer',
-      task: null, chat, href: `#/chat/${chat.id}` });
-  }
-  return out;
+  return ((state && state.needs) || []).map(({ id, title, why, kind, push, tag, behind = [], task_id: taskId, chat_id: chatId }) => {
+    const task = taskById(state, taskId);
+    return { id, title, why, kind, push, tag, behind, task, chat: chatById(state, chatId),
+      href: chatId ? `#/chat/${chatId}` : task ? `#/board/${encodeURIComponent(task.project)}` : '#/needs' };
+  });
 }
 
 // ---- routes ----
@@ -388,7 +364,8 @@ function wake() {
 
 /** Hidden for a minute: end the stream, since without https a browser opens
  *  only six connections to one server, for all its tabs. The interval in
- *  `start` asks for the state instead, for the notifications. */
+ *  `start` asks for the state instead, so that the notifications of what was
+ *  answered go (push.js). */
 let hidden = null;
 function sleep() {
   if (document.visibilityState !== 'hidden') return;

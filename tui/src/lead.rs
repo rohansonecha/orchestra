@@ -613,6 +613,9 @@ the board's Orchestrate column).
                                       starting it if needed
   notify <text…>                      (task orchestrators) tell the project's
                                       orchestrator about this task
+  ask <question…> | --clear           (orchestrators) you stopped for Rohan's
+                                      answer: shows in \"Needs you\" and
+                                      notifies him
   tell <task> <text…>                 (Rohan or a project orchestrator) pass
                                       Rohan's words to the task's orchestrator
   repo <dir> [--project <p>]          the directory the project's orchestrator
@@ -647,6 +650,10 @@ pub enum Cmd {
     Notify {
         text: String,
     },
+    /// None: the question is settled.
+    Ask {
+        text: Option<String>,
+    },
     Tell {
         task: String,
         text: String,
@@ -677,6 +684,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     let mut project = None;
     let mut repo = None;
     let mut merge = false;
+    let mut clear = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -684,6 +692,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
             "--project" => project = Some(it.next().cloned().ok_or("--project needs a value")?),
             "--repo" => repo = Some(PathBuf::from(it.next().ok_or("--repo needs a value")?)),
             "--merge" => merge = true,
+            "--clear" => clear = true,
             s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
             s => words.push(s.to_string()),
         }
@@ -695,6 +704,9 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     }
     if merge && first != Some("rename") {
         return Err("--merge goes with rename".into());
+    }
+    if clear && first != Some("ask") {
+        return Err("--clear goes with ask".into());
     }
     match first {
         None => Err(USAGE.into()),
@@ -715,6 +727,18 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
                 return Err("notify needs a text".into());
             }
             Ok(Cmd::Notify { text })
+        }
+        Some("ask") => {
+            if project.is_some() {
+                return Err("ask is about this session; drop --project".into());
+            }
+            let text = rest(1);
+            if text.is_empty() != clear {
+                return Err("ask needs either a question or --clear".into());
+            }
+            Ok(Cmd::Ask {
+                text: (!clear).then_some(text),
+            })
         }
         Some("tell") => {
             let task = words
@@ -1088,6 +1112,49 @@ fn settle_tell<E: std::fmt::Display>(
     Err(why)
 }
 
+/// The session that may ask Rohan: a project's orchestrator or a task's.
+fn may_ask(db: &Db, session_id: Option<&str>) -> Result<String, String> {
+    let id = session_id.ok_or("ask runs inside an orchestrator's session")?;
+    let role = db.task_for_session(id).map(|(_, role)| role);
+    if db.lead_of_session(id).is_some() || role == Some(Role::Orchestrator) {
+        Ok(id.to_string())
+    } else {
+        Err("only an orchestrator asks Rohan; tell your task's orchestrator".into())
+    }
+}
+
+/// What the project's orchestrator hears of a task's question. It may run on
+/// instructions from before `project ask`.
+fn asks_text(question: &str) -> String {
+    format!(
+        "asks Rohan: {question} (This has notified him already: tell him, but do not run \
+         orchestra project ask for it.)"
+    )
+}
+
+/// Tell the orchestrator of this task's project `text` about the task.
+fn notify_project(db: &Db, current: Option<&Session>, text: &str) -> Result<(), String> {
+    let (t, _) = current
+        .and_then(|s| db.task_for_session(&s.id))
+        .ok_or("notify runs inside a task's session")?;
+    clear_reply_owed(&t.id);
+    let p = t.project.clone();
+    let phases = db.phases();
+    let msg = notice_text(&task_title(db, &t), &t.id, phases.label(&t.phase), text);
+    let Some(s) = session(db, &p) else {
+        return Err(format!(
+            "The {p} project has no orchestrator; tell Rohan here."
+        ));
+    };
+    match outbox::notify(db, &s, &msg) {
+        Told::Sent => println!("Told the {p} orchestrator."),
+        Told::Held if commands::agent_alive(&s.name) => println!("{}", task::held_on_question(&p)),
+        Told::Held => println!("Queued for the {p} orchestrator: Rohan sees it in its chat now, and orchestra is starting it."),
+        Told::Failed(e) => return Err(format!("Not confirmed: {e}")),
+    }
+    Ok(())
+}
+
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = parse_cli(args)?;
     let mut db = Db::open_default()?;
@@ -1118,26 +1185,27 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("Sent to the {p} orchestrator ({})", s.name);
             }
         }
-        Cmd::Notify { text } => {
-            let (t, _) = current
-                .as_ref()
-                .and_then(|s| db.task_for_session(&s.id))
-                .ok_or("notify runs inside a task's session")?;
-            clear_reply_owed(&t.id);
-            let p = t.project.clone();
-            let phases = db.phases();
-            let msg = notice_text(&task_title(&db, &t), &t.id, phases.label(&t.phase), &text);
-            let Some(s) = session(&db, &p) else {
-                return Err(format!(
-                    "The {p} project has no orchestrator; tell Rohan here."
-                ));
+        Cmd::Notify { text } => notify_project(&db, current.as_ref(), &text)?,
+        Cmd::Ask { text } => {
+            let me = may_ask(&db, current.as_ref().map(|s| s.id.as_str()))?;
+            let failed = |e| format!("the question was not stored: {e}");
+            let Some(text) = text else {
+                db.remove_ask(&me).map_err(failed)?;
+                println!("The question is settled.");
+                return Ok(());
             };
-            match outbox::notify(&db, &s, &msg) {
-                Told::Sent => println!("Told the {p} orchestrator."),
-                Told::Held if commands::agent_alive(&s.name) => println!("{}", task::held_on_question(&p)),
-                Told::Held => println!("Queued for the {p} orchestrator: Rohan sees it in its chat now, and orchestra is starting it."),
-                Told::Failed(e) => return Err(format!("Not confirmed: {e}")),
+            db.set_ask(&me, &text, session::unix_now())
+                .map_err(failed)?;
+            // Rohan sees it either way.
+            if let Some((t, _)) = db.task_for_session(&me) {
+                if session(&db, &t.project).is_some() {
+                    let told = notify_project(&db, current.as_ref(), &asks_text(&text));
+                    if let Err(e) = told {
+                        println!("The {} orchestrator: {e}", t.project);
+                    }
+                }
             }
+            println!("Rohan is asked. Do not ask again; end your turn.");
         }
         Cmd::Tell { task: key, text } => {
             let t = task::resolve(&db, Some(&key))?;
@@ -1152,6 +1220,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             let id = record_tell(&db, &t.id, via.as_deref(), &text)?;
             let sent = commands::resume_and_send(&mut orch, &message, &state);
             settle_tell(&db, id, sent)?;
+            let _ = db.remove_ask(&orch.id);
             if via.is_some() {
                 set_reply_owed(&t.id, sent_at);
             }
@@ -1350,6 +1419,52 @@ mod tests {
         assert!(relay_text(Some("gpu"), "hi").starts_with(
             "[orchestra] Rohan, via the gpu project orchestrator: \"hi\" (Answer with"
         ));
+    }
+
+    #[test]
+    fn parses_ask() {
+        let ask = |text: Option<&str>| Cmd::Ask {
+            text: text.map(String::from),
+        };
+        let parse = |a: &[&str]| parse_cli(&args(a));
+        assert_eq!(
+            parse(&["ask", "Red", "or blue?"]),
+            Ok(ask(Some("Red or blue?")))
+        );
+        assert_eq!(parse(&["ask", "--clear"]), Ok(ask(None)));
+        for wrong in [
+            &["ask"][..],
+            &["ask", "  "],
+            &["ask", "--clear", "Red?"],
+            &["ask", "--project", "web", "Red?"],
+            &["notify", "--clear"],
+        ] {
+            assert!(parse(wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    #[test]
+    fn a_question_is_asked_once() {
+        let told = asks_text("Red or blue?");
+        assert!(told.starts_with("asks Rohan: Red or blue? (This has notified him already"));
+        let rules = include_str!("../templates/roles/project-orchestrator.md");
+        assert!(rules.contains("Approvals and questions of tasks (`asks Rohan: …`)"));
+    }
+
+    #[test]
+    fn only_an_orchestrator_asks() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.set_lead("gpu", "lead", "/r").unwrap();
+        let t = db
+            .create_task("orch", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        db.add_member(&t.id, "impl", Role::Implementer).unwrap();
+        assert!(may_ask(&db, Some("lead")).is_ok() && may_ask(&db, Some("orch")).is_ok());
+        for other in ["impl", "no task"] {
+            let e = may_ask(&db, Some(other)).unwrap_err();
+            assert!(e.starts_with("only an orchestrator asks Rohan"), "{e}");
+        }
+        assert!(may_ask(&db, None).is_err());
     }
 
     #[test]

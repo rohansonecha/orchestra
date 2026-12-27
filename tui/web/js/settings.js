@@ -1,11 +1,13 @@
-// settings.js — Models, projects, spaces, and how this browser shows the page.
-import { html, useState } from '../vendor/preact-htm.js';
-import { path, put } from './api.js';
+// settings.js — Models, projects, spaces, notifications, and how this browser
+// shows the page.
+import { html, useEffect, useState } from '../vendor/preact-htm.js';
+import { del, get, path, post, put } from './api.js';
 import { useStore } from './store.js';
-import { Button, Icon, Toggle, isTouch } from './ui.js';
+import { Badge, Button, Icon, Toggle, isTouch, timeAgo, toast, useTick } from './ui.js';
 import { run } from './actions.js';
 import { ModelButton, PageHead, Row, Section, Skeleton, SpaceIcon } from './widgets.js';
-import { notifyOn, notifyState, setNotify, setTheme, theme } from './prefs.js';
+import { setTheme, theme } from './prefs.js';
+import { deviceId, isIos, support, turnOff, turnOn } from './push.js';
 import { openNewProject } from './project.js';
 import { openNewSpace, removeSpace } from './spaces.js';
 
@@ -20,19 +22,60 @@ const SHORTCUTS = [
   [['Esc'], 'Close a dialog or menu'],
 ];
 
-const NOTIFY_NOTE = {
-  ios: 'iPhone and iPad do not let this page notify you.',
+const PUSH_NOTE = {
+  ok: 'When an orchestrator needs you: an approval, a question or a permission. Also when Orchestra is closed.',
+  'ios-browser': 'On iPhone and iPad this works only in the Home Screen app: tap Share, then Add to Home Screen, and open Orchestra from there.',
+  'ios-old': 'Needs iOS 16.4 or later.',
+  denied: isIos() ? 'Blocked. Allow it in Settings, Notifications, Orchestra.'
+    : 'Blocked in this browser. Allow notifications for this address in its site settings.',
   none: 'This browser cannot show notifications for this page.',
-  denied: 'Blocked in this browser. Allow notifications for this address in its settings first.',
 };
 
+function lastSent(unix) {
+  if (!unix) return 'Nothing sent yet';
+  const when = timeAgo(unix);
+  return `Last sent ${when === 'now' ? 'just now' : /^\d+[mhd]$/.test(when) ? `${when} ago` : when}`;
+}
+
 function Notifications() {
-  const [on, setOn] = useState(notifyOn);
-  const [state, setState] = useState(notifyState);
-  const can = state === 'default' || state === 'granted';
-  return html`<${Row} label="Notifications" note=${NOTIFY_NOTE[state] || 'When something needs you, while this page is open in a tab you are not looking at.'}>
-    <${Toggle} label="Notifications" checked=${on} disabled=${!can}
-      onChange=${async v => { setOn(await setNotify(v)); setState(notifyState()); }} />
+  const connected = useStore(s => s.connected);
+  const [push, setPush] = useState(null); // GET push
+  const [busy, setBusy] = useState(null); // what is being done: "on", "off", "test", a device's id
+  useTick();
+  const load = () => get('push').then(setPush, () => {}); // asked again with the next connection
+  useEffect(() => { load(); }, [connected]);
+  const me = deviceId();
+  const can = support();
+  const devices = push ? push.devices : [];
+  const on = push ? devices.some(d => d.id === me) : !!me;
+  // Nothing may be awaited before `job`: see turnOn.
+  const act = async (what, job) => {
+    setBusy(what);
+    try {
+      const text = await job();
+      if (text) toast(text);
+    } catch (e) {
+      toast(e.message, { ms: 5000 });
+    }
+    await load();
+    setBusy(null);
+  };
+  const change = v => act(v ? 'on' : 'off', async () => {
+    if (!v) { await turnOff(); return null; }
+    return await turnOn(push.key) ? null : 'Notifications were not allowed';
+  });
+  const test = () => act('test', async () => { await post(path('push', 'devices', me, 'test')); return 'Sent'; });
+  const remove = d => act(d.id, async () => { await (d.id === me ? turnOff() : del(path('push', 'devices', d.id))); });
+  return html`<${Section} title="Notifications">
+    <${Row} label="Notifications on this device" note=${PUSH_NOTE[can]}>
+      <${Toggle} label="Notifications on this device" checked=${busy === 'on' || (on && busy !== 'off')}
+        disabled=${can !== 'ok' || !push || !!busy} onChange=${change} />
+    <//>
+    ${on && can === 'ok' && push && html`<${Row} label="Send a test" note="To this device">
+      <${Button} size="small" busy=${busy === 'test'} disabled=${!!busy} onClick=${test}>Send a test<//><//>`}
+    ${devices.map(d => html`<${Row} key=${d.id} note=${d.error ? html`<span class="pn-bad">${d.error}</span>` : lastSent(d.sent_at)}
+      label=${html`${d.name}${d.id === me && html` <${Badge}>This device<//>`}`}>
+      <${Button} size="small" kind="danger" busy=${busy === d.id} disabled=${!!busy} aria-label=${`Remove ${d.name}`} onClick=${() => remove(d)}>Remove<//><//>`)}
   <//>`;
 }
 
@@ -84,8 +127,9 @@ export function SettingsView() {
 
       <${Section} title="This browser">
         <${Theme} />
-        <${Notifications} />
       <//>
+
+      <${Notifications} />
 
       ${!isTouch() && html`<${Section} title="Keyboard">
         ${SHORTCUTS.map(([keys, what]) => html`<${Row} key=${what} label=${what}>

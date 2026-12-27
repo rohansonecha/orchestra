@@ -4,12 +4,15 @@
 // read serves all of them: `value` computes it at most once a second, or at
 // once after `invalidate`.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use super::{actions, auth, pane, Resp};
@@ -19,6 +22,7 @@ use crate::db::{BoardRead, Db, Member, Mode, TaskRecord};
 use crate::docs::DocStatus;
 use crate::lead;
 use crate::phases::{target_spec, Phases};
+use crate::question::{self, Ask};
 use crate::serve;
 use crate::session::{self, ClaudeProc, Session, SessionState};
 use crate::switch::{self, Target};
@@ -85,6 +89,8 @@ struct Facts {
     project_modes: HashMap<String, Mode>,
     stuck: HashMap<String, Vec<(String, Role)>>,
     approvals: HashMap<(String, String), u64>,
+    /// The questions that orchestrators asked Rohan, by session id.
+    asks: HashMap<String, Ask>,
     /// Newest first.
     sessions: Vec<Session>,
     /// By session id.
@@ -94,13 +100,112 @@ struct Facts {
     artifacts: Vec<Value>,
 }
 
-fn read() -> rusqlite::Result<Value> {
-    let db = Db::open(&crate::paths::db_file())?;
+/// Something that waits for Rohan: an entry of "Needs you".
+#[derive(Debug, Clone, Serialize)]
+pub struct Need {
+    /// The task's id, or the chat's when it is in no task.
+    pub id: String,
+    pub title: String,
+    pub why: String,
+    /// approve | answer | stuck
+    pub kind: &'static str,
+    pub task_id: Option<String>,
+    pub chat_id: Option<String>,
+    /// Whether it sends a notification (push/).
+    pub push: bool,
+    /// Names its notification.
+    pub tag: String,
+    /// The same as long as it is the same thing that waits.
+    #[serde(skip)]
+    pub key: String,
+    /// `why` for a notification, which can be read on a locked phone: never
+    /// words of a prompt or a question.
+    #[serde(skip)]
+    pub short: &'static str,
+    /// It ends by itself soon: a prompt with a countdown.
+    #[serde(skip)]
+    pub urgent: bool,
+    /// What else its orchestrator waits with, that notifies as well: it comes
+    /// up when this is answered. The page gets the tags.
+    #[serde(serialize_with = "tags")]
+    pub behind: Vec<Need>,
+}
+
+fn tags<S: Serializer>(needs: &[Need], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(needs.iter().map(|n| &n.tag))
+}
+
+/// What `Facts` finds out about a need; `Facts::needs` adds whose it is.
+struct Why {
+    why: String,
+    kind: &'static str,
+    chat: Option<String>,
+    push: bool,
+    key: String,
+    short: &'static str,
+    urgent: bool,
+}
+
+impl Why {
+    /// Something that waits for Rohan without a notification.
+    fn quiet(id: &str, why: String, kind: &'static str, chat: &str) -> Self {
+        Why {
+            why,
+            kind,
+            chat: Some(chat.into()),
+            push: false,
+            key: format!("other:{id}"),
+            short: "",
+            urgent: false,
+        }
+    }
+
+    fn need(self, id: &str, title: String, task_id: Option<&str>) -> Need {
+        Need {
+            id: id.into(),
+            title,
+            why: self.why,
+            kind: self.kind,
+            task_id: task_id.map(str::to_string),
+            chat_id: self.chat,
+            push: self.push,
+            tag: format!("need-{}", hash(&self.key)),
+            key: self.key,
+            short: self.short,
+            urgent: self.urgent,
+            behind: Vec::new(),
+        }
+    }
+
+    /// The need of `all`, the one that is shown first.
+    fn first(all: Vec<Why>, id: &str, title: &str, task_id: Option<&str>) -> Option<Need> {
+        let mut needs = all.into_iter().map(|w| w.need(id, title.into(), task_id));
+        let mut shown = needs.next()?;
+        shown.behind = needs.filter(|n| n.push).collect();
+        Some(shown)
+    }
+}
+
+const ASKS: &str = "Asks a question";
+const HAS_QUESTION: &str = "Has a question for you";
+
+fn hash(text: &str) -> String {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// What waits for Rohan now, read afresh.
+pub fn needs_now(db: &Db) -> rusqlite::Result<Vec<Need>> {
+    Ok(facts(db)?.needs())
+}
+
+fn facts(db: &Db) -> rusqlite::Result<Facts> {
     let board = db.read_board()?;
     let live = session::tmux_sessions();
     let mut sessions = session::load_sessions_with(&live);
     let seen = look_at_all(&mut sessions, &live);
-    let facts = Facts {
+    Ok(Facts {
         project_modes: board
             .projects
             .iter()
@@ -109,12 +214,18 @@ fn read() -> rusqlite::Result<Value> {
         board,
         stuck: db.stuck_docs(),
         approvals: db.last_approvals(),
+        asks: question::open(db, &sessions)?,
         sessions,
         seen,
         switches: actions::switches(),
         tasks_dir: crate::paths::tasks_dir(),
-        artifacts: crate::artifact::list(&db),
-    };
+        artifacts: crate::artifact::list(db),
+    })
+}
+
+fn read() -> rusqlite::Result<Value> {
+    let db = Db::open(&crate::paths::db_file())?;
+    let facts = facts(&db)?;
     let config = Config::load();
     let mut v = facts.json();
     v["user"] = json!(auth::owner());
@@ -165,14 +276,27 @@ fn host() -> &'static str {
 }
 
 /// What a session does now.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Seen {
     status: &'static str,
     /// The question it is stopped at.
-    prompt: Option<String>,
+    prompt: Option<Prompt>,
     /// The API error its last turn ended on, when it is failing.
     error: Option<String>,
     last_activity: u64,
+}
+
+/// A question or permission prompt on a session's screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Prompt {
+    /// What it asks, on one line.
+    text: String,
+    /// Tells it from another prompt, also one with the same `text`.
+    id: String,
+    /// It is a question form, not a permission or another menu.
+    form: bool,
+    /// The agent answers it itself when its countdown ends.
+    urgent: bool,
 }
 
 /// `look` at every session, by id; the panes in parallel.
@@ -232,24 +356,36 @@ fn look(s: &mut Session, live: &HashMap<String, bool>, procs: &[ClaudeProc]) -> 
 }
 
 /// A running session's status from its screen, and the question on it.
-fn pane_status(screen: &str) -> (&'static str, Option<String>) {
+fn pane_status(screen: &str) -> (&'static str, Option<Prompt>) {
     match app::classify_pane(screen) {
         PaneState::Working => ("working", None),
         PaneState::Idle => ("ready", None),
         PaneState::Waiting => {
             let menu = app::extract_menu(screen).unwrap_or_default();
-            ("waiting", Some(prompt_text(&menu)))
+            let all = app::menu_text(&menu);
+            let prompt = Prompt {
+                text: prompt_text(&menu),
+                // The same prompt while its time runs down.
+                id: hash(&pane::without_countdown(&all)),
+                urgent: pane::seconds_left(&all).is_some(),
+                form: plain(&menu).iter().any(|l| pane::is_tabs(l)),
+            };
+            ("waiting", Some(prompt))
         }
     }
+}
+
+/// The lines of `menu` without marks and the bar at their start.
+fn plain(menu: &[String]) -> Vec<String> {
+    menu.iter()
+        .map(|l| pane::strip_bar(&app::strip_marks(l)).to_string())
+        .collect()
 }
 
 /// What the agent asks in `menu`, on one line: in Claude Code's question form
 /// the question, without the form's tabs; else the prompt's name.
 fn prompt_text(menu: &[String]) -> String {
-    let lines: Vec<String> = menu
-        .iter()
-        .map(|l| pane::strip_bar(&app::strip_marks(l)).to_string())
-        .collect();
+    let lines = plain(menu);
     let question = lines
         .iter()
         .position(|l| pane::is_tabs(l))
@@ -321,9 +457,6 @@ fn open_gate(phases: &Phases, task: &TaskRecord, doc: Option<&DocStatus>) -> Opt
 
 impl Facts {
     fn json(&self) -> Value {
-        let mut tasks: Vec<&TaskRecord> = self.board.tasks.values().collect();
-        // Newest first, always in the same order.
-        tasks.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
         json!({
             "user": null,
             "spaces": [],
@@ -332,11 +465,185 @@ impl Facts {
             "pi_model": null,
             "phases": self.phases(),
             "projects": self.board.projects.iter().map(|p| self.project(p)).collect::<Vec<_>>(),
-            "tasks": tasks.into_iter().filter_map(|t| self.task(t)).collect::<Vec<_>>(),
+            "tasks": self.tasks().into_iter().filter_map(|t| self.task(t)).collect::<Vec<_>>(),
             "chats": self.sessions.iter().map(|s| self.chat(s)).collect::<Vec<_>>(),
             "artifacts": self.artifacts,
             "repos": self.repos(),
+            "needs": self.needs(),
         })
+    }
+
+    /// What waits for Rohan: "Needs you" and what notifies him, one entry per
+    /// task or chat. Tasks first, the newest first, as in `json`.
+    fn needs(&self) -> Vec<Need> {
+        let mut out = Vec::new();
+        for t in self.tasks() {
+            let members = self.members(&t.id);
+            if members.is_empty() || self.is_hidden(t) {
+                continue;
+            }
+            let all = self.task_needs(t, &members);
+            out.extend(Why::first(
+                all,
+                &t.id,
+                &self.title(t, members[0]),
+                Some(&t.id),
+            ));
+        }
+        for s in &self.sessions {
+            let task = self.board.members.get(&s.id).map(|m| &m.task_id);
+            if task.is_some_and(|t| self.board.tasks.contains_key(t)) {
+                continue;
+            }
+            out.extend(Why::first(
+                self.chat_needs(s),
+                &s.id,
+                &s.display_title(),
+                None,
+            ));
+        }
+        out
+    }
+
+    /// A task in a hidden phase (Done) is finished.
+    fn is_hidden(&self, t: &TaskRecord) -> bool {
+        let phases = &self.board.phases;
+        let column = phases.column_of(&t.phase);
+        phases.all().iter().any(|p| p.key == column && p.hidden)
+    }
+
+    /// What waits for Rohan in a task, the first first; `members` as `members`
+    /// gives them.
+    fn task_needs(&self, t: &TaskRecord, members: &[&Member]) -> Vec<Why> {
+        let first = members[0];
+        let chat = &first.session_id;
+        let orchestrates = first.role == Role::Orchestrator;
+        let doc = self.doc_need(t, chat);
+        let (doc, quiet_doc) = if doc.as_ref().is_some_and(|d| d.push) {
+            (doc, None)
+        } else {
+            (None, doc)
+        };
+        // A prompt first: it keeps the orchestrator from acting on an answer
+        // about the document. A document that does not notify hides nothing
+        // that does.
+        let all = [
+            self.prompt_need(chat).filter(|_| orchestrates),
+            doc,
+            self.ask_need(chat).filter(|_| orchestrates),
+            quiet_doc,
+        ];
+        let all: Vec<Why> = all.into_iter().flatten().collect();
+        if all.is_empty() {
+            return self.quiet_need(t, members).into_iter().collect();
+        }
+        all
+    }
+
+    /// What a task waits with that never notifies: its workers, what fails.
+    fn quiet_need(&self, t: &TaskRecord, members: &[&Member]) -> Option<Why> {
+        let quiet = |why, kind, m: &Member| Some(Why::quiet(&t.id, why, kind, &m.session_id));
+        for m in members {
+            if self.seen[&m.session_id].status == "waiting" {
+                return quiet(ASKS.into(), "answer", m);
+            }
+        }
+        for m in members {
+            if let Some(e) = &self.seen[&m.session_id].error {
+                return quiet(fail_line(m.role, e), "stuck", m);
+            }
+        }
+        let stuck = crate::docwatch::stuck_text(self.stuck.get(&t.id)?)?;
+        quiet(format!("Stuck: {stuck}"), "stuck", members[0])
+    }
+
+    /// The task's document that waits for Rohan.
+    fn doc_need(&self, t: &TaskRecord, chat: &str) -> Option<Why> {
+        let dir = self.tasks_dir.join(&t.id);
+        let waits = waiting_doc(&self.board.phases, t, &dir, &self.approvals)?;
+        let WaitingDoc { doc, gate, round } = waits;
+        let (why, short) = match gate {
+            Some("merge") => ("Approve the merge".into(), "Approve the merge"),
+            Some(_) => (format!("Approve the {doc}"), "Approve the plan"),
+            None => (format!("Read the {doc}"), HAS_QUESTION),
+        };
+        Some(Why {
+            why,
+            kind: "approve",
+            chat: Some(chat.into()),
+            // On autopilot an approval passes by itself; a question does not.
+            push: gate.is_none() || !self.board.autopilot.contains(&t.id),
+            key: format!("doc:{}:{doc}:{}:{round}", t.id, gate.unwrap_or("")),
+            short,
+            urgent: false,
+        })
+    }
+
+    /// The prompt on the screen of a task's or a project's orchestrator.
+    fn prompt_need(&self, chat: &str) -> Option<Why> {
+        let seen = self.seen.get(chat).filter(|s| s.status == "waiting")?;
+        let prompt = seen.prompt.clone().unwrap_or_default();
+        Some(Why {
+            why: ASKS.into(),
+            kind: "answer",
+            chat: Some(chat.into()),
+            push: true,
+            key: format!("prompt:{chat}:{}", prompt.id),
+            short: if prompt.form {
+                ASKS
+            } else {
+                "Waits for your answer"
+            },
+            urgent: prompt.urgent,
+        })
+    }
+
+    /// The question such an orchestrator asked with `orchestra project ask`.
+    fn ask_need(&self, chat: &str) -> Option<Why> {
+        let ask = self.asks.get(chat)?;
+        Some(Why {
+            why: ask.text.clone(),
+            kind: "answer",
+            chat: Some(chat.into()),
+            push: true,
+            key: format!("ask:{chat}:{}", ask.at),
+            short: HAS_QUESTION,
+            urgent: false,
+        })
+    }
+
+    /// What a chat in no task waits for Rohan with.
+    fn chat_needs(&self, s: &Session) -> Vec<Why> {
+        if self.board.leads.iter().any(|l| l.session_id == s.id) {
+            let all = [self.prompt_need(&s.id), self.ask_need(&s.id)];
+            let all: Vec<Why> = all.into_iter().flatten().collect();
+            if !all.is_empty() {
+                return all;
+            }
+        }
+        let Some(seen) = self.seen.get(&s.id) else {
+            return Vec::new();
+        };
+        let (why, kind) = match (seen.status, &seen.error) {
+            ("waiting", _) => (ASKS.into(), "answer"),
+            (_, Some(e)) => (format!("Failing: {e}"), "stuck"),
+            _ => return Vec::new(),
+        };
+        vec![Why::quiet(&s.id, why, kind, &s.id)]
+    }
+
+    /// Newest first, always in the same order.
+    fn tasks(&self) -> Vec<&TaskRecord> {
+        let mut tasks: Vec<&TaskRecord> = self.board.tasks.values().collect();
+        tasks.sort_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        tasks
+    }
+
+    /// A task's title; `first` is the first of its `members`.
+    fn title(&self, t: &TaskRecord, first: &Member) -> String {
+        self.session(&first.session_id)
+            .filter(|_| first.role == Role::Orchestrator)
+            .map_or_else(|| crate::task::short_id(&t.id), Session::display_title)
     }
 
     /// The repositories of the projects and the sessions, those of the newest
@@ -414,10 +721,7 @@ impl Facts {
     fn task(&self, t: &TaskRecord) -> Option<Value> {
         let members = self.members(&t.id);
         let first = members.first()?;
-        let title = self
-            .session(&first.session_id)
-            .filter(|_| first.role == Role::Orchestrator)
-            .map_or_else(|| crate::task::short_id(&t.id), Session::display_title);
+        let title = self.title(t, first);
         let seen: Vec<(Role, &Seen)> = members
             .iter()
             .filter_map(|m| Some((m.role, self.seen.get(&m.session_id)?)))
@@ -425,7 +729,7 @@ impl Facts {
         let statuses: Vec<&'static str> = seen.iter().map(|(_, s)| s.status).collect();
         let asks: Vec<String> = seen
             .iter()
-            .filter_map(|(role, s)| Some(ask_line(*role, s.prompt.as_deref()?)))
+            .filter_map(|(role, s)| Some(ask_line(*role, &s.prompt.as_ref()?.text)))
             .collect();
         let errors: Vec<String> = seen
             .iter()
@@ -494,22 +798,43 @@ impl Facts {
     }
 }
 
-/// A task's `needs_rohan`: the document that waits for him, in `dir`, and the
-/// approval point that answers it.
+/// A task's document that waits for Rohan.
+struct WaitingDoc {
+    doc: &'static str,
+    /// The approval point that answers it; None: it asks something else.
+    gate: Option<&'static str>,
+    round: u32,
+}
+
+/// The document of `task`, in `dir`, that waits for Rohan now.
+fn waiting_doc(
+    phases: &Phases,
+    task: &TaskRecord,
+    dir: &Path,
+    approvals: &HashMap<(String, String), u64>,
+) -> Option<WaitingDoc> {
+    if phases.is_last(&task.phase) || !lead::needs_rohan_in(dir, phases, task, approvals) {
+        return None;
+    }
+    let status = lead::current_doc_status_in(dir, phases, task);
+    Some(WaitingDoc {
+        doc: lead::current_doc(phases, task).0,
+        gate: open_gate(phases, task, status.as_ref()),
+        round: status.map_or(0, |s| s.round),
+    })
+}
+
+/// A task's `needs_rohan` on the page.
 fn needs_rohan(
     phases: &Phases,
     task: &TaskRecord,
     dir: &Path,
     approvals: &HashMap<(String, String), u64>,
 ) -> Value {
-    if phases.is_last(&task.phase) || !lead::needs_rohan_in(dir, phases, task, approvals) {
-        return Value::Null;
+    match waiting_doc(phases, task, dir, approvals) {
+        Some(w) => json!({ "doc": w.doc, "gate": w.gate }),
+        None => Value::Null,
     }
-    let status = lead::current_doc_status_in(dir, phases, task);
-    json!({
-        "doc": lead::current_doc(phases, task).0,
-        "gate": open_gate(phases, task, status.as_ref()),
-    })
 }
 
 /// The approval point task `t` waits at now, if any.
@@ -549,15 +874,15 @@ mod tests {
         let board = db.read_board().unwrap();
         let seen = |s: &Session| Seen {
             status: "ready",
-            prompt: None,
-            error: None,
             last_activity: s.created_at,
+            ..Default::default()
         };
         Facts {
             project_modes: HashMap::new(),
             board,
             stuck: db.stuck_docs(),
             approvals: db.last_approvals(),
+            asks: db.asks().unwrap(),
             seen: sessions.iter().map(|s| (s.id.clone(), seen(s))).collect(),
             sessions,
             switches: HashMap::new(),
@@ -567,9 +892,271 @@ mod tests {
     }
 
     fn doc(dir: &Path, task: &str, file: &str, status: &str) {
+        round(dir, task, file, status, 1);
+    }
+
+    fn round(dir: &Path, task: &str, file: &str, status: &str, nr: u32) {
         std::fs::create_dir_all(dir.join(task)).unwrap();
-        let text = format!("> status: {status}; round: 1\n# T\n");
+        let text = format!("> status: {status}; round: {nr}\n# T\n");
         std::fs::write(dir.join(task).join(file), text).unwrap();
+    }
+
+    fn waiting(text: &str) -> Seen {
+        Seen {
+            status: "waiting",
+            prompt: Some(Prompt {
+                text: text.into(),
+                id: hash(text),
+                form: false,
+                urgent: false,
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn failing(error: &str) -> Seen {
+        Seen {
+            status: "failing",
+            error: Some(error.into()),
+            ..Default::default()
+        }
+    }
+
+    /// A task "orch" with an implementer "impl", in phase plan.
+    struct Board {
+        db: Db,
+        tmp: tempfile::TempDir,
+        task: String,
+        orch: String,
+        worker: String,
+        sessions: Vec<Session>,
+    }
+
+    impl Board {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut db = Db::open_in_memory().unwrap();
+            let sessions = vec![named("orch"), named("impl")];
+            let (orch, worker) = (sessions[0].id.clone(), sessions[1].id.clone());
+            let t = db
+                .create_task(&orch, "web", IngestKind::Feature, "plan", None)
+                .unwrap();
+            db.add_member(&t.id, &worker, Role::Implementer).unwrap();
+            Board {
+                db,
+                tmp,
+                task: t.id,
+                orch,
+                worker,
+                sessions,
+            }
+        }
+
+        fn facts(&self) -> Facts {
+            let sessions = self.sessions.iter().map(Session::clone_for_read).collect();
+            facts(&self.db, sessions, self.tmp.path())
+        }
+
+        /// The one thing that waits, with these sessions seen like this.
+        fn need(&self, seen: &[(&str, Seen)]) -> Need {
+            let mut f = self.facts();
+            for (id, s) in seen {
+                f.seen.insert(id.to_string(), s.clone());
+            }
+            let mut needs = f.needs();
+            assert_eq!(needs.len(), 1, "{needs:?}");
+            needs.remove(0)
+        }
+
+        fn plan(&self, status: &str, nr: u32) {
+            round(self.tmp.path(), &self.task, "plan.md", status, nr);
+        }
+    }
+
+    const READY: &str = "ready; waiting_for: rohan";
+
+    #[test]
+    fn needs_an_approval() {
+        let b = Board::new();
+        assert!(b.facts().needs().is_empty());
+        b.plan(READY, 1);
+        // After a prompt of its orchestrator, before its question.
+        let n = b.need(&[(&b.orch, waiting("Run it?"))]);
+        assert!(n.key.starts_with("prompt:") && n.push, "{}", n.key);
+        b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let behind = |n: &Need| n.behind.iter().map(|b| b.key.clone()).collect::<Vec<_>>();
+        let (plan, ask) = (
+            format!("doc:{}:plan:plan:1", b.task),
+            format!("ask:{}:5", b.orch),
+        );
+        let n = b.need(&[(&b.orch, waiting("Run it?"))]);
+        assert_eq!(behind(&n), [plan, ask.clone()]);
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["behind"], json!([n.behind[0].tag, n.behind[1].tag]));
+        let n = b.need(&[]);
+        assert_eq!(behind(&n), [ask]);
+        assert_eq!((n.why.as_str(), n.kind), ("Approve the plan", "approve"));
+        assert_eq!((n.short, n.push), ("Approve the plan", true));
+        assert_eq!(n.title, b.sessions[0].display_title());
+        assert_eq!(n.id, b.task);
+        assert_eq!(
+            (&n.task_id, &n.chat_id),
+            (&Some(b.task.clone()), &Some(b.orch.clone()))
+        );
+        assert_eq!(n.key, format!("doc:{}:plan:plan:1", b.task));
+        // An edit in the same round is the same thing, a new round is not.
+        let file = b.tmp.path().join(&b.task).join("plan.md");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text + "more\n").unwrap();
+        assert_eq!(b.need(&[]).tag, n.tag);
+        b.plan(READY, 2);
+        let next = b.need(&[]);
+        assert!(next.key != n.key && next.tag != n.tag);
+        b.db.remove_ask(&b.orch).unwrap();
+        // An approval passes by itself on autopilot.
+        b.db.set_task_mode(&b.task, Mode::Autopilot, "go").unwrap();
+        let n = b.need(&[]);
+        assert_eq!((n.why.as_str(), n.push), ("Approve the plan", false));
+
+        let json = b.facts().json()["needs"][0].clone();
+        assert_eq!(json["tag"], n.tag);
+        assert!(json.get("key").is_none() && json.get("short").is_none());
+    }
+
+    #[test]
+    fn needs_an_answer_behind_a_document_that_stays_quiet() {
+        let b = Board::new();
+        b.db.set_task_mode(&b.task, Mode::Autopilot, "go").unwrap();
+        b.plan(READY, 1);
+        assert!(!b.need(&[]).push);
+        let n = b.need(&[(&b.orch, waiting("Run it?"))]);
+        assert!(n.key.starts_with("prompt:") && n.push, "{}", n.key);
+        // A worker's prompt does not notify either: the document stays first.
+        let n = b.need(&[(&b.worker, waiting("Run it?"))]);
+        assert_eq!((n.why.as_str(), n.push), ("Approve the plan", false));
+        b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let n = b.need(&[]);
+        assert_eq!((n.why.as_str(), n.push), ("Red?", true));
+        assert!(n.behind.is_empty(), "the document does not notify");
+    }
+
+    #[test]
+    fn needs_an_approval_of_the_merge() {
+        let mut b = Board::new();
+        b.db.move_phase(&b.task, "plan", "review", None).unwrap();
+        doc(b.tmp.path(), &b.task, "review.md", READY);
+        let n = b.need(&[]);
+        assert_eq!(
+            (n.why.as_str(), n.short),
+            ("Approve the merge", "Approve the merge")
+        );
+        assert!(n.push);
+    }
+
+    #[test]
+    fn needs_an_answer_to_a_document() {
+        let b = Board::new();
+        b.db.set_task_mode(&b.task, Mode::Autopilot, "go").unwrap();
+        b.plan("blocked; waiting_for: rohan", 1);
+        let n = b.need(&[]);
+        assert_eq!((n.why.as_str(), n.kind), ("Read the plan", "approve"));
+        assert_eq!((n.short, n.push), (HAS_QUESTION, true));
+        assert_eq!(n.key, format!("doc:{}:plan::1", b.task));
+    }
+
+    #[test]
+    fn needs_an_answer_to_a_prompt() {
+        let b = Board::new();
+        let worker = waiting("Delete secret.txt?");
+        // The orchestrator's, before a worker's and before its own question.
+        b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let mine = waiting("Run secret.sh?");
+        let n = b.need(&[(&b.orch, mine.clone()), (&b.worker, worker.clone())]);
+        assert_eq!((n.why.as_str(), n.kind), (ASKS, "answer"));
+        assert_eq!((n.short, n.push), ("Waits for your answer", true));
+        assert_eq!(
+            n.key,
+            format!("prompt:{}:{}", b.orch, hash("Run secret.sh?"))
+        );
+        let mut form = mine;
+        form.prompt.as_mut().unwrap().form = true;
+        assert_eq!(b.need(&[(&b.orch, form)]).short, ASKS);
+        // A worker's: on the page only, and it opens the worker.
+        b.db.remove_ask(&b.orch).unwrap();
+        let n = b.need(&[(&b.worker, worker)]);
+        assert_eq!((n.why.as_str(), n.kind), (ASKS, "answer"));
+        assert_eq!((n.short, n.push), ("", false));
+        assert_eq!(n.chat_id, Some(b.worker.clone()));
+    }
+
+    #[test]
+    fn needs_an_answer_to_a_question() {
+        let b = Board::new();
+        b.db.set_ask(&b.orch, "Red or secret blue?", 5).unwrap();
+        // Before a worker's prompt.
+        let n = b.need(&[(&b.worker, waiting("Run it?"))]);
+        assert_eq!((n.why.as_str(), n.kind), ("Red or secret blue?", "answer"));
+        assert_eq!((n.short, n.push), (HAS_QUESTION, true));
+        assert_eq!(n.key, format!("ask:{}:5", b.orch));
+        assert_eq!(n.chat_id, Some(b.orch.clone()));
+    }
+
+    #[test]
+    fn needs_a_look_at_what_fails_or_is_stuck() {
+        let b = Board::new();
+        let n = b.need(&[(&b.worker, failing("529"))]);
+        assert_eq!(
+            (n.why.as_str(), n.kind),
+            ("implementer failing: 529", "stuck")
+        );
+        assert_eq!((n.chat_id, n.push), (Some(b.worker.clone()), false));
+        let both = [(&*b.orch, failing("400")), (&*b.worker, waiting("Run it?"))];
+        assert_eq!(b.need(&both).kind, "answer", "a question first");
+        let mut f = b.facts();
+        f.stuck
+            .insert(b.task.clone(), vec![("plan".into(), Role::Tester)]);
+        let n = f.needs().remove(0);
+        assert!(n.why.starts_with("Stuck: "), "{n:?}");
+        assert_eq!(
+            (n.kind, n.push, n.chat_id),
+            ("stuck", false, Some(b.orch.clone()))
+        );
+    }
+
+    #[test]
+    fn needs_nothing_once_done() {
+        let mut b = Board::new();
+        b.db.move_phase(&b.task, "plan", "done", None).unwrap();
+        b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let mut f = b.facts();
+        f.seen.insert(b.worker.clone(), waiting("Run it?"));
+        assert!(f.needs().is_empty());
+    }
+
+    #[test]
+    fn needs_of_chats_in_no_task() {
+        let mut b = Board::new();
+        b.sessions = vec![named("lead"), named("other")];
+        let (lead, other) = (b.sessions[0].id.clone(), b.sessions[1].id.clone());
+        b.db.set_lead("web", &lead, "/r").unwrap();
+        b.db.set_ask(&lead, "Red?", 5).unwrap();
+        let n = b.need(&[]);
+        assert_eq!((n.why.as_str(), n.push), ("Red?", true));
+        assert_eq!((&n.id, &n.task_id), (&lead, &None));
+        let prompt = b.need(&[(&lead, waiting("Run it?"))]);
+        assert_eq!((prompt.why.as_str(), &prompt.behind[0].key), (ASKS, &n.key));
+        b.db.remove_ask(&lead).unwrap();
+        let n = b.need(&[(&lead, failing("529"))]);
+        assert_eq!(
+            (n.why.as_str(), n.kind, n.push),
+            ("Failing: 529", "stuck", false)
+        );
+        let n = b.need(&[(&other, waiting("Run it?"))]);
+        assert_eq!((n.why.as_str(), n.kind, n.push), (ASKS, "answer", false));
+        assert_eq!(
+            (n.chat_id, n.key),
+            (Some(other.clone()), format!("other:{other}"))
+        );
     }
 
     #[test]
@@ -648,15 +1235,7 @@ mod tests {
         db.set_lead("web", &ids[2], "/repo").unwrap();
         doc(tmp.path(), &t.id, "plan.md", "ready; waiting_for: rohan");
         let mut f = facts(&db, all.into(), tmp.path());
-        f.seen.insert(
-            ids[1].clone(),
-            Seen {
-                status: "waiting",
-                prompt: Some("Run it?".into()),
-                error: None,
-                last_activity: 0,
-            },
-        );
+        f.seen.insert(ids[1].clone(), waiting("Run it?"));
         let v = f.json();
         assert_eq!(v["projects"][0]["name"], "default");
         assert_eq!(v["projects"][0]["lead"], Value::Null);
@@ -684,15 +1263,7 @@ mod tests {
         assert!(!v.to_string().contains("secret line"));
 
         assert_eq!(task["errors"], json!([]));
-        f.seen.insert(
-            ids[1].clone(),
-            Seen {
-                status: "failing",
-                prompt: None,
-                error: Some("400: too long".into()),
-                last_activity: 0,
-            },
-        );
+        f.seen.insert(ids[1].clone(), failing("400: too long"));
         let v = f.json();
         let task = &v["tasks"][0];
         assert_eq!(task["status"], "failing");
@@ -751,15 +1322,45 @@ mod tests {
         let screen = "work\n────────────────\n Bash command\n   rm -rf build\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n";
         let (status, prompt) = pane_status(screen);
         assert_eq!(status, "waiting");
-        assert_eq!(prompt.unwrap(), "Bash command: rm -rf build");
+        let prompt = prompt.unwrap();
+        assert_eq!(prompt.text, "Bash command: rm -rf build");
+        assert!(!prompt.form);
         assert_eq!(pane_status("$ \n"), ("ready", None));
+    }
+
+    #[test]
+    fn a_countdown_does_not_make_another_prompt() {
+        let screen = include_str!("fixtures/rm.screen.txt");
+        let ask = " Do you want to proceed?";
+        assert!(screen.contains(ask));
+        let at = |time: &str, command: &str| {
+            let line = format!(
+                " ⚠ Claude Code will automatically block this request in {time}, to avoid\n holding up an unattended session\n\n{ask}"
+            );
+            let screen = screen.replace(ask, &line).replace("probe", command);
+            let (status, prompt) = pane_status(&screen);
+            assert_eq!(status, "waiting");
+            prompt.unwrap()
+        };
+        let first = at("0:59", "probe");
+        assert!(first.urgent);
+        for time in ["1:00", "0:48", "9s"] {
+            assert_eq!(at(time, "probe"), first, "{time}");
+        }
+        assert_ne!(at("0:59", "other").id, first.id);
+        assert!(!pane_status(screen).1.unwrap().urgent);
+        let b = Board::new();
+        let mut seen = waiting("Run it?");
+        assert!(!b.need(&[(&b.orch, seen.clone())]).urgent);
+        seen.prompt = Some(first);
+        assert!(b.need(&[(&b.orch, seen)]).urgent);
     }
 
     #[test]
     fn a_question_has_no_borders() {
         let (status, prompt) = pane_status(include_str!("fixtures/rmw.screen.txt"));
         assert_eq!(status, "waiting");
-        let prompt = prompt.unwrap();
+        let prompt = prompt.unwrap().text;
         assert!(
             prompt.starts_with("Bash command: Write test file"),
             "{prompt}"
@@ -776,7 +1377,9 @@ mod tests {
             );
             let (status, prompt) = pane_status(&screen);
             assert_eq!(status, "waiting", "{form}");
-            prompt.unwrap()
+            let prompt = prompt.unwrap();
+            assert!(prompt.form, "{form}");
+            prompt.text
         };
         assert_eq!(
             ask("  Ask · Bar color\n\n  Which color should the bar\n  have?\n  ❯ 1. Red\n    2. Blue"),

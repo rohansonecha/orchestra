@@ -600,6 +600,7 @@ dependencies = [
  "crossterm",
  "libc",
  "ratatui",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

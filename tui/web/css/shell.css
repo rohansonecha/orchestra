@@ -1,5 +1,8 @@
 /* shell.css — The page's frame: sidebar, drawer, split pane, search. */
-.app { display: flex; height: 100%; }
+.app { display: flex; flex: 1; min-height: 0; }
+.no-net.on { flex: none; padding: calc(6px + var(--safe-t)) 16px 6px; background: var(--yellow-soft); color: var(--yellow); font-size: 13px; font-weight: 550; text-align: center; }
+/* The line has the space under the phone's own bar. */
+.no-net.on + .app > .stage { --safe-t: 0px; }
 .stage { position: relative; flex: 1; min-width: 0; display: flex; background: var(--bg); }
 .space-stage[hidden] { display: none; }
 .space-stage > * { flex: 1; }

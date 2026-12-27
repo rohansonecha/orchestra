@@ -12,6 +12,7 @@ import { createRequire } from 'node:module';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { startPush } from '../lib/fake-push.mjs';
 
 const { URL: BASE, TOKEN, BIN, HOME, SHOTS } = process.env;
 assert.notEqual(HOME, userInfo().homedir, 'only in a test HOME: start it with browser.sh');
@@ -20,9 +21,42 @@ const [engine, size] = process.argv.slice(2);
 const phone = size === 'phone';
 const started = Date.now();
 
-const browser = await playwright[engine].launch();
+// All of Chromium, not its headless shell: that has no notifications.
+const browser = await playwright[engine].launch(engine === 'chromium' ? { channel: 'chromium' } : {});
 const { defaultBrowserType, ...iphone } = playwright.devices['iPhone 14'];
-const context = await browser.newContext(phone ? iphone : { viewport: { width: 1280, height: 800 } });
+const options = phone ? iphone : { viewport: { width: 1280, height: 800 } };
+const context = await browser.newContext(options);
+// In WebKit, page.route sees nothing of a page that has a service worker: this
+// one gets a stand-in, and the step that needs the real one its own window.
+const noWorker = engine === 'webkit';
+// No browser here has a push service: the page gets the subscription of one in
+// this process. As in the iPhone's Safari until `home` is set.
+const push = await startPush({ port: Number(process.env.PUSH_PORT) });
+await context.addInitScript(([subscription, ios, noWorker]) => {
+  const flag = name => localStorage.getItem(`test.${name}`);
+  const set = (name, v) => { if (v) localStorage.setItem(`test.${name}`, v); else localStorage.removeItem(`test.${name}`); };
+  const define = (on, name, get) => Object.defineProperty(on, name, { configurable: true, get });
+  if (ios) define(navigator, 'standalone', () => !!flag('home'));
+  function FakeNotification() {}
+  FakeNotification.requestPermission = async () => { set('allowed', '1'); return 'granted'; };
+  define(FakeNotification, 'permission', () => (flag('allowed') ? 'granted' : 'default'));
+  window.Notification = FakeNotification;
+  window.PushManager = window.PushManager || function PushManager() {};
+  if (!window.ServiceWorkerRegistration) return;
+  const current = () => flag('key') && {
+    options: { applicationServerKey: Uint8Array.from(flag('key').split(',')).buffer },
+    toJSON: () => subscription, unsubscribe: async () => { set('key', null); return true; },
+  };
+  define(ServiceWorkerRegistration.prototype, 'pushManager', () => ({
+    getSubscription: async () => current(),
+    subscribe: async o => { set('key', String([...new Uint8Array(o.applicationServerKey)])); return current(); },
+  }));
+  if (!noWorker) return;
+  const registration = Object.create(ServiceWorkerRegistration.prototype, { getNotifications: { value: async () => [] } });
+  ServiceWorkerContainer.prototype.register = async () => registration;
+  define(ServiceWorkerContainer.prototype, 'ready', async () => registration);
+}, [push.subscription, phone, noWorker]);
+if (engine === 'chromium') await context.grantPermissions(['notifications']);
 const page = await context.newPage();
 page.setDefaultTimeout(15000);
 // In Chromium, a route that matches nothing, for the whole run. Without any
@@ -32,7 +66,10 @@ if (engine === 'chromium') await page.route('**/no-such-address', r => r.abort()
 let crashed = false;
 page.on('crash', () => { crashed = true; });
 const errors = [];
-page.on('pageerror', e => errors.push(`error: ${e.message}`));
+page.on('pageerror', e => {
+  // WebKit says this of a request that a reload cuts.
+  if (!/access control checks/.test(e.message)) errors.push(`error: ${e.message}`);
+});
 page.on('console', m => {
   // A refused or cut request is part of some steps; the browser reports each one.
   if (m.type() === 'error' && !/Failed to load resource|network connection was lost|access control checks|ERR_FAILED|interactive-widget/.test(m.text())) errors.push(`console: ${m.text()}`);
@@ -221,6 +258,55 @@ try {
     await button('Use it').click();
     await show(button('Choose repository'));
     assert.equal((await api('state')).pi_model, 'sail/zai-org/GLM-5.3');
+    await go('#/project/web');
+    await show(page.locator('.pn-head h1', { hasText: 'web' }));
+  });
+
+  await step('notifications on this device', async () => {
+    await go('#/settings');
+    const row = page.locator('.pn-row', { hasText: 'Notifications on this device' });
+    const toggle = page.getByRole('switch', { name: 'Notifications on this device' });
+    const flip = () => page.locator('.toggle', { has: toggle }).locator('.toggle-track').click();
+    await show(row);
+    if (phone) {
+      await show(row.getByText('tap Share, then Add to Home Screen'));
+      assert.ok(await toggle.isDisabled());
+      await page.evaluate(() => localStorage.setItem('test.home', '1'));
+      await page.reload();
+    }
+    await show(row.getByText('When an orchestrator needs you'));
+    const device = page.locator('.pn-row', { hasText: phone ? 'iPhone' : ' on ' }).filter({ has: button(/^Remove /) });
+    const isOn = on => until(`it is ${on ? 'on' : 'off'}`, async () => await toggle.isEnabled() && await toggle.isChecked() === on);
+    await isOn(false);
+    await flip();
+    await isOn(true);
+    await show(device.getByText('Nothing sent yet'));
+    await button('Send a test').click();
+    await show(device.getByText('Last sent just now'));
+    assert.equal(push.pushes.length, 1);
+    assert.equal(push.pushes[0].error, undefined);
+    assert.equal(push.pushes[0].data.body, 'Notifications work on this device.');
+    // It fails, and says why.
+    push.status = () => 403;
+    await button('Send a test').click();
+    await show(device.locator('.pn-bad'));
+    push.status = () => 201;
+    await shot('a device with an error');
+    const renewed = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/push/devices/'));
+    await page.reload();
+    assert.equal((await renewed).status(), 200);
+    await isOn(true);
+    assert.match((await api('push')).devices[0].error, /answered 403/, 'the reason stays when the page starts');
+    await show(device.locator('.pn-bad'));
+    await button(/^Remove /, device).click();
+    await gone(device);
+    await isOn(false);
+    assert.equal(await page.evaluate(() => localStorage.getItem('test.key')), null, 'the browser gave it up');
+    await flip();
+    await isOn(true);
+    await flip();
+    await isOn(false);
+    assert.deepEqual((await api('push')).devices, []);
     await go('#/project/web');
     await show(page.locator('.pn-head h1', { hasText: 'web' }));
   });
@@ -541,18 +627,75 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     assert.equal(await said(B, 'send me again'), 1);
   });
 
+  // Chromium's worker, given a push as the push service would.
+  const worker = () => context.serviceWorkers().find(w => w.url() === `${BASE}/sw.js`);
+  const shown = () => worker().evaluate(async () => (await self.registration.getNotifications()).map(n => n.tag));
+  /** A notification about `task` comes while another chat is open, and is tapped. */
+  async function tapped(task) {
+    if (engine !== 'chromium') return;
+    const { needs } = await api('state');
+    const { tag, chat_id: chat } = needs.find(n => n.task_id === task.id);
+    const cdp = await context.newCDPSession(page);
+    const registration = new Promise(done => {
+      cdp.on('ServiceWorker.workerRegistrationUpdated', e => { if (e.registrations[0]) done(e.registrations[0].registrationId); });
+    });
+    await cdp.send('ServiceWorker.enable');
+    const data = JSON.stringify({ title: task.title, body: 'Approve the plan', tag, href: `#/chat/${chat}`, open: [tag], count: 1 });
+    const isShown = () => until('it is shown', async () => (await shown()).includes(tag), 4000);
+    const deliver = async () => {
+      await cdp.send('ServiceWorker.deliverPushMessage', { origin: BASE, registrationId: await registration, data });
+      await isShown();
+    };
+    // Under load Chromium at times forgets one that the worker has shown and nobody closed.
+    const arrives = () => deliver().catch(() => deliver()).catch(() => deliver());
+    await arrives();
+    await openChat('Alpha task');
+    await worker().evaluate(async t => {
+      const [notification] = await self.registration.getNotifications({ tag: t });
+      self.dispatchEvent(new NotificationEvent('notificationclick', { notification }));
+    }, tag);
+    await show(page.locator('.chat-head h1', { hasText: task.title }));
+    await arrives(); // it goes when the plan is approved
+    await cdp.detach();
+  }
+
   await step('approve a plan', async () => {
     const dir = `${HOME}/.orchestra/tasks/${beta.id}`;
     mkdirSync(dir, { recursive: true });
     writeFileSync(`${dir}/plan.md`, '> status: ready; waiting_for: rohan; round: 1\n# The plan\n\nDo **this**.\n');
     const bar = page.locator('.dock').getByRole('region', { name: 'Approval' });
     await show(bar.getByText('The plan is ready for your approval'));
+    // The page a notification about several things opens.
+    await go('#/needs');
+    const need = page.locator('.wants-page .want', { hasText: 'Beta task' });
+    await show(need.getByText('Approve the plan'));
+    if (phone) {
+      const rename = async title => assert.equal((await fetch(`${BASE}/api/v2/chats/${B}/rename`, {
+        method: 'POST', headers: { Authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ title }),
+      })).status, 200);
+      await rename(`Beta task ${'with a long title '.repeat(8)}`);
+      await show(need.getByText('with a long title'));
+      const { x, width } = await need.boundingBox();
+      assert.ok(x >= 0 && x + width <= page.viewportSize().width, `a long entry ends at ${x + width}`);
+      await shot('needs you with a long title');
+      await rename('Beta task');
+      await gone(need.getByText('with a long title'));
+    }
+    await shot('needs you');
+    await need.click();
+    await show(bar.getByText('The plan is ready for your approval'));
+    await tapped(beta);
     await button('Read', bar).click();
     await show(page.locator('.stage-panel').getByRole('heading', { name: 'The plan' }));
     await shot('a document');
     await page.goBack();
     await button('Approve', bar).click();
     await show(answer('Approved: go ahead with the plan.'));
+    writeFileSync(`${dir}/plan.md`, '> status: done; waiting_for: none; round: 1\n# The plan\n'); // as its orchestrator does
+    if (engine === 'chromium') await until('its notification is gone', async () => (await shown()).length === 0);
+    await go('#/needs');
+    await show(page.getByText('Nothing needs you now.'));
+    await openChat('Beta task');
   });
 
   // What the agent asks: the screens and inputs are those of a real Claude Code.
@@ -791,6 +934,32 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     assert.equal(await sendAgain('.dock'), false, 'the note goes with the second send');
     await show(answer('over the restart')); // by the new event stream
     assert.equal(await said(B, 'over the restart'), 1);
+  });
+
+  await step('orchestra cannot be reached', async () => {
+    const hash = await page.evaluate(() => location.hash);
+    const other = noWorker && await browser.newContext({ ...options, storageState: await context.storageState() });
+    const p = other ? await other.newPage() : page;
+    p.setDefaultTimeout(15000);
+    const chat = p.locator('.chat-head h1', { hasText: 'Beta task' });
+    if (other) await p.goto(`${BASE}/${hash}`);
+    await show(chat);
+    await until('the worker runs', () => p.evaluate(() => !!navigator.serviceWorker.controller));
+    again.kill();
+    await show(p.locator('.no-net', { hasText: 'No connection to orchestra.' }));
+    await shot('no connection');
+    await p.reload();
+    await show(p.getByRole('heading', { name: "Orchestra can't be reached" }));
+    await shot('the page without orchestra');
+    again = spawn(BIN, ['serve', new URL(BASE).host], { stdio: 'ignore' });
+    await until('it runs', () => fetch(`${BASE}/manifest.json`).then(r => r.ok, () => false));
+    // It may come back by itself first.
+    await button('Try again', p).click({ timeout: 3000 }).catch(() => {});
+    await show(chat);
+    assert.equal(await p.evaluate(() => location.hash), hash);
+    assert.equal(await p.locator('.no-net.on').count(), 0);
+    if (other) await other.close();
+    await page.locator('.link-state:not(.off)').waitFor({ state: 'attached' });
   });
 
   await step('another model', async () => {
@@ -1066,4 +1235,5 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
   await browser.close();
   if (again) again.kill();
   if (app) app.stop();
+  push.stop();
 }

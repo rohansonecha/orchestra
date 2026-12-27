@@ -74,6 +74,11 @@ pub fn uploads_dir() -> PathBuf {
     state_dir().join("uploads")
 }
 
+/// ~/.orchestra/push — the key that signs notifications (push/crypto.rs).
+pub fn push_dir() -> PathBuf {
+    state_dir().join("push")
+}
+
 /// ~/.orchestra/artifacts — what agents published, one directory each.
 pub fn artifacts_dir() -> PathBuf {
     state_dir().join("artifacts")

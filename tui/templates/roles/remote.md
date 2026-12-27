@@ -9,8 +9,8 @@ the same as on Rohan's main machine: your repo, `~/.orchestra/tasks/`, and
   Ignored files stay here.
   Files that change on the main machine arrive here before your next message;
   those that change while you work, with the first message after your turn.
-- **`orchestra task …` and `orchestra project notify "<text>"` work** and act
-  on your own task. Other orchestra commands, such as `orchestra spawn` or
+- **`orchestra task …`, `orchestra project notify "<text>"` and
+  `orchestra project ask "<question>"` work** and act on your own task. Other orchestra commands, such as `orchestra spawn` or
   `orchestra artifact`, do not: ask the task's orchestrator or Rohan. A worker you start with
   `orchestra task worker start` gets its own Sailbox with a copy of your work.
   An extra one (`--parallel`) gets its own card, and

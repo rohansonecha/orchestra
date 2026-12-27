@@ -23,7 +23,7 @@ echo ""
 
 echo "--- Phone page ---"
 for t in "$SCRIPT_DIR"/pwa_*.mjs "$SCRIPT_DIR"/web/*.mjs; do
-    case "${t##*/}" in mock.mjs|browser.mjs) ;; *) node "$t" || exit 1 ;; esac
+    case "${t##*/}" in mock.mjs|browser.mjs|push_real.mjs) ;; *) node "$t" || exit 1 ;; esac
 done
 echo ""
 

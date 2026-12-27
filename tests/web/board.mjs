@@ -100,9 +100,18 @@ const nested = {
     task('z', 'done', { created_at: 5, chats: ['cz'] }),
     task('o', 'plan', { created_at: 4, chats: ['co'], parent_id: 'z', stuck: 'no answer' }),
   ],
+  // What the server decides (src/web/state.rs).
+  needs: [
+    { id: 'p', title: 'P', why: 'Asks a question', kind: 'answer', task_id: 'p', chat_id: 'wp', push: false, tag: 'need-1' },
+    { id: 'g', title: 'G', why: 'Approve the plan', kind: 'approve', task_id: 'g', chat_id: 'cg', push: true, tag: 'need-2' },
+    { id: 'o', title: 'O', why: 'Stuck: no answer', kind: 'stuck', task_id: 'o', chat_id: null, push: false, tag: 'need-3' },
+  ],
 };
 const asks = new Set(needsRohan(nested).map(n => n.id));
-assert.deepEqual([...asks].sort(), ['g', 'o', 'p'], 'a question of a worker counts for its task');
+assert.deepEqual(needsRohan(nested).map(n => n.href), ['#/chat/wp', '#/chat/cg', '#/board/default']);
+assert.equal(needsRohan(nested)[0].chat.id, 'wp');
+assert.equal(needsRohan(nested)[1].task.id, 'g');
+assert.deepEqual([needsRohan(null), needsRohan({})], [[], []]);
 const { rows: every } = taskRows(nested, 'default');
 const side = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}${r.depth}${r.open ? ' open' : ''}${r.waits ? ` ${r.waits}` : ''}`);
 assert.deepEqual(side(null), ['p0 2', 'q0', 'o0 1'], 'one row each; a sub-task of a finished task stands alone');

@@ -6,6 +6,7 @@ import { chatHref, chatMenu, holdMenu, leadHref, newTaskHref, projectMenu, taskM
 import { shownRows, taskRows } from './boardlogic.js';
 import { chatTitle } from './chat.js';
 import { UnsentMark } from './composer.js';
+import { NeedsList } from './needs.js';
 import { Icon, IconButton, Menu, Modal, StatusDot, cx, isTouch, local, memo, timeAgo, useTick } from './ui.js';
 import { SpaceIcon } from './widgets.js';
 
@@ -148,8 +149,7 @@ export function Sidebar({ onClose, onSearch, phone }) {
     <div class="side-list" ref=${list}>
       ${!state && html`<${Loading} />`}
       ${wants.length > 0 && html`<section class="wants" aria-label="Needs you"><div class="group-label">Needs you<span class="count">${wants.length}</span></div>
-        ${wants.map(n => html`<a key=${n.id} class=${cx('want', n.kind, n.chat && n.chat.id === chatId && 'active')} href=${n.href} title=${`${n.title}\n${n.why}`}>
-          <span class="want-title">${n.title}</span><span class="want-why">${n.why}</span></a>`)}</section>`}
+        <${NeedsList} needs=${wants} chatId=${chatId} /></section>`}
       ${state && html`<section class="projects">
         <button type="button" class="top-row projects-toggle" aria-expanded=${String(projectsOpen)} onClick=${() => folds.toggle('projects', false)}>
           <${Icon} name="folder" size=${18} /><span>Projects</span><${Icon} name="chevron-right" size=${14} class="turn" /></button>
