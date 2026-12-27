@@ -933,6 +933,7 @@ agent_rows_are() { [ "$(agent_rows "${@:2}")" = "$1" ]; } # agent_rows_are <n> <
 entered() { cat "$HOME/fake-entered" 2>/dev/null || true; }
 entered_is() { [ "$(entered)" = "$1" ]; }
 screen_has() { grep -qF -- "$1" <<<"$(screen)"; }
+pi_is_idle() { [ ! -e "$HOME/fake-abort" ] && screen_has "?/1M" && ! screen_has "Working..."; }
 # A busy Claude Code with <text>... in its queue. Each case has its own texts:
 # the other agents keep the files of the cases before.
 ready_to_switch() { # ready_to_switch <text>...
@@ -1055,6 +1056,25 @@ test_switched() {
     until_true 40 agent_rows_are 1 claude assistant "You said: $(prompt_for "one l")" || true
     check "l: the queue, then a prompt that names the first message" "$(entered)" "queued l"$'\n'"$(prompt_for "one l")"
     check "l: no row left" "$(rows_left)" ""
+
+    # Rohan stops pi's answer, and pi works on something else at the switch.
+    answering m pi
+    touch "$HOME/fake-abort"
+    until_true 10 pi_is_idle || true
+    check "m: pi is stopped" "$(pi_is_idle && echo yes)" yes
+    reply "do this instead m" switched-msg-m > /dev/null
+    until_true 30 entered_is "do this instead m" || true
+    check "m: pi works on the newer message" \
+        "$(rows_left) $(entered) $(until_true 10 screen_has "Working..." && echo yes)" " do this instead m yes"
+    rm "$HOME/fake-entered"
+    switch_to m codex
+    until_true 30 field_is backend codex || true
+    until_true 30 chat_field_is switching None || true
+    rm "$HOME/fake-hold"
+    check "m: codex runs" "$(until_true 30 screen_has "? for shortcuts" && echo yes)" yes
+    sleep 5
+    check "m: codex is asked nothing" "$(rows_left) $(entered)" " "
+    check "m: it has both messages" "$(agent_rows codex user "one m") $(agent_rows codex user "do this instead m")" "1 1"
 
     ready_to_switch "one h" "two h"
     switch_to h pi

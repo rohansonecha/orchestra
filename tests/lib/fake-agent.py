@@ -6,7 +6,8 @@ Draws an input box as that agent does. Enter appends the text to
 $HOME/fake-entered, writes a `user` row to the agent's newest transcript and
 clears the box. Then it works while $HOME/fake-hold exists, writes the answer
 "You said: <text>" and is idle. While $HOME/fake-error exists, pi's answer is an
-API error instead.
+API error instead. $HOME/fake-abort stops the work as Esc does: pi writes an
+`aborted` row and no answer, and removes that file.
 
 While $HOME/fake-late exists it draws nothing and reads nothing.
 """
@@ -48,7 +49,9 @@ def write(agent, path, role, text):
             rows = [json.loads(line) for line in f]
         parents = [r["id"] for r in rows if r["type"] != "session"]
         message = {"role": role, "content": [{"type": "text", "text": text}]}
-        if role == "assistant" and exists("fake-error"):
+        if role == "assistant" and text is None:
+            message |= {"content": [], "stopReason": "aborted", "errorMessage": "Operation aborted"}
+        elif role == "assistant" and exists("fake-error"):
             message |= {"content": [], "stopReason": "error", "errorMessage": "429 usage limit"}
         elif role == "assistant":
             message["stopReason"] = "stop"
@@ -98,10 +101,15 @@ def main():
                 f.write(text + "\n")
             path = transcript(agent, args)
             write(agent, path, "user", text)
+            answer = f"You said: {text}"
             while exists("fake-hold"):
+                if exists("fake-abort"):
+                    os.remove(f"{HOME}/fake-abort")
+                    answer = None
+                    break
                 draw(agent, "", working=True)
                 time.sleep(0.1)
-            write(agent, path, "assistant", f"You said: {text}")
+            write(agent, path, "assistant", answer)
             text = ""
         draw(agent, text)
 

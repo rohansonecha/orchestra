@@ -798,6 +798,10 @@ fn cut_off_at(
     match turn {
         Turn::NoPrompt => return None,
         Turn::Other => return Some(false),
+        // Rohan stopped the answer, then wrote the newer message.
+        Turn::Steered if history::interrupted_after(backend, path, carried) => {
+            return Some(false);
+        }
         Turn::Untouched | Turn::Begun | Turn::Steered => {}
     }
     // Not after an interrupt of Rohan: that is no error.
@@ -1264,9 +1268,133 @@ mod tests {
             std::fs::write(&path, format!("{user}\n{end}\n")).unwrap();
             let cut = |idle: bool| cut_off_at(backend, &path, 0, "one", || idle);
             assert_eq!(cut(true) == Some(true), error, "{end}");
-            assert_eq!(cut(false), Some(true), "at work: {end}");
+            // Claude Code's row of an interrupt counts at once, whatever its
+            // screen still shows.
+            let stopped = backend == Backend::Claude && !error;
+            assert_eq!(cut(false), Some(!stopped), "at work: {end}");
             // Another message is not continued.
             assert_eq!(cut_off_at(backend, &path, 0, "two", || true), Some(false));
+        }
+    }
+
+    #[test]
+    fn an_answer_that_rohan_stopped_is_not_asked_for_again() {
+        use serde_json::{json, Value};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        // Rows of each agent: a user's message, a text and a tool call of the
+        // agent, the call's result, and the rows of an interrupt.
+        type Rows = Vec<Value>;
+        let pi = |role: &str, content: Value, stop: &str| {
+            vec![json!({"type": "message", "message":
+                {"role": role, "content": content, "stopReason": stop, "toolCallId": "c"}})]
+        };
+        let claude = |kind: &str, content: Value| {
+            vec![json!({"type": kind, "message": {"role": kind, "content": content}})]
+        };
+        let item = |payload: Value| vec![json!({"type": "response_item", "payload": payload})];
+        let text = |t: &str| json!([{"type": "text", "text": t}]);
+        let user = |b: Backend, t: &str| -> Rows {
+            match b {
+                Backend::Pi => pi("user", text(t), ""),
+                Backend::Claude => claude("user", json!(t)),
+                Backend::Codex => item(json!({"type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": t}]})),
+            }
+        };
+        let says = |b: Backend, t: &str| -> Rows {
+            match b {
+                Backend::Pi => pi("assistant", text(t), "stop"),
+                Backend::Claude => claude("assistant", text(t)),
+                Backend::Codex => item(json!({"type": "message", "role": "assistant",
+                    "content": [{"type": "output_text", "text": t}]})),
+            }
+        };
+        let call = |b: Backend| -> Rows {
+            match b {
+                Backend::Pi => pi(
+                    "assistant",
+                    json!([{"type": "toolCall", "id": "c", "name": "bash",
+                        "arguments": {"command": "ls"}}]),
+                    "toolUse",
+                ),
+                Backend::Claude => claude(
+                    "assistant",
+                    json!([{"type": "tool_use", "id": "c", "name": "Bash",
+                        "input": {"command": "ls"}}]),
+                ),
+                Backend::Codex => item(json!({"type": "function_call", "call_id": "c",
+                    "name": "shell", "arguments": "{\"command\":\"ls\"}"})),
+            }
+        };
+        let result = |b: Backend| -> Rows {
+            match b {
+                Backend::Pi => pi("toolResult", text("out"), ""),
+                Backend::Claude => claude(
+                    "user",
+                    json!([{"type": "tool_result", "tool_use_id": "c", "content": "out"}]),
+                ),
+                Backend::Codex => item(json!({"type": "function_call_output", "call_id": "c",
+                    "output": "out"})),
+            }
+        };
+        let esc = |b: Backend, tool: bool| -> Rows {
+            match b {
+                Backend::Pi => pi("assistant", json!([]), "aborted"),
+                Backend::Claude if tool => {
+                    claude("user", text("[Request interrupted by user for tool use]"))
+                }
+                Backend::Claude => claude("user", text("[Request interrupted by user]")),
+                Backend::Codex => {
+                    vec![json!({"type": "event_msg", "payload": {"type": "turn_aborted"}})]
+                }
+            }
+        };
+        for b in [Backend::Pi, Backend::Claude, Backend::Codex] {
+            let (one, two) = (|| user(b, "one"), || user(b, "two"));
+            let tool = || [call(b), result(b)].concat();
+            for (what, rows, want) in [
+                ("before text", vec![one(), esc(b, false), two()], false),
+                (
+                    "at a tool call",
+                    vec![one(), tool(), esc(b, true), two()],
+                    false,
+                ),
+                (
+                    "after text",
+                    vec![one(), says(b, "I"), esc(b, false), two()],
+                    false,
+                ),
+                (
+                    "at work on the newer one",
+                    vec![one(), esc(b, false), two(), tool()],
+                    false,
+                ),
+                ("steered", vec![one(), tool(), two()], true),
+                (
+                    "stopped before the message",
+                    vec![user(b, "zero"), esc(b, false), one(), tool(), two()],
+                    true,
+                ),
+                (
+                    "sent again after the stop",
+                    vec![one(), esc(b, false), one(), tool(), two()],
+                    true,
+                ),
+            ] {
+                let mut rows = rows.concat();
+                if b == Backend::Pi {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        row["id"] = json!(i.to_string());
+                        row["parentId"] = i.checked_sub(1).map(|p| p.to_string()).into();
+                    }
+                }
+                let lines: Vec<String> = rows.iter().map(Value::to_string).collect();
+                std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+                let cut = |idle: bool| cut_off_at(b, &path, 0, "one", || idle);
+                assert_eq!(cut(false), Some(want), "{b:?}, at work: {what}");
+                assert_eq!(cut(true), Some(false), "{b:?}, idle: {what}");
+            }
         }
     }
 
