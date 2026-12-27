@@ -1315,6 +1315,18 @@ impl Db {
         read().unwrap_or_default()
     }
 
+    /// What a switch took from Claude Code's queue for this session's agent
+    /// and is still to be sent, oldest first.
+    pub fn outbox_moved(&self, session_id: &str) -> Vec<OutRow> {
+        let mut rows = self.outbox_rows();
+        rows.retain(|r| {
+            r.session_id == session_id
+                && r.kind == crate::outbox::MOVED
+                && r.state != crate::outbox::FAILED
+        });
+        rows
+    }
+
     /// Whether a message to this session is being sent or held for it. True
     /// when it cannot be read: a session is not stopped on a guess.
     pub fn outbox_waits(&self, session_id: &str) -> bool {
@@ -3075,6 +3087,24 @@ mod tests {
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].text, "go ahead");
         assert_eq!(m[0].via, "in the task's chat");
+    }
+
+    #[test]
+    fn a_moved_message_is_not_rohans_word() {
+        use crate::outbox::{FAILED, HELD, MOVED, SENDING};
+        let mut db = Db::open_in_memory().unwrap();
+        let t = db
+            .create_task("o1", "default", IngestKind::Feature, "plan", None)
+            .unwrap();
+        let row = OutRow::new("m1".into(), "o1", MOVED, "go ahead", SENDING);
+        assert!(db.outbox_add(&row).unwrap());
+        assert!(db.rohan_messages(&t.id, "plan").is_empty());
+        assert_eq!(db.outbox_moved("o1"), [row]);
+        assert!(db.outbox_moved("o2").is_empty());
+        assert!(db.outbox_claim("m1", SENDING, HELD, 0));
+        assert_eq!(db.outbox_moved("o1").len(), 1);
+        assert!(db.outbox_claim("m1", HELD, FAILED, 0));
+        assert!(db.outbox_moved("o1").is_empty());
     }
 
     #[test]

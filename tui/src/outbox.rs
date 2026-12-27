@@ -7,6 +7,8 @@
 //              ▲ └────error──────▶ failed ──Resend──▶ sending
 //   notice  sending ──▶ (removed) | held | failed
 //   notice  held ──`tick` claims it──▶ sending ──▶ (removed) | held | failed
+//   moved   sending ──▶ (removed) | held | failed
+//   command failed ──Discard──▶ (removed)
 //
 // A row in `sending` names the process that sends it; when that process is
 // gone, `settle_dead` fails the row.
@@ -15,12 +17,13 @@
 
 use std::io::ErrorKind;
 use std::sync::atomic::AtomicU8;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::app::{try_pane_state, PaneState};
 use crate::commands::{self, SendError};
 use crate::db::Db;
 use crate::delivery_log;
+use crate::history;
 use crate::message::Message;
 use crate::session::{self, Session};
 use crate::spawn;
@@ -32,22 +35,30 @@ const RETRY_SECS: u64 = 60;
 const KEEP_SECS: u64 = 7 * 24 * 3600;
 /// A row still `sending` after this long lost its sender.
 const SENDING_SECS: u64 = 10 * 60;
+/// How long another message waits for the ones a switch moved.
+const MOVED_WAIT: Duration = Duration::from_secs(3 * 60);
 
 pub const SENDING: &str = "sending";
 pub const FAILED: &str = "failed";
 pub const HELD: &str = "held";
 pub const REPLY: &str = "reply";
 pub const NOTICE: &str = "notice";
+/// Messages that waited in Claude Code's queue at a switch, for the next
+/// agent. Not a `REPLY`: the queue can hold notices, which are not Rohan's
+/// words.
+pub const MOVED: &str = "moved";
+/// A command from that queue: always `FAILED`, never sent.
+pub const COMMAND: &str = "command";
 
 /// One message in the outbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutRow {
     pub id: String,
     pub session_id: String,
-    /// `REPLY` (from Rohan) or `NOTICE` (from orchestra).
+    /// `REPLY` (from Rohan), `NOTICE` (from orchestra), `MOVED` or `COMMAND`.
     pub kind: String,
-    /// A notice's text as it is, a reply as `Message::encode`: read it with
-    /// `message`.
+    /// A notice's text as it is, the others as `Message::encode`: read it
+    /// with `message`.
     pub text: String,
     /// `SENDING`, `FAILED` or `HELD`.
     pub state: String,
@@ -77,10 +88,10 @@ impl OutRow {
     }
 
     pub fn message(&self) -> Message {
-        if self.kind == REPLY {
-            Message::decode(&self.text)
-        } else {
+        if self.kind == NOTICE {
             Message::pasted(&self.text)
+        } else {
+            Message::decode(&self.text)
         }
     }
 }
@@ -93,7 +104,7 @@ fn with_db<T>(what: &str, f: impl Fn(&Db) -> rusqlite::Result<T>) -> Option<T> {
             Ok(v) => return Some(v),
             Err(e) => crate::watch::log(&format!("outbox: {what}, try {attempt}: {e}")),
         }
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        std::thread::sleep(Duration::from_secs(1));
     }
     None
 }
@@ -116,9 +127,17 @@ fn send_to(sess: &mut Session, message: &Message) -> Result<(), SendError> {
 /// `failed` with the reason. Never retries. For the delivery log: the message
 /// was `asked` for, and its row `stored`, at these times.
 pub fn deliver(id: &str, asked: Instant, stored: Instant) {
+    let row = with_db("read a reply", |db| db.outbox_read(id));
+    if let Some(Some(row)) = row
+        .as_ref()
+        .filter(|r| r.as_ref().is_some_and(|r| r.kind == MOVED))
+    {
+        if let Some(mut s) = spawn::find_session(&row.session_id) {
+            return deliver_moved(&mut s, row);
+        }
+    }
     let _log = delivery_log::start("reply", id, "-", asked);
     delivery_log::step_at("store", stored);
-    let row = with_db("read a reply", |db| db.outbox_read(id));
     delivery_log::step("pickup");
     let Some(Some(row)) = row else {
         crate::watch::log(&format!("outbox {id}: no such message"));
@@ -168,6 +187,132 @@ pub fn settle(id: &str, sent: &Result<(), String>) {
     });
 }
 
+/// Store what a switch took from Claude Code's queue, `queued`: the texts as
+/// one `MOVED` message, each command as a `COMMAND`. `cut_off` goes first: the
+/// prompt for an agent whose turn on an earlier moved message the switch cut
+/// off. The new message's id and its plain text; None when nothing is to be
+/// sent. On an error nothing stays stored.
+pub fn store_moved(
+    db: &Db,
+    session_id: &str,
+    queued: &[String],
+    cut_off: Option<&str>,
+) -> rusqlite::Result<Option<(String, String)>> {
+    let (commands, texts): (Vec<String>, Vec<String>) = queued
+        .iter()
+        .cloned()
+        .partition(|t| commands::leaves_no_row(t));
+    let text = [
+        cut_off.map(str::to_string),
+        (!texts.is_empty()).then(|| history::resend_text(&texts)),
+    ];
+    let text = text.into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    let row = |kind: &str, text: &str, state: &str| {
+        let text = Message::from_transcript(text).encode();
+        let id = uuid::Uuid::new_v4().to_string();
+        OutRow::new(id, session_id, kind, &text, state)
+    };
+    let mut rows: Vec<OutRow> = commands
+        .iter()
+        .map(|c| OutRow {
+            error: "a command for Claude Code; it was not run".into(),
+            ..row(COMMAND, c, FAILED)
+        })
+        .collect();
+    let moved = (!text.is_empty()).then(|| row(MOVED, &text, SENDING));
+    rows.extend(moved.clone());
+    for (i, r) in rows.iter().enumerate() {
+        if let Err(e) = db.outbox_add(r) {
+            for stored in &rows[..i] {
+                let _ = db.outbox_remove(&stored.id);
+            }
+            return Err(e);
+        }
+    }
+    Ok(moved.map(|m| (m.id.clone(), m.message().plain())))
+}
+
+/// Keep a moved message whose agent does not run: `tick` sends it.
+pub fn hold_moved(db: &Db, id: &str) {
+    db.outbox_claim(id, SENDING, HELD, 0);
+    crate::watch::ensure();
+}
+
+/// Send a moved message, already claimed as `sending`, and settle its row.
+fn deliver_moved(sess: &mut Session, row: &OutRow) {
+    let _log = delivery_log::start("moved", &row.id, &sess.name, Instant::now());
+    let state = AtomicU8::new(commands::SEND_PENDING);
+    let sent = caught(|| commands::resume_and_send_only(sess, &row.message(), &state));
+    if let Err(e) = &sent {
+        crate::watch::log(&format!("moved message {} not delivered: {e}", row.id));
+    }
+    with_db("record a moved message", |db| match &sent {
+        Ok(()) => db.outbox_delivered(&row.id, session::unix_now()),
+        Err(SendError::Unconfirmed(e)) => db.outbox_fail(&row.id, e),
+        Err(e) => {
+            db.outbox_hold_again(&row.id, &e.to_string())?;
+            if !commands::agent_alive(&sess.name) {
+                // Due as soon as it runs again, not after `RETRY_SECS`.
+                db.outbox_claim(&row.id, HELD, HELD, 0);
+            }
+            Ok(())
+        }
+    });
+    if matches!(sent, Err(SendError::NotTyped(_) | SendError::Cancelled)) {
+        crate::watch::ensure();
+    }
+    delivery_log::step("record");
+    delivery_log::end_with(&sent);
+}
+
+/// Send moved message `id`, stored as `sending`, to the agent that a switch
+/// just started.
+pub fn send_moved(session_id: &str, id: &str) {
+    let Some(mut sess) = spawn::find_session(session_id) else {
+        with_db("drop a moved message", |db| db.outbox_remove(id));
+        return;
+    };
+    let Some(Some(row)) = with_db("read a moved message", |db| db.outbox_read(id)) else {
+        return;
+    };
+    if sess.stopped.is_some() {
+        with_db("hold a moved message", |db| {
+            hold_moved(db, id);
+            Ok(())
+        });
+    } else {
+        deliver_moved(&mut sess, &row);
+    }
+}
+
+/// Before any other message is typed into `sess`: send the ones a switch moved
+/// to it, each at most once, and wait for one that is being sent.
+pub fn moved_first(sess: &mut Session) {
+    let Ok(db) = Db::open_default() else {
+        return;
+    };
+    let deadline = Instant::now() + MOVED_WAIT;
+    let mut tried: Vec<String> = Vec::new();
+    loop {
+        let rows = db.outbox_moved(&sess.id);
+        let Some(row) = rows.iter().find(|r| !tried.contains(&r.id)) else {
+            break;
+        };
+        if db.outbox_claim(&row.id, HELD, SENDING, session::unix_now()) {
+            // As in `tick`: a power loss must not send it twice.
+            db.sync("a moved message");
+            tried.push(row.id.clone());
+            deliver_moved(sess, row);
+            continue;
+        }
+        settle_dead(&db);
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// What happened to a notice.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Told {
@@ -176,6 +321,12 @@ pub enum Told {
     Held,
     /// Typed, but the session did not show that it took it.
     Failed(String),
+}
+
+/// Whether a notice for `sess` waits for `tick`: its agent does not run, or a
+/// message that a switch moved goes first.
+fn keeps_notice(db: &Db, sess: &Session, alive: bool) -> bool {
+    !alive || !db.outbox_moved(&sess.id).is_empty()
 }
 
 /// Tell `sess` something from orchestra, or keep it until `sess` can take it.
@@ -197,7 +348,7 @@ pub fn notify(db: &Db, sess: &Session, text: &str) -> Told {
         }
         Err(e) => Told::Failed(format!("could not keep the notice: {e}")),
     };
-    if !commands::agent_alive(&sess.name) {
+    if keeps_notice(db, sess, commands::agent_alive(&sess.name)) {
         return held(add(HELD).map(|_| ()));
     }
     let asked = Instant::now();
@@ -354,8 +505,9 @@ pub fn tick(db: &Db, now: u64) {
         let Some(sess) = spawn::find_session(&session_id).filter(|s| can_take(db, s)) else {
             continue;
         };
-        rows.retain(|r| db.outbox_claim(&r.id, HELD, SENDING, now));
-        if !rows.is_empty() {
+        let moved = rows.iter().any(|r| r.kind == MOVED);
+        rows.retain(|r| r.kind != MOVED && db.outbox_claim(&r.id, HELD, SENDING, now));
+        if moved || !rows.is_empty() {
             claimed.push((sess, rows));
         }
     }
@@ -365,8 +517,12 @@ pub fn tick(db: &Db, now: u64) {
     // Before they are typed: after a power loss, rows that are `held` again
     // would be sent a second time.
     db.sync("held notices");
-    for (sess, rows) in claimed {
-        std::thread::spawn(move || send_held(sess, rows));
+    for (mut sess, rows) in claimed {
+        // Moved messages first: `send_held` does the same before its own.
+        std::thread::spawn(move || match rows.is_empty() {
+            true => moved_first(&mut sess),
+            false => send_held(sess, rows),
+        });
     }
 }
 
@@ -458,14 +614,85 @@ mod tests {
     fn outbox_reply_keeps_its_parts() {
         let db = Db::open_in_memory().unwrap();
         let m = Message::from_parts([("see ".into(), false), ("a\nb".into(), true)]);
-        for (id, kind, text) in [("r", REPLY, m.encode()), ("n", NOTICE, "news".into())] {
+        for (id, kind, text) in [
+            ("r", REPLY, m.encode()),
+            ("m", MOVED, m.encode()),
+            ("n", NOTICE, "news".into()),
+        ] {
             db.outbox_add(&OutRow::new(id.into(), "s", kind, &text, SENDING))
                 .unwrap();
         }
         assert_eq!(db.outbox_row("r").unwrap().message(), m);
+        assert_eq!(db.outbox_row("m").unwrap().message(), m);
         assert_eq!(
             db.outbox_row("n").unwrap().message(),
             Message::pasted("news")
+        );
+    }
+
+    fn moved(queued: &[&str], cut_off: Option<&str>) -> (Option<String>, Vec<OutRow>) {
+        let db = Db::open_in_memory().unwrap();
+        let queued: Vec<String> = queued.iter().map(|t| t.to_string()).collect();
+        let stored = store_moved(&db, "s", &queued, cut_off).unwrap();
+        let rows = db.outbox_rows();
+        if let Some((id, text)) = &stored {
+            let row = db.outbox_row(id).unwrap();
+            assert_eq!((row.kind.as_str(), row.state.as_str()), (MOVED, SENDING));
+            assert_eq!(&row.message().plain(), text);
+        }
+        (stored.map(|(_, text)| text), rows)
+    }
+
+    #[test]
+    fn queued_commands_are_not_sent() {
+        let (text, rows) = moved(&["a", "/compact", "/root/x is broken", "!ls"], None);
+        assert_eq!(text.as_deref(), Some("a\n\n/root/x is broken"));
+        let commands: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == COMMAND)
+            .map(|r| (r.message().plain(), r.state.as_str(), r.error.as_str()))
+            .collect();
+        let error = "a command for Claude Code; it was not run";
+        assert_eq!(
+            commands,
+            [
+                ("/compact".to_string(), FAILED, error),
+                ("!ls".to_string(), FAILED, error)
+            ]
+        );
+        assert_eq!(rows.len(), 3);
+    }
+
+    #[test]
+    fn only_commands_send_nothing() {
+        let (text, rows) = moved(&["/compact"], None);
+        assert_eq!((text, rows.len()), (None, 1));
+        assert_eq!(moved(&[], None), (None, vec![]));
+    }
+
+    #[test]
+    fn a_cut_off_answer_comes_first() {
+        let (text, _) = moved(&["b", "c"], Some("go on"));
+        assert_eq!(text.as_deref(), Some("go on\n\nb\n\nc"));
+        assert_eq!(moved(&[], Some("go on")).0.as_deref(), Some("go on"));
+    }
+
+    #[test]
+    fn a_notice_waits_for_a_moved_message() {
+        let db = Db::open_in_memory().unwrap();
+        let s = Session::new("m".into(), "p".into(), "/tmp".into(), Backend::Pi);
+        assert!(!keeps_notice(&db, &s, true));
+        store_moved(&db, &s.id, &["a".to_string()], None).unwrap();
+        assert!(keeps_notice(&db, &s, true));
+        assert_eq!(notify(&db, &s, "news"), Told::Held);
+        let states: Vec<_> = db
+            .outbox_rows()
+            .into_iter()
+            .map(|r| (r.kind, r.state))
+            .collect();
+        assert_eq!(
+            states,
+            [(MOVED.into(), SENDING.into()), (NOTICE.into(), HELD.into())]
         );
     }
 

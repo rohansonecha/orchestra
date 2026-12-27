@@ -927,24 +927,21 @@ const UNSENT_SECS: u64 = 7 * 24 * 3600;
 /// it is sent and closes it with a `remove` (taken in, or taken back for
 /// editing), `popAll`, or a `dequeue` and then the prompt's own row. Its queue
 /// is only in memory: a message still here when it ends is lost, until
-/// `orchestra claude-open` sends it again (`claude_unsent`).
+/// `orchestra claude-open` sends it again, or a switch hands it to the next
+/// agent (`claude_unsent`).
 pub fn claude_pending(path: &Path) -> Vec<String> {
-    claude_pending_from(path, 0)
-}
-
-/// `claude_pending` of the messages sent after the first `from` lines.
-pub fn claude_pending_from(path: &Path, from: usize) -> Vec<String> {
-    claude_queue(path, from).pending()
+    claude_queue(path, 0).pending()
 }
 
 /// `claude_pending` of a Claude Code that has ended, to send again: only what
-/// was sent in the 7 days before `now` (unix seconds).
-pub fn claude_unsent(path: &Path, now: u64) -> Vec<String> {
+/// was sent after the first `from` lines and in the 7 days before `now` (unix
+/// seconds).
+pub fn claude_unsent(path: &Path, from: usize, now: u64) -> Vec<String> {
     let recent = |q: &&Queued| {
         chrono::DateTime::parse_from_rfc3339(&q.at)
             .is_ok_and(|t| t.timestamp() >= now.saturating_sub(UNSENT_SECS) as i64)
     };
-    let queue = claude_queue(path, 0);
+    let queue = claude_queue(path, from);
     queue
         .typed()
         .filter(recent)
@@ -2764,8 +2761,9 @@ mod tests {
             .unwrap()
             .timestamp() as u64;
         let day = 24 * 3600;
-        assert_eq!(claude_unsent(&cc, sent + 6 * day), ["dated"]);
-        assert!(claude_unsent(&cc, sent + 8 * day).is_empty());
+        assert_eq!(claude_unsent(&cc, 0, sent + 6 * day), ["dated"]);
+        assert!(claude_unsent(&cc, 1, sent + 6 * day).is_empty());
+        assert!(claude_unsent(&cc, 0, sent + 8 * day).is_empty());
         assert_eq!(claude_pending(&cc), ["dated", "undated"]);
     }
 

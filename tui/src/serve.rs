@@ -1029,6 +1029,12 @@ pub(crate) fn api_reply(session_id: &str, body: &[u8]) -> Response {
 /// `POST /api/outbox/<id>/resend` and `/discard`.
 fn api_outbox(db: &Db, id: &str, action: &str) -> Response {
     let done = match action {
+        "resend" if db.outbox_row(id).is_some_and(|r| r.kind == outbox::COMMAND) => {
+            return json_err(
+                409,
+                "this command is for Claude Code and is not sent to another agent",
+            )
+        }
         "resend" => {
             let claimed = db.outbox_claim(id, outbox::FAILED, outbox::SENDING, session::unix_now());
             if claimed {
@@ -1327,6 +1333,19 @@ mod tests {
         db.outbox_fail("m1", "no pane").unwrap();
         assert_eq!(api_outbox(&db, "m1", "discard").0, 200);
         assert_eq!(api_outbox(&db, "m1", "other").0, 404);
+        let command = OutRow::new(
+            "c1".into(),
+            "s1",
+            outbox::COMMAND,
+            "/compact",
+            outbox::FAILED,
+        );
+        db.outbox_add(&command).unwrap();
+        let (status, _, body) = api_outbox(&db, "c1", "resend");
+        assert_eq!(status, 409);
+        assert!(String::from_utf8_lossy(&body).contains("is for Claude Code"));
+        assert_eq!(db.outbox_row("c1").unwrap().state, outbox::FAILED);
+        assert_eq!(api_outbox(&db, "c1", "discard").0, 200);
     }
 
     #[test]

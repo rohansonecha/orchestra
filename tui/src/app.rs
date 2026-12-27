@@ -98,9 +98,12 @@ pub(crate) struct PulledQueue {
     pub(crate) result: commands::Pulled,
 }
 
-/// A reply from the phone that was not delivered: Up takes it back.
+/// A reply from the phone, or a message from Claude Code's queue, that was not
+/// delivered: Up takes it back.
 fn failed_reply(r: &OutRow) -> bool {
-    r.kind == outbox::REPLY && r.state == outbox::FAILED
+    // Not a notice: orchestra wrote that.
+    let kinds = [outbox::REPLY, outbox::MOVED, outbox::COMMAND];
+    kinds.contains(&r.kind.as_str()) && r.state == outbox::FAILED
 }
 
 /// `text` on one line, runs of whitespace made single spaces.
@@ -3214,9 +3217,10 @@ impl App {
         }
         let rows = self.outbox.get(&self.sessions[idx].id);
         for row in rows.into_iter().flatten() {
-            // This process's own sends are drawn from `sending` above.
+            // This process's own replies are drawn from `sending` above.
             let me = session::this_process();
-            if row.state == outbox::SENDING && !me.is_empty() && row.owner == me {
+            let own = !me.is_empty() && row.owner == me && row.kind != outbox::MOVED;
+            if row.state == outbox::SENDING && own {
                 continue;
             }
             lines.push(if row.state == outbox::FAILED {
@@ -4701,7 +4705,9 @@ impl App {
                 |dst: &Session, e: String| dst.discard_new_worktree(format!("Fork failed: {e}"));
             let carried =
                 Self::copy_session(&src, &mut dst).map_err(|e| format!("Fork failed: {e}"))?;
-            let summary = switch::switch(&mut dst, &target).map_err(|e| failed(&dst, e))?;
+            let summary = switch::switch(&mut dst, &target)
+                .map_err(|e| failed(&dst, e))?
+                .summary;
             // The task exists before the agent starts, so the session's role
             // is known when its system prompt is written.
             let mut task = None;
@@ -5490,7 +5496,7 @@ impl App {
                     path: ext.path.to_string_lossy().to_string(),
                     seed: 0,
                 });
-                switch::switch(&mut sess, &target)
+                switch::switch(&mut sess, &target).map(|s| s.summary)
             };
             let summary =
                 forked.map_err(|e| sess.discard_new_worktree(format!("Fork failed: {e}")))?;
@@ -9208,10 +9214,17 @@ pub(crate) mod tests {
             row("r1", outbox::REPLY, outbox::FAILED, "from the phone"),
             row("r2", outbox::REPLY, outbox::SENDING, "on its way"),
             row("n1", outbox::NOTICE, outbox::FAILED, "a notice"),
+            {
+                let text = "from the queue";
+                let mut r = OutRow::new("m1".into(), &sid, outbox::MOVED, text, outbox::SENDING);
+                r.owner = session::this_process().into();
+                app.db.outbox_add(&r).unwrap();
+                r
+            },
         ];
         app.outbox.insert(sid.clone(), rows);
         let lines = app.rhs_chat_lines(idx);
-        let last: Vec<(PreviewKind, &str)> = lines[lines.len() - 3..]
+        let last: Vec<(PreviewKind, &str)> = lines[lines.len() - 4..]
             .iter()
             .map(|l| (l.kind, l.text.as_str()))
             .collect();
@@ -9227,13 +9240,14 @@ pub(crate) mod tests {
                     PreviewKind::Undelivered,
                     "Not delivered: no input box · a notice"
                 ),
+                (PreviewKind::Queued, "from the queue"),
             ]
         );
         assert!(app.rhs_has_queued());
         app.pull_back_queued();
         assert_eq!(app.rhs_input, "from the phone");
         assert!(app.db.outbox_row("r1").is_none());
-        assert_eq!(app.outbox[&sid].len(), 2);
+        assert_eq!(app.outbox[&sid].len(), 3);
         assert!(!app.rhs_has_queued());
         assert!(app.status_message.starts_with("Took back"));
     }

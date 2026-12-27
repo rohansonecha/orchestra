@@ -636,6 +636,13 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await button('Discard', failed).click();
     await gone(failed);
     assert.equal(await said(A, 'throw me away'), 0);
+    // A command from Claude Code's queue, after a switch: it is never sent.
+    await sql(`INSERT INTO outbox (id, session_id, kind, text, state, error, created_at)
+      VALUES ('a-command', '${A}', 'command', '/compact', 'failed', 'a command for Claude Code; it was not run', ${Math.floor(Date.now() / 1000)})`);
+    await failed.getByText('it was not run').waitFor();
+    assert.equal(await button('Resend', failed).count(), 0);
+    await button('Discard', failed).click();
+    await gone(failed);
     await openChat('Beta task');
     await button('Resend', failed).click();
     await show(answer('send me again'));
