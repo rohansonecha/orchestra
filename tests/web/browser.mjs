@@ -71,7 +71,12 @@ page.on('pageerror', e => {
   // WebKit says this of a request that a reload cuts.
   if (!/access control checks/.test(e.message)) errors.push(`error: ${e.message}`);
 });
+// Not the page's: no touchstart listener of the page cancels the event. That of
+// Playwright's tap() does, when the target moved under the finger, and it then
+// taps again. Chromium reports it when the list still scrolls.
+const TAP_AGAIN = 'Ignored attempt to cancel a touchstart event with cancelable=false, for example because scrolling is in progress and cannot be interrupted.';
 page.on('console', m => {
+  if (m.text() === TAP_AGAIN) return;
   // A refused or cut request is part of some steps; the browser reports each one.
   if (m.type() === 'error' && !/Failed to load resource|network connection was lost|access control checks|ERR_FAILED|interactive-widget/.test(m.text())) errors.push(`console: ${m.text()}`);
 });
