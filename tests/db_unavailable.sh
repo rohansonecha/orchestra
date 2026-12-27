@@ -51,7 +51,12 @@ api() { curl -m 20 -H "Authorization: Bearer $TOKEN" "$@"; }
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
 SERVE=$!
 within 20 api -sf -o /dev/null "$URL/api/board" || bad "serve answers" "$(cat "$HOME/serve.log")"
-mv "$DB" "$DB.kept"; mkdir "$DB"
+mv "$DB" "$DB.kept"
+OUT="$(api -s -w ' %{http_code}' "$URL/api/board")"
+if grep -qF "$WHY: the file is gone" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "the board request says the file is gone"; else bad "the board request says the file is gone" "$OUT"; fi
+refuses "phase list, database gone" "$BIN" phase list
+if [ -e "$DB" ]; then bad "no empty database in its place" "$(ls -la "$HOME/.orchestra")"; else ok "no empty database in its place"; fi
+mkdir "$DB" # fails if anything created an empty database meanwhile
 OUT="$(api -s -w ' %{http_code}' "$URL/api/board")"
 if grep -qF "$WHY" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "the board request says why"; else bad "the board request says why" "$OUT"; fi
 OUT="$(api -s -w ' %{http_code}' -d '{"name":"lost"}' "$URL/api/projects")"
@@ -61,6 +66,27 @@ if grep -qF "$WHY" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "a write in the 
 rmdir "$DB"; mv "$DB.kept" "$DB"
 if api -sf -o /dev/null "$URL/api/board"; then ok "serve works again with the database back"; else bad "serve works again with the database back" ""; fi
 kill "$SERVE"; wait "$SERVE" 2>/dev/null || true
+
+echo "watch, database lost while it runs"
+orch_test_tmux_reset # a watcher that serve started would hold the lease
+LOG="$HOME/.orchestra/logs/watch.log"
+leased() { [ "$(sqlite3 -cmd '.timeout 5000' "$DB" "select pid from watcher_lease" 2>/dev/null)" = "$WATCH" ]; }
+logged() { grep -qF -- "$1" "$LOG"; }
+rm -f "$DB"*
+"$BIN" phase list > /dev/null
+mkdir -p "$(dirname "$LOG")"; : > "$LOG"
+"$BIN" watch > /dev/null 2>&1 &
+WATCH=$!
+if within 20 leased; then ok "the watcher has the lease"; else bad "the watcher has the lease" "$(cat "$LOG")"; fi
+rm -f "$DB"
+if within 20 logged "$WHY: the file is gone"; then ok "the watcher logs that the file is gone"; else bad "the watcher logs that the file is gone" "$(cat "$LOG")"; fi
+if [ -e "$DB" ]; then bad "the watcher creates no database" "$(ls -la "$HOME/.orchestra")"; else ok "the watcher creates no database"; fi
+rm -f "$DB"*
+"$BIN" phase list > /dev/null
+if within 20 logged "the database file was replaced"; then ok "the watcher logs the new file"; else bad "the watcher logs the new file" "$(cat "$LOG")"; fi
+if within 20 leased; then ok "the watcher has the lease in the new database"; else bad "the watcher has the lease in the new database" "$(cat "$LOG")"; fi
+kill "$WATCH"; wait "$WATCH" 2>/dev/null || true
+: > "$LOG" # "watch logs why" below must not pass on these lines
 
 echo "a database that cannot be opened"
 orch_test_tmux_reset
