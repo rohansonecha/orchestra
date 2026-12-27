@@ -2133,7 +2133,9 @@ pub fn part_path(file: &Path) -> PathBuf {
 
 /// Codex rollouts can't take foreign tool calls (its tools are JavaScript
 /// cells run in its own harness), so everything becomes text. Returns the
-/// thread id; Codex indexes the file on its next start.
+/// thread id; Codex indexes the file on its next start. The row names no
+/// `model_provider`: Codex then uses the one from its config, and `openai` only
+/// when none is set.
 pub fn write_codex(msgs: &[Msg], cwd: &str) -> std::io::Result<(String, PathBuf)> {
     let now = chrono::Utc::now();
     let id = uuid::Uuid::now_v7().to_string();
@@ -2152,7 +2154,7 @@ pub fn write_codex(msgs: &[Msg], cwd: &str) -> std::io::Result<(String, PathBuf)
         "{}",
         json!({"timestamp": ts, "type": "session_meta", "payload": {
         "id": id, "session_id": id, "timestamp": ts, "cwd": cwd, "originator": "orchestra",
-        "cli_version": "0.0.0", "source": "cli", "thread_source": "user", "model_provider": "openai"}})
+        "cli_version": "0.0.0", "source": "cli", "thread_source": "user"}})
     )?;
     for m in msgs {
         let (role, kind) = match m.role {
@@ -3059,6 +3061,7 @@ mod tests {
         std::env::remove_var("CODEX_HOME");
         let lines = read_lines(&file).unwrap();
         assert_eq!(lines[0]["payload"]["id"], id);
+        assert!(lines[0]["payload"].get("model_provider").is_none());
         assert!(lines[2]["payload"]["content"][0]["text"]
             .as_str()
             .unwrap()

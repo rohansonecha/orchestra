@@ -10,6 +10,10 @@ API error instead. $HOME/fake-abort stops the work as Esc does: pi writes an
 `aborted` row and no answer, and removes that file.
 
 While $HOME/fake-late exists it draws nothing and reads nothing.
+
+Codex asks for bracketed pastes. For 2.5 s after it first drew its box it drops
+every `?` that is typed and not pasted, as the real one does until its
+background server runs.
 """
 
 import codecs
@@ -82,6 +86,20 @@ def draw(agent, text, working=False):
     sys.stdout.flush()
 
 
+def without_typed_marks(data):
+    """`data` without the `?` outside bracketed pastes."""
+    out, pasted = "", False
+    for piece in re.split("(\x1b\\[20[01]~)", data):
+        if piece == "\x1b[200~":
+            pasted = True
+        elif piece == "\x1b[201~":
+            pasted = False
+        elif not pasted:
+            piece = piece.replace("?", "")
+        out += piece
+    return out
+
+
 def main():
     agent, *args = sys.argv[1:]
     tty.setraw(0)
@@ -90,8 +108,15 @@ def main():
     decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
     text = ""
     draw(agent, text)
+    if agent == "codex":
+        sys.stdout.write("\x1b[?2004h")
+        sys.stdout.flush()
+    drawn = time.monotonic()
     while data := os.read(0, 65536):
-        for piece in re.split("(\r)", ESCAPE.sub("", decoder.decode(data))):
+        typed = decoder.decode(data)
+        if agent == "codex" and time.monotonic() - drawn < 2.5:
+            typed = without_typed_marks(typed)
+        for piece in re.split("(\r)", ESCAPE.sub("", typed)):
             if piece != "\r":
                 text += piece
                 continue

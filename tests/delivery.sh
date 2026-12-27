@@ -987,15 +987,16 @@ test_switched() {
     start_serve
     local agent c both id
 
+    # A `?`: a Codex that just started loses it when it is typed (see fake-agent.py).
     for agent in pi codex; do
-        c="to $agent"; both="one $c"$'\n\n'"two $c"
-        ready_to_switch "one $c" "two $c"
+        c="to $agent"; both="one? $c"$'\n\n'"two $c"
+        ready_to_switch "one? $c" "two $c"
         switch_to "$c" "$agent"
         until_true 40 agent_rows_are 1 "$agent" assistant "You said: $both" || true
         check "$c: answered" "$(agent_rows "$agent" assistant "You said: $both")" 1
         check "$c: no row left" "$(rows_left)" ""
         check "$c: typed once, in order" "$(entered)" "$both"
-        check "$c: one user row" "$(agent_rows "$agent" user "one $c") $(agent_rows "$agent" user "two $c")" "1 1"
+        check "$c: one user row" "$(agent_rows "$agent" user "one? $c") $(agent_rows "$agent" user "two $c")" "1 1"
     done
 
     ready_to_switch "one c" "/compact" "two c"

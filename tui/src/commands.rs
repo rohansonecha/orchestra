@@ -454,8 +454,10 @@ pub(crate) fn squash(s: &str) -> String {
 }
 
 /// Whether the input box content `input` ends with `text`, or holds a paste.
+/// Claude Code shows a long paste as `[Pasted text …]`, Codex as
+/// `[Pasted Content 1650 chars]`.
 fn box_holds(input: &str, text: &str) -> bool {
-    if input.contains("[Pasted text") {
+    if input.contains("[Pasted text") || input.contains("[Pasted Content ") {
         return true;
     }
     let want = squash(text);
@@ -1382,16 +1384,15 @@ fn paste_text(target: &str, text: &str) -> Typed {
     tmux_input(target, &[&paste[..], &["-t", target]].concat())
 }
 
-/// Put `message` into the agent's input box, without Enter. Only Claude Code
-/// tells pasted text from typed text; pi and Codex get it all typed.
-fn type_message(
-    name: &str,
-    pane: &Pane,
-    backend: Backend,
-    message: &Message,
-) -> Result<(), SendError> {
-    let pieces: Vec<(String, bool)> = if backend == Backend::Claude {
-        message
+/// What to put into the agent's input box, in order: each text and whether it
+/// goes in as a paste. Only Claude Code tells its model what was pasted. pi
+/// gets all of it typed. Codex gets all of it as one paste: Codex 0.180.0
+/// draws its box before it is ready and until then loses every typed `?`, for
+/// 0.3 s or, when its background server has to start, over 2 s. It also
+/// ignores the Enter after a long typed line.
+fn pieces(backend: Backend, message: &Message) -> Vec<(String, bool)> {
+    match backend {
+        Backend::Claude => message
             .parts()
             .iter()
             .flat_map(|p| match p.pasted {
@@ -1401,11 +1402,20 @@ fn type_message(
                     .map(|c| (c, false))
                     .collect(),
             })
-            .collect()
-    } else {
-        vec![(message.plain(), false)]
-    };
-    for (i, (text, pasted)) in pieces.iter().enumerate() {
+            .collect(),
+        Backend::Pi => vec![(message.plain(), false)],
+        Backend::Codex => vec![(message.plain(), true)],
+    }
+}
+
+/// Put `message` into the agent's input box, without Enter (see `pieces`).
+fn type_message(
+    name: &str,
+    pane: &Pane,
+    backend: Backend,
+    message: &Message,
+) -> Result<(), SendError> {
+    for (i, (text, pasted)) in pieces(backend, message).iter().enumerate() {
         let typed = if *pasted {
             paste_text(&pane.target, text)
         } else {
@@ -3015,6 +3025,26 @@ mod tests {
         assert_eq!(typed_in_box(&suggestion), "");
         let popped = format!("{rule}\n\x1b[39m❯ also check the tests\x1b[0m\n{rule}\n");
         assert_eq!(typed_in_box(&popped), "also check the tests");
+    }
+
+    #[test]
+    fn codex_gets_everything_as_one_paste() {
+        let message = Message::from_parts([("why? ".into(), false), ("a\nb?".into(), true)]);
+        let whole = "why? a\nb?".to_string();
+        assert_eq!(pieces(Backend::Codex, &message), [(whole.clone(), true)]);
+        assert_eq!(pieces(Backend::Pi, &message), [(whole, false)]);
+        assert_eq!(
+            pieces(Backend::Claude, &message),
+            [("why? ".to_string(), false), ("a\nb?".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn box_holds_knows_a_folded_paste() {
+        let text = "some long text";
+        assert!(box_holds("[Pasted text #1 +20 lines]", text));
+        assert!(box_holds("[Pasted Content 1650 chars]", text));
+        assert!(!box_holds("Ask Codex to do anything", text));
     }
 
     #[test]
