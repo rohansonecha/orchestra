@@ -177,7 +177,7 @@ pub struct Moved {
 
 /// Who may move a task's card and approve its gates: whoever drives it, and
 /// the orchestrator of a task above it.
-fn may_move(caller: &Caller, task_id: &str) -> Result<(), String> {
+pub(crate) fn may_move(caller: &Caller, task_id: &str) -> Result<(), String> {
     match caller {
         Caller::Parent(_) => Ok(()),
         other => may_drive(other, task_id),
@@ -462,9 +462,29 @@ fn same_words(a: &str, b: &str) -> bool {
     !a.is_empty() && a == norm(b)
 }
 
-/// The newest message Rohan sent to the task that reads `said` and was not
-/// used for `point` yet; else why the approval is refused. A parent task's
-/// orchestrator may also quote a message Rohan sent to its own task.
+/// The newest message Rohan sent to the task at or after `since` that reads
+/// `said` and was not used for `point` yet; else the messages that count. A
+/// parent task's orchestrator may also quote a message Rohan sent to its own task.
+pub(crate) fn quoted_message(
+    db: &Db,
+    task_id: &str,
+    point: &str,
+    since: u64,
+    said: Option<&str>,
+    caller: &Caller,
+) -> Result<RohanMessage, Vec<RohanMessage>> {
+    let mut messages = db.rohan_messages(task_id, point);
+    if let Caller::Parent(own) = caller {
+        messages.extend(db.rohan_messages(own, point));
+    }
+    messages.retain(|m| m.at >= since);
+    said.and_then(|s| messages.iter().find(|m| same_words(&m.text, s)))
+        .cloned()
+        .ok_or(messages)
+}
+
+/// The message that approves `point` in the words `said` (`quoted_message`);
+/// else why the approval is refused.
 fn rohans_words(
     db: &Db,
     task_id: &str,
@@ -472,29 +492,40 @@ fn rohans_words(
     said: Option<&str>,
     caller: &Caller,
 ) -> Result<RohanMessage, String> {
-    let mut messages = db.rohan_messages(task_id, point.as_str());
-    if let Caller::Parent(own) = caller {
-        messages.extend(db.rohan_messages(own, point.as_str()));
-    }
-    said.and_then(|s| messages.iter().find(|m| same_words(&m.text, s)))
-        .cloned()
-        .ok_or_else(|| not_rohans_words(point, said, &messages))
+    quoted_message(db, task_id, point.as_str(), 0, said, caller)
+        .map_err(|messages| not_rohans_words(point, said, &messages))
 }
 
 /// Why `said` does not approve `point`, and which messages would.
 fn not_rohans_words(point: ApprovalPoint, said: Option<&str>, messages: &[RohanMessage]) -> String {
+    refused_words(
+        &format!(
+            "This task is in the loop, so only Rohan approves the {}.",
+            point.as_str()
+        ),
+        " He can move the card on the board, answer in this task's chat on the board or phone, or answer the project orchestrator, which relays it. Text typed straight into the terminal is not recorded.",
+        said,
+        messages,
+    )
+}
+
+/// Why `said` is not Rohan's approval: `why`, then `how` he can give it, then
+/// the newest `messages` that can be quoted.
+pub(crate) fn refused_words(
+    why: &str,
+    how: &str,
+    said: Option<&str>,
+    messages: &[RohanMessage],
+) -> String {
     const SHOWN: usize = 3;
     const MAX_CHARS: usize = 300;
-    let mut out = format!(
-        "This task is in the loop, so only Rohan approves the {}.",
-        point.as_str()
-    );
+    let mut out = why.to_string();
     if let Some(s) = said {
         out.push_str(&format!(
             " He sent no message that reads \"{s}\" (quote a whole message, not a part)."
         ));
     }
-    out.push_str(" He can move the card on the board, answer in this task's chat on the board or phone, or answer the project orchestrator, which relays it. Text typed straight into the terminal is not recorded.");
+    out.push_str(how);
     if !messages.is_empty() {
         out.push_str("\nMessages from him that you can quote, if one is his approval:");
     }
@@ -510,7 +541,7 @@ fn not_rohans_words(point: ApprovalPoint, said: Option<&str>, messages: &[RohanM
 }
 
 /// A message as the `said` of an approval.
-fn words_said(m: &RohanMessage) -> String {
+pub(crate) fn words_said(m: &RohanMessage) -> String {
     format!("\"{}\" ({})", m.text, m.via)
 }
 
@@ -1119,7 +1150,7 @@ fn card_line(db: &Db, task: &TaskRecord, sess: &Session) -> String {
     )
 }
 
-fn local_time(unix: u64) -> String {
+pub(crate) fn local_time(unix: u64) -> String {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_opt(unix as i64, 0)
@@ -1404,6 +1435,19 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
             a.said
         ));
     }
+    let accepted = db.acceptances_for(&task.id);
+    if !accepted.is_empty() {
+        out.push_str("Accepted by Rohan\n");
+    }
+    for a in &accepted {
+        out.push_str(&format!(
+            "  {}  {}  {}: {}\n",
+            docs::label(&a.doc),
+            local_time(a.created_at),
+            a.item,
+            a.said
+        ));
+    }
     out.push_str("Phases\n");
     let moves = db.transitions_for(&task.id);
     if moves.is_empty() {
@@ -1471,6 +1515,12 @@ Drive the Kanban task this session belongs to (or --task).
                                       record Rohan's approval; in the loop --said must
                                       equal a message he sent to this task; on autopilot
                                       orchestra records the words that set autopilot
+  accept <test-plan|review> <case or issue id>... --said <text>
+                                      record that Rohan accepted a failed test case or an
+                                      open issue; --said must equal a message he sent since
+                                      the task entered Testing (or Review), on autopilot too;
+                                      then set its status to accepted: merge lets it pass
+                                      and lists it
   merge <pr> --head <commit>          on autopilot: squash-merge the task's PR at the
                                       reviewed commit, once testing, review and CI passed
   mode [loop|autopilot] [--said <text>]
@@ -1520,6 +1570,12 @@ pub enum Cmd {
     },
     Approve {
         point: ApprovalPoint,
+        said: Option<String>,
+    },
+    /// Record that Rohan accepted failed cases or open issues (accept.rs).
+    Accept {
+        doc: &'static DocSpec,
+        names: Vec<String>,
         said: Option<String>,
     },
     /// Merge the task's PR; autopilot only (merge.rs).
@@ -1663,6 +1719,14 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
                 said: flags.get("--said").cloned(),
             }
         }
+        ["accept", d, names @ ..] if !names.is_empty() => Cmd::Accept {
+            doc: docs::spec(d)
+                .filter(|s| matches!(s.key, "test-plan" | "review"))
+                .ok_or_else(|| format!("unknown document: {d}; use test-plan or review"))?,
+            names: names.iter().map(|n| n.to_string()).collect(),
+            said: flags.get("--said").cloned(),
+        },
+        ["accept", ..] => return Err("accept needs a document and a case or issue id".into()),
         ["merge", n] => Cmd::Merge {
             pr: n
                 .strip_prefix('#')
@@ -1942,6 +2006,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 println!("{s}");
             }
         }
+        Cmd::Accept { doc, names, said } => println!(
+            "{}",
+            crate::accept::run(&db, &task, &who, doc, &names, said.as_deref())?
+        ),
         Cmd::Merge { pr, head } => {
             println!("{}", crate::merge::run(&db, &task, &who, pr, &head)?)
         }
@@ -2399,6 +2467,7 @@ mod tests {
             id: 1,
             text,
             via: "from his shell".into(),
+            at: 0,
         };
         let all = [
             m("a\nb".into()),
@@ -2628,6 +2697,60 @@ mod tests {
             "merge needs a PR number, not x"
         );
         assert_eq!(error(&["merge", "65"]), "merge needs --head");
+    }
+
+    #[test]
+    fn parses_accept() {
+        let parse = |words: &[&str]| {
+            let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+            parse_cli(&args, &Phases::seed()).map(|(cmd, _)| cmd)
+        };
+        for (words, key, want) in [
+            (
+                vec!["accept", "test-plan", "slow start", "--said", "ok"],
+                "test-plan",
+                vec!["slow start"],
+            ),
+            (
+                vec!["accept", "review", "R1", "R3", "--said", "ok"],
+                "review",
+                vec!["R1", "R3"],
+            ),
+        ] {
+            match parse(&words).unwrap() {
+                Cmd::Accept { doc, names, said } => {
+                    assert_eq!(doc.key, key);
+                    assert_eq!(names, want);
+                    assert_eq!(said.as_deref(), Some("ok"));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            parse(&["accept", "plan", "R1"]).unwrap_err(),
+            "unknown document: plan; use test-plan or review"
+        );
+        for words in [&["accept"][..], &["accept", "review"]] {
+            assert_eq!(
+                parse(words).unwrap_err(),
+                "accept needs a document and a case or issue id"
+            );
+        }
+    }
+
+    #[test]
+    fn status_text_lists_accepted() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = task_in(&mut db, "testing");
+        let task = db.task(&id).unwrap();
+        assert!(!status_text(&db, &task).contains("Accepted by Rohan"));
+        db.record_acceptance(&id, "test-plan", "slow start", "3 s", "\"ok\" (in chat)")
+            .unwrap();
+        let text = status_text(&db, &task);
+        let (_, list) = text.split_once("Accepted by Rohan\n").unwrap();
+        let line = list.lines().next().unwrap();
+        assert!(line.starts_with("  test-plan.md  20"), "{line}");
+        assert!(line.ends_with("  slow start: \"ok\" (in chat)"), "{line}");
     }
 
     #[test]

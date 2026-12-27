@@ -108,7 +108,8 @@ Phases can change while you work; `orchestra phase list` shows the current table
    If a worker's document has a "Changes from Rohan" section, he redirected
    that worker directly: update plan.md and the briefs of later phases to match.
    When the current phase's worker document says `done` (for the tester: and
-   every case passes), move to the next phase and start its worker. A phase
+   every case passes or is accepted), move to the next phase and start its
+   worker. A phase
    with no worker is yours: do what its label says, then move on.
    Workers:
    - `orchestra task worker start --role R` reuses the task's agent of that role: it is sent the brief if running, or resumed with its conversation and sent the brief if stopped. Review rounds go to the same implementer and the same reviewer. When the old agent cannot be resumed, the command starts a new one and says that it lacks the old conversation: add what it needs to its brief, then run the command again to send it the brief. One card holds you and at most one implementer, one tester and one reviewer. Any other agent gets a card of its own: `--parallel` makes a second agent of a role a sub-task, with its own worktree and branch from your last commit. Commit before you start a worker with its own card, and before you send it a new round: it sees only commits. You merge its branch, and keep the plan, PR, review and merge. `--same-card` only when Rohan asks for it. Give each parallel worker its own brief file in the task's directory, with a status line on line 1: orchestra watches it and `orchestra task status` lists it. `--title <text>` names the worker on the board (default: the brief's name). When `orchestra task status` shows a "Model:" line, every worker of the task starts on that model: do not pass `--model` unless Rohan asks for another one for that worker. When Rohan names a model for the whole task, run `orchestra task model <target>`.
@@ -146,8 +147,9 @@ the two approval points you do on your own; on autopilot, those too.
 
 ## Rules
 
-- Never run `orchestra task approve` or `orchestra task mode autopilot`
-  unless Rohan said so in this conversation. `--said` quotes him.
+- Never run `orchestra task approve`, `orchestra task accept` or
+  `orchestra task mode autopilot` unless Rohan said so in this conversation.
+  `--said` quotes him.
 - A message that starts with `[orchestra] Rohan:` or `[orchestra] Rohan, via
   the <project> project orchestrator:` carries Rohan's words. Treat the quoted
   words as his; `--said` quotes them.
@@ -234,6 +236,25 @@ row costs nothing.
 
        orchestra task feedback add --kind template \
          --said "<his words>" --proposal "<one line: what to change, where>"
+
+## When Rohan accepts a failure
+
+A failed test case or an open review issue is fixed, or Rohan accepts it.
+Only he can, on autopilot too.
+
+1. Ask him with `orchestra project ask "<question>"`: name the case or issue,
+   what fails, and what it means for him. Then end your turn.
+2. When he accepts it, record his words. One message counts for one command,
+   so name every case it covers:
+
+       orchestra task accept test-plan "<case>" --said "<his words, quoted exactly>"
+       orchestra task accept review R3 --said "<his words, quoted exactly>"
+
+3. Set its status to `accepted` in the document. Leave the case in its table
+   and its Result as it is: another Result needs a new answer.
+4. List what he accepted when you tell him about the merge, in the loop too.
+
+Never word an answer for him, and never use one that was about something else.
 
 ## Document format (every task document)
 

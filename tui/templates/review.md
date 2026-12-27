@@ -25,7 +25,7 @@
 | R1 | high | open | |
 
 Severity: high (wrong result, data loss, broken flow), medium (wrong in an edge case, missing test), low (readability, naming).
-Status: open, resolved, withdrawn, needs-you. `orchestra task merge` refuses until every issue is resolved or withdrawn.
+Status: open, resolved, withdrawn, needs-you, accepted. `orchestra task merge` refuses until every issue is resolved, withdrawn or accepted. `accepted` is an open issue that Rohan accepted: only the orchestrator sets it, after `orchestra task accept`.
 Only issues go in "Issues", each with an id, a table row and a **Status:** line. Notes, such as what was checked and is fine, go under a "## Notes" heading after it.
 
 ### R1: <title>

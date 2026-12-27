@@ -22,6 +22,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 
+mod accept;
 mod agent_env;
 mod agent_view;
 mod app;
