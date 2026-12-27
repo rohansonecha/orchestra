@@ -146,6 +146,30 @@ becomes "switch: beta runs" tmux has-session -t =beta
 becomes "switch: win-b shows the model" lists win-b beta opus
 becomes "switch: the lock is free again" flock -n "$LOCK" true
 
+echo "--- a suspend while a switch waits ---"
+exec 9>"$HOME/.orchestra/locks/deliver-beta.lock"
+flock -s 9
+command_in win-a "/switch claude:sonnet"
+becomes "suspend: the switch waits" shows win-a "once the message being typed has arrived"
+command_in win-a "/suspend"
+becomes "suspend: beta is stopped" saved_is beta .stopped.reason command
+flock -u 9; exec 9>&-
+becomes "suspend: the model is saved" saved_is beta .model sonnet
+becomes "suspend: the switch is over" flock -n "$LOCK" true
+check "suspend: beta stays stopped" \
+    "$(saved beta .stopped.reason) $(tmux has-session -t =beta 2>/dev/null && echo runs || echo stopped)" "command stopped"
+becomes "suspend: win-a says so" shows win-a "stopped, as you asked"
+
+echo "--- a switch waits for a message being typed ---"
+exec 9>"$HOME/.orchestra/locks/deliver-beta.lock"
+flock -s 9
+command_in win-a "/switch claude:haiku"
+becomes "message: win-a says why it waits" shows win-a "once the message being typed has arrived"
+check "message: the model is unchanged" "$(saved beta .model)" sonnet
+flock -u 9; exec 9>&-
+becomes "message: the model is saved" saved_is beta .model haiku
+becomes "message: beta runs" tmux has-session -t =beta
+
 echo "--- a session is open while another one is switched ---"
 DELTA=dddddddd-1111-2222-3333-444444444444
 session delta "$DELTA" 4

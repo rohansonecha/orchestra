@@ -148,9 +148,6 @@ is "rename" "$(code "$(api POST "chats/$CHAT/rename" '{"title":"Login"}')")" 200
 is "renamed" "$(state "v['tasks'][0]['title']")" Login
 
 echo "--- stop, resume, switch ---"
-# A stop while one is being typed leaves its delivery, and the switch, waiting for a minute.
-none_waits() { [ "$(sql "select count(*) from outbox")" = 0 ]; }
-soon "the agent has its notices" 30 none_waits
 is "stop" "$(code "$(api POST "chats/$CHAT/stop")")" 200
 is "stopped" "$(state "v['chats'][0]['status']")" stopped
 is "resume" "$(code "$(api POST "chats/$CHAT/resume")")" 200
@@ -163,7 +160,7 @@ exec 8>&-
 is "switch an unknown chat" "$(code "$(api POST chats/no-such-chat/model '{"model":"claude:haiku"}')")" 404
 is "no lock file for it" "$(ls "$HOME/.orchestra/locks" | grep -c no-such-chat)" 0
 is "switch" "$(code "$(api POST "chats/$CHAT/model" '{"model":"claude:haiku"}')")" 200
-soon "switched" 40 chat_is "$CHAT" model claude:haiku
+soon "switched" 15 chat_is "$CHAT" model claude:haiku
 soon "the switch is over" 40 chat_is "$CHAT" switching null
 is "after the switch" "$(state "[v['chats'][0][k] for k in ('switching','model_label','title','switch_error')]")" '[null, "haiku", "Login", null]'
 soon "ready on it" 30 chat_is "$CHAT" status ready

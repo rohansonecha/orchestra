@@ -919,9 +919,14 @@ fn cut_at(msgs: &mut Vec<Msg>, (n, blocks): Cut) {
 /// it is sent and closes it with a `remove` (taken in, or taken back for
 /// editing), a `dequeue` (delivered as the next turn) or `popAll`.
 pub fn claude_pending(path: &Path) -> Vec<String> {
+    claude_pending_from(path, 0)
+}
+
+/// `claude_pending` of the messages sent after the first `from` lines.
+pub fn claude_pending_from(path: &Path, from: usize) -> Vec<String> {
     let mut queue = ClaudeQueue::default();
-    for e in read_lines(path).unwrap_or_default() {
-        queue.line(&e);
+    for e in read_lines(path).unwrap_or_default().iter().skip(from) {
+        queue.line(e);
     }
     queue.pending()
 }

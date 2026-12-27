@@ -374,6 +374,7 @@ function Bars({ data, state, onReply, docOpen }) {
   const failing = others.filter(c => c.status === 'failing');
   const says = w => (task.asks || []).find(a => a.startsWith(`${w.role} asks`)) || `${w.role} asks a question`;
   return html`
+    ${chat.switching && chat.switch_waits && html`<div class="bar slim"><${Icon} name="info" /><div class="bar-text">Switching to ${chat.switching} once the message that is being typed has arrived (at most a minute).</div></div>`}
     ${chat.switch_error && !chat.switching && html`<${Closable} chat=${chat} text=${`The model was not changed: ${chat.switch_error}`} icon="warning" tone="warn" />`}
     ${chat.folder_note && chat.status !== 'stopped' && html`<${Closable} chat=${chat} text=${chat.folder_note} icon="info" />`}
     ${chat.remote && BOX_NOTE[chat.remote.state] && html`<div class="bar slim"><${Icon} name="cloud" /><div class="bar-text">${BOX_NOTE[chat.remote.state]}</div>

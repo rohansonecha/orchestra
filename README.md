@@ -178,6 +178,7 @@ Pick one (number keys work, and typing filters the list). The row shows **Switch
 Each session runs one agent through that agent's own CLI (`pi`, `claude` or `codex`), with its own login and provider. orchestra never sits between an agent and its model. Each agent keeps its own transcript, and that file is the source of truth.
 
 - **Changing the model within one agent** restarts the agent on its own transcript with the new model (`pi --continue --model …`, `claude --resume <id> --model …`, `codex resume <id> -m …`). Nothing is converted, because each agent knows how to replay its own history to another model.
+- **A message being typed goes first.** A switch waits up to a minute for a message that is being typed into the old agent, and says so.
 - **Moving to another agent** converts the conversation. orchestra reads the transcript into one neutral form and maps the four tools every agent has (run a shell command, read, write and edit a file) to the target's own tool names and arguments. Every other tool call is kept as text describing the call. It then makes sure every call has its result and that turns alternate correctly, fits the history to the target model's context window, writes it in the target's own session format, and resumes it there. Codex receives text only, because its tool calls are small JavaScript programs.
 - **Going back** to an agent the session used before restores that agent's own transcript and appends only what happened since, so a session that moves back and forth doesn't degrade.
 

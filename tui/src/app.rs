@@ -309,7 +309,7 @@ pub(crate) struct ResumeDone {
 }
 
 pub(crate) enum SwitchResult {
-    /// Switched, and its new agent runs.
+    /// Switched, and its new agent runs, unless it was stopped meanwhile.
     Switched(String),
     /// Switched and saved, but the new agent did not start.
     NotStarted(String),
@@ -320,24 +320,19 @@ pub(crate) enum SwitchResult {
 }
 
 /// Switch `sess` to `target` and restart its agent, all on this thread: the
-/// main loop stands still while a session is open.
-fn switch_and_restart(sess: &mut Session, target: &switch::Target) -> SwitchResult {
-    let summary = match switch::switch(sess, target) {
-        Ok(summary) => summary,
-        Err(e) => return SwitchResult::Failed(e),
-    };
-    let Some(now) = spawn::find_session(&sess.id) else {
-        return SwitchResult::Deleted;
-    };
-    switch::keep_name(sess, &now);
-    // `orchestra rename` moves the worktree and its branch too.
-    sess.worktree_path = now.worktree_path;
-    sess.branch = now.branch;
-    match switch::restart(sess) {
-        Ok(()) => SwitchResult::Switched(summary),
-        Err(switch::RestartError::Deleted) => SwitchResult::Deleted,
-        Err(switch::RestartError::NotStarted(e)) => {
-            SwitchResult::NotStarted(format!("{summary} — but restarting failed: {e}"))
+/// main loop stands still while a session is open. `waits` is called when it
+/// has to wait for a message on its way to the old agent.
+fn switch_and_restart(
+    sess: &mut Session,
+    target: &switch::Target,
+    waits: impl FnOnce(),
+) -> SwitchResult {
+    match switch::switch_when_free(sess, target, waits) {
+        Ok(summary) => SwitchResult::Switched(summary),
+        Err(switch::SwitchError::Failed(e)) => SwitchResult::Failed(e),
+        Err(switch::SwitchError::Deleted) => SwitchResult::Deleted,
+        Err(switch::SwitchError::NotStarted { summary, error }) => {
+            SwitchResult::NotStarted(format!("{summary} — but restarting failed: {error}"))
         }
     }
 }
@@ -486,6 +481,9 @@ pub(crate) struct App {
     pub(crate) pastes: Vec<String>,
     pub(crate) switch_tx: std::sync::mpsc::Sender<SwitchDone>,
     pub(crate) switch_rx: std::sync::mpsc::Receiver<SwitchDone>,
+    /// The key in `switching` of a switch that waits for a message.
+    pub(crate) switch_waits_tx: std::sync::mpsc::Sender<String>,
+    pub(crate) switch_waits_rx: std::sync::mpsc::Receiver<String>,
     pub(crate) resumed_tx: std::sync::mpsc::Sender<ResumeDone>,
     pub(crate) resumed_rx: std::sync::mpsc::Receiver<ResumeDone>,
     /// Sessions being switched → what they are switching to.
@@ -654,6 +652,7 @@ impl App {
         config: Config,
     ) -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
+        let (switch_waits_tx, switch_waits_rx) = std::sync::mpsc::channel();
         let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
@@ -725,6 +724,8 @@ impl App {
             pastes: Vec::new(),
             switch_tx,
             switch_rx,
+            switch_waits_tx,
+            switch_waits_rx,
             resumed_tx,
             resumed_rx,
             switching: HashMap::new(),
@@ -3551,10 +3552,18 @@ impl App {
             !l.is_empty()
         });
         while let Ok(done) = self.sent_rx.try_recv() {
+            // Up removes the row of a message it takes back, also of one that
+            // had failed before this was read.
+            let taken_back = done
+                .row
+                .as_ref()
+                .is_some_and(|row| !self.sending_rows.iter().any(|(_, id)| id == row));
             self.sending_rows
                 .retain(|(_, id)| Some(id) != done.row.as_ref());
             // Taken back by Up: already out of `sending` and in the reply box.
-            if matches!(done.result, Err(commands::SendError::Cancelled)) {
+            if matches!(done.result, Err(commands::SendError::Cancelled))
+                || (taken_back && done.result.is_err())
+            {
                 self.mark_preview_stale(&done.sid);
                 self.activity_scanned = None;
                 continue;
@@ -4980,9 +4989,12 @@ impl App {
             crate::spawn::find_session(&id).unwrap_or_else(|| self.sessions[idx].clone_for_read());
         let target = target.clone();
         let tx = self.switch_tx.clone();
+        let waits_tx = self.switch_waits_tx.clone();
         self.switching.insert(name.clone(), target.label());
         std::thread::spawn(move || {
-            let result = switch_and_restart(&mut copy, &target);
+            let result = switch_and_restart(&mut copy, &target, || {
+                let _ = waits_tx.send(name.clone());
+            });
             drop(lock);
             let _ = tx.send(SwitchDone {
                 key: name,
@@ -5009,8 +5021,22 @@ impl App {
         Some(idx)
     }
 
-    /// Apply finished switches (called every frame).
+    /// Say which switches wait for a message, and apply finished ones (called
+    /// every frame).
     pub(crate) fn finish_switches(&mut self) {
+        while let Ok(key) = self.switch_waits_rx.try_recv() {
+            const WHY: &str = "once the message being typed has arrived";
+            let Some(label) = self.switching.get_mut(&key) else {
+                continue;
+            };
+            let title = self
+                .sessions
+                .iter()
+                .find(|s| s.name == key)
+                .map_or(key.clone(), |s| s.display_title().to_string());
+            self.status_message = format!("{title} switches to {label} {WHY}");
+            label.push_str(&format!(", {WHY}"));
+        }
         while let Ok(done) = self.switch_rx.try_recv() {
             self.reloaded_here = Some(Instant::now());
             self.switching.remove(&done.key);
@@ -7504,6 +7530,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_switch_that_waits_says_why() {
+        let (mut app, _) = board_app();
+        app.sessions[0].title = Some("Login".into());
+        app.switching.insert("a".into(), "Codex".into());
+        app.switch_waits_tx.send("a".into()).unwrap();
+        app.finish_switches();
+        let label = "Codex, once the message being typed has arrived";
+        assert_eq!(app.switching["a"], label);
+        let said = "Login switches to Codex once the message being typed has arrived";
+        assert_eq!(app.status_message, said);
+
+        app.switch_waits_tx.send("gone".into()).unwrap();
+        app.finish_switches();
+        assert_eq!(app.switching.len(), 1);
+        assert_eq!(app.switching["a"], label);
+        assert_eq!(app.status_message, said);
+    }
+
+    #[test]
     fn a_reload_read_before_a_change_here_is_dropped() {
         let (mut app, _) = board_app();
         let (p, tx) = crate::poller::tests::fake();
@@ -9250,6 +9295,8 @@ pub(crate) mod tests {
         app.rhs_owner = Some(sid.clone());
         let row = app.store_reply(&sid, &Message::typed("more"));
         assert!(row.is_some() && app.db.outbox_waits(&sid));
+        app.sending_rows
+            .push((queued_state(commands::SEND_TYPING), row.clone().unwrap()));
         app.sent_tx
             .send(SentReply {
                 session: app.sessions[idx].name.clone(),
@@ -9265,6 +9312,36 @@ pub(crate) mod tests {
         app.poll_sent();
         assert_eq!(app.rhs_input, "more");
         assert!(app.db.outbox_rows().is_empty());
+    }
+
+    #[test]
+    fn a_failed_reply_that_up_took_is_in_the_reply_box_once() {
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
+        let text = Message::typed("edit me");
+        let row = app.store_reply(&sid, &text).unwrap();
+        // The send has failed, and the board has not read that yet.
+        let state = queued_state(commands::SEND_PENDING);
+        app.sending
+            .insert(name.clone(), vec![(text.clone(), state.clone())]);
+        app.sending_rows.push((state, row.clone()));
+        app.sent_tx
+            .send(SentReply {
+                session: name,
+                sid,
+                title: "t".into(),
+                text,
+                before: 0,
+                result: Err(commands::SendError::NotTyped("stopped".into())),
+                typed: None,
+                row: Some(row),
+            })
+            .unwrap();
+        app.pull_back_queued();
+        app.poll_sent();
+        assert_eq!(app.rhs_input, "edit me");
+        assert!(app.sending.is_empty() && app.db.outbox_rows().is_empty());
     }
 
     #[test]

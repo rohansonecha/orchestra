@@ -2,16 +2,16 @@
 # tests/delivery.sh — a message to an agent arrives exactly once, or orchestra
 # says why not. Runs the real binary against a fake Claude Code
 # (tests/lib/fake-claude.py) on a private tmux socket and a temp HOME.
-# Takes about 8 minutes; tests/e2e.sh runs the parts at the same time, in
+# Takes about 10 minutes; tests/e2e.sh runs the parts at the same time, in
 # about 2.
 #   bash tests/delivery.sh            every part
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
-#                                     marks, suspend, broken, stall)
+#                                     marks, suspend, broken, stall, stop)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -47,6 +47,7 @@ EOF
 # A new project orchestrator runs pi, with its first message as last argument.
 cat > "$HOME/bin/pi" <<'EOF'
 #!/bin/bash
+case "$*" in *--list-models*) printf 'provider model context\nsail zai/GLM 1M\n'; exit ;; esac
 echo "${!#}" >> "$HOME/fake-entered"
 printf '%s\n' hello pi box
 exec sleep 600
@@ -689,6 +690,133 @@ test_stall() {
         "$([ "$(count "to a tmux that hangs" "$TRANSCRIPT")" -le 1 ] && echo yes)" yes
     check "tmux, over the limit: the line says failed" "$(has "ms failed: " "$(deliver_line stall-msg-3)")" yes
 }
+
+# field <name>: of the session as saved.
+field() { python3 -c 'import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]))' "$STATE" "$1"; }
+field_is() { [ "$(field "$1")" = "$2" ]; }
+chat_field() { # chat_field <name>: of the chat in the web app's state
+    api "http://127.0.0.1:$PORT/api/v2/state" | python3 -c '
+import json, sys
+print(next(c.get(sys.argv[2]) for c in json.load(sys.stdin)["chats"] if c["id"] == sys.argv[1]))' "$ID" "$1"
+}
+chat_field_is() { [ "$(chat_field "$1")" = "$2" ]; }
+chat_post() { has '"ok":true' "$(post "v2/chats/$ID/$1" "${2:-"{}"}")"; } # chat_post <action> [body]
+fake_runs() { tmux has-session -t =fake 2>/dev/null && echo yes || echo no; }
+row() { outbox "select state, error from outbox where id='$1'"; }
+row_is() { [ "$(outbox "select state from outbox where id='$1'")" = "$2" ]; } # "" for no row
+# A running agent that is frozen, with <text> typed into its pane.
+typed_to_frozen() { # typed_to_frozen <text> <msg_id> [mode]
+    outbox "delete from outbox" 2>/dev/null || true
+    reset "${3:-box}"; "$BIN" resume fake > /dev/null; sleep 2
+    start_serve
+    stop_pid "$(agent_pid)"
+    reply "$1" "$2" > /dev/null
+    until_true 20 row_is "$2" sending || true
+    sleep 2
+}
+
+test_stop() {
+    echo "--- a stop, or a switch, while a message is typed ---"
+    local haiku='{"model":"claude:haiku"}'
+
+    typed_to_frozen "stopped, then switched" stop-msg-a
+    check "a: stop" "$(chat_post stop)" yes
+    thaw
+    check "a: start" "$(chat_post resume)" yes
+    check "a: switch" "$(chat_post model "$haiku")" yes
+    check "a: switched within 15 s" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
+    until_true 10 row_is stop-msg-a failed || true
+    check "a: not delivered, and why" \
+        "$(has "failed|not sent: fake was stopped while the message was typed" "$(row stop-msg-a)")" yes
+    check "a: text nowhere" "$(count "stopped, then switched" "$TRANSCRIPT")" 0
+    until_true 30 chat_field_is switching None || true
+    check "a: resend" "$(post outbox/stop-msg-a/resend '{}')" '{"ok":true}'
+    until_true 60 row_is stop-msg-a "" || true
+    check "a: resent: no row left" "$(row stop-msg-a)" ""
+    check "a: resent: in the transcript once" "$(count "stopped, then switched" "$TRANSCRIPT")" 1
+
+    typed_to_frozen "stopped for good" stop-msg-b
+    check "b: stop" "$(chat_post stop)" yes
+    thaw
+    check "b: failed within 5 s" "$(until_true 5 row_is stop-msg-b failed && echo yes || row stop-msg-b)" yes
+    sleep 10
+    check "b: stays stopped" "$(fake_runs) $(chat_field status)" "no stopped"
+
+    typed_to_frozen "the pane went away" stop-msg-c
+    tmux kill-session -t =fake
+    thaw
+    until_true 60 row_is stop-msg-c "" || true
+    check "c: no row left" "$(row stop-msg-c)" ""
+    check "c: in the transcript once" "$(count "the pane went away" "$TRANSCRIPT")" 1
+
+    typed_to_frozen "before the switch" stop-msg-d
+    check "d: switch" "$(chat_post model "$haiku")" yes
+    check "d: says that it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    check "d: the model is unchanged" "$(field model)" None
+    thaw
+    check "d: switched after it" "$(until_true 30 field_is model haiku && echo yes || field model)" yes
+    check "d: in the transcript once" "$(count "before the switch" "$TRANSCRIPT")" 1
+    check "d: no row left" "$(until_true 10 row_is stop-msg-d "" && echo yes || row stop-msg-d)" yes
+    until_true 30 chat_field_is switching None || true
+    check "d: waits no more" "$(chat_field switch_waits)" False
+
+    outbox "delete from outbox"
+    reset drop; "$BIN" resume fake > /dev/null; sleep 2
+    reply "stopped after Enter" stop-msg-e > /dev/null
+    until_true 20 arrived_in_box "stopped after Enter" || true
+    check "e: stop" "$(chat_post stop)" yes
+    check "e: failed within 5 s" "$(until_true 5 row_is stop-msg-e failed && echo yes || row stop-msg-e)" yes
+    check "e: says to check the chat" "$(has "check the chat" "$(row stop-msg-e)")" yes
+    sleep 3
+    check "e: typed once" "$(count "stopped after Enter" "$HOME/fake-entered")" 1
+
+    typed_to_frozen "the server ends" stop-msg-f
+    check "f: switch" "$(chat_post model "$haiku")" yes
+    check "f: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    stop_serve; start_serve
+    thaw
+    check "f: not delivered" "$(until_true 20 row_is stop-msg-f failed && echo yes || row stop-msg-f)" yes
+    check "f: the model is unchanged" "$(field model)" None
+    check "f: a new switch" "$(chat_post model "$haiku")" yes
+    check "f: switched within 15 s" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
+    until_true 30 chat_field_is switching None || true
+
+    typed_to_frozen "before the other agent" stop-msg-g
+    check "g: switch to pi" "$(chat_post model '{"model":"pi"}')" yes
+    check "g: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    thaw
+    check "g: switched after it" "$(until_true 30 field_is backend pi && echo yes || field backend)" yes
+    check "g: in the old transcript once" "$(count "before the other agent" "$TRANSCRIPT")" 1
+    check "g: in the new transcript once" \
+        "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -cF "before the other agent" || true)" 1
+    until_true 30 chat_field_is switching None || true
+
+    # A busy agent only queues the message.
+    typed_to_frozen "queued before the other agent" stop-msg-i busy
+    check "i: switch to pi" "$(chat_post model '{"model":"pi"}')" yes
+    check "i: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    thaw
+    check "i: switched after it" "$(until_true 30 field_is backend pi && echo yes || field backend)" yes
+    check "i: queued in the old transcript once" "$(grep -F enqueue "$TRANSCRIPT" | grep -cF "queued before the other agent" || true)" 1
+    # Case g left its own file there.
+    check "i: in the new transcript once" \
+        "$(cat "$HOME/.orchestra/pi-sessions/$ID/"*.jsonl | grep -oF "queued before the other agent" | wc -l | tr -d ' ')" 1
+    until_true 30 chat_field_is switching None || true
+
+    # The first message of a new chat makes its transcript during the wait.
+    outbox "delete from outbox"
+    reset box
+    sed -i 's/"external_id":"[^"]*",//' "$STATE"
+    mv "$TRANSCRIPT" "$HOME/first.jsonl"
+    exec 9>"$HOME/.orchestra/locks/deliver-fake.lock"; flock -s 9
+    check "h: switch" "$(chat_post model "$haiku")" yes
+    check "h: it waits" "$(until_true 5 chat_field_is switch_waits True && echo yes || chat_field switch_waits)" yes
+    mv "$HOME/first.jsonl" "$TRANSCRIPT"
+    exec 9>&-
+    check "h: switched" "$(until_true 15 field_is model haiku && echo yes || field model)" yes
+    check "h: goes on with that transcript" "$(field external_id) $(field origin)" "$ID {'kind': 'resumed'}"
+}
+arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 
 [ $# -gt 0 ] || set -- $PARTS
 for part in "$@"; do "test_$part"; done

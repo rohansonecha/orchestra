@@ -16,12 +16,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::commands;
 use crate::config::{self, Config};
-use crate::history::{self, Msg, Reader};
+use crate::history::{self, Block, Msg, Reader, Role};
 use crate::paths;
 use crate::session::{self, Backend, ClaudeProc, Origin, Segment, Session};
+use crate::spawn;
 
 /// What the user asked to switch to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,7 +494,7 @@ pub fn keep_name(switched: &mut Session, now: &Session) {
 
 /// Why `restart` left no agent running.
 #[derive(Debug, PartialEq, Eq)]
-pub enum RestartError {
+enum RestartError {
     /// The session was deleted meanwhile.
     Deleted,
     /// Saved on its new agent, which did not start.
@@ -500,7 +502,7 @@ pub enum RestartError {
 }
 
 /// Save a switched session and restart it on its new agent.
-pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
+fn restart(sess: &mut Session) -> Result<(), RestartError> {
     sess.state = session::SessionState::Initializing;
     sess.stopped = None;
     // Before the old agent stops: whoever resumes the session in between
@@ -537,6 +539,91 @@ pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
         return Err(RestartError::Deleted);
     }
     started.map_err(|e| RestartError::NotStarted(e.to_string()))
+}
+
+/// How long a switch waits for a message on its way to the old agent.
+const MESSAGE_WAIT: Duration = Duration::from_secs(60);
+
+/// Why `switch_when_free` did not end with the new agent running.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SwitchError {
+    /// Not switched: the session is as it was.
+    Failed(String),
+    /// The session was deleted meanwhile.
+    Deleted,
+    /// Switched and saved, but the new agent did not start.
+    NotStarted { summary: String, error: String },
+}
+
+/// `switch` the saved session of `sess` and restart its agent, but not while a
+/// message is on its way to the old one, for at most `MESSAGE_WAIT`: the new
+/// agent gets that message with the history. `waits` is called once, when it
+/// has to wait. A session stopped meanwhile stays stopped, on the new agent.
+/// Returns a one-line summary.
+pub fn switch_when_free(
+    sess: &mut Session,
+    target: &Target,
+    waits: impl FnOnce(),
+) -> Result<String, SwitchError> {
+    let id = sess.id.clone();
+    let saved = || spawn::find_session(&id).ok_or(SwitchError::Deleted);
+    let stopped = saved()?.stopped;
+    let deadline = Instant::now() + MESSAGE_WAIT;
+    let mut waits = Some(waits);
+    let _lock = loop {
+        // By its name now: it may be renamed meanwhile.
+        let name = saved()?.name;
+        let lock = commands::try_stop_lock(&name);
+        if lock.is_some() && saved()?.name != name {
+            // Renamed in between: this lock is on the old name.
+            continue;
+        }
+        if lock.is_some() || Instant::now() >= deadline {
+            break lock;
+        }
+        if let Some(waits) = waits.take() {
+            waits();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    *sess = saved()?;
+    let summary = switch(sess, target).map_err(SwitchError::Failed)?;
+    // After the time limit nothing holds the lock: it may have changed again.
+    let now = saved()?;
+    keep_name(sess, &now);
+    // `orchestra rename` moves the worktree and its branch too.
+    sess.worktree_path = now.worktree_path;
+    sess.branch = now.branch;
+    if now.stopped.is_some() && now.stopped != stopped {
+        sess.stopped = now.stopped;
+        sess.state = session::SessionState::Completed;
+        if !session::save_agent(sess) {
+            return Err(SwitchError::Deleted);
+        }
+        return Ok(format!("{summary} (stopped, as you asked)"));
+    }
+    match restart(sess) {
+        Ok(()) => Ok(summary),
+        Err(RestartError::Deleted) => Err(SwitchError::Deleted),
+        Err(RestartError::NotStarted(error)) => Err(SwitchError::NotStarted { summary, error }),
+    }
+}
+
+/// The messages that wait in the queue of a busy Claude Code, whose transcript
+/// is `path`: its history does not have them. `segment` is the part of the
+/// conversation that is in it; what was queued before that part began went
+/// along with an earlier switch.
+fn still_queued(path: &Path, segment: Option<&Segment>) -> Vec<Msg> {
+    let from = segment
+        .filter(|s| s.backend == Backend::Claude)
+        .map_or(0, |s| s.seed);
+    history::claude_pending_from(path, from)
+        .into_iter()
+        .map(|text| Msg {
+            role: Role::User,
+            blocks: vec![Block::Text(text)],
+        })
+        .collect()
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
@@ -592,6 +679,11 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
         }
     }
 
+    let queued = match &current {
+        Some(p) if sess.backend == Backend::Claude => still_queued(p, sess.segments.last()),
+        _ => Vec::new(),
+    };
+
     let cwd = sess.worktree_path.clone();
     // Reuse the target agent's own earlier transcript if there is one.
     let reuse = sess
@@ -606,6 +698,8 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
     if base.is_none() {
         msgs = history::fit_budget(history::normalize(msgs), budget_chars(target));
     }
+    // After the cut to size, which must not take them.
+    msgs.extend(queued.iter().cloned());
     msgs.extend(history::handoff_note(&from, &target.label()));
     let msgs = history::normalize(msgs);
     let n_msgs = msgs.len();
@@ -677,6 +771,7 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<String, String> {
             let msgs = if base.is_some() {
                 let mut all = gather(&sess.segments, Reader::Agent).map_err(|e| e.to_string())?;
                 all = history::fit_budget(history::normalize(all), budget_chars(target));
+                all.extend(queued);
                 all.extend(history::handoff_note(&from, &target.label()));
                 history::normalize(all)
             } else {
@@ -717,6 +812,52 @@ mod tests {
         let mut s = Session::new("gone-2".into(), "p".into(), "/tmp".into(), Backend::Claude);
         assert_eq!(restart(&mut s), Err(RestartError::Deleted));
         assert!(!paths::sessions_dir().join("gone-2").exists());
+    }
+
+    #[test]
+    fn messages_queued_in_claude_go_along_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A folder of its own under the tests' home.
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let dir = history::claude_project_dir(&cwd);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::new("queued-1".into(), "p".into(), cwd, Backend::Claude);
+        let row = |v: serde_json::Value| format!("{v}\n");
+        let user = |uuid: &str, text: &str| {
+            row(serde_json::json!({"type": "user", "uuid": uuid,
+                "message": {"role": "user", "content": text}}))
+        };
+        let queue = |operation: &str, text: &str| {
+            row(serde_json::json!({"type": "queue-operation",
+                "operation": operation, "content": text}))
+        };
+        let rows = [
+            user("u1", "start"),
+            queue("enqueue", "taken in"),
+            queue("enqueue", "still waiting"),
+            queue("remove", "taken in"),
+            user("u2", "taken in"),
+        ];
+        std::fs::write(dir.join(format!("{}.jsonl", s.id)), rows.concat()).unwrap();
+
+        let pi = Target::parse("pi").unwrap();
+        switch(&mut s, &pi).unwrap();
+        let first = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
+        // The copy that Claude gets back has the row of the queue too.
+        switch(&mut s, &Target::parse("claude").unwrap()).unwrap();
+        switch(&mut s, &pi).unwrap();
+        let again = std::fs::read_to_string(&s.segments.last().unwrap().path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(s.pi_session_dir()).unwrap();
+
+        let count = |text: &str, what: &str| text.matches(what).count();
+        assert_eq!(count(&first, "taken in"), 1);
+        assert_eq!(count(&first, "still waiting"), 1);
+        let at = |what: &str| first.find(what).unwrap();
+        assert!(at("taken in") < at("still waiting"));
+        assert!(at("still waiting") < at("This conversation was moved"));
+        assert_eq!(count(&again, "taken in"), 1);
+        assert_eq!(count(&again, "still waiting"), 1);
     }
 
     const FAILED: &str = r#"{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 400"}]}}"#;

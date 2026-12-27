@@ -153,16 +153,79 @@ fn pane_target(name: &str) -> String {
     format!("={name}:")
 }
 
+/// The pane a message is typed into. Unlike the session's name, it never means
+/// an agent that was started later.
+struct Pane {
+    /// A tmux target: the pane's id.
+    target: String,
+    /// The pane's process. None for a Sailbox session: its agent does not live
+    /// in the pane, so a pane that is gone says nothing about it.
+    pid: Option<String>,
+}
+
+impl Pane {
+    /// The pane session `name` has now.
+    fn of(name: &str, remote: bool) -> Result<Pane, SendError> {
+        let target = pane_target(name);
+        if remote {
+            return Ok(Pane { target, pid: None });
+        }
+        let asked = ["display-message", "-p", "-t", &target];
+        let reply = match crate::tmux::output([&asked[..], &["#{pane_id} #{pane_pid}"]].concat()) {
+            Err(e) if e.kind() == ErrorKind::TimedOut => return Err(no_tmux_answer()),
+            Err(_) => return Err(no_pane(name)),
+            Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
+        };
+        let (target, pid) = parse_pane(&reply).ok_or_else(|| no_pane(name))?;
+        Ok(Pane {
+            target,
+            pid: Some(pid),
+        })
+    }
+
+    /// Whether its process is no longer there. Only a clear answer from tmux
+    /// makes it gone.
+    fn gone(&self) -> bool {
+        let Some(pid) = &self.pid else {
+            return false;
+        };
+        crate::tmux::output(["display-message", "-p", "-t", &self.target, "#{pane_pid}"])
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() != pid)
+    }
+}
+
+/// The pane id and pid in tmux's answer to `Pane::of`.
+fn parse_pane(reply: &str) -> Option<(String, String)> {
+    let mut words = reply.split_whitespace();
+    let pane = (words.next()?.to_string(), words.next()?.to_string());
+    words.next().is_none().then_some(pane)
+}
+
 pub fn capture(name: &str) -> Option<String> {
-    pane_text(crate::tmux::output(["capture-pane", "-p", "-t", &pane_target(name)]).ok()?)
+    capture_at(&pane_target(name))
+}
+
+/// `capture` of a tmux target.
+fn capture_at(target: &str) -> Option<String> {
+    pane_text(crate::tmux::output(["capture-pane", "-p", "-t", target]).ok()?)
 }
 
 fn capture_e(name: &str) -> Option<String> {
-    pane_text(read_pane_e(name).ok()?)
+    capture_e_at(&pane_target(name))
+}
+
+/// `capture_e` of a tmux target.
+fn capture_e_at(target: &str) -> Option<String> {
+    pane_text(read_pane_e_at(target).ok()?)
 }
 
 fn read_pane_e(name: &str) -> std::io::Result<Output> {
-    crate::tmux::output(["capture-pane", "-p", "-e", "-t", &pane_target(name)])
+    read_pane_e_at(&pane_target(name))
+}
+
+/// `read_pane_e` of a tmux target.
+fn read_pane_e_at(target: &str) -> std::io::Result<Output> {
+    crate::tmux::output(["capture-pane", "-p", "-e", "-t", target])
 }
 
 /// What `capture-pane` printed; None when tmux has no such pane.
@@ -672,12 +735,13 @@ pub enum Keys<'a> {
 
 /// Types `text` as it is; with line breaks it is pasted.
 fn enter_text(name: &str, text: &str) -> bool {
+    let target = pane_target(name);
     if text.contains('\n') {
-        return paste_text(name, text) == Typed::Yes;
+        return paste_text(&target, text) == Typed::Yes;
     }
     typed_chunks(text)
         .iter()
-        .all(|chunk| type_text(name, chunk, false) == Typed::Yes)
+        .all(|chunk| type_text(&target, chunk, false) == Typed::Yes)
 }
 
 /// Keys pressed by a person who looks at session `name`'s terminal. They
@@ -698,14 +762,14 @@ pub fn send_keys(name: &str, keys: Keys, still: impl Fn() -> bool) -> Result<boo
             if i > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
-            press(name, &[k]) == Typed::Yes
+            press(&pane_target(name), &[k]) == Typed::Yes
         }),
         Keys::Text(text) => enter_text(name, text),
         Keys::Answer(text) => {
             enter_text(name, text) && {
                 // Together with the text, Enter would be part of a paste.
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                press(name, &["Enter"]) == Typed::Yes
+                press(&pane_target(name), &["Enter"]) == Typed::Yes
             }
         }
     };
@@ -936,6 +1000,8 @@ const BOX_CLEAR_WAIT: Duration = Duration::from_secs(3);
 /// An agent that is frozen, e.g. by a slow disk, still reads the text and the
 /// Enters when it goes on.
 const FROZEN_WAIT: Duration = Duration::from_secs(60);
+/// How long the transcript is still read after the agent's pane is gone.
+const GONE_WAIT: Duration = Duration::from_secs(1);
 
 /// Claude Code marks text as pasted when one read brings more than 800
 /// characters. Typed text goes in chunks below that, with the End key
@@ -997,8 +1063,8 @@ pub(crate) fn take_rename(sess: &mut Session, saved: Option<Session>) -> bool {
 
 /// Resume `sess` when it is stopped, then send it `message`. A session renamed
 /// since `sess` was read is followed to its new name. Orchestra does not
-/// stop the session in between; when something else did and nothing was
-/// typed, it does both once more.
+/// stop the session in between, but Rohan may: that stop stays. When something
+/// else ended the agent before it took the message, it does both once more.
 pub fn resume_and_send(
     sess: &mut Session,
     message: &Message,
@@ -1037,7 +1103,11 @@ fn resume_and_send_now(
     };
     alive(sess)?;
     match send_to_session_as(sess, message, state) {
-        Err(SendError::NotTyped(_)) if !agent_alive(&sess.name) => {
+        Err(SendError::NotTyped(e)) if !agent_alive(&sess.name) => {
+            // A stop by Rohan is not undone by a message that waited.
+            if crate::spawn::find_session(&sess.id).is_some_and(|s| s.stopped.is_some()) {
+                return Err(SendError::NotTyped(e));
+            }
             alive(sess)?;
             send_to_session_as(sess, message, state)
         }
@@ -1080,6 +1150,20 @@ fn not_taken(name: &str) -> SendError {
     SendError::Unconfirmed(format!(
         "typed into {name}, but it did not take the message; open the session and press Enter"
     ))
+}
+
+/// The agent was stopped with a message in its box, and its transcript does not
+/// have it. Without an Enter the text went with the box: safe to send again.
+fn stopped_while_typing(name: &str, entered: bool) -> SendError {
+    if entered {
+        SendError::Unconfirmed(format!(
+            "{name} was stopped while it took the message; check the chat before sending it again"
+        ))
+    } else {
+        SendError::NotTyped(format!(
+            "not sent: {name} was stopped while the message was typed"
+        ))
+    }
 }
 
 fn no_box(name: &str) -> SendError {
@@ -1146,16 +1230,17 @@ fn wait_for_box(
 /// Pick the highlighted "Resume from summary" and wait until Claude Code has
 /// written the summary. False when the menu was gone by then (no key sent).
 fn accept_summary(name: &str, sess: &Session, state: &AtomicU8) -> Result<bool, SendError> {
-    let m = {
+    let (m, pane) = {
         let _guard = send_lock(name);
+        let pane = Pane::of(name, sess.remote)?;
         if read_screen(&look(name)?, sess.backend) != Screen::SummaryMenu {
             return Ok(false);
         }
         let m = mark(sess);
-        if press(name, &["Enter"]) != Typed::Yes {
+        if press(&pane.target, &["Enter"]) != Typed::Yes {
             return Err(no_pane(name));
         }
-        m
+        (m, pane)
     };
     let started = Instant::now();
     while started.elapsed() < SUMMARY_WAIT {
@@ -1164,6 +1249,11 @@ fn accept_summary(name: &str, sess: &Session, state: &AtomicU8) -> Result<bool, 
         }
         if state.load(Ordering::SeqCst) == SEND_CANCELLED {
             return Err(SendError::Cancelled);
+        }
+        if pane.gone() {
+            return Err(SendError::NotTyped(format!(
+                "not sent: {name} was stopped while it prepared its summary"
+            )));
         }
         look(name)?;
         std::thread::sleep(Duration::from_millis(500));
@@ -1183,7 +1273,7 @@ const OFFER_CLOSE_WAIT: Duration = Duration::from_secs(2);
 pub fn dismiss_offer(name: &str) -> bool {
     let _guard = send_lock(name);
     let open = || capture_e(name).is_some_and(|s| plugin_offer(&strip_codes(&s)).is_some());
-    if !open() || press(name, &["Escape"]) != Typed::Yes {
+    if !open() || press(&pane_target(name), &["Escape"]) != Typed::Yes {
         return false;
     }
     let pressed = Instant::now();
@@ -1206,14 +1296,13 @@ enum Typed {
     Maybe,
 }
 
-/// Run a tmux command that puts input into `name`'s pane. A pane left
+/// Run a tmux command that puts input into the pane `target`. A pane left
 /// scrolled up, or showing tmux's own messages, is in a tmux mode that
 /// swallows typed text: leave it first, in the same call.
-fn tmux_input(name: &str, command: &[&str]) -> Typed {
-    let target = pane_target(name);
+fn tmux_input(target: &str, command: &[&str]) -> Typed {
     // With its own target: without one tmux takes the newest session.
-    let leave = format!("copy-mode -q -t {}", sq(&target));
-    let mut args = vec!["if-shell", "-F", "-t", &target, "#{pane_in_mode}"];
+    let leave = format!("copy-mode -q -t {}", sq(target));
+    let mut args = vec!["if-shell", "-F", "-t", target, "#{pane_in_mode}"];
     args.extend([leave.as_str(), ";"]);
     args.extend(command);
     match crate::tmux::output(args) {
@@ -1223,12 +1312,11 @@ fn tmux_input(name: &str, command: &[&str]) -> Typed {
     }
 }
 
-/// `tmux send-keys` to `name`'s pane.
-fn press(name: &str, keys: &[&str]) -> Typed {
-    let target = pane_target(name);
-    let mut command = vec!["send-keys", "-t", &target];
+/// `tmux send-keys` to the pane `target`.
+fn press(target: &str, keys: &[&str]) -> Typed {
+    let mut command = vec!["send-keys", "-t", target];
     command.extend(keys);
-    tmux_input(name, &command)
+    tmux_input(target, &command)
 }
 
 /// `text` in pieces of at most `TYPED_CHUNK` characters.
@@ -1242,9 +1330,9 @@ fn typed_chunks(text: &str) -> Vec<String> {
 
 /// Type `text` as it is. `after_text`: something was typed before it, so End
 /// goes first (see `TYPED_CHUNK`).
-fn type_text(name: &str, text: &str, after_text: bool) -> Typed {
+fn type_text(target: &str, text: &str, after_text: bool) -> Typed {
     if after_text {
-        let end = press(name, &["End"]);
+        let end = press(target, &["End"]);
         if end != Typed::Yes {
             return end;
         }
@@ -1252,12 +1340,12 @@ fn type_text(name: &str, text: &str, after_text: bool) -> Typed {
     // `--`: a text may start with a dash. tmux reads a last `;` as the end
     // of its command and drops it, unless it is escaped.
     let escaped = text.strip_suffix(';').map(|t| format!("{t}\\;"));
-    press(name, &["-l", "--", escaped.as_deref().unwrap_or(text)])
+    press(target, &["-l", "--", escaped.as_deref().unwrap_or(text)])
 }
 
 /// Paste `text` as a terminal does: `-p` sends a bracketed paste, `-r` keeps
 /// line breaks as they are.
-fn paste_text(name: &str, text: &str) -> Typed {
+fn paste_text(target: &str, text: &str) -> Typed {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let buffer = format!("orchestra-{}-{n}", std::process::id());
@@ -1267,14 +1355,18 @@ fn paste_text(name: &str, text: &str) -> Typed {
     if !loaded.is_ok_and(|out| out.status.success()) {
         return Typed::No;
     }
-    let target = pane_target(name);
     let paste = ["paste-buffer", "-p", "-r", "-d", "-b", &buffer];
-    tmux_input(name, &[&paste[..], &["-t", &target]].concat())
+    tmux_input(target, &[&paste[..], &["-t", target]].concat())
 }
 
 /// Put `message` into the agent's input box, without Enter. Only Claude Code
 /// tells pasted text from typed text; pi and Codex get it all typed.
-fn type_message(name: &str, backend: Backend, message: &Message) -> Result<(), SendError> {
+fn type_message(
+    name: &str,
+    pane: &Pane,
+    backend: Backend,
+    message: &Message,
+) -> Result<(), SendError> {
     let pieces: Vec<(String, bool)> = if backend == Backend::Claude {
         message
             .parts()
@@ -1292,9 +1384,9 @@ fn type_message(name: &str, backend: Backend, message: &Message) -> Result<(), S
     };
     for (i, (text, pasted)) in pieces.iter().enumerate() {
         let typed = if *pasted {
-            paste_text(name, text)
+            paste_text(&pane.target, text)
         } else {
-            type_text(name, text, i > 0)
+            type_text(&pane.target, text, i > 0)
         };
         match typed {
             Typed::Yes => {}
@@ -1316,11 +1408,11 @@ fn type_message(name: &str, backend: Backend, message: &Message) -> Result<(), S
     Ok(())
 }
 
-/// Whether `text` stands in `name`'s input box and Enter is safe to press. A
-/// screen without a box is neither sent nor unsent: no more Enter, the receipt
-/// decides. The same for one that may ask something.
-fn unsent(name: &str, text: &str) -> bool {
-    capture(name)
+/// Whether `text` stands in the input box of the pane `target` and Enter is
+/// safe to press. A screen without a box is neither sent nor unsent: no more
+/// Enter, the receipt decides. The same for one that may ask something.
+fn unsent(target: &str, text: &str) -> bool {
+    capture_at(target)
         .is_some_and(|screen| still_in_box(&screen, text) == Some(true) && !may_hold_menu(&screen))
 }
 
@@ -1332,12 +1424,13 @@ fn unsent(name: &str, text: &str) -> bool {
 /// Enters were pressed: after none, the text still waits in the box.
 fn type_and_enter(
     name: &str,
+    pane: &Pane,
     backend: Backend,
     message: &Message,
     state: &AtomicU8,
     before: Option<&str>,
 ) -> Result<u32, SendError> {
-    let typed = type_message(name, backend, message);
+    let typed = type_message(name, pane, backend, message);
     let typed_at = Instant::now();
     delivery_log::step("type");
     if let Err(e) = typed {
@@ -1351,7 +1444,7 @@ fn type_and_enter(
     // arrives.
     let pause = Duration::from_millis(300);
     std::thread::sleep(pause);
-    let (drawn, screen) = wait_until_drawn(name, before, typed_at);
+    let (drawn, screen) = wait_until_drawn(&pane.target, before, typed_at);
     if drawn != Drawn::AtOnce {
         delivery_log::step("drawn");
     }
@@ -1360,7 +1453,7 @@ fn type_and_enter(
         // A question may have opened during the wait.
         Drawn::Later => {
             std::thread::sleep(pause);
-            capture_e(name)
+            capture_e_at(&pane.target)
         }
         Drawn::Never => {
             delivery_log::note("enters", 0);
@@ -1369,7 +1462,7 @@ fn type_and_enter(
     };
     let text = message.plain();
     let enters = match may_enter(drawn, screen.as_deref(), &text, backend) {
-        true => press_enter(name, &text),
+        true => press_enter(&pane.target, &text),
         false => 0,
     };
     delivery_log::note("enters", enters);
@@ -1426,18 +1519,19 @@ enum Drawn {
     Never,
 }
 
-/// Wait while `name` still shows exactly the screen `before`: its agent, e.g.
-/// one frozen by a slow disk, has not read anything yet. Text and Enter would
-/// then arrive in one read, which an agent may take as a paste. Also the last
-/// screen (`capture_e`); None when it could not be read, which ends the wait.
+/// Wait while the pane `target` still shows exactly the screen `before`: its
+/// agent, e.g. one frozen by a slow disk, has not read anything yet. Text and
+/// Enter would then arrive in one read, which an agent may take as a paste.
+/// Also the last screen (`capture_e`); None when it could not be read, which
+/// ends the wait.
 fn wait_until_drawn(
-    name: &str,
+    target: &str,
     before: Option<&str>,
     typed_at: Instant,
 ) -> (Drawn, Option<String>) {
     let mut drawn = Drawn::AtOnce;
     loop {
-        let screen = capture_e(name);
+        let screen = capture_e_at(target);
         // The whole screen: the box may show the text in another form.
         if screen.is_none() || screen.as_deref() != before {
             return (drawn, screen);
@@ -1452,18 +1546,20 @@ fn wait_until_drawn(
 
 /// The Enters of `type_and_enter`, the first one at once; how many were
 /// pressed.
-fn press_enter(name: &str, text: &str) -> u32 {
+fn press_enter(target: &str, text: &str) -> u32 {
     for attempt in 0..5 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(700));
             // A question may have opened during the pause.
-            if !unsent(name, text) {
+            if !unsent(target, text) {
                 return attempt;
             }
         }
-        press(name, &["Enter"]);
+        if press(target, &["Enter"]) == Typed::No {
+            return attempt;
+        }
         std::thread::sleep(Duration::from_millis(400));
-        if !unsent(name, text) {
+        if !unsent(target, text) {
             return attempt + 1;
         }
     }
@@ -1511,7 +1607,7 @@ fn send_checked_now(
     }
     let mut deadline = Instant::now() + box_wait;
     let mut accepted = false;
-    let (m, ready, entered) = loop {
+    let (m, ready, entered, pane) = loop {
         let ready = wait_for_box(name, sess, state, deadline, sess.is_some() && !accepted);
         delivery_log::step("box");
         let ready = ready?;
@@ -1525,6 +1621,8 @@ fn send_checked_now(
             continue;
         }
         let guard = send_lock(name);
+        // Before the look at it: a pane replaced in between refuses the text.
+        let pane = Pane::of(name, sess.is_some_and(|s| s.remote))?;
         let takes = takes_text(name, expect, sess.is_some(), backend);
         delivery_log::step("guard");
         let Some(shown) = takes? else {
@@ -1543,21 +1641,34 @@ fn send_checked_now(
             Shown::Box(screen) => Some(screen.as_str()),
             Shown::Unknown => None,
         };
-        let enters = type_and_enter(name, backend, message, state, before)?;
-        break (m, ready, enters > 0);
+        let enters = match type_and_enter(name, &pane, backend, message, state, before) {
+            // Typed at most in part, without Enter, into a pane that is gone:
+            // the transcript decides.
+            Err(SendError::Unconfirmed(_))
+                if sess.is_some() && backend == Backend::Claude && pane.gone() =>
+            {
+                0
+            }
+            sent => sent?,
+        };
+        break (m, ready, enters > 0, pane);
     };
     let taken = match (sess, &m, backend) {
         (Some(s), Some(m), Backend::Claude) => {
-            wait_for_receipt(name, s, m, text, entered, receipt_wait)
+            wait_for_receipt(name, &pane, s, m, text, entered, receipt_wait)
         }
         // Not an agent orchestra can read: only its box can tell.
-        _ if ready == Ready::Unknown => match !entered || unsent(name, text) {
+        _ if ready == Ready::Unknown => match !entered || unsent(&pane.target, text) {
             true => Err(not_taken(name)),
             false => Ok(()),
         },
-        _ => wait_for_empty_box(name, backend, text),
+        _ => wait_for_empty_box(name, &pane, backend, text),
     };
     delivery_log::step("receipt");
+    if matches!(taken, Err(SendError::NotTyped(_))) {
+        // Nothing reached the agent: another try may claim it again.
+        state.store(SEND_PENDING, Ordering::SeqCst);
+    }
     taken
 }
 
@@ -1664,9 +1775,11 @@ impl TypedText {
 /// Wait until the transcript of `sess` holds `text`, written after `m`.
 /// Presses no key: a question may have opened. Unless Enter was pressed
 /// (`entered`), only the transcript counts: a screen without the text may be
-/// that question, not a command that ran.
+/// that question, not a command that ran. Once `pane` is gone it waits only
+/// `GONE_WAIT`.
 fn wait_for_receipt(
     name: &str,
+    pane: &Pane,
     sess: &Session,
     m: &Mark,
     text: &str,
@@ -1677,12 +1790,16 @@ fn wait_for_receipt(
     let mut typed = TypedText::new();
     let mut read_at: Option<Instant> = None;
     let mut covered_since: Option<Instant> = None;
+    let mut gone_since: Option<Instant> = None;
     loop {
         // The screen first: reading it can take long, and the transcript has
         // the last word.
         if no_receipt || read_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
             read_at = Some(Instant::now());
-            let seen = capture(name).map(|screen| still_in_box(&screen, text));
+            if gone_since.is_none() && pane.gone() {
+                gone_since = Some(Instant::now());
+            }
+            let seen = capture_at(&pane.target).map(|screen| still_in_box(&screen, text));
             typed.seen(seen == Some(Some(true)));
             match seen.filter(|_| no_receipt) {
                 Some(Some(false)) => return Ok(()),
@@ -1698,6 +1815,9 @@ fn wait_for_receipt(
         if received(sess, m, text) {
             return Ok(());
         }
+        if gone_since.is_some_and(|t| t.elapsed() >= GONE_WAIT) {
+            return Err(stopped_while_typing(name, entered));
+        }
         if let Some(why) = typed.gave_up(receipt_wait) {
             return Err(why.error(name));
         }
@@ -1707,10 +1827,19 @@ fn wait_for_receipt(
 
 /// Wait until the input box of pi or Codex no longer holds `text`. Presses no
 /// key: a question may have opened.
-fn wait_for_empty_box(name: &str, backend: Backend, text: &str) -> Result<(), SendError> {
+fn wait_for_empty_box(
+    name: &str,
+    pane: &Pane,
+    backend: Backend,
+    text: &str,
+) -> Result<(), SendError> {
     let mut typed = TypedText::new();
     loop {
-        let screen = capture_e(name);
+        let screen = capture_e_at(&pane.target);
+        // Neither pi nor Codex has a receipt to check.
+        if screen.is_none() && pane.gone() {
+            return Err(stopped_while_typing(name, true));
+        }
         let taken = screen.as_ref().is_some_and(|screen| {
             read_screen(screen, backend) == Screen::Box
                 && !box_holds(&box_text(screen, backend), text)
@@ -2979,6 +3108,22 @@ mod tests {
             }
             assert!(may_enter(drawn, Some(&boxed), "1. yes", Backend::Pi));
         }
+    }
+
+    #[test]
+    fn parse_pane_needs_an_id_and_a_pid() {
+        let pane = Some(("%3".to_string(), "412".to_string()));
+        assert_eq!(parse_pane("%3 412\n"), pane);
+        assert_eq!(parse_pane(""), None);
+        assert_eq!(parse_pane("%3"), None);
+    }
+
+    #[test]
+    fn a_stop_before_enter_is_safe_to_send_again() {
+        let not_typed = stopped_while_typing("a", false);
+        assert!(matches!(&not_typed, SendError::NotTyped(e) if e.contains("a was stopped")));
+        let unconfirmed = stopped_while_typing("a", true);
+        assert!(matches!(&unconfirmed, SendError::Unconfirmed(e) if e.contains("check the chat")));
     }
 
     #[test]
