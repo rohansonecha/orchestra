@@ -1389,7 +1389,9 @@ fn paste_text(target: &str, text: &str) -> Typed {
 /// gets all of it typed. Codex gets all of it as one paste: Codex 0.180.0
 /// draws its box before it is ready and until then loses every typed `?`, for
 /// 0.3 s or, when its background server has to start, over 2 s. It also
-/// ignores the Enter after a long typed line.
+/// ignores the Enter after a long typed line. The space at its end closes the
+/// list of suggestions that a last word such as `$x` or `@file` opens: that
+/// list would take the Enter. Codex removes the space.
 fn pieces(backend: Backend, message: &Message) -> Vec<(String, bool)> {
     match backend {
         Backend::Claude => message
@@ -1404,7 +1406,7 @@ fn pieces(backend: Backend, message: &Message) -> Vec<(String, bool)> {
             })
             .collect(),
         Backend::Pi => vec![(message.plain(), false)],
-        Backend::Codex => vec![(message.plain(), true)],
+        Backend::Codex => vec![(format!("{} ", message.plain()), true)],
     }
 }
 
@@ -3031,7 +3033,10 @@ mod tests {
     fn codex_gets_everything_as_one_paste() {
         let message = Message::from_parts([("why? ".into(), false), ("a\nb?".into(), true)]);
         let whole = "why? a\nb?".to_string();
-        assert_eq!(pieces(Backend::Codex, &message), [(whole.clone(), true)]);
+        assert_eq!(
+            pieces(Backend::Codex, &message),
+            [("why? a\nb? ".to_string(), true)]
+        );
         assert_eq!(pieces(Backend::Pi, &message), [(whole, false)]);
         assert_eq!(
             pieces(Backend::Claude, &message),

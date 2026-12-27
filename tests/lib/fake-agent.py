@@ -13,7 +13,9 @@ While $HOME/fake-late exists it draws nothing and reads nothing.
 
 Codex asks for bracketed pastes. For 2.5 s after it first drew its box it drops
 every `?` that is typed and not pasted, as the real one does until its
-background server runs.
+background server runs. When the last word is like `$x`, its list of suggestions
+takes the Enter and the text stays in the box; a space after the word closes the
+list. Codex removes the whitespace around the text it enters.
 """
 
 import codecs
@@ -122,6 +124,10 @@ def main():
                 continue
             if not text:
                 continue
+            if agent == "codex":
+                if re.search(r"\$[a-z]+$", re.split(r"\s", text)[-1]):
+                    continue
+                text = text.strip()
             with open(f"{HOME}/fake-entered", "a") as f:
                 f.write(text + "\n")
             path = transcript(agent, args)
