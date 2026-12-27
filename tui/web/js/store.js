@@ -102,11 +102,12 @@ export const isDone = (state, task) => { const p = phaseOf(state, task.phase); r
 
 /** What waits for Rohan, one entry per task or chat, as the server decides it
  *  (src/web/state.rs): {id, title, why, kind: "approve"|"answer"|"stuck", push,
- *  tag, task, chat, href}. `push`: it notifies, under the name `tag`. */
+ *  tag, behind, task, chat, href}. `push`: it notifies, under the name `tag`.
+ *  `behind`: the tags of what comes up once this is answered. */
 export function needsRohan(state) {
-  return ((state && state.needs) || []).map(({ id, title, why, kind, push, tag, task_id: taskId, chat_id: chatId }) => {
+  return ((state && state.needs) || []).map(({ id, title, why, kind, push, tag, behind = [], task_id: taskId, chat_id: chatId }) => {
     const task = taskById(state, taskId);
-    return { id, title, why, kind, push, tag, task, chat: chatById(state, chatId),
+    return { id, title, why, kind, push, tag, behind, task, chat: chatById(state, chatId),
       href: chatId ? `#/chat/${chatId}` : task ? `#/board/${encodeURIComponent(task.project)}` : '#/needs' };
   });
 }

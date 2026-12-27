@@ -112,14 +112,14 @@ async function openPending() {
  *  app's icon. */
 async function tidy() {
   if (!store.get().state) return;
-  const waiting = () => needsRohan(store.get().state).filter(n => n.push).map(n => n.tag);
+  const waiting = () => needsRohan(store.get().state).filter(n => n.push);
   try {
     const open = waiting();
     if (navigator.setAppBadge) await (open.length ? navigator.setAppBadge(open.length) : navigator.clearAppBadge());
   } catch (e) { /* an iPhone counts only with the permission */ }
   try {
     const shown = await (await register()).getNotifications();
-    const open = waiting(); // now: the calls above can take seconds
+    const open = waiting().flatMap(n => [n.tag, ...n.behind]); // now: the calls above can take seconds
     for (const n of shown) {
       if (n.tag.startsWith('need-') && !(n.tag === 'need-group' ? open.length : open.includes(n.tag))) n.close();
     }

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use super::{actions, auth, pane, Resp};
@@ -125,6 +125,14 @@ pub struct Need {
     /// It ends by itself soon: a prompt with a countdown.
     #[serde(skip)]
     pub urgent: bool,
+    /// What else its orchestrator waits with, that notifies as well: it comes
+    /// up when this is answered. The page gets the tags.
+    #[serde(serialize_with = "tags")]
+    pub behind: Vec<Need>,
+}
+
+fn tags<S: Serializer>(needs: &[Need], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(needs.iter().map(|n| &n.tag))
 }
 
 /// What `Facts` finds out about a need; `Facts::needs` adds whose it is.
@@ -165,7 +173,16 @@ impl Why {
             key: self.key,
             short: self.short,
             urgent: self.urgent,
+            behind: Vec::new(),
         }
+    }
+
+    /// The need of `all`, the one that is shown first.
+    fn first(all: Vec<Why>, id: &str, title: &str, task_id: Option<&str>) -> Option<Need> {
+        let mut needs = all.into_iter().map(|w| w.need(id, title.into(), task_id));
+        let mut shown = needs.next()?;
+        shown.behind = needs.filter(|n| n.push).collect();
+        Some(shown)
     }
 }
 
@@ -465,18 +482,25 @@ impl Facts {
             if members.is_empty() || self.is_hidden(t) {
                 continue;
             }
-            if let Some(why) = self.task_need(t, &members) {
-                out.push(why.need(&t.id, self.title(t, members[0]), Some(&t.id)));
-            }
+            let all = self.task_needs(t, &members);
+            out.extend(Why::first(
+                all,
+                &t.id,
+                &self.title(t, members[0]),
+                Some(&t.id),
+            ));
         }
         for s in &self.sessions {
             let task = self.board.members.get(&s.id).map(|m| &m.task_id);
             if task.is_some_and(|t| self.board.tasks.contains_key(t)) {
                 continue;
             }
-            if let Some(why) = self.chat_need(s) {
-                out.push(why.need(&s.id, s.display_title(), None));
-            }
+            out.extend(Why::first(
+                self.chat_needs(s),
+                &s.id,
+                &s.display_title(),
+                None,
+            ));
         }
         out
     }
@@ -488,25 +512,36 @@ impl Facts {
         phases.all().iter().any(|p| p.key == column && p.hidden)
     }
 
-    /// The first of what waits for Rohan in a task; `members` as `members`
+    /// What waits for Rohan in a task, the first first; `members` as `members`
     /// gives them.
-    fn task_need(&self, t: &TaskRecord, members: &[&Member]) -> Option<Why> {
+    fn task_needs(&self, t: &TaskRecord, members: &[&Member]) -> Vec<Why> {
         let first = members[0];
         let chat = &first.session_id;
+        let orchestrates = first.role == Role::Orchestrator;
         let doc = self.doc_need(t, chat);
+        let (doc, quiet_doc) = if doc.as_ref().is_some_and(|d| d.push) {
+            (doc, None)
+        } else {
+            (None, doc)
+        };
         // A prompt first: it keeps the orchestrator from acting on an answer
         // about the document. A document that does not notify hides nothing
         // that does.
-        let orchestrates = first.role == Role::Orchestrator;
-        let prompt = || self.prompt_need(chat).filter(|_| orchestrates);
-        let ask = || self.ask_need(chat).filter(|_| orchestrates);
-        let pushes = doc.as_ref().is_some_and(|d| d.push);
-        if let Some(why) = prompt()
-            .or_else(|| if pushes { None } else { ask() })
-            .or(doc)
-        {
-            return Some(why);
+        let all = [
+            self.prompt_need(chat).filter(|_| orchestrates),
+            doc,
+            self.ask_need(chat).filter(|_| orchestrates),
+            quiet_doc,
+        ];
+        let all: Vec<Why> = all.into_iter().flatten().collect();
+        if all.is_empty() {
+            return self.quiet_need(t, members).into_iter().collect();
         }
+        all
+    }
+
+    /// What a task waits with that never notifies: its workers, what fails.
+    fn quiet_need(&self, t: &TaskRecord, members: &[&Member]) -> Option<Why> {
         let quiet = |why, kind, m: &Member| Some(Why::quiet(&t.id, why, kind, &m.session_id));
         for m in members {
             if self.seen[&m.session_id].status == "waiting" {
@@ -519,7 +554,7 @@ impl Facts {
             }
         }
         let stuck = crate::docwatch::stuck_text(self.stuck.get(&t.id)?)?;
-        quiet(format!("Stuck: {stuck}"), "stuck", first)
+        quiet(format!("Stuck: {stuck}"), "stuck", members[0])
     }
 
     /// The task's document that waits for Rohan.
@@ -578,19 +613,23 @@ impl Facts {
     }
 
     /// What a chat in no task waits for Rohan with.
-    fn chat_need(&self, s: &Session) -> Option<Why> {
+    fn chat_needs(&self, s: &Session) -> Vec<Why> {
         if self.board.leads.iter().any(|l| l.session_id == s.id) {
-            if let Some(why) = self.prompt_need(&s.id).or_else(|| self.ask_need(&s.id)) {
-                return Some(why);
+            let all = [self.prompt_need(&s.id), self.ask_need(&s.id)];
+            let all: Vec<Why> = all.into_iter().flatten().collect();
+            if !all.is_empty() {
+                return all;
             }
         }
-        let seen = self.seen.get(&s.id)?;
+        let Some(seen) = self.seen.get(&s.id) else {
+            return Vec::new();
+        };
         let (why, kind) = match (seen.status, &seen.error) {
             ("waiting", _) => (ASKS.into(), "answer"),
             (_, Some(e)) => (format!("Failing: {e}"), "stuck"),
-            _ => return None,
+            _ => return Vec::new(),
         };
-        Some(Why::quiet(&s.id, why, kind, &s.id))
+        vec![Why::quiet(&s.id, why, kind, &s.id)]
     }
 
     /// Newest first, always in the same order.
@@ -945,7 +984,17 @@ mod tests {
         let n = b.need(&[(&b.orch, waiting("Run it?"))]);
         assert!(n.key.starts_with("prompt:") && n.push, "{}", n.key);
         b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let behind = |n: &Need| n.behind.iter().map(|b| b.key.clone()).collect::<Vec<_>>();
+        let (plan, ask) = (
+            format!("doc:{}:plan:plan:1", b.task),
+            format!("ask:{}:5", b.orch),
+        );
+        let n = b.need(&[(&b.orch, waiting("Run it?"))]);
+        assert_eq!(behind(&n), [plan, ask.clone()]);
+        let json = serde_json::to_value(&n).unwrap();
+        assert_eq!(json["behind"], json!([n.behind[0].tag, n.behind[1].tag]));
         let n = b.need(&[]);
+        assert_eq!(behind(&n), [ask]);
         assert_eq!((n.why.as_str(), n.kind), ("Approve the plan", "approve"));
         assert_eq!((n.short, n.push), ("Approve the plan", true));
         assert_eq!(n.title, b.sessions[0].display_title());
@@ -988,6 +1037,7 @@ mod tests {
         b.db.set_ask(&b.orch, "Red?", 5).unwrap();
         let n = b.need(&[]);
         assert_eq!((n.why.as_str(), n.push), ("Red?", true));
+        assert!(n.behind.is_empty(), "the document does not notify");
     }
 
     #[test]
@@ -1093,7 +1143,8 @@ mod tests {
         let n = b.need(&[]);
         assert_eq!((n.why.as_str(), n.push), ("Red?", true));
         assert_eq!((&n.id, &n.task_id), (&lead, &None));
-        assert_eq!(b.need(&[(&lead, waiting("Run it?"))]).why, ASKS);
+        let prompt = b.need(&[(&lead, waiting("Run it?"))]);
+        assert_eq!((prompt.why.as_str(), &prompt.behind[0].key), (ASKS, &n.key));
         b.db.remove_ask(&lead).unwrap();
         let n = b.need(&[(&lead, failing("529"))]);
         assert_eq!(

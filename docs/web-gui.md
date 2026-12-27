@@ -80,7 +80,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "kind": "approve|answer|stuck",
     "task_id": null, "chat_id": null,     // the chat to answer in
     "push": true,                         // it notifies
-    "tag": "need-…"                       // the name of its notification
+    "tag": "need-…",                      // the name of its notification
+    "behind": ["need-…"]                  // the same of what its orchestrator waits with after this
   }],
   "artifacts": [Artifact],
   "spaces": [{"id": "finance", "name": "Finance", "icon": "💰",   // icon: may be ""

@@ -10,6 +10,7 @@ const FILES = ['offline.html', 'js/offline.js'];
  *  only start the app, without the address. */
 const OPEN = 'orchestra-open';
 const LIMIT_MS = 8000;
+const MAX_OPEN = 50; // as in src/push/mod.rs
 
 const url = path => new URL(path, self.registration.scope).href;
 
@@ -72,7 +73,7 @@ async function show({ title, body, tag, href, open, count }) {
 
 /** Take away the notifications of what needs nobody any more. */
 async function closeAnswered(own, open, count) {
-  if (count > open.length) return; // `open` is not all
+  if (count > open.length || open.length >= MAX_OPEN) return; // `open` may not be all
   for (const n of await self.registration.getNotifications()) {
     if (!n.tag.startsWith('need-') || n.tag === own || open.includes(n.tag)) continue;
     if (n.tag !== 'need-group' || !open.length) n.close();

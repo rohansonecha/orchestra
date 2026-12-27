@@ -100,13 +100,27 @@ fn decide(
     now: u64,
 ) -> Decision {
     let mut d = Decision::default();
-    let here: HashSet<&str> = needs.iter().map(|n| n.key.as_str()).collect();
+    let behind = || needs.iter().flat_map(|n| &n.behind);
+    let here = needs.iter().chain(behind());
+    let here: HashSet<&str> = here.map(|n| n.key.as_str()).collect();
     for (key, item) in items.iter().filter(|(k, _)| !here.contains(k.as_str())) {
         if item.sent_at == 0 || (item.gone_at > 0 && now.saturating_sub(item.gone_at) >= GONE) {
             d.remove.push(key.clone());
         } else if item.gone_at == 0 {
             let gone_at = now;
             d.put.push((key.clone(), Item { gone_at, ..*item }));
+        }
+    }
+    // Not sent now, and not over either: it waits behind another one.
+    for key in behind().map(|n| &n.key) {
+        if let Some(item) = items.get(key).filter(|i| i.gone_at > 0) {
+            d.put.push((
+                key.clone(),
+                Item {
+                    gone_at: 0,
+                    ..*item
+                },
+            ));
         }
     }
     let quiet = now.saturating_sub(last_sent) < or_test(BURST);
@@ -164,7 +178,8 @@ fn payload(send: &[Need], needs: &[Need]) -> Value {
             )
         }
     };
-    let open: Vec<&str> = needs.iter().take(MAX_OPEN).map(|n| &*n.tag).collect();
+    let open = needs.iter().chain(needs.iter().flat_map(|n| &n.behind));
+    let open: Vec<&str> = open.take(MAX_OPEN).map(|n| &*n.tag).collect();
     json!({
         "title": title,
         "body": body,
@@ -343,6 +358,7 @@ fn still(db: &Db, device: &Device, keys: &[String]) -> Result<Option<send::Messa
 fn left(keys: &[String], needs: &[Need]) -> Option<send::Message> {
     let send: Vec<Need> = needs
         .iter()
+        .chain(needs.iter().flat_map(|n| &n.behind))
         .filter(|n| keys.contains(&n.key))
         .cloned()
         .collect();
@@ -366,7 +382,15 @@ mod tests {
             key: name.into(),
             short: "Has a question for you",
             urgent: name.starts_with("urgent"),
+            behind: Vec::new(),
         }
+    }
+
+    fn stacked(names: &str) -> Need {
+        let mut all = names.split('>').map(need);
+        let mut shown = all.next().unwrap();
+        shown.behind = all.collect();
+        shown
     }
 
     /// Passes one after another, with what the database keeps between them.
@@ -384,9 +408,10 @@ mod tests {
             }
         }
 
-        /// The names that a pass at `now` sends when `names` wait.
+        /// The names that a pass at `now` sends when `names` wait. "a>b": `b`
+        /// waits behind `a`.
         fn pass(&mut self, now: u64, names: &[&str]) -> Vec<String> {
-            let needs: Vec<Need> = names.iter().map(|n| need(n)).collect();
+            let needs: Vec<Need> = names.iter().map(|n| stacked(n)).collect();
             let last = self.items.values().map(|i| i.sent_at).max().unwrap_or(0);
             let shown = |chat: &str| self.shown.iter().any(|s| s == chat);
             let d = decide(&self.items, &needs, &shown, last, now);
@@ -456,6 +481,34 @@ mod tests {
     }
 
     #[test]
+    fn what_waits_behind_another_is_not_over() {
+        let mut w = World::default();
+        w.pass(1000, &["plan"]);
+        assert_eq!(w.pass(1030, &["plan"]), ["plan"]);
+        // The orchestrator stops at a prompt for a minute.
+        for now in (1100..=1120).step_by(10) {
+            assert_eq!(w.pass(now, &["prompt>plan"]), NONE);
+        }
+        assert_eq!(w.pass(1130, &["prompt>plan"]), ["prompt"]);
+        w.pass(1160, &["prompt>plan"]);
+        for now in (1170..1400).step_by(10) {
+            assert_eq!(w.pass(now, &["plan"]), NONE, "at {now}");
+        }
+        // One misread screen in between.
+        w.pass(1400, &[]);
+        w.pass(1410, &["prompt>plan"]);
+        assert_eq!(w.items["plan"].gone_at, 0);
+
+        // Never sent, because the prompt came first.
+        let mut w = World::default();
+        w.pass(1000, &["prompt>plan"]);
+        assert_eq!(w.pass(1030, &["prompt>plan"]), ["prompt"]);
+        w.pass(1100, &["prompt>plan"]);
+        w.pass(1110, &["plan"]);
+        assert_eq!(w.pass(1140, &["plan"]), ["plan"]);
+    }
+
+    #[test]
     fn a_burst_comes_together() {
         let mut w = World::default();
         w.pass(1000, &["a", "b"]);
@@ -522,6 +575,7 @@ mod tests {
         // Else sw.js would take the notification of `c` away.
         assert!(String::from_utf8(m.payload).unwrap().contains("need-c"));
         assert!(topic(&[need("c")]).is_none());
+        assert_eq!(topic(&[stacked("c>b")]).unwrap(), "need-b");
     }
 
     #[test]
@@ -536,6 +590,11 @@ mod tests {
                 "href": "#/chat/chat-a", "open": ["need-a", "need-b"], "count": 2,
             })
         );
+        // `b` waits behind `a`: its notification stays, and one thing counts.
+        let front = [stacked("a>b")];
+        let one = payload(&front, &front);
+        assert_eq!(one["open"], json!(["need-a", "need-b"]));
+        assert_eq!(one["count"], 1);
         let group = payload(&all, &all);
         assert_eq!(group["title"], "2 things need you");
         assert_eq!(group["body"], "Task a · Task b");
