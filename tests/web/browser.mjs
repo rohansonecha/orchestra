@@ -24,11 +24,15 @@ const started = Date.now();
 // All of Chromium, not its headless shell: that has no notifications.
 const browser = await playwright[engine].launch(engine === 'chromium' ? { channel: 'chromium' } : {});
 const { defaultBrowserType, ...iphone } = playwright.devices['iPhone 14'];
-const context = await browser.newContext(phone ? iphone : { viewport: { width: 1280, height: 800 } });
+const options = phone ? iphone : { viewport: { width: 1280, height: 800 } };
+const context = await browser.newContext(options);
+// In WebKit, page.route sees nothing of a page that has a service worker: this
+// one gets a stand-in, and the step that needs the real one its own window.
+const noWorker = engine === 'webkit';
 // No browser here has a push service: the page gets the subscription of one in
 // this process. As in the iPhone's Safari until `home` is set.
 const push = await startPush({ port: Number(process.env.PUSH_PORT) });
-await context.addInitScript(([subscription, ios]) => {
+await context.addInitScript(([subscription, ios, noWorker]) => {
   const flag = name => localStorage.getItem(`test.${name}`);
   const set = (name, v) => { if (v) localStorage.setItem(`test.${name}`, v); else localStorage.removeItem(`test.${name}`); };
   const define = (on, name, get) => Object.defineProperty(on, name, { configurable: true, get });
@@ -47,7 +51,11 @@ await context.addInitScript(([subscription, ios]) => {
     getSubscription: async () => current(),
     subscribe: async o => { set('key', String([...new Uint8Array(o.applicationServerKey)])); return current(); },
   }));
-}, [push.subscription, phone]);
+  if (!noWorker) return;
+  const registration = Object.create(ServiceWorkerRegistration.prototype, { getNotifications: { value: async () => [] } });
+  ServiceWorkerContainer.prototype.register = async () => registration;
+  define(ServiceWorkerContainer.prototype, 'ready', async () => registration);
+}, [push.subscription, phone, noWorker]);
 if (engine === 'chromium') await context.grantPermissions(['notifications']);
 const page = await context.newPage();
 page.setDefaultTimeout(15000);
@@ -906,20 +914,29 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
   });
 
   await step('orchestra cannot be reached', async () => {
-    const chat = await page.evaluate(() => location.hash);
+    const hash = await page.evaluate(() => location.hash);
+    const other = noWorker && await browser.newContext({ ...options, storageState: await context.storageState() });
+    const p = other ? await other.newPage() : page;
+    p.setDefaultTimeout(15000);
+    const chat = p.locator('.chat-head h1', { hasText: 'Beta task' });
+    if (other) await p.goto(`${BASE}/${hash}`);
+    await show(chat);
+    await p.waitForFunction(() => navigator.serviceWorker.controller);
     again.kill();
-    await show(page.locator('.no-net', { hasText: 'No connection to orchestra.' }));
+    await show(p.locator('.no-net', { hasText: 'No connection to orchestra.' }));
     await shot('no connection');
-    await page.reload();
-    await show(page.getByRole('heading', { name: "Orchestra can't be reached" }));
+    await p.reload();
+    await show(p.getByRole('heading', { name: "Orchestra can't be reached" }));
     await shot('the page without orchestra');
     again = spawn(BIN, ['serve', new URL(BASE).host], { stdio: 'ignore' });
     await until('it runs', () => fetch(`${BASE}/manifest.json`).then(r => r.ok, () => false));
     // It may come back by itself first.
-    await button('Try again').click({ timeout: 3000 }).catch(() => {});
-    await show(page.locator('.chat-head h1', { hasText: 'Beta task' }));
-    assert.equal(await page.evaluate(() => location.hash), chat);
-    assert.equal(await page.locator('.no-net.on').count(), 0);
+    await button('Try again', p).click({ timeout: 3000 }).catch(() => {});
+    await show(chat);
+    assert.equal(await p.evaluate(() => location.hash), hash);
+    assert.equal(await p.locator('.no-net.on').count(), 0);
+    if (other) await other.close();
+    await page.locator('.link-state:not(.off)').waitFor({ state: 'attached' });
   });
 
   await step('another model', async () => {
