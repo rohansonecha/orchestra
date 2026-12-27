@@ -1031,12 +1031,22 @@ impl ClaudeQueue {
         let dequeued = std::mem::take(&mut self.dequeued);
         let got = squash(text);
         let typed = self.pending();
+        // Messages over 7 days old are not sent again, so it can hold only
+        // the last ones.
+        let resent = || {
+            got.starts_with(&squash(QUEUE_FILE))
+                || (0..typed.len()).any(|from| got == squash(&resend_text(&typed[from..])))
+        };
         if let Some(p) = self.open.iter().position(|q| squash(&q.text) == got) {
-            self.open.remove(p);
-        } else if !typed.is_empty()
-            && (got == squash(&resend_text(&typed)) || got.starts_with(&squash(QUEUE_FILE)))
-        {
+            let closed = self.open.remove(p);
+            if dequeued && is_typed(&closed.text) {
+                self.close_empty();
+            }
+        } else if !typed.is_empty() && resent() {
             self.open.retain(|q| !is_typed(&q.text));
+            if dequeued {
+                self.close_empty();
+            }
         } else if dequeued {
             // A slash command's row differs from what was typed.
             if !self.open.is_empty() {
@@ -1045,6 +1055,14 @@ impl ClaudeQueue {
         } else if !text.starts_with('<') {
             // Lost at an earlier restart: a live queue goes in first.
             self.open.retain(|q| q.at.as_str() >= at);
+        }
+    }
+
+    /// Close the entry of a prompt that was an argument: Claude Code logs its
+    /// `enqueue` without the text.
+    fn close_empty(&mut self) {
+        if let Some(p) = self.open.iter().position(|q| q.text.is_empty()) {
+            self.open.remove(p);
         }
     }
 
@@ -2652,6 +2670,33 @@ mod tests {
             queue_row("enqueue", Some("/compact"), 1),
             queue_row("dequeue", None, 2),
             user_row("<command-name>/compact</command-name>", 2),
+        ];
+        assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn a_command_after_a_resent_message_is_closed() {
+        let rows = [
+            queue_row("enqueue", Some("lost"), 1),
+            queue_row("enqueue", None, 2),
+            queue_row("dequeue", None, 2),
+            user_row("lost", 2),
+            queue_row("enqueue", Some("/compact"), 3),
+            queue_row("dequeue", None, 4),
+            user_row("<command-name>/compact</command-name>", 4),
+        ];
+        assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn a_resend_without_the_old_messages_closes_all() {
+        let rows = [
+            queue_row("enqueue", Some("old"), 1),
+            queue_row("enqueue", Some("b"), 2),
+            queue_row("enqueue", Some("c"), 3),
+            queue_row("enqueue", None, 4),
+            queue_row("dequeue", None, 4),
+            user_row(&resend_text(&["b".to_string(), "c".to_string()]), 4),
         ];
         assert!(pending_after(&rows).is_empty());
     }
