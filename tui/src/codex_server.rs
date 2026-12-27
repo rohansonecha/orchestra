@@ -1,6 +1,7 @@
 // codex_server.rs — Codex 0.180 runs its agent in a daemon that outlives the
-// pane. This asks it for a thread's running turn and interrupts it, through
-// `codex app-server proxy`: a WebSocket on the program's stdin and stdout.
+// pane. This asks it for a thread's running turn, and ends what it runs for a
+// session, through `codex app-server proxy`: a WebSocket on the program's stdin
+// and stdout.
 
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -19,6 +20,8 @@ use crate::watch;
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
 /// How long an interrupted turn may take to end.
 const END_WAIT: Duration = Duration::from_secs(3);
+/// How long ending everything of a session may take.
+const END_ALL_WAIT: Duration = Duration::from_secs(8);
 
 /// What the daemon does for a session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,16 +56,72 @@ impl Write for Pipe {
     }
 }
 
-/// Why `ask` has no reply.
+/// Why the daemon gave no reply.
 enum NoReply {
     /// The program did not get through to a daemon.
     Handshake,
     Failed,
 }
 
-/// The daemon's reply to `method`, an error reply included. As `Err` what it
-/// means for the turn: `Turn::None` without a daemon, else `Turn::Unknown`.
-fn ask(method: &'static str, params: Value) -> Result<Value, Turn> {
+/// A connection to the daemon.
+struct Server {
+    ws: WebSocket<Pipe>,
+    last_id: u64,
+}
+
+impl Server {
+    fn connect(pipe: Pipe) -> Result<Self, NoReply> {
+        let (ws, _) =
+            tungstenite::client("ws://localhost/", pipe).map_err(|_| NoReply::Handshake)?;
+        let mut server = Self { ws, last_id: 0 };
+        let hello = json!({
+            "clientInfo": {"name": "orchestra", "version": "0"},
+            // `thread/backgroundTerminals/clean` needs it.
+            "capabilities": {"experimentalApi": true, "requestAttestation": false},
+        });
+        server.call("initialize", hello)?;
+        server.send(json!({"method": "initialized"}))?;
+        Ok(server)
+    }
+
+    fn send(&mut self, message: Value) -> Result<(), NoReply> {
+        self.ws
+            .send(Message::Text(message.to_string()))
+            .map_err(|_| NoReply::Failed)
+    }
+
+    /// The reply to `method`, an error reply included; other messages are
+    /// skipped.
+    fn call(&mut self, method: &str, params: Value) -> Result<Value, NoReply> {
+        self.last_id += 1;
+        let id = self.last_id;
+        self.send(json!({"id": id, "method": method, "params": params}))?;
+        loop {
+            let message = self.ws.read().map_err(|_| NoReply::Failed)?;
+            let Message::Text(text) = message else {
+                continue;
+            };
+            let reply: Value = serde_json::from_str(&text).map_err(|_| NoReply::Failed)?;
+            // A request of the daemon has an id of its own, and a method.
+            if reply["id"] == json!(id) && reply.get("method").is_none() {
+                return Ok(reply);
+            }
+        }
+    }
+
+    fn turn(&mut self, thread: &str) -> Result<Turn, NoReply> {
+        let params = json!({"threadId": thread, "includeTurns": true});
+        Ok(running_turn(&self.call("thread/read", params)?))
+    }
+}
+
+/// What `work` returns with a connection to the daemon, within `limit`. As
+/// `Err` what a failure means for a turn: `Turn::None` without a daemon, else
+/// `Turn::Unknown`.
+fn with_server<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce(&mut Server) -> Result<T, NoReply> + Send + 'static,
+) -> Result<T, Turn> {
     let mut child = Command::new("codex")
         .args(["app-server", "proxy"])
         .stdin(Stdio::piped())
@@ -76,11 +135,12 @@ fn ask(method: &'static str, params: Value) -> Result<Value, Turn> {
     let (tx, rx) = mpsc::channel();
     if let Some((stdin, stdout)) = pipe {
         std::thread::spawn(move || {
-            let _ = tx.send(talk(Pipe { stdin, stdout }, method, params));
+            let done = Server::connect(Pipe { stdin, stdout }).and_then(|mut s| work(&mut s));
+            let _ = tx.send(done);
         });
     }
-    let reply = match rx.recv_timeout(ANSWER_WAIT) {
-        Ok(Ok(reply)) => Ok(reply),
+    let done = match rx.recv_timeout(limit) {
+        Ok(Ok(done)) => Ok(done),
         // Ended before the handshake: no daemon, or a Codex that has none.
         Ok(Err(NoReply::Handshake)) if ended(&mut child) => Err(Turn::None),
         _ => Err(Turn::Unknown),
@@ -89,7 +149,7 @@ fn ask(method: &'static str, params: Value) -> Result<Value, Turn> {
     // group.
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     let _ = child.wait();
-    reply
+    done
 }
 
 /// Whether `child`, which closed its output, ends by itself.
@@ -106,42 +166,6 @@ fn ended(child: &mut Child) -> bool {
     }
 }
 
-fn talk(pipe: Pipe, method: &str, params: Value) -> Result<Value, NoReply> {
-    let (mut ws, _) =
-        tungstenite::client("ws://localhost/", pipe).map_err(|_| NoReply::Handshake)?;
-    let send = |ws: &mut WebSocket<Pipe>, message: Value| {
-        ws.send(Message::Text(message.to_string()))
-            .map_err(|_| NoReply::Failed)
-    };
-    let hello = json!({"clientInfo": {"name": "orchestra", "version": "0"}});
-    send(
-        &mut ws,
-        json!({"id": 1, "method": "initialize", "params": hello}),
-    )?;
-    answer(&mut ws, 1)?;
-    send(&mut ws, json!({"method": "initialized"}))?;
-    send(
-        &mut ws,
-        json!({"id": 2, "method": method, "params": params}),
-    )?;
-    answer(&mut ws, 2)
-}
-
-/// The reply to request `id`; other messages are skipped.
-fn answer(ws: &mut WebSocket<Pipe>, id: u64) -> Result<Value, NoReply> {
-    loop {
-        let message = ws.read().map_err(|_| NoReply::Failed)?;
-        let Message::Text(text) = message else {
-            continue;
-        };
-        let reply: Value = serde_json::from_str(&text).map_err(|_| NoReply::Failed)?;
-        // A request of the daemon has an id of its own, and a method.
-        if reply["id"] == json!(id) && reply.get("method").is_none() {
-            return Ok(reply);
-        }
-    }
-}
-
 /// The thread of a local Codex session.
 fn thread_id(sess: &Session) -> Option<String> {
     if sess.remote || sess.backend != Backend::Codex {
@@ -153,17 +177,10 @@ fn thread_id(sess: &Session) -> Option<String> {
 
 /// The turn that the daemon runs for `sess`.
 pub fn turn(sess: &Session) -> Turn {
-    match thread_id(sess) {
-        Some(id) => turn_of_thread(&id),
-        None => Turn::None,
-    }
-}
-
-fn turn_of_thread(id: &str) -> Turn {
-    match ask("thread/read", json!({"threadId": id, "includeTurns": true})) {
-        Ok(reply) => running_turn(&reply),
-        Err(turn) => turn,
-    }
+    let Some(id) = thread_id(sess) else {
+        return Turn::None;
+    };
+    with_server(ANSWER_WAIT, move |s| s.turn(&id)).unwrap_or_else(|turn| turn)
 }
 
 /// The pure part: the turn in the reply to `thread/read`.
@@ -184,33 +201,70 @@ fn running_turn(reply: &Value) -> Turn {
     }
 }
 
-/// End the turn that the daemon runs for `sess`, and with it the queue of that
-/// turn.
-pub fn end_turn(sess: &Session) {
-    let Some(thread) = thread_id(sess) else {
+/// End what the daemon runs for `sess`: its turn with the queue, its commands,
+/// and the same for its subagents.
+pub fn end_session(sess: &Session) {
+    let Some(id) = thread_id(sess) else {
         return;
     };
-    let failed = |why: &str| {
-        watch::log(&format!("{}: Codex's turn not ended: {why}", sess.name));
-    };
-    let running = match turn_of_thread(&thread) {
-        Turn::None => return,
-        Turn::Running(id) => id,
-        Turn::Unknown => return failed("Codex did not say whether one runs"),
-    };
-    let params = json!({"threadId": thread, "turnId": running});
-    match ask("turn/interrupt", params) {
-        Ok(reply) if reply.get("error").is_none() => {}
-        Ok(reply) => failed(&reply["error"].to_string()),
-        Err(_) => failed("no answer to the interrupt"),
-    }
-    let deadline = Instant::now() + END_WAIT;
-    while matches!(turn_of_thread(&thread), Turn::Running(_)) {
-        if Instant::now() >= deadline {
-            return failed("it still runs");
+    let ended = with_server(END_ALL_WAIT, move |server| {
+        end_thread(server, &id)?;
+        let of_it = json!({
+            "ancestorThreadId": id,
+            "sourceKinds": ["subAgent", "subAgentThreadSpawn", "subAgentOther"],
+        });
+        let list = server.call("thread/list", of_it)?;
+        log_error(&id, "its subagents are not known", &list);
+        for sub in active_threads(&list) {
+            end_thread(server, &sub)?;
         }
-        std::thread::sleep(Duration::from_millis(250));
+        Ok(())
+    });
+    if ended == Err(Turn::Unknown) {
+        watch::log(&format!(
+            "{}: Codex's daemon did not say that everything of it ended",
+            sess.name
+        ));
     }
+}
+
+/// End the turn of thread `id`, and the commands it left running: also without
+/// a turn, as they end with the pane when there is no daemon.
+fn end_thread(server: &mut Server, id: &str) -> Result<(), NoReply> {
+    if let Turn::Running(turn) = server.turn(id)? {
+        let params = json!({"threadId": id, "turnId": turn});
+        let reply = server.call("turn/interrupt", params)?;
+        log_error(id, "its turn is not interrupted", &reply);
+        let deadline = Instant::now() + END_WAIT;
+        while matches!(server.turn(id)?, Turn::Running(_)) {
+            if Instant::now() >= deadline {
+                watch::log(&format!("Codex thread {id}: its turn still runs"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    let reply = server.call("thread/backgroundTerminals/clean", json!({"threadId": id}))?;
+    // An older daemon may not know it.
+    log_error(id, "its commands are not ended", &reply);
+    Ok(())
+}
+
+fn log_error(id: &str, what: &str, reply: &Value) {
+    if let Some(error) = reply.get("error") {
+        watch::log(&format!("Codex thread {id}: {what}: {error}"));
+    }
+}
+
+/// The pure part: the threads that work in the reply to `thread/list`.
+fn active_threads(reply: &Value) -> Vec<String> {
+    let threads = reply.pointer("/result/data").and_then(Value::as_array);
+    threads
+        .into_iter()
+        .flatten()
+        .filter(|t| t.pointer("/status/type").and_then(Value::as_str) == Some("active"))
+        .filter_map(|t| t["id"].as_str().map(str::to_string))
+        .collect()
 }
 
 #[cfg(test)]
@@ -233,5 +287,16 @@ mod tests {
         assert_eq!(thread("notLoaded", turns), Turn::None);
         let error = json!({"id": 2, "error": {"code": -32600, "message": "no such thread"}});
         assert_eq!(running_turn(&error), Turn::Unknown);
+    }
+
+    #[test]
+    fn only_subagents_that_work_are_ended() {
+        let list = json!({"id": 3, "result": {"data": [
+            {"id": "a", "status": {"type": "active", "activeFlags": []}},
+            {"id": "b", "status": {"type": "idle"}},
+            {"id": "c", "status": {"type": "notLoaded"}},
+        ]}});
+        assert_eq!(active_threads(&list), ["a"]);
+        assert!(active_threads(&json!({"id": 3, "error": {}})).is_empty());
     }
 }

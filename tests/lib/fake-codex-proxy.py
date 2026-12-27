@@ -1,7 +1,8 @@
 """Stands in for `codex app-server proxy`, for tests/delivery.sh: a WebSocket on
-stdin and stdout to a daemon with one thread.
+stdin and stdout to a daemon with the thread that is asked for and a subagent of
+it.
 
-Its turn runs until `turn/interrupt`. Each call goes to $HOME/fake-proxy-calls,
+The turn of each runs until its `turn/interrupt`. Each call goes to $HOME/fake-proxy-calls,
 its method and its parameters as JSON.
 """
 
@@ -13,6 +14,7 @@ import struct
 import sys
 
 LOG = os.path.expanduser("~/fake-proxy-calls")
+SUBAGENT = "0197bbbb-1111-7222-8333-444444444444"
 read, out = sys.stdin.buffer.read, sys.stdout.buffer
 
 
@@ -63,15 +65,18 @@ while True:
         continue
     result = {}
     if call["method"] == "thread/read":
+        thread = call["params"]["threadId"]
         with open(LOG) as f:
-            ended = "turn/interrupt" in f.read()
+            ended = any(l.startswith("turn/interrupt ") and thread in l for l in f)
         # The daemon's own messages come in between.
         send({"method": "thread/status/changed", "params": {}})
         result = {
             "thread": {
-                "id": call["params"]["threadId"],
+                "id": thread,
                 "status": {"type": "idle" if ended else "active"},
                 "turns": [{"id": "turn-1", "status": "interrupted" if ended else "inProgress"}],
             }
         }
+    elif call["method"] == "thread/list":
+        result = {"data": [{"id": SUBAGENT, "status": {"type": "active"}}]}
     send({"id": call["id"], "result": result})

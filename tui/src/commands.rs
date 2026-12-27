@@ -2105,11 +2105,11 @@ pub(crate) fn agent_process(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Stop the agent of `sess`: its tmux session, and the turn that Codex's own
-/// daemon would go on with. True when the tmux session was there.
+/// Stop the agent of `sess`: its tmux session, and what Codex's own daemon
+/// would go on with. True when the tmux session was there.
 pub fn end_agent(sess: &Session) -> bool {
     let killed = session::kill_tmux(&sess.name);
-    crate::codex_server::end_turn(sess);
+    crate::codex_server::end_session(sess);
     killed
 }
 

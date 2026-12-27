@@ -1274,7 +1274,13 @@ test_memory() {
     rm -f "$HOME/fake-proxy-calls"
     switched_to h pi backend pi
     once h pi "one h"
-    check "h: the daemon's turn is interrupted once" "$(count turn/interrupt "$HOME/fake-proxy-calls")" 1
+    local thread
+    # The session's own, and that of its subagent.
+    for thread in 0197aaaa 0197bbbb; do
+        check "h: $thread: one interrupt, then its commands" \
+            "$(grep -F "\"$thread-" "$HOME/fake-proxy-calls" | grep -o '^turn/interrupt\|^thread/backgroundTerminals/clean' | paste -sd' ')" \
+            "turn/interrupt thread/backgroundTerminals/clean"
+    done
     rm "$HOME/fake-daemon"
 
     busy_agent i pi; queue_up "one i"
