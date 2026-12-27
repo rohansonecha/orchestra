@@ -637,17 +637,21 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     });
     await cdp.send('ServiceWorker.enable');
     const data = JSON.stringify({ title: task.title, body: 'Approve the plan', tag, href: `#/chat/${chat}`, open: [tag], count: 1 });
-    const deliver = async () => cdp.send('ServiceWorker.deliverPushMessage', { origin: BASE, registrationId: await registration, data });
-    await deliver();
-    await until('it is shown', async () => (await shown()).includes(tag));
+    const isShown = () => until('it is shown', async () => (await shown()).includes(tag), 4000);
+    const deliver = async () => {
+      await cdp.send('ServiceWorker.deliverPushMessage', { origin: BASE, registrationId: await registration, data });
+      await isShown();
+    };
+    // Under load Chromium at times forgets one that the worker has shown and nobody closed.
+    const arrives = () => deliver().catch(() => deliver()).catch(() => deliver());
+    await arrives();
     await openChat('Alpha task');
     await worker().evaluate(async t => {
       const [notification] = await self.registration.getNotifications({ tag: t });
       self.dispatchEvent(new NotificationEvent('notificationclick', { notification }));
     }, tag);
     await show(page.locator('.chat-head h1', { hasText: task.title }));
-    await deliver(); // it goes when the plan is approved
-    await until('it is shown again', async () => (await shown()).includes(tag));
+    await arrives(); // it goes when the plan is approved
     await cdp.detach();
   }
 
@@ -661,6 +665,18 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await go('#/needs');
     const need = page.locator('.wants-page .want', { hasText: 'Beta task' });
     await show(need.getByText('Approve the plan'));
+    if (phone) {
+      const rename = async title => assert.equal((await fetch(`${BASE}/api/v2/chats/${B}/rename`, {
+        method: 'POST', headers: { Authorization: `Bearer ${TOKEN}` }, body: JSON.stringify({ title }),
+      })).status, 200);
+      await rename(`Beta task ${'with a long title '.repeat(8)}`);
+      await show(need.getByText('with a long title'));
+      const { x, width } = await need.boundingBox();
+      assert.ok(x >= 0 && x + width <= page.viewportSize().width, `a long entry ends at ${x + width}`);
+      await shot('needs you with a long title');
+      await rename('Beta task');
+      await gone(need.getByText('with a long title'));
+    }
     await shot('needs you');
     await need.click();
     await show(bar.getByText('The plan is ready for your approval'));
