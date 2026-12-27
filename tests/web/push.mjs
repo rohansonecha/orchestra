@@ -169,6 +169,10 @@ for (const [path, more] of [['classic'], ['a/x'], ['', { mode: 'cors' }], ['api/
   await settle();
   assert.ok(await fresh());
   assert.equal(reloads, 1);
+  const day = { href: '#/chat/x', at: Date.now() - 86400000 };
+  put(day);
+  await tick();
+  assert.deepEqual(await stored(), day, 'a tap that was given up stays old');
   put(old);
   page.visibilityState = 'hidden';
   answers = true;
@@ -221,6 +225,12 @@ for (const [path, more] of [['classic'], ['a/x'], ['', { mode: 'cors' }], ['api/
   closed = [];
   await back();
   assert.deepEqual([closed, badge], [['need-1'], 1], 'looked at again with the same state');
+  // The orchestrator is at a prompt; its approval, `need-1`, waits behind it.
+  server = state('need-2');
+  server.needs[0].behind = ['need-1'];
+  closed = [];
+  await back();
+  assert.deepEqual([closed, badge], [[], 1]);
 }
 
 console.log('push: ok');
