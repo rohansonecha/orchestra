@@ -292,8 +292,12 @@ try {
     await show(device.locator('.pn-bad'));
     push.status = () => 201;
     await shot('a device with an error');
+    const renewed = page.waitForResponse(r => r.request().method() === 'PUT' && r.url().includes('/push/devices/'));
     await page.reload();
+    assert.equal((await renewed).status(), 200);
     await isOn(true);
+    assert.match((await api('push')).devices[0].error, /answered 403/, 'the reason stays when the page starts');
+    await show(device.locator('.pn-bad'));
     await button(/^Remove /, device).click();
     await gone(device);
     await isOn(false);

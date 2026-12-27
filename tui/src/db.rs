@@ -1073,11 +1073,15 @@ impl Db {
         Ok(())
     }
 
-    /// The device `d.id` subscribed again. False when it was removed.
+    /// The device `d.id` subscribed again. False when it was removed. Its page
+    /// sends the subscription at every start: why the last notification failed
+    /// stays unless that is another one.
     pub fn renew_push_device(&self, d: &Device) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
             "UPDATE push_devices SET name = ?2, endpoint = ?3, p256dh = ?4, auth = ?5,
-                 error = '', expired_at = 0
+                 error = CASE WHEN endpoint = ?3 AND p256dh = ?4 AND auth = ?5
+                     THEN error ELSE '' END,
+                 expired_at = 0
              WHERE id = ?1",
             params![d.id, d.name, d.endpoint, d.p256dh, d.auth],
         )?;
@@ -3275,7 +3279,11 @@ mod tests {
         d.endpoint = "https://web.push.apple.com/b".into();
         assert!(db.renew_push_device(&d).unwrap());
         d.sent_at = 9;
-        assert_eq!(db.push_devices().unwrap(), [d]);
+        assert_eq!(db.push_devices().unwrap(), [d.clone()]);
+        // Its page starts: the same subscription again.
+        db.set_push_result("d1", None, "refused").unwrap();
+        db.renew_push_device(&d).unwrap();
+        assert_eq!(db.push_devices().unwrap()[0].error, "refused");
         db.remove_push_device("d1").unwrap();
         assert!(db.push_devices().unwrap().is_empty());
     }
