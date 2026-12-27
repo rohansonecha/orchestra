@@ -284,6 +284,8 @@ storage, databases, a service worker.
 Push: RFC 8291 and 8292). Each is sent once, after 30 s, or 5 minutes while its
 chat is on screen; what comes within 60 s of a notification waits, and then comes
 together. The tables `push_items` and `push_devices` keep that over restarts.
+A prompt with a countdown ("will automatically block this request in 0:59") is
+sent after 5 s and does not wait for others, so that there is time to answer it.
 What waits when the first device is added does not notify.
 
 - **Addresses:** a subscription's endpoint is an address the server sends to, so

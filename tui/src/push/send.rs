@@ -81,6 +81,12 @@ fn check(url: &str, test_mode: bool, test_origin: Option<&str>) -> Result<Origin
         Some(_) => return no("it has a port"),
         None => authority,
     };
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        return no("characters that do not belong in a host name");
+    }
     let known = HOSTS.contains(&host)
         || DOMAINS.iter().any(|d| host.ends_with(d))
         || (test_mode && host == TEST_HOST);
@@ -292,6 +298,8 @@ mod tests {
             ("https://10.0.0.1#.push.apple.com/", None),
             ("https://10.0.0.1\\.push.apple.com/", None),
             ("https://evilpush.apple.com/a", None),
+            ("https://127.0.0.1%20.push.apple.com/", None),
+            ("https://127.0.0.1%00.push.apple.com/", None),
             ("https://fcm.googleapis.com:8443/a", None),
             ("https://fcm.googleapis.com/a b", None),
             ("https://fcm.googleapis.com/a\nproto = \"=file\"", None),

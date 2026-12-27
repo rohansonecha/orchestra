@@ -42,7 +42,7 @@
 .pn-keys kbd { min-width: 24px; padding: 2px 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg); font: 12px/1.5 var(--font); text-align: center; color: var(--muted); }
 
 /* ---- needs you ---- */
-.wants-page { display: grid; gap: 8px; }
+.wants-page { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .wants-page .want { margin: 0; padding: 12px 16px 12px 20px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); font-size: 14.5px; }
 .wants-page .want::before { left: 9px; top: 13px; bottom: 13px; }
 .wants-page .want-why { font-size: 13px; }

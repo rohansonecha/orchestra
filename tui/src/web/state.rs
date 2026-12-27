@@ -122,6 +122,9 @@ pub struct Need {
     /// words of a prompt or a question.
     #[serde(skip)]
     pub short: &'static str,
+    /// It ends by itself soon: a prompt with a countdown.
+    #[serde(skip)]
+    pub urgent: bool,
 }
 
 /// What `Facts` finds out about a need; `Facts::needs` adds whose it is.
@@ -132,6 +135,7 @@ struct Why {
     push: bool,
     key: String,
     short: &'static str,
+    urgent: bool,
 }
 
 impl Why {
@@ -144,6 +148,7 @@ impl Why {
             push: false,
             key: format!("other:{id}"),
             short: "",
+            urgent: false,
         }
     }
 
@@ -159,6 +164,7 @@ impl Why {
             tag: format!("need-{}", hash(&self.key)),
             key: self.key,
             short: self.short,
+            urgent: self.urgent,
         }
     }
 }
@@ -272,6 +278,8 @@ struct Prompt {
     id: String,
     /// It is a question form, not a permission or another menu.
     form: bool,
+    /// The agent answers it itself when its countdown ends.
+    urgent: bool,
 }
 
 /// `look` at every session, by id; the panes in parallel.
@@ -337,9 +345,12 @@ fn pane_status(screen: &str) -> (&'static str, Option<Prompt>) {
         PaneState::Idle => ("ready", None),
         PaneState::Waiting => {
             let menu = app::extract_menu(screen).unwrap_or_default();
+            let all = app::menu_text(&menu);
             let prompt = Prompt {
                 text: prompt_text(&menu),
-                id: hash(&app::menu_text(&menu)),
+                // The same prompt while its time runs down.
+                id: hash(&pane::without_countdown(&all)),
+                urgent: pane::seconds_left(&all).is_some(),
                 form: plain(&menu).iter().any(|l| pane::is_tabs(l)),
             };
             ("waiting", Some(prompt))
@@ -522,6 +533,7 @@ impl Facts {
             push: gate.is_none() || !self.board.autopilot.contains(&t.id),
             key: format!("doc:{}:{doc}:{}:{round}", t.id, gate.unwrap_or("")),
             short,
+            urgent: false,
         })
     }
 
@@ -529,18 +541,19 @@ impl Facts {
     /// prompt on its screen, or a question it asked.
     fn orchestrator_need(&self, chat: &str) -> Option<Why> {
         let seen = self.seen.get(chat)?;
-        let (why, key, short) = if seen.status == "waiting" {
+        let (why, key, short, urgent) = if seen.status == "waiting" {
             let prompt = seen.prompt.clone().unwrap_or_default();
             let short = if prompt.form {
                 ASKS
             } else {
                 "Waits for your answer"
             };
-            (ASKS.into(), format!("prompt:{chat}:{}", prompt.id), short)
+            let key = format!("prompt:{chat}:{}", prompt.id);
+            (ASKS.into(), key, short, prompt.urgent)
         } else {
             let ask = self.asks.get(chat)?;
             let key = format!("ask:{chat}:{}", ask.at);
-            (ask.text.clone(), key, HAS_QUESTION)
+            (ask.text.clone(), key, HAS_QUESTION, false)
         };
         Some(Why {
             why,
@@ -549,6 +562,7 @@ impl Facts {
             push: true,
             key,
             short,
+            urgent,
         })
     }
 
@@ -844,6 +858,7 @@ mod tests {
                 text: text.into(),
                 id: hash(text),
                 form: false,
+                urgent: false,
             }),
             ..Default::default()
         }
@@ -1229,6 +1244,34 @@ mod tests {
         assert_eq!(prompt.text, "Bash command: rm -rf build");
         assert!(!prompt.form);
         assert_eq!(pane_status("$ \n"), ("ready", None));
+    }
+
+    #[test]
+    fn a_countdown_does_not_make_another_prompt() {
+        let screen = include_str!("fixtures/rm.screen.txt");
+        let ask = " Do you want to proceed?";
+        assert!(screen.contains(ask));
+        let at = |time: &str, command: &str| {
+            let line = format!(
+                " ⚠ Claude Code will automatically block this request in {time}, to avoid\n holding up an unattended session\n\n{ask}"
+            );
+            let screen = screen.replace(ask, &line).replace("probe", command);
+            let (status, prompt) = pane_status(&screen);
+            assert_eq!(status, "waiting");
+            prompt.unwrap()
+        };
+        let first = at("0:59", "probe");
+        assert!(first.urgent);
+        for time in ["1:00", "0:48", "9s"] {
+            assert_eq!(at(time, "probe"), first, "{time}");
+        }
+        assert_ne!(at("0:59", "other").id, first.id);
+        assert!(!pane_status(screen).1.unwrap().urgent);
+        let b = Board::new();
+        let mut seen = waiting("Run it?");
+        assert!(!b.need(&[(&b.orch, seen.clone())]).urgent);
+        seen.prompt = Some(first);
+        assert!(b.need(&[(&b.orch, seen)]).urgent);
     }
 
     #[test]

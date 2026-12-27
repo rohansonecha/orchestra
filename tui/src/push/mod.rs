@@ -20,6 +20,8 @@ const EVERY: u64 = 10;
 /// How long something waits before it notifies: what Rohan answers at once
 /// stays quiet.
 const GRACE: u64 = 30;
+/// The same for a prompt with a countdown: Claude Code's is 60 s.
+const URGENT: u64 = 5;
 /// The same while its chat is on screen.
 const ON_SCREEN: u64 = 300;
 /// What comes within this time after a notification waits, and then comes
@@ -115,9 +117,9 @@ fn decide(
         item.gone_at = 0;
         let waited = now.saturating_sub(item.seen_at);
         let shown = || need.chat_id.as_deref().is_some_and(on_screen);
-        let due =
-            item.sent_at == 0 && waited >= or_test(GRACE) && (waited >= ON_SCREEN || !shown());
-        if due && !quiet {
+        let grace = if need.urgent { URGENT } else { or_test(GRACE) };
+        let due = item.sent_at == 0 && waited >= grace && (waited >= ON_SCREEN || !shown());
+        if due && (!quiet || need.urgent) {
             item.sent_at = now;
             d.send.push(need.clone());
         }
@@ -282,6 +284,7 @@ mod tests {
             tag: format!("need-{name}"),
             key: name.into(),
             short: "Has a question for you",
+            urgent: name.starts_with("urgent"),
         }
     }
 
@@ -380,6 +383,21 @@ mod tests {
         w.pass(1050, &["a", "b", "c", "d"]);
         assert_eq!(w.pass(1080, &["a", "b", "c", "d"]), NONE);
         assert_eq!(w.pass(1090, &["a", "b", "c", "d"]), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_countdown_does_not_wait() {
+        let mut w = World::default();
+        w.pass(1000, &["a", "urgent"]);
+        assert_eq!(w.pass(1004, &["a", "urgent"]), NONE);
+        assert_eq!(w.pass(1005, &["a", "urgent"]), ["urgent"]);
+        // Also right after another notification.
+        w.pass(1010, &["a", "urgent-2"]);
+        assert_eq!(w.pass(1020, &["a", "urgent-2"]), ["urgent-2"]);
+        assert_eq!(w.pass(1030, &["a"]), NONE, "the others wait");
+        let mut w = World::showing("chat-urgent");
+        w.pass(1000, &["urgent"]);
+        assert_eq!(w.pass(1050, &["urgent"]), NONE, "he sees it");
     }
 
     #[test]
