@@ -42,6 +42,13 @@ fn accept(
             items.push(item);
         }
     }
+    let file = doc.file;
+    if let Some(i) = items.iter().find(|i| !i.is_named()) {
+        return Err(format!(
+            "{file} has {}; give it one, then ask Rohan",
+            i.name
+        ));
+    }
     let is_review = doc.key == "review";
     if let Some(i) = items.iter().find(|i| !is_review && i.detail.is_empty()) {
         return Err(format!(
@@ -49,7 +56,6 @@ fn accept(
             i.name
         ));
     }
-    let file = doc.file;
     let hint = if is_review {
         format!(
             "Now set the status of each to accepted in {file}, in the table and under its heading."
@@ -377,6 +383,39 @@ mod tests {
         // Nothing is recorded when one of the names is refused.
         let e = accept_in(&db, &task, &rohan, CASES, &["1", "no result"], None).unwrap_err();
         assert!(e.starts_with("\"no result\" has no Result;"), "{e}");
+        assert!(db.acceptances_for(&task.id).is_empty());
+    }
+
+    #[test]
+    fn an_item_without_a_name_cannot_be_accepted() {
+        let (mut db, task) = testing();
+        db.move_phase(&task.id, "testing", "review", None).unwrap();
+        sent(&db, &task, "accept it");
+        for (key, text, name) in [
+            (
+                "test-plan",
+                "## Cases\n\n| Case | Status | Result |\n|---|---|---|\n| | fail | 3 s |\n",
+                "a case without a name",
+            ),
+            (
+                "review",
+                "## Issues\n\n| Id | Severity | Status |\n|---|---|---|\n| | low | open |\n",
+                "an issue without an id",
+            ),
+            (
+                "review",
+                "## Issues\n\n**Status:** open\n",
+                "an issue without a heading",
+            ),
+        ] {
+            let doc = docs::spec(key).unwrap();
+            let said = Some("accept it");
+            let e = accept(&db, &task, &ORCH, doc, text, &[name.into()], said).unwrap_err();
+            assert_eq!(
+                e,
+                format!("{key}.md has {name}; give it one, then ask Rohan")
+            );
+        }
         assert!(db.acceptances_for(&task.id).is_empty());
     }
 

@@ -36,6 +36,11 @@ fn is_small_fix(dir: &Path, phases: &Phases, phase: &str) -> bool {
     phase == phases.first().key && !dir.join("plan.md").exists()
 }
 
+/// What `Unsettled::name` says for a case or issue without one.
+const NO_ID: &str = "an issue without an id";
+const NO_HEADING: &str = "an issue without a heading";
+const NO_NAME: &str = "a case without a name";
+
 /// A test case that did not pass, or a review issue that is not settled.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unsettled {
@@ -45,8 +50,27 @@ pub(crate) struct Unsettled {
     pub number: String,
     /// The case's Result; empty for an issue.
     pub detail: String,
-    /// Its status is exactly "accepted", in any case.
+    /// Its status is exactly "accepted", in any case. Always false without a
+    /// name: a record of one such item would cover every other.
     pub accepted: bool,
+}
+
+impl Unsettled {
+    fn new(name: String, number: String, detail: String, accepted: bool) -> Self {
+        let mut item = Self {
+            name,
+            number,
+            detail,
+            accepted,
+        };
+        item.accepted &= item.is_named();
+        item
+    }
+
+    /// Whether the document names it.
+    pub(crate) fn is_named(&self) -> bool {
+        ![NO_ID, NO_HEADING, NO_NAME].contains(&self.name.as_str())
+    }
 }
 
 /// What did not pass in the text of the document `doc`, a `DocSpec::key`.
@@ -292,12 +316,12 @@ fn open_issues(review: &str) -> Result<Vec<Unsettled>, String> {
     let mut open: Vec<Unsettled> = Vec::new();
     let mut add = |name: &str, accepted: bool| match open.iter_mut().find(|i| i.name == name) {
         Some(existing) => existing.accepted &= accepted,
-        None => open.push(Unsettled {
-            name: name.to_string(),
-            number: String::new(),
-            detail: String::new(),
+        None => open.push(Unsettled::new(
+            name.to_string(),
+            String::new(),
+            String::new(),
             accepted,
-        }),
+        )),
     };
     for table in tables(&lines) {
         let column = |name: &str| {
@@ -336,7 +360,7 @@ fn open_issues(review: &str) -> Result<Vec<Unsettled>, String> {
                 }
             };
             if is_blank(&id) {
-                id = "an issue without an id".to_string();
+                id = NO_ID.to_string();
             }
             if let Some(accepted) = accepted {
                 add(&id, accepted);
@@ -348,7 +372,7 @@ fn open_issues(review: &str) -> Result<Vec<Unsettled>, String> {
     }
     // The part above the first heading, then one part for each heading: its
     // name, the statuses given in it, and whether it gives a severity.
-    let mut parts = vec![("an issue without a heading".to_string(), Vec::new(), false)];
+    let mut parts = vec![(NO_HEADING.to_string(), Vec::new(), false)];
     for l in lines.iter().map(|l| l.trim()) {
         if let Some(title) = l.strip_prefix("### ") {
             // The id: "R1", or the two words "Issue 1".
@@ -422,14 +446,14 @@ fn cases_not_passed(test_plan: &str) -> Result<Vec<Unsettled>, String> {
             }
             let mut name = cell(Some(name));
             if name.is_empty() {
-                name = "a case without a name".to_string();
+                name = NO_NAME.to_string();
             }
-            not_passed.push(Unsettled {
+            not_passed.push(Unsettled::new(
                 name,
-                number: cell(number),
-                detail: cell(result),
-                accepted: is_accepted(&status),
-            });
+                cell(number),
+                cell(result),
+                is_accepted(&status),
+            ));
         }
     }
     Ok(not_passed)
@@ -992,6 +1016,27 @@ mod tests {
                 accepted: want,
             };
             assert_eq!(issues, [want], "{body}");
+        }
+        // Without a name, an item never counts as accepted.
+        for (items, name) in [
+            (
+                open_issues(&format!("## Issues\n\n{HEAD}| | high | accepted | y |\n")),
+                NO_ID,
+            ),
+            (
+                open_issues("## Issues\n\n**Status:** accepted\n"),
+                NO_HEADING,
+            ),
+            (
+                cases_not_passed(
+                    "## Cases\n\n| Case | Status | Result |\n|---|---|---|\n| | accepted | 3 s |\n",
+                ),
+                NO_NAME,
+            ),
+        ] {
+            let items = items.unwrap();
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert_eq!((items[0].name.as_str(), items[0].accepted), (name, false));
         }
     }
 
