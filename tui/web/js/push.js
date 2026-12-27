@@ -1,7 +1,7 @@
 // push.js — Notifications on this device: the browser's subscription, which
 // orchestra sends to (src/push/), and the page's side of sw.js.
 import { del, get, path, post, put } from './api.js';
-import { navigate, needsRohan, store } from './store.js';
+import { navigate, needsRohan, refresh, store } from './store.js';
 import { local } from './ui.js';
 
 const DEVICE = 'push'; // local: the id orchestra gave this device
@@ -132,7 +132,15 @@ export function startPush() {
   if (!isSecureContext || !('serviceWorker' in navigator)) return;
   register().catch(() => {});
   renew().catch(() => {}); // the next start tries again
-  const back = () => { if (document.visibilityState === 'visible') { openPending(); tidy(); } };
+  let asking = null;
+  const back = () => {
+    if (document.visibilityState !== 'visible') return;
+    openPending();
+    // The state from before the page was hidden does not have what came since.
+    asking = asking || refresh()
+      .then(() => (store.get().connected ? tidy() : null))
+      .finally(() => { asking = null; });
+  };
   openPending();
   navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'open') openPending(); });
   addEventListener('focus', back);

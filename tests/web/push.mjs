@@ -1,4 +1,5 @@
-// The service worker (tui/web/sw.js), with stand-ins for what a browser gives it.
+// The service worker (tui/web/sw.js), its page without orchestra (offline.js) and
+// the page's side (push.js), with stand-ins for what a browser gives them.
 //   node tests/web/push.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -136,6 +137,90 @@ assert.equal((await w.get('')).status, 503);
 // Everything else goes past the worker.
 for (const [path, more] of [['classic'], ['a/x'], ['', { mode: 'cors' }], ['api/v2/state', { mode: 'cors' }], ['js/main.js', { mode: 'no-cors' }], ['', { method: 'POST' }]]) {
   assert.equal(await w.get(path, more), null, path);
+}
+
+// ---- the page without orchestra ----
+
+{
+  const events = {}, entry = `${ROOT}orchestra-open`, kept = new Map();
+  let reloads = 0, tick, answers = false;
+  const listen = (name, f) => { events[name] = f; };
+  const old = { href: '#/chat/x', at: Date.now() - 600000 };
+  const stored = async () => { const r = kept.get(entry); return r && r.clone().json(); };
+  const fresh = async () => Date.now() - (await stored()).at < 5000;
+  const put = v => kept.set(entry, new Response(JSON.stringify(v)));
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  const page = { visibilityState: 'visible', baseURI: ROOT, addEventListener: listen, querySelector: () => ({ addEventListener: listen }) };
+  vm.runInNewContext(readFileSync(new URL('../../tui/web/js/offline.js', import.meta.url), 'utf8'), {
+    document: page, location: { reload: () => { reloads++; } }, addEventListener: listen, URL, Response, JSON, Date,
+    setInterval: f => { tick = f; }, fetch: async () => { if (!answers) throw new TypeError('no answer'); return new Response(''); },
+    caches: { open: async () => ({ match: async k => kept.get(k)?.clone(), put: async (k, v) => { kept.set(k, v); } }) },
+  });
+  await tick();
+  assert.equal(await stored(), undefined, 'nothing was tapped');
+  put(old);
+  await tick();
+  assert.ok(await fresh(), 'the tap still counts');
+  assert.equal((await stored()).href, '#/chat/x');
+  assert.equal(reloads, 0);
+  // Minutes in the Tailscale app: its timers stood still.
+  put(old);
+  events.visibilitychange();
+  await settle();
+  assert.ok(await fresh());
+  assert.equal(reloads, 1);
+  put(old);
+  page.visibilityState = 'hidden';
+  answers = true;
+  await tick();
+  assert.equal(reloads, 1, 'only while it is shown');
+  page.visibilityState = 'visible';
+  await tick();
+  await settle();
+  assert.equal(reloads, 2);
+}
+
+// ---- coming back to the page ----
+
+{
+  const events = {};
+  const listen = (name, f) => { (events[name] = events[name] || []).push(f); };
+  const define = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, value });
+  let closed = [], badge = null, server = null;
+  const note = tag => ({ tag, close: () => closed.push(tag) });
+  const registration = { getNotifications: async () => ['need-1', 'need-2'].map(note), pushManager: {} };
+  define('document', { visibilityState: 'visible', baseURI: ROOT, addEventListener: listen, querySelector: () => null });
+  define('window', globalThis);
+  define('addEventListener', listen);
+  define('isSecureContext', true);
+  define('matchMedia', () => ({ matches: false, addEventListener() {} }));
+  define('localStorage', { getItem: () => null, setItem() {}, removeItem() {} });
+  define('caches', { match: async () => undefined });
+  define('navigator', { userAgent: '', platform: '', setAppBadge: async n => { badge = n; }, clearAppBadge: async () => { badge = 0; },
+    serviceWorker: { register: async () => registration, ready: Promise.resolve(registration), addEventListener() {} } });
+  define('fetch', async () => { if (!server) throw new TypeError('no answer'); return new Response(JSON.stringify(server)); });
+  const { store } = await import('../../tui/web/js/store.js');
+  const { startPush } = await import('../../tui/web/js/push.js');
+  const settle = () => new Promise(r => setTimeout(r, 30));
+  const state = (...tags) => ({ tasks: [], chats: [], needs: tags.map(tag => ({ id: tag, title: tag, why: '', kind: 'answer', push: true, tag })) });
+  const back = async () => { for (const f of events.visibilitychange) f(); for (const f of events.focus) f(); await settle(); };
+  startPush();
+  store.set({ state: state('need-1'), connected: true });
+  await settle();
+  // `need-2` came while the page was hidden: it is not in the state from before.
+  closed = []; badge = null;
+  await back();
+  assert.deepEqual([closed, badge], [[], null], 'without an answer nothing is known');
+  server = state('need-1', 'need-2');
+  await back();
+  assert.deepEqual([closed, badge], [[], 2]);
+  // Both came and went meanwhile, or the state is the same as before.
+  server = state('need-2');
+  await back();
+  assert.ok(closed.includes('need-1') && !closed.includes('need-2'));
+  closed = [];
+  await back();
+  assert.deepEqual([closed, badge], [['need-1'], 1], 'looked at again with the same state');
 }
 
 console.log('push: ok');
