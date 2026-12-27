@@ -66,7 +66,10 @@ if (engine === 'chromium') await page.route('**/no-such-address', r => r.abort()
 let crashed = false;
 page.on('crash', () => { crashed = true; });
 const errors = [];
-page.on('pageerror', e => errors.push(`error: ${e.message}`));
+page.on('pageerror', e => {
+  // WebKit says this of a request that a reload cuts.
+  if (!/access control checks/.test(e.message)) errors.push(`error: ${e.message}`);
+});
 page.on('console', m => {
   // A refused or cut request is part of some steps; the browser reports each one.
   if (m.type() === 'error' && !/Failed to load resource|network connection was lost|access control checks|ERR_FAILED|interactive-widget/.test(m.text())) errors.push(`console: ${m.text()}`);
@@ -921,7 +924,7 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     const chat = p.locator('.chat-head h1', { hasText: 'Beta task' });
     if (other) await p.goto(`${BASE}/${hash}`);
     await show(chat);
-    await p.waitForFunction(() => navigator.serviceWorker.controller);
+    await until('the worker runs', () => p.evaluate(() => !!navigator.serviceWorker.controller));
     again.kill();
     await show(p.locator('.no-net', { hasText: 'No connection to orchestra.' }));
     await shot('no connection');
