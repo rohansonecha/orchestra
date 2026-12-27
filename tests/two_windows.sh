@@ -146,6 +146,16 @@ becomes "switch: beta runs" tmux has-session -t =beta
 becomes "switch: win-b shows the model" lists win-b beta opus
 becomes "switch: the lock is free again" flock -n "$LOCK" true
 
+echo "--- a switch waits for a message being typed ---"
+exec 9>"$HOME/.orchestra/locks/deliver-beta.lock"
+flock -s 9
+command_in win-a "/switch claude:sonnet"
+becomes "message: win-a says why it waits" shows win-a "once the message being typed has arrived"
+check "message: the model is unchanged" "$(saved beta .model)" opus
+flock -u 9; exec 9>&-
+becomes "message: the model is saved" saved_is beta .model sonnet
+becomes "message: beta runs" tmux has-session -t =beta
+
 echo "--- a session is open while another one is switched ---"
 DELTA=dddddddd-1111-2222-3333-444444444444
 session delta "$DELTA" 4

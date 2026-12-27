@@ -72,7 +72,7 @@ function chat(id, over = {}) {
   const model = over.model || 'claude:opus';
   const c = {
     id, name: id, title: over.title || id, role: 'orchestrator', task_id: null, project: 'default',
-    backend: model.split(':')[0], model, model_label: label(model), status: 'ready', switching: null, switch_error: null, folder_note: null,
+    backend: model.split(':')[0], model, model_label: label(model), status: 'ready', switching: null, switch_waits: false, switch_error: null, folder_note: null,
     last_activity: ago(3), cwd: '/root/orchestra/.orchestra/worktrees/' + id, remote: null, ...over,
   };
   chats.push(c);
@@ -117,7 +117,7 @@ task('t-gui', 'Rich web GUI', 'implementation', {
   project: 'orchestra', status: 'working', updated_at: ago(0), docs: docs({ plan: ['done', 'none'], 'impl-plan': ['in_progress', 'none', 2] }),
 }, [
   ['implementer', { status: 'working', last_activity: ago(0) }],
-  ['tester', { status: 'starting', model: 'codex:gpt-5-codex', switching: 'gpt-5-codex' }]]);
+  ['tester', { status: 'starting', model: 'codex:gpt-5-codex', switching: 'gpt-5-codex', switch_waits: true }]]);
 task('t-gui-shell', 'GUI: page, sidebar and chat view', 'implementation', { project: 'orchestra', parent_id: 't-gui', status: 'working', mode: 'autopilot' });
 task('t-gui-panels', 'GUI: board, documents, settings', 'implementation', { project: 'orchestra', parent_id: 't-gui', status: 'waiting', mode: 'autopilot' });
 task('t-sail', 'Remote agents on Sailboxes', 'testing', {

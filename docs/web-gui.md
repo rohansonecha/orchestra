@@ -69,6 +69,7 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "task_id": null, "project": "default"|null,
     "backend": "claude|codex|pi", "model": "<spec>", "model_label": "opus",
     "status": "working|waiting|failing|ready|starting|stopped", "switching": "<label>"|null,
+    "switch_waits": false,                              // the switch waits for a message being typed, at most a minute
     "error": "400: too long"|null,                      // status failing: the API error its last turn ended on
     "switch_error": "<why the last switch failed>"|null,  // until the next one
     "last_activity", "cwd",                             // last_activity: to the minute

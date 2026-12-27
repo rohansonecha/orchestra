@@ -320,20 +320,18 @@ pub(crate) enum SwitchResult {
 }
 
 /// Switch `sess` to `target` and restart its agent, all on this thread: the
-/// main loop stands still while a session is open.
-fn switch_and_restart(sess: &mut Session, target: &switch::Target) -> SwitchResult {
+/// main loop stands still while a session is open. `waits` is called when it
+/// has to wait for a message on its way to the old agent.
+fn switch_and_restart(
+    sess: &mut Session,
+    target: &switch::Target,
+    waits: impl FnOnce(),
+) -> SwitchResult {
     let summary = match switch::switch(sess, target) {
         Ok(summary) => summary,
         Err(e) => return SwitchResult::Failed(e),
     };
-    let Some(now) = spawn::find_session(&sess.id) else {
-        return SwitchResult::Deleted;
-    };
-    switch::keep_name(sess, &now);
-    // `orchestra rename` moves the worktree and its branch too.
-    sess.worktree_path = now.worktree_path;
-    sess.branch = now.branch;
-    match switch::restart(sess) {
+    match switch::restart_when_free(sess, waits) {
         Ok(()) => SwitchResult::Switched(summary),
         Err(switch::RestartError::Deleted) => SwitchResult::Deleted,
         Err(switch::RestartError::NotStarted(e)) => {
@@ -486,6 +484,9 @@ pub(crate) struct App {
     pub(crate) pastes: Vec<String>,
     pub(crate) switch_tx: std::sync::mpsc::Sender<SwitchDone>,
     pub(crate) switch_rx: std::sync::mpsc::Receiver<SwitchDone>,
+    /// The key in `switching` of a switch that waits for a message.
+    pub(crate) switch_waits_tx: std::sync::mpsc::Sender<String>,
+    pub(crate) switch_waits_rx: std::sync::mpsc::Receiver<String>,
     pub(crate) resumed_tx: std::sync::mpsc::Sender<ResumeDone>,
     pub(crate) resumed_rx: std::sync::mpsc::Receiver<ResumeDone>,
     /// Sessions being switched → what they are switching to.
@@ -654,6 +655,7 @@ impl App {
         config: Config,
     ) -> Self {
         let (switch_tx, switch_rx) = std::sync::mpsc::channel();
+        let (switch_waits_tx, switch_waits_rx) = std::sync::mpsc::channel();
         let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
         let (classify_tx, classify_rx) = std::sync::mpsc::channel();
         let (preview_tx, preview_rx) = std::sync::mpsc::channel();
@@ -725,6 +727,8 @@ impl App {
             pastes: Vec::new(),
             switch_tx,
             switch_rx,
+            switch_waits_tx,
+            switch_waits_rx,
             resumed_tx,
             resumed_rx,
             switching: HashMap::new(),
@@ -4980,9 +4984,12 @@ impl App {
             crate::spawn::find_session(&id).unwrap_or_else(|| self.sessions[idx].clone_for_read());
         let target = target.clone();
         let tx = self.switch_tx.clone();
+        let waits_tx = self.switch_waits_tx.clone();
         self.switching.insert(name.clone(), target.label());
         std::thread::spawn(move || {
-            let result = switch_and_restart(&mut copy, &target);
+            let result = switch_and_restart(&mut copy, &target, || {
+                let _ = waits_tx.send(name.clone());
+            });
             drop(lock);
             let _ = tx.send(SwitchDone {
                 key: name,
@@ -5009,8 +5016,22 @@ impl App {
         Some(idx)
     }
 
-    /// Apply finished switches (called every frame).
+    /// Say which switches wait for a message, and apply finished ones (called
+    /// every frame).
     pub(crate) fn finish_switches(&mut self) {
+        while let Ok(key) = self.switch_waits_rx.try_recv() {
+            const WHY: &str = "once the message being typed has arrived";
+            let Some(label) = self.switching.get_mut(&key) else {
+                continue;
+            };
+            let title = self
+                .sessions
+                .iter()
+                .find(|s| s.name == key)
+                .map_or(key.clone(), |s| s.display_title().to_string());
+            self.status_message = format!("{title} switches to {label} {WHY}");
+            label.push_str(&format!(", {WHY}"));
+        }
         while let Ok(done) = self.switch_rx.try_recv() {
             self.reloaded_here = Some(Instant::now());
             self.switching.remove(&done.key);
@@ -7501,6 +7522,25 @@ pub(crate) mod tests {
         assert!(app.switching.is_empty());
         assert_eq!(app.sessions[0].backend, Backend::Codex);
         assert_eq!(app.status_message, "now on Codex");
+    }
+
+    #[test]
+    fn a_switch_that_waits_says_why() {
+        let (mut app, _) = board_app();
+        app.sessions[0].title = Some("Login".into());
+        app.switching.insert("a".into(), "Codex".into());
+        app.switch_waits_tx.send("a".into()).unwrap();
+        app.finish_switches();
+        let label = "Codex, once the message being typed has arrived";
+        assert_eq!(app.switching["a"], label);
+        let said = "Login switches to Codex once the message being typed has arrived";
+        assert_eq!(app.status_message, said);
+
+        app.switch_waits_tx.send("gone".into()).unwrap();
+        app.finish_switches();
+        assert_eq!(app.switching.len(), 1);
+        assert_eq!(app.switching["a"], label);
+        assert_eq!(app.status_message, said);
     }
 
     #[test]

@@ -789,6 +789,7 @@ impl Facts {
             "status": seen.map_or("stopped", |s| s.status),
             "error": seen.and_then(|s| s.error.as_ref()),
             "switching": switch.filter(|w| w.error.is_none()).map(|w| &w.label),
+            "switch_waits": switch.is_some_and(|w| w.error.is_none() && w.waits),
             "switch_error": switch.and_then(|w| w.error.as_ref()),
             "last_activity": seen.map_or(s.created_at, |s| s.last_activity),
             "cwd": s.worktree_path,

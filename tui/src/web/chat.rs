@@ -344,6 +344,7 @@ fn in_state(all: &Value, sess: &Session, status: &str) -> (Value, Value) {
             "model": sess.backend.as_str(),
             "model_label": sess.tag(),
             "switching": null,
+            "switch_waits": false,
             "last_activity": sess.last_activity,
             "cwd": sess.worktree_path,
             "folder_note": sess.folder_note,

@@ -35,8 +35,6 @@ const ROHAN: Caller = Caller::Human(SOURCE);
 const START_WAIT: Duration = Duration::from_secs(8);
 /// How long `GET models` waits for the first list from pi.
 const MODELS_WAIT: Duration = Duration::from_secs(8);
-/// How long a finished switch waits for a message on its way to the session.
-const SWITCH_WAIT: Duration = Duration::from_secs(60);
 
 type Answer = Result<Value, Resp>;
 
@@ -295,6 +293,8 @@ fn deleted_answer(title: &str, d: &Deleted) -> Value {
 pub struct Switch {
     /// What it switches to.
     pub label: String,
+    /// It waits for a message that is being typed into the chat.
+    pub waits: bool,
     /// Why it failed; kept until the next one.
     pub error: Option<String>,
 }
@@ -332,10 +332,25 @@ fn begin_switch(id: &str, label: String) -> Result<(), Resp> {
             &format!("This chat is already switching to {}.", w.label),
         )),
         None => {
-            all.insert(id.into(), Switch { label, error: None });
+            let started = Switch {
+                label,
+                waits: false,
+                error: None,
+            };
+            all.insert(id.into(), started);
             Ok(())
         }
     })
+}
+
+/// The switch of session `id` waits for a message.
+fn set_waits(id: &str) {
+    with_switches(|all| {
+        if let Some(w) = all.get_mut(id) {
+            w.waits = true;
+        }
+    });
+    state::invalidate();
 }
 
 fn end_switch(id: &str, done: Result<(), String>) {
@@ -389,22 +404,13 @@ fn switch_chat(id: &str, v: &Value) -> Answer {
 fn run_switch(mut s: Session, target: &Target) -> Result<(), String> {
     switch::switch(&mut s, target).map_err(|e| format!("Not switched: {e}"))?;
     // Not while a message is on its way to the old agent: it would be lost.
-    let deadline = Instant::now() + SWITCH_WAIT;
-    loop {
-        // Renamed or deleted meanwhile, here or by another process.
-        let now = spawn::find_session(&s.id).ok_or("Not switched: the chat was deleted")?;
-        switch::keep_name(&mut s, &now);
-        let lock = commands::try_stop_lock(&s.name);
-        if lock.is_some() || Instant::now() >= deadline {
-            return switch::restart(&mut s).map_err(|e| match e {
-                switch::RestartError::Deleted => "Not switched: the chat was deleted".into(),
-                switch::RestartError::NotStarted(e) => {
-                    format!("Switched, but the agent did not start: {e}")
-                }
-            });
+    let id = s.id.clone();
+    switch::restart_when_free(&mut s, || set_waits(&id)).map_err(|e| match e {
+        switch::RestartError::Deleted => "Not switched: the chat was deleted".into(),
+        switch::RestartError::NotStarted(e) => {
+            format!("Switched, but the agent did not start: {e}")
         }
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------

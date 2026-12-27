@@ -11,6 +11,7 @@ import http from 'node:http';
 import { createRequire } from 'node:module';
 import { userInfo } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { startPush } from '../lib/fake-push.mjs';
 
@@ -195,6 +196,21 @@ async function startApp() {
     address: `127.0.0.1:${server.address().port}`, seen,
     stop: () => { server.close(); sockets.forEach(s => s.destroy()); },
   };
+}
+
+/** mock.mjs on three free ports in a row, below those the system gives out. */
+async function startMock() {
+  for (let i = 0; i < 5; i++) {
+    const port = 20000 + Math.floor(Math.random() * 10000);
+    const child = spawn(process.execPath, [fileURLToPath(new URL('mock.mjs', import.meta.url)), String(port)], { stdio: 'ignore' });
+    let ended = false;
+    child.on('exit', () => { ended = true; });
+    const address = `http://127.0.0.1:${port}`;
+    const runs = n => fetch(`http://127.0.0.1:${port + n}/`).then(r => r.ok, () => false);
+    await until('the mock runs', async () => ended || ((await runs(0)) && (await runs(1)) && (await runs(2))));
+    if (!ended) return { address, stop: () => child.kill() };
+  }
+  throw new Error('no free ports for the mock');
 }
 
 // ---- the server, asked beside the page ----
@@ -972,6 +988,24 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await box().fill('still there?');
     await send();
     await answer('still there?').waitFor({ timeout: 40000 });
+  });
+
+  await step('a switch that waits says why', async () => {
+    // The tester's chat of mock.mjs: there a switch waits for as long as it is looked at.
+    const mock = await startMock();
+    const other = await browser.newContext(options);
+    try {
+      const p = await other.newPage();
+      p.setDefaultTimeout(15000);
+      await p.goto(`${mock.address}/#/chat/tester-t-gui`);
+      await show(p.locator('.dock .bar.slim', { hasText: 'Switching to gpt-5-codex once the message that is being typed has arrived (at most a minute).' }));
+      await p.goto(`${mock.address}/#/chat/o-t-gui`);
+      await show(p.locator('.chat-head h1', { hasText: 'Rich web GUI' }));
+      assert.equal(await p.getByText('once the message that is being typed').count(), 0);
+    } finally {
+      await other.close();
+      mock.stop();
+    }
   });
 
   await step('an artifact beside the chat', async () => {

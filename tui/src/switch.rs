@@ -16,12 +16,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::commands;
 use crate::config::{self, Config};
 use crate::history::{self, Msg, Reader};
 use crate::paths;
 use crate::session::{self, Backend, ClaudeProc, Origin, Segment, Session};
+use crate::spawn;
 
 /// What the user asked to switch to.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -537,6 +539,32 @@ pub fn restart(sess: &mut Session) -> Result<(), RestartError> {
         return Err(RestartError::Deleted);
     }
     started.map_err(|e| RestartError::NotStarted(e.to_string()))
+}
+
+/// How long a switch waits for a message on its way to the old agent.
+const MESSAGE_WAIT: Duration = Duration::from_secs(60);
+
+/// `restart`, but not while a message is on its way to the old agent, for at
+/// most `MESSAGE_WAIT`. `waits` is called once, when it has to wait.
+pub fn restart_when_free(sess: &mut Session, waits: impl FnOnce()) -> Result<(), RestartError> {
+    let deadline = Instant::now() + MESSAGE_WAIT;
+    let mut waits = Some(waits);
+    loop {
+        // Renamed or deleted meanwhile, here or by another process.
+        let now = spawn::find_session(&sess.id).ok_or(RestartError::Deleted)?;
+        keep_name(sess, &now);
+        // `orchestra rename` moves the worktree and its branch too.
+        sess.worktree_path = now.worktree_path;
+        sess.branch = now.branch;
+        let lock = commands::try_stop_lock(&sess.name);
+        if lock.is_some() || Instant::now() >= deadline {
+            return restart(sess);
+        }
+        if let Some(waits) = waits.take() {
+            waits();
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
