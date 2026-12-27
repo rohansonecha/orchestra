@@ -57,8 +57,8 @@ pub fn check(
     }
     match words.as_slice() {
         ["phase", "list"] | ["version" | "--version" | "-V" | "help" | "--help" | "-h"] => Ok(args),
-        ["project", "notify", ..] => match lead::parse_cli(&args[1..])? {
-            lead::Cmd::Notify { .. } => Ok(args),
+        ["project", "notify" | "ask", ..] => match lead::parse_cli(&args[1..])? {
+            lead::Cmd::Notify { .. } | lead::Cmd::Ask { .. } => Ok(args),
             _ => Err(refused()),
         },
         ["task", ..] => {
@@ -393,6 +393,8 @@ mod tests {
             ),
             ("project|notify|he\x1b[2Jllo", "project|notify|he[2Jllo".into()),
             ("project|notify|hello", "project|notify|hello".into()),
+            ("project|ask|which one?", "project|ask|which one?".into()),
+            ("project|ask|--clear", "project|ask|--clear".into()),
             ("phase|list", "phase|list".into()),
             ("version", "version".into()),
         ] {

@@ -136,6 +136,11 @@ fn open_dir() -> PathBuf {
     paths::state_dir().join("open")
 }
 
+/// Whether the web GUI showed the chat of session `id` in the last `secs`.
+pub fn shown_within(id: &str, secs: u64) -> bool {
+    modified(&open_dir().join(id)).is_some_and(|at| session::unix_now().saturating_sub(at) < secs)
+}
+
 /// The web GUI shows the chat of session `id`; called several times a second.
 pub fn mark_open(id: &str) {
     mark_open_in(&open_dir(), id, session::unix_now());

@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Orchestra</title>
+<style>
+  :root {
+    --bg: #faf9f5; --card: #fff; --text: #1f1e1d; --dim: #6b6a64; --line: #dedcd1;
+    --accent: #b4532f; --on-accent: #fff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141413; --card: #1f1e1d; --text: #f0eee6; --dim: #a3a199; --line: #3a3936;
+      --accent: #d77757; --on-accent: #141413;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+    padding: calc(20px + env(safe-area-inset-top)) 20px calc(20px + env(safe-area-inset-bottom));
+    background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, sans-serif;
+  }
+  main {
+    width: 100%; max-width: 400px; padding: 28px 24px; text-align: center;
+    background: var(--card); border: 1px solid var(--line); border-radius: 18px;
+  }
+  svg { width: 56px; height: 56px; color: var(--accent); }
+  h1 { margin: 12px 0 4px; font-size: 22px; }
+  p { margin: 0 0 16px; color: var(--dim); font-size: 15px; }
+  button {
+    width: 100%; min-height: 46px; border: 0; border-radius: 11px; font: inherit; font-weight: 600;
+    background: var(--accent); color: var(--on-accent); cursor: pointer;
+  }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<main>
+  <svg viewBox="0 0 128 128" aria-hidden="true"><circle cx="64" cy="64" r="46" fill="none" stroke="currentColor" stroke-width="13" /><circle cx="64" cy="64" r="16" fill="currentColor" /></svg>
+  <h1>Orchestra can't be reached</h1>
+  <p>It is on your tailnet: turn on Tailscale on this device, then try again.</p>
+  <button type="button">Try again</button>
+</main>
+<script src="js/offline.js" type="module"></script>
+</body>
+</html>

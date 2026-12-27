@@ -855,10 +855,10 @@ pub(crate) fn api_key() -> Option<String> {
 }
 
 /// A file only this user can read, removed when dropped.
-struct Private(std::path::PathBuf);
+pub(crate) struct Private(pub(crate) std::path::PathBuf);
 
 impl Private {
-    fn new(bytes: &[u8]) -> std::io::Result<Self> {
+    pub(crate) fn new(bytes: &[u8]) -> std::io::Result<Self> {
         use std::os::unix::fs::OpenOptionsExt;
         let path = std::env::temp_dir().join(format!("orchestra-{}", uuid::Uuid::new_v4()));
         let mut f = std::fs::OpenOptions::new()
@@ -879,7 +879,7 @@ impl Drop for Private {
 }
 
 /// A value in a curl config file.
-fn quoted(s: &str) -> String {
+pub(crate) fn quoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

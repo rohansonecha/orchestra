@@ -8,7 +8,8 @@
 // (resuming a stopped session first). When the binary is rebuilt it
 // re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
 // Every tick it ends the artifacts whose task is over (artifact.rs) and
-// checks ~/.orchestra/env (env_backup.rs). Every 15 s it stops finished
+// checks ~/.orchestra/env (env_backup.rs). Every 10 s it notifies Rohan's
+// devices of what needs him (push/). Every 15 s it stops finished
 // workers, cleans up a Done task (cleanup.rs) and stops idle sessions
 // (idle.rs).
 
@@ -153,6 +154,7 @@ pub fn run() -> anyhow::Result<()> {
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
                 if !changed {
+                    crate::push::tick(now);
                     crate::cleanup::tick(now, true);
                     crate::cargo_trim::tick(now);
                     crate::remote::upkeep::tick(now);
@@ -198,11 +200,11 @@ pub fn run() -> anyhow::Result<()> {
     }
 }
 
-/// A cleanup, or work on the Sailboxes, is running and does not hang: an exit
-/// or exec would end its thread halfway.
+/// A cleanup, a notification or work on the Sailboxes is running and does not
+/// hang: an exit or exec would end its thread halfway.
 fn halfway(now: u64) -> bool {
     let cleaning = crate::cleanup::busy() && !crate::cleanup::stuck(now);
-    cleaning || crate::remote::upkeep::busy(now)
+    cleaning || crate::push::busy() || crate::remote::upkeep::busy(now)
 }
 
 /// How long Claude Code gets to redraw after a declined recommendation.

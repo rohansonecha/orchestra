@@ -15,6 +15,8 @@ use crate::docwatch::{Wait, WaitState};
 use crate::outbox::OutRow;
 use crate::paths;
 use crate::phases::{target_spec, Phase, Phases};
+use crate::push::{Device, Item};
+use crate::question::Ask;
 use crate::remote::RemoteBox;
 use crate::session;
 use crate::switch::Target;
@@ -309,6 +311,33 @@ CREATE TABLE IF NOT EXISTS task_requests (
     owner      TEXT NOT NULL,
     session_id TEXT NOT NULL DEFAULT '',
     at         INTEGER NOT NULL
+);
+-- Questions an orchestrator asked with `orchestra project ask`, until Rohan
+-- answers (question.rs).
+CREATE TABLE IF NOT EXISTS asks (
+    session_id TEXT PRIMARY KEY,
+    text       TEXT NOT NULL,
+    at         INTEGER NOT NULL
+);
+-- Browsers that get notifications (push/). endpoint is empty once the push
+-- service said it expired.
+CREATE TABLE IF NOT EXISTS push_devices (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,
+    endpoint   TEXT NOT NULL,
+    p256dh     TEXT NOT NULL,
+    auth       TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    sent_at    INTEGER NOT NULL DEFAULT 0,
+    error      TEXT NOT NULL DEFAULT '',
+    expired_at INTEGER NOT NULL DEFAULT 0
+);
+-- What needs Rohan now and whether he was notified, so a restart repeats nothing.
+CREATE TABLE IF NOT EXISTS push_items (
+    key     TEXT PRIMARY KEY,
+    seen_at INTEGER NOT NULL,
+    sent_at INTEGER NOT NULL DEFAULT 0,
+    gone_at INTEGER NOT NULL DEFAULT 0
 );
 ";
 
@@ -968,6 +997,161 @@ impl Db {
         }
     }
 
+    /// `session` asks Rohan `text`; it replaces its question from before.
+    pub fn set_ask(&self, session: &str, text: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO asks (session_id, text, at) VALUES (?1, ?2, ?3)",
+            params![session, text, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The questions that wait for Rohan, by session id.
+    pub fn asks(&self) -> rusqlite::Result<HashMap<String, Ask>> {
+        let mut stmt = self.conn.prepare("SELECT session_id, text, at FROM asks")?;
+        let rows = stmt.query_map([], |r| {
+            let ask = Ask {
+                text: r.get(1)?,
+                at: r.get::<_, i64>(2)? as u64,
+            };
+            Ok((r.get(0)?, ask))
+        })?;
+        rows.collect()
+    }
+
+    pub fn remove_ask(&self, session: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM asks WHERE session_id = ?1", params![session])?;
+        Ok(())
+    }
+
+    /// Remove the question asked at `at`, not one that came after it.
+    pub fn remove_ask_at(&self, session: &str, at: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "DELETE FROM asks WHERE session_id = ?1 AND at = ?2",
+            params![session, at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Every device, expired ones too, the oldest first.
+    pub fn push_devices(&self) -> rusqlite::Result<Vec<Device>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, endpoint, p256dh, auth, created_at, sent_at, error, expired_at
+             FROM push_devices ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let num = |i: usize| r.get::<_, i64>(i).map(|n| n as u64);
+            Ok(Device {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                endpoint: r.get(2)?,
+                p256dh: r.get(3)?,
+                auth: r.get(4)?,
+                created_at: num(5)?,
+                sent_at: num(6)?,
+                error: r.get(7)?,
+                expired_at: num(8)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn add_push_device(&self, d: &Device) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO push_devices (id, name, endpoint, p256dh, auth, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                d.id,
+                d.name,
+                d.endpoint,
+                d.p256dh,
+                d.auth,
+                d.created_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The device `d.id` subscribed again. False when it was removed.
+    pub fn renew_push_device(&self, d: &Device) -> rusqlite::Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE push_devices SET name = ?2, endpoint = ?3, p256dh = ?4, auth = ?5,
+                 error = '', expired_at = 0
+             WHERE id = ?1",
+            params![d.id, d.name, d.endpoint, d.p256dh, d.auth],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn remove_push_device(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn
+            .execute("DELETE FROM push_devices WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// The push service said that `endpoint` of device `id` is gone. One that
+    /// the device renewed meanwhile stays.
+    pub fn expire_push_device(&self, id: &str, endpoint: &str, now: u64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE push_devices SET endpoint = '', p256dh = '', auth = '', expired_at = ?3
+             WHERE id = ?1 AND endpoint = ?2",
+            params![id, endpoint, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The result of sending to device `id`: when it arrived (None keeps the
+    /// last time), or why not.
+    pub fn set_push_result(
+        &self,
+        id: &str,
+        sent_at: Option<u64>,
+        error: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE push_devices SET sent_at = COALESCE(?2, sent_at), error = ?3 WHERE id = ?1",
+            params![id, sent_at.map(|n| n as i64), error],
+        )?;
+        Ok(())
+    }
+
+    pub fn push_items(&self) -> rusqlite::Result<HashMap<String, Item>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, seen_at, sent_at, gone_at FROM push_items")?;
+        let rows = stmt.query_map([], |r| {
+            let num = |i: usize| r.get::<_, i64>(i).map(|n| n as u64);
+            let item = Item {
+                seen_at: num(1)?,
+                sent_at: num(2)?,
+                gone_at: num(3)?,
+            };
+            Ok((r.get(0)?, item))
+        })?;
+        rows.collect()
+    }
+
+    /// Store and remove items together, so a pass is recorded in full or not.
+    pub fn update_push_items(
+        &self,
+        put: &[(String, Item)],
+        remove: &[String],
+    ) -> rusqlite::Result<()> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for (key, i) in put {
+            tx.execute(
+                "INSERT OR REPLACE INTO push_items (key, seen_at, sent_at, gone_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![key, i.seen_at as i64, i.sent_at as i64, i.gone_at as i64],
+            )?;
+        }
+        for key in remove {
+            tx.execute("DELETE FROM push_items WHERE key = ?1", params![key])?;
+        }
+        tx.commit()
+    }
+
     /// `outbox_add` inside its transaction.
     fn outbox_insert(&self, r: &OutRow) -> rusqlite::Result<bool> {
         let n = self.conn.execute(
@@ -994,6 +1178,7 @@ impl Db {
             if let Err(e) = self.record_reply(r) {
                 crate::watch::log(&format!("reply {} not recorded for approvals: {e}", r.id));
             }
+            self.remove_ask(&r.session_id)?;
         }
         Ok(n > 0)
     }
@@ -3041,6 +3226,58 @@ mod tests {
         assert!(db.outbox_add(&notice).unwrap());
         db.outbox_remove_session("s1").unwrap();
         assert!(db.outbox_rows().is_empty());
+    }
+
+    #[test]
+    fn a_reply_answers_the_question() {
+        use crate::outbox::{NOTICE, REPLY, SENDING};
+        let db = Db::open_in_memory().unwrap();
+        db.set_ask("s1", "Which?", 5).unwrap();
+        db.set_ask("s1", "Which one?", 6).unwrap();
+        let row = |id: &str, kind| OutRow::new(id.into(), "s1", kind, "x", SENDING);
+        db.outbox_add(&row("n", NOTICE)).unwrap();
+        assert_eq!(db.asks().unwrap()["s1"].text, "Which one?");
+        db.remove_ask_at("s1", 5).unwrap();
+        assert_eq!(db.asks().unwrap().len(), 1, "asked again since");
+        db.outbox_add(&row("r", REPLY)).unwrap();
+        assert!(db.asks().unwrap().is_empty());
+        // The same message sent once more answers no later question.
+        db.set_ask("s1", "And now?", 7).unwrap();
+        db.outbox_add(&row("r", REPLY)).unwrap();
+        assert_eq!(db.asks().unwrap().len(), 1);
+        db.remove_ask_at("s1", 7).unwrap();
+        assert!(db.asks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_push_device_expires_and_comes_back() {
+        let db = Db::open_in_memory().unwrap();
+        let mut d = Device {
+            id: "d1".into(),
+            name: "iPhone".into(),
+            endpoint: "https://web.push.apple.com/a".into(),
+            p256dh: "k".into(),
+            auth: "a".into(),
+            created_at: 3,
+            ..Default::default()
+        };
+        assert!(!db.renew_push_device(&d).unwrap(), "no such device");
+        db.add_push_device(&d).unwrap();
+        db.set_push_result("d1", Some(9), "").unwrap();
+        db.set_push_result("d1", None, "refused").unwrap();
+        db.expire_push_device("d1", "https://web.push.apple.com/old", 10)
+            .unwrap();
+        assert_eq!(db.push_devices().unwrap()[0].expired_at, 0, "renewed since");
+        db.expire_push_device("d1", &d.endpoint, 10).unwrap();
+        let gone = db.push_devices().unwrap().remove(0);
+        assert_eq!((gone.endpoint.as_str(), gone.expired_at), ("", 10));
+        assert_eq!((gone.sent_at, gone.error.as_str()), (9, "refused"));
+        d.endpoint = "https://web.push.apple.com/b".into();
+        assert!(db.renew_push_device(&d).unwrap());
+        d.sent_at = 9;
+        assert_eq!(db.push_devices().unwrap(), [d]);
+        db.remove_push_device("d1").unwrap();
+        assert!(db.push_devices().unwrap().is_empty());
     }
 
     #[test]

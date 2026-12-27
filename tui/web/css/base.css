@@ -78,7 +78,7 @@ body {
   -webkit-font-smoothing: antialiased; -webkit-text-size-adjust: 100%;
 }
 /* Sized to the visible part of the screen, above the phone's keyboard (main.js). */
-#app { position: fixed; left: var(--safe-l); right: var(--safe-r); top: var(--app-top, 0px); height: var(--app-h, 100dvh); }
+#app { display: flex; flex-direction: column; position: fixed; left: var(--safe-l); right: var(--safe-r); top: var(--app-top, 0px); height: var(--app-h, 100dvh); }
 button, input, textarea, select { font: inherit; color: inherit; letter-spacing: inherit; }
 button { background: none; border: 0; padding: 0; cursor: pointer; text-align: inherit; touch-action: manipulation; }
 button:disabled { cursor: default; }

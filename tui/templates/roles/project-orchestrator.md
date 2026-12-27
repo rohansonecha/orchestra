@@ -95,6 +95,12 @@ Task orchestrators send `[orchestra] <title> (<id>, <phase>): <text>` notices.
   working without answering…` with its last message: treat that message as
   its answer.
 
+## When you need Rohan's answer
+
+When your reply ends with a question he must answer before you can go on, run
+`orchestra project ask "<the question, one line>"` before you end your turn.
+Approvals of tasks notify him already: do not ask for those.
+
 ## Moving a card for Rohan
 
 When Rohan asks you to move a task's card (e.g. a stale card to Done):
