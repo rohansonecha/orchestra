@@ -1384,29 +1384,32 @@ fn paste_text(target: &str, text: &str) -> Typed {
     tmux_input(target, &[&paste[..], &["-t", target]].concat())
 }
 
-/// A line that is nothing but the path of an image.
-fn is_image_path(line: &str) -> bool {
+/// A line that may be the path of an image. Codex takes more forms than a
+/// plain path (quoted, escaped, `file://`), so it decides; a paste that is not
+/// a path stays text.
+fn ends_in_image(line: &str) -> bool {
+    let line = line.trim_end();
+    let line = line.strip_suffix(['\'', '"']).unwrap_or(line);
     let lower = line.to_lowercase();
-    line.starts_with('/')
-        && !line.contains(char::is_whitespace)
-        && [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-            .iter()
-            .any(|end| lower.ends_with(end))
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|end| lower.ends_with(end))
 }
 
 /// `text` as Codex gets it. Codex attaches an image when a paste is nothing
-/// but its path, so such a line is a paste of its own. The space at its end
-/// closes the list of suggestions that a last word such as `$x` or `@file`
-/// opens: that list would take the Enter. Codex removes the space.
+/// but its path, so a line that may be one (see `ends_in_image`) is a paste of
+/// its own, unchanged. The space at the end of the text closes the list of
+/// suggestions that a last word such as `$x` or `@file` opens: that list would
+/// take the Enter. Codex removes the space.
 fn codex_pastes(text: &str) -> Vec<String> {
     let mut pastes = Vec::new();
     let mut current = String::new();
     for line in text.split_inclusive('\n') {
-        let path = line.strip_suffix('\n').unwrap_or(line);
-        if is_image_path(path) {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if ends_in_image(content) {
             pastes.push(std::mem::take(&mut current));
-            pastes.push(path.to_string());
-            current.push_str(&line[path.len()..]);
+            pastes.push(content.to_string());
+            current.push_str(&line[content.len()..]);
         } else {
             current.push_str(line);
         }
@@ -3080,7 +3083,7 @@ mod tests {
 
     #[test]
     fn an_image_path_is_a_paste_of_its_own() {
-        let cases: [(&str, &[&str]); 7] = [
+        let cases: [(&str, &[&str]); 13] = [
             ("why?", &["why? "]),
             ("a\nb", &["a\nb "]),
             ("/w/x.png", &["/w/x.png", " "]),
@@ -3089,8 +3092,14 @@ mod tests {
                 "/w/x.png\n/w/y.jpg\nend",
                 &["/w/x.png", "\n", "/w/y.jpg", "\nend "],
             ),
-            ("see /w/x.png", &["see /w/x.png "]),
-            ("/w/a b.png", &["/w/a b.png "]),
+            ("see /w/x.png", &["see /w/x.png", " "]),
+            ("/w/a b.png", &["/w/a b.png", " "]),
+            ("see\n  /w/x.png", &["see\n", "  /w/x.png", " "]),
+            ("see\n/w/x.png ", &["see\n", "/w/x.png ", " "]),
+            ("see\n/w/a\\ b.png", &["see\n", "/w/a\\ b.png", " "]),
+            ("see\n'/w/a b.png'", &["see\n", "'/w/a b.png'", " "]),
+            ("see\nfile:///w/x.png", &["see\n", "file:///w/x.png", " "]),
+            ("x.png is old", &["x.png is old "]),
         ];
         for (text, pastes) in cases {
             assert_eq!(codex_pastes(text), pastes, "{text:?}");
