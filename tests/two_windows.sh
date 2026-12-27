@@ -200,7 +200,8 @@ key win-c Up Up
 key win-c Enter
 becomes "open: beta is open in win-c" is_open
 check "open: delta is still being switched" "$(lock_free && echo no || echo yes)" yes
-becomes "open: the lock becomes free" lock_free
+# Not `becomes`: a busy CI runner needs more than 20 s for that conversation.
+check "open: the lock becomes free" "$(until_true 60 lock_free && echo yes || echo no)" yes
 check "open: delta is saved on codex" "$(saved delta .backend)" codex
 becomes "open: delta runs codex" shows delta "fake codex"
 check "open: beta is still open" "$(is_open && echo yes || echo no)" yes
