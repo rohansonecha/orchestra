@@ -2530,7 +2530,7 @@ fn stop_unless(
         }
     }
     // Another board may have stopped it just before this one got the lock.
-    if !kill_tmux(&sess.name) && reason != StopReason::Command {
+    if !crate::commands::end_agent(sess) && reason != StopReason::Command {
         return false;
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));

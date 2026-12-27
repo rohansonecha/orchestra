@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use crate::app::{pane_prompt, pane_state, PaneState};
 use crate::classify::{self, IngestKind};
+use crate::commands;
 use crate::db::Db;
 use crate::docs;
 use crate::kanban_view::{self, PreviewKind};
@@ -826,12 +827,13 @@ pub(crate) fn tell_lead(
 }
 
 /// The session's messages that did not reach its agent yet. "at": when the
-/// last try to send it began.
-pub(crate) fn outbox_json(db: &Db, session_id: &str) -> Vec<Value> {
+/// last try to send it began. `alive`: whether its agent runs.
+pub(crate) fn outbox_json(db: &Db, session_id: &str, alive: impl Fn() -> bool) -> Vec<Value> {
     db.outbox_rows()
         .iter()
         .filter(|r| r.session_id == session_id)
-        .map(|r| json!({"id": r.id, "kind": r.kind, "text": r.message().plain(), "state": r.state, "error": r.error, "at": r.tried_at}))
+        .filter_map(|r| Some((r, r.shown_state(&alive)?)))
+        .map(|(r, state)| json!({"id": r.id, "kind": r.kind, "text": r.message().plain(), "state": state, "error": r.error, "at": r.tried_at}))
         .collect()
 }
 
@@ -907,7 +909,7 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
         "task_id": t.map(|r| r.id.as_str()),
         "docs": t.map(|r| docs_list(&crate::paths::task_dir(&r.id), &db.phases())).unwrap_or_default(),
         "messages": messages,
-        "outbox": outbox_json(&db, &s.id),
+        "outbox": outbox_json(&db, &s.id, || commands::agent_alive(&s.name)),
     }))
 }
 
@@ -1315,6 +1317,17 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_message_shows_once_its_agent_is_gone() {
+        let db = Db::open_in_memory().unwrap();
+        let row = OutRow::new("q1".into(), "s1", outbox::MOVED, "hi", outbox::QUEUED);
+        db.outbox_add(&row).unwrap();
+        assert!(outbox_json(&db, "s1", || true).is_empty());
+        let shown = outbox_json(&db, "s1", || false);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0]["state"], json!("held"));
+    }
+
+    #[test]
     fn outbox_actions_need_a_message_that_is_not_being_sent() {
         let db = Db::open_in_memory().unwrap();
         for action in ["resend", "discard"] {
@@ -1322,12 +1335,10 @@ mod tests {
         }
         let row = OutRow::new("m1".into(), "s1", outbox::REPLY, "hi", outbox::SENDING);
         db.outbox_add(&row).unwrap();
-        assert_eq!(outbox_json(&db, "s1")[0]["state"], json!("sending"));
-        assert_eq!(
-            outbox_json(&db, "s1")[0]["at"],
-            json!(db.outbox_rows()[0].tried_at)
-        );
-        assert!(outbox_json(&db, "s2").is_empty());
+        let outbox = |sid: &str| outbox_json(&db, sid, || true);
+        assert_eq!(outbox("s1")[0]["state"], json!("sending"));
+        assert_eq!(outbox("s1")[0]["at"], json!(db.outbox_rows()[0].tried_at));
+        assert!(outbox("s2").is_empty());
         assert_eq!(api_outbox(&db, "m1", "resend").0, 409);
         assert_eq!(api_outbox(&db, "m1", "discard").0, 409);
         db.outbox_fail("m1", "no pane").unwrap();

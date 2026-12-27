@@ -33,6 +33,7 @@ mod cargo_trim;
 mod classify;
 mod claude_policy;
 mod cleanup;
+mod codex_server;
 mod command;
 mod commands;
 mod config;

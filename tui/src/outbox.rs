@@ -10,17 +10,31 @@
 //   moved   sending ──▶ (removed) | held | failed
 //   command failed ──Discard──▶ (removed)
 //
+// A busy pi or Codex takes a typed message into a queue in memory, which ends
+// with it. Any of the above that such an agent took, but that its transcript
+// does not show yet, gets a row of its own:
+//
+//   moved   queued ──in the transcript──▶ (removed)
+//             ├────its agent ended──────▶ held (all of them as one message)
+//             └────agent idle, not there▶ failed
+//
 // A row in `sending` names the process that sends it; when that process is
 // gone, `settle_dead` fails the row.
 //
 // Both chats (phone and TUI) show the rows of their session.
 
+use std::collections::HashSet;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::sync::atomic::AtomicU8;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use crate::app::{try_pane_state, PaneState};
-use crate::commands::{self, SendError};
+use serde::{Deserialize, Serialize};
+
+use crate::app::{screen_queue, try_pane_state, PaneState};
+use crate::codex_server::{self, Turn};
+use crate::commands::{self, Mark, SendError};
 use crate::db::Db;
 use crate::delivery_log;
 use crate::history;
@@ -37,17 +51,26 @@ const KEEP_SECS: u64 = 7 * 24 * 3600;
 const SENDING_SECS: u64 = 10 * 60;
 /// How long another message waits for the ones a switch moved.
 const MOVED_WAIT: Duration = Duration::from_secs(3 * 60);
+/// How long another message waits for an agent that was stopped to end, so
+/// that what it had in its queue goes first.
+const ENDING_WAIT: Duration = Duration::from_secs(5);
+/// Seconds after which an idle agent has a message in its conversation, or
+/// never will.
+const QUEUED_SECS: u64 = 60;
 
 pub const SENDING: &str = "sending";
 pub const FAILED: &str = "failed";
 pub const HELD: &str = "held";
+/// Typed into a busy pi or Codex, which has not taken it into the conversation
+/// yet.
+pub const QUEUED: &str = "queued";
 pub const REPLY: &str = "reply";
 pub const NOTICE: &str = "notice";
-/// Messages that waited in Claude Code's queue at a switch, for the next
+/// Messages that waited in an agent's queue when it ended, for the next
 /// agent. Not a `REPLY`: the queue can hold notices, which are not Rohan's
 /// words.
 pub const MOVED: &str = "moved";
-/// A command from that queue: always `FAILED`, never sent.
+/// A command from Claude Code's queue: always `FAILED`, never sent.
 pub const COMMAND: &str = "command";
 
 /// One message in the outbox.
@@ -60,7 +83,7 @@ pub struct OutRow {
     /// A notice's text as it is, the others as `Message::encode`: read it
     /// with `message`.
     pub text: String,
-    /// `SENDING`, `FAILED` or `HELD`.
+    /// `SENDING`, `FAILED`, `HELD` or `QUEUED`.
     pub state: String,
     pub error: String,
     pub created_at: u64,
@@ -68,6 +91,17 @@ pub struct OutRow {
     pub tries: u64,
     /// The process that sends it (`session::this_process`), or empty.
     pub owner: String,
+    /// Of a `QUEUED` row: `Typed` as JSON.
+    pub typed: String,
+}
+
+/// What a `QUEUED` row knows about its message.
+#[derive(Serialize, Deserialize)]
+struct Typed {
+    /// Where the transcript ended before it was typed, or was last read.
+    mark: Mark,
+    /// The agent's process (`commands::agent_process`), or empty.
+    agent: String,
 }
 
 impl OutRow {
@@ -81,9 +115,14 @@ impl OutRow {
             state: state.into(),
             error: String::new(),
             created_at: now,
-            tried_at: if state == SENDING { now } else { 0 },
+            tried_at: if [SENDING, QUEUED].contains(&state) {
+                now
+            } else {
+                0
+            },
             tries: 0,
             owner: session::this_process().into(),
+            typed: String::new(),
         }
     }
 
@@ -92,6 +131,24 @@ impl OutRow {
             Message::pasted(&self.text)
         } else {
             Message::decode(&self.text)
+        }
+    }
+
+    fn typed(&self) -> Option<Typed> {
+        serde_json::from_str(&self.typed).ok()
+    }
+
+    /// The process that has a `QUEUED` message, or empty.
+    fn agent(&self) -> String {
+        self.typed().map_or_else(String::new, |t| t.agent)
+    }
+
+    /// The state a chat shows. A queued message is on the screen of its agent
+    /// while that is `alive`: then None.
+    pub fn shown_state(&self, alive: impl Fn() -> bool) -> Option<&str> {
+        match self.state.as_str() {
+            QUEUED => (!alive()).then_some(HELD),
+            state => Some(state),
         }
     }
 }
@@ -187,16 +244,20 @@ pub fn settle(id: &str, sent: &Result<(), String>) {
     });
 }
 
-/// Store what a switch took from Claude Code's queue, `queued`: the texts as
-/// one `MOVED` message, each command as a `COMMAND`. `cut_off` goes first: the
-/// prompt for an agent whose turn on an earlier moved message the switch cut
-/// off. The new message's id and its plain text; None when nothing is to be
-/// sent. On an error nothing stays stored.
+/// Store what an agent that ends had in its queue, `queued`: the texts as one
+/// `MOVED` message in `state`, each command as a `COMMAND`. Of a busy pi or
+/// Codex, `from` are the `QUEUED` rows of these texts, which this replaces.
+/// `cut_off` goes first: the prompt for an agent whose turn on an earlier moved
+/// message the switch cut off. The new message's id and its plain text; None
+/// when nothing is to be sent, or another process has moved `from`. On an error
+/// nothing stays stored.
 pub fn store_moved(
     db: &Db,
     session_id: &str,
     queued: &[String],
+    from: &[OutRow],
     cut_off: Option<&str>,
+    state: &str,
 ) -> rusqlite::Result<Option<(String, String)>> {
     let (commands, texts): (Vec<String>, Vec<String>) = queued
         .iter()
@@ -219,15 +280,18 @@ pub fn store_moved(
             ..row(COMMAND, c, FAILED)
         })
         .collect();
-    let moved = (!text.is_empty()).then(|| row(MOVED, &text, SENDING));
+    let moved = (!text.is_empty()).then(|| {
+        let mut moved = row(MOVED, &text, state);
+        let oldest = from.iter().map(|r| r.created_at).min();
+        // A second earlier: the agent had these before anything that is still
+        // to be sent, also what was stored in the same second.
+        moved.created_at = oldest.map_or(moved.created_at, |at| at.saturating_sub(1));
+        moved
+    });
     rows.extend(moved.clone());
-    for (i, r) in rows.iter().enumerate() {
-        if let Err(e) = db.outbox_add(r) {
-            for stored in &rows[..i] {
-                let _ = db.outbox_remove(&stored.id);
-            }
-            return Err(e);
-        }
+    let from: Vec<String> = from.iter().map(|r| r.id.clone()).collect();
+    if rows.is_empty() || !db.outbox_replace(&from, &rows)? {
+        return Ok(None);
     }
     Ok(moved.map(|m| (m.id.clone(), m.message().plain())))
 }
@@ -285,12 +349,298 @@ pub fn send_moved(session_id: &str, id: &str) {
     }
 }
 
-/// Before any other message is typed into `sess`: send the ones a switch moved
-/// to it, each at most once, and wait for one that is being sent.
+/// Keep a message that a busy pi or Codex took, but has not taken into its
+/// conversation. `mark`: where its transcript ended before it was typed.
+pub fn keep_typed(sess: &Session, mark: Mark, message: &Message) {
+    let agent = match sess.remote {
+        true => String::new(),
+        false => commands::agent_process(&sess.name),
+    };
+    let mut row = OutRow::new(
+        uuid::Uuid::new_v4().to_string(),
+        &sess.id,
+        MOVED,
+        &message.encode(),
+        QUEUED,
+    );
+    row.typed = as_json(&Typed { mark, agent });
+    with_db("keep a queued message", |db| db.outbox_add(&row));
+    crate::watch::ensure();
+}
+
+fn as_json(typed: &Typed) -> String {
+    serde_json::to_string(typed).expect("a mark serializes")
+}
+
+/// Whether the agent already has `text`, typed after `mark`, in its
+/// conversation. A row can prove an earlier message that still waits instead.
+pub fn has_taken(sess: &Session, mark: &Mark, text: &str) -> bool {
+    let rows = commands::current_transcript(sess).and_then(|p| commands::rows_since(&p, mark));
+    let Some((rows, _)) = rows else {
+        return false;
+    };
+    let mut texts: Vec<String> = Db::open_default()
+        .map(|db| db.outbox_queued(&sess.id))
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r.message().plain())
+        .collect();
+    texts.push(text.into());
+    let rows: Vec<String> = rows.iter().filter_map(history::user_row_text).collect();
+    taken(&rows, &texts).last() == Some(&true)
+}
+
+/// The lines of `text` to compare by. Of each only its letters and digits:
+/// Codex can lose a typed `?`. A line that has none counts without its
+/// whitespace.
+fn lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| {
+            let words: String = l.chars().filter(|c| c.is_alphanumeric()).collect();
+            match words.is_empty() {
+                true => commands::squash(l),
+                false => words,
+            }
+        })
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Which of the messages `queued` are in `rows`, the texts of a transcript's
+/// `user` rows: as a whole row, else as whole lines of one, since the agent can
+/// take several messages in as one row. Each line of a row proves one message.
+fn taken(rows: &[String], queued: &[String]) -> Vec<bool> {
+    let mut rows: Vec<Vec<String>> = rows.iter().map(|r| lines(r)).collect();
+    queued
+        .iter()
+        .map(|text| {
+            let want = lines(text);
+            if want.is_empty() {
+                return true;
+            }
+            if let Some(row) = rows.iter_mut().find(|r| **r == want) {
+                row.clear();
+                return true;
+            }
+            rows.iter_mut().any(|row| {
+                let at = row.windows(want.len()).position(|w| w == want);
+                if let Some(at) = at {
+                    row.drain(at..at + want.len());
+                }
+                at.is_some()
+            })
+        })
+        .collect()
+}
+
+/// Remove the queued messages that the agent of `sess` has taken into its
+/// conversation, and return the others. All of them, unchanged, when its
+/// transcript cannot be read.
+pub fn settle_queued(db: &Db, sess: &Session) -> Vec<OutRow> {
+    let rows = db.outbox_queued(&sess.id);
+    if rows.is_empty() {
+        return rows;
+    }
+    match commands::current_transcript(sess) {
+        Some(path) => settle_queued_at(db, rows, &path),
+        None => rows,
+    }
+}
+
+/// What a transcript has after one mark: the texts of its `user` rows, and the
+/// mark at its end.
+type Since = (Vec<String>, Mark);
+
+/// `user` rows after each of `marks`. None when the file cannot be read, or
+/// grew between the reads.
+fn read_since(path: &Path, marks: &[Mark]) -> Option<Vec<Since>> {
+    let mut read: Vec<Since> = Vec::new();
+    for mark in marks {
+        let (rows, end) = commands::rows_since(path, mark)?;
+        if read
+            .first()
+            .is_some_and(|(_, first)| !first.same_place(&end))
+        {
+            return None;
+        }
+        let texts = rows.iter().filter_map(history::user_row_text).collect();
+        read.push((texts, end));
+    }
+    Some(read)
+}
+
+fn settle_queued_at(db: &Db, mut rows: Vec<OutRow>, path: &Path) -> Vec<OutRow> {
+    let typed: Option<Vec<Typed>> = rows.iter().map(OutRow::typed).collect();
+    let Some(typed) = typed else {
+        return rows;
+    };
+    let marks: Vec<Mark> = typed.iter().map(|t| t.mark.clone()).collect();
+    let Some(since) = (0..5).find_map(|_| read_since(path, &marks)) else {
+        return rows;
+    };
+    // A `user` row counts only for the messages typed before it: the rows
+    // between one message and the next, for the messages up to that one.
+    let mut done = vec![false; rows.len()];
+    for i in 0..rows.len() {
+        let later = since.get(i + 1).map_or(0, |(texts, _)| texts.len());
+        let texts = &since[i].0;
+        let between = &texts[..texts.len().saturating_sub(later)];
+        let open: Vec<usize> = (0..=i).filter(|j| !done[*j]).collect();
+        let queued: Vec<String> = open.iter().map(|j| rows[*j].message().plain()).collect();
+        for (j, had) in open.into_iter().zip(taken(between, &queued)) {
+            done[j] = had;
+        }
+    }
+    let ends: Vec<String> = typed
+        .into_iter()
+        .zip(since)
+        .map(|(t, (_, mark))| as_json(&Typed { mark, ..t }))
+        .collect();
+    let gone: Vec<&OutRow> = (0..rows.len())
+        .filter(|i| done[*i])
+        .map(|i| &rows[i])
+        .collect();
+    let left: Vec<(&OutRow, String)> = (0..rows.len())
+        .filter(|i| !done[*i] && rows[*i].typed != ends[*i])
+        .map(|i| (&rows[i], ends[i].clone()))
+        .collect();
+    if let Err(e) = db.outbox_settle(&gone, &left) {
+        crate::watch::log(&format!("outbox: settle queued messages: {e}"));
+    }
+    let mut keep = done.iter().map(|d| !d);
+    rows.retain(|_| keep.next() == Some(true));
+    rows
+}
+
+/// What `requeue` found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Queue {
+    /// No message waits in an agent's queue.
+    Empty,
+    /// The agent that has them still works, or may.
+    Later,
+    /// It ended without them: they are one `MOVED` message now, `HELD`.
+    Moved,
+}
+
+/// Settle the queued messages of `sess`, and take back those of an agent that
+/// has ended.
+pub fn requeue(db: &Db, sess: &Session) -> Queue {
+    let rows = db.outbox_queued(&sess.id);
+    if rows.is_empty() {
+        return Queue::Empty;
+    }
+    let later = || match settle_queued(db, sess).is_empty() {
+        true => Queue::Empty,
+        false => Queue::Later,
+    };
+    let runs = |r: &OutRow| match r.agent().split_once(' ') {
+        Some((pid, start)) => pid.parse().is_ok_and(|pid| session::pid_alive(pid, start)),
+        // Not known which process has it.
+        None => sess.remote || commands::agent_alive(&sess.name),
+    };
+    if rows.iter().any(runs) {
+        return later();
+    }
+    // Codex's daemon goes on without the pane.
+    match codex_server::turn(sess) {
+        Turn::None => {}
+        Turn::Running(_) => return later(),
+        Turn::Unknown => {
+            let left = settle_queued(db, sess);
+            let old = session::unix_now().saturating_sub(SENDING_SECS);
+            let (failed, rest): (Vec<&OutRow>, Vec<&OutRow>) =
+                left.iter().partition(|r| r.tried_at < old);
+            for r in failed {
+                fail_one(
+                    db,
+                    r,
+                    "Codex did not say whether it has this message; check the chat before sending it again",
+                );
+            }
+            return match rest.is_empty() {
+                true => Queue::Empty,
+                false => Queue::Later,
+            };
+        }
+    }
+    let left = settle_queued(db, sess);
+    if left.is_empty() {
+        return Queue::Empty;
+    }
+    let texts: Vec<String> = left.iter().map(|r| r.message().plain()).collect();
+    match store_moved(db, &sess.id, &texts, &left, None, HELD) {
+        // None: another process has just moved them.
+        Ok(_) => {
+            crate::watch::ensure();
+            Queue::Moved
+        }
+        Err(e) => {
+            crate::watch::log(&format!("outbox: move queued messages: {e}"));
+            Queue::Later
+        }
+    }
+}
+
+/// Fail a queued message, unless it was settled or moved meanwhile.
+fn fail_one(db: &Db, row: &OutRow, error: &str) {
+    if db.outbox_claim(&row.id, QUEUED, FAILED, row.tried_at) {
+        let _ = db.outbox_fail(&row.id, error);
+    }
+}
+
+/// Fail what the agent of `sess`, which was restarted, had in its queue: for a
+/// session whose transcript here can lag.
+pub fn fail_queued(db: &Db, sess: &Session) {
+    for r in settle_queued(db, sess) {
+        fail_one(
+            db,
+            &r,
+            "the agent was restarted; check the chat before sending it again",
+        );
+    }
+}
+
+/// Rohan took `texts` out of the queue of the agent in tmux session `name`.
+pub fn taken_back(name: &str, texts: &[Message]) {
+    if texts.is_empty() {
+        return;
+    }
+    let Some(sess) = spawn::find_session(name) else {
+        return;
+    };
+    let texts: Vec<String> = texts.iter().map(|t| commands::squash(&t.plain())).collect();
+    with_db("take back queued messages", |db| {
+        for r in db.outbox_queued(&sess.id) {
+            let text = commands::squash(&r.message().plain());
+            if texts.iter().any(|t| t.contains(&text)) {
+                db.outbox_remove(&r.id)?;
+            }
+        }
+        Ok(())
+    });
+}
+
+/// Whether an agent that is not the one in `sess`'s pane now has a queued
+/// message: it was stopped, and has not ended yet.
+fn still_ending(db: &Db, sess: &Session) -> bool {
+    let now = commands::agent_process(&sess.name);
+    let rows = db.outbox_queued(&sess.id);
+    let mut agents = rows.iter().map(OutRow::agent);
+    agents.any(|agent| !agent.is_empty() && agent != now)
+}
+
+/// Before any other message is typed into `sess`: send the ones moved to it,
+/// by a switch or from the queue of an agent that ended, each at most once, and
+/// wait for one that is being sent.
 pub fn moved_first(sess: &mut Session) {
     let Ok(db) = Db::open_default() else {
         return;
     };
+    let ending = Instant::now() + ENDING_WAIT;
+    while requeue(&db, sess) == Queue::Later && still_ending(&db, sess) && Instant::now() < ending {
+        std::thread::sleep(Duration::from_millis(250));
+    }
     let deadline = Instant::now() + MOVED_WAIT;
     let mut tried: Vec<String> = Vec::new();
     loop {
@@ -348,6 +698,7 @@ pub fn notify(db: &Db, sess: &Session, text: &str) -> Told {
         }
         Err(e) => Told::Failed(format!("could not keep the notice: {e}")),
     };
+    requeue(db, sess);
     if keeps_notice(db, sess, commands::agent_alive(&sess.name)) {
         return held(add(HELD).map(|_| ()));
     }
@@ -470,13 +821,83 @@ fn can_take(db: &Db, sess: &Session) -> bool {
     }
 }
 
+/// The sessions whose queued messages a thread looks at now.
+static SETTLING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// A session id in `SETTLING`, until dropped.
+struct Settling(String);
+
+impl Settling {
+    fn begin(session_id: &str) -> Option<Self> {
+        let mut ids = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+        let new = ids.get_or_insert_default().insert(session_id.into());
+        new.then(|| Self(session_id.into()))
+    }
+}
+
+impl Drop for Settling {
+    fn drop(&mut self) {
+        let mut ids = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
+        ids.get_or_insert_default().remove(&self.0);
+    }
+}
+
+/// Settle or move the queued messages of `sess`, and fail those that an idle
+/// agent does not have.
+fn look_at_queue(db: &Db, sess: &Session) {
+    // The screen first: what it no longer shows is in the transcript by then.
+    let idle = matches!(try_pane_state(&sess.name), Ok(PaneState::Idle));
+    let none_shown = commands::capture(&sess.name).is_some_and(|s| screen_queue(&s).is_empty());
+    if requeue(db, sess) != Queue::Later || !idle || !none_shown {
+        return;
+    }
+    let old = session::unix_now().saturating_sub(QUEUED_SECS);
+    for r in db.outbox_queued(&sess.id) {
+        if r.tried_at < old {
+            fail_one(
+                db,
+                &r,
+                "typed into the agent, but it is not in its conversation; check the chat before sending it again",
+            );
+        }
+    }
+}
+
+/// `look_at_queue` for every session that has queued messages, each on a thread
+/// of its own.
+fn look_at_queues(rows: &[OutRow]) {
+    let ids: HashSet<&str> = rows
+        .iter()
+        .filter(|r| r.state == QUEUED)
+        .map(|r| r.session_id.as_str())
+        .collect();
+    for id in ids {
+        let Some(sess) = spawn::find_session(id) else {
+            continue;
+        };
+        let Some(settling) = Settling::begin(id) else {
+            continue;
+        };
+        std::thread::spawn(move || {
+            let _settling = settling;
+            match Db::open_default() {
+                Ok(db) => look_at_queue(&db, &sess),
+                Err(e) => crate::watch::log(&format!("outbox: queued messages: {e}")),
+            }
+        });
+    }
+}
+
 /// Called by the watcher every 5 s: send held notices to the sessions that
-/// can take them now, and settle rows nobody works on any more.
+/// can take them now, settle queued messages, and settle rows nobody works on
+/// any more.
 pub fn tick(db: &Db, now: u64) {
     settle_dead(db);
     let _ = db.outbox_forget(now.saturating_sub(KEEP_SECS));
     let mut held: Vec<(String, Vec<OutRow>)> = Vec::new();
-    for row in db.outbox_rows() {
+    let rows = db.outbox_rows();
+    look_at_queues(&rows);
+    for row in rows {
         if row.state == SENDING {
             if now.saturating_sub(row.tried_at) > SENDING_SECS {
                 let _ = db.outbox_fail(
@@ -633,7 +1054,7 @@ mod tests {
     fn moved(queued: &[&str], cut_off: Option<&str>) -> (Option<String>, Vec<OutRow>) {
         let db = Db::open_in_memory().unwrap();
         let queued: Vec<String> = queued.iter().map(|t| t.to_string()).collect();
-        let stored = store_moved(&db, "s", &queued, cut_off).unwrap();
+        let stored = store_moved(&db, "s", &queued, &[], cut_off, SENDING).unwrap();
         let rows = db.outbox_rows();
         if let Some((id, text)) = &stored {
             let row = db.outbox_row(id).unwrap();
@@ -682,7 +1103,7 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let s = Session::new("m".into(), "p".into(), "/tmp".into(), Backend::Pi);
         assert!(!keeps_notice(&db, &s, true));
-        store_moved(&db, &s.id, &["a".to_string()], None).unwrap();
+        store_moved(&db, &s.id, &["a".to_string()], &[], None, SENDING).unwrap();
         assert!(keeps_notice(&db, &s, true));
         assert_eq!(notify(&db, &s, "news"), Told::Held);
         let states: Vec<_> = db
@@ -694,6 +1115,152 @@ mod tests {
             states,
             [(MOVED.into(), SENDING.into()), (NOTICE.into(), HELD.into())]
         );
+    }
+
+    #[test]
+    fn taken_matches_whole_lines() {
+        let taken = |rows: &[&str], queued: &[&str]| {
+            let own = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            super::taken(&own(rows), &own(queued))
+        };
+        assert_eq!(taken(&["yesterday"], &["yes"]), [false]);
+        assert_eq!(taken(&["yes"], &["yes", "yes"]), [true, false]);
+        assert_eq!(taken(&["yes", "yes"], &["yes", "yes"]), [true, true]);
+        assert_eq!(taken(&["a\n\nb"], &["a", "b"]), [true, true]);
+        assert_eq!(taken(&["a\n\nb"], &["b", "a", "a"]), [true, true, false]);
+        assert_eq!(taken(&["x\ty"], &["x    y"]), [true]);
+        assert_eq!(taken(&["b", "a"], &["a", "b"]), [true, true]);
+        // The whole row is the better proof.
+        assert_eq!(taken(&["a\nb", "a"], &["a", "a\nb"]), [true, true]);
+        assert_eq!(taken(&["is it done"], &["is it done?"]), [true]);
+        assert_eq!(taken(&["!!"], &["??"]), [false]);
+    }
+
+    /// A pi session with a transcript of its own, removed when dropped.
+    struct PiSession(Session);
+
+    impl PiSession {
+        fn new(name: &str) -> Self {
+            let s = Session::new(name.into(), "p".into(), "/tmp".into(), Backend::Pi);
+            std::fs::create_dir_all(s.pi_session_dir()).unwrap();
+            let own = Self(s);
+            own.write("{\"type\":\"session\"}\n");
+            own
+        }
+
+        fn file(&self) -> std::path::PathBuf {
+            self.0.pi_session_dir().join("a.jsonl")
+        }
+
+        fn write(&self, line: &str) {
+            use std::io::Write;
+            let mut f = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(self.file())
+                .unwrap();
+            f.write_all(line.as_bytes()).unwrap();
+        }
+
+        /// The agent takes `text` in.
+        fn takes(&self, text: &str) {
+            let row = serde_json::json!({"type": "message",
+                "message": {"role": "user", "content": [{"type": "text", "text": text}]}});
+            self.write(&format!("{row}\n"));
+        }
+
+        /// `text` was typed into process `agent` just now.
+        fn typed(&self, db: &Db, text: &str, agent: &str) {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut row = OutRow::new(id, &self.0.id, MOVED, text, QUEUED);
+            row.typed = as_json(&Typed {
+                mark: commands::mark_at(Some(self.file())),
+                agent: agent.into(),
+            });
+            assert!(db.outbox_add(&row).unwrap());
+        }
+    }
+
+    impl Drop for PiSession {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.0.pi_session_dir());
+        }
+    }
+
+    fn texts(rows: &[OutRow]) -> Vec<&str> {
+        rows.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    #[test]
+    fn settle_queued_reads_a_row_once() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("settle-once");
+        s.typed(&db, "yes", "1 0");
+        s.typed(&db, "wait", "1 0");
+        s.takes("yes");
+        assert_eq!(texts(&settle_queued(&db, &s.0)), ["wait"]);
+        s.typed(&db, "yes", "1 0");
+        assert_eq!(texts(&settle_queued(&db, &s.0)), ["wait", "yes"]);
+        s.takes("yes");
+        assert_eq!(texts(&settle_queued(&db, &s.0)), ["wait"]);
+        s.takes("wait");
+        assert!(settle_queued(&db, &s.0).is_empty());
+        assert!(db.outbox_rows().is_empty());
+    }
+
+    #[test]
+    fn a_row_counts_only_for_messages_typed_before_it() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("settle-order");
+        s.typed(&db, "first", "1 0");
+        s.takes("again");
+        s.typed(&db, "again", "1 0");
+        s.takes("first");
+        assert_eq!(texts(&settle_queued(&db, &s.0)), ["again"]);
+    }
+
+    #[test]
+    fn a_dead_agents_queue_is_moved_once() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("dead-agent");
+        s.typed(&db, "one", "1 0");
+        s.typed(&db, "two", "1 0");
+        assert_eq!(requeue(&db, &s.0), Queue::Moved);
+        let rows = db.outbox_rows();
+        assert_eq!(texts(&rows), ["one\n\ntwo"]);
+        assert_eq!(
+            (rows[0].kind.as_str(), rows[0].state.as_str()),
+            (MOVED, HELD)
+        );
+        assert_eq!(requeue(&db, &s.0), Queue::Empty);
+        assert_eq!(db.outbox_rows(), rows);
+    }
+
+    #[test]
+    fn a_queue_goes_before_a_prompt_stored_in_the_same_second() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("same-second");
+        s.typed(&db, "one", "1 0");
+        store_moved(&db, &s.0.id, &[], &[], Some("go on"), HELD).unwrap();
+        assert_eq!(requeue(&db, &s.0), Queue::Moved);
+        assert_eq!(texts(&db.outbox_moved(&s.0.id)), ["one", "go on"]);
+    }
+
+    #[test]
+    fn a_running_agents_queue_stays() {
+        let db = Db::open_in_memory().unwrap();
+        let s = PiSession::new("running-agent");
+        s.typed(&db, "one", session::this_process());
+        s.typed(&db, "two", session::this_process());
+        s.takes("one");
+        assert_eq!(requeue(&db, &s.0), Queue::Later);
+        let rows = db.outbox_rows();
+        assert_eq!(
+            (texts(&rows), rows[0].state.as_str()),
+            (vec!["two"], QUEUED)
+        );
+        s.takes("two");
+        assert_eq!(requeue(&db, &s.0), Queue::Empty);
     }
 
     #[test]

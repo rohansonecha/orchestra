@@ -7,6 +7,7 @@
 // and directories orchestra did not create.
 
 use crate::artifact;
+use crate::commands;
 use crate::db::Db;
 use crate::paths;
 use crate::session::{self, Session};
@@ -94,7 +95,7 @@ fn delete_one(db: &Db, s: &Session, out: &mut Deleted) {
     let name = &s.name;
     let member = db.task_for_session(&s.id);
     let mut logs = Vec::new();
-    if session::kill_tmux(name) {
+    if commands::end_agent(s) {
         logs.push(format!("tmux '{name}' killed"));
     } else {
         logs.push(format!(

@@ -131,7 +131,7 @@ fn deleted(sess: &Session) -> bool {
     if spawn::find_session(&sess.id).is_some() {
         return false;
     }
-    session::kill_tmux(&sess.name);
+    commands::end_agent(sess);
     let _ = std::fs::remove_file(session::ready_marker(&sess.name));
     true
 }

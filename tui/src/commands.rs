@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::delivery_log;
@@ -857,7 +858,8 @@ pub fn claim_send(state: &AtomicU8, to: u8) -> bool {
         .is_ok()
 }
 
-/// Where a Claude transcript ended before a message was typed.
+/// Where a transcript ended before a message was typed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Mark {
     path: Option<PathBuf>,
     len: u64,
@@ -865,9 +867,16 @@ pub struct Mark {
     since: String,
 }
 
+impl Mark {
+    /// Whether both are at the same byte of the same file.
+    pub(crate) fn same_place(&self, other: &Mark) -> bool {
+        self.path == other.path && self.len == other.len
+    }
+}
+
 /// The transcript of `sess` as it is now, at the id Claude Code may have
 /// moved it to (nothing is saved).
-fn current_transcript(sess: &Session) -> Option<PathBuf> {
+pub(crate) fn current_transcript(sess: &Session) -> Option<PathBuf> {
     switch::native_transcript(&session::followed(sess, &session::claude_procs()))
 }
 
@@ -875,7 +884,7 @@ fn mark(sess: &Session) -> Mark {
     mark_at(current_transcript(sess))
 }
 
-fn mark_at(path: Option<PathBuf>) -> Mark {
+pub(crate) fn mark_at(path: Option<PathBuf>) -> Mark {
     let len = path
         .as_ref()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -891,19 +900,26 @@ fn mark_at(path: Option<PathBuf>) -> Mark {
 
 /// The complete rows of the transcript at `path` written after `m`.
 fn rows_after(path: &Path, m: &Mark) -> Vec<Value> {
+    rows_since(path, m).map_or_else(Vec::new, |(rows, _)| rows)
+}
+
+/// `rows_after`, and a mark at the end of the last complete line, with the
+/// same `since`; None when the file cannot be read.
+pub(crate) fn rows_since(path: &Path, m: &Mark) -> Option<(Vec<Value>, Mark)> {
     use std::io::{Read, Seek, SeekFrom};
     let same = m.path.as_deref() == Some(path);
+    let start = if same { m.len } else { 0 };
     let mut bytes = Vec::new();
-    let read = std::fs::File::open(path).and_then(|mut f| {
-        f.seek(SeekFrom::Start(if same { m.len } else { 0 }))?;
-        f.read_to_end(&mut bytes)
-    });
-    if read.is_err() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&bytes)
+    std::fs::File::open(path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(start))?;
+            f.read_to_end(&mut bytes)
+        })
+        .ok()?;
+    // A row still being written has no line end: the next read has it.
+    bytes.truncate(bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+    let rows = String::from_utf8_lossy(&bytes)
         .lines()
-        // A row still being written is not complete JSON: the next read has it.
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .filter(|r| {
             same || r
@@ -911,7 +927,13 @@ fn rows_after(path: &Path, m: &Mark) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .is_some_and(|t| t >= m.since.as_str())
         })
-        .collect()
+        .collect();
+    let end = Mark {
+        path: Some(path.into()),
+        len: start + bytes.len() as u64,
+        since: m.since.clone(),
+    };
+    Some((rows, end))
 }
 
 fn new_rows(sess: &Session, m: &Mark) -> Vec<Value> {
@@ -1734,6 +1756,13 @@ fn send_checked_now(
             true => Err(not_taken(name)),
             false => Ok(()),
         },
+        (Some(s), Some(m), _) if !leaves_no_row(text) => {
+            let taken = wait_for_empty_box(name, &pane, backend, text);
+            if taken.is_ok() && !crate::outbox::has_taken(s, m, text) {
+                crate::outbox::keep_typed(s, m.clone(), message);
+            }
+            taken
+        }
         _ => wait_for_empty_box(name, &pane, backend, text),
     };
     delivery_log::step("receipt");
@@ -1943,6 +1972,9 @@ pub struct PaneProcs {
     /// The tmux session's id (e.g. `$12`), read with the pane: a session
     /// created later under the same name has another id.
     pub session_id: Option<String>,
+    /// The agent's own process: the first one below the pane's for which
+    /// `is_agent` holds.
+    pub agent: Option<u32>,
 }
 
 /// The pane fields of `pane_reply`'s display-message line
@@ -1985,6 +2017,7 @@ pub(crate) fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
         pane_read: false,
         created,
         session_id,
+        agent: None,
     };
     // Build a parent→children map from /proc/*/stat (field 4 is ppid, and
     // /proc/<pid>/stat is in every Linux /proc). The /proc/<pid>/task/<tid>/children
@@ -2004,6 +2037,8 @@ pub(crate) fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
                 .collect();
             if p == pid {
                 procs.pane_read = true;
+            } else if procs.agent.is_none() && is_agent(&args) {
+                procs.agent = Some(p);
             }
             procs.argv.push(args);
         }
@@ -2042,19 +2077,40 @@ pub fn runs_agent(procs: &PaneProcs) -> bool {
     if !procs.dead && procs.pane_read && procs.argv.first().is_some_and(|a| is_link(a, None)) {
         return true;
     }
-    !procs.dead
-        && procs.argv.iter().skip(1).any(|argv| {
-            argv.first()
-                .and_then(|a0| Path::new(a0).file_name())
-                .and_then(|f| f.to_str())
-                .is_some_and(|name| {
-                    let helper = name == "orchestra"
-                        && argv
-                            .get(1)
-                            .is_some_and(|c| WRAPPER_COMMANDS.contains(&c.as_str()));
-                    !helper && !WRAPPER_PROCS.contains(&name)
-                })
+    !procs.dead && procs.argv.iter().skip(1).any(|argv| is_agent(argv))
+}
+
+/// Whether a process below the pane's own is the agent, or was started by it:
+/// not a wrapper helper.
+fn is_agent(argv: &[String]) -> bool {
+    argv.first()
+        .and_then(|a0| Path::new(a0).file_name())
+        .and_then(|f| f.to_str())
+        .is_some_and(|name| {
+            let helper = name == "orchestra"
+                && argv
+                    .get(1)
+                    .is_some_and(|c| WRAPPER_COMMANDS.contains(&c.as_str()));
+            !helper && !WRAPPER_PROCS.contains(&name)
         })
+}
+
+/// The agent's process in tmux session `name` as `<pid> <start>`
+/// (`session::pid_start`); empty when it is not known.
+pub(crate) fn agent_process(name: &str) -> String {
+    pane_reply(name)
+        .and_then(|r| procs_from_reply(&r))
+        .and_then(|p| p.agent)
+        .and_then(|pid| Some(format!("{pid} {}", session::pid_start(pid)?)))
+        .unwrap_or_default()
+}
+
+/// Stop the agent of `sess`: its tmux session, and the turn that Codex's own
+/// daemon would go on with. True when the tmux session was there.
+pub fn end_agent(sess: &Session) -> bool {
+    let killed = session::kill_tmux(&sess.name);
+    crate::codex_server::end_turn(sess);
+    killed
 }
 
 /// Whether the pane in `procs` runs an agent, from a scan where /proc was
@@ -2301,6 +2357,7 @@ pub fn pull_queued(name: &str, backend: Backend, transcript: Option<&Path>) -> P
     if let Err(e) = pull_queued_into(name, backend, transcript, &mut out) {
         out.error = Some(e);
     }
+    crate::outbox::taken_back(name, &out.texts);
     out
 }
 
@@ -2822,6 +2879,7 @@ mod tests {
             pane_read: !argv.is_empty(),
             created: None,
             session_id: None,
+            agent: None,
         }
     }
 
@@ -3049,6 +3107,7 @@ mod tests {
             pane_read: false,
             created: None,
             session_id: None,
+            agent: None,
         };
         assert_eq!(pane_runs(&s, &p), Ok(()));
         p.cwd = Some("/".into());
@@ -3456,6 +3515,28 @@ mod tests {
         assert!(!row_is(&rows_after(&moved, &m), "yes"));
         std::fs::write(&moved, new).unwrap();
         assert!(row_is(&rows_after(&moved, &m), "yes"));
+    }
+
+    #[test]
+    fn rows_since_ends_at_a_complete_line() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jsonl");
+        std::fs::write(&path, "{\"n\":0}\n").unwrap();
+        let read = |m: &Mark| {
+            let (rows, end) = rows_since(&path, m).unwrap();
+            let rows: Vec<_> = rows.iter().map(|r| r["n"].as_u64().unwrap()).collect();
+            (rows, end)
+        };
+        let m = mark_at(Some(path.clone()));
+        let mut f = std::fs::File::options().append(true).open(&path).unwrap();
+        f.write_all(b"{\"n\":1}\n{\"n\"").unwrap();
+        let (rows, end) = read(&m);
+        assert_eq!((rows, &end.since), (vec![1], &m.since));
+        assert_eq!(read(&end).0, [0; 0]);
+        f.write_all(b":2}\n").unwrap();
+        assert_eq!(read(&end).0, [2]);
+        assert!(rows_since(&dir.path().join("none"), &m).is_none());
     }
 
     #[test]

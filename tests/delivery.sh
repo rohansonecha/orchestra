@@ -9,11 +9,11 @@
 #                                     phone, images, first, board, notices,
 #                                     marks, suspend, broken, stall, stop,
 #                                     queued, switched, switched_held,
-#                                     switched_twice)
+#                                     switched_twice, memory)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued switched switched_held switched_twice"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued switched switched_held switched_twice memory"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -62,8 +62,13 @@ echo "${!#}" >> "$HOME/fake-entered"
 printf '%s\n' hello pi box
 exec sleep 600
 EOF
+# Its daemon runs while fake-daemon exists.
 cat > "$HOME/bin/codex" <<EOF
 #!/bin/bash
+if [ "\$1" = app-server ]; then
+    [ -e "\$HOME/fake-daemon" ] || exit 1
+    exec python3 "$TESTS/lib/fake-codex-proxy.py"
+fi
 exec python3 "$TESTS/lib/fake-agent.py" codex "\$@"
 EOF
 chmod +x "$HOME/bin/claude" "$HOME/bin/pi" "$HOME/bin/codex"
@@ -1129,6 +1134,172 @@ test_switched_twice() {
     check "g: no row left" "$(rows_left)" ""
     check "g: typed once" "$(entered)" $'one g\n\ntwo g'
     check "g: one user row" "$(agent_rows codex user "one g" "two g")" 1
+}
+# A <pi|codex> that works on "work <case>" and keeps what comes now in its
+# queue. It starts with a transcript of its own; the files of the cases before
+# are gone.
+busy_agent() { # busy_agent <case> <pi|codex>
+    until_true 30 chat_field_is switching None || true
+    let_go
+    reset box
+    # After the reset: nothing types into the agent any more.
+    outbox "delete from outbox" 2>/dev/null || true
+    rm -rf "$HOME/.codex/sessions" "$HOME/.orchestra/pi-sessions/$ID"
+    python3 - "$STATE" "$HOME" "$2" <<'EOF'
+import json, os, sys
+state_file, home, agent = sys.argv[1:]
+with open(state_file) as f:
+    state = json.load(f)
+state["backend"] = agent
+at = "2026-12-01T00:00:00.000Z"
+if agent == "pi":
+    path = f"{home}/.orchestra/pi-sessions/{state['id']}/a.jsonl"
+    del state["external_id"]
+    head = {"type": "session", "version": 3, "id": "s1", "timestamp": at, "cwd": state["worktree_path"]}
+else:
+    thread = state["external_id"] = "0197aaaa-1111-7222-8333-444444444444"
+    path = f"{home}/.codex/sessions/2026/12/01/rollout-2026-12-01T00-00-00-{thread}.jsonl"
+    meta = {"id": thread, "timestamp": at, "cwd": state["worktree_path"], "source": "cli"}
+    head = {"timestamp": at, "type": "session_meta", "payload": meta}
+os.makedirs(os.path.dirname(path), exist_ok=True)
+with open(path, "w") as f:
+    f.write(json.dumps(head) + "\n")
+with open(state_file, "w") as f:
+    json.dump(state, f)
+EOF
+    touch "$HOME/fake-hold" "$HOME/fake-queue"
+    send "work $1"
+    until_true 20 screen_has "Working..." || true
+    check "$1: $2 works" "$(until_true 20 outbox_is "1=1" 0 && echo yes) $(agent_rows "$2" user "work $1")" "yes 1"
+}
+# The agent ends its work, and the next one does not wait.
+let_go() { rm -f "$HOME/fake-hold" "$HOME/fake-queue" "$HOME/fake-take"; }
+queue_up() { # queue_up <text>...: into the busy agent, one after the other
+    local text n
+    for text in "$@"; do
+        n="$(outbox "select count(*) from outbox where state='queued'")"
+        reply "$text" "memory-$RANDOM-$RANDOM" > /dev/null
+        until_true 30 outbox_is "state='queued'" $((n + 1)) || true
+    done
+    until_true 10 outbox_is "state='sending'" 0 || true
+}
+# Without the marks around a paste (message.rs).
+queued_rows() { outbox "select kind, state, text from outbox order by created_at, rowid" | tr -d '\2\3' | paste -sd' '; }
+# Each text is in one `user` row of the agent, and no outbox row is left.
+once() { # once <case> <pi|codex> <text>...
+    local c="$1" agent="$2" text; shift 2
+    for text in "$@"; do until_true 40 agent_rows_are 1 "$agent" user "$text" || true; done
+    check "$c: no row left" "$(rows_left)" ""
+    # A second one would come with the watcher's next look.
+    sleep 6
+    for text in "$@"; do check "$c: \"$text\" once" "$(agent_rows "$agent" user "$text")" 1; done
+}
+tmux_gone() { ! tmux has-session -t =fake 2>/dev/null; }
+stop_busy() { # stop_busy <case>
+    check "$1: stop" "$(chat_post stop)" yes
+    until_true 20 tmux_gone || true
+    let_go
+}
+stop_and_start() { stop_busy "$1"; check "$1: start" "$(chat_post resume)" yes; }
+switched_to() { # switched_to <case> <model> <field> <value>
+    switch_to "$1" "$2"
+    until_true 30 field_is "$3" "$4" || true
+    until_true 30 chat_field_is switching None || true
+    let_go
+}
+fake_agent_pid() {
+    local f
+    for f in $(grep -lszxF -- "HOME=$HOME" /proc/[0-9]*/environ 2>/dev/null); do
+        f="${f%/environ}"
+        [[ "$(tr '\0' ' ' 2>/dev/null < "$f/cmdline")" != "python3 "*fake-agent.py* ]] || echo "${f#/proc/}"
+    done
+}
+
+# pi and Codex keep a message in memory until their next step.
+test_memory() {
+    echo "--- a message in the queue of a pi or Codex that ends ---"
+    start_serve
+    local c agent
+
+    for agent in pi codex; do
+        c=a; [ "$agent" = pi ] || c=b
+        busy_agent "$c" "$agent"
+        queue_up "one $c" "two $c"
+        check "$c: kept" "$(queued_rows)" "moved|queued|one $c moved|queued|two $c"
+        check "$c: not in the chat's outbox" \
+            "$(messages | python3 -c 'import json, sys; print(json.load(sys.stdin)["outbox"])')" "[]"
+        stop_and_start "$c"
+        once "$c" "$agent" "one $c" "two $c"
+        check "$c: as one message, in order" "$(agent_rows "$agent" user "one $c"$'\n\n'"two $c")" 1
+    done
+
+    busy_agent c pi; queue_up "one c"
+    switched_to c "pi:sail/zai/GLM" model "sail/zai/GLM"
+    once c pi "one c"
+
+    busy_agent d pi; queue_up "one d"
+    switched_to d codex backend codex
+    once d codex "one d"
+    busy_agent d2 codex; queue_up "one d2"
+    switched_to d2 pi backend pi
+    once d2 pi "one d2"
+
+    busy_agent e pi; queue_up "one e"
+    # A younger tmux session counts as running.
+    sleep 10
+    kill -9 $(fake_agent_pid)
+    let_go
+    "$BIN" resume fake > /dev/null
+    once e pi "one e"
+
+    busy_agent f pi; queue_up "one f"
+    let_go
+    once f pi "one f"
+    stop_and_start f
+    until_true 30 pi_is_idle || true
+    once "f, started again" pi "one f"
+
+    busy_agent g pi; queue_up "yes" "yes"
+    touch "$HOME/fake-take"
+    until_true 20 outbox_is "state='queued'" 1 || true
+    check "g: one is taken in" "$(queued_rows) $(agent_rows pi user yes)" "moved|queued|yes 1"
+    stop_and_start g
+    until_true 40 agent_rows_are 2 pi user yes || true
+    check "g: no row left" "$(rows_left)" ""
+    sleep 6
+    check "g: both, and no third" "$(agent_rows pi user yes)" 2
+
+    touch "$HOME/fake-daemon"
+    busy_agent h codex; queue_up "one h"
+    rm -f "$HOME/fake-proxy-calls"
+    switched_to h pi backend pi
+    once h pi "one h"
+    check "h: the daemon's turn is interrupted once" "$(count turn/interrupt "$HOME/fake-proxy-calls")" 1
+    rm "$HOME/fake-daemon"
+
+    busy_agent i pi; queue_up "one i"
+    stop_busy i
+    rm "$HOME/fake-entered"
+    reply "two i" memory-msg-i > /dev/null
+    once i pi "one i" "two i"
+    check "i: in order" "$(entered)" $'one i\ntwo i'
+
+    answering k pi
+    touch "$HOME/fake-queue"
+    queue_up "later k"
+    check "k: kept" "$(queued_rows)" "moved|queued|later k"
+    rm "$HOME/fake-entered"
+    switched_to k "pi:sail/zai/GLM" model "sail/zai/GLM"
+    once k pi "later k" "$(prompt_for "one k")"
+    check "k: the queue, then the prompt" "$(entered)" "later k"$'\n'"$(prompt_for "one k")"
+
+    # No outbox row of its own.
+    busy_agent j pi
+    send "[orchestra] news j"
+    check "j: exit 0" "$RC $OUT" "0 fake is already running."
+    check "j: kept" "$(queued_rows)" "moved|queued|[orchestra] news j"
+    stop_and_start j
+    once j pi "[orchestra] news j"
 }
 arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 

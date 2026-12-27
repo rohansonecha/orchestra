@@ -56,11 +56,13 @@ CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
     kind TEXT NOT NULL,   -- reply | notice
     text TEXT NOT NULL,
-    state TEXT NOT NULL,  -- sending | failed | held
+    state TEXT NOT NULL,  -- sending | failed | held | queued
     error TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL, tried_at INTEGER NOT NULL DEFAULT 0,
     tries INTEGER NOT NULL DEFAULT 0,
-    owner TEXT NOT NULL DEFAULT ''  -- the process sending it, `<pid> <start>`
+    owner TEXT NOT NULL DEFAULT '',  -- the process sending it, `<pid> <start>`
+    -- queued: where the transcript ended and which process has it, as JSON
+    typed TEXT NOT NULL DEFAULT ''
 );
 -- Ids of delivered messages, so one sent again is not delivered again.
 CREATE TABLE IF NOT EXISTS outbox_done (id TEXT PRIMARY KEY, at INTEGER NOT NULL);
@@ -171,7 +173,7 @@ fn remote_from_row(r: &rusqlite::Row) -> rusqlite::Result<RemoteBox> {
 }
 
 const OUTBOX_COLUMNS: &str =
-    "id, session_id, kind, text, state, error, created_at, tried_at, tries, owner";
+    "id, session_id, kind, text, state, error, created_at, tried_at, tries, owner, typed";
 
 fn out_from_row(r: &rusqlite::Row) -> rusqlite::Result<OutRow> {
     Ok(OutRow {
@@ -185,6 +187,7 @@ fn out_from_row(r: &rusqlite::Row) -> rusqlite::Result<OutRow> {
         tried_at: r.get::<_, i64>(7)? as u64,
         tries: r.get::<_, i64>(8)? as u64,
         owner: r.get(9)?,
+        typed: r.get(10)?,
     })
 }
 
@@ -926,6 +929,7 @@ impl Db {
         tx.execute_batch(REMOTE_TABLE)?;
         tx.commit()?;
         self.add_column("outbox", "owner", "TEXT NOT NULL DEFAULT ''")?;
+        self.add_column("outbox", "typed", "TEXT NOT NULL DEFAULT ''")?;
         self.add_remote_columns()?;
         self.conn.execute_batch("PRAGMA foreign_keys = ON")?;
         self.ensure_project("default")?;
@@ -1247,7 +1251,7 @@ impl Db {
         let n = self.conn.execute(
             &format!(
                 "INSERT OR IGNORE INTO outbox ({OUTBOX_COLUMNS})
-                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11
                  WHERE NOT EXISTS (SELECT 1 FROM outbox_done WHERE id = ?1)"
             ),
             params![
@@ -1260,7 +1264,8 @@ impl Db {
                 r.created_at as i64,
                 r.tried_at as i64,
                 r.tries as i64,
-                r.owner
+                r.owner,
+                r.typed
             ],
         )?;
         // Only Rohan's board and phone messages are `REPLY` rows.
@@ -1401,14 +1406,72 @@ impl Db {
         read().unwrap_or_default()
     }
 
-    /// What a switch took from Claude Code's queue for this session's agent
-    /// and is still to be sent, oldest first.
+    /// What was typed into this session's busy agent and is not known to be in
+    /// its conversation yet, oldest first.
+    pub fn outbox_queued(&self, session_id: &str) -> Vec<OutRow> {
+        let mut rows = self.outbox_rows();
+        rows.retain(|r| r.session_id == session_id && r.state == crate::outbox::QUEUED);
+        rows
+    }
+
+    /// Remove the queued rows `gone`, and set `typed` of the rows `left`, each
+    /// only while it is still the value that was read.
+    pub fn outbox_settle(
+        &self,
+        gone: &[&OutRow],
+        left: &[(&OutRow, String)],
+    ) -> rusqlite::Result<()> {
+        if gone.is_empty() && left.is_empty() {
+            return Ok(());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for r in gone {
+            tx.execute(
+                "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'",
+                params![r.id],
+            )?;
+        }
+        for (r, typed) in left {
+            tx.execute(
+                "UPDATE outbox SET typed = ?3 WHERE id = ?1 AND typed = ?2",
+                params![r.id, r.typed, typed],
+            )?;
+        }
+        tx.commit()
+    }
+
+    /// Put the rows `add` in place of the queued rows `remove`, and on the
+    /// disk. False, with nothing changed, when one of those is not there any
+    /// more: another process has moved or settled it.
+    pub fn outbox_replace(&self, remove: &[String], add: &[OutRow]) -> rusqlite::Result<bool> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        for id in remove {
+            let gone = tx.execute(
+                "DELETE FROM outbox WHERE id = ?1 AND state = 'queued'",
+                params![id],
+            )?;
+            if gone == 0 {
+                // Dropped without a commit: rolled back.
+                return Ok(false);
+            }
+        }
+        for r in add {
+            self.outbox_insert(r)?;
+        }
+        tx.commit()?;
+        self.sync("moved messages");
+        Ok(true)
+    }
+
+    /// What was moved to this session's agent, from the queue of the one before
+    /// it, and is still to be sent, oldest first. Not a queued row: the agent
+    /// has that one.
     pub fn outbox_moved(&self, session_id: &str) -> Vec<OutRow> {
         let mut rows = self.outbox_rows();
         rows.retain(|r| {
             r.session_id == session_id
                 && r.kind == crate::outbox::MOVED
-                && r.state != crate::outbox::FAILED
+                && [crate::outbox::SENDING, crate::outbox::HELD].contains(&r.state.as_str())
         });
         rows
     }
@@ -3193,6 +3256,7 @@ mod tests {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch(
             "ALTER TABLE outbox DROP COLUMN owner;
+             ALTER TABLE outbox DROP COLUMN typed;
              INSERT INTO outbox (id, session_id, kind, text, state, created_at)
              VALUES ('m1', 's1', 'reply', 'hello', 'failed', 1);",
         )
@@ -3223,6 +3287,39 @@ mod tests {
         assert_eq!(m.len(), 1, "{m:?}");
         assert_eq!(m[0].text, "go ahead");
         assert_eq!(m[0].via, "in the task's chat");
+    }
+
+    #[test]
+    fn queued_rows_move_once() {
+        use crate::outbox::{HELD, MOVED, QUEUED};
+        let db = Db::open_in_memory().unwrap();
+        let row = |id: &str, state: &str| OutRow {
+            typed: "a".into(),
+            ..OutRow::new(id.into(), "s", MOVED, id, state)
+        };
+        for id in ["q1", "q2", "q3"] {
+            db.outbox_add(&row(id, QUEUED)).unwrap();
+        }
+        assert!(db.outbox_moved("s").is_empty(), "the agent has them");
+
+        let queued = db.outbox_queued("s");
+        db.outbox_settle(&[], &[(&queued[2], "b".into())]).unwrap();
+        // Read before that: neither is changed on what is old by now.
+        db.outbox_settle(&[], &[(&queued[2], "c".into())]).unwrap();
+        assert_eq!(db.outbox_row("q3").unwrap().typed, "b");
+        db.outbox_settle(&[&queued[2]], &[]).unwrap();
+        assert!(db.outbox_row("q3").is_none());
+
+        let ids = ["q1".to_string(), "q2".to_string()];
+        assert!(db.outbox_replace(&ids, &[row("m1", HELD)]).unwrap());
+        assert!(!db.outbox_replace(&ids, &[row("m2", HELD)]).unwrap());
+        let left: Vec<_> = db.outbox_rows().into_iter().map(|r| r.id).collect();
+        assert_eq!(left, ["m1"]);
+        // One of two is gone: the other one stays.
+        db.outbox_add(&row("q4", QUEUED)).unwrap();
+        let ids = ["q4".to_string(), "q1".to_string()];
+        assert!(!db.outbox_replace(&ids, &[row("m3", HELD)]).unwrap());
+        assert!(db.outbox_row("q4").is_some() && db.outbox_row("m3").is_none());
     }
 
     #[test]
