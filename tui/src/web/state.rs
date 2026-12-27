@@ -492,13 +492,20 @@ impl Facts {
     /// gives them.
     fn task_need(&self, t: &TaskRecord, members: &[&Member]) -> Option<Why> {
         let first = members[0];
-        if let Some(why) = self.doc_need(t, &first.session_id) {
+        let chat = &first.session_id;
+        let doc = self.doc_need(t, chat);
+        // A prompt first: it keeps the orchestrator from acting on an answer
+        // about the document. A document that does not notify hides nothing
+        // that does.
+        let orchestrates = first.role == Role::Orchestrator;
+        let prompt = || self.prompt_need(chat).filter(|_| orchestrates);
+        let ask = || self.ask_need(chat).filter(|_| orchestrates);
+        let pushes = doc.as_ref().is_some_and(|d| d.push);
+        if let Some(why) = prompt()
+            .or_else(|| if pushes { None } else { ask() })
+            .or(doc)
+        {
             return Some(why);
-        }
-        if first.role == Role::Orchestrator {
-            if let Some(why) = self.orchestrator_need(&first.session_id) {
-                return Some(why);
-            }
         }
         let quiet = |why, kind, m: &Member| Some(Why::quiet(&t.id, why, kind, &m.session_id));
         for m in members {
@@ -537,39 +544,43 @@ impl Facts {
         })
     }
 
-    /// What a task's or a project's orchestrator waits for Rohan with: a
-    /// prompt on its screen, or a question it asked.
-    fn orchestrator_need(&self, chat: &str) -> Option<Why> {
-        let seen = self.seen.get(chat)?;
-        let (why, key, short, urgent) = if seen.status == "waiting" {
-            let prompt = seen.prompt.clone().unwrap_or_default();
-            let short = if prompt.form {
-                ASKS
-            } else {
-                "Waits for your answer"
-            };
-            let key = format!("prompt:{chat}:{}", prompt.id);
-            (ASKS.into(), key, short, prompt.urgent)
-        } else {
-            let ask = self.asks.get(chat)?;
-            let key = format!("ask:{chat}:{}", ask.at);
-            (ask.text.clone(), key, HAS_QUESTION, false)
-        };
+    /// The prompt on the screen of a task's or a project's orchestrator.
+    fn prompt_need(&self, chat: &str) -> Option<Why> {
+        let seen = self.seen.get(chat).filter(|s| s.status == "waiting")?;
+        let prompt = seen.prompt.clone().unwrap_or_default();
         Some(Why {
-            why,
+            why: ASKS.into(),
             kind: "answer",
             chat: Some(chat.into()),
             push: true,
-            key,
-            short,
-            urgent,
+            key: format!("prompt:{chat}:{}", prompt.id),
+            short: if prompt.form {
+                ASKS
+            } else {
+                "Waits for your answer"
+            },
+            urgent: prompt.urgent,
+        })
+    }
+
+    /// The question such an orchestrator asked with `orchestra project ask`.
+    fn ask_need(&self, chat: &str) -> Option<Why> {
+        let ask = self.asks.get(chat)?;
+        Some(Why {
+            why: ask.text.clone(),
+            kind: "answer",
+            chat: Some(chat.into()),
+            push: true,
+            key: format!("ask:{chat}:{}", ask.at),
+            short: HAS_QUESTION,
+            urgent: false,
         })
     }
 
     /// What a chat in no task waits for Rohan with.
     fn chat_need(&self, s: &Session) -> Option<Why> {
         if self.board.leads.iter().any(|l| l.session_id == s.id) {
-            if let Some(why) = self.orchestrator_need(&s.id) {
+            if let Some(why) = self.prompt_need(&s.id).or_else(|| self.ask_need(&s.id)) {
                 return Some(why);
             }
         }
@@ -930,8 +941,11 @@ mod tests {
         let b = Board::new();
         assert!(b.facts().needs().is_empty());
         b.plan(READY, 1);
-        // Before a prompt of its orchestrator.
+        // After a prompt of its orchestrator, before its question.
         let n = b.need(&[(&b.orch, waiting("Run it?"))]);
+        assert!(n.key.starts_with("prompt:") && n.push, "{}", n.key);
+        b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let n = b.need(&[]);
         assert_eq!((n.why.as_str(), n.kind), ("Approve the plan", "approve"));
         assert_eq!((n.short, n.push), ("Approve the plan", true));
         assert_eq!(n.title, b.sessions[0].display_title());
@@ -949,6 +963,7 @@ mod tests {
         b.plan(READY, 2);
         let next = b.need(&[]);
         assert!(next.key != n.key && next.tag != n.tag);
+        b.db.remove_ask(&b.orch).unwrap();
         // An approval passes by itself on autopilot.
         b.db.set_task_mode(&b.task, Mode::Autopilot, "go").unwrap();
         let n = b.need(&[]);
@@ -957,6 +972,22 @@ mod tests {
         let json = b.facts().json()["needs"][0].clone();
         assert_eq!(json["tag"], n.tag);
         assert!(json.get("key").is_none() && json.get("short").is_none());
+    }
+
+    #[test]
+    fn needs_an_answer_behind_a_document_that_stays_quiet() {
+        let b = Board::new();
+        b.db.set_task_mode(&b.task, Mode::Autopilot, "go").unwrap();
+        b.plan(READY, 1);
+        assert!(!b.need(&[]).push);
+        let n = b.need(&[(&b.orch, waiting("Run it?"))]);
+        assert!(n.key.starts_with("prompt:") && n.push, "{}", n.key);
+        // A worker's prompt does not notify either: the document stays first.
+        let n = b.need(&[(&b.worker, waiting("Run it?"))]);
+        assert_eq!((n.why.as_str(), n.push), ("Approve the plan", false));
+        b.db.set_ask(&b.orch, "Red?", 5).unwrap();
+        let n = b.need(&[]);
+        assert_eq!((n.why.as_str(), n.push), ("Red?", true));
     }
 
     #[test]
