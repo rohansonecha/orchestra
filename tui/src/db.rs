@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 
 use crate::artifact::Artifact;
 use crate::classify::IngestKind;
@@ -678,6 +680,14 @@ fn sync_wal(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// The file that says there was a database at `path`: from then on a missing
+/// one is lost, not new.
+fn created_marker(path: &Path) -> PathBuf {
+    let mut marker = path.as_os_str().to_owned();
+    marker.push(".created");
+    marker.into()
+}
+
 impl Db {
     /// Open `~/.orchestra/orchestra.db`, creating parent dirs and tables as
     /// needed. The error names the file and the reason. Callers report it:
@@ -715,8 +725,28 @@ impl Db {
         }
     }
 
+    /// Open the database at `path`. Creates it only the first time: when a
+    /// database that was there is gone, an empty one in its place would show
+    /// no tasks and take every new write.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let conn = Connection::open(path)?;
+        let marker = created_marker(path);
+        let known = marker.exists();
+        let mut flags = OpenFlags::default();
+        if known {
+            flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
+        }
+        let conn = Connection::open_with_flags(path, flags).map_err(|e| match e {
+            rusqlite::Error::SqliteFailure(code, _)
+                if known && matches!(path.try_exists(), Ok(false)) =>
+            {
+                let why = format!(
+                    "the file is gone. Put it back, or delete {} to start with an empty one",
+                    marker.display()
+                );
+                rusqlite::Error::SqliteFailure(code, Some(why))
+            }
+            e => e,
+        })?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let mut db = Self {
             conn,
@@ -727,6 +757,10 @@ impl Db {
         // lock. A power loss can undo the last commits, a crash of orchestra
         // cannot.
         db.conn.execute_batch("PRAGMA synchronous = NORMAL")?;
+        if !known {
+            // The database works without it; the next open tries again.
+            let _ = std::fs::File::create(&marker);
+        }
         Ok(db)
     }
 
@@ -3594,6 +3628,39 @@ mod tests {
             assert!(e.starts_with("cannot open the database "), "{e}");
             assert!(e.contains(&path.display().to_string()), "{e}");
         }
+    }
+
+    #[test]
+    fn a_lost_database_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        let kept = dir.path().join("kept");
+        Db::open(&path).unwrap().ensure_project("mine").unwrap();
+        std::fs::rename(&path, &kept).unwrap();
+        for _ in 0..2 {
+            let e = Db::open_or_explain(&path).err().expect("an error");
+            assert!(e.starts_with("cannot open the database "), "{e}");
+            assert!(e.contains("the file is gone"), "{e}");
+            assert!(!path.exists());
+        }
+        std::fs::rename(&kept, &path).unwrap();
+        let back = Db::open(&path).unwrap().try_list_projects().unwrap();
+        assert!(back.contains(&"mine".to_string()), "{back:?}");
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(created_marker(&path)).unwrap();
+        let new = Db::open(&path).unwrap().try_list_projects().unwrap();
+        assert_eq!(new, ["default"]);
+    }
+
+    #[test]
+    fn a_database_from_before_the_marker_gets_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        Db::open(&path).unwrap();
+        std::fs::remove_file(created_marker(&path)).unwrap();
+        Db::open(&path).unwrap();
+        assert!(created_marker(&path).exists());
     }
 
     #[test]

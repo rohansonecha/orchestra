@@ -51,7 +51,12 @@ api() { curl -m 20 -H "Authorization: Bearer $TOKEN" "$@"; }
 "$BIN" serve "127.0.0.1:$PORT" > "$HOME/serve.log" 2>&1 &
 SERVE=$!
 within 20 api -sf -o /dev/null "$URL/api/board" || bad "serve answers" "$(cat "$HOME/serve.log")"
-mv "$DB" "$DB.kept"; mkdir "$DB"
+mv "$DB" "$DB.kept"
+OUT="$(api -s -w ' %{http_code}' "$URL/api/board")"
+if grep -qF "$WHY: the file is gone" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "the board request says the file is gone"; else bad "the board request says the file is gone" "$OUT"; fi
+refuses "phase list, database gone" "$BIN" phase list
+if [ -e "$DB" ]; then bad "no empty database in its place" "$(ls -la "$HOME/.orchestra")"; else ok "no empty database in its place"; fi
+mkdir "$DB" # fails if anything created an empty database meanwhile
 OUT="$(api -s -w ' %{http_code}' "$URL/api/board")"
 if grep -qF "$WHY" <<<"$OUT" && [ "${OUT##* }" = 500 ]; then ok "the board request says why"; else bad "the board request says why" "$OUT"; fi
 OUT="$(api -s -w ' %{http_code}' -d '{"name":"lost"}' "$URL/api/projects")"

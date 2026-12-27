@@ -384,7 +384,7 @@ This installs the dependencies (Node, Rust, tmux and pi), clones the repo to `~/
 
 `orchestra upgrade` restarts `orchestra serve` and `orchestra watch` on the new build when they run in their tmux sessions (`orchestra-serve`, `orchestra-watch`), with the command and the PATH each was started with, whatever shell you upgrade from. It first waits for a cleanup or for work on a Sailbox that the watcher has begun, 10 minutes at most for each. An open board keeps running the old build and says so in its header (`new version installed, restart orchestra`): press Ctrl+C and run `orchestra` again. After an upgrade that changes the database, an older TUI still running cannot read the new tables. orchestra keeps a copy of the old database as `~/.orchestra/orchestra.db.v1-backup`. It repoints the `orchestra` command only if that already points into `~/orchestra` or your home; otherwise it leaves it and prints the `ln` command to run.
 
-When `~/.orchestra/orchestra.db` cannot be opened (a full disk, for example), every command, `orchestra serve`, `orchestra watch` and the board say why and exit with an error. A running `serve` answers requests with the error until the database opens again.
+When `~/.orchestra/orchestra.db` cannot be opened (a full disk, for example), every command, `orchestra serve`, `orchestra watch` and the board say why and exit with an error. A running `serve` answers requests with the error until the database opens again. The same happens when the file is gone: orchestra does not start over with an empty database. Put the file back, or delete `~/.orchestra/orchestra.db.created` to start with an empty one.
 
 ## Running on a devbox
 
