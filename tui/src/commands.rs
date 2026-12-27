@@ -454,8 +454,10 @@ pub(crate) fn squash(s: &str) -> String {
 }
 
 /// Whether the input box content `input` ends with `text`, or holds a paste.
+/// Claude Code shows a long paste as `[Pasted text …]`, Codex as
+/// `[Pasted Content 1650 chars]`.
 fn box_holds(input: &str, text: &str) -> bool {
-    if input.contains("[Pasted text") {
+    if input.contains("[Pasted text") || input.contains("[Pasted Content ") {
         return true;
     }
     let want = squash(text);
@@ -1382,16 +1384,51 @@ fn paste_text(target: &str, text: &str) -> Typed {
     tmux_input(target, &[&paste[..], &["-t", target]].concat())
 }
 
-/// Put `message` into the agent's input box, without Enter. Only Claude Code
-/// tells pasted text from typed text; pi and Codex get it all typed.
-fn type_message(
-    name: &str,
-    pane: &Pane,
-    backend: Backend,
-    message: &Message,
-) -> Result<(), SendError> {
-    let pieces: Vec<(String, bool)> = if backend == Backend::Claude {
-        message
+/// A line that may be the path of an image. Codex takes more forms than a
+/// plain path (quoted, escaped, `file://`), so it decides; a paste that is not
+/// a path stays text.
+fn ends_in_image(line: &str) -> bool {
+    let line = line.trim_end();
+    let line = line.strip_suffix(['\'', '"']).unwrap_or(line);
+    let lower = line.to_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+}
+
+/// `text` as Codex gets it. Codex attaches an image when a paste is nothing
+/// but its path, so a line that may be one (see `ends_in_image`) is a paste of
+/// its own, unchanged. The space at the end of the text closes the list of
+/// suggestions that a last word such as `$x` or `@file` opens: that list would
+/// take the Enter. Codex removes the space.
+fn codex_pastes(text: &str) -> Vec<String> {
+    let mut pastes = Vec::new();
+    let mut current = String::new();
+    for line in text.split_inclusive('\n') {
+        let content = line.strip_suffix('\n').unwrap_or(line);
+        if ends_in_image(content) {
+            pastes.push(std::mem::take(&mut current));
+            pastes.push(content.to_string());
+            current.push_str(&line[content.len()..]);
+        } else {
+            current.push_str(line);
+        }
+    }
+    current.push(' ');
+    pastes.push(current);
+    pastes.retain(|p| !p.is_empty());
+    pastes
+}
+
+/// What to put into the agent's input box, in order: each text and whether it
+/// goes in as a paste. Only Claude Code tells its model what was pasted. pi
+/// gets all of it typed. Codex gets all of it as pastes (see `codex_pastes`):
+/// Codex 0.180.0 draws its box before it is ready and until then loses every
+/// typed `?`, for 0.3 s or, when its background server has to start, over 2 s.
+/// It also ignores the Enter after a long typed line.
+fn pieces(backend: Backend, message: &Message) -> Vec<(String, bool)> {
+    match backend {
+        Backend::Claude => message
             .parts()
             .iter()
             .flat_map(|p| match p.pasted {
@@ -1401,11 +1438,23 @@ fn type_message(
                     .map(|c| (c, false))
                     .collect(),
             })
-            .collect()
-    } else {
-        vec![(message.plain(), false)]
-    };
-    for (i, (text, pasted)) in pieces.iter().enumerate() {
+            .collect(),
+        Backend::Pi => vec![(message.plain(), false)],
+        Backend::Codex => codex_pastes(&message.plain())
+            .into_iter()
+            .map(|t| (t, true))
+            .collect(),
+    }
+}
+
+/// Put `message` into the agent's input box, without Enter (see `pieces`).
+fn type_message(
+    name: &str,
+    pane: &Pane,
+    backend: Backend,
+    message: &Message,
+) -> Result<(), SendError> {
+    for (i, (text, pasted)) in pieces(backend, message).iter().enumerate() {
         let typed = if *pasted {
             paste_text(&pane.target, text)
         } else {
@@ -3015,6 +3064,54 @@ mod tests {
         assert_eq!(typed_in_box(&suggestion), "");
         let popped = format!("{rule}\n\x1b[39m❯ also check the tests\x1b[0m\n{rule}\n");
         assert_eq!(typed_in_box(&popped), "also check the tests");
+    }
+
+    #[test]
+    fn codex_gets_everything_pasted() {
+        let message = Message::from_parts([("why? ".into(), false), ("a\nb?".into(), true)]);
+        let whole = "why? a\nb?".to_string();
+        assert_eq!(
+            pieces(Backend::Codex, &message),
+            [("why? a\nb? ".to_string(), true)]
+        );
+        assert_eq!(pieces(Backend::Pi, &message), [(whole, false)]);
+        assert_eq!(
+            pieces(Backend::Claude, &message),
+            [("why? ".to_string(), false), ("a\nb?".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn an_image_path_is_a_paste_of_its_own() {
+        let cases: [(&str, &[&str]); 13] = [
+            ("why?", &["why? "]),
+            ("a\nb", &["a\nb "]),
+            ("/w/x.png", &["/w/x.png", " "]),
+            ("see?\n/w/x.PNG", &["see?\n", "/w/x.PNG", " "]),
+            (
+                "/w/x.png\n/w/y.jpg\nend",
+                &["/w/x.png", "\n", "/w/y.jpg", "\nend "],
+            ),
+            ("see /w/x.png", &["see /w/x.png", " "]),
+            ("/w/a b.png", &["/w/a b.png", " "]),
+            ("see\n  /w/x.png", &["see\n", "  /w/x.png", " "]),
+            ("see\n/w/x.png ", &["see\n", "/w/x.png ", " "]),
+            ("see\n/w/a\\ b.png", &["see\n", "/w/a\\ b.png", " "]),
+            ("see\n'/w/a b.png'", &["see\n", "'/w/a b.png'", " "]),
+            ("see\nfile:///w/x.png", &["see\n", "file:///w/x.png", " "]),
+            ("x.png is old", &["x.png is old "]),
+        ];
+        for (text, pastes) in cases {
+            assert_eq!(codex_pastes(text), pastes, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn box_holds_knows_a_folded_paste() {
+        let text = "some long text";
+        assert!(box_holds("[Pasted text #1 +20 lines]", text));
+        assert!(box_holds("[Pasted Content 1650 chars]", text));
+        assert!(!box_holds("Ask Codex to do anything", text));
     }
 
     #[test]
