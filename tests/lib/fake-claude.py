@@ -23,7 +23,9 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  exists it is `drop`. The text "open a panel" opens one
                  without options until a lone Esc closes it; what else is
                  typed there goes in $HOME/fake-panel-keys.
-                 The texts `ask run`, `ask bare` and `ask form` open a prompt
+                 A text entered while $HOME/fake-busy exists gets a `user` row
+                 and no answer: it stays at work, and what is entered then
+                 goes in its queue. The texts `ask run`, `ask bare` and `ask form` open a prompt
                  with options (see `ask`)
   busy           `box`, but the row is a `queue-operation` enqueue
   drop           `box`, but the text is cleared and nothing is written
@@ -343,12 +345,12 @@ def take_prompt(sid, argv):
 
 def box(sid, mode, typed):
     # `text` goes in the transcript, `shown` on the screen.
-    text, shown, enters, pastes = "", "", 0, 0
+    text, shown, enters, pastes, working = "", "", 0, 0, False
 
     def show():
         first, *rest = shown.split("\n")
         top = "The agent exited right after starting." if mode == "quotes" else "hello"
-        draw(top, "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on")
+        draw(top, "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on" + (" · esc to interrupt" if working else ""))
 
     show()
     take_prompt(sid, sys.argv)
@@ -365,8 +367,11 @@ def box(sid, mode, typed):
             if mode == "panel":
                 draw("hello", RULE, "  Usage", "  Total cost: $0.00", "  esc to cancel")
                 continue
-            if mode == "busy":
+            if mode == "busy" or working:
                 write(sid, type="queue-operation", operation="enqueue", content=text)
+            elif mode == "chat" and os.path.exists(f"{HOME}/fake-busy"):
+                write_user(sid, text)
+                working = True
             elif mode == "chat" and text == "open a panel":
                 chat_panel(sid, text)
             elif mode == "chat":

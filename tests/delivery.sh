@@ -946,7 +946,18 @@ switch_to() { # switch_to <case> <model>
     check "$1: switch to $2" "$(chat_post model "{\"model\":\"$2\"}")" yes
 }
 rows_left() { until_true 30 outbox_is "1=1" 0 || true; outbox "select kind, state, error from outbox"; }
-INTERRUPTED="[orchestra] The switch interrupted your answer to my last message above. Answer it now; do not repeat work that is already done."
+# prompt_for <text>: what the next agent is told when the answer to <text> is missing.
+prompt_for() { echo "[orchestra] A switch cut off the answer to my message that begins \"$1\". Answer it now, and anything I wrote after it that has no answer yet; do not repeat work that is already done."; }
+# <agent> got one prompt that names "one <case>", and answered it. Of the two
+# rows with that text the other is the message.
+one_prompt_answered() { # one_prompt_answered <case> <agent>
+    local prompt; prompt="$(prompt_for "one $1")"
+    until_true 40 agent_rows_are 1 "$2" assistant "You said: $prompt" || true
+    check "$1: $2 answers one prompt" "$(entered)" "$prompt"
+    check "$1: the message once, the prompt once, one answer" \
+        "$(agent_rows "$2" user "one $1") $(agent_rows "$2" user "$prompt") $(agent_rows "$2" assistant "You said: $prompt")" "2 1 1"
+    check "$1: no row left" "$(rows_left)" ""
+}
 # Switch to a pi that exits at once, until the message is held for it.
 held_for_pi() { # held_for_pi <case>
     ready_to_switch "one $1" "two $1"
@@ -1009,17 +1020,41 @@ test_switched() {
         until_true 30 field_is backend "$agent" || true
         until_true 30 chat_field_is switching None || true
         rm "$HOME/fake-hold"
-        until_true 40 agent_rows_are 1 "$agent" assistant "You said: $INTERRUPTED" || true
-        check "$c: $agent answers one prompt" "$(entered)" "$INTERRUPTED"
-        check "$c: the message once, the prompt once, one answer" \
-            "$(agent_rows "$agent" user "one $c") $(agent_rows "$agent" user "$INTERRUPTED") $(agent_rows "$agent" assistant "You said: $INTERRUPTED")" "1 1 1"
-        check "$c: no row left" "$(rows_left)" ""
+        one_prompt_answered "$c" "$agent"
     done
     stop_fake
     "$BIN" resume fake > /dev/null
     check "e: a restart runs" "$(until_true 30 box_drawn && echo yes)" yes
     sleep 3
-    check "e: a restart sends nothing again" "$(entered)" "$INTERRUPTED"
+    check "e: a restart sends nothing again" "$(entered)" "$(prompt_for "one e")"
+
+    # pi fails on the message, and is idle.
+    ready_to_switch "one k"
+    touch "$HOME/fake-error"
+    switch_to k pi
+    until_true 40 entered_is "one k" || true
+    check "k: pi has the message" "$(rows_left) $(entered)" " one k"
+    rm "$HOME/fake-entered" "$HOME/fake-error"
+    switch_to k codex
+    one_prompt_answered k codex
+
+    # Claude Code answers a moved message, has another one in its queue, and
+    # gets a new model.
+    answering l pi
+    echo chat > "$HOME/fake-mode"
+    touch "$HOME/fake-busy"
+    switch_to l claude
+    until_true 40 entered_is "$(prompt_for "one l")" || true
+    check "l: Claude Code works on it" "$(rows_left) $(until_true 10 screen_has "esc to interrupt" && echo yes)" " yes"
+    rm "$HOME/fake-hold"
+    reply "queued l" switched-msg-l > /dev/null
+    until_true 30 entered_is "$(prompt_for "one l")"$'\nqueued l' || true
+    check "l: another one is queued" "$(rows_left) $(entered)" " $(prompt_for "one l")"$'\nqueued l'
+    rm "$HOME/fake-entered" "$HOME/fake-busy"
+    switch_to l claude:haiku
+    until_true 40 agent_rows_are 1 claude assistant "You said: $(prompt_for "one l")" || true
+    check "l: the queue, then a prompt that names the first message" "$(entered)" "queued l"$'\n'"$(prompt_for "one l")"
+    check "l: no row left" "$(rows_left)" ""
 
     ready_to_switch "one h" "two h"
     switch_to h pi

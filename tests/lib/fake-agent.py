@@ -5,7 +5,8 @@
 Draws an input box as that agent does. Enter appends the text to
 $HOME/fake-entered, writes a `user` row to the agent's newest transcript and
 clears the box. Then it works while $HOME/fake-hold exists, writes the answer
-"You said: <text>" and is idle.
+"You said: <text>" and is idle. While $HOME/fake-error exists, pi's answer is an
+API error instead.
 
 While $HOME/fake-late exists it draws nothing and reads nothing.
 """
@@ -47,7 +48,9 @@ def write(agent, path, role, text):
             rows = [json.loads(line) for line in f]
         parents = [r["id"] for r in rows if r["type"] != "session"]
         message = {"role": role, "content": [{"type": "text", "text": text}]}
-        if role == "assistant":
+        if role == "assistant" and exists("fake-error"):
+            message |= {"content": [], "stopReason": "error", "errorMessage": "429 usage limit"}
+        elif role == "assistant":
             message["stopReason"] = "stop"
         row |= {
             "type": "message",

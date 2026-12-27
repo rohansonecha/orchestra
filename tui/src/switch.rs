@@ -16,7 +16,8 @@
 //   What waited in Claude Code's queue is not part of the history: the new
 //   agent would not answer it. It goes through the outbox (outbox.rs, `MOVED`)
 //   and is typed into the new agent first of all. When a later switch cuts off
-//   the answer to such a message, the next agent is asked to give it.
+//   the answer to such a message, or the answer failed, the next agent is asked
+//   to give it.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -573,7 +574,8 @@ pub enum SwitchError {
 /// message is on its way to the old one, for at most `MESSAGE_WAIT`: the new
 /// agent gets that message with the history, or, when it waited in the queue
 /// of Claude Code, as its first message, sent on a thread of its own. The same
-/// for a prompt to answer such a message when this switch cuts off its answer.
+/// for a prompt to answer such a message when this switch cuts off its answer,
+/// or its answer failed.
 /// `waits` is called once, when it has to wait. A session stopped meanwhile
 /// stays stopped, on the new agent; its messages are held until it runs.
 /// Returns a one-line summary.
@@ -621,7 +623,10 @@ pub fn switch_when_free(
     }
     // Before the session is saved and the old agent stops, whose queue ends
     // with it.
-    let moved = outbox::store_moved(&db, &sess.id, &queued, cut.then_some(CONTINUE))
+    let prompt = (sess.carried.as_deref())
+        .filter(|_| cut)
+        .map(continue_prompt);
+    let moved = outbox::store_moved(&db, &sess.id, &queued, prompt.as_deref())
         .map_err(|e| not_kept(e.to_string()))?;
     let moved = moved.map(|(id, text)| {
         sess.carried = Some(text);
@@ -673,10 +678,28 @@ pub fn switch_when_free(
     Ok(summary)
 }
 
-/// What the next agent is told when a switch cut off the answer to a moved
-/// message, which its history has.
-const CONTINUE: &str = "[orchestra] The switch interrupted your answer to my last message above. \
-    Answer it now; do not repeat work that is already done.";
+/// How `continue_prompt` starts.
+const CUT_OFF: &str = "[orchestra] A switch cut off the answer";
+/// How many characters of the message it names.
+const NAMED_CHARS: usize = 100;
+
+/// What the next agent is told when a switch cut off the answer to the moved
+/// message `carried`, which its history has: one line. When `carried` is such
+/// a prompt itself, the same one: it names the message that has no answer.
+fn continue_prompt(carried: &str) -> String {
+    if carried.starts_with(CUT_OFF) {
+        return carried.lines().next().unwrap_or_default().to_string();
+    }
+    let text = crate::app::flat(carried);
+    let mut start: String = text.chars().take(NAMED_CHARS).collect();
+    if start.len() < text.len() {
+        start.push('…');
+    }
+    format!(
+        "{CUT_OFF} to my message that begins \"{start}\". Answer it now, and anything I wrote \
+         after it that has no answer yet; do not repeat work that is already done."
+    )
+}
 
 /// What an agent did with the message that a switch handed to it.
 #[derive(Debug, PartialEq, Eq)]
@@ -689,34 +712,49 @@ enum Turn {
     Untouched,
     /// It wrote something after the message.
     Begun,
+    /// It took in a newer message before it had answered.
+    Steered,
 }
 
 fn turn_of(msgs: &[Msg], carried: &str) -> Turn {
-    let last = msgs.iter().enumerate().rev().find_map(|(m, msg)| {
-        let mut blocks = msg.blocks.iter().enumerate().rev();
-        blocks.find_map(|(b, block)| match block {
+    // Every text of the user, by message and block, newest first.
+    let mut texts = msgs.iter().enumerate().rev().flat_map(|(m, msg)| {
+        let blocks = msg.blocks.iter().enumerate().rev();
+        blocks.filter_map(move |(b, block)| match block {
             Block::Text(t) if msg.role == Role::User => Some((m, b, t)),
             _ => None,
         })
     });
-    let Some((m, b, text)) = last else {
+    let same = |t: &str| commands::squash(&without_tags(t));
+    let carried = same(carried);
+    let Some((last, b, text)) = texts.next() else {
         return Turn::NoPrompt;
     };
-    let same = |t: &str| commands::squash(&without_tags(t));
-    if same(text) != same(carried) {
-        Turn::Other
-    } else if m + 1 == msgs.len() && b + 1 == msgs[m].blocks.len() {
-        Turn::Untouched
-    } else {
-        Turn::Begun
+    if same(text) == carried {
+        let nothing_after = last + 1 == msgs.len() && b + 1 == msgs[last].blocks.len();
+        return match nothing_after {
+            true => Turn::Untouched,
+            false => Turn::Begun,
+        };
+    }
+    let Some((first, ..)) = texts.find(|(_, _, t)| same(t) == carried) else {
+        return Turn::Other;
+    };
+    // An answer that ends in text ended the turn; before a tool call it goes on.
+    let answered = msgs[first..last]
+        .iter()
+        .any(|m| m.role == Role::Assistant && matches!(m.blocks.last(), Some(Block::Text(_))));
+    match answered {
+        true => Turn::Other,
+        false => Turn::Steered,
     }
 }
 
 /// How long `cut_off` waits for an agent that just got the message.
 const TURN_WAIT: Duration = Duration::from_secs(3);
 
-/// Whether stopping the agent of `sess` now cuts off its answer to the message
-/// that a switch handed to it.
+/// Whether stopping the agent of `sess` now leaves the message that a switch
+/// handed to it without an answer: it is at work on it, or it failed on it.
 fn cut_off(sess: &Session) -> bool {
     let Some(carried) = &sess.carried else {
         return false;
@@ -731,19 +769,42 @@ fn cut_off(sess: &Session) -> bool {
         .map_or(0, |s| s.seed);
     let deadline = Instant::now() + TURN_WAIT;
     loop {
-        let msgs = native_transcript(sess)
-            .and_then(|p| history::read(sess.backend, &p, seed, Reader::Agent).ok())
-            .unwrap_or_default();
-        let idle = crate::app::pane_state(&sess.name) == crate::app::PaneState::Idle;
-        match turn_of(&msgs, carried) {
-            Turn::Other => return false,
-            Turn::Begun if idle => return false,
-            Turn::Begun | Turn::Untouched if !idle => return true,
-            // Its transcript or its screen may be a moment behind.
-            _ if Instant::now() >= deadline => return false,
-            _ => std::thread::sleep(Duration::from_millis(250)),
+        let path = native_transcript(sess);
+        let idle = || crate::app::pane_state(&sess.name) == crate::app::PaneState::Idle;
+        let cut = path.and_then(|p| cut_off_at(sess.backend, &p, seed, carried, idle));
+        if let Some(cut) = cut {
+            return cut;
         }
+        // Its transcript or its screen may be a moment behind.
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
+}
+
+/// `cut_off` by the transcript at `path`, whose own turns start at `seed`, and
+/// by whether the agent is `idle`, asked after the transcript was read. None
+/// when it cannot be told yet.
+fn cut_off_at(
+    backend: Backend,
+    path: &Path,
+    seed: usize,
+    carried: &str,
+    idle: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let msgs = history::read(backend, path, seed, Reader::Agent).ok()?;
+    let turn = turn_of(&msgs, carried);
+    match turn {
+        Turn::NoPrompt => return None,
+        Turn::Other => return Some(false),
+        Turn::Untouched | Turn::Begun | Turn::Steered => {}
+    }
+    // Not after an interrupt of Rohan: that is no error.
+    if !idle() || history::turn_error(backend, path).is_some() {
+        return Some(true);
+    }
+    (turn != Turn::Untouched).then_some(false)
 }
 
 /// Drop the rows of the message that `sess`'s agent had although orchestra
@@ -1084,7 +1145,24 @@ mod tests {
             role: Role::User,
             blocks: vec![Block::Text(first.into()), Block::Text(second.into())],
         };
+        let call = |t: &str| Msg {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Text(t.into()),
+                Block::Call {
+                    id: "c".into(),
+                    tool: history::Tool::Shell {
+                        command: "ls".into(),
+                    },
+                },
+            ],
+        };
+        let steered = Msg {
+            role: Role::User,
+            blocks: vec![result.blocks[0].clone(), Block::Text("two".into())],
+        };
         let tagged = "see\n\n<pasted_content id=\"f00d\">\na\nb\n</pasted_content id=\"f00d\">\n";
+        let prompt = continue_prompt("one");
         for (msgs, carried, want) in [
             (vec![], "one", Turn::NoPrompt),
             (vec![agent("hello")], "one", Turn::NoPrompt),
@@ -1096,13 +1174,99 @@ mod tests {
             ),
             (vec![user("one\n\ntwo")], "one\ntwo", Turn::Untouched),
             (vec![two("cut", "one")], "one", Turn::Untouched),
-            (vec![two("one", "two")], "one", Turn::Other),
+            (vec![two("one", "two")], "one", Turn::Steered),
+            (
+                vec![user("one"), call("I look"), steered.clone()],
+                "one",
+                Turn::Steered,
+            ),
+            (
+                vec![user("one"), call("I look"), steered.clone(), agent("so")],
+                "one",
+                Turn::Steered,
+            ),
+            (
+                vec![
+                    user("one"),
+                    call("I look"),
+                    result.clone(),
+                    agent("done"),
+                    user("two"),
+                ],
+                "one",
+                Turn::Other,
+            ),
             (vec![user(tagged)], "seea\nb", Turn::Untouched),
             (vec![user("one"), agent("wo")], "one", Turn::Begun),
             (vec![user("one"), agent(""), result], "one", Turn::Begun),
-            (vec![user(CONTINUE), agent("wo")], CONTINUE, Turn::Begun),
+            (vec![user(&prompt), agent("wo")], &prompt, Turn::Begun),
         ] {
             assert_eq!(turn_of(&msgs, carried), want, "{msgs:?}");
+        }
+    }
+
+    #[test]
+    fn the_prompt_names_the_message() {
+        let rest = "Answer it now, and anything I wrote after it that has no answer yet; \
+                    do not repeat work that is already done.";
+        let naming = |start: &str| {
+            format!("[orchestra] A switch cut off the answer to my message that begins \"{start}\". {rest}")
+        };
+        assert_eq!(continue_prompt("fix it"), naming("fix it"));
+        assert_eq!(continue_prompt("fix\n\n  it"), naming("fix it"));
+        assert_eq!(continue_prompt(&"é".repeat(100)), naming(&"é".repeat(100)));
+        let long = format!("{}…", "é".repeat(100));
+        assert_eq!(continue_prompt(&"é".repeat(101)), naming(&long));
+        // Cut off again, with a queued message behind it.
+        let again = format!("{}\n\nand this", naming("fix it"));
+        assert_eq!(continue_prompt(&again), naming("fix it"));
+    }
+
+    #[test]
+    fn a_failed_answer_is_cut_off_and_an_interrupted_one_is_not() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("t.jsonl");
+        let pi = |stop: &str| {
+            json!({"type": "message", "id": "b", "parentId": "a", "message": {"role": "assistant",
+                "content": [], "stopReason": stop, "errorMessage": "429 limit"}})
+        };
+        let pi_user = json!({"type": "message", "id": "a", "parentId": null,
+            "message": {"role": "user", "content": [{"type": "text", "text": "one"}]}});
+        let claude_user = user_row("u1", "one");
+        let codex_user = json!({"type": "response_item", "payload": {"type": "message",
+            "role": "user", "content": [{"type": "input_text", "text": "one"}]}});
+        let codex = |payload: serde_json::Value| json!({"type": "event_msg", "payload": payload});
+        let failed = json!({"type": "task_complete", "error": {"message": "limit"}});
+        for (backend, user, end, error) in [
+            (Backend::Pi, &pi_user, pi("error"), true),
+            (Backend::Pi, &pi_user, pi("aborted"), false),
+            (
+                Backend::Claude,
+                &claude_user,
+                serde_json::from_str(FAILED).unwrap(),
+                true,
+            ),
+            (
+                Backend::Claude,
+                &claude_user,
+                user_row("u2", "[Request interrupted by user]"),
+                false,
+            ),
+            (Backend::Codex, &codex_user, codex(failed), true),
+            (
+                Backend::Codex,
+                &codex_user,
+                codex(json!({"type": "turn_aborted"})),
+                false,
+            ),
+        ] {
+            std::fs::write(&path, format!("{user}\n{end}\n")).unwrap();
+            let cut = |idle: bool| cut_off_at(backend, &path, 0, "one", || idle);
+            assert_eq!(cut(true) == Some(true), error, "{end}");
+            assert_eq!(cut(false), Some(true), "at work: {end}");
+            // Another message is not continued.
+            assert_eq!(cut_off_at(backend, &path, 0, "two", || true), Some(false));
         }
     }
 
