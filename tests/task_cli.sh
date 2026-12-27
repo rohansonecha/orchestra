@@ -96,6 +96,21 @@ printf '> status: done\n\n## Cases\n\n| Case | Status |\n|---|---|\n| a | pass |
 printf '> status: done\n\n**Reviewed commit:** %040d\n\n## Issues\n\nNone.\n' 1 > "$DOCS/review.md"
 check "merge refused at an unreviewed commit" "$(CLAUDE_CODE_SESSION_ID=aaaaaaaa-1111-2222-3333-444444444444 "$BIN" task merge 65 --head abc1234 2>&1 || true)" "not abc1234; have the reviewer review the new commit"
 check "merge never reached gh" "$(grep -c 'pr merge' "$T/gh.log" || true)" "0"
+# A failed case passes only with Rohan's words.
+cp "$DOCS/test-plan.md" "$T/test-plan.bak"
+printf '> status: done\n\n## Cases\n\n| Case | Status | Result |\n|---|---|---|\n| slow start | fail | 3 s |\n' > "$DOCS/test-plan.md"
+accept_slow() { as_orch task accept test-plan "slow start" --said "fine by me" 2>&1 || true; }
+merge_65() { as_orch task merge 65 --head abc1234 2>&1 || true; }
+check "invented words accept nothing" "$(accept_slow)" "Only Rohan accepts"
+sql "INSERT INTO rohan_messages (task_id, text, via, created_at) VALUES ('aaaaaaaa-1111-2222-3333-444444444444', 'Fine by me', 'in the task''s chat', strftime('%s','now'))"
+check "Rohan's words accept a failed case" "$(accept_slow)" "Recorded that Rohan accepted in test-plan.md: slow start."
+check "merge refused while the case is fail" "$(merge_65)" "did not pass: slow start"
+sed -i 's/| fail |/| accepted |/' "$DOCS/test-plan.md"
+check "merge lets the accepted case pass" "$(merge_65)" "have the reviewer review the new commit"
+sed -i 's/| 3 s |/| 30 s |/' "$DOCS/test-plan.md"
+check "another result needs a new answer" "$(merge_65)" "what Rohan has not accepted as it is now"
+check "status lists what he accepted" "$("$BIN" task status $K)" "Accepted by Rohan"
+mv "$T/test-plan.bak" "$DOCS/test-plan.md"
 # A task's orchestrator moves its own sub-task; an unrelated session does not.
 SUB=bbbbbbbb-1111-2222-3333-444444444444; OTHER=cccccccc-1111-2222-3333-444444444444
 sql <<SQL

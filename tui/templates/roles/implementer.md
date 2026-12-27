@@ -58,5 +58,6 @@
   orchestrator knows. Work outside the task needs Rohan's request first.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
-- Never run `orchestra task approve` or `orchestra task worker`, nor
-  `orchestra task move` except to move your own test task to Done.
+- Never run `orchestra task approve`, `orchestra task accept` or
+  `orchestra task worker`, nor `orchestra task move` except to move your own
+  test task to Done.

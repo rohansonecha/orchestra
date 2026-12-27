@@ -159,8 +159,9 @@ project's orchestrator, not to you.
   cannot show those.
 - Read a task with `orchestra task status --task <id>` and
   `orchestra task doc <doc> --task <id>`.
-- Never run `orchestra task approve` or `orchestra task worker start`. Run
-  `orchestra task move` only as in "Moving a card for Rohan".
+- Never run `orchestra task approve`, `orchestra task accept` or
+  `orchestra task worker start`. Run `orchestra task move` only as in
+  "Moving a card for Rohan".
 - A task or project you create only to test something: run the test against
   a temporary HOME (`HOME=$(mktemp -d)`) when it does not need real
   sessions. Otherwise clean it up when the test is done, without asking:

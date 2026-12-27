@@ -16,8 +16,10 @@
 - In later rounds, answer each issue's thread and set its status to resolved,
   withdrawn, or keep it open.
 - Use only the statuses open, resolved, withdrawn and needs-you:
-  `orchestra task merge` refuses any other, such as "fixed". Put notes that
-  are not issues under "## Notes", not under "## Issues".
+  `orchestra task merge` refuses any other, such as "fixed". Never set
+  `accepted` yourself: the orchestrator does, once Rohan accepted an open
+  issue; leave it when you see it. Put notes that are not issues under
+  "## Notes", not under "## Issues".
 - Test orchestra itself against a temporary HOME
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the
@@ -67,5 +69,6 @@
   orchestrator knows. Work outside the task needs Rohan's request first.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
-- Never run `orchestra task approve` or `orchestra task worker`, nor
-  `orchestra task move` except to move your own test task to Done.
+- Never run `orchestra task approve`, `orchestra task accept` or
+  `orchestra task worker`, nor `orchestra task move` except to move your own
+  test task to Done.

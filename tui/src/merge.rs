@@ -8,8 +8,8 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-use crate::db::{Db, Mode, TaskRecord};
-use crate::docs;
+use crate::db::{Acceptance, Db, Mode, TaskRecord};
+use crate::docs::{self, DocSpec};
 use crate::paths;
 use crate::phases::Phases;
 use crate::repo;
@@ -36,11 +36,88 @@ fn is_small_fix(dir: &Path, phases: &Phases, phase: &str) -> bool {
     phase == phases.first().key && !dir.join("plan.md").exists()
 }
 
+/// A test case that did not pass, or a review issue that is not settled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unsettled {
+    /// The case's text or the issue's id.
+    pub name: String,
+    /// The case's number in a "#" or "Id" column; empty without one.
+    pub number: String,
+    /// The case's Result; empty for an issue.
+    pub detail: String,
+    /// Its status is exactly "accepted", in any case.
+    pub accepted: bool,
+}
+
+/// What did not pass in the text of the document `doc`, a `DocSpec::key`.
+pub(crate) fn unsettled(doc: &str, text: &str) -> Result<Vec<Unsettled>, String> {
+    match doc {
+        "test-plan" => cases_not_passed(text),
+        "review" => open_issues(text),
+        _ => Err(format!(
+            "nothing to accept in {doc}; use test-plan or review"
+        )),
+    }
+}
+
+/// Refuse `items` of the document `doc` unless Rohan accepted each one.
+/// Returns a line for each accepted one, for the merge output.
+fn only_accepted(
+    doc: &DocSpec,
+    items: &[Unsettled],
+    accepted: &[Acceptance],
+) -> Result<Vec<String>, String> {
+    let (file, key) = (doc.file, doc.key);
+    let open: Vec<&str> = items
+        .iter()
+        .filter(|i| !i.accepted)
+        .map(|i| i.name.as_str())
+        .collect();
+    if !open.is_empty() {
+        let what = if key == "review" {
+            "issues that are not settled"
+        } else {
+            "cases that did not pass"
+        };
+        return Err(format!("{file} has {what}: {}", open.join(", ")));
+    }
+    let mut lines = Vec::new();
+    let mut unrecorded = Vec::new();
+    for i in items {
+        let record = accepted
+            .iter()
+            .rev()
+            .find(|a| a.doc == key && a.item == i.name && a.detail == i.detail);
+        match record {
+            Some(a) => lines.push(format!(
+                "{file}: {}: {} ({})",
+                i.name,
+                a.said,
+                task::local_time(a.created_at)
+            )),
+            None => unrecorded.push(i.name.as_str()),
+        }
+    }
+    if !unrecorded.is_empty() {
+        return Err(format!(
+            "{file} marks as accepted what Rohan has not accepted as it is now: {}. Ask him, then run: orchestra task accept {key} \"<case or issue id>\" --said \"<his words>\"",
+            unrecorded.join(", ")
+        ));
+    }
+    Ok(lines)
+}
+
 /// Whether the documents in `dir`, the task's document folder, say that
-/// testing and review are finished.
-fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
+/// testing and review are finished. `accepted`: what Rohan accepted in the
+/// task. Returns a line for each failed case and open issue it lets pass.
+fn docs_ready(
+    dir: &Path,
+    phases: &Phases,
+    phase: &str,
+    accepted: &[Acceptance],
+) -> Result<Vec<String>, String> {
     if is_small_fix(dir, phases, phase) {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if phases.next(phase).and_then(|p| p.approval) != Some(ApprovalPoint::Merge) {
         return Err(format!(
@@ -53,13 +130,11 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
     }
     let text = std::fs::read_to_string(dir.join("test-plan.md"))
         .map_err(|e| format!("test-plan.md: {e}"))?;
-    let not_passed = cases_not_passed(&text)?;
-    if !not_passed.is_empty() {
-        return Err(format!(
-            "test-plan.md has cases that did not pass: {}",
-            not_passed.join(", ")
-        ));
-    }
+    let mut lines = only_accepted(
+        Role::Tester.doc(),
+        &unsettled("test-plan", &text)?,
+        accepted,
+    )?;
     let review = dir.join("review.md");
     let status = docs::read_status(&review)
         .filter(|s| s.state == "ready" || s.state == "done")
@@ -71,14 +146,12 @@ fn docs_ready(dir: &Path, phases: &Phases, phase: &str) -> Result<(), String> {
         ));
     }
     let text = std::fs::read_to_string(&review).map_err(|e| format!("review.md: {e}"))?;
-    let open = open_issues(&text)?;
-    if !open.is_empty() {
-        return Err(format!(
-            "review.md has issues that are not settled: {}",
-            open.join(", ")
-        ));
-    }
-    Ok(())
+    lines.extend(only_accepted(
+        Role::Reviewer.doc(),
+        &unsettled("review", &text)?,
+        accepted,
+    )?);
+    Ok(lines)
 }
 
 /// Refuse a `head` that is not the commit review.md says was reviewed, such
@@ -196,11 +269,17 @@ fn status_line(line: &str) -> Option<&str> {
     Some(status.strip_prefix(':')?.trim_matches(['*', ' ']))
 }
 
+/// Whether a status says that Rohan accepted the case or issue.
+fn is_accepted(status: &str) -> bool {
+    status.trim().eq_ignore_ascii_case("accepted")
+}
+
 /// Issues under "## Issues" that are not resolved or withdrawn, from its
-/// tables and its "### " headings. An issue whose status cannot be read
+/// tables and its "### " headings. One counts as accepted only when every
+/// status it has that is not settled says so. An issue whose status cannot be read
 /// counts as open, so it is refused rather than merged. Other rows and
 /// headings are notes.
-fn open_issues(review: &str) -> Result<Vec<String>, String> {
+fn open_issues(review: &str) -> Result<Vec<Unsettled>, String> {
     let lines = outside_code(review).map_err(|e| format!("review.md has {e}"))?;
     let lines = section(&lines, "## Issues").ok_or("review.md has no \"## Issues\" section")?;
     let settled = |status: &str| {
@@ -210,7 +289,16 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
         )
     };
     let mut ids: Vec<String> = Vec::new();
-    let mut open: Vec<String> = Vec::new();
+    let mut open: Vec<Unsettled> = Vec::new();
+    let mut add = |name: &str, accepted: bool| match open.iter_mut().find(|i| i.name == name) {
+        Some(existing) => existing.accepted &= accepted,
+        None => open.push(Unsettled {
+            name: name.to_string(),
+            number: String::new(),
+            detail: String::new(),
+            accepted,
+        }),
+    };
     for table in tables(&lines) {
         let column = |name: &str| {
             let is_name = |h: &String| h.trim_matches('*').eq_ignore_ascii_case(name);
@@ -221,26 +309,37 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
         let status = column("Status").unwrap_or(2);
         for row in &table.rows {
             let mut id = row[0].clone();
-            let is_open = if is_issues {
+            // Whether the issue is accepted; None when it is settled.
+            let accepted = if is_issues {
                 let status = row.get(status);
                 // A review without issues fills the table with one blank row.
                 if is_blank(&id) && status.is_none_or(|s| is_blank(s)) {
                     continue;
                 }
-                !status.is_some_and(|s| settled(s))
+                match status {
+                    Some(s) if settled(s) => None,
+                    s => Some(s.is_some_and(|s| is_accepted(s))),
+                }
             } else {
                 // Another table, such as a list of checks: only a row that
-                // says so is an open issue.
-                row.iter().any(|c| {
-                    let cell = c.trim_matches(['*', '`']).to_lowercase();
-                    matches!(cell.as_str(), "open" | "needs-you")
-                })
+                // says so is an open or accepted issue.
+                let has = |statuses: &[&str]| {
+                    row.iter().any(|c| {
+                        let cell = c.trim_matches(['*', '`']).to_lowercase();
+                        statuses.contains(&cell.as_str())
+                    })
+                };
+                if has(&["open", "needs-you"]) {
+                    Some(false)
+                } else {
+                    has(&["accepted"]).then_some(true)
+                }
             };
             if is_blank(&id) {
                 id = "an issue without an id".to_string();
             }
-            if is_open && !open.contains(&id) {
-                open.push(id.clone());
+            if let Some(accepted) = accepted {
+                add(&id, accepted);
             }
             if is_issues {
                 ids.push(id);
@@ -274,14 +373,14 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
             .starts_with("Severity");
     }
     for (name, statuses, has_severity) in parts {
-        let is_open = if statuses.is_empty() {
+        if statuses.is_empty() {
             let is_issue = has_severity || name.contains(|c: char| c.is_ascii_digit());
-            is_issue && !ids.contains(&name)
-        } else {
-            !statuses.iter().all(|s| settled(s))
-        };
-        if is_open && !open.contains(&name) {
-            open.push(name);
+            if is_issue && !ids.contains(&name) {
+                add(&name, false);
+            }
+        }
+        for status in statuses.into_iter().filter(|s| !settled(s)) {
+            add(&name, is_accepted(status));
         }
     }
     Ok(open)
@@ -289,7 +388,7 @@ fn open_issues(review: &str) -> Result<Vec<String>, String> {
 
 /// Cases in the tables under "## Cases" whose status is not a pass. A
 /// "done" test plan only says that the tester finished.
-fn cases_not_passed(test_plan: &str) -> Result<Vec<String>, String> {
+fn cases_not_passed(test_plan: &str) -> Result<Vec<Unsettled>, String> {
     let lines = outside_code(test_plan).map_err(|e| format!("test-plan.md has {e}"))?;
     let lines = section(&lines, "## Cases").ok_or("test-plan.md has no \"## Cases\" section")?;
     let tables: Vec<Table> = tables(&lines);
@@ -310,14 +409,27 @@ fn cases_not_passed(test_plan: &str) -> Result<Vec<String>, String> {
         let status =
             column("Status").ok_or("test-plan.md has a table of cases without a Status column")?;
         let name = column("Case").unwrap_or(0);
+        let number = column("#").or_else(|| column("Id"));
+        let result = column("Result");
         for row in &table.rows {
-            let status = row.get(status).map(|s| s.to_lowercase());
-            if !matches!(status.as_deref(), Some("pass" | "passed")) {
-                not_passed.push(match row.get(name) {
-                    Some(case) if !case.is_empty() => case.clone(),
-                    _ => "a case without a name".to_string(),
-                });
+            let cell = |column: Option<usize>| {
+                let cell = column.and_then(|c| row.get(c));
+                cell.cloned().unwrap_or_default()
+            };
+            let status = cell(Some(status)).to_lowercase();
+            if matches!(status.as_str(), "pass" | "passed") {
+                continue;
             }
+            let mut name = cell(Some(name));
+            if name.is_empty() {
+                name = "a case without a name".to_string();
+            }
+            not_passed.push(Unsettled {
+                name,
+                number: cell(number),
+                detail: cell(result),
+                accepted: is_accepted(&status),
+            });
         }
     }
     Ok(not_passed)
@@ -584,7 +696,7 @@ pub fn run(
     let mode = db.task_mode(&task.id);
     may_merge(caller, mode.mode)?;
     let (dir, phases) = (paths::task_dir(&task.id), db.phases());
-    docs_ready(&dir, &phases, &task.phase)?;
+    let accepted = docs_ready(&dir, &phases, &task.phase, &db.acceptances_for(&task.id))?;
     if !is_small_fix(&dir, &phases, &task.phase) {
         let review = std::fs::read_to_string(dir.join("review.md"))
             .map_err(|e| format!("review.md: {e}"))?;
@@ -596,7 +708,14 @@ pub fn run(
         db.record_approval(&task.id, point, &task::autopilot_said(&mode, caller), false)
             .map_err(|e| format!("merged {url}, but the approval was not recorded: {e}"))?;
     }
-    Ok(format!("Merged {url}."))
+    let mut out = format!("Merged {url}.");
+    if !accepted.is_empty() {
+        out.push_str("\nNot passed or not resolved, but accepted by Rohan (tell him so when you report the merge):");
+    }
+    for line in &accepted {
+        out.push_str(&format!("\n  {line}"));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -679,6 +798,20 @@ mod tests {
         assert!(db.unused_approval(&task.id, "merge").is_some());
     }
 
+    fn names(items: Vec<Unsettled>) -> Vec<String> {
+        items.into_iter().map(|i| i.name).collect()
+    }
+
+    fn acceptance(doc: &str, item: &str, detail: &str) -> Acceptance {
+        Acceptance {
+            doc: doc.into(),
+            item: item.into(),
+            detail: detail.into(),
+            said: "\"Accept it\" (in the task's chat)".into(),
+            created_at: 1_760_000_000,
+        }
+    }
+
     /// A finished test plan with one case.
     fn test_plan(status: &str) -> String {
         format!(
@@ -688,7 +821,7 @@ mod tests {
 
     #[test]
     fn every_case_must_pass() {
-        let not_passed = |text: &str| cases_not_passed(text).unwrap();
+        let not_passed = |text: &str| names(cases_not_passed(text).unwrap());
         for status in ["pass", "Passed"] {
             assert!(not_passed(&test_plan(status)).is_empty(), "{status}");
         }
@@ -739,18 +872,142 @@ mod tests {
     }
 
     #[test]
+    fn accepted_cases_need_rohans_record() {
+        let doc = docs::spec("test-plan").unwrap();
+        let check = |status: &str, records: &[Acceptance]| {
+            only_accepted(doc, &cases_not_passed(&test_plan(status)).unwrap(), records)
+        };
+        let good = acceptance("test-plan", "it works", "");
+        for records in [
+            vec![],
+            vec![acceptance("test-plan", "it works", "3 s")],
+            vec![acceptance("test-plan", "it", "")],
+            vec![acceptance("review", "it works", "")],
+        ] {
+            assert_eq!(
+                check("accepted", &records).unwrap_err(),
+                "test-plan.md marks as accepted what Rohan has not accepted as it is now: it works. Ask him, then run: orchestra task accept test-plan \"<case or issue id>\" --said \"<his words>\""
+            );
+        }
+        for status in ["accepted", "Accepted"] {
+            let lines = check(status, std::slice::from_ref(&good)).unwrap();
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(
+                lines[0].starts_with(
+                    "test-plan.md: it works: \"Accept it\" (in the task's chat) (2025-10-"
+                ),
+                "{lines:?}"
+            );
+        }
+        for status in ["fail", "FAIL, accepted", "accepted?"] {
+            assert_eq!(
+                check(status, std::slice::from_ref(&good)).unwrap_err(),
+                "test-plan.md has cases that did not pass: it works",
+                "{status}"
+            );
+        }
+        // His newest words are shown.
+        let newer = Acceptance {
+            said: "\"fine\"".into(),
+            ..good.clone()
+        };
+        let lines = check("accepted", &[good, newer]).unwrap();
+        assert!(lines[0].contains(": \"fine\" ("), "{lines:?}");
+    }
+
+    #[test]
+    fn cases_in_the_shapes_testers_write() {
+        let read = |body: &str| cases_not_passed(&format!("## Cases\n\n{body}")).unwrap();
+        let case = |name: &str, number: &str, detail: &str, accepted: bool| Unsettled {
+            name: name.into(),
+            number: number.into(),
+            detail: detail.into(),
+            accepted,
+        };
+        const HEAD: &str =
+            "| # | Area | Case | How it runs | Status | Result |\n|---|---|---|---|---|---|\n";
+        assert_eq!(
+            read(&format!(
+                "{HEAD}| 1 | a | ok | x | pass | |\n| 2 | a | `a \\| b` is read | x | accepted | `x \\| y` fails |\n"
+            )),
+            [case("`a | b` is read", "2", "`x | y` fails", true)]
+        );
+        assert_eq!(
+            read("| Id | Case | Status |\n|---|---|---|\n| T1 | slow | accepted |\n"),
+            [case("slow", "T1", "", true)]
+        );
+        let two = read(&format!(
+            "{HEAD}| 1 | a | one | x | accepted | 3 s |\n\n### Round 2\n\n{HEAD}| 1 | a | two | x | fail | 4 s |\n"
+        ));
+        assert_eq!(
+            two,
+            [
+                case("one", "1", "3 s", true),
+                case("two", "1", "4 s", false)
+            ]
+        );
+        let records = [acceptance("test-plan", "one", "3 s")];
+        assert_eq!(
+            only_accepted(docs::spec("test-plan").unwrap(), &two, &records).unwrap_err(),
+            "test-plan.md has cases that did not pass: two"
+        );
+    }
+
+    #[test]
+    fn accepted_issues() {
+        const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
+        let row = |status: &str| format!("{HEAD}| R1 | low | {status} | a |\n");
+        let both = |status: &str, heading: &str| {
+            format!("{}\n### R1: a\n\n- **Status:** {heading}\n", row(status))
+        };
+        for (body, want) in [
+            (row("accepted"), true),
+            (row("accepted, later"), false),
+            (both("accepted", "accepted"), true),
+            (both("accepted", "open"), false),
+            (both("accepted", "needs-you"), false),
+            (both("open", "accepted"), false),
+            (both("resolved", "accepted"), true),
+            (both("accepted", "resolved"), true),
+            ("### R1: a\n\n- **Status:** Accepted\n".to_string(), true),
+            (
+                "### R1: a\n\n- **Status:** accepted\n- **Status:** open\n".to_string(),
+                false,
+            ),
+            ("### R1: a\n".to_string(), false),
+            (
+                "| Issue | Status |\n|---|---|\n| R1 | accepted |\n".to_string(),
+                true,
+            ),
+            (
+                "| Issue | Status | Now |\n|---|---|---|\n| R1 | accepted | open |\n".to_string(),
+                false,
+            ),
+        ] {
+            let issues = open_issues(&format!("## Issues\n\n{body}")).unwrap();
+            let want = Unsettled {
+                name: "R1".into(),
+                number: String::new(),
+                detail: String::new(),
+                accepted: want,
+            };
+            assert_eq!(issues, [want], "{body}");
+        }
+    }
+
+    #[test]
     fn docs_must_be_finished() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         let phases = Phases::seed();
         let write = |file: &str, text: &str| std::fs::write(dir.join(file), text).unwrap();
-        let ready = |phase: &str| docs_ready(dir, &phases, phase);
+        let ready = |phase: &str| docs_ready(dir, &phases, phase, &[]);
         let refused = |want: &str| {
             let e = ready("review").unwrap_err();
             assert!(e.contains(want), "{e}");
         };
 
-        assert_eq!(ready("investigate"), Ok(()));
+        assert_eq!(ready("investigate"), Ok(vec![]));
         write("plan.md", "> status: done\n");
         assert!(ready("investigate")
             .unwrap_err()
@@ -788,7 +1045,28 @@ mod tests {
         refused("review.md has issues that are not settled: R1, R3");
         for state in ["ready", "done"] {
             write("review.md", &table(state, "resolved"));
-            assert_eq!(ready("review"), Ok(()));
+            assert_eq!(ready("review"), Ok(vec![]));
+        }
+
+        write("test-plan.md", &test_plan("accepted"));
+        write("review.md", &table("done", "accepted"));
+        refused("test-plan.md marks as accepted");
+        let records = [
+            acceptance("review", "R1", ""),
+            acceptance("review", "R3", ""),
+            acceptance("test-plan", "it works", ""),
+        ];
+        let e = docs_ready(dir, &phases, "review", &records[1..]).unwrap_err();
+        assert!(e.contains("as it is now: R1."), "{e}");
+        let lines = docs_ready(dir, &phases, "review", &records).unwrap();
+        let starts = [
+            "test-plan.md: it works: ",
+            "review.md: R1: ",
+            "review.md: R3: ",
+        ];
+        assert_eq!(lines.len(), starts.len(), "{lines:?}");
+        for (line, start) in lines.iter().zip(starts) {
+            assert!(line.starts_with(start), "{line}");
         }
     }
 
@@ -843,7 +1121,7 @@ mod tests {
 
 | R9 | high | open | after |
 ";
-        let open = |text: &str| open_issues(text).unwrap();
+        let open = |text: &str| names(open_issues(text).unwrap());
         assert_eq!(open(review), ["R3", "R10", "Issue 1", "R11", "R12"]);
         assert!(open("## Issues\n\nNo issues found.\n\n## Decision summary\n").is_empty());
         assert_eq!(open("## Issues\n| R1 | low | open | no header |\n"), ["R1"]);
@@ -862,7 +1140,7 @@ mod tests {
     #[test]
     fn open_issues_finds_what_the_table_leaves_out() {
         const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
-        let open = |body: &str| open_issues(&format!("## Issues\n\n{body}")).unwrap();
+        let open = |body: &str| names(open_issues(&format!("## Issues\n\n{body}")).unwrap());
         let resolved = format!("{HEAD}| R1 | low | resolved | a |\n");
 
         // No table.
@@ -929,7 +1207,7 @@ mod tests {
     fn open_issues_ignores_notes() {
         const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
         const CHECKS: &str = "| Check | Result |\n|---|---|\n| `npm test` | pass |\n";
-        let open = |body: &str| open_issues(&format!("## Issues\n\n{body}")).unwrap();
+        let open = |body: &str| names(open_issues(&format!("## Issues\n\n{body}")).unwrap());
         for note in [
             "Checked, no issue",
             "Checked and fine (no issue)",
@@ -984,7 +1262,7 @@ mod tests {
     #[test]
     fn open_issues_finds_other_formats() {
         const HEAD: &str = "| Id | Severity | Status | Title |\n|---|---|---|---|\n";
-        let open = |body: &str| open_issues(&format!("## Issues\n\n{body}\n")).unwrap();
+        let open = |body: &str| names(open_issues(&format!("## Issues\n\n{body}\n")).unwrap());
         for (body, want) in [
             // Other column names, a bold header, a row below a table of checks.
             (

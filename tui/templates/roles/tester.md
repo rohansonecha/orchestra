@@ -7,6 +7,8 @@
 - Fill in Status (`pass` or `fail`) and Result (one line: what you saw; for a
   failure, the command and the first error line) for each row. A passing
   case's status is exactly `pass`: `orchestra task merge` refuses anything else.
+  A failed case is `fail`, also when it is known or small: never write
+  `accepted`, which the orchestrator sets once Rohan accepted it.
 - A case that cannot be run goes under "Not covered, on purpose", with the
   reason, instead of the table.
 - Test orchestra itself against a temporary HOME
@@ -59,5 +61,6 @@
   orchestrator knows. Work outside the task needs Rohan's request first.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
-- Never run `orchestra task approve` or `orchestra task worker`, nor
-  `orchestra task move` except to move your own test task to Done.
+- Never run `orchestra task approve`, `orchestra task accept` or
+  `orchestra task worker`, nor `orchestra task move` except to move your own
+  test task to Done.

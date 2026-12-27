@@ -303,6 +303,18 @@ CREATE TABLE IF NOT EXISTS rohan_messages (
     used_for   TEXT NOT NULL DEFAULT '',
     outbox_id  TEXT NOT NULL DEFAULT ''
 );
+-- Failed test cases and open review issues that Rohan accepted
+-- (`orchestra task accept`). doc: the document's key; detail: the case's
+-- Result when he accepted it, empty for an issue.
+CREATE TABLE IF NOT EXISTS acceptances (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id    TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    doc        TEXT NOT NULL,
+    item       TEXT NOT NULL,
+    detail     TEXT NOT NULL,
+    said       TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 -- Requests of the web GUI to start a task, by the page's id for them, so one
 -- sent again starts nothing. session_id: the new task's orchestrator; empty
 -- while owner (session::this_process) still starts it.
@@ -362,6 +374,8 @@ pub struct RohanMessage {
     pub text: String,
     /// How it reached the task, e.g. "in the task's chat".
     pub via: String,
+    /// When he sent it.
+    pub at: u64,
 }
 
 /// Whether a task's orchestrator stops at the approval points (Loop, the
@@ -428,6 +442,19 @@ pub struct Approval {
     pub created_at: u64,
     /// When a move consumed it; an approval allows one move.
     pub used_at: Option<u64>,
+}
+
+/// A failed test case or an open review issue that Rohan accepted (`acceptances`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acceptance {
+    /// The document's key: "test-plan" or "review".
+    pub doc: String,
+    /// The case's text or the issue's id.
+    pub item: String,
+    /// The case's Result when he accepted it; empty for an issue.
+    pub detail: String,
+    pub said: String,
+    pub created_at: u64,
 }
 
 /// Feedback from Rohan and how to make it the default next time.
@@ -2669,7 +2696,7 @@ impl Db {
     /// message can be quoted for 7 days.
     pub fn rohan_messages(&self, task_id: &str, point: &str) -> Vec<RohanMessage> {
         let Ok(mut stmt) = self.conn.prepare(
-            "SELECT id, text, via, used_for FROM rohan_messages WHERE task_id = ?1
+            "SELECT id, text, via, used_for, created_at FROM rohan_messages WHERE task_id = ?1
              AND (outbox_id = ''
                   OR outbox_id IN (SELECT id FROM outbox_done)
                   OR outbox_id IN (SELECT id FROM outbox WHERE state = 'sending'))
@@ -2682,6 +2709,7 @@ impl Db {
                 id: r.get(0)?,
                 text: r.get(1)?,
                 via: r.get(2)?,
+                at: r.get::<_, i64>(4)? as u64,
             };
             Ok((m, r.get::<_, String>(3)?))
         });
@@ -2760,6 +2788,55 @@ impl Db {
     /// A task's approvals, oldest first.
     pub fn approvals_for(&self, task_id: &str) -> Vec<Approval> {
         self.approvals_where("WHERE task_id = ?1 ORDER BY id ASC", &[&task_id])
+    }
+
+    /// Record that Rohan accepted `item` of the document `doc`.
+    pub fn record_acceptance(
+        &self,
+        task_id: &str,
+        doc: &str,
+        item: &str,
+        detail: &str,
+        said: &str,
+    ) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO acceptances (task_id, doc, item, detail, said, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![task_id, doc, item, detail, said, session::unix_now() as i64],
+        )?;
+        Ok(())
+    }
+
+    /// What Rohan accepted in a task, oldest first.
+    pub fn acceptances_for(&self, task_id: &str) -> Vec<Acceptance> {
+        let Ok(mut stmt) = self.conn.prepare(
+            "SELECT doc, item, detail, said, created_at FROM acceptances
+             WHERE task_id = ?1 ORDER BY id ASC",
+        ) else {
+            return Vec::new();
+        };
+        stmt.query_map(params![task_id], |r| {
+            Ok(Acceptance {
+                doc: r.get(0)?,
+                item: r.get(1)?,
+                detail: r.get(2)?,
+                said: r.get(3)?,
+                created_at: r.get::<_, i64>(4)? as u64,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Change when Rohan sent the message `id`.
+    #[cfg(test)]
+    pub fn date_rohan_message(&self, id: i64, at: u64) {
+        self.conn
+            .execute(
+                "UPDATE rohan_messages SET created_at = ?2 WHERE id = ?1",
+                params![id, at as i64],
+            )
+            .unwrap();
     }
 
     /// Record feedback. Kept when the task is deleted.
