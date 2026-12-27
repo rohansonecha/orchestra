@@ -37,39 +37,57 @@ fn is_small_fix(dir: &Path, phases: &Phases, phase: &str) -> bool {
 }
 
 /// What `Unsettled::name` says for a case or issue without one.
-const NO_ID: &str = "an issue without an id";
-const NO_HEADING: &str = "an issue without a heading";
+pub(crate) const NO_ID: &str = "an issue without an id";
+pub(crate) const NO_HEADING: &str = "an issue without a heading";
 const NO_NAME: &str = "a case without a name";
 
 /// A test case that did not pass, or a review issue that is not settled.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Unsettled {
+    pub is_issue: bool,
     /// The case's text or the issue's id.
     pub name: String,
     /// The case's number in a "#" or "Id" column; empty without one.
     pub number: String,
     /// The case's Result; empty for an issue.
     pub detail: String,
-    /// Its status is exactly "accepted", in any case. Always false without a
-    /// name: a record of one such item would cover every other.
+    /// Its row has more cells than the header, so a bar in a cell is not
+    /// escaped. False for an issue.
+    pub extra_cells: bool,
+    /// Its status is exactly "accepted", in any case, and `new` lets it count.
     pub accepted: bool,
 }
 
 impl Unsettled {
-    fn new(name: String, number: String, detail: String, accepted: bool) -> Self {
-        let mut item = Self {
-            name,
-            number,
-            detail,
-            accepted,
-        };
-        item.accepted &= item.is_named();
-        item
+    /// `item`, accepted only if a record can tell it from every other: it is
+    /// named, and its row was read whole.
+    fn new(item: Self) -> Self {
+        Self {
+            accepted: item.accepted && item.is_named() && !item.extra_cells,
+            ..item
+        }
     }
 
-    /// Whether the document names it.
+    /// Whether the document names it. An issue's id has a digit, such as R1;
+    /// without one, its name is only the first word of a heading.
     pub(crate) fn is_named(&self) -> bool {
-        ![NO_ID, NO_HEADING, NO_NAME].contains(&self.name.as_str())
+        if self.is_issue {
+            self.name.contains(|c: char| c.is_ascii_digit())
+        } else {
+            self.name != NO_NAME
+        }
+    }
+}
+
+/// Refuse a `name` that more than one of `items` has: a record of one would
+/// cover them all.
+pub(crate) fn check_unique(file: &str, items: &[Unsettled], name: &str) -> Result<(), String> {
+    let same = |i: &&Unsettled| i.name.eq_ignore_ascii_case(name);
+    match items.iter().filter(same).count() {
+        0 | 1 => Ok(()),
+        n => Err(format!(
+            "{file} has {n} named \"{name}\"; give them different names"
+        )),
     }
 }
 
@@ -104,6 +122,9 @@ fn only_accepted(
             "cases that did not pass"
         };
         return Err(format!("{file} has {what}: {}", open.join(", ")));
+    }
+    for i in items {
+        check_unique(file, items, &i.name)?;
     }
     let mut lines = Vec::new();
     let mut unrecorded = Vec::new();
@@ -316,12 +337,12 @@ fn open_issues(review: &str) -> Result<Vec<Unsettled>, String> {
     let mut open: Vec<Unsettled> = Vec::new();
     let mut add = |name: &str, accepted: bool| match open.iter_mut().find(|i| i.name == name) {
         Some(existing) => existing.accepted &= accepted,
-        None => open.push(Unsettled::new(
-            name.to_string(),
-            String::new(),
-            String::new(),
+        None => open.push(Unsettled::new(Unsettled {
+            is_issue: true,
+            name: name.to_string(),
             accepted,
-        )),
+            ..Default::default()
+        })),
     };
     for table in tables(&lines) {
         let column = |name: &str| {
@@ -448,12 +469,14 @@ fn cases_not_passed(test_plan: &str) -> Result<Vec<Unsettled>, String> {
             if name.is_empty() {
                 name = NO_NAME.to_string();
             }
-            not_passed.push(Unsettled::new(
+            not_passed.push(Unsettled::new(Unsettled {
+                is_issue: false,
                 name,
-                cell(number),
-                cell(result),
-                is_accepted(&status),
-            ));
+                number: cell(number),
+                detail: cell(result),
+                extra_cells: row.len() > table.header.len(),
+                accepted: is_accepted(&status),
+            }));
         }
     }
     Ok(not_passed)
@@ -947,6 +970,7 @@ mod tests {
             number: number.into(),
             detail: detail.into(),
             accepted,
+            ..Default::default()
         };
         const HEAD: &str =
             "| # | Area | Case | How it runs | Status | Result |\n|---|---|---|---|---|---|\n";
@@ -975,6 +999,41 @@ mod tests {
             only_accepted(docs::spec("test-plan").unwrap(), &two, &records).unwrap_err(),
             "test-plan.md has cases that did not pass: two"
         );
+    }
+
+    #[test]
+    fn one_record_covers_one_case() {
+        let doc = docs::spec("test-plan").unwrap();
+        let records = [acceptance("test-plan", "page loads", "error 500")];
+        let check = |rows: &str| {
+            let text =
+                format!("## Cases\n\n| # | Case | Status | Result |\n|---|---|---|---|\n{rows}");
+            only_accepted(doc, &cases_not_passed(&text).unwrap(), &records)
+        };
+        let first = "| 1 | page loads | accepted | error 500 |\n";
+        assert_eq!(check(first).unwrap().len(), 1);
+        for name in ["page loads", "Page loads"] {
+            let second = |status: &str| format!("{first}| 2 | {name} | {status} | error 500 |\n");
+            assert_eq!(
+                check(&second("accepted")).unwrap_err(),
+                "test-plan.md has 2 named \"page loads\"; give them different names"
+            );
+            let e = check(&second("fail")).unwrap_err();
+            assert!(e.contains("cases that did not pass"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_row_with_an_unescaped_bar_is_not_accepted() {
+        let read = |result: &str| {
+            let text = format!("## Cases\n\n| Case | Status | Result |\n|---|---|---|\n| slow | accepted | {result} |\n");
+            cases_not_passed(&text).unwrap().remove(0)
+        };
+        let cut = read("grep a | b shows 3");
+        assert!(cut.extra_cells && !cut.accepted, "{cut:?}");
+        let whole = read("grep a \\| b shows 3");
+        assert!(!whole.extra_cells && whole.accepted, "{whole:?}");
+        assert_eq!(whole.detail, "grep a | b shows 3");
     }
 
     #[test]
@@ -1010,10 +1069,10 @@ mod tests {
         ] {
             let issues = open_issues(&format!("## Issues\n\n{body}")).unwrap();
             let want = Unsettled {
+                is_issue: true,
                 name: "R1".into(),
-                number: String::new(),
-                detail: String::new(),
                 accepted: want,
+                ..Default::default()
             };
             assert_eq!(issues, [want], "{body}");
         }
@@ -1026,6 +1085,14 @@ mod tests {
             (
                 open_issues("## Issues\n\n**Status:** accepted\n"),
                 NO_HEADING,
+            ),
+            (
+                open_issues("## Issues\n\n### Data race in log\n\n- **Status:** accepted\n\n### Data loss on restart\n\n- **Status:** accepted\n"),
+                "Data",
+            ),
+            (
+                open_issues("## Issues\n\n| Issue | Status |\n|---|---|\n| Race in stop | accepted |\n"),
+                "Race in stop",
             ),
             (
                 cases_not_passed(

@@ -3,7 +3,7 @@
 
 use crate::db::{Db, TaskRecord};
 use crate::docs::{self, DocSpec};
-use crate::merge::{self, Unsettled};
+use crate::merge::{self, Unsettled, NO_HEADING, NO_ID};
 use crate::task::{self, Caller};
 
 /// The key in `rohan_messages.used_for`: a message accepts things once.
@@ -38,14 +38,23 @@ fn accept(
     let mut items: Vec<Unsettled> = Vec::new();
     for name in names {
         let item = find(&unsettled, name, doc.file)?;
+        merge::check_unique(doc.file, &unsettled, &item.name)?;
         if !items.contains(&item) {
             items.push(item);
         }
     }
     let file = doc.file;
     if let Some(i) = items.iter().find(|i| !i.is_named()) {
+        let name = i.name.as_str();
+        return Err(if i.is_issue && ![NO_ID, NO_HEADING].contains(&name) {
+            format!("{file} has an issue without an id (\"{name}\"); give it one, such as R1, then ask Rohan")
+        } else {
+            format!("{file} has {name}; give it one, then ask Rohan")
+        });
+    }
+    if let Some(i) = items.iter().find(|i| i.extra_cells) {
         return Err(format!(
-            "{file} has {}; give it one, then ask Rohan",
+            "{file}: the row of \"{}\" has more cells than its header; write \\| for a bar inside a cell",
             i.name
         ));
     }
@@ -342,8 +351,7 @@ mod tests {
         let item = |name: &str, number: &str| Unsettled {
             name: name.into(),
             number: number.into(),
-            detail: String::new(),
-            accepted: false,
+            ..Default::default()
         };
         let items = [
             item("slow start on a phone", "1"),
@@ -417,6 +425,50 @@ mod tests {
             );
         }
         assert!(db.acceptances_for(&task.id).is_empty());
+    }
+
+    #[test]
+    fn an_issue_named_by_its_heading_cannot_be_accepted() {
+        let (db, task) = testing();
+        let text = "## Issues\n\n### Data race in log\n\n- **Status:** open\n\n### Data loss on restart\n\n- **Status:** open\n";
+        let doc = docs::spec("review").unwrap();
+        let rohan = Caller::Human("shell");
+        let e = accept(&db, &task, &rohan, doc, text, &["Data".into()], None).unwrap_err();
+        assert_eq!(
+            e,
+            "review.md has an issue without an id (\"Data\"); give it one, such as R1, then ask Rohan"
+        );
+        assert!(db.acceptances_for(&task.id).is_empty());
+    }
+
+    #[test]
+    fn cases_with_the_same_text_cannot_be_accepted_by_number() {
+        let (db, task) = testing();
+        sent(&db, &task, "accept the web one");
+        let text = "## Cases\n\n| # | Area | Case | Status | Result |\n|---|---|---|---|---|\n| 1 | web | page loads | fail | error 500 |\n| 2 | phone | Page loads | fail | error 500 |\n";
+        let said = Some("accept the web one");
+        let e = accept_in(&db, &task, &ORCH, text, &["1"], said).unwrap_err();
+        assert_eq!(
+            e,
+            "test-plan.md has 2 named \"page loads\"; give them different names"
+        );
+        assert!(db.acceptances_for(&task.id).is_empty());
+    }
+
+    #[test]
+    fn a_result_with_a_bar_must_be_escaped() {
+        let (db, task) = testing();
+        let rohan = Caller::Human("shell");
+        let cut = CASES.replace("3 s", "grep a | b shows 3");
+        let e = accept_in(&db, &task, &rohan, &cut, &["1"], None).unwrap_err();
+        assert_eq!(
+            e,
+            "test-plan.md: the row of \"slow start\" has more cells than its header; write \\| for a bar inside a cell"
+        );
+        assert!(db.acceptances_for(&task.id).is_empty());
+        let whole = CASES.replace("3 s", "grep a \\| b shows 3");
+        accept_in(&db, &task, &rohan, &whole, &["1"], None).unwrap();
+        assert_eq!(db.acceptances_for(&task.id)[0].detail, "grep a | b shows 3");
     }
 
     #[test]
