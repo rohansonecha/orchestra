@@ -16,6 +16,9 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/chat.rs` | one chat: items, keys |
 | `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
 | `tui/src/web/pane.rs` | reads an agent's screen: state, menu, the reply being written |
+| `tui/src/web/push.rs` | `/push`: the devices that get notifications |
+| `tui/src/push/` | when to notify (`mod.rs`), encryption and signing (`crypto.rs`), sending (`send.rs`) |
+| `tui/src/question.rs` | what an orchestrator asked with `orchestra project ask`, and whether it is answered |
 | `tui/src/web/tools.rs` | titles of tool calls |
 | `tui/src/web/events.rs` | the event stream |
 | `tui/src/web/actions.rs` | everything that changes something |
@@ -24,6 +27,7 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/artifact_gate.py` | the web server on an artifact's Sailbox |
 | `tui/src/sailbox.rs` | a client for Sail's Sailbox API |
 | `tui/web/` | the page: Preact + htm modules, no build step |
+| `tui/web/sw.js` | the page's service worker: shows notifications, and `offline.html` when orchestra cannot be reached |
 
 A file added to `tui/web/` must be added to `FILES` in `web/mod.rs`. With
 `ORCHESTRA_WEB_DIR=<dir>` (test mode only) files are read from disk instead.
@@ -70,6 +74,13 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
     "last_activity", "cwd",                             // last_activity: to the minute
     "remote": {"box": "sb_…", "state": "starting|running|sleeping|waking|lost|ended",
                "cost_usd": 0.12|null} | null            // the agent runs on a Sailbox
+  }],
+  "needs": [{                             // what waits for Rohan; "Needs you" shows it
+    "id": "<task or chat id>", "title", "why": "Approve the plan",
+    "kind": "approve|answer|stuck",
+    "task_id": null, "chat_id": null,     // the chat to answer in
+    "push": true,                         // it notifies
+    "tag": "need-…"                       // the name of its notification
   }],
   "artifacts": [Artifact],
   "spaces": [{"id": "finance", "name": "Finance", "icon": "💰",   // icon: may be ""
@@ -258,6 +269,44 @@ The search for a free port begins at `8451 + <the app's port> % 49`, so an app
 added again gets its old port if that is free. Another app can still get the
 port of a removed one, and with it what the browser stored for that port: local
 storage, databases, a service worker.
+
+### Notifications
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /push?id=<device id>` | | `{key, devices: [{id, name, created_at, sent_at, error}], renew}`; `key`: the server's public key, to subscribe with. `renew`: the subscription of device `id` has expired, make a new one |
+| `POST /push/devices` | `{name, subscription}`; `subscription`: what the browser's `PushSubscription.toJSON()` gives | `{id}`; the same subscription again keeps its id. 400: not a push service orchestra knows. 409: 20 devices already |
+| `PUT /push/devices/<id>` | the same | `{ok}`; 404: it was removed |
+| `DELETE /push/devices/<id>` | | `{ok}` |
+| `POST /push/devices/<id>/test` | | `{ok}`; 502 with the reason when the push service did not take it |
+
+`orchestra watch` looks every 10 s at the `needs` with `push` and sends (Web
+Push: RFC 8291 and 8292). Each is sent once, after 30 s, or 5 minutes while its
+chat is on screen; what comes within 60 s of a notification waits, and then comes
+together. The tables `push_items` and `push_devices` keep that over restarts.
+What waits when the first device is added does not notify.
+
+- **Addresses:** a subscription's endpoint is an address the server sends to, so
+  only those of Google (`fcm.googleapis.com`), Mozilla
+  (`updates.push.services.mozilla.com`), Apple (`*.push.apple.com`) and
+  Microsoft (`*.notify.windows.com`) are taken, over https and without redirects.
+- **Privacy:** the text is encrypted for the browser and has only the title and
+  the kind of answer. An answer of the API or a log line never has an endpoint
+  or its keys.
+- **The server's key** is `~/.orchestra/push/vapid.pk8`. Without it, every
+  device has to be turned on again; the page does that on its next visit.
+- **An expired device** (404 or 410 from its push service) leaves the list and
+  comes back when the page is opened there within 90 days.
+
+**The question of an orchestrator.** `orchestra project ask "<question>"` puts it
+under "Needs you" and notifies. It is over with Rohan's next message to that
+orchestrator, wherever he writes it, or with `orchestra project ask --clear`.
+
+**The service worker** keeps only `offline.html` and its script. It answers the
+page's own address from the server, and with the kept page when no answer comes
+in 8 s; every other request goes past it. A tap on a notification leaves the
+address for the page in the browser's cache storage, because an iPhone may start
+the app without it. The service worker of a space is that of its app, on another port.
 
 ### Signing in
 
