@@ -36,8 +36,10 @@ Like Claude Code, it tells pasted from typed text by how it arrives (see
 `keys`) and puts long pastes between tags in the row it writes.
 
 Resumed with a prompt (`--resume <id> ... -- <prompt>`), it takes the prompt in
-once the input box is first drawn, and writes the queue's rows and the `user`
-row that Claude Code writes for it.
+once the input box is first drawn, and writes its `user` row. While
+$HOME/fake-notified exists it writes the queue's rows before it, as Claude Code
+does when it starts with a background task's notification. A prompt that is one
+word starting with `/` gets the row of a command.
 
 Every text entered with Enter in a box, and such a prompt, is also appended to
 $HOME/fake-entered.
@@ -330,10 +332,13 @@ def entered(text):
 def take_prompt(sid, argv):
     """The prompt a session is resumed with; `start_chat` has a new one's."""
     if "--resume" in argv and "--" in argv:
-        write(sid, type="queue-operation", operation="enqueue")
-        write(sid, type="queue-operation", operation="dequeue")
-        write_user(sid, argv[-1])
-        entered(argv[-1])
+        text = argv[-1]
+        if os.path.exists(f"{HOME}/fake-notified"):
+            write(sid, type="queue-operation", operation="enqueue")
+            write(sid, type="queue-operation", operation="dequeue")
+        command = text.startswith("/") and len(text.split()) == 1
+        write_user(sid, f"<command-name>{text}</command-name>" if command else text)
+        entered(text)
 
 
 def box(sid, mode, typed):

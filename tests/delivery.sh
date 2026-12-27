@@ -852,7 +852,9 @@ test_queued() {
 
     queue_in_busy "number one" "number two"
     stop_fake
+    touch "$HOME/fake-notified"
     send "number three"
+    rm "$HOME/fake-notified"
     check "a new reply: exit 0" "$RC $OUT" "0 Resumed fake."
     check "a new reply: the queue goes in as one" "$(settled_rows "number one" "number two")" 1
     check "a new reply: each text once" \
@@ -860,6 +862,16 @@ test_queued() {
     check "a new reply: after the queue" \
         "$(grep -F '"type": "user"' "$TRANSCRIPT" | tail -2 | grep -o 'number one\|number three' | paste -sd' ')" \
         "number one number three"
+
+    queue_in_busy "/compact"
+    local command="<command-name>/compact</command-name>"
+    stop_fake
+    "$BIN" resume fake > /dev/null
+    check "a command: sent again once" "$(settled_rows "$command")" 1
+    stop_fake
+    "$BIN" resume fake > /dev/null
+    check "a command, stopped again: runs" "$(until_true 30 box_drawn && echo yes)" yes
+    check "a command, stopped again: not sent again" "$(settled_rows "$command")" 1
 
     start_serve
     queue_in_busy "new model please"

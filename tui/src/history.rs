@@ -1037,9 +1037,22 @@ impl ClaudeQueue {
             got.starts_with(&squash(QUEUE_FILE))
                 || (0..typed.len()).any(|from| got == squash(&resend_text(&typed[from..])))
         };
+        // A command's row names it. One sent again often has no `dequeue`.
+        let command = text
+            .split_once("<command-name>")
+            .and_then(|(_, rest)| rest.split_once("</command-name>"))
+            .map(|(name, _)| name.trim());
+        let ran = |q: &Queued| {
+            command.is_some() && is_typed(&q.text) && q.text.split_whitespace().next() == command
+        };
         if let Some(p) = self.open.iter().position(|q| squash(&q.text) == got) {
             let closed = self.open.remove(p);
             if dequeued && is_typed(&closed.text) {
+                self.close_empty();
+            }
+        } else if let Some(p) = self.open.iter().position(ran) {
+            self.open.remove(p);
+            if dequeued {
                 self.close_empty();
             }
         } else if !typed.is_empty() && resent() {
@@ -2686,6 +2699,19 @@ mod tests {
             user_row("<command-name>/compact</command-name>", 4),
         ];
         assert!(pending_after(&rows).is_empty());
+    }
+
+    #[test]
+    fn a_resent_command_is_closed_by_its_row() {
+        // As Claude Code writes it for a prompt given at the start.
+        let row = "<command-message>compact</command-message>\n\
+                   <command-name>/compact</command-name>";
+        let after = |queued: &str| {
+            pending_after(&[queue_row("enqueue", Some(queued), 1), user_row(row, 2)])
+        };
+        assert!(after("/compact").is_empty());
+        assert!(after("/compact keep the names").is_empty());
+        assert_eq!(after("/clear"), ["/clear"]);
     }
 
     #[test]
