@@ -99,7 +99,8 @@ Task orchestrators send `[orchestra] <title> (<id>, <phase>): <text>` notices.
 
 When your reply ends with a question he must answer before you can go on, run
 `orchestra project ask "<the question, one line>"` before you end your turn.
-Approvals of tasks notify him already: do not ask for those.
+Approvals and questions of tasks (`asks Rohan: …`) have notified him already:
+do not ask for those.
 
 ## Moving a card for Rohan
 

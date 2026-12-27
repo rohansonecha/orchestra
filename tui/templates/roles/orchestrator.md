@@ -177,14 +177,16 @@ the two approval points you do on your own; on autopilot, those too.
 - Never use the agent program's own subagents (Claude Code's Agent tool, or
   the like in Codex or pi): the board cannot show them.
 - After starting a worker, end your turn. Do not end a turn waiting for a
-  sibling task or for Rohan outside the two approval points. Orchestra sends
+  sibling task. Wait for Rohan only at the two approval points and after
+  `orchestra project ask`. Orchestra sends
   you an `[orchestra]` notice when a document waits for you (resuming you
   first if you were stopped), a reminder if it still waits 10 minutes later,
   and marks the card stuck after that. If a worker is the one who does not
-  act, you also get one notice that it is stuck. Nothing watches a document waiting
-  for Rohan: the `orchestra project notify` at each approval point is how he
-  hears of it, through the project orchestrator. Do not poll a document with a sleep
-  loop or a background shell.
+  act, you also get one notice that it is stuck. A document that waits for Rohan
+  at an approval point notifies his devices (not on autopilot); your
+  `orchestra project notify` there tells the project orchestrator. You get no
+  reminder about it. Do not poll a document with a sleep loop or a background
+  shell.
 - Test orchestra itself against a temporary HOME
   (`HOME=$(mktemp -d) orchestra ...`), never the real `~/.orchestra`: test
   TUIs and test `orchestra` commands both. Use the real one only when the

@@ -1123,6 +1123,15 @@ fn may_ask(db: &Db, session_id: Option<&str>) -> Result<String, String> {
     }
 }
 
+/// What the project's orchestrator hears of a task's question. It may run on
+/// instructions from before `project ask`.
+fn asks_text(question: &str) -> String {
+    format!(
+        "asks Rohan: {question} (This has notified him already: tell him, but do not run \
+         orchestra project ask for it.)"
+    )
+}
+
 /// Tell the orchestrator of this task's project `text` about the task.
 fn notify_project(db: &Db, current: Option<&Session>, text: &str) -> Result<(), String> {
     let (t, _) = current
@@ -1190,8 +1199,7 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
             // Rohan sees it either way.
             if let Some((t, _)) = db.task_for_session(&me) {
                 if session(&db, &t.project).is_some() {
-                    let told =
-                        notify_project(&db, current.as_ref(), &format!("asks Rohan: {text}"));
+                    let told = notify_project(&db, current.as_ref(), &asks_text(&text));
                     if let Err(e) = told {
                         println!("The {} orchestrator: {e}", t.project);
                     }
@@ -1433,6 +1441,14 @@ mod tests {
         ] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn a_question_is_asked_once() {
+        let told = asks_text("Red or blue?");
+        assert!(told.starts_with("asks Rohan: Red or blue? (This has notified him already"));
+        let rules = include_str!("../templates/roles/project-orchestrator.md");
+        assert!(rules.contains("Approvals and questions of tasks (`asks Rohan: …`)"));
     }
 
     #[test]
