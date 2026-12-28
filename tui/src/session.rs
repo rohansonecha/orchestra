@@ -2590,10 +2590,8 @@ pub fn resume(sess: &mut Session) -> Result<bool, String> {
         (Backend::Codex, Some(_)) => {
             sess.origin = Origin::Resumed;
             if sess.external_id.is_none() {
-                // (codex-open finds it on start if this can't yet)
-                sess.external_id =
-                    crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at)
-                        .map(|(id, _)| id);
+                // (unclear: codex-open picks one when it starts)
+                sess.external_id = crate::codex_server::own_thread(sess).ok().flatten();
             }
         }
     }

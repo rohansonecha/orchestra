@@ -297,7 +297,8 @@ fn codex_rollouts(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
 /// session's directory after the session was created. Several sessions can
 /// share a directory (everything started from ~), so "newest in this
 /// directory" would pick the wrong one.
-pub fn discover_codex_thread(cwd: &str, created_at: u64) -> Option<(String, PathBuf)> {
+/// Only a guess, for what orchestra shows; `codex_server::own_thread` says what may be saved.
+fn discover_codex_thread(cwd: &str, created_at: u64) -> Option<(String, PathBuf)> {
     discover_codex_thread_in(&paths::codex_dir(), cwd, created_at)
 }
 
