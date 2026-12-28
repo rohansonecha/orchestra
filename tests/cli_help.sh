@@ -94,6 +94,8 @@ starts_nothing task move --help
 starts_nothing artifact --x
 starts_nothing remote-host --help
 starts_nothing space add --x 127.0.0.1:8765
+starts_nothing space add --x 127.0.0.1:8765 --icon z
+starts_nothing task list --head x
 
 # The fakes do record an upgrade that runs.
 run upgrade

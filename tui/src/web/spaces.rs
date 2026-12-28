@@ -242,7 +242,9 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
         ["add", name, address] if !name.starts_with('-') && !address.starts_with('-') => {
             added(add(name, "", address).map_err(refused)?)
         }
-        ["add", name, address, "--icon", icon] | ["add", "--icon", icon, name, address] => {
+        ["add", name, address, "--icon", icon] | ["add", "--icon", icon, name, address]
+            if !name.starts_with('-') && !address.starts_with('-') =>
+        {
             added(add(name, icon, address).map_err(refused)?)
         }
         ["remove", id] => {
