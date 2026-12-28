@@ -569,7 +569,7 @@ fn costs(db: &Db, now: u64) -> Result<(), String> {
 // `orchestra remote`
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: orchestra remote <command>
 
 Sessions that run on Sailboxes (orchestra spawn --remote).

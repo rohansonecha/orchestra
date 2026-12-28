@@ -1929,6 +1929,7 @@ fn parent_hears_done(caller: &Caller, parent: &str) -> bool {
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut db = Db::open_default()?;
     let (cmd, key) = parse_cli(args, &db.phases())?;
+    crate::watch::ensure();
     match cmd {
         Cmd::List => {
             print!("{}", list_text(&db));

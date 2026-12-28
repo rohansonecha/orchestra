@@ -225,7 +225,7 @@ fn save(path: &Path, spaces: &[Space]) -> Result<(), Refused> {
 // `orchestra space`
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "usage: orchestra space list
+pub const USAGE: &str = "usage: orchestra space list
        orchestra space add <name> <address> [--icon <emoji>]   e.g. add Finance 127.0.0.1:8765
        orchestra space remove <id>                             the app itself keeps running";
 
@@ -239,7 +239,9 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
                 println!("{}  {} {}  {}  {at}", s.id, s.icon, s.name, s.address);
             }
         }
-        ["add", name, address] => added(add(name, "", address).map_err(refused)?),
+        ["add", name, address] if !name.starts_with('-') && !address.starts_with('-') => {
+            added(add(name, "", address).map_err(refused)?)
+        }
         ["add", name, address, "--icon", icon] | ["add", "--icon", icon, name, address] => {
             added(add(name, icon, address).map_err(refused)?)
         }

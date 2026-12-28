@@ -1117,7 +1117,7 @@ fn end_box(db: &Db, sail: &Sail, ours: &Ours, a: &Artifact) -> sailbox::Result<b
 
 // ---- orchestra artifact ----
 
-const USAGE: &str = "usage: orchestra artifact <command>
+pub const USAGE: &str = "usage: orchestra artifact <command>
 
   publish <file.html | folder> [--title T] [--update <id>] [--app \"<command>\"]
       Put a page or a small app on its own Sailbox and print its link.
@@ -1219,6 +1219,7 @@ fn row_to_change(db: &Db, id: &str, s: Option<&Session>) -> Result<Artifact, Str
 
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let cmd = parse_cli(args)?;
+    crate::watch::ensure();
     let current = spawn::current_session();
     let current = current.as_ref();
     let db = Db::open(&paths::db_file()).map_err(|e| {
