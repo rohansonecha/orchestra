@@ -764,7 +764,9 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
             "--repo" => repo = Some(PathBuf::from(it.next().ok_or("--repo needs a value")?)),
             "--merge" => merge = true,
             "--clear" => clear = true,
-            s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
+            s if s.starts_with('-') && s.len() > 1 && !s.contains(char::is_whitespace) => {
+                return Err(format!("unknown option: {s}\n\n{USAGE}"))
+            }
             s => words.push(s.to_string()),
         }
     }
@@ -778,6 +780,10 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
     }
     if clear && first != Some("ask") {
         return Err("--clear goes with ask".into());
+    }
+    if let (Some(_), Some(command @ ("create" | "delete" | "rename" | "tell"))) = (&project, first)
+    {
+        return Err(format!("{command} does not take --project"));
     }
     match first {
         None => Err(USAGE.into()),
@@ -1529,6 +1535,40 @@ mod tests {
         ] {
             assert!(parse(wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn unknown_options_are_refused() {
+        for wrong in [
+            &["create", "-x"][..],
+            &["rename", "web", "-y"],
+            &["start", "-x"],
+        ] {
+            let e = parse_cli(&args(wrong)).unwrap_err();
+            assert!(e.starts_with("unknown option: -"), "{wrong:?}: {e}");
+        }
+        for wrong in [
+            &["create", "foo"][..],
+            &["delete", "zoo"],
+            &["rename", "foo", "zoo"],
+            &["tell", "abc12345", "hi"],
+        ] {
+            let e = parse_cli(&args(&[wrong, &["--project", "web"]].concat())).unwrap_err();
+            assert_eq!(e, format!("{} does not take --project", wrong[0]));
+        }
+        assert_eq!(
+            parse_cli(&args(&["notify", "- done"])),
+            Ok(Cmd::Notify {
+                text: "- done".into()
+            })
+        );
+        assert_eq!(
+            parse_cli(&args(&["start", "- look"])),
+            Ok(Cmd::Start {
+                project: None,
+                text: Some("- look".into())
+            })
+        );
     }
 
     #[test]

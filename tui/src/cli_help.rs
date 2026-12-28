@@ -46,6 +46,8 @@ enum Args {
     /// Help only as the first argument: what follows may be free text, and
     /// the command's own parser answers a later --help.
     Text,
+    /// As `Text`, and help also directly after the subcommand.
+    Sub,
 }
 
 /// What a command takes and its usage; None for a command that people do not run.
@@ -79,10 +81,10 @@ fn command(name: &str) -> Option<(Args, &'static str)> {
         "models" => (Args::Own, sail::USAGE),
         "cargo-trim" => (Args::Own, cargo_trim::USAGE),
         "spawn" => (Args::Text, spawn::USAGE),
-        "task" => (Args::Text, task::USAGE),
-        "project" => (Args::Text, lead::USAGE),
-        "artifact" => (Args::Text, artifact::USAGE),
-        "phase" => (Args::Text, phases::USAGE),
+        "task" => (Args::Sub, task::USAGE),
+        "project" => (Args::Sub, lead::USAGE),
+        "artifact" => (Args::Sub, artifact::USAGE),
+        "phase" => (Args::Sub, phases::USAGE),
         _ => return None,
     })
 }
@@ -102,6 +104,13 @@ pub fn check(args: &[String]) -> Check {
     let first = rest.first();
     let asked = match kind {
         Args::Text => first.is_some_and(is_help),
+        Args::Sub => {
+            let words = match first.map(String::as_str) {
+                Some("worker" | "feedback") => 2,
+                _ => 1,
+            };
+            rest.iter().take(words + 1).any(is_help)
+        }
         _ => rest.iter().any(is_help),
     };
     // A session may be called "help".
@@ -120,7 +129,7 @@ pub fn check(args: &[String]) -> Check {
                 return Check::Refuse(format!("unknown option: {a}\n\n{usage}"));
             }
         }
-        Args::Own | Args::Text => {}
+        Args::Own | Args::Text | Args::Sub => {}
     }
     Check::Run
 }
@@ -188,6 +197,11 @@ mod tests {
             &["remote", "wake", "--help"],
             &["space", "add", "--help", "x"],
             &["serve", "127.0.0.1:1", "--help"],
+            &["task", "move", "--help"],
+            &["task", "worker", "start", "--help"],
+            &["project", "status", "-h"],
+            &["phase", "list", "--help"],
+            &["artifact", "publish", "--help"],
         ] {
             assert_help(args);
         }
@@ -221,6 +235,7 @@ mod tests {
             &["send", "help", "hi"],
             &["resume", "a"],
             &["task", "move", "done", "--said", "--help"],
+            &["project", "notify", "hi", "--help"],
             &["claude-new", "--help"],
             &["nosuch"],
         ] {
