@@ -71,7 +71,8 @@ const marked = new Marked({
       return doc ? `<a href="${esc(doc)}"><code>${esc(text)}</code></a>` : `<code>${esc(text)}</code>`;
     },
     // Tags in a reply are text the agent wrote, not markup for this page.
-    html: ({ text }) => esc(text),
+    // Only <br> works: Markdown has no other line break inside a table cell.
+    html: ({ text }) => esc(text).replace(/&#60;br\s*\/?&#62;/gi, '<br>'),
     // Pictures from elsewhere are not loaded: the link is shown.
     image({ href, text }) {
       return `<a class="md-image" href="${esc(href)}">${esc(text || 'Image')}</a>`;
