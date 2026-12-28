@@ -244,7 +244,7 @@ DEVICE="$(json "$R" "v['id']")"
 is "the same browser again" "$(json "$(api POST push/devices "$(device "$SUB")")" "v['id']")" "$DEVICE"
 is "it is listed" "$(json "$(api GET push)" "[[d['name'], d['sent_at'], d['error']] for d in v['devices']]")" '[["Laptop", 0, ""]]'
 is "a test" "$(code "$(api POST "push/devices/$DEVICE/test")")" 200
-is "it arrives" "$(push 1 "v['data']['body']")" "Notifications work on this device."
+is "it arrives" "$(push 1 "[v['data'][k] for k in ('title', 'body')]")" '["Notifications work on this device", "This is a test."]'
 is "signed with the key the page has" "$(push 1 "v['key']")" "$(json "$(api GET push)" "v['key']")"
 is "its headers" "$(push 1 "[v['headers'][k] for k in ('ttl', 'urgency')]")" '["43200", "high"]'
 

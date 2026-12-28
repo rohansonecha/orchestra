@@ -135,9 +135,10 @@ fn test(db: &Db, id: &str) -> Answer {
     let all = db.push_devices().map_err(failed)?;
     let device = all.iter().find(|d| d.id == id && d.active());
     let device = device.ok_or_else(removed)?;
+    // Not the app's name as the title: iOS adds "from <app>" by itself.
     let payload = json!({
-        "title": "Orchestra",
-        "body": "Notifications work on this device.",
+        "title": "Notifications work on this device",
+        "body": "This is a test.",
         "tag": "test",
         "href": "#/settings",
     });

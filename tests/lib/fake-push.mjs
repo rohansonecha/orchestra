@@ -62,6 +62,9 @@ export async function startPush({ port = 0, status = () => 201, seen = () => {},
     try {
       assert.deepEqual([req.method, req.url, req.headers['content-encoding']], ['POST', path, 'aes128gcm']);
       const { ttl, urgency, topic } = req.headers;
+      // Apple answers 400 BadWebPushTopic to one that is not base64url of something.
+      assert.match(topic, /^[\w-]{1,32}$/, 'the topic');
+      assert.equal(b64(from64(topic)), topic, 'the topic can be decoded');
       got = { data: JSON.parse(decrypt(Buffer.concat(parts), browser, auth)), ...sender(req.headers.authorization, push.origin), headers: { ttl, urgency, topic } };
     } catch (e) { got = { error: e.message }; }
     push.pushes.push(got);
