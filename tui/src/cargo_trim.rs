@@ -44,7 +44,7 @@ const OLD_LOCK: &str = ".cargo-lock";
 const WAIT: Duration = Duration::from_secs(20);
 /// Where outputs wait for their deletion, below the repo.
 const TRASH: &str = ".orchestra/cargo-trash";
-const USAGE: &str = "usage: orchestra cargo-trim [--repo DIR] [--cap MIB]";
+pub const USAGE: &str = "usage: orchestra cargo-trim [--repo DIR] [--cap MIB]";
 
 /// Tells the keys of the workspaces that a cargo is running for; None: cannot
 /// tell.

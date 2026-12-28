@@ -1633,11 +1633,38 @@ pub enum Cmd {
     },
 }
 
+/// The options a subcommand takes besides --task; None: no such subcommand.
+fn options_of(words: &[&str]) -> Option<&'static [&'static str]> {
+    Some(match words {
+        ["status" | "goal" | "list" | "model" | "doc" | "parent-commit", ..] | ["mode"] => &[],
+        ["move" | "approve" | "accept", ..] => &["--said"],
+        ["merge", ..] => &["--head"],
+        ["mode", ..] => &["--said", "--project"],
+        ["worker", "start", ..] => &[
+            "--role",
+            "--brief",
+            "--title",
+            "--model",
+            "--parallel",
+            "--same-card",
+            "--no-repo",
+            "--remote",
+            "--local",
+        ],
+        ["worker", "promote", ..] => &["--title", "--worktree"],
+        ["feedback", "add", ..] => &["--kind", "--said", "--proposal", "--phase"],
+        ["feedback", "list", ..] => &["--phase", "--limit"],
+        _ => return None,
+    })
+}
+
 /// Parse `orchestra task` arguments into a command and the `--task` key.
 pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String>), String> {
     let mut words: Vec<String> = Vec::new();
     let mut flags: std::collections::HashMap<&'static str, String> =
         std::collections::HashMap::new();
+    // Every option but --task, which every subcommand takes.
+    let mut given: Vec<&'static str> = Vec::new();
     let mut parallel = false;
     let mut same_card = false;
     let mut no_repo = false;
@@ -1648,18 +1675,26 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             "-h" | "--help" => return Err(USAGE.into()),
             "--parallel" => {
                 parallel = true;
+                given.push("--parallel");
                 continue;
             }
             "--same-card" => {
                 same_card = true;
+                given.push("--same-card");
                 continue;
             }
             "--no-repo" => {
                 no_repo = true;
+                given.push("--no-repo");
                 continue;
             }
             "--remote" | "--local" => {
                 remote = Some(arg == "--remote");
+                given.push(if arg == "--remote" {
+                    "--remote"
+                } else {
+                    "--local"
+                });
                 continue;
             }
             "--task" => "--task",
@@ -1686,6 +1721,9 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             .cloned()
             .ok_or_else(|| format!("{flag} needs a value"))?;
         flags.insert(flag, v);
+        if flag != "--task" {
+            given.push(flag);
+        }
     }
     let key = flags.remove("--task");
     let need = |flags: &std::collections::HashMap<&str, String>, cmd: &str, flag: &str| {
@@ -1705,6 +1743,17 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<(Cmd, Option<String
             flags.get("--phase").map(|v| find(v)).transpose()
         };
     let w: Vec<&str> = words.iter().map(String::as_str).collect();
+    if let Some(allowed) = options_of(&w) {
+        if let Some(option) = given.iter().find(|o| !allowed.contains(o)) {
+            let named = if matches!(w[0], "worker" | "feedback") {
+                2
+            } else {
+                1
+            };
+            let command = w[..named].join(" ");
+            return Err(format!("{option} does not go with {command}\n\n{USAGE}"));
+        }
+    }
     let cmd = match w.as_slice() {
         [] => return Err(USAGE.into()),
         ["status"] => Cmd::Status,
@@ -1929,6 +1978,7 @@ fn parent_hears_done(caller: &Caller, parent: &str) -> bool {
 pub fn run_cli(args: &[String]) -> Result<(), String> {
     let mut db = Db::open_default()?;
     let (cmd, key) = parse_cli(args, &db.phases())?;
+    crate::watch::ensure();
     match cmd {
         Cmd::List => {
             print!("{}", list_text(&db));
@@ -3534,6 +3584,42 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn an_option_of_another_command_is_refused() {
+        let args = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        for (given, error) in [
+            (&["list", "--head", "x"][..], "--head does not go with list"),
+            (
+                &["move", "done", "--limit", "3"],
+                "--limit does not go with move",
+            ),
+            (
+                &["status", "--parallel"],
+                "--parallel does not go with status",
+            ),
+            (
+                &["mode", "--project", "web"],
+                "--project does not go with mode",
+            ),
+            (
+                &["worker", "promote", "s", "--model", "m"],
+                "--model does not go with worker promote",
+            ),
+        ] {
+            let e = parse_cli(&args(given), &Phases::seed()).unwrap_err();
+            assert!(e.starts_with(error), "{given:?}: {e}");
+        }
+        for given in [
+            &["move", "done", "--task", "abc12345", "--said", "ok"][..],
+            &["mode", "loop", "--project", "web"],
+        ] {
+            assert!(
+                parse_cli(&args(given), &Phases::seed()).is_ok(),
+                "{given:?}"
+            );
+        }
     }
 
     #[test]

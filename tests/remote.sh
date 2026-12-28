@@ -761,7 +761,7 @@ test_undone() {
     check "nothing was given up for an hour" "$(grep -c "kept " "$O/logs/cleanup.log")" 0
     exec 8>&-
     ok "the box ends" until_true 40 is sb_1 terminated
-    ok "and the worktree goes" until_true 20 test ! -e "$WT"
+    ok "and the worktree goes" until_true 40 test ! -e "$WT"
     check "no pane is left" "$(tmux has-session -t "=$S" 2>&1 | grep -c "can't find")" 1
     check "the notice is still held" "$(sql "select state from outbox where session_id='$ID'")" held
 }

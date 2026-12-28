@@ -52,6 +52,9 @@ pub fn run_cli(args: &[String]) -> anyhow::Result<()> {
     if args.first().is_some_and(|a| a == "--serve") {
         return serve();
     }
+    if !args.is_empty() {
+        anyhow::bail!("usage: orchestra remote-host [--serve]");
+    }
     let listening = || TcpStream::connect(("127.0.0.1", proto::PORT)).is_ok();
     if let Some(lock) = host_lock()? {
         drop(lock);

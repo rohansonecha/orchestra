@@ -33,6 +33,7 @@ mod cargo_trim;
 mod classify;
 mod claude_policy;
 mod cleanup;
+mod cli_help;
 mod codex_server;
 mod command;
 mod commands;
@@ -91,13 +92,29 @@ use app::{pane_working, App};
 use keys::{handle_key, handle_mouse, may_be_pasted_enter};
 use render::ui;
 
+const RENAME_USAGE: &str = "usage: orchestra rename <old-name> <new-name>";
+const SEND_USAGE: &str = "usage: orchestra send <session> <text>";
+const RESUME_USAGE: &str = "usage: orchestra resume <session> [text]\n\nRestart a stopped session (e.g. an orchestrator stopped for being idle) on its own transcript, then send it the text, if given.";
+const INTERRUPT_USAGE: &str = "usage: orchestra interrupt <session>\n\nStop the agent's current turn and send the messages queued for it now.";
+const SERVE_USAGE: &str = "usage: orchestra serve [<address>]\n\nServe the web GUI, at 127.0.0.1:8420 unless an address is given.";
+
+/// The address `orchestra serve` listens on, from its arguments.
+fn serve_address(args: &[String]) -> Result<String, String> {
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    match args.as_slice() {
+        [] => Ok("127.0.0.1:8420".into()),
+        [a] | ["--bind" | "-b", a] if !a.starts_with('-') => Ok(a.to_string()),
+        _ => Err(SERVE_USAGE.into()),
+    }
+}
+
 /// `orchestra rename <old> <new>` — rename a session from the CLI.
 /// Uses the same logic as the TUI's rename, so it's scriptable and
 /// testable without the interactive UI.
 fn rename_cli() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(2).collect();
     if args.len() != 2 {
-        eprintln!("usage: orchestra rename <old-name> <new-name>");
+        eprintln!("{RENAME_USAGE}");
         std::process::exit(2);
     }
     let (old, display) = (&args[0], &args[1]);
@@ -322,6 +339,18 @@ fn main() -> anyhow::Result<()> {
         eprintln!("{why}");
         std::process::exit(2);
     }
+    // Before anything is read, linked or started.
+    match cli_help::check(&std::env::args().skip(1).collect::<Vec<_>>()) {
+        cli_help::Check::Run => {}
+        cli_help::Check::Help(text) => {
+            println!("{text}");
+            return Ok(());
+        }
+        cli_help::Check::Refuse(text) => {
+            eprintln!("{text}");
+            std::process::exit(2);
+        }
+    }
     let subcommand = std::env::args().nth(1);
     if remote::host::must_forward(subcommand.as_deref()) {
         std::process::exit(remote::host::forward(std::env::args().skip(1).collect()));
@@ -356,16 +385,14 @@ fn main() -> anyhow::Result<()> {
         match cmd.as_str() {
             "upgrade" => return upgrade(),
             "serve" => {
-                let mut bind = "127.0.0.1:8420".to_string();
-                let args: Vec<String> = std::env::args().skip(2).collect();
-                if let Some(pos) = args.iter().position(|a| a == "--bind" || a == "-b") {
-                    if let Some(val) = args.get(pos + 1) {
-                        bind = val.clone();
+                let a: Vec<String> = std::env::args().skip(2).collect();
+                match serve_address(&a) {
+                    Ok(bind) => return serve::run(&bind),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
                     }
-                } else if let Some(val) = args.first() {
-                    bind = val.clone();
                 }
-                return serve::run(&bind);
             }
             "web" => {
                 return web::auth::run_cli(&std::env::args().skip(2).collect::<Vec<_>>());
@@ -492,7 +519,6 @@ fn main() -> anyhow::Result<()> {
             }
             "watch" => return watch::run(),
             "task" => {
-                watch::ensure();
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = task::run_cli(&a) {
                     eprintln!("{e}");
@@ -509,7 +535,6 @@ fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
             "artifact" => {
-                watch::ensure();
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = artifact::run_cli(&a) {
                     eprintln!("{e}");
@@ -536,7 +561,7 @@ fn main() -> anyhow::Result<()> {
             "interrupt" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if a.len() != 1 {
-                    eprintln!("usage: orchestra interrupt <session>\n\nStop the agent's current turn and send the messages queued for it now.");
+                    eprintln!("{INTERRUPT_USAGE}");
                     std::process::exit(2);
                 }
                 let backend = spawn::find_session(&a[0])
@@ -551,7 +576,7 @@ fn main() -> anyhow::Result<()> {
             "resume" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if a.is_empty() || a.len() > 2 {
-                    eprintln!("usage: orchestra resume <session> [text]\n\nRestart a stopped session (e.g. an orchestrator stopped for being idle) on its own transcript, then send it the text, if given.");
+                    eprintln!("{RESUME_USAGE}");
                     std::process::exit(2);
                 }
                 let Some(mut s) = spawn::find_session(&a[0]) else {
@@ -584,7 +609,7 @@ fn main() -> anyhow::Result<()> {
             "send" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if a.len() != 2 {
-                    eprintln!("usage: orchestra send <session> <text>");
+                    eprintln!("{SEND_USAGE}");
                     std::process::exit(2);
                 }
                 let message = spawn::cli_message(spawn::current_session().as_ref(), &a[1]);
@@ -612,7 +637,10 @@ fn main() -> anyhow::Result<()> {
                 let clear = a.len() == 2 && commands::shows_input_box(&a[0], &a[1]);
                 std::process::exit(if clear { 0 } else { 1 });
             }
-            _ => {}
+            other => {
+                eprintln!("{}", cli_help::unknown(other));
+                std::process::exit(2);
+            }
         }
     }
 
@@ -987,6 +1015,24 @@ fn restart_background_services() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serve_takes_one_address() {
+        let address =
+            |args: &[&str]| serve_address(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+        assert_eq!(address(&[]).unwrap(), "127.0.0.1:8420");
+        for args in [&["a"][..], &["--bind", "a"], &["-b", "a"]] {
+            assert_eq!(address(args).unwrap(), "a", "{args:?}");
+        }
+        for args in [
+            &["--bind"][..],
+            &["--x"],
+            &["a", "b"],
+            &["--bind", "a", "b"],
+        ] {
+            assert_eq!(address(args).unwrap_err(), SERVE_USAGE, "{args:?}");
+        }
+    }
 
     #[test]
     fn a_restart_waits_for_a_cleanup_but_not_forever() {

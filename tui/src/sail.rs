@@ -45,7 +45,7 @@ const FIELDS: [&str; 6] = [
     "maxTokens",
     "cost",
 ];
-const USAGE: &str = "usage: orchestra models [refresh [--dry-run]]";
+pub const USAGE: &str = "usage: orchestra models [refresh [--dry-run]]";
 
 /// ~/.orchestra/sail-models.json
 #[derive(Debug, Default, Serialize, Deserialize)]

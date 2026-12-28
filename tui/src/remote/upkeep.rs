@@ -569,7 +569,7 @@ fn costs(db: &Db, now: u64) -> Result<(), String> {
 // `orchestra remote`
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "\
+pub const USAGE: &str = "\
 usage: orchestra remote <command>
 
 Sessions that run on Sailboxes (orchestra spawn --remote).
@@ -605,7 +605,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
         ),
         _ => format!("its work is in {}", s.worktree_path),
     };
-    if matches!(words.as_slice(), ["wake" | "sleep" | "save" | "end", _]) {
+    if let ["wake" | "sleep" | "save" | "end", key] = words.as_slice() {
+        if key.starts_with('-') {
+            return Err(USAGE.into());
+        }
         crate::watch::ensure();
     }
     if words == ["list"] && db.remote_live()?.is_empty() && setup::has_access() {

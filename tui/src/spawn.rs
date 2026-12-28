@@ -461,7 +461,9 @@ pub fn parse_cli(args: &[String], phases: &Phases) -> Result<CliArgs, String> {
             "--said" => a.said = Some(val("--said")?),
             "--model" => a.model = Some(val("--model")?),
             "-h" | "--help" => return Err(USAGE.into()),
-            s if s.starts_with("--") => return Err(format!("unknown option: {s}\n\n{USAGE}")),
+            s if s.starts_with('-') && s.len() > 1 && !s.contains(char::is_whitespace) => {
+                return Err(format!("unknown option: {s}\n\n{USAGE}"))
+            }
             s => words.push(s.to_string()),
         }
     }
@@ -724,6 +726,12 @@ mod tests {
         let seed = Phases::seed();
         assert!(parse_cli(&s(&["--sub"]), &seed).is_err());
         assert!(parse_cli(&s(&["--nope", "x"]), &seed).is_err());
+        assert!(parse_cli(&s(&["-x"]), &seed).is_err());
+        assert!(parse_cli(&s(&["-x", "y"]), &seed).is_err());
+        assert_eq!(
+            parse_cli(&s(&["- fix it"]), &seed).unwrap().prompt,
+            "- fix it"
+        );
         assert_eq!(
             parse_cli(&s(&["--phase", "later", "x"]), &seed).unwrap_err(),
             "unknown phase: later"

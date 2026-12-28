@@ -581,7 +581,7 @@ fn served_url(serve: &Value, port: u16) -> Option<String> {
 // `orchestra web`
 // ---------------------------------------------------------------------------
 
-const USAGE: &str = "usage: orchestra web             where the GUI is and who may use it
+pub const USAGE: &str = "usage: orchestra web             where the GUI is and who may use it
        orchestra web token       the token for signing in without Tailscale
        orchestra web token --new a new token; the old one stops working";
 
