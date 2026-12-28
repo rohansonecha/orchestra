@@ -176,3 +176,10 @@
 .held-line { color: var(--muted); }
 /* On its side the keyboard leaves about 190 px: they are for the messages and the box. */
 @media (max-height: 500px) and (pointer: coarse) { .kb .dock .bar, .kb .head-tabs { display: none; } }
+
+/* Several chats beside each other: `pane` is the width of one. */
+@container pane (max-width: 520px) {
+  .head-sub { display: none; } .head-row { padding: 0 8px 0 12px; } .model-btn { max-width: 104px; }
+  .head-tabs { padding: 0 12px 8px; }
+  .thread { scrollbar-gutter: auto; } .thread-in { padding: 16px 16px 8px; } .dock { padding: 0 10px 10px; }
+}

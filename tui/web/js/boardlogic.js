@@ -86,18 +86,19 @@ export function taskRows(state, project) {
   return { rows, done: mine.filter(t => !open.includes(t)).sort((a, b) => b.updated_at - a.updated_at) };
 }
 
-/** The rows of `taskRows` that show while the chat `chatId` is open (null:
- *  none): [{task, depth, waits, chats}]. A sub-task shows only while its parent
- *  is open: the task of that chat, and the tasks above it. A task's workers have
+/** The rows of `taskRows` that show while the chats `chatIds` are open:
+ *  [{task, depth, waits, chats}]. A sub-task shows only while its parent is
+ *  open: the task of one of those chats, or a task above it. A task's workers have
  *  no row: they are tabs in its header. `waits`: how many of the row's task and
  *  the sub-tasks hidden under it are in `needs`, the ids of the tasks that wait
  *  for Rohan. `chats`: the chats the row stands for: all of its task, and those
  *  of the sub-tasks hidden under it. */
-export function shownRows(state, rows, chatId, needs) {
+export function shownRows(state, rows, chatIds, needs) {
   const byId = new Map(state.tasks.map(t => [t.id, t]));
   const open = new Set();
-  let task = state.tasks.find(t => t.chats.includes(chatId));
-  for (; task && !open.has(task.id); task = byId.get(task.parent_id)) open.add(task.id);
+  for (let task of state.tasks.filter(t => t.chats.some(c => chatIds.includes(c)))) {
+    for (; task && !open.has(task.id); task = byId.get(task.parent_id)) open.add(task.id);
+  }
   const listed = new Set(rows.map(r => r.task.id));
   const out = [];
   for (const { task: t, depth } of rows) {

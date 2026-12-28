@@ -97,13 +97,13 @@ A model spec is `claude`, `claude:opus`, `codex`, `codex:<model>`, `pi:<provider
 "project", "status": "publishing|live|error", "error": null, "version": 1,
 "created_at", "updated_at"}`. Artifacts that ended are not listed.
 
-### `GET /events?chat=<chat id>` (server-sent events)
+### `GET /events?chat=<chat id>[,<chat id>…]` (server-sent events)
 
 `event: state` with the `GET /state` body, and with `chat` also `event: chat`
-with the `GET /chats/<id>` body. Each is sent once at the start and then when it
-changed. A comment line every 15 s keeps the connection open. `limit` works as
-in `GET /chats/<id>`. While the stream is open, the chat's agent is not stopped
-for being idle.
+with the `GET /chats/<id>` body: at most 4 chats, an event for each, told apart
+by `chat.id`. Each is sent once at the start and then when it changed. A comment line every 15 s keeps the connection open. `limit` works as
+in `GET /chats/<id>`. While the stream is open, the agents of its chats are not
+stopped for being idle.
 
 With `delta=1` a chat that changed comes as `event: chat_delta` where possible
 (a long chat is hundreds of kB, and a reply being written changes it twice a
@@ -332,3 +332,24 @@ Without a token only the owner of this Tailscale node gets in, through
 `tailscale serve`. In `~/.orchestra/config.json`, `web_users` (a list of
 Tailscale logins) names others instead, and `web_url` the address when
 `tailscale serve` does not tell it.
+
+## Several chats
+
+On a laptop up to four chats share the screen (`js/panes.js`; where things go is
+worked out in `js/panetree.js`). A chat is dragged from the sidebar, from "Needs
+you", or by its agent's tab in a header; a pane by its header.
+
+| Where a chat is dropped | What happens |
+|---|---|
+| Left, right, top or bottom part of a pane | that pane splits |
+| Outer rim of the chat area | the whole area splits |
+| Middle of a pane | replaces its chat; an open chat trades places |
+| Anywhere, with 4 panes or no room | replaces the chat of the pane under the pointer |
+
+- The address is that of the pane in focus. A link to a chat that is open moves
+  the focus to its pane; another chat replaces the one in focus.
+- A document or an artifact covers the chat of its pane. With a single chat it
+  stands beside it.
+- The browser keeps the layout as `orchestra.panes`: in session storage for the
+  tab, and in local storage for the next new tab.
+- A phone shows only the pane in focus.

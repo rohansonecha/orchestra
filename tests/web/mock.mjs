@@ -316,15 +316,17 @@ function chatBody(id, limit = 150) {
 
 const streams = new Set();
 function push(s) {
-  const send = (event, body) => {
+  const send = (event, body, key = event) => {
     const text = JSON.stringify(body);
-    if (s.last[event] === text) return;
-    s.last[event] = text;
+    if (s.last[key] === text) return;
+    s.last[key] = text;
     s.res.write(`event: ${event}\ndata: ${text}\n\n`);
   };
   send('state', state());
-  const body = s.chat && chatBody(s.chat);
-  if (body) send('chat', body);
+  for (const id of s.chats) {
+    const body = chatBody(id);
+    if (body) send('chat', body, `chat ${id}`);
+  }
 }
 const changed = () => streams.forEach(push);
 
@@ -612,9 +614,9 @@ function mock(name, b, res) {
   json(res, 200, {});
 }
 
-function events(chatId, res) {
+function events(ids, res) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store' });
-  const s = { res, chat: chatId, last: {} };
+  const s = { res, chats: (ids || '').split(',').filter(Boolean), last: {} };
   streams.add(s);
   const alive = setInterval(() => res.write(': \n\n'), 15000);
   res.on('close', () => { streams.delete(s); clearInterval(alive); });

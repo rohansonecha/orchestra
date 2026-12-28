@@ -1,7 +1,8 @@
-// web/events.rs — `GET /api/v2/events`: the state and one chat, sent when
+// web/events.rs — `GET /api/v2/events`: the state and the chats on the page, sent when
 // they change (server-sent events). Each page has a thread; what they send
 // is read once for all of them (`state::value`, `chat::body`).
 
+use std::collections::HashMap;
 use std::io::{ErrorKind, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -22,6 +23,8 @@ const ASK_EVERY: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Streams at the same time.
 const MAX_STREAMS: usize = 64;
+/// Chats one page can show.
+const MAX_CHATS: usize = 4;
 
 /// Counts the open streams.
 struct Open;
@@ -59,12 +62,17 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
           Cache-Control: no-cache, no-transform\r\nX-Accel-Buffering: no\r\n\
           Connection: close\r\n\r\n",
     )?;
-    let open_chat = req.query.get("chat").filter(|c| !c.is_empty());
+    let open_chats: Vec<&str> = req.query.get("chat").map_or(Vec::new(), |c| {
+        c.split(',')
+            .filter(|id| !id.is_empty())
+            .take(MAX_CHATS)
+            .collect()
+    });
     let mut page = Page {
         delta: req.query.get("delta").is_some_and(|d| d == "1"),
         limit: chat::limit(req),
         state: String::new(),
-        chat: None,
+        chats: HashMap::new(),
     };
     let (mut state_at, mut sent_at) = (None::<Instant>, Instant::now());
     let mut asked_at = Instant::now();
@@ -83,10 +91,12 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
             state_at = Some(round);
             out.push_str(&page.state(state::value().to_string()));
         }
-        if let Some((id, body)) = open_chat.and_then(|id| Some((id, chat::body(id, page.limit)?))) {
-            // Open in the GUI: not idle (idle.rs). The page ends the stream when hidden.
-            crate::idle::mark_open(id);
-            out.push_str(&page.chat(body));
+        for id in &open_chats {
+            if let Some(body) = chat::body(id, page.limit) {
+                // Open in the GUI: not idle (idle.rs). The page ends the stream when hidden.
+                crate::idle::mark_open(id);
+                out.push_str(&page.chat(id, body));
+            }
         }
         if out.is_empty() && sent_at.elapsed() >= ALIVE_EVERY {
             out.push_str(": alive\n\n");
@@ -95,10 +105,10 @@ pub fn stream(req: &Req, mut stream: TcpStream) -> std::io::Result<()> {
             stream.write_all(out.as_bytes())?;
             sent_at = Instant::now();
         }
-        let every = if open_chat.is_some() {
-            CHAT_EVERY
-        } else {
+        let every = if open_chats.is_empty() {
             STATE_EVERY
+        } else {
+            CHAT_EVERY
         };
         if is_closed_within(&stream, every.saturating_sub(round.elapsed()))? {
             return Ok(());
@@ -131,7 +141,8 @@ struct Page {
     delta: bool,
     limit: usize,
     state: String,
-    chat: Option<Arc<Body>>,
+    /// By the chat's id.
+    chats: HashMap<String, Arc<Body>>,
 }
 
 impl Page {
@@ -143,8 +154,8 @@ impl Page {
         event("state", &self.state)
     }
 
-    fn chat(&mut self, now: Arc<Body>) -> String {
-        let old = self.chat.replace(now.clone());
+    fn chat(&mut self, id: &str, now: Arc<Body>) -> String {
+        let old = self.chats.insert(id.to_string(), now.clone());
         let Some(old) = old else {
             return event("chat", &now.json());
         };

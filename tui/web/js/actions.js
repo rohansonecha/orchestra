@@ -3,7 +3,7 @@
 import { del, path, post, sendApproval } from './api.js';
 import { gatesPassed } from './boardlogic.js';
 import { useState } from '../vendor/preact-htm.js';
-import { chatById, isDone, navigate, refresh, store, useStore } from './store.js';
+import { chatById, closeChats, isDone, navigate, refresh, store, useStore } from './store.js';
 import { confirmDialog, openMenuAt, promptDialog, toast } from './ui.js';
 
 const enc = encodeURIComponent;
@@ -89,22 +89,17 @@ export async function deleteAsking(where, question) {
   toast(question.done || 'Deleted');
   return true;
 }
-/** Leave a page whose chat is gone. */
-function leave(ids) {
-  const { route } = store.get();
-  if (route.name === 'chat' && ids.includes(route.args[0])) navigate('#/', { replace: true });
-}
 export async function deleteTask(task) {
   if (await deleteAsking(path('tasks', task.id), {
     title: `Delete “${task.title}”?`, text: 'Its agents stop. Their chats, worktrees, documents and artifacts are removed.',
-  })) leave(task.chats);
+  })) closeChats(task.chats);
 }
 export async function deleteChat(chat) {
   const lead = chat.role === 'lead';
   if (await deleteAsking(path('chats', chat.id), lead ? {
     title: `Forget the ${chat.project} orchestrator?`, confirm: 'Forget', done: 'Forgotten',
     text: 'It stops, and its artifacts end. The tasks go on. Your next message to it starts a new one with an empty memory.',
-  } : { title: `Delete “${chat.title || chat.name}”?`, text: 'The agent stops, and its chat and worktree are removed.' })) leave([chat.id]);
+  } : { title: `Delete “${chat.title || chat.name}”?`, text: 'The agent stops, and its chat and worktree are removed.' })) closeChats([chat.id]);
 }
 
 export async function renameChat(chat) {

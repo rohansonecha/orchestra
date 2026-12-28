@@ -1,15 +1,18 @@
-// store.js — what the page knows: the last state and chat from the server,
-// the connection to it, and the route.
+// store.js — what the page knows: the last state and chats from the server,
+// the connection to it, the route, and which chats are on screen.
 import { useState, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
 import { get as apiGet, path } from './api.js';
+import { chatsOf, closePane, focusedPane, panesOf, prune, readView, viewFor } from './panetree.js';
 
 // ---- values ----
 
 const values = {
   state: null,        // the last GET /state
-  chat: null,         // the last GET /chats/<id> of the open chat
-  chatError: null,    // why the open chat could not be read
-  openChat: null,     // the id of the open chat
+  view: null,         // which chats share the screen (panetree.js); kept while another page is open
+  openChats: [],      // the ids of the chats on screen: all of the view, on a phone the one in focus
+  chats: {},          // of each, the last GET /chats/<id>
+  chatErrors: {},     // of each, why it could not be read
+  openChat: null,     // the id of the chat in focus
   connected: false,
   route: null,
 };
@@ -136,16 +139,6 @@ export function navigate(route, { replace = false } = {}) {
 
 export const useRoute = () => useStore(s => s.route);
 
-/** The last chat opened. Artifact and document pages show it beside them. */
-let openChat = null;
-/** The chat on screen: none on pages without one, such as the board. The
- *  event stream asks for this one, and the server keeps its agent running. */
-const shownChat = () => (values.route && ['chat', 'artifact', 'doc'].includes(values.route.name) ? openChat : null);
-// What the event stream was opened for; undefined before the first one.
-let streamChat;
-/** After a change of page or chat: a new stream when it shows another chat. */
-function followShown() { if (shownChat() !== streamChat) connect(); }
-
 // The addresses visited on this page, to know what Back leads to.
 const trail = [];
 function follow(hash) {
@@ -160,26 +153,87 @@ export const previousRoute = () => trail[trail.length - 2] || null;
 function onRoute() {
   follow(location.hash || '#/');
   const route = parseRoute(location.hash);
-  const patch = { route };
-  if (route.name === 'chat') Object.assign(patch, select(route.args[0]));
-  store.set(patch);
+  store.set({ route, ...patchOf(viewFor(values.view, route, values.state)) });
   followShown();
 }
 
-// ---- the open chat ----
+// ---- the chats on screen ----
+
+let many = false; // room for several, set by main.js
+/** The chats the event stream asks for, whose agents the server keeps running:
+ *  none on pages without one, such as the board. */
+const shownChats = () => (values.route && ['chat', 'artifact', 'doc'].includes(values.route.name) ? values.openChats : []);
+const streamKey = () => [...shownChats()].sort().join(',');
+// What the event stream was opened for; undefined before the first one.
+let streamChats;
+/** After a change of page or chats: a new stream when it shows others. */
+function followShown() { if (streamKey() !== streamChats) connect(); }
+
+const VIEW = 'orchestra.panes';
+/** This tab's own view after a reload, else the last one of any tab. */
+function keptView() {
+  for (const where of ['sessionStorage', 'localStorage']) {
+    try {
+      const view = readView(JSON.parse(globalThis[where].getItem(VIEW)));
+      if (view) return view;
+    } catch (e) { /* storage is off, or holds something else */ }
+  }
+  return null;
+}
+function keepView(view) {
+  for (const where of ['sessionStorage', 'localStorage']) {
+    try { globalThis[where].setItem(VIEW, JSON.stringify(view)); } catch (e) { /* kept until a reload */ }
+  }
+}
+
+/** What the store holds for `view`. */
+function patchOf(view) {
+  if (!view) return {};
+  if (view !== values.view) keepView(view);
+  const { chat } = focusedPane(view);
+  const openChats = many ? chatsOf(view) : [chat];
+  const of = get => Object.fromEntries(openChats.map(id => [id, get(id)]).filter(([, v]) => v));
+  return { view, openChat: chat, openChats, chats: of(id => seenChats.get(id)), chatErrors: of(id => values.chatErrors[id]) };
+}
+
+const hrefOf = ({ chat, panel }) => panel || `#/chat/${encodeURIComponent(chat)}`;
+/** Show `view`; the address becomes that of the pane in focus. With `visit`,
+ *  Back returns to the one before it. Both change at once: nothing is drawn between. */
+export function applyView(view, { visit = false } = {}) {
+  store.set(patchOf(view));
+  const hash = hrefOf(focusedPane(view));
+  if (hash !== location.hash) {
+    history[visit ? 'pushState' : 'replaceState'](null, '', hash);
+    if (!visit) trail.pop();
+    onRoute();
+  }
+  followShown();
+}
+export const focusPane = id => applyView({ ...values.view, focus: id });
+
+/** Is there room for several chats? */
+export function setMany(on) {
+  if (many === on) return;
+  many = on;
+  store.set(patchOf(values.view));
+  if (source) followShown();
+}
+
+/** Close the panes of chats that were deleted; without another one, go to the first page. */
+export function closeChats(ids) {
+  const { view } = values;
+  if (!view) return;
+  const next = panesOf(view.tree).filter(p => ids.includes(p.chat)).reduce((v, p) => closePane(v, p.id), view);
+  const here = shownChats().length > 0;
+  const lost = ids.includes(focusedPane(next).chat) || (!many && ids.includes(focusedPane(view).chat));
+  if (here && !lost) { applyView(next); return; }
+  store.set(patchOf(next));
+  if (here) navigate('#/', { replace: true });
+}
 
 // Chats seen before, so that going back to one shows it at once.
 const seenChats = new Map();
 const KEPT_CHATS = 12;
-
-function select(id) {
-  if (openChat === id) return {};
-  openChat = id;
-  return { openChat: id, chat: seenChats.get(id) || null, chatError: null };
-}
-
-/** Follow `id` without changing the route (an artifact opened by its link). */
-export function followChat(id) { store.set(select(id)); followShown(); }
 
 /** Join a chat from the server to what is shown: items that fell out of the
  *  server's window stay on the page. */
@@ -209,7 +263,7 @@ function gotDelta(delta) {
   const next = applyDelta(seenChats.get(id), delta);
   if (!next) { apiGet(path('chats', id)).then(gotChat, () => {}); return; }
   seenChats.set(id, next);
-  if (id === openChat) store.set({ chat: next, chatError: null });
+  if (values.openChats.includes(id)) store.set({ chats: { ...values.chats, [id]: next }, chatErrors: { ...values.chatErrors, [id]: undefined } });
 }
 
 function gotChat(chat) {
@@ -217,8 +271,8 @@ function gotChat(chat) {
   const joined = joinChat(seenChats.get(id), chat);
   seenChats.delete(id);
   seenChats.set(id, joined);
-  if (seenChats.size > KEPT_CHATS) seenChats.delete(seenChats.keys().next().value);
-  if (id === openChat) store.set({ chat: joined, chatError: null });
+  if (seenChats.size > KEPT_CHATS) seenChats.delete([...seenChats.keys()].find(k => !values.openChats.includes(k)));
+  if (values.openChats.includes(id)) store.set({ chats: { ...values.chats, [id]: joined }, chatErrors: { ...values.chatErrors, [id]: undefined } });
 }
 
 /** Load `more` items before the first one shown. */
@@ -233,7 +287,7 @@ export async function loadEarlier(id, more = 200) {
     if (at < 0) { seenChats.delete(id); gotChat(older); return; }
     const joined = { ...cur, items: older.items.slice(0, at).concat(cur.items), earlier: older.earlier };
     seenChats.set(id, joined);
-    if (id === openChat) store.set({ chat: joined });
+    if (values.openChats.includes(id)) store.set({ chats: { ...values.chats, [id]: joined } });
   } else gotChat(older);
 }
 
@@ -281,7 +335,13 @@ let retry = null;
 let retryMs = 1000;
 
 function gotState(state) {
+  const first = !values.state;
   store.set({ state: reuse(values.state, state) });
+  const { route, view } = values;
+  // A kept view can hold chats deleted since; an address can need the state to find its chat.
+  const kept = first && view ? prune(view, id => !!chatById(values.state, id)) : view;
+  const next = route ? viewFor(kept, route, values.state) : kept;
+  if (next !== view) { store.set(patchOf(next)); followShown(); }
 }
 
 function up() {
@@ -293,8 +353,8 @@ function up() {
 function connect() {
   clearTimeout(retry);
   if (source) source.close();
-  streamChat = shownChat();
-  sourceUrl = 'api/v2/events' + (streamChat ? `?delta=1&chat=${encodeURIComponent(streamChat)}` : '');
+  streamChats = streamKey();
+  sourceUrl = 'api/v2/events' + (streamChats ? `?delta=1&chat=${streamChats.split(',').map(encodeURIComponent).join(',')}` : '');
   const es = new EventSource(sourceUrl);
   source = es;
   const on = (name, f) => es.addEventListener(name, e => {
@@ -322,14 +382,13 @@ function connect() {
   };
 }
 
-/** Ask for the state and the chat on screen now, without the event stream. */
+/** Ask for the state and the chats on screen now, without the event stream. */
 export async function refresh() {
-  const id = shownChat();
   const before = events;
   const jobs = [apiGet('state').then(s => { if (events === before) gotState(s); })];
-  if (id) {
-    jobs.push(apiGet(path('chats', id)).then(c => { if (events === before || !values.chat) gotChat(c); }, e => {
-      if (e.status && id === openChat && !values.chat) store.set({ chatError: e.message });
+  for (const id of shownChats()) {
+    jobs.push(apiGet(path('chats', id)).then(c => { if (events === before || !values.chats[id]) gotChat(c); }, e => {
+      if (e.status && values.openChats.includes(id) && !values.chats[id]) store.set({ chatErrors: { ...values.chatErrors, [id]: e.message } });
     }));
   }
   try {
@@ -345,9 +404,9 @@ export async function refresh() {
 /** Is the event stream alive? A quiet one is normal (nothing changed), so ask:
  *  when the answer shows a change that no event brought, the stream is dead. */
 function probe() {
-  const before = [values.state, values.chat, events];
+  const before = [values.state, values.chats, events];
   return refresh().then(() => {
-    if (before[2] === events && (before[0] !== values.state || before[1] !== values.chat)) connect();
+    if (before[2] === events && (before[0] !== values.state || !shallowEqual(before[1], values.chats))) connect();
   });
 }
 
@@ -376,6 +435,7 @@ function sleep() {
 
 /** Called once by main.js. */
 export function start() {
+  values.view = keptView();
   window.addEventListener('hashchange', onRoute);
   document.addEventListener('visibilitychange', wake);
   window.addEventListener('pageshow', e => { if (e.persisted) wake(); });
