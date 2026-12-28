@@ -9,7 +9,8 @@
 // re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
 // Every tick it ends the artifacts whose task is over (artifact.rs) and
 // checks ~/.orchestra/env (env_backup.rs). Every 10 s it notifies Rohan's
-// devices of what needs him (push/). Every 15 s it stops finished
+// devices of what needs him (push/) and saves the thread ids of new Codex
+// sessions (codex_server.rs). Every 15 s it stops finished
 // workers, cleans up a Done task (cleanup.rs) and stops idle sessions
 // (idle.rs).
 
@@ -172,6 +173,7 @@ pub fn run() -> anyhow::Result<()> {
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
+                crate::codex_server::save_thread_ids(now);
                 if !changed {
                     crate::push::tick(now);
                     crate::cleanup::tick(now, true);

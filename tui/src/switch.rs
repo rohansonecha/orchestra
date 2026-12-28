@@ -13,7 +13,7 @@
 //   since is appended — so switching Claude → pi → Claude gives Claude its
 //   own untouched history back, plus the pi turns translated.
 //
-//   What waited in Claude Code's queue is not part of the history: the new
+//   What waited in the old agent's queue is not part of the history: the new
 //   agent would not answer it. It goes through the outbox (outbox.rs, `MOVED`)
 //   and is typed into the new agent first of all. When a later switch cuts off
 //   the answer to such a message, or the answer failed, the next agent is asked
@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::codex_server;
 use crate::commands;
 use crate::config::{self, Config};
 use crate::db::Db;
@@ -305,6 +306,25 @@ fn discover_codex_thread_in(
     cwd: &str,
     created_at: u64,
 ) -> Option<(String, PathBuf)> {
+    codex_threads_in(codex_home, cwd)
+        .into_iter()
+        .filter(|(ts, _, _)| may_have_started(created_at, *ts))
+        .min_by_key(|(ts, _, _)| *ts)
+        .map(|(_, id, p)| (id, p))
+}
+
+/// Whether a session made at `created_at` can have started a thread at `ts`. A
+/// little slack: the session's clock starts just before codex.
+pub(crate) fn may_have_started(created_at: u64, ts: i64) -> bool {
+    ts + 5 >= created_at as i64
+}
+
+/// The top-level Codex threads started in `cwd`: when, id and file.
+pub(crate) fn codex_threads(cwd: &str) -> Vec<(i64, String, PathBuf)> {
+    codex_threads_in(&paths::codex_dir(), cwd)
+}
+
+fn codex_threads_in(codex_home: &Path, cwd: &str) -> Vec<(i64, String, PathBuf)> {
     // Codex may record the real path of a folder reached through a symlink.
     let real = |p: &str| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
     let real_cwd = real(cwd);
@@ -330,12 +350,10 @@ fn discover_codex_thread_in(
             let ts = chrono::DateTime::parse_from_rfc3339(m.get("timestamp")?.as_str()?)
                 .ok()?
                 .timestamp();
-            // A little slack: the session's clock starts just before codex.
             let id = m.get("id")?.as_str()?.to_string();
-            (ts + 5 >= created_at as i64).then_some((ts, id, p))
+            Some((ts, id, p))
         })
-        .min_by_key(|(ts, _, _)| *ts)
-        .map(|(_, id, p)| (id, p))
+        .collect()
 }
 
 fn codex_id(p: &Path) -> Option<String> {
@@ -496,9 +514,21 @@ pub fn branch_from_path(
 /// The right to switch session `id`, held until dropped; None while any
 /// process (another window, the web GUI) switches it. Hold it from before
 /// the session is read until its agent is restarted and saved.
+///
+/// Tried for `LOCK_WAIT`: `outbox::requeue` holds it for a moment too.
 pub fn try_lock(id: &str) -> Result<Option<crate::lead::LockFile>, String> {
-    crate::lead::try_lock(&format!("switch-{id}"))
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        let lock = crate::lead::try_lock(&format!("switch-{id}"))?;
+        if lock.is_some() || Instant::now() >= deadline {
+            return Ok(lock);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
+
+/// How long `try_lock` waits before it takes the lock as held by a switch.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
 
 /// Give `switched` the name and title its session has now (`now`): it may
 /// have been renamed during the switch.
@@ -516,8 +546,9 @@ enum RestartError {
     NotStarted(String),
 }
 
-/// Save a switched session and restart it on its new agent.
-fn restart(sess: &mut Session) -> Result<(), RestartError> {
+/// Save a switched session, end the agent of `old`, the session before the
+/// switch, and start the new one.
+fn restart(sess: &mut Session, old: &Session) -> Result<(), RestartError> {
     sess.state = session::SessionState::Initializing;
     sess.stopped = None;
     // Before the old agent stops: whoever resumes the session in between
@@ -544,7 +575,7 @@ fn restart(sess: &mut Session) -> Result<(), RestartError> {
     if let Err(e) = crate::folder::ensure(sess) {
         return Err(not_started(sess, e));
     }
-    session::kill_tmux(&sess.name);
+    commands::end_agent(old);
     let _ = std::fs::remove_file(session::ready_marker(&sess.name));
     let started = session::spawn(sess);
     if !session::save_agent(sess) {
@@ -573,7 +604,7 @@ pub enum SwitchError {
 /// `switch` the saved session of `sess` and restart its agent, but not while a
 /// message is on its way to the old one, for at most `MESSAGE_WAIT`: the new
 /// agent gets that message with the history, or, when it waited in the queue
-/// of Claude Code, as its first message, sent on a thread of its own. The same
+/// of the old one, as its first message, sent on a thread of its own. The same
 /// for a prompt to answer such a message when this switch cuts off its answer,
 /// or its answer failed.
 /// `waits` is called once, when it has to wait. A session stopped meanwhile
@@ -607,10 +638,20 @@ pub fn switch_when_free(
     };
     *sess = saved()?;
     let cut = cut_off(sess);
-    let Switched { summary, queued } = switch(sess, target).map_err(SwitchError::Failed)?;
+    let mut old = sess.clone_for_read();
+    // Its thread is unclear: its turn is not ended, and Codex goes on to what is
+    // in its queue.
+    let goes_on = codex_server::own_thread(sess).is_err();
+    let done = switch(sess, target).map_err(SwitchError::Failed)?;
+    let Switched {
+        summary,
+        queued,
+        from,
+    } = done;
     // After the time limit nothing holds the lock: it may have changed again.
     let now = saved()?;
     keep_name(sess, &now);
+    keep_name(&mut old, &now);
     // `orchestra rename` moves the worktree and its branch too.
     sess.worktree_path = now.worktree_path;
     sess.branch = now.branch;
@@ -626,8 +667,17 @@ pub fn switch_when_free(
     let prompt = (sess.carried.as_deref())
         .filter(|_| cut)
         .map(continue_prompt);
-    let moved = outbox::store_moved(&db, &sess.id, &queued, prompt.as_deref())
-        .map_err(|e| not_kept(e.to_string()))?;
+    let store = |queued: &[String], from: &[outbox::OutRow], prompt: Option<&str>, state: &str| {
+        let insert = outbox::IfGone::Insert;
+        outbox::store_moved(&db, &sess.id, queued, from, prompt, state, insert)
+            .map_err(|e| not_kept(e.to_string()))
+    };
+    let moved = if goes_on && !from.is_empty() {
+        store(&queued, &from, None, outbox::FAILED)?;
+        store(&[], &[], prompt.as_deref(), outbox::SENDING)?
+    } else {
+        store(&queued, &from, prompt.as_deref(), outbox::SENDING)?
+    };
     let moved = moved.map(|(id, text)| {
         sess.carried = Some(text);
         id
@@ -650,7 +700,7 @@ pub fn switch_when_free(
         hold();
         return Ok(format!("{summary} (stopped, as you asked)"));
     }
-    match restart(sess) {
+    match restart(sess, &old) {
         Ok(()) => {}
         Err(RestartError::Deleted) => return Err(deleted()),
         Err(RestartError::NotStarted(error)) => {
@@ -658,8 +708,14 @@ pub fn switch_when_free(
             return Err(SwitchError::NotStarted { summary, error });
         }
     }
-    // One that the agent before did not take goes before the new one.
-    let older = (db.outbox_moved(&id).iter()).any(|r| moved.as_deref() != Some(r.id.as_str()));
+    if sess.remote {
+        // The local transcript can lag: it does not say what the agent had.
+        outbox::fail_queued(&db, sess);
+    }
+    // One that the agent before did not take goes before the new one: also
+    // what waited in the queue of a pi or Codex that is the same agent now.
+    let older = (db.outbox_moved(&id).iter()).any(|r| moved.as_deref() != Some(r.id.as_str()))
+        || !db.outbox_queued(&id).is_empty();
     if older {
         hold();
     }
@@ -840,10 +896,12 @@ fn still_queued(path: &Path, segment: Option<&Segment>) -> Vec<String> {
 pub struct Switched {
     /// One line for the status bar.
     pub summary: String,
-    /// What waited in the queue of the Claude Code that is left, oldest first:
-    /// not in the new history. Empty for the same agent, which gets it when it
-    /// starts again (`orchestra claude-open`).
+    /// What waited in the queue of the agent that is left, oldest first: not in
+    /// the new history. Empty for the same agent, which gets it when it starts
+    /// again (`orchestra claude-open`, `outbox::requeue`).
     pub queued: Vec<String>,
+    /// The `QUEUED` rows whose texts are in `queued`.
+    pub from: Vec<outbox::OutRow>,
 }
 
 /// Switch `sess` (state only — the caller restarts its tmux session).
@@ -877,6 +935,7 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<Switched, String> {
         return Ok(Switched {
             summary: format!("{from} → {}: same conversation, new model", target.label()),
             queued: Vec::new(),
+            from: Vec::new(),
         });
     }
 
@@ -898,9 +957,13 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<Switched, String> {
         }
     }
 
-    let queued = match &current {
-        Some(p) if sess.backend == Backend::Claude => still_queued(p, sess.segments.last()),
-        _ => Vec::new(),
+    let (queued, waiting) = match (&current, sess.backend) {
+        (Some(p), Backend::Claude) => (still_queued(p, sess.segments.last()), Vec::new()),
+        (None, Backend::Claude) => (Vec::new(), Vec::new()),
+        _ => {
+            let rows = outbox::settle_queued(&Db::open_default()?, sess);
+            (rows.iter().map(|r| r.message().plain()).collect(), rows)
+        }
     };
 
     let cwd = sess.worktree_path.clone();
@@ -1016,6 +1079,7 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<Switched, String> {
     Ok(Switched {
         summary: format!("{from} → {}: {n_msgs} messages ({how})", target.label()),
         queued,
+        from: waiting,
     })
 }
 
@@ -1026,7 +1090,8 @@ mod tests {
     #[test]
     fn a_deleted_session_is_not_restarted() {
         let mut s = Session::new("gone-2".into(), "p".into(), "/tmp".into(), Backend::Claude);
-        assert_eq!(restart(&mut s), Err(RestartError::Deleted));
+        let old = s.clone_for_read();
+        assert_eq!(restart(&mut s, &old), Err(RestartError::Deleted));
         assert!(!paths::sessions_dir().join("gone-2").exists());
     }
 

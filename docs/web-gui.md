@@ -187,8 +187,10 @@ read-only calls of one message at once. Of plans only an agent's newest counts.
 
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
 characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. A `moved`
-message waited in Claude Code's queue when the chat switched to another agent; a
-`command` from that queue is always `failed`, and `resend` answers 409. Images:
+message waited in the agent's queue when the chat switched to another agent, or
+when pi or Codex ended; a `command` from Claude Code's queue is always `failed`,
+and `resend` answers 409. A message queued in a busy pi or Codex is not in
+`outbox` while its agent runs, and shows as `held` once it does not. Images:
 `POST /api/uploads` (JPEG body, header `X-Orchestra-Page: 1`) answers `{id}`.
 
 ### Models

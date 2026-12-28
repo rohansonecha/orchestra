@@ -949,6 +949,36 @@ pub fn claude_unsent(path: &Path, from: usize, now: u64) -> Vec<String> {
         .collect()
 }
 
+/// The text of a `user` row of pi or Codex, its text blocks joined with a
+/// newline; None for any other row.
+pub fn user_row_text(row: &Value) -> Option<String> {
+    let (message, block) = match row.get("type")?.as_str()? {
+        "message" => (row.get("message")?, "text"),
+        "response_item" => {
+            let payload = row.get("payload")?;
+            if payload.get("type")?.as_str()? != "message" {
+                return None;
+            }
+            (payload, "input_text")
+        }
+        _ => return None,
+    };
+    if message.get("role")?.as_str()? != "user" {
+        return None;
+    }
+    match message.get("content")? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(blocks) => {
+            let texts = blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some(block))
+                .filter_map(|b| b.get("text").and_then(Value::as_str));
+            Some(texts.collect::<Vec<_>>().join("\n"))
+        }
+        _ => None,
+    }
+}
+
 /// The prompt that sends `texts` again: one message, a blank line between
 /// them. Several never start with a command, which would take the rest as its
 /// arguments.
@@ -2209,6 +2239,39 @@ pub fn handoff_note(from: &str, to: &str) -> Vec<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_row_text_reads_pi_and_codex() {
+        let text = |row: &str| user_row_text(&serde_json::from_str(row).unwrap());
+        for (row, want) in [
+            (
+                r#"{"type":"message","message":{"role":"user","content":[{"type":"text","text":"a"},{"type":"image","data":""},{"type":"text","text":"b"}]}}"#,
+                Some("a\nb"),
+            ),
+            (
+                r#"{"type":"message","message":{"role":"user","content":"plain"}}"#,
+                Some("plain"),
+            ),
+            (
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"c"}]}}"#,
+                Some("c"),
+            ),
+            (
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"a"}]}}"#,
+                None,
+            ),
+            (
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"c"}]}}"#,
+                None,
+            ),
+            (
+                r#"{"type":"event_msg","payload":{"type":"user_message","message":"c"}}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(text(row).as_deref(), want, "{row}");
+        }
+    }
 
     #[test]
     fn set_pi_cwd_changes_only_the_header() {

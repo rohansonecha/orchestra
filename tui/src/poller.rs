@@ -410,7 +410,15 @@ pub fn activity(
         db.stuck_docs()
     });
     let mut outbox: HashMap<String, Vec<OutRow>> = HashMap::new();
-    for row in db.outbox_rows() {
+    for mut row in db.outbox_rows() {
+        let alive = || {
+            crate::spawn::find_session(&row.session_id)
+                .is_some_and(|s| crate::commands::agent_alive(&s.name))
+        };
+        let Some(state) = row.shown_state(alive).map(str::to_string) else {
+            continue;
+        };
+        row.state = state;
         outbox.entry(row.session_id.clone()).or_default().push(row);
     }
     ActivityScan {

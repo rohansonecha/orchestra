@@ -788,10 +788,6 @@ pub(crate) fn start_repo(db: &Db, project: &str, cwd: &Path) -> Result<PathBuf, 
     }
 }
 
-fn kill_tmux(name: &str) {
-    session::kill_tmux(name);
-}
-
 /// Move `s`'s files in `dir` from `<name>` to `<name>-<id8>` and rename it,
 /// so a new orchestrator can take the name and this one is never adopted.
 /// Returns the new directory.
@@ -1019,7 +1015,7 @@ pub(crate) fn forget(db: &Db, project: &str) -> Result<Option<PathBuf>, String> 
     let Some(mut s) = session(db, project) else {
         return Ok(None);
     };
-    kill_tmux(&s.name);
+    commands::end_agent(&s);
     let _ = db.remote_want_end(&s.id);
     let moved_to = move_aside_in(&crate::paths::sessions_dir(), &mut s)?;
     // Keep the repo for the next one.
@@ -1036,7 +1032,7 @@ pub(crate) fn delete_project(db: &mut Db, name: &str) -> Result<usize, String> {
     let lead = session(db, name);
     let moved = db.delete_project(name)?;
     if let Some(mut s) = lead {
-        kill_tmux(&s.name);
+        commands::end_agent(&s);
         let _ = db.remote_want_end(&s.id);
         // A project created later with this name must not adopt it.
         move_aside_in(&crate::paths::sessions_dir(), &mut s)?;

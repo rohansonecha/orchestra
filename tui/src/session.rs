@@ -2529,8 +2529,10 @@ fn stop_unless(
             crate::remote::log(&format!("{}: stopped without sleep: {e}", sess.name));
         }
     }
+    // Until the stop is saved: see `resume`.
+    let _stopping = stop_lock(sess);
     // Another board may have stopped it just before this one got the lock.
-    if !kill_tmux(&sess.name) && reason != StopReason::Command {
+    if !crate::commands::end_agent(sess) && reason != StopReason::Command {
         return false;
     }
     let _ = std::fs::remove_file(paths::sessions_dir().join(format!("{}.ready", sess.name)));
@@ -2548,14 +2550,24 @@ fn stop_unless(
     true
 }
 
+/// Held while `sess` is being stopped. The end of its turn in Codex's daemon can
+/// take seconds after its tmux session is gone. None when it cannot be made: a
+/// stop goes on without it.
+fn stop_lock(sess: &Session) -> Option<crate::lead::LockFile> {
+    crate::lead::lock(&format!("stop-{}", sess.id)).ok()
+}
+
 /// Start a stopped session's agent again on its own transcript (pi
 /// --continue, claude --resume, codex resume), in its directory, under the
 /// same name, and save it. A missing directory is made again (folder.rs),
-/// which runs git, and a cleanup of its task is waited for: not on the UI
-/// thread. A session renamed or switched
+/// which runs git, and a cleanup of its task or a stop is waited for: not on the
+/// UI thread. A session renamed or switched
 /// since `sess` was read is started as it is saved; one deleted since is not
 /// started. Returns whether it started the agent: false when it already ran.
 pub fn resume(sess: &mut Session) -> Result<bool, String> {
+    // Only waits: the stop would end the turn of the new agent too, and then
+    // save the session as stopped.
+    drop(stop_lock(sess));
     // Typing a reply starts the agent, and Enter must not start it a second
     // time; a cleanup of its task must not remove the folder under it.
     let _folder = crate::folder::lock(sess)?;

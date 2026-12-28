@@ -9,6 +9,11 @@ clears the box. Then it works while $HOME/fake-hold exists, writes the answer
 API error instead. $HOME/fake-abort stops the work as Esc does: pi writes an
 `aborted` row and no answer, and removes that file.
 
+While it works and $HOME/fake-queue exists, Enter puts the text into a queue in
+memory, drawn as the real agents do, without a `user` row. $HOME/fake-take makes
+it take the oldest one in, and removes that file. When the work ends it takes the
+others in, one row each, and answers. When it is killed the queue is gone.
+
 While $HOME/fake-late exists it draws nothing and reads nothing.
 
 Codex asks for bracketed pastes. For 2.5 s after it first drew its box it drops
@@ -24,6 +29,7 @@ import glob
 import json
 import os
 import re
+import select
 import sys
 import time
 import tty
@@ -32,6 +38,7 @@ import uuid
 HOME = os.path.expanduser("~")
 RULE = "─" * 60
 ESCAPE = re.compile("\x1b\\[[0-9;?]*[A-Za-z~]")
+DECODER = codecs.getincrementaldecoder("utf-8")(errors="ignore")
 
 
 def exists(name):
@@ -75,8 +82,13 @@ def write(agent, path, role, text):
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
-def draw(agent, text, working=False):
+def draw(agent, text, working=False, queue=()):
     busy = ["Working... (esc to interrupt)"] if working else [""]
+    items = [" ".join(t.split()) for t in queue]
+    if items and agent == "pi":
+        busy += [f"Steering: {t}" for t in items]
+    elif items:
+        busy += ["• Messages to be submitted after next tool call", *(f"  ↳ {t}" for t in items), ""]
     first, *rest = text.split("\n")
     if agent == "pi":
         lines = ["pi", *busy, RULE, first, *rest, RULE, "~/proj", "?/1M"]
@@ -102,12 +114,55 @@ def without_typed_marks(data):
     return out
 
 
+def typed(data, starting=False):
+    """The text and the Enters ("\r") in what the terminal sent."""
+    text = DECODER.decode(data)
+    if starting:
+        text = without_typed_marks(text)
+    return re.split("(\r)", ESCAPE.sub("", text))
+
+
+def listed(agent, text):
+    """Whether Codex's list of suggestions takes the Enter after `text`."""
+    return agent == "codex" and re.search(r"\$[a-z]+$", re.split(r"\s", text)[-1])
+
+
+def entered(text):
+    with open(f"{HOME}/fake-entered", "a") as f:
+        f.write(text + "\n")
+
+
+def work(agent, path):
+    """Work while $HOME/fake-hold exists. Whether Esc stopped it, and what is in
+    the queue at the end."""
+    text, queue = "", []
+    while exists("fake-hold"):
+        if exists("fake-abort"):
+            os.remove(f"{HOME}/fake-abort")
+            return True, queue
+        if queue and exists("fake-take"):
+            os.remove(f"{HOME}/fake-take")
+            write(agent, path, "user", queue.pop(0))
+        draw(agent, text, working=True, queue=queue)
+        if not exists("fake-queue"):
+            time.sleep(0.1)
+        elif select.select([0], [], [], 0.1)[0]:
+            for piece in typed(os.read(0, 65536)):
+                if piece != "\r":
+                    text += piece
+                elif text and not listed(agent, text):
+                    text = text.strip() if agent == "codex" else text
+                    entered(text)
+                    queue.append(text)
+                    text = ""
+    return False, queue
+
+
 def main():
     agent, *args = sys.argv[1:]
     tty.setraw(0)
     while exists("fake-late"):
         time.sleep(0.1)
-    decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
     text = ""
     draw(agent, text)
     if agent == "codex":
@@ -115,32 +170,24 @@ def main():
         sys.stdout.flush()
     drawn = time.monotonic()
     while data := os.read(0, 65536):
-        typed = decoder.decode(data)
-        if agent == "codex" and time.monotonic() - drawn < 2.5:
-            typed = without_typed_marks(typed)
-        for piece in re.split("(\r)", ESCAPE.sub("", typed)):
+        for piece in typed(data, agent == "codex" and time.monotonic() - drawn < 2.5):
             if piece != "\r":
                 text += piece
                 continue
             if not text:
                 continue
+            if listed(agent, text):
+                continue
             if agent == "codex":
-                if re.search(r"\$[a-z]+$", re.split(r"\s", text)[-1]):
-                    continue
                 text = text.strip()
-            with open(f"{HOME}/fake-entered", "a") as f:
-                f.write(text + "\n")
+            entered(text)
             path = transcript(agent, args)
             write(agent, path, "user", text)
-            answer = f"You said: {text}"
-            while exists("fake-hold"):
-                if exists("fake-abort"):
-                    os.remove(f"{HOME}/fake-abort")
-                    answer = None
-                    break
-                draw(agent, "", working=True)
-                time.sleep(0.1)
-            write(agent, path, "assistant", answer)
+            stopped, queue = work(agent, path)
+            write(agent, path, "assistant", None if stopped else f"You said: {text}")
+            for queued in queue:
+                write(agent, path, "user", queued)
+                write(agent, path, "assistant", f"You said: {queued}")
             text = ""
         draw(agent, text)
 
