@@ -257,5 +257,5 @@
   .cbox textarea { min-height: 44px; }
   .title-input, .search-field input { font-size: 16px; }
   .doc-tabs a { padding: 12px 0; }
-  .side .row > a, .side .row.worker > a, .group-toggle, .done-toggle, .call-head, .pn-choice, .ask-options button { min-height: 44px; }
+  .side .row > a, .group-toggle, .done-toggle, .call-head, .pn-choice, .ask-options button { min-height: 44px; }
 }

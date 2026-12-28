@@ -43,17 +43,13 @@ const Row = memo(function Row({ href, active, depth = 0, status, icon, title, no
 
 const ROLE = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', orchestrator: 'Orchestrator' };
 
-/** A task, and its agents while it is `open`. */
-function TaskRows({ state, task, depth, open, waits, chats, chatId }) {
-  const [first, ...others] = task.chats;
-  const workers = open ? others.map(id => chatById(state, id)).filter(Boolean) : [];
+/** A task. Its workers have no row: they are tabs in its header. */
+function TaskRow({ state, task, depth, waits, chats, chatId }) {
+  const first = task.chats[0];
   const phase = phaseOf(state, task.phase);
-  return html`
-    <${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${!!first && chatId === first} depth=${depth}
-      status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits} chats=${chats.join(' ')}
-      menu=${() => taskMenu(state, task)} menuTitle=${task.title} />
-    ${workers.map(w => html`<${Row} key=${w.id} of=${w} chats=${w.id} href=${chatHref(w.id)} active=${chatId === w.id} depth=${depth + 1} cls="worker"
-      status=${w.status} title=${ROLE[w.role] || w.title || w.role} note=${w.model_label} menu=${() => chatMenu(state, w)} menuTitle=${`${ROLE[w.role] || w.role} · ${task.title}`} />`)}`;
+  return html`<${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${task.chats.includes(chatId)} depth=${depth}
+    status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits} chats=${chats.join(' ')}
+    menu=${() => taskMenu(state, task)} menuTitle=${task.title} />`;
 }
 
 function Project({ state, project, chatId, folds, needs }) {
@@ -78,7 +74,7 @@ function Project({ state, project, chatId, folds, needs }) {
       ${lead ? html`<${Row} of=${lead} chats=${lead.id} href=${chatHref(lead.id)} active=${chatId === lead.id} status=${lead.status} title="Orchestrator" note=${lead.model_label}
           cls="lead" menu=${() => chatMenu(state, lead)} menuTitle=${`${project.name} orchestrator`} />`
         : html`<${Row} href=${leadHref(project.name)} icon="chat" title="Message the orchestrator" cls="quiet" />`}
-      ${shown.map(r => html`<${TaskRows} key=${r.task.id} ...${r} state=${state} chatId=${chatId} />`)}
+      ${shown.map(r => html`<${TaskRow} key=${r.task.id} ...${r} state=${state} chatId=${chatId} />`)}
       ${done.length > 0 && html`<button type="button" class="row done-toggle" aria-expanded=${String(doneOpen)} onClick=${() => folds.toggle(`done:${project.name}`, false)}>
         <span class="row-lead"><${Icon} name="chevron-right" size=${13} class="turn" /></span>Done<span class="count">${done.length}</span></button>
         ${doneOpen && done.map(t => html`<${Row} key=${t.id} of=${t} href=${t.chats[0] ? chatHref(t.chats[0]) : `#/board/${enc(t.project)}`} active=${t.chats.includes(chatId)}
