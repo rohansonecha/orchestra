@@ -232,6 +232,9 @@ pub(crate) struct PaneReply {
     pub(crate) seen: u8,
 }
 
+/// The first row of the picker for a project's model: it has none of its own.
+const SHARED_MODEL: &str = "Same as all projects";
+
 /// One choice in the agent/model picker.
 #[derive(Debug, Clone)]
 pub(crate) struct PickOption {
@@ -251,6 +254,8 @@ pub(crate) enum PickPurpose {
     /// Set the default agent/model for a Kanban phase.
     /// Phase key.
     PhaseDefault(String),
+    /// Set one project's agent/model for a phase.
+    ProjectPhase { project: String, phase: String },
     /// Move a Kanban task (by session name) to another project.
     MoveProject(String),
     /// Default agent/model for new sessions.
@@ -500,6 +505,8 @@ pub(crate) struct App {
     /// The tasks with a model of their own (db task_models), by task id,
     /// reloaded with `tasks`.
     pub(crate) task_models: HashMap<String, switch::Target>,
+    /// The projects' own models for phases, refreshed with the tasks.
+    pub(crate) project_models: crate::db::ProjectModels,
     /// Which task and role each session has, by session id.
     pub(crate) members: HashMap<String, Member>,
     pub(crate) projects: Vec<String>,
@@ -675,6 +682,7 @@ impl App {
         let members = db.load_members();
         let projects = db.list_projects();
         let phases = db.phases();
+        let project_models = db.project_models();
         let kanban_phase = phases.for_kind(IngestKind::Feature).key.clone();
         Self {
             sessions,
@@ -773,6 +781,7 @@ impl App {
             rhs_hidden: false,
             autopilot: Default::default(),
             task_models: Default::default(),
+            project_models,
             docs_watched: None,
             stuck: HashMap::new(),
             outbox: HashMap::new(),
@@ -1074,6 +1083,7 @@ impl App {
             self.drop_lost_focus();
             self.apply_projects(b.projects);
             self.phases = b.phases;
+            self.project_models = b.project_models;
             self.fix_board_column();
         }
         self.merge_disk_sessions(r.disk);
@@ -1540,11 +1550,17 @@ impl App {
         }
     }
 
-    /// Default agent/model for a Kanban phase (cached from the phases table, else global default).
-    pub(crate) fn phase_target(&self, key: &str) -> switch::Target {
-        self.phases
-            .get(key)
-            .and_then(|p| p.model.clone())
+    /// `project`'s own agent/model for a phase, if it has one.
+    pub(crate) fn own_model(&self, project: Option<&str>, key: &str) -> Option<&switch::Target> {
+        self.project_models.get(project?)?.get(key)
+    }
+
+    /// Agent/model for a Kanban phase: the project's own, else the phase's
+    /// (cached from the phases table), else the global default.
+    pub(crate) fn phase_target(&self, project: Option<&str>, key: &str) -> switch::Target {
+        self.own_model(project, key)
+            .cloned()
+            .or_else(|| self.phases.get(key).and_then(|p| p.model.clone()))
             .unwrap_or_else(|| switch::Target {
                 backend: self.config.default_backend,
                 model: self.config.model_for(self.config.default_backend),
@@ -1696,6 +1712,7 @@ impl App {
         self.reloaded_here = Some(Instant::now());
         // A failed read keeps the board as it is (see `Db::read_board`).
         let Ok(b) = self.db.read_board() else { return };
+        self.project_models = b.project_models;
         self.apply_tasks(b.tasks, b.members, b.autopilot, b.models, b.leads);
     }
 
@@ -2171,9 +2188,14 @@ impl App {
         }
     }
 
-    /// Open picker to configure the default model for the currently focused phase.
+    /// Open picker to configure the model for the currently focused phase: the
+    /// open project's own, or on the All tab the default.
     pub(crate) fn open_phase_model_picker(&mut self, phase: &str) {
-        self.open_picker(PickPurpose::PhaseDefault(phase.to_string()));
+        let phase = phase.to_string();
+        self.open_picker(match self.kanban_project.clone() {
+            Some(project) => PickPurpose::ProjectPhase { project, phase },
+            None => PickPurpose::PhaseDefault(phase),
+        });
     }
 
     /// Open picker to move the selected task to another project.
@@ -2664,7 +2686,7 @@ impl App {
         let target = switch::start_target(
             None,
             model.as_ref(),
-            Some(&self.phase_target(phase)),
+            Some(&self.phase_target(Some(project), phase)),
             &self.config,
         );
         let remote =
@@ -4748,6 +4770,15 @@ impl App {
         if let Some(t) = self.picker_target(&purpose) {
             keep_option(&mut options, current_option(t));
         }
+        if let PickPurpose::ProjectPhase { phase, .. } = &purpose {
+            let target = self.phase_target(None, phase);
+            let shared = PickOption {
+                name: SHARED_MODEL.into(),
+                desc: target.label(),
+                target,
+            };
+            options.insert(0, shared);
+        }
         let current = self.picker_current(&purpose, &options);
         self.overlay = Some(Overlay::Picker(Picker {
             purpose,
@@ -4771,6 +4802,14 @@ impl App {
                 .map(|t| t.project.as_str())?;
             return options.iter().position(|o| o.name == cur_proj);
         }
+        if let PickPurpose::ProjectPhase { project, phase } = purpose {
+            // `options` may be filtered: the shared row is not always first.
+            let own = self.own_model(Some(project), phase);
+            return options.iter().position(|o| match own {
+                Some(t) => o.name != SHARED_MODEL && o.target == *t,
+                None => o.name == SHARED_MODEL,
+            });
+        }
         let target = self.picker_target(purpose)?;
         options.iter().position(|o| o.target == target)
     }
@@ -4786,7 +4825,10 @@ impl App {
                 let e = self.import.items.iter().find(|e| &e.id == id)?;
                 (e.backend, None)
             }
-            PickPurpose::PhaseDefault(phase) => return Some(self.phase_target(phase)),
+            PickPurpose::PhaseDefault(phase) => return Some(self.phase_target(None, phase)),
+            PickPurpose::ProjectPhase { project, phase } => {
+                return Some(self.phase_target(Some(project), phase))
+            }
             PickPurpose::MoveProject(_) => return None,
             PickPurpose::Default => (
                 self.config.default_backend,
@@ -4828,6 +4870,20 @@ impl App {
                     self.phases.label(&phase),
                     opt.target.label()
                 );
+            }
+            PickPurpose::ProjectPhase { project, phase } => {
+                let own = (opt.name != SHARED_MODEL).then_some(&opt.target);
+                let label = self.phases.label(&phase).to_string();
+                self.status_message = match self.db.set_project_model(&project, &phase, own) {
+                    Ok(()) => match own {
+                        Some(t) => format!("{label} in {project} starts on {}", t.label()),
+                        None => {
+                            format!("{label} in {project} uses the model of all projects again")
+                        }
+                    },
+                    Err(e) => format!("Model not set: {e}"),
+                };
+                self.reload_tasks();
             }
             PickPurpose::MoveProject(name) => {
                 let Some(idx) = self.sessions.iter().position(|s| s.name == name) else {
@@ -5736,9 +5792,13 @@ pub(crate) fn model_options(pi_models: &[(String, String, String)]) -> Vec<PickO
     v
 }
 
-/// Add `option` at the end unless its target is already offered.
+/// Add `option` at the end unless its target is already offered. The shared
+/// row does not offer its target as a project's own.
 fn keep_option(options: &mut Vec<PickOption>, option: PickOption) {
-    if !options.iter().any(|o| o.target == option.target) {
+    if !options
+        .iter()
+        .any(|o| o.name != SHARED_MODEL && o.target == option.target)
+    {
         options.push(option);
     }
 }
@@ -10179,6 +10239,93 @@ pub(crate) mod tests {
             }
             _ => panic!("no picker"),
         }
+    }
+
+    #[test]
+    fn a_project_tab_picks_the_projects_model() {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut app, _) = board_app();
+        app.db.ensure_project("web").unwrap();
+        app.kanban_project = Some("web".into());
+        let r = ratatui::layout::Rect::new(30, 3, 20, 1);
+        app.kanban_layout.column_models = vec![(r, "plan".into())];
+        let open = |app: &mut App| -> Picker {
+            crate::keys::handle_mouse(
+                app,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: r.x + 2,
+                    row: r.y,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+            match app.overlay.take() {
+                Some(Overlay::Picker(p)) => p,
+                _ => panic!("no picker"),
+            }
+        };
+        let haiku = switch::Target::parse("claude:haiku").unwrap();
+        let shared = app.phase_target(None, "plan");
+        let mut p = open(&mut app);
+        assert_eq!(
+            p.purpose,
+            PickPurpose::ProjectPhase {
+                project: "web".into(),
+                phase: "plan".into()
+            }
+        );
+        assert_eq!((p.selected, p.options[0].name.as_str()), (0, SHARED_MODEL));
+        assert_eq!(p.options[0].desc, shared.label());
+        p.selected = p.options.iter().position(|o| o.target == haiku).unwrap();
+        app.apply_pick(p);
+        assert_eq!(
+            app.status_message,
+            "Plan in web starts on Claude Code (haiku)"
+        );
+        assert_eq!(app.phase_target(Some("web"), "plan"), haiku);
+        assert_eq!(app.phase_target(Some("default"), "plan"), shared);
+        assert_eq!(app.phase_target(None, "plan"), shared);
+        assert_eq!(app.db.phase_target("web", "plan"), Some(haiku.clone()));
+        assert_eq!(app.db.phase_target("default", "plan"), None);
+        // Opened again: on the project's own, also with a filter; row 0 clears it.
+        let mut p = open(&mut app);
+        assert_eq!(p.options[p.selected].target, haiku);
+        p.filter = "haiku".into();
+        let shown: Vec<PickOption> = p.visible().into_iter().cloned().collect();
+        let at = app.picker_current(&p.purpose, &shown).unwrap();
+        assert_eq!(shown[at].target, haiku);
+        p.filter.clear();
+        p.selected = 0;
+        app.apply_pick(p);
+        assert_eq!(
+            app.status_message,
+            "Plan in web uses the model of all projects again"
+        );
+        assert!(app.project_models.is_empty());
+        assert!(app.db.project_models().is_empty());
+        assert_eq!(open(&mut app).selected, 0);
+    }
+
+    #[test]
+    fn a_shared_model_can_be_a_projects_own() {
+        // pi's models arrive after the picker opened.
+        let (mut app, _) = board_app();
+        app.kanban_project = Some("default".into());
+        let t = switch::Target::parse("pi:sail/x").unwrap();
+        app.db.set_phase_target("plan", &t).unwrap();
+        app.db
+            .set_project_model("default", "plan", switch::Target::parse("codex").as_ref())
+            .unwrap();
+        app.reload_phases();
+        app.reload_tasks();
+        app.open_phase_model_picker("plan");
+        app.pi_models = Some(vec![("sail".into(), "x".into(), "1M".into())]);
+        app.refresh_picker();
+        let Some(Overlay::Picker(p)) = &app.overlay else {
+            panic!("no picker");
+        };
+        assert_eq!(p.options[0].target, t);
+        assert_eq!(p.options.iter().filter(|o| o.target == t).count(), 2);
     }
 
     #[test]

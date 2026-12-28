@@ -102,6 +102,13 @@ is "project without a repo" "$(code "$(api POST projects '{"name":"bare"}')")" 2
 has "task without a repo" "$(api POST tasks '{"project":"bare","text":"x"}')" "has no git repository"
 is "project" "$(code "$(api POST projects '{"name":"web","repo":"~/repo"}')")" 200
 is "project: repo" "$(state "[p['repo'] for p in v['projects'] if p['name']=='web'][0]")" "$REPO"
+web_models() { state "[p['models'] for p in v['projects'] if p['name']=='web'][0]"; }
+is "project's model" "$(code "$(api PUT projects/web/phases/plan/model '{"model":"claude:haiku"}')")" 200
+is "project's model: in the state" "$(web_models)" '{"plan": "claude:haiku"}'
+is "project's model: unknown" "$(code "$(api PUT projects/web/phases/plan/model '{"model":"gpt:x"}')")" 400
+is "project's model: no such project" "$(code "$(api PUT projects/gone/phases/plan/model '{"model":"claude:haiku"}')")" 404
+is "project's model: cleared" "$(code "$(api PUT projects/web/phases/plan/model '{"model":null}')")" 200
+is "project's model: none in the state" "$(web_models)" '{}'
 
 echo "--- a task, sent twice ---"
 NEW='{"project":"web","text":"Fix the login","title":"Fix login","msg_id":"task-0001"}'

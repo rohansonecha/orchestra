@@ -50,6 +50,9 @@ export function gatesPassed(phases, from, to) {
   return phases.slice(a + 1, b + 1).map(p => p.gate).filter(Boolean);
 }
 
+/// The model an agent of this project starts on in a phase, when the task has none.
+export const phaseModel = (state, project, phase) => project.models[phase.key] || phase.model || state.default_model;
+
 /// What a card says about its task, beside the title.
 export function cardFacts(state, task) {
   const chats = new Map((state.chats || []).map(c => [c.id, c]));

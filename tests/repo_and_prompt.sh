@@ -259,6 +259,17 @@ check "a worker's PATH starts with orchestra's cargo" "$(has_launcher && echo ye
 check "worker --model wins" "$(worker_model --parallel --model claude:sonnet)" sonnet
 "$BIN" task model none --task "$MODEL_TASK" > /dev/null
 check "no task model: the phase's" "$(worker_model --parallel)" haiku
+"$BIN" project model implementation claude:sonnet --project web > /dev/null
+check "the project's own model wins over the phase's" "$(worker_model --parallel)" sonnet
+"$BIN" project model implementation none --project web > /dev/null
+check "no project model: the phase's again" "$(worker_model --parallel)" haiku
+"$BIN" project model plan claude:haiku --project web > /dev/null
+spawn_in "$REPO" --project web
+check "a task of the project uses its model" "$(field "$(started)" model)" haiku
+spawn_in "$REPO" --project default
+check "a task of another project: exit 0" "$RC" 0
+check "a task of another project does not" "$(field "$(started)" model)" None
+"$BIN" project model plan none --project web > /dev/null
 TASKS="$(sql "select count(*) from tasks")"
 spawn_in "$REPO" --project web --model gpt:x
 check "unknown model: exit 2" "$RC" 2

@@ -5,7 +5,7 @@ import { del, get, path, post, put } from './api.js';
 import { useStore } from './store.js';
 import { Badge, Button, Icon, Toggle, isTouch, timeAgo, toast, useTick } from './ui.js';
 import { run } from './actions.js';
-import { ModelButton, PageHead, Row, Section, Skeleton, SpaceIcon } from './widgets.js';
+import { ModelButton, PageHead, PhaseModelRows, Row, Section, Skeleton, SpaceIcon } from './widgets.js';
 import { setTheme, theme } from './prefs.js';
 import { deviceId, isIos, support, turnOff, turnOn } from './push.js';
 import { openNewProject } from './project.js';
@@ -95,16 +95,13 @@ export function SettingsView() {
   return html`<div class="pn-page">
     <${PageHead} title="Settings" />
     <div class="pn-scroll"><div class="pn-narrow">
-      <${Section} title="Models" note="What new agents start on. A task or a chat can have its own model.">
+      <${Section} title="Models" note="What new agents start on. A project, a task or a chat can have its own model.">
         <${Row} label="Default" note="Used where nothing else is set">
           <${ModelButton} value=${state.default_model} title="Default model"
             onPick=${model => run(() => put('default-model', { model }), 'Default model changed')} />
         <//>
-        ${state.phases.filter(p => !p.hidden).map(p => html`<${Row} key=${p.key} label=${p.label}
-          note=${p.worker ? `Starts ${/^[aeiou]/.test(p.worker) ? 'an' : 'a'} ${p.worker}` : null}>
-          <${ModelButton} value=${p.model} fallback=${state.default_model} allowDefault title=${`Model for ${p.label}`}
-            onPick=${model => run(() => put(`${path('phases', p.key)}/model`, { model }), `Model for ${p.label} changed`)} />
-        <//>`)}
+        <${PhaseModelRows} phases=${state.phases} value=${p => p.model} fallback=${() => state.default_model}
+          onPick=${(p, model) => run(() => put(`${path('phases', p.key)}/model`, { model }), `Model for ${p.label} changed`)} />
       <//>
 
       <${Section} title="Projects" action=${html`<${Button} size="small" onClick=${() => openNewProject()}>New project<//>`}>

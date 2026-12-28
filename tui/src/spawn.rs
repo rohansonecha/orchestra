@@ -230,7 +230,7 @@ pub fn create_on(
     let target = switch::start_target(
         None,
         req.model.as_ref(),
-        db.phase_target(&req.phase).as_ref(),
+        db.phase_target(&req.project, &req.phase).as_ref(),
         &config,
     );
     if remote {

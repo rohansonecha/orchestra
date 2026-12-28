@@ -86,6 +86,16 @@ export function ModelButton({ value, title, note, allowDefault, fallback, onPick
       onPick=${onPick} onClose=${() => setOpen(false)} />`}`;
 }
 
+/// A row per phase on the board with the model its agents start on. `value`
+/// and `fallback` give a phase's model, and what "Default" means for it.
+export function PhaseModelRows({ phases, value, fallback, onPick }) {
+  return phases.filter(p => !p.hidden).map(p => html`<${Row} key=${p.key} label=${p.label}
+    note=${p.worker ? `Starts ${/^[aeiou]/.test(p.worker) ? 'an' : 'a'} ${p.worker}` : null}>
+    <${ModelButton} value=${value(p)} fallback=${fallback(p)} allowDefault title=${`Model for ${p.label}`}
+      onPick=${model => onPick(p, model)} />
+  <//>`);
+}
+
 /// A list to pick one of: [{value, label, note, icon}].
 export function ChoiceModal({ title, note, options, value, onPick, onClose }) {
   return html`<${Modal} title=${title} onClose=${onClose}>

@@ -11,11 +11,11 @@ use crate::db::{Db, Mode, TaskRecord};
 use crate::docs::{self, DocStatus};
 use crate::message::Message;
 use crate::outbox::{self, Told};
-use crate::phases::Phases;
+use crate::phases::{self, target_spec, Phases};
 use crate::repo;
 use crate::session::{self, ClaudeProc, Session};
 use crate::spawn;
-use crate::switch::Target;
+use crate::switch::{self, Target};
 use crate::task::{self, ApprovalPoint, Role};
 
 /// tmux name of `project`'s orchestrator: `lead-` and the project,
@@ -213,7 +213,7 @@ pub(crate) fn ensure_with(
     } else if (ops.exists)(&name) {
         return Err(in_use(&name));
     }
-    let target = db.phase_target("plan").unwrap_or_else(|| {
+    let target = db.phase_target(&project, "plan").unwrap_or_else(|| {
         let config = Config::load();
         Target {
             backend: config.default_backend,
@@ -512,6 +512,12 @@ pub fn status_text(db: &Db, project: &str) -> String {
         out.push_str(&line);
         out.push('\n');
     }
+    if let Some(own) = db.project_models().get(project) {
+        out.push_str(&format!(
+            "Own models: {}\n",
+            phases::own_models(&phases, own)
+        ));
+    }
     let mut tasks: Vec<TaskRecord> = db
         .load_tasks()
         .into_values()
@@ -597,6 +603,57 @@ pub fn status_text(db: &Db, project: &str) -> String {
     out
 }
 
+/// `orchestra project model`: what each phase starts on in `project`, and
+/// where that is set.
+fn models_text(db: &Db, project: &str, config: &Config) -> String {
+    let all = db.project_models();
+    let own = all.get(project);
+    let mut out = format!("Models in project {project}:\n");
+    for p in db.phases().all() {
+        let (target, from) = match (own.and_then(|m| m.get(&p.key)), &p.model) {
+            (Some(t), _) => (t.clone(), "this project"),
+            (None, Some(t)) => (t.clone(), "all projects"),
+            (None, None) => (switch::start_target(None, None, None, config), "default"),
+        };
+        out.push_str(&format!(
+            "  {:<16}{:<32}{from}\n",
+            p.key,
+            target_spec(&target)
+        ));
+    }
+    out
+}
+
+/// Set `project`'s own model for `phase`, or with `none` the one of all
+/// projects again. Returns what to print.
+fn set_model(db: &Db, project: &str, phase: &str, spec: &str) -> Result<String, String> {
+    let phases = db.phases();
+    let phase = phases::resolve(&phases, phase)?;
+    let target = if spec.trim().eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(switch::resolve_target(spec)?)
+    };
+    db.set_project_model(project, &phase.key, target.as_ref())
+        .map_err(|e| format!("project DB write failed: {e}"))?;
+    Ok(match target {
+        Some(t) => format!(
+            "New {} sessions in {project} start on {}. Running sessions and tasks with a model of their own keep theirs.",
+            phase.label,
+            t.label()
+        ),
+        None => {
+            let shared = db.phase_target(project, &phase.key);
+            let now = switch::start_target(None, None, shared.as_ref(), &Config::load());
+            format!(
+                "{} in {project} uses the model of all projects again: {}.",
+                phase.label,
+                now.label()
+            )
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // `orchestra project`
 // ---------------------------------------------------------------------------
@@ -621,6 +678,11 @@ the board's Orchestrate column).
   repo <dir> [--project <p>]          the directory the project's orchestrator
                                       starts in (takes effect when the
                                       orchestrator is next created)
+  model [--project <p>]               the model each phase starts on in the project
+  model <phase> <target|none> [--project <p>]
+                                      the project's own model for a phase, e.g.
+                                      claude:opus or pi:<provider>/<model>; none:
+                                      that of all projects (orchestra phase set)
   create <name> [--repo <dir>]        create a project (its orchestrator starts
                                       on its first message, in <dir> if given)
   delete <name>                       delete a project with no open tasks; its
@@ -661,6 +723,11 @@ pub enum Cmd {
     Repo {
         dir: PathBuf,
         project: Option<String>,
+    },
+    /// `set`: the phase and the model, as typed; None shows them.
+    Model {
+        project: Option<String>,
+        set: Option<(String, String)>,
     },
     Forget {
         project: Option<String>,
@@ -756,6 +823,14 @@ pub fn parse_cli(args: &[String]) -> Result<Cmd, String> {
             project,
         }),
         Some("repo") => Err("repo needs one directory".into()),
+        Some("model") => match &words[1..] {
+            [] => Ok(Cmd::Model { project, set: None }),
+            [phase, target] => Ok(Cmd::Model {
+                project,
+                set: Some((phase.clone(), target.clone())),
+            }),
+            _ => Err("model needs a phase and a model: orchestra project model <phase> <target|none>".into()),
+        },
         Some("forget") if words.len() == 1 => Ok(Cmd::Forget { project }),
         Some("create") => Ok(Cmd::Create {
             name: check_project_name(&rest(1))?,
@@ -1235,6 +1310,19 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
                 _ => println!("The {p} orchestrator now starts in {d}."),
             }
         }
+        Cmd::Model { project, set } => {
+            if set.is_some() {
+                may_manage_projects(&db, current.as_ref())?;
+            }
+            let p = this_project(&db, project, current.as_ref());
+            if !db.list_projects().contains(&p) {
+                return Err(format!("no project named {p}"));
+            }
+            match set {
+                Some((phase, spec)) => println!("{}", set_model(&db, &p, &phase, &spec)?),
+                None => print!("{}", models_text(&db, &p, &Config::load())),
+            }
+        }
         Cmd::Create { name, repo } => {
             may_manage_projects(&db, current.as_ref())?;
             let repo = repo.as_deref().map(repo_dir).transpose()?;
@@ -1697,6 +1785,79 @@ mod tests {
             open.ends_with(&format!("*{} [cc:opus]", &a[..13])),
             "{open}"
         );
+        assert!(!out.contains("Own models"), "{out}");
+        for (phase, spec) in [("testing", "codex"), ("plan", "claude:haiku")] {
+            db.set_project_model("orchestra", phase, Target::parse(spec).as_ref())
+                .unwrap();
+        }
+        let out = status_text(&db, "orchestra");
+        assert_eq!(
+            out.lines().nth(1).unwrap(),
+            "Own models: plan claude:haiku, testing codex"
+        );
+        assert!(!status_text(&db, "empty").contains("Own models"));
+    }
+
+    #[test]
+    fn set_and_show_a_projects_model() {
+        let db = Db::open_in_memory().unwrap();
+        db.ensure_project("web").unwrap();
+        let mut plan = db.phases().get("plan").unwrap().clone();
+        plan.aliases.push("think".into());
+        plan.model = Target::parse("codex");
+        db.update_phase(&plan).unwrap();
+        db.set_phase_target("review", &Target::parse("claude:opus").unwrap())
+            .unwrap();
+        assert_eq!(
+            set_model(&db, "web", "Implementation", "claude:haiku").unwrap(),
+            "New Implementation sessions in web start on Claude Code (haiku). \
+             Running sessions and tasks with a model of their own keep theirs."
+        );
+        set_model(&db, "web", "think", "claude:sonnet").unwrap();
+        assert_eq!(
+            db.phase_target("web", "plan"),
+            Target::parse("claude:sonnet")
+        );
+        let mut config = Config {
+            default_backend: crate::session::Backend::Codex,
+            ..Default::default()
+        };
+        config.set_model(config.default_backend, Some("gpt-6".into()));
+        let text = models_text(&db, "web", &config);
+        assert!(text.starts_with("Models in project web:\n"), "{text}");
+        assert_eq!(text.lines().count(), 1 + db.phases().len());
+        let row = |text: &str, key: &str| -> Vec<String> {
+            let line = text.lines().find(|l| l.trim().starts_with(key)).unwrap();
+            line.split("  ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(
+            row(&text, "implementation"),
+            ["implementation", "claude:haiku", "this project"]
+        );
+        assert_eq!(
+            row(&text, "review"),
+            ["review", "claude:opus", "all projects"]
+        );
+        assert_eq!(row(&text, "testing"), ["testing", "codex:gpt-6", "default"]);
+        let other = models_text(&db, "default", &config);
+        assert_eq!(row(&other, "plan"), ["plan", "codex", "all projects"]);
+        assert_eq!(
+            set_model(&db, "web", "plan", "None").unwrap(),
+            "Plan in web uses the model of all projects again: Codex."
+        );
+        assert_eq!(db.phase_target("web", "plan"), Target::parse("codex"));
+        let before = db.project_models();
+        assert!(set_model(&db, "web", "nope", "claude:opus")
+            .unwrap_err()
+            .contains("unknown phase"));
+        assert!(set_model(&db, "web", "plan", "gpt:x")
+            .unwrap_err()
+            .contains("unknown model"));
+        assert_eq!(db.project_models(), before);
     }
 
     #[test]
@@ -1728,6 +1889,22 @@ mod tests {
                 project: Some("gpu".into())
             }
         );
+        assert_eq!(
+            parse_cli(&args(&["model"])).unwrap(),
+            Cmd::Model {
+                project: None,
+                set: None
+            }
+        );
+        assert_eq!(
+            parse_cli(&args(&["model", "plan", "claude:opus", "--project", "gpu"])).unwrap(),
+            Cmd::Model {
+                project: Some("gpu".into()),
+                set: Some(("plan".into(), "claude:opus".into()))
+            }
+        );
+        assert!(e(&["model", "plan"]).contains("model needs a phase and a model"));
+        assert!(e(&["model", "plan", "a", "b"]).contains("model needs a phase and a model"));
         let rename = |old: &str, new: &str, merge| Cmd::Rename {
             old: old.into(),
             new: new.into(),
@@ -1925,6 +2102,21 @@ mod tests {
         assert!(!new);
         assert_eq!(again.id, s.id);
         assert_eq!(f.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_new_orchestrator_uses_its_projects_plan_model() {
+        let mut db = Db::open_in_memory().unwrap();
+        db.ensure_project("gpu").unwrap();
+        db.set_phase_target("plan", &Target::parse("claude:haiku").unwrap())
+            .unwrap();
+        db.set_project_model("gpu", "plan", Target::parse("claude:opus").as_ref())
+            .unwrap();
+        for (project, model) in [("gpu", "opus"), ("web", "haiku")] {
+            let (s, new) = Fake::new(vec![], &[]).run(&mut db, project).unwrap();
+            assert!(new);
+            assert_eq!(s.model.as_deref(), Some(model), "{project}");
+        }
     }
 
     #[test]

@@ -1081,10 +1081,14 @@ fn new_worker(
     let role = w.role;
     let dir = worker_dir(orch, w.no_repo)?;
     let phases = db.phases();
+    let project = db.task(task_id).ok_or("the task was deleted")?.project;
     let target = switch::start_target(
         w.model,
         db.task_target(task_id).as_ref(),
-        phases.for_worker(role).and_then(|p| p.model.as_ref()),
+        phases
+            .for_worker(role)
+            .and_then(|p| db.phase_target(&project, &p.key))
+            .as_ref(),
         &Config::load(),
     );
     if let Some(e) = remote

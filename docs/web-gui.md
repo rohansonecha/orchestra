@@ -50,7 +50,8 @@ own `Origin`. Times are unix seconds. Unknown fields are ignored.
   "phases": [{"key", "label", "hidden", "gate": "plan"|"merge"|null,   // approval needed to enter
               "worker": "implementer"|null, "model": "claude:opus"|null}],
   "projects": [{"name", "repo": "/path"|null, "mode": "loop"|"autopilot",
-                "lead": "<chat id>"|null}],            // default is always there, first
+                "lead": "<chat id>"|null,              // default is always there, first
+                "models": {"plan": "claude:opus"}}],   // its own per phase, only those it has
   "tasks": [{
     "id", "project", "kind": "feature|bug|review|qq", "title", "phase",
     "parent_id": null, "mode": "loop"|"autopilot", "model": "<spec>"|null,
@@ -199,6 +200,8 @@ and `resend` answers 409. A message queued in a busy pi or Codex is not in
 "label", "note"}]}], "loading"}`; `loading`: pi's models are not known yet, ask
 again. `PUT /default-model {model}` sets what new work starts on
 when nothing else is set. `PUT /phases/<key>/model {model|null}`.
+`PUT /projects/<name>/phases/<key>/model {model|null}` sets a project's own
+model for a phase; null: the phase's again.
 
 ### Tasks and projects
 

@@ -150,7 +150,8 @@ fn resolve_target_with(
 }
 
 /// The model a session of a task starts on: worker --model, then the task's
-/// model, then the phase's, then the default.
+/// model, then the phase's (`Db::phase_target`: the project's own for it
+/// first), then the default.
 pub fn start_target(
     explicit: Option<&Target>,
     task: Option<&Target>,
