@@ -215,6 +215,9 @@ struct Live {
     shown: Vec<Shown>,
     /// Since when the agent is between turns.
     idle: Option<Instant>,
+    /// How many messages of the user the transcript had when the last turn
+    /// ended, until it has a newer one.
+    asks: Option<usize>,
 }
 
 struct Shown {
@@ -225,14 +228,8 @@ struct Shown {
     said: usize,
     /// How many texts were on their way before it.
     before: usize,
-}
-
-impl Shown {
-    /// The replies that came since, newest first.
-    fn later<'a>(&self, thread: &'a Thread) -> &'a [String] {
-        let n = thread.said.saturating_sub(self.said);
-        &thread.replies[..n.min(thread.replies.len())]
-    }
+    /// Its turn has ended.
+    over: bool,
 }
 
 /// The first letters of a text, which tell it from others.
@@ -244,18 +241,57 @@ impl Live {
     /// Forgets the texts that the transcript has, and those before them. One
     /// that it should have by now was not a text, or was drawn differently.
     fn drop_said(&mut self, thread: &Thread) {
-        let is_over = |s: &Shown| {
-            thread.said < s.said
-                || thread.said > s.said + s.before + 1
-                || s.later(thread).iter().any(|r| pane::is_said(&s.text, r))
-        };
-        if let Some(i) = self.shown.iter().rposition(is_over) {
-            self.shown.drain(..=i);
-            if self.shown.is_empty() {
-                // It must not come back when its reply is no longer among
-                // the last ones.
-                self.writing = None;
+        let oldest = thread.said - thread.replies.len();
+        // The first reply that is not one of the texts before. Texts get to
+        // the transcript in order, and can share their words.
+        let mut next = 0;
+        let mut gone = 0;
+        for (i, s) in self.shown.iter().enumerate() {
+            let found = (s.said.max(next).max(oldest)..thread.said)
+                .find(|n| pane::is_said(&s.text, &thread.replies[thread.said - 1 - n]));
+            if let Some(n) = found {
+                next = n + 1;
             }
+            if found.is_some() || thread.said < s.said || thread.said > s.said + s.before + 1 {
+                gone = i + 1;
+            }
+        }
+        if gone == 0 {
+            return;
+        }
+        self.shown.drain(..gone);
+        if next > 0 {
+            for (i, s) in self.shown.iter_mut().enumerate() {
+                s.said = s.said.max(next);
+                s.before = i;
+            }
+        }
+        self.forget_writing();
+    }
+
+    /// Forgets the texts of an ended turn once the transcript has a newer
+    /// message of the user: they would stand below it like an answer. A
+    /// message queued during a turn leaves that turn's texts.
+    fn drop_over(&mut self, thread: &Thread) {
+        let n = self.shown.len();
+        if self.asks.is_some_and(|asks| thread.asks > asks) {
+            self.shown.retain(|s| !s.over);
+            self.asks = None;
+        }
+        // pi's screen can show the user's message before the transcript has it.
+        if let Some(asked) = &thread.asked {
+            self.shown.retain(|s| !pane::is_same(&s.text, asked));
+        }
+        if self.shown.len() < n {
+            self.forget_writing();
+        }
+    }
+
+    /// A text that is gone must not come back when its reply is no longer
+    /// among the last ones.
+    fn forget_writing(&mut self) {
+        if self.shown.is_empty() {
+            self.writing = None;
         }
     }
 
@@ -272,6 +308,11 @@ impl Live {
             if old.starts_with(&now) {
                 return;
             }
+            // More than a screen of it passed since the last look.
+            if self.writing.as_ref().is_some_and(Writing::is_cut) {
+                s.text = text;
+                return;
+            }
         }
         if thread.replies.iter().any(|r| pane::is_said(&text, r)) {
             self.writing = None;
@@ -281,6 +322,7 @@ impl Live {
             text,
             said: thread.said,
             before: self.shown.len(),
+            over: false,
         });
     }
 
@@ -403,14 +445,24 @@ fn live(
     thread: &Thread,
     before: &mut Live,
 ) -> Option<String> {
-    let idle = match state {
-        PaneState::Idle => before.idle.get_or_insert_with(Instant::now).elapsed(),
+    let idle = match (state, before.idle) {
+        (PaneState::Idle, Some(since)) => {
+            before.shown.iter_mut().for_each(|s| s.over = true);
+            since.elapsed()
+        }
+        // One look can be wrong: it does not end the turn of a text yet.
+        (PaneState::Idle, None) => {
+            before.idle = Some(Instant::now());
+            before.asks = Some(thread.asks);
+            Duration::ZERO
+        }
         _ => {
             before.idle = None;
             Duration::ZERO
         }
     };
     before.drop_said(thread);
+    before.drop_over(thread);
     // Between turns only a reply still on its way to the transcript counts.
     // One that does not get there, as after an interrupt, is given up.
     if idle > LATE {
@@ -478,6 +530,8 @@ struct Thread {
     images: Vec<String>,
     /// The user's last message.
     asked: Option<String>,
+    /// How many messages the user wrote in all.
+    asks: usize,
     /// The agent's text is the last thing in it.
     ends_with_reply: bool,
 }
@@ -536,6 +590,10 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
             .filter(|d| matches!(d, Draft::Reply(..)))
             .count(),
         asked,
+        asks: drafts
+            .iter()
+            .filter(|d| matches!(d, Draft::User(..)))
+            .count(),
         images,
         ends_with_reply: matches!(drafts.last(), Some(Draft::Reply(..))),
     }
@@ -1113,6 +1171,104 @@ mod tests {
         let t = read_rows(&rows, 50, false);
         assert_eq!(look_at(&turn, working, &t, &mut live), None);
         assert_eq!(look_at(&format!("● {next}"), working, &t, &mut live), None);
+    }
+
+    /// The reply to one text does not hide the next one, whose first words
+    /// are nearly all in it.
+    #[test]
+    fn a_text_is_not_taken_for_the_one_before_it() {
+        let working = PaneState::Working;
+        let a = "All three of the read-only checks came back and match the plan.";
+        let b = "The three read-only checks came back, and I merge the first pull request now.";
+        let short = "The three read-only checks came back";
+        assert!(pane::is_said(short, a));
+        let mut rows = vec![says("user", "go")];
+        let none = read_rows(&rows, 50, false);
+        let mut live = Live::default();
+        let mut look = |turn: &str, t: &Thread| look_at(turn, working, t, &mut live);
+        assert_eq!(look(&format!("● {a}"), &none).as_deref(), Some(a));
+        let turn = format!("● {a}\n\n● {short}");
+        let both = format!("{a}\n\n{short}");
+        assert_eq!(look(&turn, &none), Some(both));
+        rows.push(says("assistant", a));
+        let t = read_rows(&rows, 50, false);
+        for _ in 0..2 {
+            assert_eq!(look(&turn, &t).as_deref(), Some(short));
+        }
+        let turn = format!("● {a}\n\n● {b}");
+        assert_eq!(look(&turn, &t).as_deref(), Some(b));
+        rows.push(says("assistant", b));
+        let t = read_rows(&rows, 50, false);
+        for _ in 0..2 {
+            assert_eq!(look(&turn, &t), None);
+        }
+    }
+
+    /// pi has no scrollback: after a pause in looking, the screen shows a
+    /// later part of the same text.
+    #[test]
+    fn a_cut_text_takes_the_place_of_what_was_seen_before() {
+        let t = read_rows(&[says("user", "go")], 50, false);
+        let mut live = Live::default();
+        let mut look = |last: usize| {
+            let lines: Vec<String> = (last - 9..=last)
+                .map(|n| format!(" - item {n} of the history of tar"))
+                .collect();
+            let rule = "─".repeat(60);
+            let screen = format!(
+                "{}\n\n── ⠧ Working ─────────────\n\n{rule}\n /w\n 1.9%/100k (auto)\n",
+                lines.join("\n")
+            );
+            let pane = Pane::sized(&screen, 80, 24);
+            super::live(&pane, Backend::Pi, PaneState::Working, &t, &mut live).unwrap()
+        };
+        for (last, first) in [(19, 10), (21, 10), (23, 10), (71, 62), (73, 62)] {
+            let now = look(last);
+            assert!(now.starts_with(&format!("…\n\n- item {first} of")), "{now}");
+            assert_eq!(now.matches('…').count(), 1, "{now}");
+            assert_eq!(now.matches("- item").count(), last - first + 1, "{now}");
+        }
+    }
+
+    /// The text of an interrupted turn does not stand below the next message.
+    #[test]
+    fn an_interrupted_text_goes_with_the_next_message() {
+        let (working, idle) = (PaneState::Working, PaneState::Idle);
+        let text = Some("Half a text".to_string());
+        let mut rows = vec![says("user", "go")];
+        let t = read_rows(&rows, 50, false);
+        let mut live = Live::default();
+        let mut look = |turn: &str, state, t: &Thread| look_at(turn, state, t, &mut live);
+        assert_eq!(look("● Half a text", working, &t), text);
+        // A message queued while it works.
+        rows.push(says("user", "also this"));
+        let t = read_rows(&rows, 50, false);
+        assert_eq!(look("● Half a text", working, &t), text);
+        for _ in 0..2 {
+            assert_eq!(look("❯ also this", idle, &t), text);
+        }
+        // It works again before the transcript has the next message.
+        assert_eq!(look("❯ do that", working, &t), text);
+        rows.push(says("user", "do that"));
+        let t = read_rows(&rows, 50, false);
+        assert_eq!(look("❯ do that", working, &t), None);
+        // The next turn's text is not of the turn before.
+        let next = Some("I do that now".to_string());
+        assert_eq!(look("❯ do that\n\n● I do that now", working, &t), next);
+        rows.push(says("user", "and more"));
+        let t = read_rows(&rows, 50, false);
+        assert_eq!(look("❯ do that\n\n● I do that now", working, &t), next);
+        // The user's own message, seen before the transcript had it.
+        assert_eq!(
+            look("● One more thing", working, &t)
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
+        rows.push(says("user", "One more thing"));
+        let t = read_rows(&rows, 50, false);
+        assert_eq!(look("● Bash(ls)\n  ⎿  a", working, &t), next);
     }
 
     /// What never gets to the transcript does not stay for good.

@@ -185,6 +185,7 @@ api -d "{\"keys\":[\"Down Enter\"],\"prompt\":\"$PROMPT\"}" "$KEYS" >/dev/null
 api -d '{"text":"it'"'"'s -x;"}' "$KEYS" >/dev/null
 api -d '{"text":"two\nlines"}' "$KEYS" >/dev/null
 api -X POST "$URL/api/v2/chats/$ID/interrupt" >/dev/null
+is_typed() { [ "$(cat -v "$1")" = "$2" ]; } # is_typed <file> <what>
 esc_typed() { [[ "$(cat -v "$HOME/typed")" == *'^[[201~^[' ]]; }
 until_true 4 esc_typed || true
 check "keys as they arrive" "$(cat -v "$HOME/typed")" "^[[B^Mit's -x;^[[200~two
@@ -202,7 +203,9 @@ OLD="$PROMPT"
 PROMPT="$(chat "c['prompt']['id']")"
 : > "$HOME/typed"
 check "a typed answer to an older question" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"1\",\"enter\":true,\"prompt\":\"$OLD\"}" "$KEYS") $(cat -v "$HOME/typed")" "409 "
-check "a typed answer" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"abc\",\"enter\":true,\"prompt\":\"$PROMPT\"}" "$KEYS") $(sleep 0.3; cat -v "$HOME/typed")" "200 abc^M"
+GOT="$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"abc\",\"enter\":true,\"prompt\":\"$PROMPT\"}" "$KEYS")"
+until_true 4 is_typed "$HOME/typed" "abc^M" || true
+check "a typed answer" "$GOT $(cat -v "$HOME/typed")" "200 abc^M"
 
 echo "--- events ---"
 screen $'❯ and now?\n\n● I am writing a long answer that is done.' 'ready'
@@ -272,7 +275,7 @@ STOP=$!
 until_true 4 test -s "$HOME/pi/typed" || true
 pi_screen ' I am writing a long answer' "$RULE" 'and say BANANA'
 wait "$STOP"
-sleep 0.2
+until_true 4 is_typed "$HOME/pi/typed" "^[^M" || true
 check "the queued message goes in" "$(cat -v "$HOME/pi/typed")" "^[^M"
 tmux kill-session -t =fakepi
 

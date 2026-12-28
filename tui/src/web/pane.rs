@@ -539,6 +539,10 @@ pub struct Writing {
 }
 
 impl Writing {
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
     /// With the lines of `before` that have left the screen since.
     fn after(self, before: Option<Writing>) -> Writing {
         let Some(before) = before.filter(|_| self.is_cut) else {
