@@ -198,8 +198,40 @@ struct Kept {
     version: u64,
     thread: Option<(ThreadKey, Arc<Thread>)>,
     body: Option<(Instant, usize, Arc<Body>)>,
-    /// What the screen last showed of the text being written.
+    live: Live,
+}
+
+/// The text being written, between two looks.
+#[derive(Default)]
+struct Live {
+    /// What the screen last showed of it.
     writing: Option<Writing>,
+    /// How it starts and how many replies the transcript had when it was
+    /// first shown. Only a later one can be this text: words it shares with
+    /// an older one must not hide it again.
+    shown: Option<(String, usize)>,
+}
+
+impl Live {
+    /// Whether `text` is not in the transcript yet.
+    fn is_new(&mut self, text: &str, thread: &Thread) -> bool {
+        let start: String = pane::letters(text).chars().take(40).collect();
+        let since = self.shown.as_ref().filter(|(shown, said)| {
+            *said <= thread.said && (start.starts_with(shown) || shown.starts_with(&start))
+        });
+        let later = since.map_or(usize::MAX, |(_, said)| thread.said - said);
+        if thread
+            .replies
+            .iter()
+            .take(later)
+            .any(|said| pane::is_said(text, said))
+        {
+            return false;
+        }
+        let said = since.map_or(thread.said, |(_, said)| *said);
+        self.shown = Some((start, said));
+        true
+    }
 }
 
 /// What a `Thread` depends on: version, limit, whether the agent is stopped.
@@ -294,7 +326,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     let head = json!({
         "chat": chat,
         "task": task,
-        "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.writing)),
+        "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.live)),
         "activity": thread.activity.as_ref().filter(|_| working),
         "prompt": prompt,
         "queued": queued,
@@ -313,14 +345,19 @@ fn live(
     backend: Backend,
     state: PaneState,
     thread: &Thread,
-    before: &mut Option<Writing>,
+    before: &mut Live,
 ) -> Option<String> {
     // Between turns only a reply still on its way to the transcript counts.
     if state == PaneState::Idle && thread.ends_with_reply {
+        *before = Live::default();
         return None;
     }
-    pane.reply(backend, state, before)
-        .filter(|r| !thread.replies.iter().any(|said| pane::is_said(r, said)))
+    let reply = pane.reply(backend, state, &mut before.writing);
+    if reply.is_none() {
+        before.shown = None;
+    }
+    reply
+        .filter(|r| before.is_new(r, thread))
         // pi's dark theme draws the user's message like its own text.
         .filter(|r| !thread.asked.iter().any(|said| pane::is_same(r, said)))
 }
@@ -367,6 +404,8 @@ struct Thread {
     activity: Option<String>,
     /// The agent's last texts, newest first.
     replies: Vec<String>,
+    /// How many texts it wrote in all.
+    said: usize,
     /// The ids of all images in the user's messages.
     images: Vec<String>,
     /// The user's last message.
@@ -424,6 +463,10 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
         items: Arc::new(items),
         activity: logs.last().and_then(|(l, _)| current_activity(&l.msgs)),
         replies: replies.take(LAST_REPLIES).collect(),
+        said: drafts
+            .iter()
+            .filter(|d| matches!(d, Draft::Reply(..)))
+            .count(),
         asked,
         images,
         ends_with_reply: matches!(drafts.last(), Some(Draft::Reply(..))),
@@ -908,6 +951,28 @@ mod tests {
         assert_eq!((&d["after"], &d["items"]), (&json!("c"), &json!([])));
         assert!(body(&[("x", "1")], 0).since(&old).is_none());
         assert!(body(&[("a", "changed")], 0).since(&old).is_none());
+    }
+
+    /// The words of an older reply in a text being written do not hide it
+    /// again once it is shown; the transcript having it does.
+    #[test]
+    fn a_text_being_written_stays() {
+        let old = "All three of the read-only checks came back and match the plan.";
+        let new = "The three read-only checks came back, and I merge the first pull request now.";
+        let rows = [says("user", "go"), says("assistant", old)];
+        let t = read_rows(&rows, 50, false);
+        let mut live = Live::default();
+        let words: Vec<&str> = new.split(' ').collect();
+        let seen: Vec<bool> = (1..=words.len())
+            .map(|n| live.is_new(&words[..n].join(" "), &t))
+            .collect();
+        assert!(seen.iter().all(|s| *s), "{seen:?}");
+        assert!(pane::is_said(&words[..6].join(" "), old));
+        let rows = [&rows[..], &[says("assistant", new)]].concat();
+        let t = read_rows(&rows, 50, false);
+        assert!(!live.is_new(new, &t));
+        // A page that opens now has not seen it yet.
+        assert!(!Live::default().is_new(new, &t));
     }
 
     #[test]

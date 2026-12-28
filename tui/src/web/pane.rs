@@ -184,12 +184,23 @@ impl Pane {
         let menu = (state == PaneState::Waiting).then(|| self.menu());
         let reply = match (backend, menu) {
             (_, Some(None)) => None,
-            (Backend::Claude, Some(Some(menu))) => {
-                self.claude_reply(&self.lines(menu.start.saturating_sub(1)))
-            }
-            (Backend::Claude, None) => {
-                let lines = app::split_agent_list(&text).0;
-                self.claude_reply(&lines[..input_rule(&lines)?])
+            (Backend::Claude, menu) => {
+                let lines = match menu.flatten() {
+                    Some(menu) => self.lines(menu.start.saturating_sub(1)),
+                    None => {
+                        let mut lines = app::split_agent_list(&text).0;
+                        lines.truncate(input_rule(&lines)?);
+                        lines
+                    }
+                };
+                *before = match self.claude_reply(&lines) {
+                    // Between turns nothing is being written.
+                    Claude::Cut(_) if state == PaneState::Idle => None,
+                    Claude::Cut(now) => before.take().map(|b| b.scrolled_to(now)),
+                    Claude::Text(now) => Some(now),
+                    Claude::Other => None,
+                };
+                before.as_ref().map(Writing::text)
             }
             (Backend::Codex, menu) => {
                 let end = menu.flatten().map_or(self.plain.len(), |m| m.start);
@@ -207,9 +218,9 @@ impl Pane {
         (!reply.trim().is_empty()).then_some(reply)
     }
 
-    /// The text Claude Code ends `lines` with: the pane's first lines, up to
-    /// its input box or menu.
-    fn claude_reply(&self, lines: &[&str]) -> Option<String> {
+    /// What Claude Code ends `lines` with: the pane's first lines, up to its
+    /// input box or menu.
+    fn claude_reply(&self, lines: &[&str]) -> Claude {
         let from = lines
             .iter()
             .rposition(|l| l.starts_with("❯ "))
@@ -219,13 +230,25 @@ impl Pane {
             .iter()
             .rposition(|l| app::claude_spinner_line(l))
             .map_or(lines.len(), |i| from + i);
-        let last = (from..end).rfind(|&i| lines[i].starts_with("● "))?;
+        let Some(last) = (from..end).rfind(|&i| lines[i].starts_with("● ")) else {
+            // It draws on the alternate screen: what scrolls off is gone.
+            return if from == 0 && !lines[..end].iter().any(|l| l.starts_with('●')) {
+                Claude::Cut(unindented(&lines[..end]))
+            } else {
+                Claude::Other
+            };
+        };
         // A tool call has a grey, green or red dot. Its `⎿` line can come
         // later, so the text alone does not tell ("● Running 1 shell command…").
         if lines[last].contains("(ctrl+o to expand)") || marks(&self.ansi)[last].tinted {
-            return None;
+            return Claude::Other;
         }
-        app::last_text_block(&lines[from..end])
+        app::last_text_lines(&lines[from..end]).map_or(Claude::Other, |text| {
+            Claude::Text(Writing {
+                lines: text.into_iter().map(str::to_string).collect(),
+                is_cut: false,
+            })
+        })
     }
 
     fn lines(&self, end: usize) -> Vec<&str> {
@@ -327,6 +350,24 @@ impl Pane {
         }
         Some(app::unwrap_pane_text(&text))
     }
+}
+
+/// What Claude Code's screen ends with.
+enum Claude {
+    Text(Writing),
+    /// The end of a step that starts above the screen.
+    Cut(Vec<String>),
+    /// A tool call, or nothing yet.
+    Other,
+}
+
+/// Claude Code's lines without its indent and the empty ones at the end.
+fn unindented(lines: &[&str]) -> Vec<String> {
+    let last = lines.iter().rposition(|l| !l.trim().is_empty());
+    lines[..last.map_or(0, |i| i + 1)]
+        .iter()
+        .map(|l| l.strip_prefix("  ").unwrap_or(l).trim_end().to_string())
+        .collect()
 }
 
 /// How Codex names what is not text.
@@ -485,6 +526,25 @@ impl Writing {
             lines,
             is_cut: before.is_cut,
         }
+    }
+
+    /// This text once its start has left the screen, which now shows `now`.
+    /// It stays as it was when `now` does not start with lines of it.
+    fn scrolled_to(mut self, now: Vec<String>) -> Writing {
+        let mut known = 0;
+        let top = now.iter().position(|l| {
+            known += letters(l).len();
+            known >= 20
+        });
+        let at = top.and_then(|top| {
+            let is_top = |lines: &[String]| lines == &now[..=top];
+            self.lines.windows(top + 1).rposition(is_top)
+        });
+        if let Some(at) = at {
+            self.lines.truncate(at);
+            self.lines.extend(now);
+        }
+        self
     }
 
     /// The line of this text that is the first of `now`. Its own last line
@@ -1437,6 +1497,40 @@ RULE
                 assert_eq!(live(&turn), None, "{tool} {step}");
             }
         }
+    }
+
+    /// Claude Code draws on the alternate screen: what scrolls off is gone.
+    #[test]
+    fn claude_writes_more_than_fits() {
+        let line = |i: usize| format!("Line number {i} of a long text about rivers.");
+        let text = |from: usize, to: usize| {
+            let lines: Vec<String> = (from..=to).map(|i| format!("  - {}", line(i))).collect();
+            pane(&format!(
+                "{}\n\nRULE\n❯ \nRULE\n  ⏸ manual mode on · esc to interrupt\n",
+                lines.join("\n")
+            ))
+        };
+        let mut before = None;
+        let mut live = |p: Pane, state| p.reply(Backend::Claude, state, &mut before);
+        let whole = |to: usize| {
+            let lines: Vec<String> = (1..=to).map(|i| format!("\n- {}", line(i))).collect();
+            Some(format!("I start.\n{}", lines.concat()))
+        };
+        let working = PaneState::Working;
+        // Its start was never seen: it can be a tool's output.
+        assert_eq!(live(text(5, 9), working), None);
+        let start = "● I start.\n\n  - Line number 1 of a long text about rivers.\n  - Line number 2 of a long text about rivers.\n  - Line number 3 of a long text about rivers.";
+        assert_eq!(live(claude(start), working), whole(3));
+        assert_eq!(live(text(2, 6), working), whole(6));
+        assert_eq!(live(text(5, 9), working), whole(9));
+        // Nothing in common with what was seen: it stays as it was.
+        assert_eq!(live(text(20, 24), working), whole(9));
+        // A tool call ends it, also once that call's dot is out of sight.
+        assert_eq!(live(claude("● Bash(ls)\n  ⎿  a"), working), None);
+        assert_eq!(live(text(5, 9), working), None);
+        // Between turns nothing is being written.
+        assert_eq!(live(claude(start), working), whole(3));
+        assert_eq!(live(text(2, 6), PaneState::Idle), None);
     }
 
     #[test]
