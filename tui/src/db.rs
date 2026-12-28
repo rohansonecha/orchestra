@@ -3,7 +3,7 @@
 // models. Structured state lives here; human-readable artifacts (designs,
 // test plans, review notes) stay separate.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -294,6 +294,14 @@ CREATE TABLE IF NOT EXISTS project_modes (
     project    TEXT PRIMARY KEY,
     mode       TEXT NOT NULL,
     set_at     INTEGER NOT NULL
+);
+-- A project's own model for a phase, before the phase's own (phases.model).
+CREATE TABLE IF NOT EXISTS project_phase_models (
+    project    TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+    phase      TEXT NOT NULL REFERENCES phases(key) ON DELETE CASCADE,
+    spec       TEXT NOT NULL,
+    set_at     INTEGER NOT NULL,
+    PRIMARY KEY (project, phase)
 );
 -- What Rohan sent to a task's orchestrator: the only words an approval in the
 -- loop may quote. used_for: the approval points it was used for, separated by
@@ -669,6 +677,9 @@ pub struct Db {
     file_id: Option<(u64, u64)>,
 }
 
+/// Projects' own models: project → phase key → model.
+pub type ProjectModels = HashMap<String, BTreeMap<String, Target>>;
+
 /// Everything the board shows, as `Db::read_board` read it.
 #[derive(Debug)]
 pub struct BoardRead {
@@ -677,6 +688,7 @@ pub struct BoardRead {
     pub autopilot: std::collections::HashSet<String>,
     /// The tasks with a model of their own, by task id.
     pub models: HashMap<String, Target>,
+    pub project_models: ProjectModels,
     pub leads: Vec<LeadRow>,
     pub projects: Vec<String>,
     pub phases: Phases,
@@ -2166,8 +2178,9 @@ impl Db {
 
     /// Delete project `name`: move its finished tasks (in the last phase) to
     /// `default`, then drop its lead row, mode and project row, in one
-    /// transaction. Refuses `default` and a project with open tasks.
-    /// Returns the number of tasks moved.
+    /// transaction. Its own models go with it (`ON DELETE CASCADE`).
+    /// Refuses `default` and a project with open tasks. Returns the number of
+    /// tasks moved.
     pub fn delete_project(&mut self, name: &str) -> Result<usize, String> {
         if name == "default" {
             return Err("the default project cannot be deleted".into());
@@ -2229,9 +2242,9 @@ impl Db {
     }
 
     /// Rename project `old` to `new` in one transaction: its tasks, lead
-    /// row, default mode and project row. When `new` exists this is refused,
+    /// row, default mode, models and project row. When `new` exists this is refused,
     /// unless `merge`: then `new` keeps its tasks and gets `old`'s, and
-    /// `old`'s lead row and mode replace its own where `old` has them.
+    /// `old`'s lead row, mode and models replace its own where `old` has them.
     /// `move_session` runs before the commit; its error undoes everything.
     /// Returns the number of tasks that changed project.
     pub fn rename_project(
@@ -2276,7 +2289,7 @@ impl Db {
                 params![old, new],
             )
             .map_err(db_err)?;
-        for table in ["project_leads", "project_modes"] {
+        for table in ["project_leads", "project_modes", "project_phase_models"] {
             // OR REPLACE: on a merge, `old`'s row replaces `new`'s.
             tx.execute(
                 &format!("UPDATE OR REPLACE {table} SET project = ?2 WHERE project = ?1"),
@@ -2401,13 +2414,15 @@ impl Db {
         Ok(())
     }
 
-    /// Default agent/model of the phase `key`, if any.
-    pub fn phase_target(&self, key: &str) -> Option<Target> {
+    /// The project's model for the phase `key`, else `phases.model`.
+    pub fn phase_target(&self, project: &str, key: &str) -> Option<Target> {
         let spec: Option<String> = self
             .conn
             .query_row(
-                "SELECT model FROM phases WHERE key = ?1",
-                params![key],
+                "SELECT COALESCE(
+                     (SELECT spec FROM project_phase_models WHERE project = ?1 AND phase = ?2),
+                     (SELECT model FROM phases WHERE key = ?2))",
+                params![project, key],
                 |r| r.get(0),
             )
             .ok()?;
@@ -2420,6 +2435,53 @@ impl Db {
             params![target_spec(target), key],
         )?;
         Ok(())
+    }
+
+    /// Set `project`'s own model for `phase`; None = the phase's again.
+    pub fn set_project_model(
+        &self,
+        project: &str,
+        phase: &str,
+        target: Option<&Target>,
+    ) -> rusqlite::Result<()> {
+        match target {
+            Some(t) => self.conn.execute(
+                "INSERT OR REPLACE INTO project_phase_models (project, phase, spec, set_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![project, phase, target_spec(t), session::unix_now() as i64],
+            )?,
+            None => self.conn.execute(
+                "DELETE FROM project_phase_models WHERE project = ?1 AND phase = ?2",
+                params![project, phase],
+            )?,
+        };
+        Ok(())
+    }
+
+    /// Every project's own models; empty when they cannot be read.
+    pub fn project_models(&self) -> ProjectModels {
+        self.try_project_models().unwrap_or_default()
+    }
+
+    /// `project_models`, failing when SQLite does (see `read_board`).
+    pub fn try_project_models(&self) -> rusqlite::Result<ProjectModels> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT project, phase, spec FROM project_phase_models")?;
+        let rows = collect_rows(stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?)?;
+        let mut out = ProjectModels::new();
+        for (project, phase, spec) in rows {
+            if let Some(t) = Target::parse(&spec) {
+                out.entry(project).or_default().insert(phase, t);
+            }
+        }
+        Ok(out)
     }
 
     /// The Kanban phases in order; the seed when the table is empty.
@@ -2493,7 +2555,8 @@ impl Db {
         tx.commit()
     }
 
-    /// Delete a phase that no task is in. The last phase stays.
+    /// Delete a phase that no task is in. The last phase stays. The models
+    /// projects have for it go with it (`ON DELETE CASCADE`).
     pub fn delete_phase(&self, key: &str) -> Result<(), String> {
         let n = self.phase_task_counts().get(key).copied().unwrap_or(0);
         if n > 0 {
@@ -3112,6 +3175,7 @@ impl Db {
             members: self.try_load_members()?,
             autopilot: self.try_autopilot_tasks()?,
             models: self.try_task_targets()?,
+            project_models: self.try_project_models()?,
             leads: self.try_leads()?,
             projects: self.try_list_projects()?,
             phases: self.try_phases()?,
@@ -3979,7 +4043,10 @@ mod tests {
         assert_eq!(db.user_version().unwrap(), 4);
         assert_eq!(db.phases().len(), 6);
         assert!(db.phases().get("done").unwrap().hidden);
-        assert_eq!(db.phase_target("plan"), Target::parse("claude:opus"));
+        assert_eq!(
+            db.phase_target("default", "plan"),
+            Target::parse("claude:opus")
+        );
         let tasks = db.load_tasks();
         assert_eq!(tasks["t1"].phase, "plan");
         assert_eq!(tasks["t2"].phase, "done");
@@ -3996,7 +4063,10 @@ mod tests {
         assert_eq!(again.user_version().unwrap(), 4);
         assert_eq!(again.load_tasks().len(), 3);
         assert_eq!(again.phases().len(), 6);
-        assert_eq!(again.phase_target("plan"), Target::parse("claude:opus"));
+        assert_eq!(
+            again.phase_target("default", "plan"),
+            Target::parse("claude:opus")
+        );
     }
 
     #[test]
@@ -4291,13 +4361,85 @@ mod tests {
     #[test]
     fn phase_defaults_roundtrip() {
         let db = Db::open_in_memory().unwrap();
-        assert!(db.phase_target("plan").is_none());
+        assert!(db.phase_target("default", "plan").is_none());
         let t = Target {
             backend: Backend::Pi,
             model: Some("google-vertex/gemini-4-neon".into()),
         };
         db.set_phase_target("plan", &t).unwrap();
-        assert_eq!(db.phase_target("plan"), Some(t));
+        assert_eq!(db.phase_target("default", "plan"), Some(t));
+    }
+
+    #[test]
+    fn project_models_win_over_the_phase() {
+        let db = Db::open_in_memory().unwrap();
+        db.ensure_project("web").unwrap();
+        let (shared, own) = (Target::parse("claude:opus"), Target::parse("claude:haiku"));
+        db.set_phase_target("plan", shared.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(db.phase_target("web", "plan"), shared);
+        db.set_project_model("web", "plan", own.as_ref()).unwrap();
+        assert_eq!(db.phase_target("web", "plan"), own);
+        assert_eq!(db.phase_target("web", "testing"), None);
+        assert_eq!(db.phase_target("default", "plan"), shared);
+        assert_eq!(
+            db.read_board().unwrap().project_models,
+            HashMap::from([(
+                "web".to_string(),
+                BTreeMap::from([("plan".to_string(), own.clone().unwrap())])
+            )])
+        );
+        db.set_project_model("web", "plan", None).unwrap();
+        assert_eq!(db.phase_target("web", "plan"), shared);
+        assert!(db.project_models().is_empty());
+        assert!(db.set_project_model("gone", "plan", own.as_ref()).is_err());
+        assert!(db.set_project_model("web", "gone", own.as_ref()).is_err());
+        assert!(db.project_models().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_project_or_phase_drops_its_models() {
+        let mut db = Db::open_in_memory().unwrap();
+        let own = Target::parse("claude:haiku");
+        db.ensure_project("web").unwrap();
+        db.set_project_model("web", "plan", own.as_ref()).unwrap();
+        db.delete_project("web").unwrap();
+        db.ensure_project("web").unwrap();
+        assert!(db.project_models().is_empty());
+        let testing = db.phases().get("testing").unwrap().clone();
+        db.set_project_model("web", "testing", own.as_ref())
+            .unwrap();
+        db.delete_phase("testing").unwrap();
+        db.insert_phase(&testing, 3).unwrap();
+        assert!(db.project_models().is_empty());
+    }
+
+    #[test]
+    fn an_older_database_gets_project_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orchestra.db");
+        let opus = Target::parse("claude:opus");
+        let id = {
+            let mut db = Db::open(&path).unwrap();
+            db.set_phase_target("plan", opus.as_ref().unwrap()).unwrap();
+            db.set_project_mode("default", Mode::Autopilot).unwrap();
+            let t = db
+                .create_task("s1", "default", IngestKind::Feature, "plan", None)
+                .unwrap();
+            db.conn
+                .execute_batch("DROP TABLE project_phase_models")
+                .unwrap();
+            t.id
+        };
+        let db = Db::open(&path).unwrap();
+        assert_eq!(db.phase_target("default", "plan"), opus);
+        assert_eq!(db.project_mode("default"), Mode::Autopilot);
+        assert!(db.load_tasks().contains_key(&id));
+        assert!(db.try_project_models().unwrap().is_empty());
+        let own = Target::parse("codex");
+        db.set_project_model("default", "plan", own.as_ref())
+            .unwrap();
+        assert_eq!(db.phase_target("default", "plan"), own);
     }
 
     #[test]
@@ -4341,6 +4483,8 @@ mod tests {
             .unwrap();
         db.set_lead("web", "s1", "/r").unwrap();
         db.set_project_mode("web", Mode::Autopilot).unwrap();
+        let own = Target::parse("claude:haiku");
+        db.set_project_model("web", "plan", own.as_ref()).unwrap();
         assert_eq!(db.rename_project("web", "site", false, || Ok(())), Ok(2));
         assert_eq!(db.list_projects(), ["default", "site"]);
         let tasks = db.load_tasks();
@@ -4353,6 +4497,8 @@ mod tests {
         assert!(db.lead("web").is_none());
         assert_eq!(db.lead_of_session("s1").as_deref(), Some("site"));
         assert_eq!(db.project_mode("site"), Mode::Autopilot);
+        assert_eq!(db.phase_target("site", "plan"), own);
+        assert!(!db.project_models().contains_key("web"));
     }
 
     #[test]
@@ -4395,6 +4541,14 @@ mod tests {
         db.set_lead("web", "s1", "/r").unwrap();
         db.set_lead("site", "", "/other").unwrap();
         db.set_project_mode("site", Mode::Autopilot).unwrap();
+        for (project, phase, spec) in [
+            ("web", "plan", "claude:opus"),
+            ("site", "plan", "claude:haiku"),
+            ("site", "review", "codex"),
+        ] {
+            db.set_project_model(project, phase, Target::parse(spec).as_ref())
+                .unwrap();
+        }
         assert_eq!(db.rename_project("web", "site", true, || Ok(())), Ok(1));
         assert_eq!(db.load_tasks().len(), 2);
         assert!(db.load_tasks().values().all(|t| t.project == "site"));
@@ -4402,6 +4556,12 @@ mod tests {
         assert_eq!((lead.session_id.as_str(), lead.repo.as_str()), ("s1", "/r"));
         assert_eq!(db.project_mode("site"), Mode::Autopilot);
         assert_eq!(db.list_projects(), ["default", "site"]);
+        assert_eq!(
+            db.phase_target("site", "plan"),
+            Target::parse("claude:opus")
+        );
+        assert_eq!(db.phase_target("site", "review"), Target::parse("codex"));
+        assert!(!db.project_models().contains_key("web"));
     }
 
     #[test]
@@ -4421,7 +4581,12 @@ mod tests {
             .collect();
         assert_eq!(
             tables,
-            ["project_leads", "project_modes", "tasks"],
+            [
+                "project_leads",
+                "project_modes",
+                "project_phase_models",
+                "tasks"
+            ],
             "a new table names projects: handle it in rename_project and delete_project"
         );
     }

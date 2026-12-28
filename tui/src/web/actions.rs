@@ -75,6 +75,9 @@ fn handle(req: &Req, parts: &[&str]) -> Answer {
 
         ("POST", ["lead"]) => tell_lead(&body(req)?),
         ("POST", ["projects"]) => create_project(&db()?, &body(req)?),
+        ("PUT", ["projects", name, "phases", key, "model"]) => {
+            set_project_model(&db()?, name, key, &body(req)?)
+        }
         ("PATCH", ["projects", name]) => change_project(&mut db()?, name, &body(req)?),
         ("DELETE", ["projects", name]) => delete_project(&mut db()?, name),
 
@@ -537,6 +540,21 @@ fn set_phase_model(db: &Db, key: &str, v: &Value) -> Answer {
     Ok(json!({ "ok": true }))
 }
 
+/// A project's own model for a phase; null: the phase's again.
+fn set_project_model(db: &Db, project: &str, key: &str, v: &Value) -> Answer {
+    if v.get("model").is_none() {
+        return Err(bad("model is missing"));
+    }
+    known_project(db, project)?;
+    if db.phases().get(key).is_none() {
+        return Err(Resp::err(404, &format!("There is no phase {key}.")));
+    }
+    let model = model_of(v)?;
+    db.set_project_model(project, key, model.as_ref())
+        .map_err(failed)?;
+    Ok(json!({ "ok": true }))
+}
+
 // ---------------------------------------------------------------------------
 // Tasks
 // ---------------------------------------------------------------------------
@@ -940,6 +958,29 @@ mod tests {
     }
 
     #[test]
+    fn a_project_has_its_own_phase_model() {
+        let db = Db::open_in_memory().unwrap();
+        db.ensure_project("web").unwrap();
+        let set = |project: &str, phase: &str, v: Value| {
+            status(set_project_model(&db, project, phase, &v))
+        };
+        let haiku = json!({"model": "claude:haiku"});
+        assert_eq!(set("web", "plan", haiku.clone()), 200);
+        assert_eq!(
+            db.phase_target("web", "plan"),
+            Target::parse("claude:haiku")
+        );
+        assert_eq!(db.phase_target("default", "plan"), None);
+        assert_eq!(set("web", "plan", json!({})), 400);
+        assert_eq!(set("web", "plan", json!({"model": "gpt:x"})), 400);
+        assert_eq!(set("gone", "plan", haiku.clone()), 404);
+        assert_eq!(set("web", "gone", haiku), 404);
+        assert_eq!(db.project_models()["web"].len(), 1);
+        assert_eq!(set("web", "plan", json!({"model": null})), 200);
+        assert!(db.project_models().is_empty());
+    }
+
+    #[test]
     fn a_task_changes_model_and_project() {
         let mut db = Db::open_in_memory().unwrap();
         let t = db
@@ -959,9 +1000,9 @@ mod tests {
         let v = json!({"model": "codex"});
         assert_eq!(status(set_phase_model(&db, "nope", &v)), 404);
         assert_eq!(status(set_phase_model(&db, "plan", &v)), 200);
-        assert_eq!(db.phase_target("plan"), Target::parse("codex"));
+        assert_eq!(db.phase_target("default", "plan"), Target::parse("codex"));
         let v = json!({"model": null});
         assert_eq!(status(set_phase_model(&db, "plan", &v)), 200);
-        assert_eq!(db.phase_target("plan"), None);
+        assert_eq!(db.phase_target("default", "plan"), None);
     }
 }

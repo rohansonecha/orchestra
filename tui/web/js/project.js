@@ -1,10 +1,10 @@
 // project.js — One project: its folder, its mode, its orchestrator, its work.
 import { html, useState } from '../vendor/preact-htm.js';
-import { patch, path, post } from './api.js';
+import { patch, path, post, put } from './api.js';
 import { artifactById, chatById, navigate, projectTasks, refresh, useStore } from './store.js';
 import { Button, EmptyState, Icon, Modal, StatusDot, openLayer, timeAgo, toast } from './ui.js';
 import { deleteAsking, deleteChat, run } from './actions.js';
-import { MODES, PageHead, Row, Section, Skeleton, TextModal } from './widgets.js';
+import { MODES, PageHead, PhaseModelRows, Row, Section, Skeleton, TextModal } from './widgets.js';
 import { ArtifactCard } from './artifacts.js';
 
 const enc = encodeURIComponent;
@@ -118,6 +118,11 @@ export function ProjectView({ name }) {
               onClick=${() => project.mode !== mode && save({ mode }, 'Mode changed')}>${label}</button>`)}
           </div><//>
         ${!fixed && html`<${Row} label="Name" note=${name}><${Button} size="small" onClick=${() => setDialog('name')}>Rename<//><//>`}
+      <//>
+
+      <${Section} title="Models" note="What new agents of this project start on; its orchestrator uses Plan’s. Default is the model in Settings.">
+        <${PhaseModelRows} phases=${state.phases} value=${p => project.models[p.key]} fallback=${p => p.model || state.default_model}
+          onPick=${(p, model) => run(() => put(path('projects', name, 'phases', p.key, 'model'), { model }), `Model for ${p.label} changed`)} />
       <//>
 
       <${Section} title="Open tasks">

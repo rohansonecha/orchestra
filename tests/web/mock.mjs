@@ -53,10 +53,10 @@ let modelsAsked = 0;
 let defaultModel = 'claude:opus';
 
 const projects = [
-  { name: 'default', repo: null, mode: 'loop', lead: null },
-  { name: 'orchestra', repo: '/root/orchestra', mode: 'loop', lead: 'lead-orchestra' },
-  { name: 'finance', repo: '/root/code/finance-tracker', mode: 'autopilot', lead: 'lead-finance' },
-  { name: 'website', repo: '/root/code/website', mode: 'loop', lead: null },
+  { name: 'default', repo: null, mode: 'loop', lead: null, models: {} },
+  { name: 'orchestra', repo: '/root/orchestra', mode: 'loop', lead: 'lead-orchestra', models: {} },
+  { name: 'finance', repo: '/root/code/finance-tracker', mode: 'autopilot', lead: 'lead-finance', models: { plan: 'claude:sonnet' } },
+  { name: 'website', repo: '/root/code/website', mode: 'loop', lead: null, models: {} },
 ];
 
 let spaces = [
@@ -525,7 +525,7 @@ const API = {
   }),
   'POST projects': (_, b) => {
     if (projects.some(p => p.name === b.name)) throw new Bad(409, 'There is a project of that name.');
-    projects.push({ name: b.name, repo: b.repo || null, mode: 'loop', lead: null });
+    projects.push({ name: b.name, repo: b.repo || null, mode: 'loop', lead: null, models: {} });
     return { ok: true, name: b.name };
   },
   'PATCH projects': (name, b) => {
@@ -554,7 +554,14 @@ const API = {
   'DELETE artifacts': id => { artifacts.splice(artifacts.findIndex(x => x.id === id), 1); return ok(); },
 };
 
-function api(method, [first, id, act], b, query) {
+function api(method, [first, id, act, ...rest], b, query) {
+  if (method === 'PUT' && first === 'projects' && act === 'phases' && rest[1] === 'model') {
+    const { models: own } = need(projects.find(p => p.name === id), 'project');
+    const { key } = need(phases.find(p => p.key === rest[0]), 'phase');
+    if (b.model) own[key] = b.model;
+    else delete own[key];
+    return ok();
+  }
   if (method === 'GET' && first === 'docs') {
     const t = need(taskOf(id), 'task');
     const d = need(t.docs.find(x => x.key === act), 'document');

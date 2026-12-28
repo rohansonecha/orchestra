@@ -172,6 +172,11 @@ fn build_overlay(app: &App) -> Option<agent_view::Overlay> {
                     format!("Default model for {} phase", app.phases.label(phase)),
                     "New tasks and tasks moving into this phase use this model (unless overridden).".to_string(),
                 ),
+                PickPurpose::ProjectPhase { project, phase } => (
+                    format!("Model for {} in {project}", app.phases.label(phase)),
+                    "Only for this project's new sessions. The All tab sets it for every project."
+                        .to_string(),
+                ),
                 PickPurpose::MoveProject(name) => (
                     format!("Move {name} to project"),
                     "Pick a project for this task.".to_string(),
@@ -686,7 +691,10 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
             default_model: if app.phases.is_last(&p.key) {
                 "finished".into()
             } else {
-                short_target(&app.phase_target(&p.key))
+                let project = app.kanban_project.as_deref();
+                let own = app.own_model(project, &p.key).is_some();
+                let model = short_target(&app.phase_target(project, &p.key));
+                format!("{}{model}", if own { "◆ " } else { "" })
             },
             model_pick: !app.phases.is_last(&p.key),
             cards,
@@ -946,7 +954,7 @@ pub(crate) fn ui_kanban(f: &mut ratatui::Frame, app: &mut App, area: Rect) {
     // first message starts it.
     let preview = preview.or_else(|| {
         app.selected_unstarted_lead().map(|project| {
-            let target = short_target(&app.phase_target("plan"));
+            let target = short_target(&app.phase_target(Some(&project), "plan"));
             kanban_view::TaskPreview {
                 title: format!("{project} orchestrator"),
                 meta: format!("{project} · Orchestrate · not started · {target}"),

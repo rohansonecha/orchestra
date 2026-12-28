@@ -1,7 +1,7 @@
 // What the board shows (tui/web/js/boardlogic.js).
 //   node tests/web/board.mjs
 import assert from 'node:assert';
-import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId, shownRows, startsAs, taskRows } from '../../tui/web/js/boardlogic.js';
+import { LEADS, boxLabel, cardFacts, columns, count, docChips, gatesPassed, messageId, phaseModel, shownRows, startsAs, taskRows } from '../../tui/web/js/boardlogic.js';
 import { needsRohan } from '../../tui/web/js/store.js';
 
 const phases = [
@@ -126,5 +126,12 @@ assert.deepEqual(marks(null), ['p: cp wp cs cg', 'q: cq', 'o: co'], 'also those 
 assert.deepEqual(marks('cp'), ['p: cp', 's: cs cg', 'q: cq', 'o: co'], 'an open row leaves them to the rows below it');
 assert.deepEqual(marks('cg'), ['p: cp', 's: cs', 'g: cg', 'q: cq', 'o: co']);
 assert.deepEqual(nested.tasks[0].chats, ['cp', 'wp'], 'the state is not changed');
+
+// A project's own model, the phase's, the default.
+const own = { default_model: 'claude:opus' };
+const [mine, codex] = [{ name: 'web', models: { plan: 'claude:haiku' } }, { key: 'plan', model: 'codex' }];
+assert.equal(phaseModel(own, mine, codex), 'claude:haiku');
+assert.equal(phaseModel(own, { name: 'x', models: {} }, codex), 'codex');
+assert.equal(phaseModel(own, mine, { key: 'testing', model: null }), 'claude:opus');
 
 console.log('board: ok');

@@ -4,7 +4,7 @@ import { post } from './api.js';
 import { navigate, refresh, useRoute, useStore } from './store.js';
 import { Icon, Menu, local, toast } from './ui.js';
 import { ComposerBox, drafts } from './composer.js';
-import { messageId, startsAs } from './boardlogic.js';
+import { messageId, phaseModel, startsAs } from './boardlogic.js';
 import { openNewProject } from './project.js';
 import { MODES, ModelButton, Skeleton, TextModal } from './widgets.js';
 
@@ -109,7 +109,7 @@ function NewTask({ asked }) {
       <${Chip} icon="folder" title="Project" label=${project.name} items=${projects} />
       ${!lead && html`
         <${Chip} icon="board" title="Phase it starts in" label=${phase.label} items=${phases} />
-        <${ModelButton} chip value=${picks.model || null} fallback=${phase.model || state.default_model} allowDefault
+        <${ModelButton} chip value=${picks.model || null} fallback=${phaseModel(state, project, phase)} allowDefault
           title="Model of this task" note="Default is the model set for its phase."
           onPick=${model => set({ model })} />
         <${Chip} icon="mode" title="Mode" label=${MODES.find(m => m.value === mode).label} items=${modes} />

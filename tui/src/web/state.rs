@@ -694,9 +694,18 @@ impl Facts {
                     self.session(orchestrator)?.repo_root.clone()
                 })
             });
+        let models: BTreeMap<&String, String> = self
+            .board
+            .project_models
+            .get(name)
+            .into_iter()
+            .flatten()
+            .map(|(phase, t)| (phase, target_spec(t)))
+            .collect();
         json!({
             "name": name,
             "repo": repo,
+            "models": models,
             "mode": self.project_modes.get(name).copied().unwrap_or_default().as_str(),
             "lead": row.and_then(|l| self.session(&l.session_id)).map(|s| &s.id),
         })
@@ -1234,15 +1243,19 @@ mod tests {
         db.create_task("gone", "web", IngestKind::Feature, "plan", None)
             .unwrap();
         db.set_lead("web", &ids[2], "/repo").unwrap();
+        let own = crate::switch::Target::parse("claude:haiku");
+        db.set_project_model("web", "plan", own.as_ref()).unwrap();
         doc(tmp.path(), &t.id, "plan.md", "ready; waiting_for: rohan");
         let mut f = facts(&db, all.into(), tmp.path());
         f.seen.insert(ids[1].clone(), waiting("Run it?"));
         let v = f.json();
         assert_eq!(v["projects"][0]["name"], "default");
         assert_eq!(v["projects"][0]["lead"], Value::Null);
+        assert_eq!(v["projects"][0]["models"], json!({}));
         assert_eq!(
             v["projects"][1],
-            json!({"name": "web", "repo": "/repo", "mode": "loop", "lead": ids[2]})
+            json!({"name": "web", "repo": "/repo", "mode": "loop", "lead": ids[2],
+                   "models": {"plan": "claude:haiku"}})
         );
         assert_eq!(v["tasks"].as_array().unwrap().len(), 1, "{v:#}");
         let task = &v["tasks"][0];

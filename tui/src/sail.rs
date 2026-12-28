@@ -669,6 +669,15 @@ fn users_of(db: &Db, env: &Env) -> impl Fn(&str) -> Vec<String> {
             }
         }
     }
+    let phases = db.phases();
+    for (project, models) in db.project_models() {
+        for (phase, t) in models {
+            if let Some(m) = t.model.filter(|_| t.backend == Backend::Pi) {
+                let label = phases.label(&phase);
+                used.push((m, format!("the {label} phase in {project}")));
+            }
+        }
+    }
     if let Some(m) = Config::load().model_for(Backend::Pi) {
         used.push((m, "the /model default".into()));
     }
@@ -960,6 +969,16 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn a_projects_phase_model_counts_as_used() {
+        let db = Db::open_in_memory().unwrap();
+        db.ensure_project("web").unwrap();
+        let t = crate::switch::Target::parse("pi:sail/x/Y");
+        db.set_project_model("web", "plan", t.as_ref()).unwrap();
+        let used = users_of(&db, &Env::default())("x/Y");
+        assert!(used.contains(&"the Plan phase in web".into()), "{used:?}");
+    }
 
     /// A model as Sail's API returns it.
     fn item(id: &str) -> Value {

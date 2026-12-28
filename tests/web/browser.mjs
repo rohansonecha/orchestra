@@ -266,6 +266,22 @@ try {
     await button('Create').click();
     await show(page.locator('.pn-head h1', { hasText: 'web' }));
     await show(page.getByText(`${HOME}/repo`));
+    // The project's own model for a phase.
+    const models = page.locator('.pn-section', { hasText: 'new agents of this project' });
+    const plan = models.locator('.pn-row', { has: page.getByText('Plan', { exact: true }) }).getByRole('button');
+    const planBefore = (await api('state')).phases.find(p => p.key === 'plan').model;
+    await plan.click();
+    await pickModel('haiku');
+    await show(plan.filter({ hasText: 'haiku' }));
+    const state = await api('state');
+    const own = Object.fromEntries(state.projects.map(p => [p.name, p.models]));
+    assert.match(own.web.plan, /haiku/);
+    for (const [name, m] of Object.entries(own)) if (name !== 'web') assert.deepEqual(m, {}, name);
+    assert.equal(state.phases.find(p => p.key === 'plan').model, planBefore);
+    await plan.click();
+    await page.locator('.mp-list').getByRole('option', { name: /^Default/ }).click();
+    await show(plan.filter({ hasText: 'Default' }));
+    assert.deepEqual((await api('state')).projects.find(p => p.name === 'web').models, {});
   });
 
   await step('a known repository, and the model behind pi', async () => {

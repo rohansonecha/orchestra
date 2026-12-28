@@ -51,6 +51,20 @@ Later changes: `orchestra task mode <loop|autopilot> --task <id> --said "<his wo
 - Later changes: `orchestra task model <target|none> --task <id>`. Sessions
   already started keep their model.
 
+## Model of a phase
+
+| Rohan wants a model for | You run |
+|---|---|
+| a phase, in one project | `orchestra project model <phase> <target> [--project <p>]` |
+| a phase, in every project | `orchestra phase set <phase> model <target>` |
+| to go back | the same command with `none` |
+| to see them | `orchestra project model [--project <p>]` |
+
+- Only when he asks. If he does not say which project, it is yours.
+- Your own next start uses the project's Plan model.
+- The order: worker `--model`, the task's model, the project's model for the
+  phase, the phase's model, the default. Sessions already started keep theirs.
+
 ## Tracking
 
 Run `orchestra project status` whenever you are resumed, on any `[orchestra]`

@@ -2,7 +2,7 @@
 // each with a stable key, a label that can be renamed, and the attributes
 // code checks instead of phase names. Also `orchestra phase` and `/phase`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::classify::IngestKind;
 use crate::db::Db;
@@ -407,6 +407,7 @@ Edit the Kanban board's phases. <phase> is a key, label or alias.
 
   <kinds> is a comma list of feature, bug, review, qq, or none.
   model takes a target such as claude:opus or pi:<provider>/<model>, or none.
+  One project's own model for a phase: orchestra project model.
   hidden takes yes or no; a hidden phase is left off the board until shown.";
 
 /// Positional words, and each `--flag` with the words after it up to the
@@ -446,7 +447,7 @@ fn only_flags(flags: &HashMap<String, String>, allowed: &[&str]) -> Result<(), S
     }
 }
 
-fn resolve<'a>(phases: &'a Phases, word: &str) -> Result<&'a Phase, String> {
+pub(crate) fn resolve<'a>(phases: &'a Phases, word: &str) -> Result<&'a Phase, String> {
     phases
         .find(word)
         .ok_or_else(|| format!("unknown phase: {word}"))
@@ -515,6 +516,16 @@ fn dash(s: &str) -> &str {
     }
 }
 
+/// A project's own models as `<key> <spec>, …`, in the order of the phases.
+pub(crate) fn own_models(phases: &Phases, models: &BTreeMap<String, Target>) -> String {
+    phases
+        .all()
+        .iter()
+        .filter_map(|p| Some(format!("{} {}", p.key, target_spec(models.get(&p.key)?))))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn list_text(db: &Db, phases: &Phases) -> String {
     let counts = db.phase_task_counts();
     let mut out = format!(
@@ -555,6 +566,15 @@ fn list_text(db: &Db, phases: &Phases) -> String {
         );
         out.push_str(line.trim_end());
         out.push('\n');
+    }
+    let models = db.project_models();
+    let mut projects: Vec<&String> = models.keys().collect();
+    projects.sort();
+    for name in projects {
+        out.push_str(&format!(
+            "Own models of {name} (orchestra project model): {}\n",
+            own_models(phases, &models[name])
+        ));
     }
     out
 }
@@ -999,6 +1019,17 @@ mod tests {
         let done_line = out.lines().find(|l| l.contains("Done")).unwrap();
         assert_eq!(&done_line[col..col + 3], "yes", "{done_line}");
         assert_eq!(&impl_line[col..col + 1], "-", "{impl_line}");
+        db.ensure_project("web").unwrap();
+        for (phase, spec) in [("review", "codex"), ("plan", "claude:opus")] {
+            db.set_project_model("web", phase, Target::parse(spec).as_ref())
+                .unwrap();
+        }
+        let out = exec(&db, &[]).unwrap();
+        assert_eq!(out.lines().count(), 8);
+        assert_eq!(
+            out.lines().last().unwrap(),
+            "Own models of web (orchestra project model): plan claude:opus, review codex"
+        );
     }
 
     #[test]
