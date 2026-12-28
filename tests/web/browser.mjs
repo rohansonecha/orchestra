@@ -322,7 +322,7 @@ try {
     await show(device.getByText('Last sent just now'));
     assert.equal(push.pushes.length, 1);
     assert.equal(push.pushes[0].error, undefined);
-    assert.equal(push.pushes[0].data.body, 'Notifications work on this device.');
+    assert.equal(push.pushes[0].data.body, 'This is a test.');
     // It fails, and says why.
     push.status = () => 403;
     await button('Send a test').click();

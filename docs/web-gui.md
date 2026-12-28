@@ -306,6 +306,9 @@ that device alone, and only as long as the thing still waits.
 - **Privacy:** the text is encrypted for the browser and has only the title and
   the kind of answer. An answer of the API or a log line never has an endpoint
   or its keys.
+- **Topic:** a newer message about the same thing replaces one the device has not
+  got yet. The header is a hash of the notification's tag, 32 characters of
+  base64url: Apple refuses a topic that cannot be decoded (400 BadWebPushTopic).
 - **The server's key** is `~/.orchestra/push/vapid.pk8`. Without it, every
   device has to be turned on again; the page does that on its next visit.
 - **An expired device** (404 or 410 from its push service) leaves the list and

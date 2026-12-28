@@ -8,9 +8,10 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use ring::digest::{digest, SHA256};
 use serde_json::Value;
 
-use super::crypto::{encrypt, unb64url, Vapid};
+use super::crypto::{b64url, encrypt, unb64url, Vapid};
 use super::Device;
 use crate::db::Db;
 use crate::sailbox::{quoted, Private};
@@ -119,13 +120,21 @@ pub enum Outcome {
     Refused(String),
 }
 
-/// Send `payload` once. A later message with the same `topic` replaces one
-/// that the device has not got yet.
-fn post(device: &Device, payload: &[u8], topic: &str) -> Outcome {
-    request(device, payload, topic).unwrap_or_else(Outcome::Refused)
+/// The `Topic` header for `tag`: the same for the same tag. Apple refused the
+/// tag itself, `need-` and 16 hex digits, with 400 BadWebPushTopic: 21
+/// characters, which are not the base64url of anything. This is always 32, the
+/// most that RFC 8030 allows, and can be decoded.
+fn topic(tag: &str) -> String {
+    b64url(&digest(&SHA256, tag.as_bytes()).as_ref()[..24])
 }
 
-fn request(device: &Device, payload: &[u8], topic: &str) -> Result<Outcome, String> {
+/// Send `payload` once. A later message with the same `tag` replaces one
+/// that the device has not got yet.
+fn post(device: &Device, payload: &[u8], tag: &str) -> Outcome {
+    request(device, payload, tag).unwrap_or_else(Outcome::Refused)
+}
+
+fn request(device: &Device, payload: &[u8], tag: &str) -> Result<Outcome, String> {
     let to = check_endpoint(&device.endpoint)?;
     let (p256dh, auth) = check_keys(&device.p256dh, &device.auth)?;
     let body = encrypt(&p256dh, &auth, payload)?;
@@ -145,7 +154,7 @@ fn request(device: &Device, payload: &[u8], topic: &str) -> Result<Outcome, Stri
         &format!("Authorization: {signature}"),
         &format!("TTL: {TTL_SECS}"),
         "Urgency: high",
-        &format!("Topic: {topic}"),
+        &format!("Topic: {}", topic(tag)),
         "Content-Encoding: aes128gcm",
         "Content-Type: application/octet-stream",
     ] {
@@ -211,6 +220,7 @@ fn outcome(host: &str, status: u16, answer: &str) -> Outcome {
 /// What a push service gets for a device.
 pub struct Message {
     pub payload: Vec<u8>,
+    /// The tag it is about; the header gets a hash of it.
     pub topic: String,
 }
 
@@ -362,6 +372,17 @@ mod tests {
         for (p, a) in [("", ""), (&*p256dh, "AAAA"), (&*auth, &*auth), ("*", "*")] {
             assert!(check_keys(p, a).is_err());
         }
+    }
+
+    #[test]
+    fn every_topic_is_one_for_apple() {
+        let long = "é".repeat(100);
+        for tag in ["test", "need-group", "need-34d92ab0dffa6cca", "", &long] {
+            assert_eq!(topic(tag).len(), 32, "{tag}");
+            assert_eq!(unb64url(&topic(tag)).map(|t| t.len()), Some(24), "{tag}");
+            assert_eq!(topic(tag), topic(tag));
+        }
+        assert_ne!(topic("need-a"), topic("need-b"));
     }
 
     #[test]

@@ -49,7 +49,7 @@ try {
     while (!await toggle.isEnabled()) await new Promise(r => setTimeout(r, 100));
     if (await toggle.isChecked()) await flip();
   }
-  assert.deepEqual(got, [['Orchestra', 'Notifications work on this device.']]);
+  assert.deepEqual(got, [['Notifications work on this device', 'This is a test.']]);
   console.log(`ok: a real notification after ${Math.round((Date.now() - started) / 1000)} s`);
 } finally {
   await context.close();
