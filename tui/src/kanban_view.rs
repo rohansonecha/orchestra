@@ -2134,6 +2134,7 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
             }
         }
         if let Some(len) = (chars[i] == '<').then(|| br_len(&chars[i..])).flatten() {
+            buf.truncate(buf.trim_end_matches(' ').len());
             buf.push('\n');
             i += len;
             while chars.get(i) == Some(&' ') {
@@ -3779,16 +3780,29 @@ mod tests {
 
     #[test]
     fn br_breaks_the_line_in_text() {
-        assert_eq!(
-            drawn("a<br>b<br/>c <BR /> d", 40),
-            [" a", " b", " c ", " d"]
-        );
+        assert_eq!(drawn("a<br>b<br/>c <BR /> d", 40), [" a", " b", " c", " d"]);
         assert_eq!(drawn("- a<br>b", 40), [" • a", "   b"]);
         assert_eq!(drawn("> a<br>b", 40), [" │ a", " │ b"]);
         assert_eq!(drawn("# a<br>b", 40), [" a", " b"]);
         assert_eq!(drawn("**a<br>b**", 40), [" a", " b"]);
         assert_eq!(drawn("a<br><br>b", 40), [" a", " ", " b"]);
         assert_eq!(drawn("a<br>", 40), [" a"]);
+    }
+
+    #[test]
+    fn a_space_before_br_adds_no_empty_line() {
+        // "proximal" fills its column, so the space after it does not fit.
+        let md = "| Lead | Clusters |\n|---|---|\n| proximal <br>x | ensoul (1 of 1)<br>proximal |";
+        assert_eq!(
+            drawn(md, 20),
+            [
+                " Lead     │ Clusters",
+                " ─────────┼─────────",
+                " proximal │ ensoul ",
+                " x        │ (1 of 1)",
+                "          │ proximal",
+            ]
+        );
     }
 
     #[test]
