@@ -1222,6 +1222,49 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
       await both('a line in focus');
       await page.keyboard.press('ArrowRight');
       await wide('Alpha task', total / 2);
+
+      // What is read stays at the top of the view while the text wraps anew.
+      const alphaPane = pane('Alpha task'), thread = alphaPane.locator('.thread');
+      for (const n of ['one', 'two', 'three', 'four', 'five']) {
+        const text = `${n}: ${'several words that fill some lines '.repeat(6).trim()}`;
+        await alphaPane.locator('.dock textarea').fill(text);
+        await page.keyboard.press('Enter');
+        await show(alphaPane.locator('.thread .msg.agent', { hasText: `You said: ${text}` }));
+      }
+      const read = () => thread.evaluate(el => {
+        const { top } = el.getBoundingClientRect(), all = [...el.querySelector('.thread-in').children];
+        const nr = all.findIndex(m => m.getBoundingClientRect().bottom > top);
+        return { nr, text: all[nr].textContent, top: all[nr].getBoundingClientRect().top - top };
+      });
+      const rest = () => thread.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+      const toEnd = alphaPane.locator('.to-end');
+      const slowly = async by => {
+        const [x, y] = await placeIn(line, 0.5, 0.5);
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + by, y, { steps: 10 });
+        await page.mouse.up();
+      };
+      await until('it is at its end', async () => await rest() < 2);
+      await thread.evaluate(el => { el.scrollTop = (el.scrollHeight - el.clientHeight) / 2; });
+      await show(toEnd);
+      const top = await read();
+      for (const [by, px] of [[-150, total / 2 - 150], [150, total / 2]]) {
+        await slowly(by);
+        await wide('Alpha task', px);
+        const now = await read();
+        assert.deepEqual([now.nr, now.text], [top.nr, top.text], `the same message is at the top, ${px} px wide`);
+        assert.ok(Math.abs(now.top - top.top) <= 40, `it is at ${now.top}, was at ${top.top}, ${px} px wide`);
+        await show(toEnd);
+      }
+      await toEnd.click();
+      await until('it is at its end again', async () => await rest() < 2);
+      for (const [by, px] of [[-150, total / 2 - 150], [150, total / 2]]) {
+        await slowly(by);
+        await wide('Alpha task', px);
+        await until(`it is still at its end, ${px} px wide`, async () => await rest() < 2, 3000);
+      }
+      assert.equal(await toEnd.count(), 0);
     });
 
     await step('closing, replacing and four at most', async () => {

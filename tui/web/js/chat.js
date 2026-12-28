@@ -133,6 +133,22 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before, onCl
 const places = new Map();
 const NEAR = 48;
 
+/** What is at the top of the view: the message, and how far into it (a share
+ *  of its height), or the px of space above it. */
+function placeOf(box, inner) {
+  const top = box.getBoundingClientRect().top;
+  for (const el of inner.children) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top) return { el, into: r.top < top ? (top - r.top) / r.height : 0, space: Math.max(0, r.top - top) };
+  }
+  return null;
+}
+/** Scroll `box` so that `place` is there again. */
+function backTo(box, { el, into, space }) {
+  const r = el.getBoundingClientRect();
+  box.scrollTop += r.top + into * r.height - space - box.getBoundingClientRect().top;
+}
+
 function Thread({ data, onSentRef }) {
   const { chat, earlier, live, activity, queued } = data;
   const outbox = useMemo(() => undelivered(data.outbox, data.items, queued), [data.outbox, data.items, queued]);
@@ -142,7 +158,7 @@ function Thread({ data, onSentRef }) {
   const id = chat.id;
   const box = useRef(null);
   const inner = useRef(null);
-  const at = useRef(null); // {stick, top, height, first, last}
+  const at = useRef(null); // {stick, top, height, first, last, width, place, own}
   if (!at.current) at.current = { stick: true, top: 0, height: 0, first: null, last: null, ...places.get(id) };
   const [away, setAway] = useState(false); // the reader is not at the end
   const [fresh, setFresh] = useState(false); // and something came since
@@ -159,6 +175,13 @@ function Thread({ data, onSentRef }) {
     else el.scrollTop = el.scrollHeight;
   };
   onSentRef.current = () => toEnd(false);
+  const keepPlace = () => {
+    const el = box.current, a = at.current;
+    // The width has just changed: the observer below still needs the old place.
+    if (!a.stick && a.place && a.place.el.isConnected && el.clientWidth !== a.width) return;
+    a.width = el.clientWidth;
+    a.place = a.stick ? null : placeOf(el, inner.current);
+  };
 
   useLayoutEffect(() => {
     const el = box.current, a = at.current;
@@ -169,13 +192,22 @@ function Thread({ data, onSentRef }) {
     if (!a.stick && a.last !== null && a.last !== last) setFresh(true);
     if (!a.stick) setAway(true);
     Object.assign(a, { first, last, height: el.scrollHeight, top: el.scrollTop });
+    keepPlace();
   });
   useLayoutEffect(() => {
     // The text can grow without a new item (an opened group, a font, the keyboard).
     const el = box.current;
     const seen = new ResizeObserver(() => {
-      if (at.current.stick) el.scrollTop = el.scrollHeight;
-      at.current.height = el.scrollHeight;
+      const a = at.current;
+      if (a.stick) el.scrollTop = el.scrollHeight;
+      else if (el.clientWidth !== a.width && a.place && a.place.el.isConnected) {
+        // `place` stays as it is: many small steps must not add up to an error.
+        backTo(el, a.place);
+        if (Math.abs(el.scrollTop - a.top) >= 1) a.own = el.scrollTop;
+        a.top = el.scrollTop;
+      }
+      a.width = el.clientWidth;
+      a.height = el.scrollHeight;
     });
     seen.observe(inner.current);
     seen.observe(el);
@@ -193,12 +225,16 @@ function Thread({ data, onSentRef }) {
   const onScroll = () => {
     const el = box.current, a = at.current;
     if (!el) return; // the chat was left meanwhile
+    const { own } = a;
+    a.own = null;
+    if (own != null && Math.abs(el.scrollTop - own) <= 1) return; // the observer's, not the reader's
     const end = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;
     if (end) { a.stick = true; setAway(false); setFresh(false); } else if (el.scrollTop < a.top - 1 || Date.now() - touched.current < 1500) {
       a.stick = false;
       setAway(true);
     }
     a.top = el.scrollTop;
+    keepPlace();
     if (el.scrollTop < 300 && !a.stick) more();
   };
   // Opening a group at the end must not pull the page along.
