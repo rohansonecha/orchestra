@@ -135,7 +135,12 @@ soon "not twice once it is in the transcript" "len(c['items']), c['live']" "(4, 
 screen $'\e[38;5;231m● \e[39mI look first.\n\n✻ Doodling… (3s)'
 soon "text has a white dot" "c['chat']['status'], c['live']" "('working', 'I look first.')"
 screen $'\e[38;5;231m● \e[39mI look first.\n\n\e[38;5;248m● \e[39mRunning \e[1m1 \e[0mshell command…\n\n✻ Doodling… (4s)'
-soon "a tool call that starts is not text" "c['chat']['status'], c['live']" "('working', None)"
+check "a tool call that starts is not text, and the text stays" "$(sleep 0.6; chat "c['chat']['status'], c['live']")" "('working', 'I look first.')"
+# The transcript gets the text only seconds later.
+screen $'\e[38;5;231m● \e[39mI look first.\n\n  \e[38;5;248mRan \e[1m1 \e[0m\e[38;5;248mshell command\e[39m\n\n✻ Doodling… (5s)'
+check "a call that ran is not text either" "$(sleep 0.6; chat "c['live']")" "I look first."
+row assistant '[{"type":"text","text":"I look first."}]'
+soon "it goes when the transcript has it" "c['items'][-1]['text'], c['live']" "('I look first.', None)"
 # It draws on the alternate screen: the start of a long text scrolls off.
 screen $'\e[38;5;231m● \e[39mA long text starts.\n\n  The second paragraph has several words.\n\n✻ Doodling… (3s)'
 soon "a long text starts" "c['live']" "A long text starts.
@@ -180,6 +185,7 @@ api -d "{\"keys\":[\"Down Enter\"],\"prompt\":\"$PROMPT\"}" "$KEYS" >/dev/null
 api -d '{"text":"it'"'"'s -x;"}' "$KEYS" >/dev/null
 api -d '{"text":"two\nlines"}' "$KEYS" >/dev/null
 api -X POST "$URL/api/v2/chats/$ID/interrupt" >/dev/null
+is_typed() { [ "$(cat -v "$1")" = "$2" ]; } # is_typed <file> <what>
 esc_typed() { [[ "$(cat -v "$HOME/typed")" == *'^[[201~^[' ]]; }
 until_true 4 esc_typed || true
 check "keys as they arrive" "$(cat -v "$HOME/typed")" "^[[B^Mit's -x;^[[200~two
@@ -197,7 +203,9 @@ OLD="$PROMPT"
 PROMPT="$(chat "c['prompt']['id']")"
 : > "$HOME/typed"
 check "a typed answer to an older question" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"1\",\"enter\":true,\"prompt\":\"$OLD\"}" "$KEYS") $(cat -v "$HOME/typed")" "409 "
-check "a typed answer" "$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"abc\",\"enter\":true,\"prompt\":\"$PROMPT\"}" "$KEYS") $(sleep 0.3; cat -v "$HOME/typed")" "200 abc^M"
+GOT="$(code -H "Authorization: Bearer $TOKEN" -d "{\"text\":\"abc\",\"enter\":true,\"prompt\":\"$PROMPT\"}" "$KEYS")"
+until_true 4 is_typed "$HOME/typed" "abc^M" || true
+check "a typed answer" "$GOT $(cat -v "$HOME/typed")" "200 abc^M"
 
 echo "--- events ---"
 screen $'❯ and now?\n\n● I am writing a long answer that is done.' 'ready'
@@ -267,13 +275,13 @@ STOP=$!
 until_true 4 test -s "$HOME/pi/typed" || true
 pi_screen ' I am writing a long answer' "$RULE" 'and say BANANA'
 wait "$STOP"
-sleep 0.2
+until_true 4 is_typed "$HOME/pi/typed" "^[^M" || true
 check "the queued message goes in" "$(cat -v "$HOME/pi/typed")" "^[^M"
 tmux kill-session -t =fakepi
 
 echo "--- stopped ---"
 tmux kill-session -t =fake
-soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 7)"
+soon "a stopped agent" "c['chat']['status'], len(c['items'])" "('stopped', 8)"
 check "no keys" "$(code -H "Authorization: Bearer $TOKEN" -d '{"keys":["1"]}' "$KEYS")" 409
 # A stream that always has something to send ends too, within about 15 s.
 timeout 30 curl -sN -H "Authorization: Bearer $TOKEN" "$URL/api/v2/events?chat=$ID&delta=1" > "$HOME/busy" &

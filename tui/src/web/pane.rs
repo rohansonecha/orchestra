@@ -243,12 +243,39 @@ impl Pane {
         if lines[last].contains("(ctrl+o to expand)") || marks(&self.ansi)[last].tinted {
             return Claude::Other;
         }
+        let end = self.without_steps(lines, last, end);
         app::last_text_lines(&lines[from..end]).map_or(Claude::Other, |text| {
             Claude::Text(Writing {
                 lines: text.into_iter().map(str::to_string).collect(),
                 is_cut: false,
             })
         })
+    }
+
+    /// Where the text of `lines[start..end]` ends. Claude Code sums up the
+    /// calls that ran in a grey line without a dot ("Ran 1 shell command").
+    fn without_steps(&self, lines: &[&str], start: usize, end: usize) -> usize {
+        let is_empty = |i: &usize| lines[*i].trim().is_empty();
+        let Some(gap) = (start..end)
+            .rfind(|i| !is_empty(i))
+            .and_then(|last| (start..last).rfind(is_empty))
+        else {
+            return end;
+        };
+        let line = lines[gap + 1];
+        let mut words = line.split_whitespace();
+        let is_step = line.starts_with("  ")
+            && !line.starts_with("   ")
+            && styles(&self.ansi)[gap + 1].coloured
+            && words.next().is_some_and(|w| {
+                w.starts_with(char::is_uppercase) && w.chars().all(char::is_alphabetic)
+            })
+            && words.take(2).any(|w| w.chars().all(|c| c.is_ascii_digit()));
+        if is_step {
+            gap
+        } else {
+            end
+        }
     }
 
     fn lines(&self, end: usize) -> Vec<&str> {
@@ -512,6 +539,10 @@ pub struct Writing {
 }
 
 impl Writing {
+    pub fn is_cut(&self) -> bool {
+        self.is_cut
+    }
+
     /// With the lines of `before` that have left the screen since.
     fn after(self, before: Option<Writing>) -> Writing {
         let Some(before) = before.filter(|_| self.is_cut) else {
