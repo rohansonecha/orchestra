@@ -3098,8 +3098,6 @@ mod tests {
 
     #[test]
     fn codex_writer_is_text_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        std::env::set_var("CODEX_HOME", tmp.path());
         let msgs = normalize(vec![
             text(Role::User, "go"),
             Msg {
@@ -3121,15 +3119,15 @@ mod tests {
             },
         ]);
         let (id, file) = write_codex(&msgs, "/w").unwrap();
-        std::env::remove_var("CODEX_HOME");
         let lines = read_lines(&file).unwrap();
+        let back = read_codex(&file, 0).unwrap();
+        std::fs::remove_file(&file).unwrap();
         assert_eq!(lines[0]["payload"]["id"], id);
         assert!(lines[0]["payload"].get("model_provider").is_none());
         assert!(lines[2]["payload"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("[called shell] ls"));
-        let back = read_codex(&file, 0).unwrap();
         assert_eq!(back.len(), 3);
     }
 
