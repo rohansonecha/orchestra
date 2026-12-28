@@ -529,18 +529,22 @@ impl Writing {
     }
 
     /// This text once its start has left the screen, which now shows `now`.
-    /// It stays as it was when `now` does not start with lines of it.
+    /// It stays as it was when it is not clear where `now` goes on.
     fn scrolled_to(mut self, now: Vec<String>) -> Writing {
         let mut known = 0;
         let top = now.iter().position(|l| {
             known += letters(l).len();
             known >= 20
         });
-        let at = top.and_then(|top| {
-            let is_top = |lines: &[String]| lines == &now[..=top];
-            self.lines.windows(top + 1).rposition(is_top)
-        });
-        if let Some(at) = at {
+        // Lines drawn anew (a table) do not match to the end: then the first
+        // ones must, in one place only.
+        let only = || {
+            let top = top?;
+            let mut same = (0..self.lines.len().saturating_sub(top))
+                .filter(|&at| self.lines[at..=at + top] == now[..=top]);
+            same.next().filter(|_| same.next().is_none())
+        };
+        if let Some(at) = self.goes_on_in(&now).or_else(only) {
             self.lines.truncate(at);
             self.lines.extend(now);
         }
@@ -1528,6 +1532,18 @@ RULE
         // A tool call ends it, also once that call's dot is out of sight.
         assert_eq!(live(claude("● Bash(ls)\n  ⎿  a"), working), None);
         assert_eq!(live(text(5, 9), working), None);
+        // A line that is there twice: the same screen gives the same text.
+        let twice = "  let total = price * count + tax;";
+        let code = format!("● Code:\n\n  {twice}\n    a\n  {twice}\n    b");
+        let text_of = |p: Pane, before: &mut _| p.reply(Backend::Claude, working, before);
+        let mut code_before = None;
+        text_of(claude(&code), &mut code_before);
+        let cut = format!("  {twice}\n    a\n  {twice}\n    b\n    c\n\nRULE\n❯ \nRULE\n  ⏸ manual mode on · esc to interrupt\n");
+        for _ in 0..3 {
+            let now = text_of(pane(&cut), &mut code_before).unwrap();
+            assert_eq!(now.matches("let total").count(), 2, "{now}");
+            assert!(now.starts_with("Code:") && now.ends_with('c'), "{now}");
+        }
         // Between turns nothing is being written.
         assert_eq!(live(claude(start), working), whole(3));
         assert_eq!(live(text(2, 6), PaneState::Idle), None);

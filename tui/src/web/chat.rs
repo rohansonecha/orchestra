@@ -213,19 +213,23 @@ struct Live {
 }
 
 impl Live {
-    /// Whether `text` is not in the transcript yet.
+    /// Whether `text` is not in the transcript yet. Once it is, it is
+    /// forgotten: it must not come back when its reply is no longer among
+    /// the last ones.
     fn is_new(&mut self, text: &str, thread: &Thread) -> bool {
         let start: String = pane::letters(text).chars().take(40).collect();
         let since = self.shown.as_ref().filter(|(shown, said)| {
             *said <= thread.said && (start.starts_with(shown) || shown.starts_with(&start))
         });
-        let later = since.map_or(usize::MAX, |(_, said)| thread.said - said);
-        if thread
-            .replies
-            .iter()
-            .take(later)
-            .any(|said| pane::is_said(text, said))
+        let later = since.map(|(_, said)| thread.said - said);
+        if later.is_some_and(|n| n > LAST_REPLIES)
+            || thread
+                .replies
+                .iter()
+                .take(later.unwrap_or(LAST_REPLIES))
+                .any(|said| pane::is_said(text, said))
         {
+            *self = Live::default();
             return false;
         }
         let said = since.map_or(thread.said, |(_, said)| *said);
@@ -971,6 +975,35 @@ mod tests {
         let rows = [&rows[..], &[says("assistant", new)]].concat();
         let t = read_rows(&rows, 50, false);
         assert!(!live.is_new(new, &t));
+        // Nobody looked while many replies came: it is not shown again.
+        for later in [1, 7, 8, 12] {
+            let screen = |s: &str| {
+                let rule = "─".repeat(60);
+                Pane::sized(&format!("{s}\n\n{rule}\n❯ \n{rule}\n"), 80, 24)
+            };
+            let look = |s: &str, t: &Thread, live_before: &mut Live| {
+                super::live(
+                    &screen(s),
+                    Backend::Claude,
+                    PaneState::Working,
+                    t,
+                    live_before,
+                )
+            };
+            let mut seen = Live::default();
+            let t = read_rows(&rows[..2], 50, false);
+            assert_eq!(
+                look(&format!("● {new}"), &t, &mut seen).as_deref(),
+                Some(new)
+            );
+            let mut all = rows.clone();
+            all.extend((0..later).map(|n| says("assistant", &format!("Step number {n} is done."))));
+            let t = read_rows(&all, 50, false);
+            for _ in 0..2 {
+                let now = look("  Other text of a long reply that goes on.", &t, &mut seen);
+                assert_eq!(now, None, "{later}");
+            }
+        }
         // A page that opens now has not seen it yet.
         assert!(!Live::default().is_new(new, &t));
     }
