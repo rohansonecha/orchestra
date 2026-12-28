@@ -87,11 +87,12 @@ export function taskRows(state, project) {
 }
 
 /** The rows of `taskRows` that show while the chat `chatId` is open (null:
- *  none): [{task, depth, open, waits, chats}]. A sub-task shows only while its parent
- *  is open: the task of that chat, and the tasks above it. `waits`: how many
- *  of the row's task and the sub-tasks hidden under it are in `needs`, the ids
- *  of the tasks that wait for Rohan. `chats`: the chats no other row stands for,
- *  so also those of hidden sub-tasks, and of the workers while it is closed. */
+ *  none): [{task, depth, waits, chats}]. A sub-task shows only while its parent
+ *  is open: the task of that chat, and the tasks above it. A task's workers have
+ *  no row: they are tabs in its header. `waits`: how many of the row's task and
+ *  the sub-tasks hidden under it are in `needs`, the ids of the tasks that wait
+ *  for Rohan. `chats`: the chats the row stands for: all of its task, and those
+ *  of the sub-tasks hidden under it. */
 export function shownRows(state, rows, chatId, needs) {
   const byId = new Map(state.tasks.map(t => [t.id, t]));
   const open = new Set();
@@ -102,7 +103,7 @@ export function shownRows(state, rows, chatId, needs) {
   for (const { task: t, depth } of rows) {
     const waits = needs.has(t.id) ? 1 : 0;
     if (!listed.has(t.parent_id) || open.has(t.parent_id)) {
-      out.push({ task: t, depth, open: open.has(t.id), waits, chats: open.has(t.id) ? t.chats.slice(0, 1) : [...t.chats] });
+      out.push({ task: t, depth, waits, chats: [...t.chats] });
     } else { // hidden rows come right after the one that hides them
       const above = out[out.length - 1];
       above.waits += waits;

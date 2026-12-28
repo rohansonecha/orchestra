@@ -5,7 +5,7 @@ import { path, post, retryLost } from './api.js';
 import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, store, useStore, undelivered } from './store.js';
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
-import { ComposerBox } from './composer.js';
+import { ComposerBox, UnsentMark } from './composer.js';
 import { Item, Pending } from './thread.js';
 import { chatHref, chatMenu, interrupt, resumeChat, run, setModel, taskMenu, useApproval } from './actions.js';
 import { Badge, Button, EmptyState, Icon, IconButton, Menu, Spinner, StatusDot, Toggle, cx, local, memo, toast, usePhone, useTick } from './ui.js';
@@ -111,7 +111,7 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
     </div>
     ${(tabs.length > 1 || docs.length > 0 || artifacts.length > 0) && html`<div class="head-tabs">
       ${tabs.length > 1 && html`<nav class="tabs" aria-label="Agents of this task">${tabs.map(c => html`<a key=${c.id} href=${chatHref(c.id)}
-        aria-current=${c.id === chat.id ? 'page' : undefined} title=${c.model_label}><${StatusDot} status=${c.status} />${roleName(c.role)}</a>`)}</nav>`}
+        aria-current=${c.id === chat.id ? 'page' : undefined} title=${c.model_label}><${StatusDot} status=${c.status} />${roleName(c.role)}<${UnsentMark} chats=${c.id} /></a>`)}</nav>`}
       <div class="chips">
         ${docs.map(d => html`<button type="button" key=${d.key} class=${cx('chip', d.key === waiting && 'due')} onClick=${() => toDoc(d)}
           title=${d.status ? `${d.status.state} · waiting for ${d.status.waiting_for}` : ''}><${Icon} name="doc" size=${14} />${d.label}</button>`)}

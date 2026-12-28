@@ -42,8 +42,8 @@ export function useDraft(owner) {
   return drafts.get(owner);
 }
 
-/** The sidebar's mark when a message of one of `chats` (ids joined by a space)
- *  was not sent. */
+/** The mark in the sidebar and on a header's tab when a message of one of
+ *  `chats` (ids joined by a space) was not sent. */
 export function UnsentMark({ chats }) {
   const [, redraw] = useState(0);
   const ids = chats.split(' ').filter(Boolean);

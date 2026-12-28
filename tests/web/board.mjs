@@ -113,18 +113,18 @@ assert.equal(needsRohan(nested)[0].chat.id, 'wp');
 assert.equal(needsRohan(nested)[1].task.id, 'g');
 assert.deepEqual([needsRohan(null), needsRohan({})], [[], []]);
 const { rows: every } = taskRows(nested, 'default');
-const side = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}${r.depth}${r.open ? ' open' : ''}${r.waits ? ` ${r.waits}` : ''}`);
+const side = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}${r.depth}${r.waits ? ` ${r.waits}` : ''}`);
 assert.deepEqual(side(null), ['p0 2', 'q0', 'o0 1'], 'one row each; a sub-task of a finished task stands alone');
-assert.deepEqual(side('cq'), ['p0 2', 'q0 open', 'o0 1']);
-assert.deepEqual(side('cp'), ['p0 open 1', 's1 1', 'q0', 'o0 1'], 'the number goes to the row that hides it');
+assert.deepEqual(side('cq'), ['p0 2', 'q0', 'o0 1']);
+assert.deepEqual(side('cp'), ['p0 1', 's1 1', 'q0', 'o0 1'], 'the number goes to the row that hides it');
 assert.deepEqual(side('wp'), side('cp'), 'a worker is in its task');
-assert.deepEqual(side('cg'), ['p0 open 1', 's1 open', 'g2 open 1', 'q0', 'o0 1'], 'the tasks above stay open');
+assert.deepEqual(side('cg'), ['p0 1', 's1', 'g2 1', 'q0', 'o0 1'], 'the tasks above stay open');
 
-// The chats whose unsent messages a row marks: those no other row stands for.
+// The chats whose unsent messages a row marks: its workers' too, which have no row.
 const marks = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}: ${r.chats.join(' ')}`);
 assert.deepEqual(marks(null), ['p: cp wp cs cg', 'q: cq', 'o: co'], 'also those of hidden sub-tasks');
-assert.deepEqual(marks('cp'), ['p: cp', 's: cs cg', 'q: cq', 'o: co'], 'an open row leaves them to the rows below it');
-assert.deepEqual(marks('cg'), ['p: cp', 's: cs', 'g: cg', 'q: cq', 'o: co']);
+assert.deepEqual(marks('cp'), ['p: cp wp', 's: cs cg', 'q: cq', 'o: co'], 'an open row leaves only its sub-tasks to the rows below it');
+assert.deepEqual(marks('cg'), ['p: cp wp', 's: cs', 'g: cg', 'q: cq', 'o: co']);
 assert.deepEqual(nested.tasks[0].chats, ['cp', 'wp'], 'the state is not changed');
 
 // A project's own model, the phase's, the default.

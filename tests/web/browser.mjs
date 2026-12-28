@@ -850,7 +850,7 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await page.locator('section[aria-label^="Implement"] .bd-card', { hasText: 'Alpha task' }).waitFor({ state: 'attached' });
   });
 
-  await step('a task is one row until it is open', async () => {
+  await step('a task is one row, its workers are in its header', async () => {
     const run = (...args) => promisify(execFile)(BIN, args, { env: process.env });
     const brief = `${HOME}/brief.md`;
     writeFileSync(brief, '> status: ready; waiting_for: implementer; round: 1\n# Brief\n');
@@ -872,23 +872,44 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     assert.equal(await row('Gamma part').count(), 0);
     await shot('a closed task');
     if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
-    // In the task: its agent and its sub-task, which has the number now.
+    // In the task: its sub-task, which has the number now. Its agent has no row.
     await openChat('Alpha task');
     await openMenu();
-    await show(row('Implementer'));
+    await show(row('Gamma part'));
     await waits('Gamma part').getByText('1', { exact: true }).waitFor({ state: 'attached' });
     await gone(waits('Alpha task'));
+    assert.equal(await row('Implementer').count(), 0);
     await shot('an open task');
+    if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
+    // The header opens the agent; the sidebar shows its task as the open one.
+    const tab = page.locator('.chat-head .tabs a', { hasText: 'Implementer' });
+    await tab.click();
+    await show(page.locator('.chat-head .tabs a[aria-current]', { hasText: 'Implementer' }));
+    // A message to the agent that was not sent: its tab says so, and its task's row.
+    await page.route('**/messages', r => r.abort('connectionreset'));
+    await box().fill('for the agent');
+    await send();
+    await show(tab.locator('.row-unsent'));
+    assert.equal(await page.locator('.chat-head .tabs a', { hasText: 'Orchestrator' }).locator('.row-unsent').count(), 0);
+    await openMenu();
+    await show(page.locator('.side-list .project .row.active', { hasText: 'Alpha task' }));
+    await show(row('Alpha task').locator('.row-unsent'));
+    assert.equal(await row('Implementer').count(), 0);
+    await shot('an open worker');
+    if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
+    await page.unroute('**/messages');
+    await send();
+    await gone(page.locator('.row-unsent'));
+    await openMenu();
     // In the sub-task: the task above stays open.
     await row('Gamma part').locator('a').click();
     await show(page.locator('.chat-head h1', { hasText: 'Gamma part' }));
     if (phone) await gone(page.locator('.drawer-open'));
     await openMenu();
-    await show(row('Implementer'));
+    await show(row('Gamma part'));
     if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
     // The board is no task.
     await go('#/board/web');
-    await gone(row('Implementer'));
     await gone(row('Gamma part'));
   });
 
