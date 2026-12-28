@@ -9646,6 +9646,43 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_column_header_shows_the_model_of_the_open_project() {
+        let (mut app, _) = board_app();
+        app.db.ensure_project("web").unwrap();
+        let parse = |spec| switch::Target::parse(spec).unwrap();
+        app.db
+            .set_phase_target("plan", &parse("claude:sonnet"))
+            .unwrap();
+        app.db
+            .set_project_model("web", "plan", Some(&parse("claude:haiku")))
+            .unwrap();
+        app.projects = app.db.list_projects();
+        app.reload_phases();
+        app.reload_tasks();
+        for (tab, shown) in [
+            (Some("web"), "◆ claude · haiku ▾"),
+            (Some("default"), "claude · sonnet ▾"),
+            (None, "claude · sonnet ▾"),
+        ] {
+            app.kanban_project = tab.map(String::from);
+            let rows = draw_rows(&mut app, 600, 40);
+            // The part of the screen a click on the Plan header's model hits.
+            let (r, _) = app
+                .kanban_layout
+                .column_models
+                .iter()
+                .find(|(_, phase)| phase == "plan")
+                .unwrap();
+            let header: String = rows[r.y as usize]
+                .chars()
+                .skip(r.x as usize)
+                .take(r.width as usize)
+                .collect();
+            assert_eq!(header.trim(), shown, "{tab:?}");
+        }
+    }
+
     /// Draw the whole TUI and return each row of the screen as text.
     fn draw_rows(app: &mut App, w: u16, h: u16) -> Vec<String> {
         rows_of(&draw_buffer(app, w, h))

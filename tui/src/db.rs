@@ -2178,8 +2178,9 @@ impl Db {
 
     /// Delete project `name`: move its finished tasks (in the last phase) to
     /// `default`, then drop its lead row, mode and project row, in one
-    /// transaction. Its own models go with it (`ON DELETE CASCADE`). Refuses `default` and a project with open tasks.
-    /// Returns the number of tasks moved.
+    /// transaction. Its own models go with it (`ON DELETE CASCADE`).
+    /// Refuses `default` and a project with open tasks. Returns the number of
+    /// tasks moved.
     pub fn delete_project(&mut self, name: &str) -> Result<usize, String> {
         if name == "default" {
             return Err("the default project cannot be deleted".into());

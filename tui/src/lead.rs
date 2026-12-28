@@ -608,18 +608,22 @@ pub fn status_text(db: &Db, project: &str) -> String {
 fn models_text(db: &Db, project: &str, config: &Config) -> String {
     let all = db.project_models();
     let own = all.get(project);
-    let mut out = format!("Models in project {project}:\n");
+    let mut rows = Vec::new();
     for p in db.phases().all() {
         let (target, from) = match (own.and_then(|m| m.get(&p.key)), &p.model) {
             (Some(t), _) => (t.clone(), "this project"),
             (None, Some(t)) => (t.clone(), "all projects"),
             (None, None) => (switch::start_target(None, None, None, config), "default"),
         };
-        out.push_str(&format!(
-            "  {:<16}{:<32}{from}\n",
-            p.key,
-            target_spec(&target)
-        ));
+        rows.push((p.key.clone(), target_spec(&target), from));
+    }
+    // Two spaces after the longest entry, so that no columns run together.
+    let width = |least: usize, longest: Option<usize>| least.max(longest.unwrap_or(0) + 2);
+    let keys = width(16, rows.iter().map(|r| r.0.chars().count()).max());
+    let models = width(32, rows.iter().map(|r| r.1.chars().count()).max());
+    let mut out = format!("Models in project {project}:\n");
+    for (key, model, from) in rows {
+        out.push_str(&format!("  {key:<keys$}{model:<models$}{from}\n"));
     }
     out
 }
@@ -1843,6 +1847,22 @@ mod tests {
             ["review", "claude:opus", "all projects"]
         );
         assert_eq!(row(&text, "testing"), ["testing", "codex:gpt-6", "default"]);
+        // Long names keep the columns apart.
+        let mut long = db.phases().get("testing").unwrap().clone();
+        long.key = "a-phase-with-a-long-key".into();
+        long.model = Target::parse("pi:sail/deepseek-ai/DeepSeek-V4.1-Flash");
+        db.insert_phase(&long, 1).unwrap();
+        let text = models_text(&db, "web", &config);
+        assert!(
+            text.contains(
+                "\n  a-phase-with-a-long-key  pi:sail/deepseek-ai/DeepSeek-V4.1-Flash  all projects\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(
+            row(&text, "implementation"),
+            ["implementation", "claude:haiku", "this project"]
+        );
         let other = models_text(&db, "default", &config);
         assert_eq!(row(&other, "plan"), ["plan", "codex", "all projects"]);
         assert_eq!(
