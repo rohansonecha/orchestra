@@ -131,6 +131,22 @@ screen $'● First answer.\n\n❯ and now?\n\n● I am writing a long\n  answer\
 soon "a reply as it is written" "c['chat']['status'], c['live']" "('working', 'I am writing a long answer')"
 row assistant '[{"type":"text","text":"I am **writing** a long answer that is done."}]'
 soon "not twice once it is in the transcript" "len(c['items']), c['live']" "(4, None)"
+# Claude Code draws a tool call without its result line at first: a grey dot.
+screen $'\e[38;5;231m● \e[39mI look first.\n\n✻ Doodling… (3s)'
+soon "text has a white dot" "c['chat']['status'], c['live']" "('working', 'I look first.')"
+screen $'\e[38;5;231m● \e[39mI look first.\n\n\e[38;5;248m● \e[39mRunning \e[1m1 \e[0mshell command…\n\n✻ Doodling… (4s)'
+soon "a tool call that starts is not text" "c['chat']['status'], c['live']" "('working', None)"
+# It draws on the alternate screen: the start of a long text scrolls off.
+screen $'\e[38;5;231m● \e[39mA long text starts.\n\n  The second paragraph has several words.\n\n✻ Doodling… (3s)'
+soon "a long text starts" "c['live']" "A long text starts.
+
+The second paragraph has several words."
+screen $'  The second paragraph has several words.\n\n  The third one follows it.\n\n✻ Doodling… (3s)'
+soon "it stays when its start scrolls off" "c['live']" "A long text starts.
+
+The second paragraph has several words.
+
+The third one follows it."
 row assistant '[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"cargo test"}}]'
 soon "a running call" "c['items'][-1]['calls'][0]['title'], c['items'][-1]['calls'][0]['output'], c['activity']" "('cargo test', None, 'Running: cargo test · 1 step')"
 check "no such chat" "$(code -H "Authorization: Bearer $TOKEN" "$URL/api/v2/chats/nope")" 404

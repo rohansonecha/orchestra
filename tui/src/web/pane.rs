@@ -184,12 +184,23 @@ impl Pane {
         let menu = (state == PaneState::Waiting).then(|| self.menu());
         let reply = match (backend, menu) {
             (_, Some(None)) => None,
-            (Backend::Claude, Some(Some(menu))) => {
-                claude_reply(&self.lines(menu.start.saturating_sub(1)))
-            }
-            (Backend::Claude, None) => {
-                let lines = app::split_agent_list(&text).0;
-                claude_reply(&lines[..input_rule(&lines)?])
+            (Backend::Claude, menu) => {
+                let lines = match menu.flatten() {
+                    Some(menu) => self.lines(menu.start.saturating_sub(1)),
+                    None => {
+                        let mut lines = app::split_agent_list(&text).0;
+                        lines.truncate(input_rule(&lines)?);
+                        lines
+                    }
+                };
+                *before = match self.claude_reply(&lines) {
+                    // Between turns nothing is being written.
+                    Claude::Cut(_) if state == PaneState::Idle => None,
+                    Claude::Cut(now) => before.take().map(|b| b.scrolled_to(now)),
+                    Claude::Text(now) => Some(now),
+                    Claude::Other => None,
+                };
+                before.as_ref().map(Writing::text)
             }
             (Backend::Codex, menu) => {
                 let end = menu.flatten().map_or(self.plain.len(), |m| m.start);
@@ -205,6 +216,39 @@ impl Pane {
             (Backend::Pi, _) => None,
         }?;
         (!reply.trim().is_empty()).then_some(reply)
+    }
+
+    /// What Claude Code ends `lines` with: the pane's first lines, up to its
+    /// input box or menu.
+    fn claude_reply(&self, lines: &[&str]) -> Claude {
+        let from = lines
+            .iter()
+            .rposition(|l| l.starts_with("❯ "))
+            .map_or(0, |i| i + 1);
+        // What stands below the spinner is not part of the reply.
+        let end = lines[from..]
+            .iter()
+            .rposition(|l| app::claude_spinner_line(l))
+            .map_or(lines.len(), |i| from + i);
+        let Some(last) = (from..end).rfind(|&i| lines[i].starts_with("● ")) else {
+            // It draws on the alternate screen: what scrolls off is gone.
+            return if from == 0 && !lines[..end].iter().any(|l| l.starts_with('●')) {
+                Claude::Cut(unindented(&lines[..end]))
+            } else {
+                Claude::Other
+            };
+        };
+        // A tool call has a grey, green or red dot. Its `⎿` line can come
+        // later, so the text alone does not tell ("● Running 1 shell command…").
+        if lines[last].contains("(ctrl+o to expand)") || marks(&self.ansi)[last].tinted {
+            return Claude::Other;
+        }
+        app::last_text_lines(&lines[from..end]).map_or(Claude::Other, |text| {
+            Claude::Text(Writing {
+                lines: text.into_iter().map(str::to_string).collect(),
+                is_cut: false,
+            })
+        })
     }
 
     fn lines(&self, end: usize) -> Vec<&str> {
@@ -308,6 +352,24 @@ impl Pane {
     }
 }
 
+/// What Claude Code's screen ends with.
+enum Claude {
+    Text(Writing),
+    /// The end of a step that starts above the screen.
+    Cut(Vec<String>),
+    /// A tool call, or nothing yet.
+    Other,
+}
+
+/// Claude Code's lines without its indent and the empty ones at the end.
+fn unindented(lines: &[&str]) -> Vec<String> {
+    let last = lines.iter().rposition(|l| !l.trim().is_empty());
+    lines[..last.map_or(0, |i| i + 1)]
+        .iter()
+        .map(|l| l.strip_prefix("  ").unwrap_or(l).trim_end().to_string())
+        .collect()
+}
+
 /// How Codex names what is not text.
 const CODEX_STEPS: &[&str] = &[
     "Ran ",
@@ -328,20 +390,32 @@ const CODEX_STEPS: &[&str] = &[
     "Context compacted",
 ];
 
-/// How a line's first letter or digit is drawn, or its first sign when it has
-/// none ("$ ...").
+/// How a sign or a letter is drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Style {
     bold: bool,
     italic: bool,
     /// Not in the colour of plain text.
     coloured: bool,
+    /// In a colour other than black and white, which themes give plain text.
+    tinted: bool,
     /// It has a background of its own.
     filled: bool,
 }
 
-/// The style of each line; tmux writes only what changes, across lines too.
+/// How each line's first letter or digit is drawn, or its first sign when it
+/// has none ("$ ...").
 fn styles(ansi: &[String]) -> Vec<Style> {
+    drawn(ansi).into_iter().map(|(_, text)| text).collect()
+}
+
+/// How each line's first sign is drawn, such as the dot before a step.
+fn marks(ansi: &[String]) -> Vec<Style> {
+    drawn(ansi).into_iter().map(|(mark, _)| mark).collect()
+}
+
+/// `marks` and `styles`; tmux writes only what changes, across lines too.
+fn drawn(ansi: &[String]) -> Vec<(Style, Style)> {
     let mut now = Style::default();
     let mut out = Vec::with_capacity(ansi.len());
     for line in ansi {
@@ -365,7 +439,8 @@ fn styles(ansi: &[String]) -> Vec<Style> {
             }
             see(&part[end + 1..], now);
         }
-        out.push(first.or(sign).unwrap_or_default());
+        let mark = sign.unwrap_or_default();
+        out.push((mark, first.unwrap_or(mark)));
     }
     out
 }
@@ -381,23 +456,38 @@ impl Style {
                 "22" => self.bold = false,
                 "3" => self.italic = true,
                 "23" => self.italic = false,
-                "39" => self.coloured = false,
+                "39" => (self.coloured, self.tinted) = (false, false),
                 "49" => self.filled = false,
                 // The terminal's own 16 colours.
-                c if c.len() == 2 && ("30".."38").contains(&c) => self.coloured = true,
-                c if c.len() == 2 && ("90".."98").contains(&c) => self.coloured = true,
+                c if c.len() == 2 && (("30".."38").contains(&c) || ("90".."98").contains(&c)) => {
+                    self.coloured = true;
+                    self.tinted = !matches!(c, "30" | "97");
+                }
                 c if c.len() == 2 && ("40".."48").contains(&c) => self.filled = true,
                 c if c.len() == 3 && ("100".."108").contains(&c) => self.filled = true,
                 // A colour's own numbers follow it.
                 c @ ("38" | "48") => {
                     self.filled |= c == "48";
-                    self.coloured |= c == "38";
-                    i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
+                    let len = if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
+                    if c == "38" {
+                        self.coloured = true;
+                        self.tinted = !is_black_or_white(codes.get(i + 2..=i + len));
+                    }
+                    i += len;
                 }
                 _ => {}
             }
             i += 1;
         }
+    }
+}
+
+/// Whether a colour is black or white: `[n]` of the 256, or `[r, g, b]`.
+fn is_black_or_white(colour: Option<&[&str]>) -> bool {
+    match colour {
+        Some([n]) => matches!(*n, "0" | "15" | "16" | "231"),
+        Some(rgb) => rgb.iter().all(|c| *c == "0") || rgb.iter().all(|c| *c == "255"),
+        None => false,
     }
 }
 
@@ -407,26 +497,6 @@ fn input_rule(lines: &[&str]) -> Option<usize> {
         let above = lines[..i].iter().rposition(|l| !l.trim().is_empty())?;
         (lines[i].starts_with('❯') && lines[above].starts_with('─')).then_some(above)
     })
-}
-
-/// The text Claude Code ends `lines` with, which stop above its input box or
-/// menu.
-fn claude_reply(lines: &[&str]) -> Option<String> {
-    let from = lines
-        .iter()
-        .rposition(|l| l.starts_with("❯ "))
-        .map_or(0, |i| i + 1);
-    let turn = &lines[from..];
-    // What stands below the spinner is not part of the reply.
-    let end = turn
-        .iter()
-        .rposition(|l| app::claude_spinner_line(l))
-        .unwrap_or(turn.len());
-    let last = turn[..end].iter().rfind(|l| l.starts_with("● "))?;
-    if last.contains("(ctrl+o to expand)") {
-        return None;
-    }
-    app::last_text_block(&turn[..end])
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +526,29 @@ impl Writing {
             lines,
             is_cut: before.is_cut,
         }
+    }
+
+    /// This text once its start has left the screen, which now shows `now`.
+    /// It stays as it was when it is not clear where `now` goes on.
+    fn scrolled_to(mut self, now: Vec<String>) -> Writing {
+        let mut known = 0;
+        let top = now.iter().position(|l| {
+            known += letters(l).len();
+            known >= 20
+        });
+        // Lines drawn anew (a table) do not match to the end: then the first
+        // ones must, in one place only.
+        let only = || {
+            let top = top?;
+            let mut same = (0..self.lines.len().saturating_sub(top))
+                .filter(|&at| self.lines[at..=at + top] == now[..=top]);
+            same.next().filter(|_| same.next().is_none())
+        };
+        if let Some(at) = self.goes_on_in(&now).or_else(only) {
+            self.lines.truncate(at);
+            self.lines.extend(now);
+        }
+        self
     }
 
     /// The line of this text that is the first of `now`. Its own last line
@@ -1374,6 +1467,86 @@ RULE
             Some("Some thoughts first.")
         );
         assert_eq!(asks.menu().unwrap().text, "Continue?");
+    }
+
+    /// Claude Code 2.1.358 draws a tool call without its `⎿` line at first:
+    /// only the colour of its dot says that it is not text.
+    #[test]
+    fn claude_starts_a_tool_call() {
+        let live = |turn: &str| {
+            let p = claude(turn);
+            assert_eq!(p.state(), PaneState::Working);
+            p.reply(Backend::Claude, p.state(), &mut None)
+        };
+        // Its themes: dark, light, dark-ansi, light-ansi, and one in RGB.
+        for (text, tool) in [
+            ("38;5;231", "38;5;248"),
+            ("38;5;16", "38;5;240"),
+            ("97", "2m\x1b[37"),
+            ("30", "90"),
+            ("38;2;255;255;255", "38;2;153;153;153"),
+        ] {
+            let said = format!("\x1b[{text}m● \x1b[39mI look first.");
+            let spinner = "\x1b[38;5;174m✻ Doodling…\x1b[39m (47s · ↓ 3.5k tokens)";
+            assert_eq!(
+                live(&format!("{said}\n\n{spinner}")).as_deref(),
+                Some("I look first."),
+                "{text}"
+            );
+            for step in [
+                "Running \x1b[1m1 \x1b[0m\x1b[39m\x1b[49mshell command…",
+                "Reading the chat view",
+            ] {
+                let turn = format!("{said}\n\n\x1b[{tool}m● \x1b[0m\x1b[39m{step}\n\n{spinner}");
+                assert_eq!(live(&turn), None, "{tool} {step}");
+            }
+        }
+    }
+
+    /// Claude Code draws on the alternate screen: what scrolls off is gone.
+    #[test]
+    fn claude_writes_more_than_fits() {
+        let line = |i: usize| format!("Line number {i} of a long text about rivers.");
+        let text = |from: usize, to: usize| {
+            let lines: Vec<String> = (from..=to).map(|i| format!("  - {}", line(i))).collect();
+            pane(&format!(
+                "{}\n\nRULE\n❯ \nRULE\n  ⏸ manual mode on · esc to interrupt\n",
+                lines.join("\n")
+            ))
+        };
+        let mut before = None;
+        let mut live = |p: Pane, state| p.reply(Backend::Claude, state, &mut before);
+        let whole = |to: usize| {
+            let lines: Vec<String> = (1..=to).map(|i| format!("\n- {}", line(i))).collect();
+            Some(format!("I start.\n{}", lines.concat()))
+        };
+        let working = PaneState::Working;
+        // Its start was never seen: it can be a tool's output.
+        assert_eq!(live(text(5, 9), working), None);
+        let start = "● I start.\n\n  - Line number 1 of a long text about rivers.\n  - Line number 2 of a long text about rivers.\n  - Line number 3 of a long text about rivers.";
+        assert_eq!(live(claude(start), working), whole(3));
+        assert_eq!(live(text(2, 6), working), whole(6));
+        assert_eq!(live(text(5, 9), working), whole(9));
+        // Nothing in common with what was seen: it stays as it was.
+        assert_eq!(live(text(20, 24), working), whole(9));
+        // A tool call ends it, also once that call's dot is out of sight.
+        assert_eq!(live(claude("● Bash(ls)\n  ⎿  a"), working), None);
+        assert_eq!(live(text(5, 9), working), None);
+        // A line that is there twice: the same screen gives the same text.
+        let twice = "  let total = price * count + tax;";
+        let code = format!("● Code:\n\n  {twice}\n    a\n  {twice}\n    b");
+        let text_of = |p: Pane, before: &mut _| p.reply(Backend::Claude, working, before);
+        let mut code_before = None;
+        text_of(claude(&code), &mut code_before);
+        let cut = format!("  {twice}\n    a\n  {twice}\n    b\n    c\n\nRULE\n❯ \nRULE\n  ⏸ manual mode on · esc to interrupt\n");
+        for _ in 0..3 {
+            let now = text_of(pane(&cut), &mut code_before).unwrap();
+            assert_eq!(now.matches("let total").count(), 2, "{now}");
+            assert!(now.starts_with("Code:") && now.ends_with('c'), "{now}");
+        }
+        // Between turns nothing is being written.
+        assert_eq!(live(claude(start), working), whole(3));
+        assert_eq!(live(text(2, 6), PaneState::Idle), None);
     }
 
     #[test]

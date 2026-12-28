@@ -6438,6 +6438,11 @@ pub(crate) fn pane_last_reply(text: &str) -> Option<(String, String)> {
 /// The last `●` block of Claude Code's screen lines `after` a prompt, None
 /// when it is a tool call.
 pub(crate) fn last_text_block(after: &[&str]) -> Option<String> {
+    last_text_lines(after).map(|lines| unwrap_pane_text(&lines))
+}
+
+/// `last_text_block` as the screen wraps it, without the indent.
+pub(crate) fn last_text_lines<'a>(after: &[&'a str]) -> Option<Vec<&'a str>> {
     // A tool call is `● Name(…)`, or any `●` line followed by a `⎿` result
     // line (`● Update Todos`, `● server - tool (MCP)(…)`, `● Read 3 files`).
     let tool_call = |i: usize| {
@@ -6469,7 +6474,7 @@ pub(crate) fn last_text_block(after: &[&str]) -> Option<String> {
     while raw.last().is_some_and(|l| l.is_empty()) {
         raw.pop();
     }
-    Some(unwrap_pane_text(&raw))
+    Some(raw)
 }
 
 /// Joins the screen lines Claude Code wrapped at the pane width back into
