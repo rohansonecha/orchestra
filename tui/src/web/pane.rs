@@ -185,11 +185,11 @@ impl Pane {
         let reply = match (backend, menu) {
             (_, Some(None)) => None,
             (Backend::Claude, Some(Some(menu))) => {
-                claude_reply(&self.lines(menu.start.saturating_sub(1)))
+                self.claude_reply(&self.lines(menu.start.saturating_sub(1)))
             }
             (Backend::Claude, None) => {
                 let lines = app::split_agent_list(&text).0;
-                claude_reply(&lines[..input_rule(&lines)?])
+                self.claude_reply(&lines[..input_rule(&lines)?])
             }
             (Backend::Codex, menu) => {
                 let end = menu.flatten().map_or(self.plain.len(), |m| m.start);
@@ -205,6 +205,27 @@ impl Pane {
             (Backend::Pi, _) => None,
         }?;
         (!reply.trim().is_empty()).then_some(reply)
+    }
+
+    /// The text Claude Code ends `lines` with: the pane's first lines, up to
+    /// its input box or menu.
+    fn claude_reply(&self, lines: &[&str]) -> Option<String> {
+        let from = lines
+            .iter()
+            .rposition(|l| l.starts_with("❯ "))
+            .map_or(0, |i| i + 1);
+        // What stands below the spinner is not part of the reply.
+        let end = lines[from..]
+            .iter()
+            .rposition(|l| app::claude_spinner_line(l))
+            .map_or(lines.len(), |i| from + i);
+        let last = (from..end).rfind(|&i| lines[i].starts_with("● "))?;
+        // A tool call has a grey, green or red dot. Its `⎿` line can come
+        // later, so the text alone does not tell ("● Running 1 shell command…").
+        if lines[last].contains("(ctrl+o to expand)") || marks(&self.ansi)[last].tinted {
+            return None;
+        }
+        app::last_text_block(&lines[from..end])
     }
 
     fn lines(&self, end: usize) -> Vec<&str> {
@@ -328,20 +349,32 @@ const CODEX_STEPS: &[&str] = &[
     "Context compacted",
 ];
 
-/// How a line's first letter or digit is drawn, or its first sign when it has
-/// none ("$ ...").
+/// How a sign or a letter is drawn.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Style {
     bold: bool,
     italic: bool,
     /// Not in the colour of plain text.
     coloured: bool,
+    /// In a colour other than black and white, which themes give plain text.
+    tinted: bool,
     /// It has a background of its own.
     filled: bool,
 }
 
-/// The style of each line; tmux writes only what changes, across lines too.
+/// How each line's first letter or digit is drawn, or its first sign when it
+/// has none ("$ ...").
 fn styles(ansi: &[String]) -> Vec<Style> {
+    drawn(ansi).into_iter().map(|(_, text)| text).collect()
+}
+
+/// How each line's first sign is drawn, such as the dot before a step.
+fn marks(ansi: &[String]) -> Vec<Style> {
+    drawn(ansi).into_iter().map(|(mark, _)| mark).collect()
+}
+
+/// `marks` and `styles`; tmux writes only what changes, across lines too.
+fn drawn(ansi: &[String]) -> Vec<(Style, Style)> {
     let mut now = Style::default();
     let mut out = Vec::with_capacity(ansi.len());
     for line in ansi {
@@ -365,7 +398,8 @@ fn styles(ansi: &[String]) -> Vec<Style> {
             }
             see(&part[end + 1..], now);
         }
-        out.push(first.or(sign).unwrap_or_default());
+        let mark = sign.unwrap_or_default();
+        out.push((mark, first.unwrap_or(mark)));
     }
     out
 }
@@ -381,23 +415,38 @@ impl Style {
                 "22" => self.bold = false,
                 "3" => self.italic = true,
                 "23" => self.italic = false,
-                "39" => self.coloured = false,
+                "39" => (self.coloured, self.tinted) = (false, false),
                 "49" => self.filled = false,
                 // The terminal's own 16 colours.
-                c if c.len() == 2 && ("30".."38").contains(&c) => self.coloured = true,
-                c if c.len() == 2 && ("90".."98").contains(&c) => self.coloured = true,
+                c if c.len() == 2 && (("30".."38").contains(&c) || ("90".."98").contains(&c)) => {
+                    self.coloured = true;
+                    self.tinted = !matches!(c, "30" | "97");
+                }
                 c if c.len() == 2 && ("40".."48").contains(&c) => self.filled = true,
                 c if c.len() == 3 && ("100".."108").contains(&c) => self.filled = true,
                 // A colour's own numbers follow it.
                 c @ ("38" | "48") => {
                     self.filled |= c == "48";
-                    self.coloured |= c == "38";
-                    i += if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
+                    let len = if codes.get(i + 1) == Some(&"2") { 4 } else { 2 };
+                    if c == "38" {
+                        self.coloured = true;
+                        self.tinted = !is_black_or_white(codes.get(i + 2..=i + len));
+                    }
+                    i += len;
                 }
                 _ => {}
             }
             i += 1;
         }
+    }
+}
+
+/// Whether a colour is black or white: `[n]` of the 256, or `[r, g, b]`.
+fn is_black_or_white(colour: Option<&[&str]>) -> bool {
+    match colour {
+        Some([n]) => matches!(*n, "0" | "15" | "16" | "231"),
+        Some(rgb) => rgb.iter().all(|c| *c == "0") || rgb.iter().all(|c| *c == "255"),
+        None => false,
     }
 }
 
@@ -407,26 +456,6 @@ fn input_rule(lines: &[&str]) -> Option<usize> {
         let above = lines[..i].iter().rposition(|l| !l.trim().is_empty())?;
         (lines[i].starts_with('❯') && lines[above].starts_with('─')).then_some(above)
     })
-}
-
-/// The text Claude Code ends `lines` with, which stop above its input box or
-/// menu.
-fn claude_reply(lines: &[&str]) -> Option<String> {
-    let from = lines
-        .iter()
-        .rposition(|l| l.starts_with("❯ "))
-        .map_or(0, |i| i + 1);
-    let turn = &lines[from..];
-    // What stands below the spinner is not part of the reply.
-    let end = turn
-        .iter()
-        .rposition(|l| app::claude_spinner_line(l))
-        .unwrap_or(turn.len());
-    let last = turn[..end].iter().rfind(|l| l.starts_with("● "))?;
-    if last.contains("(ctrl+o to expand)") {
-        return None;
-    }
-    app::last_text_block(&turn[..end])
 }
 
 // ---------------------------------------------------------------------------
@@ -1374,6 +1403,40 @@ RULE
             Some("Some thoughts first.")
         );
         assert_eq!(asks.menu().unwrap().text, "Continue?");
+    }
+
+    /// Claude Code 2.1.358 draws a tool call without its `⎿` line at first:
+    /// only the colour of its dot says that it is not text.
+    #[test]
+    fn claude_starts_a_tool_call() {
+        let live = |turn: &str| {
+            let p = claude(turn);
+            assert_eq!(p.state(), PaneState::Working);
+            p.reply(Backend::Claude, p.state(), &mut None)
+        };
+        // Its themes: dark, light, dark-ansi, light-ansi, and one in RGB.
+        for (text, tool) in [
+            ("38;5;231", "38;5;248"),
+            ("38;5;16", "38;5;240"),
+            ("97", "2m\x1b[37"),
+            ("30", "90"),
+            ("38;2;255;255;255", "38;2;153;153;153"),
+        ] {
+            let said = format!("\x1b[{text}m● \x1b[39mI look first.");
+            let spinner = "\x1b[38;5;174m✻ Doodling…\x1b[39m (47s · ↓ 3.5k tokens)";
+            assert_eq!(
+                live(&format!("{said}\n\n{spinner}")).as_deref(),
+                Some("I look first."),
+                "{text}"
+            );
+            for step in [
+                "Running \x1b[1m1 \x1b[0m\x1b[39m\x1b[49mshell command…",
+                "Reading the chat view",
+            ] {
+                let turn = format!("{said}\n\n\x1b[{tool}m● \x1b[0m\x1b[39m{step}\n\n{spinner}");
+                assert_eq!(live(&turn), None, "{tool} {step}");
+            }
+        }
     }
 
     #[test]
