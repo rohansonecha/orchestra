@@ -334,7 +334,9 @@ pub fn activity(
             (None, _) => s.known_path.clone(),
         };
         let codex_id = match &s.session {
-            Some(copy) if s.find_codex_id => crate::codex_server::own_thread(copy).ok().flatten(),
+            Some(copy) if s.find_codex_id && is_live => {
+                crate::codex_server::own_thread(copy).ok().flatten()
+            }
             _ => None,
         };
         let screen = if is_live {

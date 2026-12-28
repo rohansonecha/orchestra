@@ -357,18 +357,6 @@ fn codex_threads_in(codex_home: &Path, cwd: &str) -> Vec<(i64, String, PathBuf)>
         .collect()
 }
 
-fn codex_id(p: &Path) -> Option<String> {
-    codex_meta(p, "/payload/id")
-}
-
-fn codex_meta(p: &Path, ptr: &str) -> Option<String> {
-    use std::io::BufRead;
-    let f = std::fs::File::open(p).ok()?;
-    let line = std::io::BufReader::new(f).lines().next()?.ok()?;
-    let v: serde_json::Value = serde_json::from_str(&line).ok()?;
-    v.pointer(ptr)?.as_str().map(str::to_string)
-}
-
 /// Rough character budget for a model's context: pi's model table gives
 /// the window; leave room for the system prompt, tools and the reply.
 fn budget_chars(t: &Target) -> usize {
@@ -921,13 +909,13 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<Switched, String> {
 
     // Same agent: just a model change on the agent's own transcript.
     if target.backend == sess.backend {
-        if let Some(p) = native_transcript(sess) {
+        if native_transcript(sess).is_some() {
             // Resume the transcript instead of starting a new one.
             sess.origin = Origin::Resumed;
             if sess.external_id.is_none() {
                 sess.external_id = match sess.backend {
                     Backend::Claude => Some(sess.id.clone()),
-                    Backend::Codex => codex_id(&p),
+                    Backend::Codex => codex_server::own_thread(sess).ok().flatten(),
                     Backend::Pi => None,
                 };
             }
@@ -1639,6 +1627,35 @@ mod tests {
         meta("elsewhere", "/r", "2026-09-29T17:00:01Z", false);
         let found = discover_codex_thread_in(tmp.path(), "/home/u", created).map(|(id, _)| id);
         assert_eq!(found.as_deref(), Some("mine"));
+    }
+
+    #[test]
+    fn a_model_change_saves_only_a_thread_that_is_surely_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path().to_string_lossy().to_string();
+        let day = paths::codex_dir().join("sessions/2026/09/30");
+        std::fs::create_dir_all(&day).unwrap();
+        let thread = uuid::Uuid::new_v4().to_string();
+        let file = day.join(format!("rollout-{thread}.jsonl"));
+        let row = serde_json::json!({"type": "session_meta", "payload": {
+            "id": thread, "cwd": cwd, "timestamp": chrono::Utc::now().to_rfc3339(), "source": "cli"
+        }});
+        std::fs::write(&file, format!("{row}\n")).unwrap();
+        let codex = |name: &str| {
+            let s = Session::new(name.into(), "p".into(), cwd.clone(), Backend::Codex);
+            crate::session::save_session(&s);
+            s
+        };
+        let (a, mut b) = (codex("model-change-a"), codex("model-change-b"));
+        let target = Target::parse("codex:gpt-6").unwrap();
+        switch(&mut b, &target).unwrap();
+        let unclear = (b.external_id.clone(), b.origin.clone());
+        std::fs::remove_dir_all(paths::sessions_dir().join(&a.name)).unwrap();
+        switch(&mut b, &target).unwrap();
+        std::fs::remove_dir_all(paths::sessions_dir().join(&b.name)).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(unclear, (None, Origin::Resumed));
+        assert_eq!(b.external_id, Some(thread));
     }
 
     #[test]

@@ -69,6 +69,7 @@ if [ "\$1" = app-server ]; then
     [ -e "\$HOME/fake-daemon" ] || exit 1
     exec python3 "$TESTS/lib/fake-codex-proxy.py"
 fi
+echo "\$*" >> "\$HOME/fake-codex-args"
 exec python3 "$TESTS/lib/fake-agent.py" codex "\$@"
 EOF
 chmod +x "$HOME/bin/claude" "$HOME/bin/pi" "$HOME/bin/codex"
@@ -1358,6 +1359,7 @@ test_memory() {
     sleep 12
     check "l: also with a later chat in the folder" "$(field external_id)" "$thread_l"
     # Unclear now: Codex may go on with the message.
+    older_chat none
     forget_thread
     sleep 12
     check "l: an unclear thread is not saved" "$(field external_id)" None
@@ -1368,6 +1370,7 @@ test_memory() {
     check "l: why" "$(outbox "select error from outbox")" \
         "Codex may still have this message; check the chat before sending it again"
     outbox "delete from outbox"
+    rm -r "$HOME/.orchestra/sessions/older"
 
     busy_agent i pi; queue_up "one i"
     stop_busy i
@@ -1392,7 +1395,28 @@ test_memory() {
     check "j: kept" "$(queued_rows)" "moved|queued|[orchestra] news j"
     stop_and_start j
     once j pi "[orchestra] news j"
+
+    # A Codex chat whose thread is unclear keeps its conversation.
+    busy_agent n codex
+    let_go
+    until_true 20 agent_rows_are 1 codex assistant "You said: work n" || true
+    older_chat none
+    forget_thread
+    : > "$HOME/fake-codex-args"
+    stop_and_start n
+    until_true 30 codex_reopened || true
+    sleep 12
+    check "n: resumed on its conversation" "$(codex_reopened && echo yes || tail -n 1 "$HOME/fake-codex-args")" yes
+    check "n: resumed: not saved" "$(field external_id)" None
+    : > "$HOME/fake-codex-args"
+    switched_to n codex:gpt-6 model gpt-6
+    until_true 30 codex_reopened || true
+    sleep 12
+    check "n: a new model on its conversation" "$(codex_reopened && echo yes || tail -n 1 "$HOME/fake-codex-args")" yes
+    check "n: a new model: not saved" "$(field external_id) $(field model)" "None gpt-6"
+    rm -r "$HOME/.orchestra/sessions/older"
 }
+codex_reopened() { [[ "$(tail -n 1 "$HOME/fake-codex-args")" == "resume 0197aaaa-1111-7222-8333-444444444444"* ]]; }
 arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 
 [ $# -gt 0 ] || set -- $PARTS

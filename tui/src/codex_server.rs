@@ -195,12 +195,13 @@ fn own_thread_of(
             false => Ok(Some(id.clone())),
         };
     }
-    let mut fit = threads();
-    fit.retain(|(ts, _, _)| switch::may_have_started(sess.created_at, *ts));
-    let (ts, id) = match fit.as_slice() {
-        [] => return Ok(None),
-        [(ts, id, _)] => (*ts, id),
-        _ => return Err("more than one thread of its folder can be its own"),
+    // Its first one: a later one is from a chat made later, or from /new.
+    let Some((ts, id, _)) = threads()
+        .into_iter()
+        .filter(|(ts, _, _)| switch::may_have_started(sess.created_at, *ts))
+        .min_by_key(|(ts, _, _)| *ts)
+    else {
+        return Ok(None);
     };
     // Any other one without an id can have started it just as well, unless it
     // was stopped before.
@@ -211,10 +212,10 @@ fn own_thread_of(
             && s.stopped.as_ref().is_none_or(|stop| stop.at as i64 >= ts)
             && switch::may_have_started(s.created_at, ts)
     };
-    if taken(id) || others.iter().any(may_have_it) {
+    if taken(&id) || others.iter().any(may_have_it) {
         return Err("the thread of its folder can be another session's");
     }
-    Ok(Some(id.clone()))
+    Ok(Some(id))
 }
 
 /// The thread to open for a session whose own one is unclear: the first of its
@@ -438,16 +439,41 @@ mod tests {
     }
 
     #[test]
-    fn a_guessed_thread_must_be_the_only_one_that_fits() {
+    fn a_guessed_thread_is_the_first_that_no_other_can_have() {
         let s = codex(100, None);
         let one = [(50, "before"), (101, "t1")];
         assert_eq!(own(&s, &[], &one).as_deref(), Some("t1"));
-        assert_eq!(own(&s, &[], &[(101, "t1"), (102, "t2")]), None);
+        let two = [(101, "t1"), (102, "t2")];
+        assert_eq!(own(&s, &[], &two).as_deref(), Some("t1"));
         assert_eq!(own(&s, &[], &[(50, "before")]), None);
         // A session that never got a message, and a chat started there later.
         let later = codex(200, None);
         assert_eq!(own(&s, &[later.clone_for_read()], &[(201, "t2")]), None);
         assert_eq!(own(&later, &[s], &[(201, "t2")]), None);
+    }
+
+    #[test]
+    fn two_chats_get_their_own_threads_once_both_are_used() {
+        let (x, y) = (|| codex(100, None), || codex(200, None));
+        let only_y = [(201, "ty")];
+        assert_eq!(own(&x(), &[y()], &only_y), None);
+        assert_eq!(own(&y(), &[x()], &only_y), None);
+
+        let both = [(201, "ty"), (101, "tx")];
+        assert_eq!(own(&x(), &[y()], &both).as_deref(), Some("tx"));
+        assert_eq!(own(&y(), &[x()], &both), None);
+        let x_saved = codex(100, Some("tx"));
+        assert_eq!(own(&y(), &[x_saved], &both).as_deref(), Some("ty"));
+
+        // The first one is another chat's: the second can be from its /new.
+        let a = codex(100, Some("a1"));
+        assert_eq!(own(&x(), &[a], &[(101, "a1"), (150, "a2")]), None);
+
+        // Both were made before the first thread.
+        let later = || codex(106, None);
+        let threads = [(200, "t1"), (300, "t2")];
+        assert_eq!(own(&x(), &[later()], &threads), None);
+        assert_eq!(own(&later(), &[x()], &threads), None);
     }
 
     #[test]
