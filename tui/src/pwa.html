@@ -357,7 +357,8 @@ function renderMd(md) {
   let html = '', inCode = false, list = null, table = null, quote = [];
   const inline = (s) => {
     let t = esc(s);
-    t = t.replace(/`([^`]+)`/g, '<code>$1</code>');
+    // <br> is the only tag that works, and not inside a code span.
+    t = t.replace(/`([^`]+)`|&lt;br\s*\/?&gt;/gi, (m, code) => code === undefined ? '<br>' : `<code>${code}</code>`);
     t = t.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
     t = t.replace(/(^|[^*])\*([^*\s][^*]*?)\*(?!\*)/g, '$1<em>$2</em>');
     return linkDocs(t);

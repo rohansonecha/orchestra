@@ -1921,10 +1921,18 @@ fn render_table(rows: &[&str], inner_w: usize, out: &mut Vec<Line<'static>>) {
             .map(|s| s.content.chars().count())
             .sum::<usize>()
     };
+    // A cell is as wide as its longest line.
+    let cell_w = |spans: &[Span<'static>]| {
+        let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        text.split('\n')
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
     let mut widths = vec![1usize; ncols];
     for r in &body {
         for (i, c) in r.iter().enumerate() {
-            widths[i] = widths[i].max(span_w(c));
+            widths[i] = widths[i].max(cell_w(c));
         }
     }
     // One leading space, " │ " between columns.
@@ -1986,6 +1994,7 @@ fn render_table(rows: &[&str], inner_w: usize, out: &mut Vec<Line<'static>>) {
 }
 
 /// Word-wrap styled `Span`s to `max_w` display columns, preserving each span's style.
+/// A `\n` in a span always starts a new line.
 fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> {
     if max_w == 0 {
         return vec![Vec::new()];
@@ -2009,7 +2018,11 @@ fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> 
 
     for sp in spans {
         let style = sp.style;
-        for word in sp.content.split_inclusive(' ') {
+        for word in sp.content.split_inclusive([' ', '\n']) {
+            let (word, ends_line) = match word.strip_suffix('\n') {
+                Some(w) => (w, true),
+                None => (word, false),
+            };
             let ww = word.chars().count();
             if cur_w > 0 && cur_w + ww > max_w {
                 lines.push(std::mem::take(&mut cur_line));
@@ -2038,6 +2051,10 @@ fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> 
                 push_styled(&mut cur_line, style, trimmed_lead);
                 cur_w += tw;
             }
+            if ends_line {
+                lines.push(std::mem::take(&mut cur_line));
+                cur_w = 0;
+            }
         }
     }
     if !cur_line.is_empty() || lines.is_empty() {
@@ -2046,7 +2063,16 @@ fn wrap_spans(spans: &[Span<'static>], max_w: usize) -> Vec<Vec<Span<'static>>> 
     lines
 }
 
+/// Length of the `<br>`, `<br/>` or `<br />` that `chars` starts with, if any.
+fn br_len(chars: &[char]) -> Option<usize> {
+    let end = chars.iter().position(|&c| c == '>')?;
+    let tag: String = chars[..end].iter().collect::<String>().to_lowercase();
+    let name = tag.strip_suffix('/').unwrap_or(&tag).trim_end();
+    (name == "<br").then_some(end + 1)
+}
+
 /// Parse inline `**bold**`, `*italic*`, `` `code` ``, and nested `` **`bold code`** `` into styled `Span`s.
+/// `<br>` outside code becomes a `\n`, which `wrap_spans` and `wrap_text` turn into a new line.
 fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let chars: Vec<char> = s.chars().collect();
@@ -2106,6 +2132,15 @@ fn parse_inline_md(s: &str) -> Vec<Span<'static>> {
                 i = end + ticks;
                 continue;
             }
+        }
+        if let Some(len) = (chars[i] == '<').then(|| br_len(&chars[i..])).flatten() {
+            buf.truncate(buf.trim_end_matches(' ').len());
+            buf.push('\n');
+            i += len;
+            while chars.get(i) == Some(&' ') {
+                i += 1;
+            }
+            continue;
         }
         // Bold toggle: ** (only open if a closing ** exists later on the line)
         if i + 1 < chars.len() && chars[i] == '*' && chars[i + 1] == '*' {
@@ -3717,6 +3752,65 @@ mod tests {
         }
         assert!(rows[2].starts_with(" board │ a long"), "{rows:?}");
         assert_eq!(table_cells("| a \\| b | c |"), vec!["a | b", "c"]);
+    }
+
+    /// The lines `render_document` draws for `md`, without styles.
+    fn drawn(md: &str, width: usize) -> Vec<String> {
+        render_document(md, width)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn br_breaks_the_line_in_a_table_cell() {
+        let md = "| Lead | Clusters |\n|---|---|\n| ann | ensoul (1 of 1)<br>proximal (16 of 16) |\n| bob | x |";
+        assert_eq!(
+            drawn(md, 80),
+            [
+                " Lead │ Clusters",
+                " ─────┼────────────────────",
+                " ann  │ ensoul (1 of 1)",
+                "      │ proximal (16 of 16)",
+                "",
+                " bob  │ x",
+            ]
+        );
+    }
+
+    #[test]
+    fn br_breaks_the_line_in_text() {
+        assert_eq!(drawn("a<br>b<br/>c <BR /> d", 40), [" a", " b", " c", " d"]);
+        assert_eq!(drawn("- a<br>b", 40), [" • a", "   b"]);
+        assert_eq!(drawn("> a<br>b", 40), [" │ a", " │ b"]);
+        assert_eq!(drawn("# a<br>b", 40), [" a", " b"]);
+        assert_eq!(drawn("**a<br>b**", 40), [" a", " b"]);
+        assert_eq!(drawn("a<br><br>b", 40), [" a", " ", " b"]);
+        assert_eq!(drawn("a<br>", 40), [" a"]);
+    }
+
+    #[test]
+    fn a_space_before_br_adds_no_empty_line() {
+        // "proximal" fills its column, so the space after it does not fit.
+        let md = "| Lead | Clusters |\n|---|---|\n| proximal <br>x | ensoul (1 of 1)<br>proximal |";
+        assert_eq!(
+            drawn(md, 20),
+            [
+                " Lead     │ Clusters",
+                " ─────────┼─────────",
+                " proximal │ ensoul ",
+                " x        │ (1 of 1)",
+                "          │ proximal",
+            ]
+        );
+    }
+
+    #[test]
+    fn br_in_code_and_other_tags_stay_as_written() {
+        assert_eq!(drawn("use `a<br>b`", 40), [" use a<br>b"]);
+        assert_eq!(drawn("```\na<br>b\n```", 40), [" │ a<br>b"]);
+        let tags = "<b>x</b> <brx> <br class=y> 1 < 2 <br";
+        assert_eq!(drawn(tags, 60), [format!(" {tags}")]);
     }
 
     #[test]

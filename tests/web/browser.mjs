@@ -487,6 +487,19 @@ try {
     assert.equal(await mine('hello there').count(), 1);
   });
 
+  await step('<br> is a line break, other tags are text', async () => {
+    const [cell, text, code, block, other] = await page.evaluate(async () => {
+      const { toHtml } = await import(new URL('js/md.js', document.baseURI).href);
+      return ['| a |\n|---|\n| ensoul (1 of 1)<br>proximal (16 of 16) |', 'a<br/>b<BR />c', '`a<br>b`', '```\na<br>b\n```',
+        '<b>x</b> <br onclick=y> <img src=x>'].map(toHtml);
+    });
+    assert.match(cell, /<td>ensoul \(1 of 1\)<br>proximal \(16 of 16\)<\/td>/);
+    assert.match(text, /<p>a<br>b<br>c<\/p>/);
+    assert.match(code, /<code>a&lt;br&gt;b<\/code>/);
+    assert.match(block, /<code>a&lt;br&gt;b\n?<\/code>/);
+    assert.match(other, /<p>&lt;b&gt;x&lt;\/b&gt; &lt;br onclick=y&gt; &lt;img src=x&gt;<\/p>/);
+  });
+
   await step('a delivered message shows once', async () => {
     // Its outbox row goes a moment after the agent has it. Put one there, so
     // that the page sees both for the first time at once.
