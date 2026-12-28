@@ -2,7 +2,7 @@
 // questions, and the composer.
 import { html, useState, useEffect, useLayoutEffect, useRef, useMemo } from '../vendor/preact-htm.js';
 import { path, post, retryLost } from './api.js';
-import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, store, useStore, undelivered } from './store.js';
+import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, useStore, undelivered } from './store.js';
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
 import { ComposerBox, UnsentMark } from './composer.js';
@@ -68,7 +68,10 @@ function ModelChoice({ chat, task, close }) {
   </div>`;
 }
 
-function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
+/** Only with several chats on screen. */
+const PaneClose = ({ onClose }) => onClose && html`<${IconButton} icon="close" class="pane-close" label="Close" onClick=${onClose} />`;
+
+function Header({ chat, task, state, artifacts, panelOpen, onPanel, before, onClose }) {
   const phone = usePhone();
   const phase = task && phaseOf(state, task.phase);
   const box = chat.remote && BOX[chat.remote.state];
@@ -107,10 +110,11 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
         ${!phone && artifacts.length > 0 && html`<${IconButton} icon="artifact" active=${panelOpen}
           label=${panelOpen ? 'Hide the artifact' : 'Show the artifact'} onClick=${onPanel} />`}
         <${Menu} title=${chatTitle(chat, task)} align="end" items=${more} trigger=${html`<${IconButton} icon="more" label="More" />`} />
+        <${PaneClose} onClose=${onClose} />
       </div>
     </div>
     ${(tabs.length > 1 || docs.length > 0 || artifacts.length > 0) && html`<div class="head-tabs">
-      ${tabs.length > 1 && html`<nav class="tabs" aria-label="Agents of this task">${tabs.map(c => html`<a key=${c.id} href=${chatHref(c.id)}
+      ${tabs.length > 1 && html`<nav class="tabs" aria-label="Agents of this task">${tabs.map(c => html`<a key=${c.id} href=${chatHref(c.id)} data-chat=${c.id} draggable=${false}
         aria-current=${c.id === chat.id ? 'page' : undefined} title=${c.model_label}><${StatusDot} status=${c.status} />${roleName(c.role)}<${UnsentMark} chats=${c.id} /></a>`)}</nav>`}
       <div class="chips">
         ${docs.map(d => html`<button type="button" key=${d.key} class=${cx('chip', d.key === waiting && 'due')} onClick=${() => toDoc(d)}
@@ -129,6 +133,22 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before }) {
 const places = new Map();
 const NEAR = 48;
 
+/** What is at the top of the view: the message, and how far into it (a share
+ *  of its height), or the px of space above it. */
+function placeOf(box, inner) {
+  const top = box.getBoundingClientRect().top;
+  for (const el of inner.children) {
+    const r = el.getBoundingClientRect();
+    if (r.bottom > top) return { el, into: r.top < top ? (top - r.top) / r.height : 0, space: Math.max(0, r.top - top) };
+  }
+  return null;
+}
+/** Scroll `box` so that `place` is there again. */
+function backTo(box, { el, into, space }) {
+  const r = el.getBoundingClientRect();
+  box.scrollTop += r.top + into * r.height - space - box.getBoundingClientRect().top;
+}
+
 function Thread({ data, onSentRef }) {
   const { chat, earlier, live, activity, queued } = data;
   const outbox = useMemo(() => undelivered(data.outbox, data.items, queued), [data.outbox, data.items, queued]);
@@ -138,7 +158,7 @@ function Thread({ data, onSentRef }) {
   const id = chat.id;
   const box = useRef(null);
   const inner = useRef(null);
-  const at = useRef(null); // {stick, top, height, first, last}
+  const at = useRef(null); // {stick, top, height, first, last, width, place, own}
   if (!at.current) at.current = { stick: true, top: 0, height: 0, first: null, last: null, ...places.get(id) };
   const [away, setAway] = useState(false); // the reader is not at the end
   const [fresh, setFresh] = useState(false); // and something came since
@@ -155,6 +175,13 @@ function Thread({ data, onSentRef }) {
     else el.scrollTop = el.scrollHeight;
   };
   onSentRef.current = () => toEnd(false);
+  const keepPlace = () => {
+    const el = box.current, a = at.current;
+    // The width has just changed: the observer below still needs the old place.
+    if (!a.stick && a.place && a.place.el.isConnected && el.clientWidth !== a.width) return;
+    a.width = el.clientWidth;
+    a.place = a.stick ? null : placeOf(el, inner.current);
+  };
 
   useLayoutEffect(() => {
     const el = box.current, a = at.current;
@@ -165,13 +192,22 @@ function Thread({ data, onSentRef }) {
     if (!a.stick && a.last !== null && a.last !== last) setFresh(true);
     if (!a.stick) setAway(true);
     Object.assign(a, { first, last, height: el.scrollHeight, top: el.scrollTop });
+    keepPlace();
   });
   useLayoutEffect(() => {
     // The text can grow without a new item (an opened group, a font, the keyboard).
     const el = box.current;
     const seen = new ResizeObserver(() => {
-      if (at.current.stick) el.scrollTop = el.scrollHeight;
-      at.current.height = el.scrollHeight;
+      const a = at.current;
+      if (a.stick) el.scrollTop = el.scrollHeight;
+      else if (el.clientWidth !== a.width && a.place && a.place.el.isConnected) {
+        // `place` stays as it is: many small steps must not add up to an error.
+        backTo(el, a.place);
+        if (Math.abs(el.scrollTop - a.top) >= 1) a.own = el.scrollTop;
+        a.top = el.scrollTop;
+      }
+      a.width = el.clientWidth;
+      a.height = el.scrollHeight;
     });
     seen.observe(inner.current);
     seen.observe(el);
@@ -189,12 +225,16 @@ function Thread({ data, onSentRef }) {
   const onScroll = () => {
     const el = box.current, a = at.current;
     if (!el) return; // the chat was left meanwhile
+    const { own } = a;
+    a.own = null;
+    if (own != null && Math.abs(el.scrollTop - own) <= 1) return; // the observer's, not the reader's
     const end = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR;
     if (end) { a.stick = true; setAway(false); setFresh(false); } else if (el.scrollTop < a.top - 1 || Date.now() - touched.current < 1500) {
       a.stick = false;
       setAway(true);
     }
     a.top = el.scrollTop;
+    keepPlace();
     if (el.scrollTop < 300 && !a.stick) more();
   };
   // Opening a group at the end must not pull the page along.
@@ -391,13 +431,17 @@ function Bars({ data, state, onReply, docOpen }) {
 
 // ---- the page ----
 
-/** `docOpen`: the document beside the chat, which has its own Approve. */
-export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
+/** `docOpen`: the document beside the chat, which has its own Approve.
+ *  `onClose`: closes the chat's pane, null when it is the only one. */
+export function ChatView({ id, before, panelOpen, docOpen, onPanel, autofocus, onClose }) {
   const state = useStore(s => s.state);
-  const loaded = useStore(s => (s.chat && s.chat.chat.id === id ? s.chat : null));
-  const error = useStore(s => s.chatError);
+  const loaded = useStore(s => s.chats[id] || null);
+  const error = useStore(s => s.chatErrors[id]);
   const field = useRef(null);
   const onSentRef = useRef(null);
+  const shown = useRef(id); // the chat here now: another one can have come since a message was sent
+  shown.current = id;
+  useEffect(() => () => { shown.current = null; }, []);
 
   // The list of chats is ahead of the open chat while that one loads.
   const chat = chatById(state, id) || (loaded && loaded.chat);
@@ -406,24 +450,24 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
   const artifacts = useStore(s => (!s.state || !chat ? [] : s.state.artifacts.filter(a => (task ? a.task_id === task.id : a.chat_id === id))));
 
   if (state && !chat) {
-    return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}<div class="head-title"><h1>Chat</h1></div></div></header>
+    return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}<div class="head-title"><h1>Chat</h1></div><${PaneClose} onClose=${onClose} /></div></header>
       <${EmptyState} icon="chat" title="This chat is gone" text="It was deleted, or it moved to another agent."
         action=${html`<${Button} onClick=${() => navigate('#/', { replace: true })}>New task<//>`} /></div>`;
   }
-  if (!chat) return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}</div></header><${Loading} /></div>`;
+  if (!chat) return html`<div class="chat"><header class="chat-head"><div class="head-row">${before}<div class="head-title"></div><${PaneClose} onClose=${onClose} /></div></header><${Loading} /></div>`;
   const working = chat.status === 'working' || chat.status === 'waiting';
   const title = chatTitle(chat, task);
   // A task's own agent is not "the orchestrator": the sidebar's one is the project's.
   const to = chat.role === 'session' ? '' : chat.role === 'orchestrator' ? ' the agent' : ` the ${chat.role === 'lead' ? 'orchestrator' : chat.role}`;
   return html`<div class="chat">
     <${Header} chat=${chat} task=${task} state=${state} artifacts=${artifacts} before=${before} panelOpen=${panelOpen}
-      onPanel=${() => onPanel(artifacts)} />
+      onPanel=${() => onPanel(artifacts)} onClose=${onClose} />
     ${data ? html`<${ThreadMemo} key=${id} data=${data} onSentRef=${onSentRef} />`
       : error ? html`<${EmptyState} icon="warning" title="Could not load this chat" text=${error} action=${html`<${Button} onClick=${refresh}>Try again<//>`} />`
       : html`<${Loading} />`}
     <div class="dock"><div class="dock-in">
       ${data && state && html`<${Bars} data=${data} state=${state} docOpen=${docOpen} onReply=${() => field.current && field.current.focus()} />`}
-      <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus
+      <${ComposerBox} draftKey=${id} boxRef=${field} name=${title} autofocus=${autofocus}
         placeholder=${chat.status === 'stopped' ? 'Stopped. Write to restart…' : `Message${to}…`}
         onStop=${working ? () => interrupt(id) : null}
         onSend=${async msg => {
@@ -433,7 +477,7 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel }) {
           if (command) toast(`Sent ${command[0]}. What it draws on the agent’s screen may show only in the TUI.`);
           return r;
         }}
-        onSent=${() => { if (onSentRef.current && store.get().openChat === id) onSentRef.current(); refresh(); }} />
+        onSent=${() => { if (onSentRef.current && shown.current === id) onSentRef.current(); refresh(); }} />
     </div></div>
   </div>`;
 }

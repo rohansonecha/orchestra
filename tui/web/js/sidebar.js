@@ -27,10 +27,10 @@ function useFolds() {
 
 const waitsFor = n => (n === 1 ? 'Waits for you' : `${n} wait for you`);
 
-const Row = memo(function Row({ href, active, depth = 0, status, icon, title, note, hint, mark, menu, menuTitle, cls, chats = '' }) {
+const Row = memo(function Row({ href, chat, active, open, depth = 0, status, icon, title, note, hint, mark, menu, menuTitle, cls, chats = '' }) {
   const hold = useMemo(() => (menu ? holdMenu(menu, menuTitle) : {}), [menu, menuTitle]);
-  return html`<div class=${cx('row', active && 'active', cls)} ...${hold}>
-    <a href=${href} aria-current=${active ? 'page' : undefined} style=${`padding-left:${10 + depth * 14}px`} title=${hint ? `${title}\n${hint}` : title}>
+  return html`<div class=${cx('row', active ? 'active' : open && 'open', cls)} ...${hold}>
+    <a href=${href} data-chat=${chat} draggable=${false} aria-current=${active ? 'page' : undefined} style=${`padding-left:${10 + depth * 14}px`} title=${hint ? `${title}\n${hint}` : title}>
       ${status ? html`<span class="row-lead"><${StatusDot} status=${status} /></span>` : icon && html`<span class="row-lead"><${Icon} name=${icon} size=${16} /></span>`}
       <span class="row-title ellipsis">${title}</span>
       ${chats && html`<${UnsentMark} chats=${chats} />`}
@@ -39,23 +39,25 @@ const Row = memo(function Row({ href, active, depth = 0, status, icon, title, no
     </a>
     ${menu && html`<${Menu} class="row-more" title=${menuTitle} items=${menu} trigger=${html`<${IconButton} icon="more" label=${`More for ${title}`} size=${16} />`} />`}
   </div>`;
-}, (a, b) => ['href', 'active', 'depth', 'status', 'icon', 'title', 'note', 'hint', 'mark', 'cls', 'menuTitle', 'of', 'chats'].every(k => a[k] === b[k]));
+}, (a, b) => ['href', 'chat', 'active', 'open', 'depth', 'status', 'icon', 'title', 'note', 'hint', 'mark', 'cls', 'menuTitle', 'of', 'chats'].every(k => a[k] === b[k]));
 
 const ROLE = { implementer: 'Implementer', tester: 'Tester', reviewer: 'Reviewer', orchestrator: 'Orchestrator' };
 
 /** A task. Its workers have no row: they are tabs in its header. */
-function TaskRow({ state, task, depth, waits, chats, chatId }) {
+function TaskRow({ state, task, depth, waits, chats, chatId, openIds }) {
   const first = task.chats[0];
   const phase = phaseOf(state, task.phase);
-  return html`<${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} active=${task.chats.includes(chatId)} depth=${depth}
+  return html`<${Row} of=${task} href=${first ? chatHref(first) : `#/board/${enc(task.project)}`} chat=${first}
+    active=${task.chats.includes(chatId)} open=${task.chats.some(c => openIds.includes(c))} depth=${depth}
     status=${task.status} title=${task.title} hint=${phase ? phase.label : ''} mark=${waits} chats=${chats.join(' ')}
     menu=${() => taskMenu(state, task)} menuTitle=${task.title} />`;
 }
 
-function Project({ state, project, chatId, folds, needs }) {
+/** `openIds`: the chats on screen; `chatId`: the one of them in focus. */
+function Project({ state, project, chatId, openIds, folds, needs }) {
   const { rows, done } = useMemo(() => taskRows(state, project.name), [state.tasks, state.phases, project.name]);
   const key = `project:${project.name}`;
-  const shown = shownRows(state, rows, chatId, needs);
+  const shown = shownRows(state, rows, openIds, needs);
   const open = folds.open(key, false);
   const doneOpen = folds.open(`done:${project.name}`, false);
   const lead = project.lead && chatById(state, project.lead);
@@ -71,13 +73,14 @@ function Project({ state, project, chatId, folds, needs }) {
       <${IconButton} icon="plus" class="group-add" label=${`New task in ${project.name}`} size=${16} onClick=${() => navigate(newTaskHref(project.name))} />
     </div>
     ${open && html`<div class="rows">
-      ${lead ? html`<${Row} of=${lead} chats=${lead.id} href=${chatHref(lead.id)} active=${chatId === lead.id} status=${lead.status} title="Orchestrator" note=${lead.model_label}
+      ${lead ? html`<${Row} of=${lead} chats=${lead.id} href=${chatHref(lead.id)} chat=${lead.id} active=${chatId === lead.id} open=${openIds.includes(lead.id)} status=${lead.status} title="Orchestrator" note=${lead.model_label}
           cls="lead" menu=${() => chatMenu(state, lead)} menuTitle=${`${project.name} orchestrator`} />`
         : html`<${Row} href=${leadHref(project.name)} icon="chat" title="Message the orchestrator" cls="quiet" />`}
-      ${shown.map(r => html`<${TaskRow} key=${r.task.id} ...${r} state=${state} chatId=${chatId} />`)}
+      ${shown.map(r => html`<${TaskRow} key=${r.task.id} ...${r} state=${state} chatId=${chatId} openIds=${openIds} />`)}
       ${done.length > 0 && html`<button type="button" class="row done-toggle" aria-expanded=${String(doneOpen)} onClick=${() => folds.toggle(`done:${project.name}`, false)}>
         <span class="row-lead"><${Icon} name="chevron-right" size=${13} class="turn" /></span>Done<span class="count">${done.length}</span></button>
-        ${doneOpen && done.map(t => html`<${Row} key=${t.id} of=${t} href=${t.chats[0] ? chatHref(t.chats[0]) : `#/board/${enc(t.project)}`} active=${t.chats.includes(chatId)}
+        ${doneOpen && done.map(t => html`<${Row} key=${t.id} of=${t} href=${t.chats[0] ? chatHref(t.chats[0]) : `#/board/${enc(t.project)}`} chat=${t.chats[0]} active=${t.chats.includes(chatId)}
+          open=${t.chats.some(c => openIds.includes(c))}
           icon="check" title=${t.title} note=${timeAgo(t.updated_at)} cls="done" menu=${() => taskMenu(state, t)} menuTitle=${t.title} />`)}`}
     </div>`}
   </section>`;
@@ -92,7 +95,10 @@ export function Sidebar({ onClose, onSearch, phone }) {
   const folds = useFolds();
   useTick(60000); // "5m"
   const openChat = useStore(s => s.openChat);
-  const chatId = ['chat', 'artifact', 'doc'].includes(route.name) ? openChat : null;
+  const openChats = useStore(s => s.openChats);
+  const inChat = ['chat', 'artifact', 'doc'].includes(route.name);
+  const chatId = inChat ? openChat : null;
+  const shown = inChat ? openChats : [];
   const wants = useMemo(() => needsRohan(state), [state]);
   const needs = useMemo(() => new Set(wants.map(n => n.id)), [wants]);
   const list = useRef(null);
@@ -150,13 +156,13 @@ export function Sidebar({ onClose, onSearch, phone }) {
         <button type="button" class="top-row projects-toggle" aria-expanded=${String(projectsOpen)} onClick=${() => folds.toggle('projects', false)}>
           <${Icon} name="folder" size=${18} /><span>Projects</span><${Icon} name="chevron-right" size=${14} class="turn" /></button>
         ${projectsOpen && html`<div class="projects-in">
-          ${state.projects.map(p => html`<${Project} key=${p.name} state=${state} project=${p} chatId=${chatId} folds=${folds} needs=${needs} />`)}
+          ${state.projects.map(p => html`<${Project} key=${p.name} state=${state} project=${p} chatId=${chatId} openIds=${shown} folds=${folds} needs=${needs} />`)}
           <button type="button" class="row quiet new-project" onClick=${() => import('./project.js').then(m => m.openNewProject())}>
             <span class="row-lead"><${Icon} name="plus" size=${16} /></span><span class="row-title">New project</span></button></div>`}</section>`}
       ${others.length > 0 && html`<section class="project others"><div class="group-head">
           <button type="button" class="group-toggle" aria-expanded=${String(othersOpen)} onClick=${() => folds.toggle('others', true)}>
             <${Icon} name="chevron-right" size=${13} class="turn" /><span>In no task</span>${!othersOpen && html`<span class="count">${others.length}</span>`}</button></div>
-        ${othersOpen && html`<div class="rows">${others.map(c => html`<${Row} key=${c.id} of=${c} chats=${c.id} href=${chatHref(c.id)} active=${chatId === c.id} status=${c.status}
+        ${othersOpen && html`<div class="rows">${others.map(c => html`<${Row} key=${c.id} of=${c} chats=${c.id} href=${chatHref(c.id)} chat=${c.id} active=${chatId === c.id} open=${shown.includes(c.id)} status=${c.status}
           title=${c.title || c.name} note=${timeAgo(c.last_activity)} menu=${() => chatMenu(state, c)} menuTitle=${c.title || c.name} />`)}</div>`}</section>`}
     </div>
     <div class="side-foot">

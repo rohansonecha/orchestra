@@ -69,6 +69,7 @@
 .row-waits { flex: none; min-width: 18px; margin-left: 7px; padding: 0 5px; border-radius: 9px; background: var(--accent-soft); color: var(--accent-strong); font-size: 11px; font-weight: 600; line-height: 18px; text-align: center; }
 .row-unsent { flex: none; min-width: 18px; margin-left: 7px; border-radius: 9px; background: var(--red-soft); color: var(--red); font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
 .row-note { flex: none; margin-left: 8px; font-size: 11px; color: var(--dim); max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row.open { background: var(--hover); }
 .row.active { background: var(--press); } .row.active .row-title { font-weight: 560; }
 .row.quiet .row-title, .row.done .row-title { color: var(--muted); }
 .new-project { width: 100%; min-height: 32px; padding: 0 10px; margin-top: 8px; font-size: inherit; text-align: left; }
@@ -120,15 +121,46 @@
 .stage-chat > * { flex: 1; min-width: 0; }
 .stage-panel { min-width: 0; min-height: 0; background: var(--bg); display: flex; flex-direction: column; overflow: hidden; }
 .stage-panel > * { flex: 1; min-height: 0; }
-.stage.split .stage-panel { flex: none; width: clamp(320px, calc(var(--share, .5) * 100%), calc(100% - 360px)); }
-.stage.covered .stage-panel { position: absolute; inset: 0; z-index: 10; animation: cover .2s ease-out; }
+.pane.split .stage-panel { flex: none; width: clamp(320px, calc(var(--share, .5) * 100%), calc(100% - 360px)); }
+.pane.covered .stage-panel { position: absolute; inset: 0; z-index: 10; animation: cover .2s ease-out; }
 @keyframes cover { from { transform: translateX(28px); opacity: 0; } }
 .divider { flex: none; position: relative; z-index: 3; width: 9px; margin: 0 -4px; cursor: col-resize; touch-action: none; display: flex; justify-content: center; }
 .divider i { width: 1px; background: var(--border); transition: background .12s; }
 .divider::after { content: ""; position: absolute; top: 50%; left: 50%; width: 5px; height: 34px; margin: -17px 0 0 -2.5px; border-radius: 5px; background: var(--border-strong); opacity: 0; transition: opacity .12s; }
 .divider:hover::after, .divider:focus-visible::after, .dragging .divider::after { opacity: 1; }
 .divider:focus-visible { outline: none; } .divider:focus-visible i, .dragging .divider i { background: var(--focus); }
-.stage.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none; } .stage.dragging iframe { pointer-events: none; }
+.pane.dragging { cursor: col-resize; user-select: none; -webkit-user-select: none; } .pane.dragging iframe { pointer-events: none; }
+
+/* ---- several chats (panes.js) ---- */
+.pane { position: absolute; left: 0; top: 0; width: 100%; height: 100%; display: flex; background: var(--bg); overflow: hidden; }
+.many > .pane { container: pane / inline-size; --head-h: 44px; }
+.many .chat-head, .many .pn-head, .many .art-head, .many .chat-head .title-btn { cursor: grab; }
+.many .chat-head, .many .pn-head, .many .art-head { user-select: none; -webkit-user-select: none; }
+/* The one that has the focus. */
+.many > .pane::before { content: ""; position: absolute; z-index: 11; left: 0; right: 0; top: 0; height: 2px; background: var(--accent); opacity: 0; pointer-events: none; transition: opacity .12s; }
+.many > .pane.focused::before { opacity: 1; }
+.many > .pane:not(.focused) :is(.chat-head h1, .pn-head h1, .art-title strong) { color: var(--dim); }
+.lifted { opacity: .45; }
+/* A new layout glides into place (MOVE_MS in panes.js). */
+.stage[data-moving] > .pane, .stage[data-moving] > .pane-line { transition: left .2s cubic-bezier(.2, .8, .25, 1), top .2s cubic-bezier(.2, .8, .25, 1), width .2s cubic-bezier(.2, .8, .25, 1), height .2s cubic-bezier(.2, .8, .25, 1); }
+.stage[data-moving] > .pane[data-fresh] { transition: none; animation: fade .2s ease-out; }
+.pane-line { position: absolute; z-index: 12; display: flex; align-items: center; justify-content: center; touch-action: none; }
+.pane-line[data-dir="row"] { min-width: 11px; margin-left: -5.5px; cursor: col-resize; }
+.pane-line[data-dir="col"] { min-height: 11px; margin-top: -5.5px; cursor: row-resize; }
+.pane-line::before { content: ""; position: absolute; background: var(--border); transition: background .12s; }
+.pane-line[data-dir="row"]::before { width: 1px; top: 0; bottom: 0; } .pane-line[data-dir="col"]::before { height: 1px; left: 0; right: 0; }
+.pane-line::after { content: ""; position: relative; border-radius: 5px; background: var(--border-strong); opacity: 0; transition: opacity .12s; }
+.pane-line[data-dir="row"]::after { width: 5px; height: 34px; } .pane-line[data-dir="col"]::after { width: 34px; height: 5px; }
+.pane-line:hover::after, .pane-line:focus-visible::after, .pane-line.on::after { opacity: 1; }
+.pane-line:focus-visible { outline: none; } .pane-line:focus-visible::before, .pane-line.on::before { background: var(--focus); }
+.stage[data-dragging] { user-select: none; -webkit-user-select: none; } .stage[data-dragging] iframe { pointer-events: none; }
+.stage[data-dragging="row"] * { cursor: col-resize; } .stage[data-dragging="col"] * { cursor: row-resize; }
+/* Where a dragged chat lands. */
+.pane-drop { position: absolute; z-index: 13; padding: 6px; pointer-events: none; opacity: 0; transition: opacity .12s, left .14s ease-out, top .14s ease-out, width .14s ease-out, height .14s ease-out; }
+.pane-drop.on { opacity: 1; } .pane-drop.jump { transition: opacity .12s; }
+.pane-drop i { display: block; height: 100%; border: 2px solid var(--focus); border-radius: 12px; background: color-mix(in srgb, var(--focus) 17%, transparent); }
+.pane-ghost { position: fixed; z-index: 150; left: 0; top: 0; display: flex; align-items: center; gap: 8px; max-width: 250px; padding: 7px 13px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--raised); box-shadow: var(--shadow-2); font-size: 13.5px; font-weight: 560; pointer-events: none; }
+.dragging-chat, .dragging-chat * { cursor: grabbing !important; user-select: none !important; -webkit-user-select: none !important; } .dragging-chat iframe { pointer-events: none; }
 
 /* ---- search ---- */
 .backdrop:has(> .search) { align-items: flex-start; padding-top: min(16vh, 150px); }

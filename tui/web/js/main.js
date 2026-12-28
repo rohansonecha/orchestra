@@ -1,166 +1,15 @@
-// main.js — The page: sidebar, the view of the route, and the panel beside
-// the chat (an artifact or a document).
-import { html, render, useState, useEffect, useLayoutEffect, useRef } from '../vendor/preact-htm.js';
-import { artifactById, chatById, followChat, navigate, needsRohan, previousRoute, start, taskById, useRoute, useStore } from './store.js';
-import { chatHref } from './actions.js';
-import { ChatView, chatTitle } from './chat.js';
+// main.js — The page: the sidebar, the drawer of a phone, the title. The
+// chats on screen, or the view of the route, are in panes.js.
+import { html, render, useState, useEffect, useRef } from '../vendor/preact-htm.js';
+import { artifactById, chatById, navigate, needsRohan, setMany, start, taskById, useRoute, useStore } from './store.js';
+import { chatTitle } from './chat.js';
+import { Stage } from './panes.js';
 import { startPush } from './push.js';
 import { Search, Sidebar, keyName } from './sidebar.js';
-import { Button, EmptyState, IconButton, Spinner, cx, closeMenus, dialogOpen, layerOpen, local, useMedia, usePhone } from './ui.js';
+import { IconButton, PHONE, cx, closeMenus, dialogOpen, layerOpen, local, useMedia, usePhone } from './ui.js';
+import { View } from './views.js';
 
-const enc = encodeURIComponent;
-
-// ---- views, loaded when first shown ----
-
-const modules = new Map();
-function useModule(file) {
-  const [, redraw] = useState(0);
-  let m = modules.get(file);
-  if (!m) {
-    m = { value: null, error: null };
-    modules.set(file, m);
-    m.wait = import(`./${file}`).then(v => { m.value = v; }, e => { m.error = e; });
-  }
-  const loaded = !!(m.value || m.error);
-  useEffect(() => {
-    let on = true;
-    // `loaded` is what was drawn: the file can arrive between that and here.
-    if (!loaded) m.wait.then(() => { if (on) redraw(n => n + 1); });
-    return () => { on = false; };
-  }, [file]);
-  return m;
-}
-
-// ---- the panel beside the chat ----
-
-const MIN_CHAT = 360, MIN_PANEL = 320, SHARE = 'panel-share';
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
-
-/** The line between chat and panel: drag, arrow keys, double click for half. */
-function Divider({ stage, share, setShare }) {
-  const drag = useRef(null);
-  const limit = (px, width) => clamp(px, MIN_PANEL, Math.max(MIN_PANEL, width - MIN_CHAT)) / width;
-  const paint = s => stage.current.style.setProperty('--share', String(s));
-  const commit = s => { paint(s); setShare(s); local.set(SHARE, s); };
-  const move = e => {
-    if (!drag.current) return;
-    const r = stage.current.getBoundingClientRect();
-    drag.current.share = limit(r.right - (e.clientX + drag.current.off), r.width);
-    paint(drag.current.share);
-  };
-  const end = () => {
-    if (!drag.current) return;
-    stage.current.classList.remove('dragging');
-    const { share: s } = drag.current;
-    drag.current = null;
-    commit(s);
-  };
-  const onKey = e => {
-    const { width } = stage.current.getBoundingClientRect();
-    const by = { ArrowLeft: 32, ArrowRight: -32 }[e.key];
-    if (by) commit(limit(share * width + by, width));
-    else if (e.key === 'Home') commit(limit(width, width));
-    else if (e.key === 'End') commit(limit(0, width));
-    else return;
-    e.preventDefault();
-  };
-  return html`<div class="divider" role="separator" aria-orientation="vertical" aria-label="Width of the panel" tabindex="0"
-    aria-valuemin="0" aria-valuemax="100" aria-valuenow=${Math.round(share * 100)}
-    onPointerDown=${e => {
-      if (e.button) return;
-      e.preventDefault();
-      e.currentTarget.setPointerCapture(e.pointerId);
-      // The frame would take the pointer for itself: css turns it off meanwhile.
-      stage.current.classList.add('dragging');
-      // Where on the line it was taken, so that it does not jump.
-      const line = e.currentTarget.getBoundingClientRect();
-      drag.current = { off: line.left + line.width / 2 - e.clientX, share };
-    }}
-    onPointerMove=${move} onPointerUp=${end} onPointerCancel=${end} onLostPointerCapture=${end}
-    onDblClick=${() => commit(0.5)} onKeyDown=${onKey}><i /></div>`;
-}
-
-// ---- which chat and panel a route shows ----
-
-/** {chat, panel, view}: `panel` stands beside the chat, `view` instead of it. */
-function plan(route, state, openChat) {
-  const [a, b] = route.args;
-  switch (route.name) {
-    case 'chat': return { chat: a };
-    case 'artifact': {
-      const art = artifactById(state, a);
-      return { chat: openChat || (art && art.chat_id), panel: { file: 'artifacts.js', name: 'ArtifactPanel', id: a, key: 'artifact' } };
-    }
-    case 'doc': {
-      const task = taskById(state, a);
-      const chat = task && (task.chats.includes(openChat) ? openChat : task.chats[0]);
-      const props = { file: 'docs.js', name: 'DocView', task: a, doc: b || 'plan', key: 'doc' };
-      return chat ? { chat, panel: props } : { view: props };
-    }
-    case 'board': return { view: { file: 'board.js', name: 'BoardView', project: a || null, key: 'board' } };
-    case 'spaces': return { view: { file: 'spaces.js', name: 'SpacesView', key: 'spaces' } };
-    case 'needs': return { view: { file: 'needs.js', name: 'NeedsView', key: 'needs' } };
-    case 'settings': return { view: { file: 'settings.js', name: 'SettingsView', key: 'settings' } };
-    case 'project': return { view: { file: 'project.js', name: 'ProjectView', project: a, key: `project-${a}` } };
-    default: return { view: { file: 'newtask.js', name: 'NewTaskView', project: route.query.project || null, key: 'new' } };
-  }
-}
-
-function Stage({ before }) {
-  const route = useRoute();
-  const state = useStore(s => s.state);
-  const openChat = useStore(s => s.openChat);
-  const stage = useRef(null);
-  const wide = useMedia('(min-width: 900px)');
-  const split = !usePhone() && wide;
-  const [share, setShare] = useState(() => clamp(Number(local.get(SHARE, 0.5)) || 0.5, 0.2, 0.8));
-  const { chat, panel, view } = plan(route, state, openChat);
-  useEffect(() => { if (chat) followChat(chat); }, [chat]);
-  // The last artifact of each chat, for the button that shows it again.
-  const lastArtifact = useRef(new Map());
-  if (chat && panel && panel.key === 'artifact') lastArtifact.current.set(chat, panel.id);
-
-  // Back when the panel was opened from what is under it, so that Back does
-  // not open it again afterwards.
-  const close = () => {
-    const under = previousRoute();
-    if (under && under === chatHref(chat)) history.back();
-    else navigate(chat ? chatHref(chat) : '#/', { replace: true });
-  };
-  const onPanel = artifacts => {
-    if (panel && panel.key === 'artifact') { close(); return; }
-    const last = lastArtifact.current.get(chat);
-    const a = artifacts.find(x => x.id === last) || [...artifacts].sort((x, y) => y.updated_at - x.updated_at)[0];
-    if (a) navigate(`#/artifact/${enc(a.id)}`);
-  };
-  useLayoutEffect(() => { stage.current.style.setProperty('--share', String(share)); }, []);
-
-  if (view) {
-    return html`<main class=${cx('stage', before && 'has-menu')} ref=${stage}>
-      ${before && html`<div class="menu-slot">${before}</div>`}
-      <div class="view" key=${view.key}><${View} view=${view} /></div></main>`;
-  }
-  const covered = !!panel && !split;
-  return html`<main class=${cx('stage', panel && (split ? 'split' : 'covered'))} ref=${stage}>
-    <div class="stage-chat" inert=${covered}>${chat ? html`<${ChatView} key="chat" id=${chat} before=${before} panelOpen=${!!panel && panel.key === 'artifact'} docOpen=${panel && panel.key === 'doc' ? panel.doc : null} onPanel=${onPanel} />`
-      : html`<div class="wait"><${Spinner} size=${20} /></div>`}</div>
-    ${panel && split && html`<${Divider} stage=${stage} share=${share} setShare=${setShare} />`}
-    ${panel && html`<aside class="stage-panel" key="panel"><${View} view=${panel} onClose=${close} /></aside>`}
-  </main>`;
-}
-
-/** `name` is the export; a project's own name goes in under the same word. */
-function View({ view, onClose }) {
-  const { file, name, key, ...props } = view;
-  void key;
-  const m = useModule(file);
-  if (file === 'project.js') { props.name = props.project; delete props.project; }
-  if (onClose) props.onClose = onClose;
-  if (m.value && m.value[name]) return html`<${m.value[name]} ...${props} />`;
-  if (m.error) return html`<${EmptyState} icon="warning" title="This page did not load" text="The connection was lost, or orchestra has a new version. Your drafts are kept."
-    action=${html`<${Button} kind="primary" onClick=${() => location.reload()}>Reload<//>`} />`;
-  return html`<div class="wait"><${Spinner} size=${20} /></div>`;
-}
 
 // ---- the drawer of a phone ----
 
@@ -182,7 +31,7 @@ function useDrawer(ref, on, open, setOpen) {
       if (e.touches.length !== 1 || layerOpen()) return;
       // Where a finger sideways means something else.
       if (!live.current && (!e.target.closest('.stage') || e.target.closest('pre, .md-table, input, textarea, .chips, .tabs, .head-tabs, .bd-cols, .no-drawer')
-        || root.querySelector('.stage.covered') || !e.target.closest('.chat, .menu-slot'))) return;
+        || root.querySelector('.pane.covered') || !e.target.closest('.chat, .menu-slot'))) return;
       const t = e.touches[0];
       from = { x: t.clientX, y: t.clientY, at: Date.now(), going: false, start: live.current ? width() : 0 };
     };
@@ -241,9 +90,11 @@ function useTitle() {
 function App() {
   const phone = usePhone();
   const route = useRoute();
+  useEffect(() => setMany(!phone), [phone]);
   const [shown, setShown] = useState(() => local.get('sidebar', true));
+  const alone = useStore(s => s.openChats.length < 2);
   // Beside a panel on a small laptop the sidebar gives way to the chat.
-  const tight = useMedia('(min-width: 900px) and (max-width: 1179px)') && (route.name === 'artifact' || route.name === 'doc');
+  const tight = useMedia('(min-width: 900px) and (max-width: 1179px)') && (route.name === 'artifact' || route.name === 'doc') && alone;
   // The last space stays in the page while another page is open, so that the app
   // keeps its place. Its key keeps it where it is when the Stage comes and
   // goes: a frame that is moved loads again.
@@ -379,6 +230,7 @@ function restoreRoute() {
 
 fitViewport();
 restoreRoute();
+setMany(!matchMedia(PHONE).matches);
 start();
 startPush();
 render(html`<${NoConnection} /><${App} />`, document.getElementById('app'));

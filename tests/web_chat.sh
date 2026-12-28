@@ -276,6 +276,17 @@ until_true 4 test -s "$HOME/pi/typed" || true
 pi_screen ' I am writing a long answer' "$RULE" 'and say BANANA'
 wait "$STOP"
 until_true 4 is_typed "$HOME/pi/typed" "^[^M" || true
+timeout 3 curl -sN -H "$ME" "$URL/api/v2/events?chat=$ID,pi-1&delta=1" > "$HOME/both" || true
+check "one stream for two chats" "$(python3 - "$HOME/both" <<'E'
+import json, sys
+ids = set()
+for block in open(sys.argv[1]).read().split("\n\n"):
+    lines = block.split("\n")
+    if lines[0] == "event: chat" and len(lines) == 2:
+        ids.add(json.loads(lines[1][6:])["chat"]["id"])
+print(*sorted(ids))
+E
+)" "$ID pi-1"
 check "the queued message goes in" "$(cat -v "$HOME/pi/typed")" "^[^M"
 tmux kill-session -t =fakepi
 

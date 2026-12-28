@@ -6,7 +6,7 @@ import { cx } from './ui.js';
 import { PageHead, Skeleton } from './widgets.js';
 
 /** `needs`: from `needsRohan`. `chatId`: the chat on screen. */
-export const NeedsList = ({ needs, chatId }) => needs.map(n => html`<a key=${n.id} class=${cx('want', n.kind, n.chat && n.chat.id === chatId && 'active')} href=${n.href} title=${`${n.title}\n${n.why}`}>
+export const NeedsList = ({ needs, chatId }) => needs.map(n => html`<a key=${n.id} class=${cx('want', n.kind, n.chat && n.chat.id === chatId && 'active')} href=${n.href} data-chat=${n.chat ? n.chat.id : undefined} draggable=${false} title=${`${n.title}\n${n.why}`}>
   <span class="want-title">${n.title}</span><span class="want-why">${n.why}</span></a>`);
 
 export function NeedsView() {

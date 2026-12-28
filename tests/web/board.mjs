@@ -113,16 +113,20 @@ assert.equal(needsRohan(nested)[0].chat.id, 'wp');
 assert.equal(needsRohan(nested)[1].task.id, 'g');
 assert.deepEqual([needsRohan(null), needsRohan({})], [[], []]);
 const { rows: every } = taskRows(nested, 'default');
-const side = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}${r.depth}${r.waits ? ` ${r.waits}` : ''}`);
-assert.deepEqual(side(null), ['p0 2', 'q0', 'o0 1'], 'one row each; a sub-task of a finished task stands alone');
+const side = (...chats) => shownRows(nested, every, chats, asks).map(r => `${r.task.id}${r.depth}${r.waits ? ` ${r.waits}` : ''}`);
+assert.deepEqual(side(), ['p0 2', 'q0', 'o0 1'], 'one row each; a sub-task of a finished task stands alone');
 assert.deepEqual(side('cq'), ['p0 2', 'q0', 'o0 1']);
 assert.deepEqual(side('cp'), ['p0 1', 's1 1', 'q0', 'o0 1'], 'the number goes to the row that hides it');
 assert.deepEqual(side('wp'), side('cp'), 'a worker is in its task');
 assert.deepEqual(side('cg'), ['p0 1', 's1', 'g2 1', 'q0', 'o0 1'], 'the tasks above stay open');
+const two = { ...nested, tasks: [...nested.tasks, task('r', 'plan', { created_at: 3, chats: ['cr'], parent_id: 'q' })] };
+const both = chats => shownRows(two, taskRows(two, 'default').rows, chats, asks).map(r => `${r.task.id}${r.depth}`);
+assert.deepEqual(both(['cp', 'cq']), ['p0', 's1', 'q0', 'r1', 'o0'], 'two open chats: the sub-tasks of both');
+assert.deepEqual(both(['cq']), ['p0', 'q0', 'r1', 'o0']);
 
 // The chats whose unsent messages a row marks: its workers' too, which have no row.
-const marks = chat => shownRows(nested, every, chat, asks).map(r => `${r.task.id}: ${r.chats.join(' ')}`);
-assert.deepEqual(marks(null), ['p: cp wp cs cg', 'q: cq', 'o: co'], 'also those of hidden sub-tasks');
+const marks = (...chats) => shownRows(nested, every, chats, asks).map(r => `${r.task.id}: ${r.chats.join(' ')}`);
+assert.deepEqual(marks(), ['p: cp wp cs cg', 'q: cq', 'o: co'], 'also those of hidden sub-tasks');
 assert.deepEqual(marks('cp'), ['p: cp wp', 's: cs cg', 'q: cq', 'o: co'], 'an open row leaves only its sub-tasks to the rows below it');
 assert.deepEqual(marks('cg'), ['p: cp wp', 's: cs', 'g: cg', 'q: cq', 'o: co']);
 assert.deepEqual(nested.tasks[0].chats, ['cp', 'wp'], 'the state is not changed');

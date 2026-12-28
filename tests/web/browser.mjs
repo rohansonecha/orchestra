@@ -5,7 +5,7 @@
 // one before it ended.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
@@ -1122,6 +1122,245 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await reload();
     await web();
   });
+
+  if (!phone) {
+    const area = page.locator('main.stage');
+    const panes = area.locator(':scope > .pane');
+    const pane = title => panes.filter({ has: page.locator('.chat-head h1', { hasText: title }) });
+    const rowOf = title => page.locator('.side-list .project .row a', { hasText: title });
+    const rect = async l => { const { x, y, width, height } = await l.boundingBox(); return [x, y, width, height]; };
+    const near = (a, b, by = 2) => a.every((v, i) => Math.abs(v - b[i]) <= by);
+    /** Waits until `l` is where `want` says: [x, y, width, height]. */
+    const isAt = async (what, l, want) => {
+      let got;
+      await until(what, async () => { got = await rect(l); return near(got, want); }, 5000).catch(e => { throw new Error(`${e.message}: at ${got}, not ${want}`); });
+    };
+    /** Presses in the middle of `from` and moves to `to`, without letting go. */
+    const lift = async (from, [x, y]) => {
+      await from.scrollIntoViewIfNeeded();
+      const [fx, fy, w, h] = await rect(from);
+      await page.mouse.move(fx + w / 2, fy + h / 2);
+      await page.mouse.down();
+      await page.mouse.move(fx + w / 2 + 3, fy + h / 2 + 5);
+      await page.mouse.move(x, y, { steps: 8 });
+    };
+    const drag = async (from, to) => { await lift(from, to); await page.mouse.up(); };
+    /** The place at these parts of the width and height of `l`. */
+    const placeIn = async (l, a, b) => { const [x, y, w, h] = await rect(l); return [x + w * a, y + h * b]; };
+    const change = async (method, path, body) => {
+      const r = await fetch(`${BASE}/api/v2/${path}`, { method, headers: { Authorization: `Bearer ${TOKEN}`, 'Content-Type': 'application/json' }, body: body && JSON.stringify(body) });
+      const answer = await r.json();
+      assert.ok(r.ok, `${method} ${path}: ${answer.error}`);
+      return answer;
+    };
+    const outline = page.locator('.pane-drop.on');
+    const noToast = async () => assert.equal(await page.locator('.toast').count(), 0, 'no message');
+    const line = area.locator('.pane-line[data-dir="row"]');
+    const LEAD = 'web orchestrator';
+    let lead, delta;
+    const both = async name => { // a picture, light and dark
+      for (const theme of ['light', 'dark']) {
+        await page.evaluate(t => { document.documentElement.dataset.theme = t; }, theme);
+        await shot(`${name} ${theme}`);
+      }
+      await page.evaluate(() => { delete document.documentElement.dataset.theme; });
+    };
+
+    await step('several chats side by side', async () => {
+      lead = (await change('POST', 'lead', { project: 'web', text: 'hello lead', parts: [{ text: 'hello lead', pasted: false }], images: [], msg_id: randomUUID() })).chat_id;
+      await openChat('Alpha task');
+      await show(rowOf('Orchestrator').and(page.locator(`[data-chat="${lead}"]`)));
+      const [x, y, w, h] = await rect(area);
+      await lift(rowOf('Beta task'), await placeIn(area, 0.9, 0.5));
+      await isAt('the outline is over the right half', outline, [x + w / 2, y, w / 2, h]);
+      await noToast();
+      await both('a chat is dragged');
+      await page.mouse.up();
+      await isAt('Alpha is on the left', pane('Alpha task'), [x, y, w / 2, h]);
+      await isAt('Beta is on the right', pane('Beta task'), [x + w / 2, y, w / 2, h]);
+      assert.equal(await panes.count(), 2);
+      await show(pane('Beta task').and(page.locator('.focused')));
+      assert.equal(await page.evaluate(() => location.hash), `#/chat/${B}`);
+      await drag(rowOf('Orchestrator'), [x + w / 2, y + h - 8]);
+      await until('three panes', async () => await panes.count() === 3);
+      await isAt('the third is as wide as the stage', pane(LEAD), [x, y + h / 2, w, h / 2]);
+      for (const name of ['Alpha', 'Beta']) {
+        const field = pane(`${name} task`).locator('.dock textarea');
+        await field.click();
+        await show(pane(`${name} task`).and(page.locator('.focused')));
+        await page.keyboard.type(`to ${name}`);
+        await page.keyboard.press('Enter');
+      }
+      for (const [name, other] of [['Alpha', 'Beta'], ['Beta', 'Alpha']]) {
+        await show(pane(`${name} task`).locator('.thread .msg.agent', { hasText: `You said: to ${name}` }));
+        assert.equal(await pane(`${other} task`).getByText(`to ${name}`).count(), 0, `only ${name} got it`);
+      }
+      await both('three chats');
+      const names = ['Alpha task', 'Beta task', LEAD];
+      const before = [];
+      for (const n of names) before.push(await rect(pane(n)));
+      await page.reload();
+      for (const [i, n] of names.entries()) { await show(pane(n)); await isAt(`${n} is where it was`, pane(n), before[i]); }
+      assert.equal(await panes.count(), 3);
+    });
+
+    await step('the lines between chats', async () => {
+      const width = async title => (await rect(pane(title)))[2];
+      const total = await width('Alpha task') + await width('Beta task');
+      const drags = async by => { const [x, y] = await placeIn(line, 0.5, 0.5); await drag(line, [x + by, y]); };
+      const wide = (title, px) => until(`${title} is ${px} px wide`, async () => Math.abs(await width(title) - px) <= 2, 5000);
+      const start = await width('Alpha task');
+      await drags(120);
+      await wide('Alpha task', start + 120);
+      await drags(700);
+      await wide('Beta task', 280);
+      await line.dblclick();
+      await wide('Alpha task', total / 2);
+      await line.focus();
+      await page.keyboard.press('ArrowLeft');
+      await wide('Alpha task', total / 2 - 32);
+      await both('a line in focus');
+      await page.keyboard.press('ArrowRight');
+      await wide('Alpha task', total / 2);
+
+      // What is read stays at the top of the view while the text wraps anew.
+      const alphaPane = pane('Alpha task'), thread = alphaPane.locator('.thread');
+      for (const n of ['one', 'two', 'three', 'four', 'five']) {
+        const text = `${n}: ${'several words that fill some lines '.repeat(6).trim()}`;
+        await alphaPane.locator('.dock textarea').fill(text);
+        await page.keyboard.press('Enter');
+        await show(alphaPane.locator('.thread .msg.agent', { hasText: `You said: ${text}` }));
+      }
+      const read = () => thread.evaluate(el => {
+        const { top } = el.getBoundingClientRect(), all = [...el.querySelector('.thread-in').children];
+        const nr = all.findIndex(m => m.getBoundingClientRect().bottom > top);
+        return { nr, text: all[nr].textContent, top: all[nr].getBoundingClientRect().top - top };
+      });
+      const rest = () => thread.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
+      const toEnd = alphaPane.locator('.to-end');
+      const slowly = async by => {
+        const [x, y] = await placeIn(line, 0.5, 0.5);
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x + by, y, { steps: 10 });
+        await page.mouse.up();
+      };
+      await until('it is at its end', async () => await rest() < 2);
+      await thread.evaluate(el => { el.scrollTop = (el.scrollHeight - el.clientHeight) / 2; });
+      await show(toEnd);
+      const top = await read();
+      for (const [by, px] of [[-150, total / 2 - 150], [150, total / 2]]) {
+        await slowly(by);
+        await wide('Alpha task', px);
+        const now = await read();
+        assert.deepEqual([now.nr, now.text], [top.nr, top.text], `the same message is at the top, ${px} px wide`);
+        assert.ok(Math.abs(now.top - top.top) <= 40, `it is at ${now.top}, was at ${top.top}, ${px} px wide`);
+        await show(toEnd);
+      }
+      await toEnd.click();
+      await until('it is at its end again', async () => await rest() < 2);
+      for (const [by, px] of [[-150, total / 2 - 150], [150, total / 2]]) {
+        await slowly(by);
+        await wide('Alpha task', px);
+        await until(`it is still at its end, ${px} px wide`, async () => await rest() < 2, 3000);
+      }
+      assert.equal(await toEnd.count(), 0);
+    });
+
+    await step('closing, replacing and four at most', async () => {
+      delta = (await change('POST', 'tasks', { project: 'web', phase: null, text: 'Delta task', parts: [{ text: 'Delta task', pasted: false }], images: [], msg_id: randomUUID() })).task_id;
+      await show(rowOf('Delta task'));
+      await drag(rowOf('Gamma part'), await placeIn(pane(LEAD), 0.9, 0.5));
+      await until('four panes', async () => await panes.count() === 4);
+      await show(pane('Gamma part').and(page.locator('.focused')));
+      const places = () => panes.evaluateAll(all => all.map(p => [p.dataset.chat, p.style.cssText]).sort());
+      await until('it has settled', async () => await area.getAttribute('data-moving') === null);
+      const four = await places(), at = await rect(pane('Gamma part'));
+      await lift(rowOf('Delta task'), await placeIn(pane('Gamma part'), 0.08, 0.5));
+      await isAt('the outline covers the whole pane', outline, at);
+      await page.keyboard.press('Escape');
+      await gone(outline);
+      await page.mouse.up();
+      assert.deepEqual(await places(), four, 'Escape changes nothing');
+      await drag(rowOf('Delta task'), await placeIn(pane('Gamma part'), 0.08, 0.5));
+      await isAt('Delta has the place of Gamma', pane('Delta task'), at);
+      assert.equal(await panes.count(), 4);
+      assert.equal(await pane('Gamma part').count(), 0);
+      await both('four chats');
+      await go(`#/doc/${beta.id}/plan`);
+      await show(pane('Beta task').and(page.locator('.covered')).locator('.doc-page'));
+      assert.equal(await area.locator('.pane.covered').count(), 1);
+      assert.equal(await panes.count(), 4);
+      await both('a document in a pane');
+      await button('Close', pane('Beta task').locator('.pn-head')).click();
+      await gone(area.locator('.pane.covered'));
+      for (const [title, left] of [['Delta task', 3], [LEAD, 2], ['Beta task', 1]]) {
+        await pane(title).locator('.pane-close').click();
+        await until(`${left} left`, async () => await panes.count() === left);
+        const next = left > 1 ? 'Beta task' : 'Alpha task'; // the one in focus
+        await until(`${next} can be written to`, () => pane(next).locator('.dock textarea').evaluate(el => document.activeElement === el));
+      }
+      await show(pane('Alpha task'));
+      assert.equal(await page.locator('.pane-close').count(), 0);
+      assert.equal(await page.evaluate(() => location.hash), `#/chat/${A}`);
+      await noToast();
+      await change('DELETE', `chats/${lead}`);
+    });
+
+    await step('a document closes after a visit to another chat', async () => {
+      const covered = area.locator('.pane.covered');
+      const closes = async () => {
+        await show(covered);
+        await button('Close', pane('Beta task').locator('.pn-head')).click();
+        await covered.waitFor({ state: 'detached', timeout: 3000 }); // at the first press
+        assert.equal(await panes.count(), 2);
+        assert.equal(await page.evaluate(() => location.hash), `#/chat/${B}`);
+      };
+      // Opened beside a single chat, then another chat dropped there.
+      await openChat('Beta task');
+      await go(`#/doc/${beta.id}/plan`);
+      await show(area.locator('.pane.split'));
+      await drag(rowOf('Alpha task'), await placeIn(area, 0.05, 0.5));
+      await closes();
+      // Opened in a pane, then another one focused from the sidebar.
+      await go(`#/doc/${beta.id}/plan`);
+      await show(covered);
+      await rowOf('Alpha task').click();
+      await show(pane('Alpha task').and(page.locator('.focused')));
+      await closes();
+    });
+
+    await step('a pane closes while a line is held', async () => {
+      await drag(rowOf('Delta task'), await placeIn(area, 0.5, 0.99));
+      await until('three panes', async () => await panes.count() === 3);
+      const hold = async () => {
+        await until('it has settled', async () => await area.getAttribute('data-moving') === null);
+        const [x, y] = await placeIn(line, 0.5, 0.5);
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x - 60, y, { steps: 4 });
+        assert.equal(await area.getAttribute('data-dragging'), 'row');
+      };
+      const letGo = async left => {
+        await until(`${left} left`, async () => await panes.count() === left);
+        assert.equal(await area.getAttribute('data-dragging'), null);
+        await page.mouse.move(700, 300, { steps: 3 });
+        await page.mouse.up();
+        assert.equal(await panes.count(), left, 'no pane comes back');
+        assert.equal(await area.getAttribute('data-dragging'), null);
+      };
+      const press = title => pane(title).locator('.pane-close').evaluate(el => el.click()); // the mouse holds the line
+      await hold();
+      await change('DELETE', `tasks/${delta}`);
+      await press('Delta task');
+      await letGo(2);
+      await hold();
+      await press('Beta task');
+      await letGo(1);
+      await show(pane('Alpha task'));
+      await gone(rowOf('Delta task'));
+    });
+  }
 
   const stage = page.locator('.space-stage');
   const demo = stage.locator('iframe').contentFrame();

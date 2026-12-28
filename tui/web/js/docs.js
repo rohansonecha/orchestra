@@ -80,8 +80,8 @@ function ApproveBar({ task, doc, label }) {
   if (!need || need.doc !== doc) return null;
   // Beside the chat the document stays, to look at while writing.
   const write = () => {
-    const focus = () => { const box = document.querySelector('.stage-chat textarea'); if (box) box.focus(); };
-    if (openChat === chat && document.querySelector('.stage.split')) { focus(); return; }
+    const focus = () => { const box = document.querySelector('.pane.focused .stage-chat textarea'); if (box) box.focus(); };
+    if (openChat === chat && document.querySelector('.pane.focused.split')) { focus(); return; }
     navigate(`#/chat/${enc(chat)}`);
     if (!isTouch()) setTimeout(focus, 60);
   };
