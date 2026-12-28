@@ -1297,13 +1297,67 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
       for (const [title, left] of [['Delta task', 3], [LEAD, 2], ['Beta task', 1]]) {
         await pane(title).locator('.pane-close').click();
         await until(`${left} left`, async () => await panes.count() === left);
+        const next = left > 1 ? 'Beta task' : 'Alpha task'; // the one in focus
+        await until(`${next} can be written to`, () => pane(next).locator('.dock textarea').evaluate(el => document.activeElement === el));
       }
       await show(pane('Alpha task'));
       assert.equal(await page.locator('.pane-close').count(), 0);
       assert.equal(await page.evaluate(() => location.hash), `#/chat/${A}`);
       await noToast();
-      await change('DELETE', `tasks/${delta}`);
       await change('DELETE', `chats/${lead}`);
+    });
+
+    await step('a document closes after a visit to another chat', async () => {
+      const covered = area.locator('.pane.covered');
+      const closes = async () => {
+        await show(covered);
+        await button('Close', pane('Beta task').locator('.pn-head')).click();
+        await covered.waitFor({ state: 'detached', timeout: 3000 }); // at the first press
+        assert.equal(await panes.count(), 2);
+        assert.equal(await page.evaluate(() => location.hash), `#/chat/${B}`);
+      };
+      // Opened beside a single chat, then another chat dropped there.
+      await openChat('Beta task');
+      await go(`#/doc/${beta.id}/plan`);
+      await show(area.locator('.pane.split'));
+      await drag(rowOf('Alpha task'), await placeIn(area, 0.05, 0.5));
+      await closes();
+      // Opened in a pane, then another one focused from the sidebar.
+      await go(`#/doc/${beta.id}/plan`);
+      await show(covered);
+      await rowOf('Alpha task').click();
+      await show(pane('Alpha task').and(page.locator('.focused')));
+      await closes();
+    });
+
+    await step('a pane closes while a line is held', async () => {
+      await drag(rowOf('Delta task'), await placeIn(area, 0.5, 0.99));
+      await until('three panes', async () => await panes.count() === 3);
+      const hold = async () => {
+        await until('it has settled', async () => await area.getAttribute('data-moving') === null);
+        const [x, y] = await placeIn(line, 0.5, 0.5);
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x - 60, y, { steps: 4 });
+        assert.equal(await area.getAttribute('data-dragging'), 'row');
+      };
+      const letGo = async left => {
+        await until(`${left} left`, async () => await panes.count() === left);
+        assert.equal(await area.getAttribute('data-dragging'), null);
+        await page.mouse.move(700, 300, { steps: 3 });
+        await page.mouse.up();
+        assert.equal(await panes.count(), left, 'no pane comes back');
+        assert.equal(await area.getAttribute('data-dragging'), null);
+      };
+      const press = title => pane(title).locator('.pane-close').evaluate(el => el.click()); // the mouse holds the line
+      await hold();
+      await change('DELETE', `tasks/${delta}`);
+      await press('Delta task');
+      await letGo(2);
+      await hold();
+      await press('Beta task');
+      await letGo(1);
+      await show(pane('Alpha task'));
       await gone(rowOf('Delta task'));
     });
   }

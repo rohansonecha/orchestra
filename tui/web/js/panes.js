@@ -70,6 +70,12 @@ function panelOf(hash) {
 // The last artifact of each chat, for the button that shows it again.
 const lastArtifact = new Map();
 
+/** Write in the pane in focus at once; a phone's keyboard would jump up. */
+function focusBox() {
+  const box = !isTouch() && document.querySelector('.pane.focused .stage-chat:not([inert]) .dock textarea');
+  if (box) box.focus({ preventScroll: true });
+}
+
 function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
   const el = useRef(null);
   const pressed = useRef(false); // the focus came by a press: it stays where that put it
@@ -79,9 +85,10 @@ function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
   const panel = hash && panelOf(hash);
   if (panel && panel.key === 'artifact') lastArtifact.set(chat, panel.id);
   // Back when the panel was opened from what is under it, so that Back does
-  // not open it again afterwards.
+  // not open it again afterwards. Not with several panes: other chats can have
+  // been visited since.
   const close = () => {
-    if (previousRoute() === chatHref(chat)) history.back();
+    if (!many && previousRoute() === chatHref(chat)) history.back();
     else navigate(chatHref(chat), { replace: true });
   };
   const onPanel = artifacts => {
@@ -95,10 +102,12 @@ function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
   useEffect(() => {
     const byPress = pressed.current;
     pressed.current = false;
-    if (!focused || !many || byPress || isTouch() || el.current.contains(document.activeElement)) return;
-    const box = el.current.querySelector('.stage-chat:not([inert]) .dock textarea');
-    if (box) box.focus({ preventScroll: true });
+    if (focused && many && !byPress && !el.current.contains(document.activeElement)) focusBox();
   }, [focused]);
+  const closeSelf = () => {
+    applyView(closePane(store.get().view, id));
+    setTimeout(focusBox); // once it is drawn: the button that had the focus is gone
+  };
   const take = e => {
     if (focused || !many) return;
     // Its own Close takes no focus first.
@@ -111,7 +120,7 @@ function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
     onPointerDownCapture=${take} onFocusIn=${take}>
     <div class="stage-chat" inert=${covered}><${ChatView} key="chat" id=${chat} before=${before} autofocus=${focused}
       panelOpen=${!!panel && panel.key === 'artifact'} docOpen=${panel && panel.key === 'doc' ? panel.doc : null} onPanel=${onPanel}
-      onClose=${many ? () => applyView(closePane(store.get().view, id)) : null} /></div>
+      onClose=${many ? closeSelf : null} /></div>
     ${panel && split && html`<${Divider} pane=${el} share=${share} setShare=${setShare} />`}
     ${panel && html`<aside class="stage-panel" key="panel"><${View} view=${panel} onClose=${close} /></aside>`}
   </section>`;
@@ -176,6 +185,9 @@ function Panes({ view, before }) {
       line.setAttribute('aria-valuenow', r.at);
     }
   };
+  const letGo = useRef(null); // ends the drag of a line without applying it
+  // The layout changed under a line that is held, or the page is left.
+  useLayoutEffect(() => () => { if (letGo.current) letGo.current(); }, [view.tree, many]);
   const draw = useRef(null);
   draw.current = () => paint(live.current || view.tree);
 
@@ -216,25 +228,31 @@ function Panes({ view, before }) {
     onDown: e => {
       if (e.button) return;
       e.preventDefault();
-      const el = e.currentTarget, key = el.dataset.line, row = el.dataset.dir === 'row';
+      const el = e.currentTarget, area = stage.current, key = el.dataset.line, row = el.dataset.dir === 'row';
       const from = row ? e.clientX : e.clientY, [w, h] = size(), { tree } = view;
       let by = 0, frame = 0;
       const show = () => { frame = 0; live.current = moveLine(tree, key, by, w, h); paint(live.current); };
       const move = ev => { by = (row ? ev.clientX : ev.clientY) - from; frame = frame || requestAnimationFrame(show); };
-      const end = () => {
+      const stop = () => {
         for (const [name, f] of Object.entries(on)) el.removeEventListener(name, f);
         cancelAnimationFrame(frame);
         el.classList.remove('on');
-        delete stage.current.dataset.dragging;
+        delete area.dataset.dragging;
         live.current = null;
-        if (by) applyView({ ...store.get().view, tree: moveLine(tree, key, by, w, h) });
+        letGo.current = null;
+      };
+      const end = () => {
+        stop();
+        const now = store.get().view;
+        if (by && now.tree === tree) applyView({ ...now, tree: moveLine(tree, key, by, w, h) });
       };
       const on = { pointermove: move, pointerup: end, pointercancel: end, lostpointercapture: end };
       el.setPointerCapture(e.pointerId);
       for (const [name, f] of Object.entries(on)) el.addEventListener(name, f);
       el.classList.add('on');
-      delete stage.current.dataset.moving;
-      stage.current.dataset.dragging = el.dataset.dir;
+      delete area.dataset.moving;
+      area.dataset.dragging = el.dataset.dir;
+      letGo.current = stop;
     },
     onEven: e => applyView({ ...view, tree: evenOut(view.tree, e.currentTarget.dataset.line) }),
     onKey: e => {
@@ -324,12 +342,13 @@ function dragging(stage, drop) {
   };
   const on = {
     pointerdown: e => {
-      if (e.button || !e.isPrimary || e.pointerType === 'touch' || drag) return;
+      if (e.button || e.ctrlKey || !e.isPrimary || e.pointerType === 'touch' || drag) return;
       const el = handleOf(e.target, stage);
       if (el) drag = { el, chat: el.dataset.chat, pointer: e.pointerId, from: [e.clientX, e.clientY], to: null, frame: 0 };
     },
     pointermove: e => {
       if (!drag || e.pointerId !== drag.pointer) return;
+      if (!e.buttons) { end(false); return; } // it was let go where the page did not see it
       drag.x = e.clientX;
       drag.y = e.clientY;
       if (!drag.ghost) {

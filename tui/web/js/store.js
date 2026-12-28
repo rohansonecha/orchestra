@@ -130,7 +130,7 @@ export function navigate(route, { replace = false } = {}) {
   if (hash === location.hash) { onRoute(); return; } // a visit all the same: the phone's menu closes
   if (replace) {
     history.replaceState(history.state, '', hash);
-    trail.pop();
+    replaced(hash);
     onRoute();
   } else {
     location.hash = hash;
@@ -147,6 +147,8 @@ function follow(hash) {
   else trail.push(hash);
   if (trail.length > 50) trail.shift();
 }
+/** The present address became `hash`. Equal neighbours stay, as in the browser's history. */
+function replaced(hash) { if (trail.length) trail[trail.length - 1] = hash; }
 /** The address Back leads to, or null when it is not one of this page. */
 export const previousRoute = () => trail[trail.length - 2] || null;
 
@@ -204,7 +206,7 @@ export function applyView(view, { visit = false } = {}) {
   const hash = hrefOf(focusedPane(view));
   if (hash !== location.hash) {
     history[visit ? 'pushState' : 'replaceState'](null, '', hash);
-    if (!visit) trail.pop();
+    if (!visit) replaced(hash);
     onRoute();
   }
   followShown();
