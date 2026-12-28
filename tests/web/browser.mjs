@@ -885,10 +885,22 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     const tab = page.locator('.chat-head .tabs a', { hasText: 'Implementer' });
     await tab.click();
     await show(page.locator('.chat-head .tabs a[aria-current]', { hasText: 'Implementer' }));
+    // A message to the agent that was not sent: its tab says so, and its task's row.
+    await page.route('**/messages', r => r.abort('connectionreset'));
+    await box().fill('for the agent');
+    await send();
+    await show(tab.locator('.row-unsent'));
+    assert.equal(await page.locator('.chat-head .tabs a', { hasText: 'Orchestrator' }).locator('.row-unsent').count(), 0);
     await openMenu();
     await show(page.locator('.side-list .project .row.active', { hasText: 'Alpha task' }));
+    await show(row('Alpha task').locator('.row-unsent'));
     assert.equal(await row('Implementer').count(), 0);
     await shot('an open worker');
+    if (phone) { await button('Close').click(); await gone(page.locator('.drawer-open')); }
+    await page.unroute('**/messages');
+    await send();
+    await gone(page.locator('.row-unsent'));
+    await openMenu();
     // In the sub-task: the task above stays open.
     await row('Gamma part').locator('a').click();
     await show(page.locator('.chat-head h1', { hasText: 'Gamma part' }));
