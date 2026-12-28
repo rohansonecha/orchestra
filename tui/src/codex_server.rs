@@ -195,25 +195,49 @@ fn own_thread_of(
             false => Ok(Some(id.clone())),
         };
     }
-    let mut fit = threads();
-    fit.retain(|(ts, _, _)| switch::may_have_started(sess.created_at, *ts));
-    let (ts, id) = match fit.as_slice() {
-        [] => return Ok(None),
-        [(ts, id, _)] => (*ts, id),
-        _ => return Err("more than one thread of its folder can be its own"),
+    // Its first one: a later one is from a chat made later, or from /new.
+    let Some((ts, id, _)) = threads()
+        .into_iter()
+        .filter(|(ts, _, _)| switch::may_have_started(sess.created_at, *ts))
+        .min_by_key(|(ts, _, _)| *ts)
+    else {
+        return Ok(None);
     };
-    // One made after this one, and before the thread, has it more likely.
-    let newer = |s: &Session| {
+    // Any other one without an id can have started it just as well, unless it
+    // was stopped before.
+    let may_have_it = |s: &Session| {
         s.backend == Backend::Codex
             && s.external_id.is_none()
             && s.worktree_path == sess.worktree_path
-            && s.created_at >= sess.created_at
+            && s.stopped.as_ref().is_none_or(|stop| stop.at as i64 >= ts)
             && switch::may_have_started(s.created_at, ts)
     };
-    if taken(id) || others.iter().any(newer) {
+    if taken(&id) || others.iter().any(may_have_it) {
         return Err("the thread of its folder can be another session's");
     }
-    Ok(Some(id.clone()))
+    Ok(Some(id))
+}
+
+/// The thread to open for a session whose own one is unclear: the first of its
+/// folder that no other session has saved. Never save it, it is only a guess.
+pub fn thread_to_open(sess: &Session) -> Option<String> {
+    let mut others = session::load_sessions_with(&HashMap::new());
+    others.retain(|s| s.id != sess.id);
+    first_free_thread(sess, &others, switch::codex_threads(&sess.worktree_path))
+}
+
+/// The pure part of `thread_to_open`.
+fn first_free_thread(
+    sess: &Session,
+    others: &[Session],
+    threads: Vec<(i64, String, PathBuf)>,
+) -> Option<String> {
+    let taken = |id: &str| others.iter().any(|s| s.external_id.as_deref() == Some(id));
+    threads
+        .into_iter()
+        .filter(|(ts, id, _)| switch::may_have_started(sess.created_at, *ts) && !taken(id))
+        .min_by_key(|(ts, _, _)| *ts)
+        .map(|(_, id, _)| id)
 }
 
 /// How often `save_thread_ids` looks.
@@ -254,7 +278,7 @@ fn lacks_thread_id(sess: &Session) -> bool {
 
 /// Save `id` as the thread of `sess`, unless it was switched or got one
 /// meanwhile, or another session has that thread now.
-fn save_thread_id(sess: &mut Session, id: &str) {
+pub fn save_thread_id(sess: &mut Session, id: &str) {
     session::update(sess, |s| {
         let others = session::load_sessions_with(&HashMap::new());
         let mut others = others.iter().filter(|o| o.id != s.id);
@@ -368,6 +392,7 @@ fn active_threads(reply: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::{Stop, StopReason};
 
     #[test]
     fn running_turn_reads_a_threads_status() {
@@ -414,16 +439,85 @@ mod tests {
     }
 
     #[test]
-    fn a_guessed_thread_must_be_the_only_one_that_fits() {
+    fn a_guessed_thread_is_the_first_that_no_other_can_have() {
         let s = codex(100, None);
         let one = [(50, "before"), (101, "t1")];
         assert_eq!(own(&s, &[], &one).as_deref(), Some("t1"));
-        assert_eq!(own(&s, &[], &[(101, "t1"), (102, "t2")]), None);
+        let two = [(101, "t1"), (102, "t2")];
+        assert_eq!(own(&s, &[], &two).as_deref(), Some("t1"));
         assert_eq!(own(&s, &[], &[(50, "before")]), None);
         // A session that never got a message, and a chat started there later.
         let later = codex(200, None);
         assert_eq!(own(&s, &[later.clone_for_read()], &[(201, "t2")]), None);
-        assert_eq!(own(&later, &[s], &[(201, "t2")]).as_deref(), Some("t2"));
+        assert_eq!(own(&later, &[s], &[(201, "t2")]), None);
+    }
+
+    #[test]
+    fn two_chats_get_their_own_threads_once_both_are_used() {
+        let (x, y) = (|| codex(100, None), || codex(200, None));
+        let only_y = [(201, "ty")];
+        assert_eq!(own(&x(), &[y()], &only_y), None);
+        assert_eq!(own(&y(), &[x()], &only_y), None);
+
+        let both = [(201, "ty"), (101, "tx")];
+        assert_eq!(own(&x(), &[y()], &both).as_deref(), Some("tx"));
+        assert_eq!(own(&y(), &[x()], &both), None);
+        let x_saved = codex(100, Some("tx"));
+        assert_eq!(own(&y(), &[x_saved], &both).as_deref(), Some("ty"));
+
+        // The first one is another chat's: the second can be from its /new.
+        let a = codex(100, Some("a1"));
+        assert_eq!(own(&x(), &[a], &[(101, "a1"), (150, "a2")]), None);
+
+        // Both were made before the first thread.
+        let later = || codex(106, None);
+        let threads = [(200, "t1"), (300, "t2")];
+        assert_eq!(own(&x(), &[later()], &threads), None);
+        assert_eq!(own(&later(), &[x()], &threads), None);
+    }
+
+    #[test]
+    fn a_thread_that_another_open_session_can_have_is_not_its_own() {
+        let threads = [(300, "t")];
+        let a = || codex(100, None);
+        let b = || codex(200, None);
+        let c = || codex(250, None);
+        assert_eq!(own(&a(), &[b()], &threads), None);
+        assert_eq!(own(&b(), &[a()], &threads), None);
+        assert_eq!(own(&a(), &[b(), c()], &threads), None);
+        assert_eq!(own(&b(), &[a(), c()], &threads), None);
+        assert_eq!(own(&c(), &[a(), b()], &threads), None);
+
+        let stopped = |at: u64| {
+            let mut s = a();
+            s.stopped = Some(Stop {
+                at,
+                reason: StopReason::Idle,
+                idle_minutes: 0,
+            });
+            s
+        };
+        // Stopped before the thread began.
+        assert_eq!(own(&b(), &[stopped(260)], &threads).as_deref(), Some("t"));
+        assert_eq!(own(&b(), &[stopped(260), c()], &threads), None);
+        assert_eq!(own(&b(), &[stopped(400)], &threads), None);
+
+        let has_it = || codex(100, Some("t"));
+        assert_eq!(own(&b(), &[has_it()], &threads), None);
+        assert_eq!(own(&has_it(), &[b()], &threads).as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn an_unclear_thread_is_opened_unless_another_session_has_it() {
+        let open = |others: &[Session]| {
+            let threads = [(50, "before"), (300, "t2"), (200, "t1")]
+                .map(|(ts, id)| (ts, id.to_string(), PathBuf::new()));
+            first_free_thread(&codex(100, None), others, threads.to_vec())
+        };
+        let has = |id: &str| codex(100, Some(id));
+        assert_eq!(open(&[]).as_deref(), Some("t1"));
+        assert_eq!(open(&[has("t1")]).as_deref(), Some("t2"));
+        assert_eq!(open(&[has("t1"), has("t2")]), None);
     }
 
     #[test]

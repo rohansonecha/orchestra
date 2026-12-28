@@ -144,12 +144,20 @@ pub fn rename_session(old: &str, display: &str, p: &Paths) -> Outcome {
         logs.push("worktree: not owned by orchestra (left in place)".to_string());
     } else if Path::new(&old_wt).exists() {
         // Codex threads are found by folder: record this one before the folder moves.
-        codex_thread = std::fs::read_to_string(Path::new(&p.sessions).join(old).join("state.json"))
+        let state = Path::new(&p.sessions).join(old).join("state.json");
+        if let Some(s) = std::fs::read_to_string(state)
             .ok()
             .and_then(|s| serde_json::from_str::<Session>(&s).ok())
             .filter(|s| s.backend == Backend::Codex && s.external_id.is_none())
-            .and_then(|s| crate::switch::discover_codex_thread(&s.worktree_path, s.created_at))
-            .map(|(id, _)| id);
+        {
+            codex_thread = match crate::codex_server::own_thread(&s) {
+                Ok(id) => id,
+                Err(why) => {
+                    logs.push(format!("conversation: not kept, {why}"));
+                    None
+                }
+            };
+        }
         let moved = Command::new("git")
             .args(["worktree", "move", &old_wt, &new_wt])
             .current_dir(&p.repo)

@@ -779,14 +779,22 @@ pub fn launch_commands(
                 // finds and records it, then resumes that thread by id. It
                 // gets the session's id: a rename changes the name while the
                 // wrapper runs.
-                None => Launch {
-                    first: format!("codex{model}{prompt_arg}"),
-                    restart: format!(
+                None => {
+                    let reopen = format!(
                         "{} codex-open {}{model}",
                         sq(&orchestra_bin()),
                         sq(&sess.id)
-                    ),
-                },
+                    );
+                    Launch {
+                        // A resumed one whose thread is unclear: codex-open picks it.
+                        first: if sess.origin == Origin::Resumed {
+                            reopen.clone()
+                        } else {
+                            format!("codex{model}{prompt_arg}")
+                        },
+                        restart: reopen,
+                    }
+                }
             }
         }
     }
@@ -2590,10 +2598,8 @@ pub fn resume(sess: &mut Session) -> Result<bool, String> {
         (Backend::Codex, Some(_)) => {
             sess.origin = Origin::Resumed;
             if sess.external_id.is_none() {
-                // (codex-open finds it on start if this can't yet)
-                sess.external_id =
-                    crate::switch::discover_codex_thread(&sess.worktree_path, sess.created_at)
-                        .map(|(id, _)| id);
+                // (unclear: codex-open picks one when it starts)
+                sess.external_id = crate::codex_server::own_thread(sess).ok().flatten();
             }
         }
     }
@@ -3621,6 +3627,13 @@ mod tests {
         r.external_id = Some("019a".into());
         let l = launch_commands(&r, None, None);
         assert_eq!(l.first, "codex resume '019a' -C \"$(env pwd -P)\"");
+        assert_eq!(l.restart, l.first);
+
+        // Its thread is unclear.
+        let mut u = sess(Backend::Codex, "do y");
+        u.origin = Origin::Resumed;
+        let l = launch_commands(&u, None, None);
+        assert!(l.first.ends_with(" codex-open 'ID'"), "{}", l.first);
         assert_eq!(l.restart, l.first);
     }
 

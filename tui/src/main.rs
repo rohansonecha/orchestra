@@ -246,7 +246,7 @@ fn pi_open_cli() -> anyhow::Result<()> {
 
 /// `orchestra codex-open <session> [codex args...]` — what the pane runs to
 /// reopen a Codex session orchestra started: resume its own thread by id
-/// (recording it the first time), never "the latest in this directory".
+/// (recording it once it is surely its own), never "the latest in this directory".
 fn codex_open_cli() -> anyhow::Result<()> {
     use std::os::unix::process::CommandExt;
     let args: Vec<String> = std::env::args().skip(2).collect();
@@ -260,10 +260,14 @@ fn codex_open_cli() -> anyhow::Result<()> {
         .and_then(|s| s.external_id.clone())
         .or_else(|| {
             let s = sess.as_mut()?;
-            let (id, _) = switch::discover_codex_thread(&s.worktree_path, s.created_at)?;
-            s.external_id = Some(id.clone());
-            session::save_session(s);
-            Some(id)
+            match codex_server::own_thread(s) {
+                Ok(id) => {
+                    let id = id?;
+                    codex_server::save_thread_id(s, &id);
+                    Some(id)
+                }
+                Err(_) => codex_server::thread_to_open(s),
+            }
         });
     let err = match id {
         Some(id) => Command::new("codex")

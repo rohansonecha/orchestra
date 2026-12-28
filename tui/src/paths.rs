@@ -114,6 +114,10 @@ pub fn claude_sessions_dir() -> PathBuf {
 }
 
 pub fn codex_dir() -> PathBuf {
+    // As in `home`: unit tests never follow the shell's CODEX_HOME.
+    if cfg!(test) {
+        return home().join(".codex");
+    }
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join(".codex"))

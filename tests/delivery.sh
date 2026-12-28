@@ -69,6 +69,7 @@ if [ "\$1" = app-server ]; then
     [ -e "\$HOME/fake-daemon" ] || exit 1
     exec python3 "$TESTS/lib/fake-codex-proxy.py"
 fi
+echo "\$*" >> "\$HOME/fake-codex-args"
 exec python3 "$TESTS/lib/fake-agent.py" codex "\$@"
 EOF
 chmod +x "$HOME/bin/claude" "$HOME/bin/pi" "$HOME/bin/codex"
@@ -1256,6 +1257,21 @@ with open(f"{home}/.codex/sessions/2026/12/01/rollout-2026-12-02T00-00-00-{threa
     f.write(json.dumps({"timestamp": at, "type": "session_meta", "payload": meta}) + "\n")
 EOF
 }
+older_chat() { # older_chat <stopped at|none>: an older session in that folder, without a thread id
+    python3 - "$STATE" "$HOME/.orchestra/sessions/older" "$1" <<'EOF'
+import json, os, sys
+state_file, folder, stopped = sys.argv[1:]
+with open(state_file) as f:
+    state = json.load(f)
+state.update(id="0197dddd-1111-7222-8333-444444444444", name="older", external_id=None,
+             created_at=max(0, state["created_at"] - 10),
+             stopped=None if stopped == "none" else {"at": int(stopped), "reason": "idle", "idle_minutes": 0})
+os.makedirs(folder, exist_ok=True)
+with open(folder + "/state.json.new", "w") as f:
+    json.dump(state, f)
+os.rename(folder + "/state.json.new", folder + "/state.json")
+EOF
+}
 
 # pi and Codex keep a message in memory until their next step.
 test_memory() {
@@ -1328,13 +1344,22 @@ test_memory() {
     # A session that has not saved the thread that Codex picked.
     busy_agent l codex; queue_up "one l"
     local thread_l; thread_l="$(field external_id)"
+    # An older chat that is still open can have started it too.
+    older_chat none
+    forget_thread
+    sleep 12
+    check "l: a thread that an older chat can have is not saved" "$(field external_id)" None
+    # Stopped before the thread began.
+    older_chat 1
     forget_thread
     until_true 40 field_is external_id "$thread_l" || true
     check "l: the watcher saves the thread" "$(field external_id)" "$thread_l"
+    rm -r "$HOME/.orchestra/sessions/older"
     later_chat
     sleep 12
     check "l: also with a later chat in the folder" "$(field external_id)" "$thread_l"
     # Unclear now: Codex may go on with the message.
+    older_chat none
     forget_thread
     sleep 12
     check "l: an unclear thread is not saved" "$(field external_id)" None
@@ -1345,6 +1370,7 @@ test_memory() {
     check "l: why" "$(outbox "select error from outbox")" \
         "Codex may still have this message; check the chat before sending it again"
     outbox "delete from outbox"
+    rm -r "$HOME/.orchestra/sessions/older"
 
     busy_agent i pi; queue_up "one i"
     stop_busy i
@@ -1369,7 +1395,28 @@ test_memory() {
     check "j: kept" "$(queued_rows)" "moved|queued|[orchestra] news j"
     stop_and_start j
     once j pi "[orchestra] news j"
+
+    # A Codex chat whose thread is unclear keeps its conversation.
+    busy_agent n codex
+    let_go
+    until_true 20 agent_rows_are 1 codex assistant "You said: work n" || true
+    older_chat none
+    forget_thread
+    : > "$HOME/fake-codex-args"
+    stop_and_start n
+    until_true 30 codex_reopened || true
+    sleep 12
+    check "n: resumed on its conversation" "$(codex_reopened && echo yes || tail -n 1 "$HOME/fake-codex-args")" yes
+    check "n: resumed: not saved" "$(field external_id)" None
+    : > "$HOME/fake-codex-args"
+    switched_to n codex:gpt-6 model gpt-6
+    until_true 30 codex_reopened || true
+    sleep 12
+    check "n: a new model on its conversation" "$(codex_reopened && echo yes || tail -n 1 "$HOME/fake-codex-args")" yes
+    check "n: a new model: not saved" "$(field external_id) $(field model)" "None gpt-6"
+    rm -r "$HOME/.orchestra/sessions/older"
 }
+codex_reopened() { [[ "$(tail -n 1 "$HOME/fake-codex-args")" == "resume 0197aaaa-1111-7222-8333-444444444444"* ]]; }
 arrived_in_box() { grep -qF -- "$1" "$HOME/fake-entered" 2>/dev/null; }
 
 [ $# -gt 0 ] || set -- $PARTS
