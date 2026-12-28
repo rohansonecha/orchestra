@@ -21,8 +21,10 @@ REAL="$W/real/orchestra/tui/target/release/orchestra" # another install
 NEW="$H/orchestra/tui/target/release/orchestra"       # what the upgrade builds
 OLD="$NEW-tui"                                        # its name before
 LINK="$W/sysbin/orchestra"
-mkdir -p "$(dirname "$REAL")" "$H/orchestra/tui" "$H/.cargo" "$W/fake" "$W/sysbin"
+mkdir -p "$(dirname "$REAL")" "$H/orchestra/tui" "$H/.cargo" "$H/.orchestra" "$W/fake" "$W/sysbin"
 touch "$REAL" "$H/.cargo/env"
+# No web server runs here: the upgrade must not look at the machine's own.
+echo 1 > "$H/.orchestra/web-port"
 for cmd in git cargo; do
     printf '#!/bin/sh\nexit 0\n' > "$W/fake/$cmd"
     chmod +x "$W/fake/$cmd"
@@ -44,6 +46,7 @@ check() { # check <case> <link> <target it must have> [text the output must have
 rc=0
 ln -s "$OLD" "$LINK"
 out="$(upgrade)" || rc=$?
+[ "$rc" = 1 ] && rc=0 || rc="$rc, not 1" # there is nothing to run
 check "no new binary: the link stays" "$LINK" "$OLD" "links left as they were"
 
 mkdir -p "$(dirname "$NEW")"

@@ -8,6 +8,7 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | Path | What |
 |---|---|
 | `tui/src/serve.rs` | the HTTP server and the old API |
+| `tui/src/handover.rs` | the switch to a new build with the ports kept open |
 | `tui/src/web/mod.rs` | routes of `/api/v2`, the embedded files |
 | `tui/src/web/auth.rs` | who may use the server |
 | `tui/src/web/spaces.rs` | the list of spaces, `orchestra space` |
@@ -110,6 +111,8 @@ With `delta=1` a chat that changed comes as `event: chat_delta` where possible
 second): the same body without `earlier`, and with `"after"`: keep your items up
 to and with this id, and put `items` in place of the rest. `"total"` counts all
 items of the chat, so what comes before your first one is `total` minus yours.
+
+The stream also ends when the server switches to a new build; connect again.
 
 ### Chats
 

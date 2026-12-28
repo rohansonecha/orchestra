@@ -188,11 +188,22 @@ pub fn load_env_file() {
     };
     let entries = env_file_entries(&content);
     let _ = FILE_NAMES.set(private_names(&entries));
+    let mut set = Vec::new();
     for (k, v) in entries {
         if std::env::var_os(&k).is_none() {
-            std::env::set_var(k, v);
+            std::env::set_var(&k, v);
+            set.push(k);
         }
     }
+    let _ = SET.set(set);
+}
+
+/// What `set_from_file` returns.
+static SET: OnceLock<Vec<String>> = OnceLock::new();
+
+/// The names that `load_env_file` set, without those the shell had already.
+pub fn set_from_file() -> &'static [String] {
+    SET.get().map_or(&[], Vec::as_slice)
 }
 
 /// What `file_names` returns.

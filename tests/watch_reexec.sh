@@ -1,8 +1,8 @@
 #!/bin/bash
 # tests/watch_reexec.sh — `orchestra watch` restarts itself when its binary is
 # replaced, also on a machine that has made Sailboxes, where it looks after
-# them on every pass. And `orchestra upgrade` waits for the watcher's work on
-# a Sailbox before it restarts it.
+# them on every pass. And `orchestra upgrade` leaves the watcher's work on a
+# Sailbox alone: it switches when that is done.
 # Runs on private tmux servers and temp HOMEs (tests/lib/tmux-isolation.sh).
 # Takes about 30 seconds.
 set -euo pipefail
@@ -54,13 +54,15 @@ for c in local boxes; do
     check "$c: once, as one watcher" [ "$(watchers "$c") $(grep -c re-exec "$HOME/$c/.orchestra/logs/watch.log")" = "1 1" ]
 done
 
-echo "--- orchestra upgrade waits for work on a Sailbox ---"
-U="$HOME/upgrade"; mkdir -p "$U/.orchestra" "$U/bin" "$U/.cargo" "$U/orchestra/tui"
+echo "--- orchestra upgrade leaves work on a Sailbox alone ---"
+U="$HOME/upgrade"; mkdir -p "$U/.orchestra" "$U/bin" "$U/.cargo" "$U/orchestra/tui/target/release"
 echo 0123456789abcdef0123456789abcdef > "$U/.orchestra/install-id"
 echo "SAIL_API_KEY=sk-test" > "$U/.orchestra/env"
 # Nothing to pull and nothing to build.
 printf '#!/bin/bash\nexit 0\n' | tee "$U/bin/git" > "$U/bin/cargo"; chmod +x "$U/bin/"*
 touch "$U/.cargo/env"
+# No web server runs here: the upgrade must not look at the machine's own.
+echo 1 > "$U/.orchestra/web-port"
 python3 -c "
 import socket, time
 s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(50)
@@ -68,21 +70,23 @@ print(s.getsockname()[1], flush=True)
 time.sleep(600)" > "$HOME/port" &
 SILENT=$!
 within 10 test -s "$HOME/port"
-cp "$BIN" "$U/orchestra-bin"
-tmux new-session -d -s orchestra-watch "HOME='$U' ORCHESTRA_SAIL_API='http://127.0.0.1:$(cat "$HOME/port")' exec '$U/orchestra-bin' watch"
+NEW="$U/orchestra/tui/target/release/orchestra"
+cp "$BIN" "$NEW"
+tmux new-session -d -s orchestra-watch "HOME='$U' ORCHESTRA_SAIL_API='http://127.0.0.1:$(cat "$HOME/port")' exec '$NEW' watch"
 works() { [ -e "$U/.orchestra/locks/upkeep.lock" ] && ! flock -n "$U/.orchestra/locks/upkeep.lock" true; }
 check "the watcher works on a Sailbox" within 20 works
-path_of_watch() { tr '\0' '\n' < "/proc/$(tmux list-panes -t =orchestra-watch: -F '#{pane_pid}')/environ" | grep '^PATH='; }
-BEFORE="$(path_of_watch)"
-HOME="$U" PATH="$U/bin:$PATH" "$U/orchestra-bin" upgrade > "$HOME/upgraded" 2>&1 &
+pid_of_watch() { tmux list-panes -t =orchestra-watch: -F '#{pane_pid}'; }
+path_of_watch() { tr '\0' '\n' < "/proc/$(pid_of_watch)/environ" | grep '^PATH='; }
+BEFORE="$(pid_of_watch) $(path_of_watch)"
+cp "$BIN" "$NEW.new"; mv "$NEW.new" "$NEW"
+HOME="$U" PATH="$U/bin:$PATH" "$NEW" upgrade > "$HOME/upgraded" 2>&1 &
 UPGRADE=$!
-check "the upgrade says that it waits" within 10 grep -q "to finish work on a Sailbox" "$HOME/upgraded"
-sleep 3
-check "and leaves the watcher alone" logged upgrade "started (pid" 1
+sleep 5
+check "the watcher is left alone while it works" logged upgrade "started (pid" 1
 kill "$SILENT"
-check "it ends once that work has" wait "$UPGRADE"
-check "and says so" grep -q "Restarted orchestra-watch" "$HOME/upgraded"
-check "the watcher was restarted" within 15 logged upgrade "started (pid" 2
-check "with the PATH it had, not that of the upgrade" [ "$(path_of_watch)" = "$BEFORE" ]
+check "the upgrade ends well once that work has" wait "$UPGRADE"
+check "and says so" grep -q "orchestra watch (pid .* runs the new build" "$HOME/upgraded"
+check "the watcher switched" within 15 logged upgrade "started (pid" 2
+check "as the same process, with the PATH it had" [ "$(pid_of_watch) $(path_of_watch)" = "$BEFORE" ]
 
 echo "watch_reexec: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

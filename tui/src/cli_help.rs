@@ -55,7 +55,7 @@ fn command(name: &str) -> Option<(Args, &'static str)> {
     Some(match name {
         "upgrade" => (
             Args::None,
-            "usage: orchestra upgrade\n\nPull the latest code, build it, and restart orchestra serve and orchestra watch on the new build. Sessions keep running.",
+            "usage: orchestra upgrade\n\nPull the latest code and build it. orchestra serve and orchestra watch switch to the new build by themselves. Sessions keep running.",
         ),
         "watch" => (
             Args::None,

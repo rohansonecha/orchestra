@@ -5,10 +5,10 @@
 // SQLite DB, session store, SubQ Snap classifier (Haiku fallback), Haiku titler, and tmux
 // helpers used by the TUI.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -17,6 +17,7 @@ use crate::classify::{self, IngestKind};
 use crate::commands;
 use crate::db::Db;
 use crate::docs;
+use crate::handover::{self, Service, Work};
 use crate::kanban_view::{self, PreviewKind};
 use crate::lead;
 use crate::message::Message;
@@ -69,12 +70,18 @@ const ICON_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 </svg>"##;
 
 pub fn run(bind: &str) -> anyhow::Result<()> {
+    let mut service = Service::start("serve")?;
+    // Before any thread: they come from the build before (handover.rs).
+    let mut passed = handover::listeners().into_iter();
     let db = Db::open_default().map_err(anyhow::Error::msg)?;
-    let listener = TcpListener::bind(bind)?;
+    let listener = match passed.next() {
+        Some(listener) => listener,
+        None => bind_within(bind, PORT_WAIT)?,
+    };
     println!("orchestra serve listening on http://{bind}");
     println!("Tip (Tailscale HTTPS for iPhone PWA): tailscale serve --bg http://{bind}");
     web::auth::listening(listener.local_addr()?.port());
-    web::gate::start();
+    web::gate::start(passed.collect());
     web::actions::refresh_models();
     crate::watch::ensure();
     std::thread::spawn(|| loop {
@@ -85,17 +92,91 @@ pub fn run(bind: &str) -> anyhow::Result<()> {
     if let Err(e) = db.outbox_remove_session("") {
         eprintln!("outbox: {e}");
     }
-    outbox::settle_dead(&db);
+    outbox::settle_dead(&db, true);
     uploads::forget_old(&crate::paths::uploads_dir(), SystemTime::now());
-    for stream in listener.incoming().flatten() {
-        std::thread::spawn(move || {
-            let _ = handle_conn(stream);
-        });
-    }
-    Ok(())
+    serve_until_replaced(&listener, &mut service)
 }
 
-fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
+/// How long to wait for the port: the server before may still be ending.
+const PORT_WAIT: Duration = Duration::from_secs(10);
+
+fn bind_within(bind: &str, wait: Duration) -> std::io::Result<TcpListener> {
+    let end = Instant::now() + wait;
+    let mut told = false;
+    loop {
+        match TcpListener::bind(bind) {
+            Err(e) if e.kind() == ErrorKind::AddrInUse && Instant::now() < end => {
+                if !told {
+                    println!(
+                        "{bind} is in use; waiting up to {} s for it",
+                        wait.as_secs()
+                    );
+                    told = true;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            bound => return bound,
+        }
+    }
+}
+
+/// Once a new build waits this long for a quiet moment, make one.
+const PATIENCE: Duration = Duration::from_secs(5);
+/// How long new connections then wait at most, before some are taken again.
+const PAUSE: Duration = Duration::from_secs(2);
+
+/// Answer requests, and become the new build when there is one. Connections
+/// that come during the switch wait in the listener, which stays open.
+fn serve_until_replaced(listener: &TcpListener, service: &mut Service) -> anyhow::Result<()> {
+    listener.set_nonblocking(true)?;
+    let mut ready_since: Option<Instant> = None;
+    loop {
+        let ready = service.poll();
+        if ready && !handover::busy() {
+            println!("new build; switching to it");
+            let mut fds = vec![handover::fd_of(listener)];
+            fds.extend(web::gate::fds());
+            service.exec(&fds);
+        }
+        ready_since = ready.then(|| ready_since.unwrap_or_else(Instant::now));
+        let waited = ready_since.map_or(Duration::ZERO, |at| at.elapsed());
+        // From PATIENCE on: closed for PAUSE, open for as long, and so on.
+        let paused = waited >= PATIENCE
+            && ((waited - PATIENCE).as_millis() / PAUSE.as_millis()).is_multiple_of(2);
+        if paused {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let work = handover::work();
+                std::thread::spawn(move || {
+                    // Inherited from the listener on macOS.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = handle_conn(stream, work);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                wait_readable(listener, if ready { 20 } else { 1000 })
+            }
+            // Out of file descriptors, or the client is gone already.
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+}
+
+/// Until a connection comes, for at most `ms`.
+fn wait_readable(listener: &TcpListener, ms: i32) {
+    let mut fd = libc::pollfd {
+        fd: handover::fd_of(listener),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut fd, 1, ms) };
+}
+
+/// `work` holds a switch to a new build up until the answer is written.
+fn handle_conn(mut stream: TcpStream, work: Work) -> std::io::Result<()> {
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .ok();
@@ -138,6 +219,8 @@ fn handle_conn(mut stream: TcpStream) -> std::io::Result<()> {
         reader.read_exact(&mut req.body)?;
     }
     if (req.method.as_str(), path) == ("GET", "/api/v2/events") {
+        // It never ends by itself.
+        drop(work);
         return web::events::stream(&req, stream);
     }
     write_resp(&mut stream, &answer(&req))
@@ -998,7 +1081,11 @@ pub(crate) fn send_from_outbox(
 /// `asked` and `stored`: see `outbox::deliver`.
 fn deliver_on_thread(id: &str, asked: Instant, stored: Instant) {
     let id = id.to_string();
-    std::thread::spawn(move || outbox::deliver(&id, asked, stored));
+    let work = handover::work();
+    std::thread::spawn(move || {
+        let _work = work;
+        outbox::deliver(&id, asked, stored)
+    });
 }
 
 /// `POST /api/tasks/<session id>/reply {text, parts, images, msg_id}`: answers at once; the
@@ -1229,13 +1316,27 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let server = std::thread::spawn(move || handle_conn(stream));
+        let server = std::thread::spawn(move || handle_conn(stream, handover::work()));
         client.write_all(sent).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut answer = String::new();
         client.read_to_string(&mut answer).unwrap();
         server.join().unwrap().unwrap();
         answer
+    }
+
+    #[test]
+    fn a_taken_port_is_waited_for() {
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let refused = bind_within(&addr, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::AddrInUse);
+        let ending = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(taken);
+        });
+        assert!(bind_within(&addr, Duration::from_secs(5)).is_ok());
+        ending.join().unwrap();
     }
 
     #[test]
@@ -1290,7 +1391,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let server = std::thread::spawn(move || handle_conn(stream));
+        let server = std::thread::spawn(move || handle_conn(stream, handover::work()));
         let len = uploads::MAX_BYTES + 1;
         let head = format!(
             "POST {UPLOAD_PATH} HTTP/1.1\r\nX-Orchestra-Page: 1\r\nContent-Length: {len}\r\n\r\n"
