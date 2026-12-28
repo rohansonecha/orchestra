@@ -908,12 +908,14 @@ fn upgrade() -> anyhow::Result<()> {
 
     println!("\nOrchestra upgraded successfully.");
     let binary = checkout.join("tui/target/release/orchestra");
-    let (said, mut well) = handover::report(&binary, std::time::Duration::from_secs(30));
+    let (said, mut well) = handover::report(&binary, handover::REPORT_TIME);
     for line in said {
         println!("{line}");
     }
     let port = web::auth::port();
-    if !handover::serve_recorded() && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+    // Where none ever ran, another program may have the default port.
+    let served = web::auth::has_served() && !handover::serve_recorded();
+    if served && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
         well = false;
         println!("The web server on port {port} runs an old build that cannot switch by itself. Stop it and start `orchestra serve` again, this once.");
     }

@@ -154,6 +154,12 @@ pub fn run() -> anyhow::Result<()> {
         // the restart waits for them, and work started in every pass would
         // put it off for ever.
         let changed = service.poll();
+        // Before this pass starts anything: what the last one started has had
+        // TICK_SECS to end.
+        if changed && !halfway(now) {
+            log("binary changed; re-exec");
+            service.exec(&[]);
+        }
         match db.take_watcher_lease(std::process::id(), now) {
             Ok(true) => {
                 refused = 0;
@@ -209,10 +215,6 @@ pub fn run() -> anyhow::Result<()> {
             log("a cleanup has run for over 10 minutes");
         }
         was_stuck = stuck;
-        if changed && !halfway(now) {
-            log("binary changed; re-exec");
-            service.exec(&[]);
-        }
         std::thread::sleep(Duration::from_secs(TICK_SECS));
     }
 }
@@ -224,7 +226,7 @@ fn halfway(now: u64) -> bool {
     cleaning
         || crate::push::busy(now)
         || crate::remote::upkeep::busy(now)
-        || crate::handover::busy()
+        || crate::handover::busy(None)
 }
 
 /// How long Claude Code gets to redraw after a declined recommendation.

@@ -11,6 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -20,10 +21,17 @@ use crate::{paths, proc, repo, session};
 
 /// The new build's check may take this long.
 const CHECK_TIME: Duration = Duration::from_secs(30);
+/// How long `orchestra upgrade` waits: until a check that hangs is refused.
+/// The watcher looks every 5 s, before and after the check.
+pub const REPORT_TIME: Duration = Duration::from_secs(45);
 /// After a build was refused, it is checked again.
 const RETRY: Duration = Duration::from_secs(60);
 /// Work that takes longer hangs, and a switch no longer waits for it.
-const WORK_TIME: Duration = Duration::from_secs(600);
+pub const WORK_TIME: Duration = Duration::from_secs(600);
+/// A connection that has not sent its request.
+const UNUSED_TIME: Duration = Duration::from_secs(1);
+/// A request to a space that began when the new build was ready already.
+const LATE_TIME: Duration = Duration::from_secs(2);
 /// The listeners passed on: "<pid> <fd> <fd> ...", the server's own first.
 const LISTENERS: &str = "ORCHESTRA_HANDOVER";
 
@@ -31,9 +39,35 @@ const LISTENERS: &str = "ORCHESTRA_HANDOVER";
 // Work that a switch waits for
 // ---------------------------------------------------------------------------
 
-static WORK: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
+/// What a switch waits for. `Connection` is one to the server's own port,
+/// `Gate` one to the port of a space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    Sending,
+    Connection,
+    Gate,
+}
 
-fn all_work() -> MutexGuard<'static, Vec<(u64, Instant)>> {
+struct Entry {
+    id: u64,
+    kind: Kind,
+    began: Instant,
+    until: Instant,
+}
+
+impl Entry {
+    /// Whether it holds a switch up at `now`, to a build ready since `ready`.
+    /// A space's page may ask again and again and wait long for each answer,
+    /// so what began after the build was ready counts shortly.
+    fn counts(&self, now: Instant, ready: Option<Instant>) -> bool {
+        let late = self.kind == Kind::Gate && ready.is_some_and(|ready| self.began > ready);
+        now < self.until && !(late && now >= self.began + LATE_TIME)
+    }
+}
+
+static WORK: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+fn all_work() -> MutexGuard<'static, Vec<Entry>> {
     WORK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -41,27 +75,77 @@ fn all_work() -> MutexGuard<'static, Vec<(u64, Instant)>> {
 /// work starts, and move it there.
 pub struct Work(u64);
 
-pub fn work() -> Work {
-    work_within(WORK_TIME)
+fn begin(kind: Kind, limit: Duration) -> Work {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let (id, began) = (NEXT.fetch_add(1, Ordering::Relaxed), Instant::now());
+    all_work().push(Entry {
+        id,
+        kind,
+        began,
+        until: began + limit,
+    });
+    Work(id)
 }
 
-/// As `work`, but it holds a switch up for `limit` at most.
-pub fn work_within(limit: Duration) -> Work {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    all_work().push((id, Instant::now() + limit));
-    Work(id)
+/// A message, a notice, a title or a switch of agent or model.
+pub fn work() -> Work {
+    begin(Kind::Sending, WORK_TIME)
+}
+
+/// A connection to the server. It counts only shortly until `Work::asked`:
+/// a browser opens some ahead of time and sends nothing.
+pub fn connection() -> Work {
+    begin(Kind::Connection, UNUSED_TIME)
+}
+
+/// As `connection`, to the port of a space.
+pub fn gate_connection() -> Work {
+    begin(Kind::Gate, UNUSED_TIME)
+}
+
+impl Work {
+    fn entry(&self, change: impl FnOnce(&mut Entry)) {
+        if let Some(entry) = all_work().iter_mut().find(|e| e.id == self.0) {
+            change(entry);
+        }
+    }
+
+    /// Its request has come: it counts from now on, for `limit` at most.
+    pub fn asked(&self, limit: Duration) {
+        self.entry(|e| {
+            e.began = Instant::now();
+            e.until = e.began + limit;
+        });
+    }
+
+    /// It counts for `limit` at most since it began.
+    pub fn at_most(&self, limit: Duration) {
+        self.entry(|e| e.until = e.until.min(e.began + limit));
+    }
 }
 
 impl Drop for Work {
     fn drop(&mut self) {
-        all_work().retain(|(id, _)| *id != self.0);
+        all_work().retain(|e| e.id != self.0);
     }
 }
 
-pub fn busy() -> bool {
+/// Whether work holds up a switch to a build that is ready since `ready`.
+pub fn busy(ready: Option<Instant>) -> bool {
     let now = Instant::now();
-    all_work().iter().any(|(_, until)| *until > now)
+    all_work().iter().any(|e| e.counts(now, ready))
+}
+
+/// Whether nothing but connections to the server holds that switch up, so
+/// that taking no new ones for a while helps.
+pub fn only_connections(ready: Option<Instant>) -> bool {
+    only_connections_in(&all_work(), Instant::now(), ready)
+}
+
+fn only_connections_in(all: &[Entry], now: Instant, ready: Option<Instant>) -> bool {
+    all.iter()
+        .filter(|e| e.counts(now, ready))
+        .all(|e| e.kind == Kind::Connection)
 }
 
 // ---------------------------------------------------------------------------
@@ -151,15 +235,18 @@ pub struct Service {
     looked: Option<Instant>,
     /// The build being checked, and where its result comes.
     checking: Option<(String, mpsc::Receiver<Result<(), String>>)>,
-    /// The build that passed.
-    ready: Option<String>,
+    /// The build that passed, and when.
+    ready: Option<(String, Instant)>,
     retry_at: Option<Instant>,
 }
 
 impl Service {
     /// Call it first thing: a build made later must be seen as new.
     pub fn start(kind: &str) -> std::io::Result<Service> {
-        Ok(Service::of(kind, std::env::current_exe()?, dir()))
+        let exe = std::env::current_exe()?;
+        // On macOS it can be a link, and `report` compares it.
+        let exe = exe.canonicalize().unwrap_or(exe);
+        Ok(Service::of(kind, exe, dir()))
     }
 
     fn of(kind: &str, exe: PathBuf, dir: PathBuf) -> Service {
@@ -190,7 +277,7 @@ impl Service {
         if let Some((build, result)) = &self.checking {
             match result.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => return false,
-                Ok(Ok(())) => self.ready = Some(build.clone()),
+                Ok(Ok(())) => self.ready = Some((build.clone(), Instant::now())),
                 Ok(Err(why)) => self.refuse(build.clone(), why),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.refuse(build.clone(), "its check crashed".into())
@@ -214,7 +301,7 @@ impl Service {
             self.ready = None;
             return false;
         }
-        if self.ready.as_ref() == Some(&build) {
+        if self.ready.as_ref().is_some_and(|(b, _)| *b == build) {
             return true;
         }
         self.ready = None;
@@ -231,6 +318,11 @@ impl Service {
         std::thread::spawn(move || tell.send(check(&exe)));
         self.checking = Some((build, result));
         false
+    }
+
+    /// Since when the new build is ready; None while there is none.
+    pub fn ready_since(&self) -> Option<Instant> {
+        self.ready.as_ref().map(|(_, at)| *at)
     }
 
     fn refuse(&mut self, build: String, why: String) {
@@ -274,7 +366,7 @@ impl Service {
         // `exec` set it back to its default, which ends the process when a
         // client closes its connection.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
-        let build = self.ready.take().unwrap_or_default();
+        let build = self.ready.take().map_or_else(String::new, |(b, _)| b);
         self.refuse(build, format!("it did not start: {e}"));
     }
 }
@@ -480,18 +572,64 @@ mod tests {
     /// its own.
     #[test]
     fn work_holds_a_switch_up_until_it_ends() {
-        let until = |id: u64| {
+        let counts = |work: &Work, after: u64| {
+            let at = Instant::now() + Duration::from_secs(after);
             let all = all_work();
-            all.iter().find(|(i, _)| *i == id).map(|(_, until)| *until)
+            all.iter().any(|e| e.id == work.0 && e.counts(at, None))
         };
         let work = work();
+        assert!(busy(None));
+        assert!(counts(&work, 590) && !counts(&work, 601));
         let id = work.0;
-        assert!(busy());
-        assert!(until(id).is_some_and(|at| at > Instant::now()));
         drop(work);
-        assert_eq!(until(id), None);
-        let over = work_within(Duration::ZERO);
-        assert!(until(over.0).is_some_and(|at| at <= Instant::now()));
+        assert!(!all_work().iter().any(|e| e.id == id));
+
+        let unused = connection();
+        assert!(counts(&unused, 0) && !counts(&unused, 1));
+        unused.asked(WORK_TIME);
+        assert!(counts(&unused, 590) && !counts(&unused, 601));
+        unused.at_most(Duration::from_secs(2));
+        assert!(counts(&unused, 1) && !counts(&unused, 2));
+    }
+
+    #[test]
+    fn a_late_request_to_a_space_counts_shortly() {
+        let ready = Instant::now();
+        let secs = Duration::from_secs;
+        let entry = |kind, began: Instant| Entry {
+            id: 0,
+            kind,
+            began,
+            until: began + secs(60),
+        };
+        let (before, after) = (ready - secs(1), ready + secs(1));
+        assert!(entry(Kind::Gate, before).counts(ready + secs(50), Some(ready)));
+        assert!(entry(Kind::Gate, after).counts(ready + secs(2), Some(ready)));
+        assert!(!entry(Kind::Gate, after).counts(ready + secs(3), Some(ready)));
+        assert!(entry(Kind::Connection, after).counts(ready + secs(50), Some(ready)));
+        assert!(!entry(Kind::Connection, after).counts(ready + secs(61), Some(ready)));
+    }
+
+    #[test]
+    fn new_connections_wait_only_for_other_connections() {
+        let now = Instant::now();
+        let entry = |kind, secs| Entry {
+            id: 0,
+            kind,
+            began: now,
+            until: now + Duration::from_secs(secs),
+        };
+        let only = |all: &[Entry]| only_connections_in(all, now, Some(now));
+        assert!(only(&[entry(Kind::Connection, 9)]));
+        for kind in [Kind::Sending, Kind::Gate] {
+            assert!(!only(&[entry(Kind::Connection, 9), entry(kind, 9)]));
+            assert!(only(&[entry(Kind::Connection, 9), entry(kind, 0)]));
+        }
+    }
+
+    #[test]
+    fn the_upgrade_outwaits_a_check_that_hangs() {
+        assert!(REPORT_TIME >= CHECK_TIME + Duration::from_secs(10));
     }
 
     #[test]

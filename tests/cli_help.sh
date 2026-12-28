@@ -18,10 +18,8 @@ export BIN
 W="$HOME"
 H="$W/home" # HOME of the commands
 RAN="$W/ran"
-mkdir -p "$H/orchestra/tui/target/release" "$H/.cargo" "$H/.orchestra" "$W/fake"
+mkdir -p "$H/orchestra/tui/target/release" "$H/.cargo" "$W/fake"
 touch "$H/.cargo/env" "$H/orchestra/tui/target/release/orchestra"
-# No web server runs here: the upgrade must not look at the machine's own.
-echo 1 > "$H/.orchestra/web-port"
 for cmd in git cargo claude codex pi; do
     printf '#!/bin/sh\necho %s >> "%s"\n' "$cmd" "$RAN" > "$W/fake/$cmd"
     chmod +x "$W/fake/$cmd"

@@ -713,11 +713,19 @@ pub fn switch_when_free(
     drop(lock);
     match moved {
         Some(row) if !older => {
-            std::thread::spawn(move || outbox::send_moved(&id, &row));
+            let work = crate::handover::work();
+            std::thread::spawn(move || {
+                let _work = work;
+                outbox::send_moved(&id, &row)
+            });
         }
         _ if older => {
             let mut sess = sess.clone_for_read();
-            std::thread::spawn(move || outbox::moved_first(&mut sess));
+            let work = crate::handover::work();
+            std::thread::spawn(move || {
+                let _work = work;
+                outbox::moved_first(&mut sess)
+            });
         }
         _ => {}
     }

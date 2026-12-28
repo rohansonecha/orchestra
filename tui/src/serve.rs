@@ -123,33 +123,34 @@ fn bind_within(bind: &str, wait: Duration) -> std::io::Result<TcpListener> {
 /// Once a new build waits this long for a quiet moment, make one.
 const PATIENCE: Duration = Duration::from_secs(5);
 /// How long new connections then wait at most, before some are taken again.
+/// Longer than a connection counts that sends nothing (handover.rs).
 const PAUSE: Duration = Duration::from_secs(2);
 
 /// Answer requests, and become the new build when there is one. Connections
 /// that come during the switch wait in the listener, which stays open.
 fn serve_until_replaced(listener: &TcpListener, service: &mut Service) -> anyhow::Result<()> {
     listener.set_nonblocking(true)?;
-    let mut ready_since: Option<Instant> = None;
     loop {
         let ready = service.poll();
-        if ready && !handover::busy() {
+        if ready && !handover::busy(service.ready_since()) {
             println!("new build; switching to it");
             let mut fds = vec![handover::fd_of(listener)];
             fds.extend(web::gate::fds());
             service.exec(&fds);
         }
-        ready_since = ready.then(|| ready_since.unwrap_or_else(Instant::now));
-        let waited = ready_since.map_or(Duration::ZERO, |at| at.elapsed());
+        let since = service.ready_since();
+        let waited = since.map_or(Duration::ZERO, |at| at.elapsed());
         // From PATIENCE on: closed for PAUSE, open for as long, and so on.
         let paused = waited >= PATIENCE
-            && ((waited - PATIENCE).as_millis() / PAUSE.as_millis()).is_multiple_of(2);
+            && ((waited - PATIENCE).as_millis() / PAUSE.as_millis()).is_multiple_of(2)
+            && handover::only_connections(since);
         if paused {
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let work = handover::work();
+                let work = handover::connection();
                 std::thread::spawn(move || {
                     // Inherited from the listener on macOS.
                     let _ = stream.set_nonblocking(false);
@@ -181,7 +182,14 @@ fn handle_conn(mut stream: TcpStream, work: Work) -> std::io::Result<()> {
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .ok();
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut req = match read_head(&mut reader, stream.peer_addr()?.ip())? {
+    let mut line = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_HEAD)
+        .read_until(b'\n', &mut line)?;
+    work.asked(handover::WORK_TIME);
+    let head = line.chain(&mut reader);
+    let mut req = match read_head(head, stream.peer_addr()?.ip())? {
         Head::Req(req) => req,
         Head::Nothing => return Ok(()),
         Head::Bad(answer) => {
@@ -1316,7 +1324,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let server = std::thread::spawn(move || handle_conn(stream, handover::work()));
+        let server = std::thread::spawn(move || handle_conn(stream, handover::connection()));
         client.write_all(sent).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut answer = String::new();
@@ -1391,7 +1399,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let server = std::thread::spawn(move || handle_conn(stream, handover::work()));
+        let server = std::thread::spawn(move || handle_conn(stream, handover::connection()));
         let len = uploads::MAX_BYTES + 1;
         let head = format!(
             "POST {UPLOAD_PATH} HTTP/1.1\r\nX-Orchestra-Page: 1\r\nContent-Length: {len}\r\n\r\n"

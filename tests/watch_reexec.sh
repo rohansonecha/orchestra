@@ -1,8 +1,9 @@
 #!/bin/bash
 # tests/watch_reexec.sh — `orchestra watch` restarts itself when its binary is
 # replaced, also on a machine that has made Sailboxes, where it looks after
-# them on every pass. And `orchestra upgrade` leaves the watcher's work on a
-# Sailbox alone: it switches when that is done.
+# them on every pass, and while a message waits in an agent's queue. And
+# `orchestra upgrade` leaves the watcher's work on a Sailbox alone: it switches
+# when that is done.
 # Runs on private tmux servers and temp HOMEs (tests/lib/tmux-isolation.sh).
 # Takes about 30 seconds.
 set -euo pipefail
@@ -35,24 +36,32 @@ start() { # start <case>
     cp "$BIN" "$HOME/$1/orchestra"
     tmux new-session -d -s "$1" "HOME='$HOME/$1' exec '$HOME/$1/orchestra' watch"
 }
-mkdir -p "$HOME/local/.orchestra" "$HOME/boxes/.orchestra"
+mkdir -p "$HOME/local/.orchestra" "$HOME/boxes/.orchestra" "$HOME/queued/.orchestra/sessions/busy"
 echo 0123456789abcdef0123456789abcdef > "$HOME/boxes/.orchestra/install-id"
-for c in local boxes; do start "$c"; done
-for c in local boxes; do check "$c: the watcher runs" within 15 logged "$c" "started (pid" 1; done
+for c in local boxes queued; do start "$c"; done
+for c in local boxes queued; do check "$c: the watcher runs" within 15 logged "$c" "started (pid" 1; done
+# A message that waits in the queue of a busy pi.
+echo '{"name":"busy","prompt":"p","worktree_path":"/tmp","created_at":1,"last_activity":1,"state":"Working","id":"busy-id","backend":"pi"}' \
+    > "$HOME/queued/.orchestra/sessions/busy/state.json"
+tmux new-session -d -s busy "bash -c 'exec -a pi sleep 600'; true"
+queued() { sqlite3 -cmd '.timeout 5000' "$HOME/queued/.orchestra/orchestra.db" "$1"; }
+queued "insert into outbox (id, session_id, kind, text, state, created_at, tried_at)
+    values ('q', 'busy-id', 'reply', 'hello', 'queued', strftime('%s'), strftime('%s'))"
 sleep 6 # one more pass
-for c in local boxes; do check "$c: no restart without a new binary" logged "$c" "re-exec" 0; done
-for c in local boxes; do
+for c in local boxes queued; do check "$c: no restart without a new binary" logged "$c" "re-exec" 0; done
+for c in local boxes queued; do
     cp "$BIN" "$HOME/$c/new"
     mv "$HOME/$c/new" "$HOME/$c/orchestra"
 done
-for c in local boxes; do
+for c in local boxes queued; do
     check "$c: it restarts on the new binary" within 30 logged "$c" "binary changed; re-exec" 1
     check "$c: and runs" within 15 logged "$c" "started (pid" 2
 done
 sleep 6
-for c in local boxes; do
+for c in local boxes queued; do
     check "$c: once, as one watcher" [ "$(watchers "$c") $(grep -c re-exec "$HOME/$c/.orchestra/logs/watch.log")" = "1 1" ]
 done
+check "queued: the message still waits" [ "$(queued "select state from outbox where id='q'")" = queued ]
 
 echo "--- orchestra upgrade leaves work on a Sailbox alone ---"
 U="$HOME/upgrade"; mkdir -p "$U/.orchestra" "$U/bin" "$U/.cargo" "$U/orchestra/tui/target/release"
@@ -61,8 +70,6 @@ echo "SAIL_API_KEY=sk-test" > "$U/.orchestra/env"
 # Nothing to pull and nothing to build.
 printf '#!/bin/bash\nexit 0\n' | tee "$U/bin/git" > "$U/bin/cargo"; chmod +x "$U/bin/"*
 touch "$U/.cargo/env"
-# No web server runs here: the upgrade must not look at the machine's own.
-echo 1 > "$U/.orchestra/web-port"
 python3 -c "
 import socket, time
 s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(50)
