@@ -16,6 +16,7 @@ BIN="$(realpath "$BIN")"
 if [ $# -ne 1 ]; then
     # Each part has its own HOME, tmux server and Sail.
     out="$(mktemp -d)"; trap 'rm -rf "$out"' EXIT
+    cp "$BIN" "$out/orchestra"; BIN="$out/orchestra" # as tests/e2e.sh does
     [ $# -gt 0 ] || set -- $PARTS
     pids=""
     for p in "$@"; do
@@ -825,11 +826,15 @@ test_waking() {
     ok "one to the sleeping box is sent" send "to the sleeper"
     check "it is there once" "$(asked "to the sleeper")" 1
     ok "the log has the wake as a step" sh -c "tail -1 '$O/logs/deliver.log' | grep -q 'wake'"
-    send "run: (sleep 2; kill -STOP \$PPID; sleep 8; kill -CONT \$PPID) > /dev/null 2>&1 &"
+    # Frozen for longer than the box waits before it sleeps.
+    send "run: (sleep 2; kill -STOP \$PPID; sleep 20; kill -CONT \$PPID) > /dev/null 2>&1 &"
     sleep 3
+    slept="$(sail "log.count(' sb_1 sleeps')")"
     ok "one to the frozen agent is sent" send "to the frozen one"
     ok "and answered" answers "you said: to the frozen one"
     check "it is there once too" "$(asked "to the frozen one")" 1
+    check "the box did not sleep with it unread" "$(sail "log.count(' sb_1 sleeps')")" "$slept"
+    ok "it sleeps once it is read" until_true 30 asleep sb_1
     tail -3 "$O/logs/deliver.log"
 }
 asked() { grep '"type": "user"' "$LOG" | grep -c -- "$1"; }

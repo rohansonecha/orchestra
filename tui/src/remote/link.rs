@@ -40,6 +40,9 @@ const SAVE_EVERY: Duration = Duration::from_secs(600);
 /// A save that fails holds up the sleep this long at most.
 const SAVE_PATIENCE: Duration = Duration::from_secs(300);
 const SAVE_RETRY: Duration = Duration::from_secs(30);
+/// Typed text that the agent has not reacted to holds up the sleep this
+/// long: a frozen agent reads it only while the box runs.
+const UNREAD_PATIENCE: Duration = Duration::from_secs(300);
 /// A message waits this long for a job that runs, to bring files with it.
 const JOB_PATIENCE: Duration = Duration::from_secs(20);
 /// A sleep waits this long for the files the box still has.
@@ -66,11 +69,18 @@ struct Seen {
     cpu: u32,
     /// Input or calls on their way, or a document not written yet.
     pending: bool,
+    /// Something was typed, and the agent has not drawn anything since.
+    unread: bool,
     /// Time since the last output or input.
     quiet: Duration,
 }
 
 fn may_sleep(s: &Seen, after: Duration) -> bool {
+    let after = if s.unread {
+        after.max(UNREAD_PATIENCE)
+    } else {
+        after
+    };
     s.waits && !s.background && s.cpu <= 5 && !s.pending && s.quiet >= after
 }
 
@@ -378,6 +388,8 @@ struct Link {
     size: (u16, u16),
     status: Option<Status>,
     active: Instant,
+    /// Something was typed, and the agent has not drawn anything since.
+    unread: bool,
     looked: Instant,
     worked: bool,
 
@@ -560,6 +572,7 @@ impl Link {
             size: window(),
             status: None,
             active: now,
+            unread: false,
             looked: now,
             worked: false,
             ping: 0,
@@ -894,6 +907,7 @@ impl Link {
             background: app::background_work(&text).is_some(),
             cpu: self.status.as_ref().map_or(100, |s| s.cpu_percent),
             pending: self.pending() || self.wanted || !self.waiters.is_empty(),
+            unread: self.unread,
             quiet: self.active.elapsed(),
         };
         if may_sleep(&seen, Config::load().remote.sleep_after()) && self.sleep_next.is_none() {
@@ -1050,6 +1064,7 @@ impl Link {
     fn agent_gone(&mut self) {
         self.agent = false;
         self.ready = false;
+        self.unread = false;
         if self.shown {
             self.shown = false;
             let _ = std::fs::remove_file(session::ready_marker(&self.sess.name));
@@ -1306,6 +1321,7 @@ impl Link {
         }
         show(bytes);
         self.active = Instant::now();
+        self.unread = false;
         self.out = at + bytes.len() as u64;
         if self.replay_to.is_some_and(|to| self.out >= to) {
             self.replay_to = None;
@@ -1356,6 +1372,8 @@ impl Link {
             self.wanted = true;
         }
         self.active = Instant::now();
+        // Focus and mouse reports need no answer.
+        self.unread |= !real_input(&real).is_empty();
         self.input.bytes.extend(real);
     }
 
@@ -1403,6 +1421,7 @@ impl Link {
                     "shown": self.shown,
                     "wanted": self.wanted,
                     "pending": self.pending(),
+                    "unread": self.unread,
                     "working": self.worked,
                     "cpu_percent": self.status.as_ref().map(|s| s.cpu_percent),
                     "quiet_secs": self.active.elapsed().as_secs(),
@@ -2015,6 +2034,7 @@ mod tests {
             background: false,
             cpu: 5,
             pending: false,
+            unread: false,
             quiet: after,
         };
         assert!(may_sleep(&good, after));
@@ -2036,9 +2056,26 @@ mod tests {
                 quiet: Duration::from_secs(59),
                 ..good
             },
+            Seen {
+                unread: true,
+                ..good
+            },
+            Seen {
+                unread: true,
+                quiet: UNREAD_PATIENCE - Duration::from_secs(1),
+                ..good
+            },
         ] {
             assert!(!may_sleep(&bad, after), "{bad:?}");
         }
+        let hung = Seen {
+            unread: true,
+            quiet: UNREAD_PATIENCE,
+            ..good
+        };
+        assert!(may_sleep(&hung, after));
+        // A longer sleep_after_secs still counts.
+        assert!(!may_sleep(&hung, UNREAD_PATIENCE * 2));
     }
 
     #[test]

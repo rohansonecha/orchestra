@@ -10,7 +10,8 @@ fi
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 source "$TESTS/lib/tmux-isolation.sh"
 trap orch_test_cleanup EXIT
-export BIN=/bin/true ORCHESTRA_E2E_LOCK="$HOME/lock" EVENTS="$HOME/events"
+export BIN="$HOME/build" ORCHESTRA_E2E_LOCK="$HOME/lock" EVENTS="$HOME/events"
+echo first > "$BIN"
 unset GITHUB_ACTIONS
 
 PASS=0; FAIL=0
@@ -25,6 +26,8 @@ cp -r "$TESTS/lib" "$TESTS/e2e.sh" "$T/"
 echo 'echo part' > "$T/delivery.sh"
 cat > "$T/one.sh" <<'EOF'
 echo start >> "$EVENTS"
+echo second > "$HOME/build"
+cat "$BIN" > "$HOME/tested"
 echo "$TMPDIR" > "$HOME/one.tmp"
 touch "$TMPDIR/left-behind"
 sleep 3 & # outlives the test, as a tmux server could
@@ -42,6 +45,7 @@ EOF
 RC=0; OUT="$(timeout 30 bash "$T/e2e.sh" 2>&1)" || RC=$?
 check "passes, and removes a test's temp dir when it ends" "$RC" 0
 check "finds every test" "$(grep -c '^e2e: 3 of 3 passed' <<<"$OUT" || true)" 1
+check "a build during the run does not change what is tested" "$(cat "$HOME/tested")" first
 check "a process left behind does not keep the lock" "$(flock -n "$ORCHESTRA_E2E_LOCK" echo free || echo held)" free
 
 rm "$T/two.sh" "$EVENTS"
