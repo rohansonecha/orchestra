@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::app::{self, PaneState};
 use crate::db::{BoardRead, Db, TaskRecord};
-use crate::outbox::OutRow;
+use crate::outbox::{self, OutRow};
 use crate::phases::Phases;
 use crate::session::{self, Backend, Session};
 use crate::switch;
@@ -408,6 +408,13 @@ pub fn activity(
         crate::watch::ensure();
         db.stuck_docs()
     });
+    // First, so that no message is drawn as queued once its agent has it.
+    let rows = db.outbox_rows();
+    let queued = rows.iter().filter(|r| r.state == outbox::QUEUED);
+    let waiting: HashSet<&str> = queued.map(|r| r.session_id.as_str()).collect();
+    for sess in waiting.into_iter().filter_map(crate::spawn::find_session) {
+        outbox::settle_queued(db, &sess);
+    }
     let mut outbox: HashMap<String, Vec<OutRow>> = HashMap::new();
     for mut row in db.outbox_rows() {
         let alive = || {

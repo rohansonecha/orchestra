@@ -10,11 +10,13 @@
 //   moved   sending ──▶ (removed) | held | failed
 //   command failed ──Discard──▶ (removed)
 //
-// A busy pi or Codex takes a typed message into a queue in memory, which ends
-// with it. Any of the above that such an agent took, but that its transcript
-// does not show yet, gets a row of its own:
+// A busy agent takes a typed message into a queue in memory, which ends with
+// it. Any of the above that such an agent took, but whose text its transcript
+// does not have yet, gets a row of its own. For Claude Code that is a message
+// sent while a `!` command or `/compact` runs:
 //
 //   moved   queued ──in the transcript──▶ (removed)
+//             ├────taken back with Up───▶ (removed)
 //             ├────its agent ended──────▶ held (all of them as one message)
 //             └────agent idle, not there▶ failed
 //
@@ -39,8 +41,8 @@ use crate::db::Db;
 use crate::delivery_log;
 use crate::history;
 use crate::lead::LockFile;
-use crate::message::Message;
-use crate::session::{self, Session};
+use crate::message::{self, Message};
+use crate::session::{self, Backend, Session};
 use crate::spawn;
 use crate::switch;
 
@@ -63,8 +65,7 @@ const QUEUED_SECS: u64 = 60;
 pub const SENDING: &str = "sending";
 pub const FAILED: &str = "failed";
 pub const HELD: &str = "held";
-/// Typed into a busy pi or Codex, which has not taken it into the conversation
-/// yet.
+/// Typed into a busy agent, whose transcript does not have it yet.
 pub const QUEUED: &str = "queued";
 pub const REPLY: &str = "reply";
 pub const NOTICE: &str = "notice";
@@ -104,6 +105,14 @@ struct Typed {
     mark: Mark,
     /// The agent's process (`commands::agent_process`), or empty.
     agent: String,
+    /// Whether the agent's screen lists it while it waits. Claude Code's is
+    /// not read for that, so the chat shows the row.
+    #[serde(default = "yes")]
+    on_screen: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl OutRow {
@@ -145,11 +154,15 @@ impl OutRow {
         self.typed().map_or_else(String::new, |t| t.agent)
     }
 
-    /// The state a chat shows. A queued message is on the screen of its agent
-    /// while that is `alive`: then None.
+    /// The state a chat shows. None for a queued message that the screen of
+    /// its agent lists, while that is `alive`: the chat has it from there.
     pub fn shown_state(&self, alive: impl Fn() -> bool) -> Option<&str> {
         match self.state.as_str() {
-            QUEUED => (!alive()).then_some(HELD),
+            QUEUED if !alive() => Some(HELD),
+            QUEUED => match self.typed() {
+                Some(typed) if !typed.on_screen => Some(QUEUED),
+                _ => None,
+            },
             state => Some(state),
         }
     }
@@ -371,8 +384,9 @@ pub fn send_moved(session_id: &str, id: &str) {
     }
 }
 
-/// Keep a message that a busy pi or Codex took, but has not taken into its
-/// conversation. `mark`: where its transcript ended before it was typed.
+/// Keep a message that a busy agent took, but whose text its transcript does
+/// not have: of Claude Code one that it queued without the text. `mark`: where
+/// the transcript ended before it was typed.
 pub fn keep_typed(sess: &Session, mark: Mark, message: &Message) {
     let agent = match sess.remote {
         true => String::new(),
@@ -385,7 +399,11 @@ pub fn keep_typed(sess: &Session, mark: Mark, message: &Message) {
         &message.encode(),
         QUEUED,
     );
-    row.typed = as_json(&Typed { mark, agent });
+    row.typed = as_json(&Typed {
+        mark,
+        agent,
+        on_screen: sess.backend != Backend::Claude,
+    });
     with_db("keep a queued message", |db| db.outbox_add(&row));
     crate::watch::ensure();
 }
@@ -490,27 +508,53 @@ fn taken(rows: &[String], queued: &[String]) -> Vec<bool> {
         .collect()
 }
 
+/// `taken` for Claude Code, which puts tags and line breaks around a paste:
+/// compared without both. A whole row first, then a part of one, since text
+/// already in the input box joins a message.
+fn claude_taken(rows: &[String], queued: &[String]) -> Vec<bool> {
+    let plain = |t: &String| commands::squash(&message::without_tags(t));
+    let mut rows: Vec<String> = rows.iter().map(plain).collect();
+    let queued: Vec<String> = queued.iter().map(plain).collect();
+    let mut done: Vec<bool> = queued
+        .iter()
+        .map(|text| {
+            if text.is_empty() {
+                return true;
+            }
+            let row = rows.iter_mut().find(|r| *r == text);
+            row.map(|r| r.clear()).is_some()
+        })
+        .collect();
+    for (text, done) in queued.iter().zip(&mut done).filter(|(_, d)| !**d) {
+        if let Some(row) = rows.iter_mut().find(|r| r.contains(text)) {
+            *row = row.replacen(text, "", 1);
+            *done = true;
+        }
+    }
+    done
+}
+
 /// Remove the queued messages that the agent of `sess` has taken into its
-/// conversation, and return the others. All of them, unchanged, when its
-/// transcript cannot be read.
+/// conversation, or that Rohan took back, and return the others. All of them,
+/// unchanged, when its transcript cannot be read.
 pub fn settle_queued(db: &Db, sess: &Session) -> Vec<OutRow> {
     let rows = db.outbox_queued(&sess.id);
     if rows.is_empty() {
         return rows;
     }
     match commands::current_transcript(sess) {
-        Some(path) => settle_queued_at(db, rows, &path),
+        Some(path) => settle_queued_at(db, rows, &path, sess.backend),
         None => rows,
     }
 }
 
-/// What a transcript has after one mark: the texts of its `user` rows, and the
-/// mark at its end.
-type Since = (Vec<String>, Mark);
+/// What a transcript says after one mark about the messages typed, and the mark
+/// at its end.
+type Since = (Vec<history::Told>, Mark);
 
-/// `user` rows after each of `marks`. None when the file cannot be read, or
-/// grew between the reads.
-fn read_since(path: &Path, marks: &[Mark]) -> Option<Vec<Since>> {
+/// The rows about typed messages after each of `marks`. None when the file
+/// cannot be read, or grew between the reads.
+fn read_since(path: &Path, marks: &[Mark], backend: Backend) -> Option<Vec<Since>> {
     let mut read: Vec<Since> = Vec::new();
     for mark in marks {
         let (rows, end) = commands::rows_since(path, mark)?;
@@ -520,31 +564,49 @@ fn read_since(path: &Path, marks: &[Mark]) -> Option<Vec<Since>> {
         {
             return None;
         }
-        let texts = rows.iter().filter_map(history::user_row_text).collect();
-        read.push((texts, end));
+        let told = |row| match backend {
+            Backend::Claude => history::claude_row(row),
+            Backend::Pi | Backend::Codex => history::user_row_text(row).map(history::Told::Has),
+        };
+        read.push((rows.iter().filter_map(told).collect(), end));
     }
     Some(read)
 }
 
-fn settle_queued_at(db: &Db, mut rows: Vec<OutRow>, path: &Path) -> Vec<OutRow> {
+fn settle_queued_at(db: &Db, mut rows: Vec<OutRow>, path: &Path, backend: Backend) -> Vec<OutRow> {
     let typed: Option<Vec<Typed>> = rows.iter().map(OutRow::typed).collect();
     let Some(typed) = typed else {
         return rows;
     };
     let marks: Vec<Mark> = typed.iter().map(|t| t.mark.clone()).collect();
-    let Some(since) = (0..5).find_map(|_| read_since(path, &marks)) else {
+    let Some(since) = (0..5).find_map(|_| read_since(path, &marks, backend)) else {
         return rows;
     };
-    // A `user` row counts only for the messages typed before it: the rows
+    // A row counts only for the messages typed before it: the rows
     // between one message and the next, for the messages up to that one.
     let mut done = vec![false; rows.len()];
     for i in 0..rows.len() {
-        let later = since.get(i + 1).map_or(0, |(texts, _)| texts.len());
-        let texts = &since[i].0;
-        let between = &texts[..texts.len().saturating_sub(later)];
+        let later = since.get(i + 1).map_or(0, |(told, _)| told.len());
+        let told = &since[i].0;
+        let between = &told[..told.len().saturating_sub(later)];
+        if between.contains(&history::Told::TakenBack) {
+            done[..=i].fill(true);
+            continue;
+        }
+        let texts: Vec<String> = between
+            .iter()
+            .filter_map(|t| match t {
+                history::Told::Has(text) => Some(text.clone()),
+                history::Told::TakenBack => None,
+            })
+            .collect();
         let open: Vec<usize> = (0..=i).filter(|j| !done[*j]).collect();
         let queued: Vec<String> = open.iter().map(|j| rows[*j].message().plain()).collect();
-        for (j, had) in open.into_iter().zip(taken(between, &queued)) {
+        let had = match backend {
+            Backend::Claude => claude_taken(&texts, &queued),
+            Backend::Pi | Backend::Codex => taken(&texts, &queued),
+        };
+        for (j, had) in open.into_iter().zip(had) {
             done[j] = had;
         }
     }
@@ -567,6 +629,16 @@ fn settle_queued_at(db: &Db, mut rows: Vec<OutRow>, path: &Path) -> Vec<OutRow> 
     let mut keep = done.iter().map(|d| !d);
     rows.retain(|_| keep.next() == Some(true));
     rows
+}
+
+/// The messages that the agent in tmux session `name` has in its queue and
+/// that only the outbox knows, oldest first.
+pub fn queued_messages(name: &str) -> Vec<Message> {
+    let (Some(sess), Ok(db)) = (spawn::find_session(name), Db::open_default()) else {
+        return Vec::new();
+    };
+    let rows = settle_queued(&db, &sess);
+    rows.iter().map(OutRow::message).collect()
 }
 
 /// What `requeue` found.
@@ -932,7 +1004,8 @@ impl Drop for Settling {
 fn look_at_queue(db: &Db, sess: &Session) {
     // The screen first: what it no longer shows is in the transcript by then.
     let idle = matches!(try_pane_state(&sess.name), Ok(PaneState::Idle));
-    let none_shown = commands::capture(&sess.name).is_some_and(|s| screen_queue(&s).is_empty());
+    let none_shown = commands::capture(&sess.name)
+        .is_some_and(|s| screen_queue(&s).is_empty() && !commands::shows_claude_queue(&s));
     if requeue(db, sess) != Queue::Later || !idle || !none_shown {
         return;
     }
@@ -1070,7 +1143,6 @@ fn send_held(mut sess: Session, rows: Vec<OutRow>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::Backend;
 
     #[test]
     fn notice_to_a_stopped_session_is_held() {
@@ -1364,6 +1436,7 @@ mod tests {
             row.typed = as_json(&Typed {
                 mark: commands::mark_at(Some(self.file())),
                 agent: agent.into(),
+                on_screen: true,
             });
             assert!(db.outbox_add(&row).unwrap());
         }
@@ -1372,6 +1445,134 @@ mod tests {
     impl Drop for PiSession {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.0.pi_session_dir());
+        }
+    }
+
+    /// A Claude Code session with a transcript of its own, removed when
+    /// dropped.
+    struct ClaudeSession {
+        sess: Session,
+        file: std::path::PathBuf,
+        _cwd: tempfile::TempDir,
+    }
+
+    impl ClaudeSession {
+        fn new(name: &str) -> Self {
+            let cwd = tempfile::tempdir().unwrap();
+            let path = cwd.path().to_string_lossy().to_string();
+            let dir = history::claude_project_dir(&path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let sess = Session::new(name.into(), "p".into(), path, Backend::Claude);
+            let file = dir.join(format!("{}.jsonl", sess.id));
+            let own = Self {
+                sess,
+                file,
+                _cwd: cwd,
+            };
+            own.write(&serde_json::json!({"type": "user",
+                "message": {"role": "user", "content": "start"}}));
+            own
+        }
+
+        fn write(&self, row: &serde_json::Value) {
+            use std::io::Write;
+            let mut f = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&self.file)
+                .unwrap();
+            writeln!(f, "{row}").unwrap();
+        }
+
+        fn queue_op(&self, operation: &str) {
+            self.write(&serde_json::json!({"type": "queue-operation", "operation": operation}));
+        }
+
+        /// `text` was typed into it just now.
+        fn typed(&self, db: &Db, text: &str) {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut row = OutRow::new(id, &self.sess.id, MOVED, text, QUEUED);
+            row.typed = as_json(&Typed {
+                mark: commands::mark_at(Some(self.file.clone())),
+                agent: "1 0".into(),
+                on_screen: false,
+            });
+            assert!(db.outbox_add(&row).unwrap());
+        }
+    }
+
+    impl Drop for ClaudeSession {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(self.file.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn claude_taken_matches_whole_rows_first() {
+        let taken = |rows: &[&str], queued: &[&str]| {
+            let own = |t: &[&str]| t.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+            super::claude_taken(&own(rows), &own(queued))
+        };
+        let queued = ["ok", "looks ok too"];
+        assert_eq!(taken(&["looks ok too", "ok"], &queued), [true, true]);
+        assert_eq!(taken(&["looks ok too"], &queued), [false, true]);
+        assert_eq!(taken(&["yes"], &["yes", "yes"]), [true, false]);
+        let tagged = "see\n\n<pasted_content id=\"1\">\na\nb\n</pasted_content>\n";
+        assert_eq!(taken(&[tagged], &["see a\nb"]), [true]);
+        assert_eq!(taken(&["draft one"], &["one", ""]), [true, true]);
+    }
+
+    #[test]
+    fn a_claude_message_is_settled_by_its_row() {
+        let db = Db::open_in_memory().unwrap();
+        let s = ClaudeSession::new("claude-settle");
+        s.typed(&db, "apple");
+        s.queue_op("enqueue");
+        s.queue_op("dequeue");
+        assert_eq!(texts(&settle_queued(&db, &s.sess)), ["apple"]);
+        s.write(
+            &serde_json::json!({"type": "user", "promptSource": "queued",
+            "message": {"role": "user", "content": "apple"}}),
+        );
+        assert!(settle_queued(&db, &s.sess).is_empty());
+        assert!(db.outbox_rows().is_empty());
+    }
+
+    #[test]
+    fn a_message_taken_back_is_settled() {
+        let db = Db::open_in_memory().unwrap();
+        let s = ClaudeSession::new("claude-taken-back");
+        s.typed(&db, "one");
+        s.queue_op("enqueue");
+        s.typed(&db, "two");
+        s.queue_op("enqueue");
+        s.queue_op("popAll");
+        s.typed(&db, "three");
+        s.queue_op("enqueue");
+        assert_eq!(texts(&settle_queued(&db, &s.sess)), ["three"]);
+    }
+
+    #[test]
+    fn a_queued_row_is_shown_only_when_no_screen_lists_it() {
+        let mut row = OutRow::new("q".into(), "s", MOVED, "hi", QUEUED);
+        let typed = |on_screen| {
+            as_json(&Typed {
+                mark: commands::mark_at(None),
+                agent: "1 0".into(),
+                on_screen,
+            })
+        };
+        let mut before: serde_json::Value = serde_json::from_str(&typed(false)).unwrap();
+        before.as_object_mut().unwrap().remove("on_screen");
+        for (typed, shown) in [
+            (typed(true), None),
+            (typed(false), Some(QUEUED)),
+            (before.to_string(), None),
+            (String::new(), None),
+        ] {
+            row.typed = typed;
+            assert_eq!(row.shown_state(|| true), shown, "{}", row.typed);
+            assert_eq!(row.shown_state(|| false), Some(HELD), "{}", row.typed);
         }
     }
 

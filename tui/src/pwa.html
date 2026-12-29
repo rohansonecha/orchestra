@@ -603,8 +603,8 @@ async function openTask(id) {
   await loadMessages(id, true);
 }
 
-// Messages that did not reach the agent yet (the outbox): being sent, not
-// delivered, or held until the agent runs.
+// Messages that the agent has not taken in yet (the outbox): in its queue, being
+// sent, not delivered, or held until the agent runs.
 function outboxHtml(rows) {
   const pinned = (state, label) => {
     const of = rows.filter(m => m.state === state);
@@ -619,6 +619,7 @@ function outboxHtml(rows) {
       `<div class="not-delivered">Not delivered: ${esc(m.error)}</div>` +
       `<div class="outbox-actions">${m.kind === 'command' ? '' : button(m, 'resend', 'Resend')}${button(m, 'discard', 'Discard')}</div>`
     ).join('') +
+    pinned('queued', "Queued · taken in at the agent's next step") +
     pinned('sending', 'Sending…');
 }
 

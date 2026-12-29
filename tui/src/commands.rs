@@ -527,6 +527,11 @@ fn strip_escapes(screen_e: &str, drop_dim: bool) -> String {
 /// Claude Code's placeholder in its input box while messages are queued.
 const CLAUDE_QUEUE_PLACEHOLDER: &str = "Press up to edit queued messages";
 
+/// Whether Claude Code's input box says that messages wait in its queue.
+pub(crate) fn shows_claude_queue(screen: &str) -> bool {
+    input_box(&strip_codes(screen)).is_some_and(|b| b.contains(CLAUDE_QUEUE_PLACEHOLDER))
+}
+
 /// The input box text on a screen captured with escape codes (`-e`),
 /// without dim text (Claude Code's suggested next prompt, which is not
 /// something the user typed) and without the prompt marker.
@@ -942,11 +947,6 @@ fn new_rows(sess: &Session, m: &Mark) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Whether the transcript holds `text`, written after `m`.
-fn received(sess: &Session, m: &Mark, text: &str) -> bool {
-    row_is(&new_rows(sess, m), text)
-}
-
 /// Whether Claude Code has written its summary of the conversation since `m`.
 fn compacted(sess: &Session, m: &Mark) -> bool {
     new_rows(sess, m).iter().any(|r| {
@@ -1018,6 +1018,9 @@ const REMOTE_BOX_WAIT: Duration = Duration::from_secs(180);
 const REMOTE_RECEIPT_WAIT: Duration = Duration::from_secs(45);
 /// No input box for this long after a command: the command opened a panel.
 const PANEL_WAIT: Duration = Duration::from_millis(1500);
+/// How long Claude Code's input box must say that messages wait before that
+/// alone counts: a turn's own queue row, with the text, comes sooner.
+const QUEUED_WAIT: Duration = Duration::from_secs(2);
 /// How long pi or Codex may take to show that it took a typed message.
 const BOX_CLEAR_WAIT: Duration = Duration::from_secs(3);
 /// How long a typed message may stand in the input box after the last Enter.
@@ -1749,7 +1752,11 @@ fn send_checked_now(
     };
     let taken = match (sess, &m, backend) {
         (Some(s), Some(m), Backend::Claude) => {
-            wait_for_receipt(name, &pane, s, m, text, entered, receipt_wait)
+            wait_for_receipt(name, &pane, s, m, text, entered, receipt_wait).map(|receipt| {
+                if receipt == Receipt::Queued {
+                    crate::outbox::keep_typed(s, m.clone(), message);
+                }
+            })
         }
         // Not an agent orchestra can read: only its box can tell.
         _ if ready == Ready::Unknown => match !entered || unsent(&pane.target, text) {
@@ -1873,7 +1880,17 @@ impl TypedText {
     }
 }
 
-/// Wait until the transcript of `sess` holds `text`, written after `m`.
+/// How Claude Code took a typed message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Receipt {
+    /// Its transcript has the text, or it was a command.
+    Taken,
+    /// It waits in the queue, and the transcript does not have its text.
+    Queued,
+}
+
+/// Wait until the transcript of `sess` holds `text`, written after `m`, or
+/// Claude Code says that the message waits in its queue.
 /// Presses no key: a question may have opened. Unless Enter was pressed
 /// (`entered`), only the transcript counts: a screen without the text may be
 /// that question, not a command that ran. Once `pane` is gone it waits only
@@ -1886,12 +1903,13 @@ fn wait_for_receipt(
     text: &str,
     entered: bool,
     receipt_wait: Duration,
-) -> Result<(), SendError> {
+) -> Result<Receipt, SendError> {
     let no_receipt = entered && leaves_no_row(text);
     let mut typed = TypedText::new();
     let mut read_at: Option<Instant> = None;
     let mut covered_since: Option<Instant> = None;
     let mut gone_since: Option<Instant> = None;
+    let (mut left_box, mut says_queued) = (false, false);
     loop {
         // The screen first: reading it can take long, and the transcript has
         // the last word.
@@ -1900,21 +1918,30 @@ fn wait_for_receipt(
             if gone_since.is_none() && pane.gone() {
                 gone_since = Some(Instant::now());
             }
-            let seen = capture_at(&pane.target).map(|screen| still_in_box(&screen, text));
+            let screen = capture_at(&pane.target);
+            let seen = screen.as_ref().map(|s| still_in_box(s, text));
             typed.seen(seen == Some(Some(true)));
+            left_box = seen == Some(Some(false));
+            says_queued = screen.is_some_and(|s| shows_claude_queue(&s));
             match seen.filter(|_| no_receipt) {
-                Some(Some(false)) => return Ok(()),
+                Some(Some(false)) => return Ok(Receipt::Taken),
                 // A panel the command opened covers the box.
                 Some(None) => {
                     if covered_since.get_or_insert_with(Instant::now).elapsed() >= PANEL_WAIT {
-                        return Ok(());
+                        return Ok(Receipt::Taken);
                     }
                 }
                 Some(Some(true)) | None => covered_since = None,
             }
         }
-        if received(sess, m, text) {
-            return Ok(());
+        let rows = new_rows(sess, m);
+        if row_is(&rows, text) {
+            return Ok(Receipt::Taken);
+        }
+        let without_text = rows.iter().any(history::queued_without_text);
+        let says_so = says_queued && typed.typed_at.elapsed() >= QUEUED_WAIT;
+        if entered && left_box && (without_text || says_so) {
+            return Ok(Receipt::Queued);
         }
         if gone_since.is_some_and(|t| t.elapsed() >= GONE_WAIT) {
             return Err(stopped_while_typing(name, entered));
@@ -2414,20 +2441,27 @@ fn pull_queued_into(
     };
     match backend {
         Backend::Claude => {
-            let Some(path) = transcript else {
-                return Ok(());
-            };
-            // The exact texts, from the transcript: the screen shows only
-            // what fits, wrapped, with pastes collapsed.
-            let pending = history::claude_pending(path);
+            // The exact texts, from the outbox and the transcript: the screen
+            // shows only what fits, wrapped, with pastes collapsed.
+            let kept = crate::outbox::queued_messages(name);
+            let logged = transcript.map(history::claude_pending).unwrap_or_default();
+            let pending: Vec<String> = kept
+                .iter()
+                .map(Message::plain)
+                .chain(logged.iter().cloned())
+                .collect();
             if pending.is_empty() {
                 return Ok(());
             }
             key("Up")?;
             let text = wait_box()?;
             let mut popped = false;
-            for _ in 0..20 {
-                if history::claude_last_queue_op(path).as_deref() == Some("popAll") {
+            for _ in 0..transcript.map_or(0, |_| 20) {
+                if transcript
+                    .and_then(history::claude_last_queue_op)
+                    .as_deref()
+                    == Some("popAll")
+                {
                     popped = true;
                     break;
                 }
@@ -2438,10 +2472,9 @@ fn pull_queued_into(
             let taken = popped || box_holds_all(&text, &pending);
             if taken {
                 out.count = pending.len();
-                out.texts = pending
-                    .iter()
-                    .map(|t| Message::from_transcript(t))
-                    .collect();
+                out.texts = kept;
+                out.texts
+                    .extend(logged.iter().map(|t| Message::from_transcript(t)));
             } else {
                 // Up recalled something else (or the queue went in): keep
                 // what came back rather than delete it.
@@ -3605,6 +3638,20 @@ mod tests {
     fn typed_in_box_drops_claude_queue_placeholder() {
         let screen = format!("{RULE30}\n❯ Press up to edit queued messages\n{RULE30}\n");
         assert_eq!(typed_in_box(&screen), "");
+    }
+
+    #[test]
+    fn the_box_says_that_messages_wait() {
+        let screen = |above: &str, input: &str| {
+            format!("! sleep 15\n  ⎿  Running… (3s)\n{above}\n{RULE30}\n❯ {input}\n{RULE30}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt\n")
+        };
+        let queued = "❯ say the word apple\n  ⎿  Queued · ctrl+x ctrl+s to send now";
+        assert!(shows_claude_queue(&screen(
+            queued,
+            CLAUDE_QUEUE_PLACEHOLDER
+        )));
+        assert!(!shows_claude_queue(&screen(queued, "")));
+        assert!(!shows_claude_queue(&screen(CLAUDE_QUEUE_PLACEHOLDER, "")));
     }
 
     #[test]

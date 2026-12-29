@@ -301,18 +301,26 @@ const seen = new Map(); // outbox id: the last item when the row was first seen
 const MAX_SEEN = 200;
 const words = text => (text || '').replace(/\s+/g, ' ').trim();
 
-/** `outbox` without the rows being sent that the agent has already: a message
- *  of the user with the same text, newer than the row, or one in `queued`. An
- *  equal text from before does not count ("yes", sent twice), nor one that
- *  another row took. Newer: it came after the row was first seen, or its time
- *  says so, as when the page sees both for the first time at once. */
+/** `outbox` without the rows being sent, or in the agent's queue, that the
+ *  agent has already: a message of the user with the same text, newer than the
+ *  row, or one in `queued`. An equal text from before does not count ("yes",
+ *  sent twice), nor one that another row took. Newer: it came after the row was
+ *  first seen, or its time says so, as when the page sees both for the first
+ *  time at once. A message that the agent queued has a moment two rows: the one
+ *  being sent is left out. */
 export function undelivered(outbox, items, queued = []) {
   const taken = new Set();
   const waiting = queued.map(words);
+  const kept = outbox.filter(row => row.state === 'queued');
   const out = outbox.filter(row => {
     if (!seen.has(row.id)) seen.set(row.id, items.length ? items[items.length - 1].id : null);
-    if (row.state !== 'sending') return true;
+    if (row.state !== 'sending' && row.state !== 'queued') return true;
     const mark = seen.get(row.id), text = words(row.text);
+    if (row.state === 'sending') {
+      // Before the items: the queued row needs the message's own.
+      const twin = kept.findIndex(k => words(k.text) === text && (k.at || 0) >= (row.at || 0));
+      if (twin >= 0) { kept.splice(twin, 1); return false; }
+    }
     const at = items.findIndex(i => i.id === mark);
     // Without its mark (that item is gone) only the times tell.
     const from = mark === null ? 0 : at < 0 ? items.length : at + 1;

@@ -703,7 +703,7 @@ pub fn switch_when_free(
         outbox::fail_queued(&db, sess);
     }
     // One that the agent before did not take goes before the new one: also
-    // what waited in the queue of a pi or Codex that is the same agent now.
+    // what waited in the queue of an agent that is the same one now.
     let older = (db.outbox_moved(&id).iter()).any(|r| moved.as_deref() != Some(r.id.as_str()))
         || !db.outbox_queued(&id).is_empty();
     if older {
@@ -955,14 +955,11 @@ pub fn switch(sess: &mut Session, target: &Target) -> Result<Switched, String> {
         }
     }
 
-    let (queued, waiting) = match (&current, sess.backend) {
-        (Some(p), Backend::Claude) => (still_queued(p, sess.segments.last()), Vec::new()),
-        (None, Backend::Claude) => (Vec::new(), Vec::new()),
-        _ => {
-            let rows = outbox::settle_queued(&Db::open_default()?, sess);
-            (rows.iter().map(|r| r.message().plain()).collect(), rows)
-        }
-    };
+    let waiting = outbox::settle_queued(&Db::open_default()?, sess);
+    let mut queued: Vec<String> = waiting.iter().map(|r| r.message().plain()).collect();
+    if let (Some(p), Backend::Claude) = (&current, sess.backend) {
+        queued.extend(still_queued(p, sess.segments.last()));
+    }
 
     let cwd = sess.worktree_path.clone();
     // Reuse the target agent's own earlier transcript if there is one.

@@ -3148,6 +3148,13 @@ impl App {
         }
     }
 
+    /// Whether the agent of session `sid` has messages in its queue that only
+    /// the outbox knows.
+    fn agent_queue_row(&self, sid: &str) -> bool {
+        let rows = self.outbox.get(sid);
+        rows.is_some_and(|rows| rows.iter().any(|r| r.state == outbox::QUEUED))
+    }
+
     /// Whether the selected task's agent is working with messages queued
     /// for it (Claude Code's queue, pi/Codex on-screen queue, or replies
     /// still being delivered).
@@ -3163,6 +3170,7 @@ impl App {
             return false;
         }
         !act.queued.is_empty()
+            || self.agent_queue_row(&s.id)
             || self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
                 lines
@@ -3173,8 +3181,8 @@ impl App {
 
     /// Whether the agent the chat shows has messages queued for it that Up
     /// can take back: undelivered replies (typed here, or failed from the
-    /// phone), pi/Codex's on-screen queue, or Claude Code's transcript queue
-    /// (as cached for the chat).
+    /// phone), pi/Codex's on-screen queue, or Claude Code's queue (from its
+    /// transcript, as cached for the chat, or from the outbox).
     pub(crate) fn rhs_has_queued(&self) -> bool {
         let Some(idx) = self.rhs_session() else {
             return false;
@@ -3189,6 +3197,7 @@ impl App {
             .activity
             .get(&s.name)
             .is_some_and(|a| !a.queued.is_empty())
+            || self.agent_queue_row(&s.id)
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
                 lines
                     .iter()
@@ -3222,7 +3231,19 @@ impl App {
         }
         let (pending, delivered) = self.rhs_pending_texts(idx);
         kanban_view::add_queued(&mut lines, pending);
+        let rows = self.outbox.get(&self.sessions[idx].id);
+        // A reply that the agent only queued is drawn from its row, below.
+        let mut kept: Vec<String> = rows
+            .into_iter()
+            .flatten()
+            .filter(|r| r.state == outbox::QUEUED)
+            .map(|r| squash(&r.message().plain()))
+            .collect();
         for t in delivered {
+            if let Some(at) = kept.iter().position(|k| *k == squash(&t)) {
+                kept.remove(at);
+                continue;
+            }
             if !lines.iter().any(|l| {
                 l.kind == kanban_view::PreviewKind::Queued && squash(&l.text) == squash(&t)
             }) {
@@ -3232,7 +3253,6 @@ impl App {
                 });
             }
         }
-        let rows = self.outbox.get(&self.sessions[idx].id);
         for row in rows.into_iter().flatten() {
             // This process's own replies are drawn from `sending` above.
             let me = session::this_process();
@@ -3362,6 +3382,7 @@ impl App {
             self.activity
                 .get(&name)
                 .is_some_and(|a| !a.queued.is_empty())
+                || self.agent_queue_row(&sid)
                 || self.preview_cache.get(&sid).is_some_and(|(_, l)| {
                     l.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued)
                 });
@@ -3414,6 +3435,9 @@ impl App {
             self.activity_scanned = None;
             if let Some(a) = self.activity.get_mut(&p.session) {
                 a.queued.clear();
+            }
+            if let Some(rows) = self.outbox.get_mut(&p.sid) {
+                rows.retain(|r| r.state != outbox::QUEUED);
             }
             let commands::Pulled {
                 texts,
@@ -9267,18 +9291,20 @@ pub(crate) mod tests {
                 ],
             ),
         );
+        let row = OutRow::new("q1".into(), &sid, outbox::MOVED, "two", outbox::QUEUED);
+        app.outbox.insert(sid.clone(), vec![row]);
         assert!(app.rhs_has_queued());
         app.pulled_tx
             .send(PulledQueue {
                 session: name,
                 sid: sid.clone(),
-                result: pulled(&["queued one"], None),
+                result: pulled(&["queued one", "two"], None),
             })
             .unwrap();
         app.poll_pulled();
         assert!(!app.rhs_has_queued());
         let texts: Vec<String> = app
-            .preview_lines_for(idx)
+            .rhs_chat_lines(idx)
             .into_iter()
             .map(|l| l.text)
             .collect();
@@ -9341,6 +9367,39 @@ pub(crate) mod tests {
         assert_eq!(app.outbox[&sid].len(), 3);
         assert!(!app.rhs_has_queued());
         assert!(app.status_message.starts_with("Took back"));
+    }
+
+    #[test]
+    fn a_message_in_claudes_queue_is_drawn() {
+        use kanban_view::PreviewKind;
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let (sid, name) = (app.sessions[idx].id.clone(), app.sessions[idx].name.clone());
+        let row = |id: &str| OutRow::new(id.into(), &sid, outbox::MOVED, "apple", outbox::QUEUED);
+        app.outbox.insert(sid.clone(), vec![row("q1")]);
+        let drawn = |app: &mut App, text: &str| {
+            let line = PreviewLine {
+                kind: PreviewKind::UserText,
+                text: text.into(),
+            };
+            app.preview_cache.insert(sid.clone(), (None, vec![line]));
+            let lines = app.rhs_chat_lines(idx).into_iter();
+            lines
+                .filter(|l| l.text == "apple")
+                .map(|l| l.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(&mut app, "earlier"), [PreviewKind::Queued]);
+        assert!(app.rhs_has_queued());
+        // An equal message from before is another one.
+        let (user, queued) = (PreviewKind::UserText, PreviewKind::Queued);
+        assert_eq!(drawn(&mut app, "apple"), [user, queued]);
+        // Just sent from here: not drawn a second time as a sent reply.
+        let sent = (Message::typed("apple"), Instant::now(), 1);
+        app.delivered.insert(name, vec![sent]);
+        assert_eq!(drawn(&mut app, "apple"), [user, queued]);
+        app.outbox.insert(sid.clone(), vec![row("q1"), row("q2")]);
+        assert_eq!(drawn(&mut app, "apple"), [user, queued, queued]);
     }
 
     #[test]
