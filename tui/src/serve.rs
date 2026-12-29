@@ -946,6 +946,8 @@ fn api_messages(id: &str) -> (u16, &'static str, Vec<u8>) {
             session::follow_claude_rotation(s);
         });
     }
+    // Before the thread is read, so that a message is not in both.
+    outbox::settle_queued(&db, s);
     let task = db.task_for_session(&s.id).map(|(t, _)| t);
     let t = task.as_ref();
     let procs = session::claude_procs();

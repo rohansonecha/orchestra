@@ -966,6 +966,23 @@ kept_are() { [ "$(queued_rows)" = "$1" ]; }
 # kept_is <case> <rows>: within 10 s.
 kept_is() { until_true 10 kept_are "$2" || true; check "$1: queued" "$(queued_rows)" "$2"; }
 
+# once_taken <text>: how the first answer to the phone page that has <text> in
+# the thread shows it. The thread joins messages that follow each other.
+once_taken() {
+    local seen
+    for _ in $(seq 100); do
+        seen="$(messages | python3 -c '
+import json, sys
+chat, text = json.load(sys.stdin), sys.argv[1]
+if any(m["role"] == "user" and text in m["text"] for m in chat["messages"]):
+    queued = any(m["state"] == "queued" and m["text"] == text for m in chat["outbox"])
+    print("user, and queued" if queued else "user, not queued")' "$1")"
+        [ -z "$seen" ] || break
+        sleep 0.1
+    done
+    echo "$seen"
+}
+
 # Claude Code's transcript has no text of a message sent during a `!` command.
 test_local() {
     echo "--- a message during a command of Claude Code's own ---"
@@ -987,6 +1004,8 @@ print(*(m["state"] + ":" + m["text"] for m in json.load(sys.stdin)["outbox"]))')
     sleep 16
     check "b: still queued" "$(queued_rows) $(user_rows "one a")" "$two 0"
     touch "$HOME/fake-local-done"
+    # Before the watcher's next look, which also settles the rows.
+    check "b: the phone page has it once taken in, no longer as queued" "$(once_taken "two a")" "user, not queued"
     check "b: no row left" "$(rows_left)" ""
     check "b: each once" "$(user_rows "one a") $(user_rows "two a")" "1 1"
 
