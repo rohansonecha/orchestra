@@ -1321,10 +1321,7 @@ impl Link {
         }
         show(bytes);
         self.active = Instant::now();
-        // Output that is shown again says nothing about what was typed since.
-        if self.replay_to.is_none() {
-            self.unread = false;
-        }
+        self.unread = false;
         self.out = at + bytes.len() as u64;
         if self.replay_to.is_some_and(|to| self.out >= to) {
             self.replay_to = None;
