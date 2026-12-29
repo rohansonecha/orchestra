@@ -8,12 +8,12 @@
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
 #                                     rebuilt, marks, suspend, broken, stall,
-#                                     stop, queued, local, switched, switched_held,
-#                                     switched_twice, memory)
+#                                     stop, queued, local, shell_mode, switched,
+#                                     switched_held, switched_twice, memory)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices rebuilt marks suspend broken stall stop queued local switched switched_held switched_twice memory"
+PARTS="send refused unconfirmed phone images first board notices rebuilt marks suspend broken stall stop queued local shell_mode switched switched_held switched_twice memory"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -1039,6 +1039,25 @@ print(*(m["state"] + ":" + m["text"] for m in json.load(sys.stdin)["outbox"]))')
     until_true 10 arrived "one f" || true
     until_true 10 outbox_is "1=1" 0 || true
     check "f: queued with its text: no row" "$(queued_rows) $(count "one f" "$TRANSCRIPT")" " 1"
+}
+
+# An interrupted `!` command stands in Claude Code's input box again.
+test_shell_mode() {
+    echo "--- a shell command in the input box ---"
+    local text
+    reset chat
+    send "first"
+    check "shell mode: starts" "$RC" 0
+    for text in "! ls" "$(printf '! ls\necho two\necho three')"; do
+        : > "$HOME/fake-entered"
+        tmux set-buffer -b shell -- "$text"
+        tmux paste-buffer -p -r -d -b shell -t =fake:
+        check "shell mode: the box has it" "$(until_true 5 screen_has "! for shell mode" && echo yes)" yes
+        RC=0; OUT="$("$BIN" send fake "say hi" 2>&1)" || RC=$?
+        check "shell mode: sent" "$RC" 0
+        check "shell mode: only the message is entered" "$(entered)" "say hi"
+    done
+    check "shell mode: two messages" "$(user_rows "say hi") $(user_rows "<bash-input>")" "2 0"
 }
 # agent_rows <pi|codex|claude> <user|assistant> <text>...: the rows of that role
 # in the files of that agent that hold every <text>; of Claude Code in the file

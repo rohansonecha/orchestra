@@ -548,6 +548,31 @@ try {
     await page.reload();
     await ended();
   });
+  await step('a message after a stopped "!" command is not part of it', async () => {
+    const out = page.locator('.shell-out', { hasText: 'Waiting for the code' });
+    const activity = page.locator('.activity', { hasText: 'Working…' });
+    const interrupted = page.locator('.thread .note', { hasText: 'Interrupted' });
+    await box().fill('! echo "Waiting for the code"; while :; do sleep 0.2; done');
+    await send();
+    await show(out);
+    await show(activity);
+    await button('Stop the agent').click();
+    await activity.waitFor({ state: 'detached', timeout: 5000 });
+    await show(interrupted);
+    await shot('a stopped command');
+    // Longer than a command that only left the screen is kept.
+    const end = Date.now() + 11000;
+    while (Date.now() < end) {
+      assert.deepEqual([await out.count(), await interrupted.count(), await activity.count()], [1, 1, 0]);
+      await new Promise(r => setTimeout(r, 500));
+    }
+    await box().fill('say hi');
+    await send();
+    await show(answer('say hi'));
+    await gone(out);
+    await gone(interrupted);
+    assert.equal(await page.locator('.shell-out, .msg.user .mono', { hasText: 'say hi' }).count(), 0);
+  });
 
   await step('a prompt without options', async () => {
     const terminal = () => page.getByLabel('Terminal', { exact: true }).or(page.getByRole('button', { name: 'Terminal', exact: true }))

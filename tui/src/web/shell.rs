@@ -7,6 +7,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Value};
+
 use super::pane;
 use crate::app;
 use crate::commands;
@@ -14,6 +16,9 @@ use crate::session;
 
 /// How much of an output is shown: its last bytes.
 const TAIL: u64 = 16 * 1024;
+/// A command that left the screen was interrupted when the agent is between
+/// turns for this long and the transcript still does not have it.
+const INTERRUPTED: Duration = Duration::from_millis(1500);
 /// What stands before an output's first line; the others are indented as far.
 const FIRST: &str = "  ⎿  ";
 
@@ -155,7 +160,8 @@ fn tail(path: &Path) -> Option<String> {
 }
 
 /// The running command of a chat between two looks. It stays a moment after
-/// it left the screen, until the transcript has it.
+/// it left the screen, until the transcript has it. The transcript never gets
+/// one that was interrupted: that stays until the next message.
 #[derive(Default)]
 pub struct Running(Option<Seen>);
 
@@ -163,41 +169,92 @@ struct Seen {
     shell: Shell,
     /// How many commands the transcript had when this one was first seen.
     done: usize,
+    /// How many messages and commands it had then.
+    asks: usize,
     /// Since when the screen does not show it.
     gone: Option<Instant>,
+    /// Since when the agent is between turns, too.
+    idle: Option<Instant>,
+    interrupted: bool,
+}
+
+/// What else one look at a chat found.
+#[derive(Clone, Copy)]
+pub struct Look {
+    /// The agent is between turns.
+    pub is_idle: bool,
+    /// How many `!` commands the transcript has.
+    pub done: usize,
+    /// How many messages and commands of the user it has.
+    pub asks: usize,
+}
+
+/// What the page shows of a command.
+#[derive(Debug, PartialEq)]
+pub struct Shown<'a> {
+    shell: &'a Shell,
+    running: bool,
+    interrupted: bool,
+}
+
+impl Shown<'_> {
+    pub fn json(&self) -> Value {
+        json!({
+            "command": self.shell.command,
+            "output": self.shell.output,
+            "running": self.running,
+            "interrupted": self.interrupted,
+        })
+    }
 }
 
 impl Running {
-    /// What to show, when the screen shows `now` and the transcript has
-    /// `done` commands. One that left the screen is forgotten after `keep`.
-    pub fn see(&mut self, now: Option<Shell>, done: usize, keep: Duration) -> Option<&Shell> {
-        if self.0.as_ref().is_some_and(|s| done > s.done) {
+    /// What to show, when the screen shows `now`. One that left the screen
+    /// while the agent works is forgotten after `keep`.
+    pub fn see(&mut self, now: Option<Shell>, look: Look, keep: Duration) -> Option<Shown<'_>> {
+        if self.0.as_ref().is_some_and(|s| look.done > s.done) {
             // This look's screen can be older than the transcript.
             self.0 = None;
             return None;
         }
         match (now, &mut self.0) {
-            (Some(now), Some(seen)) if seen.shell.command == now.command => {
+            (Some(now), Some(seen)) if seen.shell.command == now.command && !seen.interrupted => {
                 if now.whole || !seen.shell.whole {
                     seen.shell = now;
                 }
                 seen.gone = None;
+                seen.idle = None;
             }
             (Some(shell), seen) => {
                 *seen = Some(Seen {
                     shell,
-                    done,
+                    done: look.done,
+                    asks: look.asks,
                     gone: None,
+                    idle: None,
+                    interrupted: false,
                 })
             }
             (None, Some(seen)) => {
-                if seen.gone.get_or_insert_with(Instant::now).elapsed() >= keep {
+                let gone = seen.gone.get_or_insert_with(Instant::now).elapsed();
+                if look.is_idle {
+                    let idle = seen.idle.get_or_insert_with(Instant::now).elapsed();
+                    seen.interrupted |= idle >= INTERRUPTED;
+                } else {
+                    seen.idle = None;
+                }
+                let is_late = !look.is_idle && !seen.interrupted && gone >= keep;
+                if is_late || look.asks > seen.asks {
                     self.0 = None;
                 }
             }
             (None, None) => {}
         }
-        self.0.as_ref().map(|s| &s.shell)
+        self.0.as_ref().map(|s| Shown {
+            shell: &s.shell,
+            running: !s.interrupted && (s.gone.is_none() || !look.is_idle),
+            interrupted: s.interrupted,
+        })
     }
 }
 
@@ -286,24 +343,100 @@ mod tests {
         assert_eq!(tail(&dir.path().join("none")), None);
     }
 
+    const KEEP: Duration = Duration::from_secs(60);
+
+    fn look(is_idle: bool, done: usize, asks: usize) -> Look {
+        Look {
+            is_idle,
+            done,
+            asks,
+        }
+    }
+
+    fn shown(shell: &Shell, running: bool, interrupted: bool) -> Option<Shown<'_>> {
+        Some(Shown {
+            shell,
+            running,
+            interrupted,
+        })
+    }
+
+    /// `r`, with `by` more time since the last look.
+    fn later(r: &mut Running, by: Duration) {
+        let seen = r.0.as_mut().unwrap();
+        for at in [&mut seen.gone, &mut seen.idle].into_iter().flatten() {
+            *at -= by;
+        }
+    }
+
     #[test]
     fn it_stays_until_the_transcript_has_it() {
-        let keep = Duration::from_secs(60);
         let (cut, whole) = (shell("ls", "b", false), shell("ls", "a\nb", true));
+        let works = |done| look(false, done, 5);
         let mut r = Running::default();
-        assert_eq!(r.see(None, 2, keep), None);
-        assert_eq!(r.see(Some(cut.clone()), 2, keep), Some(&cut));
-        assert_eq!(r.see(Some(whole.clone()), 2, keep), Some(&whole));
-        assert_eq!(r.see(Some(cut.clone()), 2, keep), Some(&whole));
-        assert_eq!(r.see(None, 2, keep), Some(&whole));
-        assert_eq!(r.see(Some(cut.clone()), 3, keep), None);
-        assert_eq!(r.see(None, 3, keep), None);
+        assert_eq!(r.see(None, works(2), KEEP), None);
+        for (now, is) in [(&cut, &cut), (&whole, &whole), (&cut, &whole)] {
+            let is = shown(is, true, false);
+            assert_eq!(r.see(Some(now.clone()), works(2), KEEP), is);
+        }
+        assert_eq!(r.see(None, works(2), KEEP), shown(&whole, true, false));
+        assert_eq!(r.see(Some(cut.clone()), works(3), KEEP), None);
+        assert_eq!(r.see(None, works(3), KEEP), None);
         // The same command again.
-        assert_eq!(r.see(Some(cut.clone()), 3, keep), Some(&cut));
-        assert_eq!(r.see(None, 3, Duration::ZERO), None);
+        let again = r.see(Some(cut.clone()), works(3), KEEP);
+        assert_eq!(again, shown(&cut, true, false));
+        assert_eq!(r.see(None, works(3), Duration::ZERO), None);
         let other = shell("pwd", "", false);
-        r.see(Some(whole), 3, keep);
-        assert_eq!(r.see(Some(other.clone()), 3, keep), Some(&other));
+        r.see(Some(whole), works(3), KEEP);
+        let now = r.see(Some(other.clone()), works(3), KEEP);
+        assert_eq!(now, shown(&other, true, false));
+    }
+
+    #[test]
+    fn an_interrupted_command_stays_until_the_next_message() {
+        let (ls, cut) = (shell("ls", "a\nb", true), shell("ls", "", false));
+        let (works, idle) = (look(false, 2, 5), look(true, 2, 5));
+        let interrupted = || {
+            let mut r = Running::default();
+            r.see(Some(ls.clone()), works, KEEP);
+            assert_eq!(r.see(None, idle, KEEP), shown(&ls, false, false));
+            later(&mut r, Duration::from_millis(1000));
+            assert_eq!(r.see(None, idle, KEEP), shown(&ls, false, false));
+            later(&mut r, Duration::from_millis(600));
+            assert_eq!(r.see(None, idle, KEEP), shown(&ls, false, true));
+            later(&mut r, KEEP);
+            assert_eq!(r.see(None, idle, KEEP), shown(&ls, false, true));
+            r
+        };
+        // The agent has the next message, the transcript not yet.
+        let mut r = interrupted();
+        assert_eq!(r.see(None, works, KEEP), shown(&ls, false, true));
+        assert_eq!(r.see(None, look(false, 2, 6), KEEP), None);
+        // The same command again: nothing is left of the first one.
+        let mut r = interrupted();
+        let again = r.see(Some(cut.clone()), works, KEEP);
+        assert_eq!(again, shown(&cut, true, false));
+        // Interrupted with a message in the queue: the transcript has it.
+        assert_eq!(interrupted().see(None, look(true, 3, 6), KEEP), None);
+    }
+
+    #[test]
+    fn an_ended_command_is_not_interrupted() {
+        let ls = shell("ls", "a", true);
+        let (works, idle) = (look(false, 2, 5), look(true, 2, 5));
+        let mut r = Running::default();
+        r.see(Some(ls.clone()), works, KEEP);
+        for _ in 0..2 {
+            assert_eq!(r.see(None, idle, KEEP), shown(&ls, false, false));
+        }
+        later(&mut r, KEEP);
+        assert_eq!(r.see(None, look(true, 3, 6), KEEP), None);
+        // A look between that shows work starts the time again.
+        r.see(Some(ls.clone()), works, KEEP);
+        r.see(None, idle, KEEP);
+        later(&mut r, Duration::from_secs(2));
+        assert_eq!(r.see(None, works, KEEP), shown(&ls, true, false));
+        assert_eq!(r.see(None, idle, KEEP), shown(&ls, false, false));
     }
 
     // LIVE_SHELL=<tmux session with a real Claude Code that runs "!" and a long command>

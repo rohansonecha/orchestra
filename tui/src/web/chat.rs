@@ -415,7 +415,15 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     if pane.is_none() {
         kept.shell = shell::Running::default();
     }
-    let shell = kept.shell.see(shell, thread.shells, LATE);
+    let shell = kept.shell.see(
+        shell,
+        shell::Look {
+            is_idle: state == PaneState::Idle,
+            done: thread.shells,
+            asks: thread.asks,
+        },
+        LATE,
+    );
     let working = status == "working";
     let mut queued = kept.transcript.queued();
     if let (Some(p), Backend::Pi | Backend::Codex) = (&pane, sess.backend) {
@@ -439,7 +447,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
         "chat": chat,
         "task": task,
         "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.live)),
-        "shell": shell.map(|s| json!({"command": s.command, "output": s.output})),
+        "shell": shell.map(|s| s.json()),
         "activity": thread.activity.as_ref().filter(|_| working),
         "prompt": prompt,
         "queued": queued,
@@ -1006,12 +1014,31 @@ pub fn interrupt(id: &str) -> Resp {
     let stopped = if has_queue {
         commands::interrupt_and_send_queued(&sess.name, sess.backend)
     } else {
-        commands::interrupt(&sess.name)
+        let runs_command = sess.backend == Backend::Claude
+            && Pane::read(&sess.name).is_some_and(|p| p.shell().is_some());
+        commands::interrupt_then(&sess.name, || {
+            if runs_command {
+                wait_for_command_in_box(&sess.name);
+            }
+        })
     };
     match stopped {
         Ok(()) => Resp::json(&json!({ "ok": true })),
         Err(e) => not_sent(&sess, &e),
     }
+}
+
+/// Claude Code puts an interrupted `!` command back in its input box, a moment
+/// after it left the screen. A message typed before that would be added to it.
+fn wait_for_command_in_box(name: &str) {
+    let wait = |secs, is_over: fn(&Pane) -> bool| {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end && !Pane::read(name).is_none_or(|p| is_over(&p)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(2, |p| p.shell().is_none());
+    wait(1, Pane::in_shell_mode);
 }
 
 #[cfg(test)]

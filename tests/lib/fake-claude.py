@@ -27,7 +27,8 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  and no answer: it stays at work, and what is entered then
                  goes in its queue. The texts `ask run`, `ask bare` and `ask form` open a prompt
                  with options (see `ask`). A text that starts with `!` is run
-                 (see `shell`)
+                 (see `shell`): the box is then in shell mode, `!` in place of
+                 `❯`, until C-u and BSpace have cleared it
   busy           `box`, but the row is a `queue-operation` enqueue
   local          `box`, but as while a `!` command runs: Enter writes an `enqueue`
                  row without the text; the box says that messages wait. Once
@@ -124,6 +125,7 @@ def start_chat(sid, argv):
 # An escape sequence: End, arrows, and the brackets around a paste.
 ESCAPE = re.compile("(\x1b\\[[0-9;?]*[A-Za-z~])")
 LONG_PASTE = 800
+unread = b""  # typed while a `!` command ran, for `keys`
 TAG = 'pasted_content id="f00d"'
 
 
@@ -134,8 +136,9 @@ def keys():
     decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
     paste = None  # the text of the bracketed paste being read
     partial = ""  # an escape sequence cut by the end of a read
+    global unread
     while True:
-        data = os.read(0, 65536)
+        data, unread = unread or os.read(0, 65536), b""
         if not data:
             return
         data = partial + decoder.decode(data)
@@ -156,7 +159,7 @@ def keys():
             elif len(run) > LONG_PASTE:
                 yield run.replace("\r", "\n"), True
             else:
-                for piece in re.split("(\r)", run):
+                for piece in re.split("([\r\x15\x7f])", run):
                     if piece:
                         yield piece, False
 
@@ -340,7 +343,9 @@ def ask(sid, text):
 def shell(sid, command):
     """Runs a `!` command as Claude Code does: its output goes in a file, the
     screen shows the last lines of it, and the transcript gets the command and
-    its output only when it ends."""
+    its output only when it ends. A lone Esc, with nothing typed before it, stops
+    it: the transcript then gets nothing. Returns whether it ended by itself."""
+    global unread
     folder = f"{HOME}/claude-tmp/tasks"
     os.makedirs(folder, exist_ok=True)
     path = f"{folder}/{len(os.listdir(folder)) + 1}.output"
@@ -381,12 +386,20 @@ def shell(sid, command):
             RULE,
             "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt",
         )
-        time.sleep(0.5)
+        if select.select([0], [], [], 0.5)[0]:
+            key = os.read(0, 65536)
+            if key == b"\x1b" and not unread:
+                run.kill()
+                run.wait()
+                sys.stdout.write("\x1b[2J\x1b[3J")
+                return False
+            unread += key
     write_user(sid, f"<bash-input> {command}</bash-input>")
     said = html.escape(output(), quote=False) or "(Bash completed with no output)"
     write_user(sid, f"<bash-stdout>{said}</bash-stdout><bash-stderr></bash-stderr>")
     write_answer(sid, "Command done")
     sys.stdout.write("\x1b[2J\x1b[3J")
+    return True
 
 
 def entered(text):
@@ -421,7 +434,10 @@ def box(sid, mode, typed):
         placeholder = "Press up to edit queued messages" if waiting and not shown else ""
         first, *rest = shown.split("\n")
         top = "The agent exited right after starting." if mode == "quotes" else "hello"
-        draw(top, "", RULE, f"❯ {first or placeholder}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on" + (" · esc to interrupt" if working or local else ""))
+        prompt, status = f"❯ {first or placeholder}", "  ⏵⏵ auto mode on" + (" · esc to interrupt" if working or local else "")
+        if mode == "chat" and first.startswith("!"):
+            prompt, status = f"!\u00a0 {first[1:].strip()}", "  ! for shell mode"
+        draw(top, "", RULE, prompt, *(f"  {r}" for r in rest), RULE, status)
 
     def waits(message):
         with lock:
@@ -467,7 +483,10 @@ def box(sid, mode, typed):
             elif mode == "busy" or working:
                 write(sid, type="queue-operation", operation="enqueue", content=text)
             elif mode == "chat" and text.startswith("!") and text[1:].strip():
-                shell(sid, text[1:].strip())
+                if not shell(sid, text[1:].strip()):
+                    shown = text
+                    show()
+                    continue
             elif mode == "chat" and os.path.exists(f"{HOME}/fake-busy"):
                 write_user(sid, text)
                 working = True
@@ -483,6 +502,12 @@ def box(sid, mode, typed):
             if mode == "asks":
                 permission_prompt(text, typed)
             text = shown = ""
+        elif run == "\x15" and not pasted:
+            # One line; the `!` of shell mode stays.
+            shown = shown[: shown.rfind("\n") + 1] or ("!" if mode == "chat" and shown.startswith("!") else "")
+            text = shown
+        elif run == "\x7f" and not pasted:
+            text, shown = text[:-1], shown[:-1]
         elif pasted and (len(run) > LONG_PASTE or run.count("\n") > 2):
             pastes += 1
             lines = run.count("\n")

@@ -152,7 +152,7 @@ sidebar and on its agent's tab until it is sent or edited.
     {"id", "type": "note", "text"}                          // e.g. conversation compacted
   ],
   "live": "text the agent is writing now, not yet in items"|null,
-  "shell": {"command", "output"}|null,                    // a `!` command that Claude Code runs now, not yet in items
+  "shell": {"command", "output", "running", "interrupted"}|null,   // a `!` command of Claude Code, not yet in items
   "activity": "cargo test · 4 steps"|null,
   "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}],   // never null while status is waiting
       "card": {"title", "note", "agent", "kind": "command|file|diff|text|plan|", "path", "body", "reasons": [],
@@ -193,7 +193,10 @@ When two different ones fit, the card is the screen's: Claude Code asks for
 read-only calls of one message at once. Of plans only an agent's newest counts.
 
 `shell.output` is the end of the command's output file, at most 16 KiB, or what
-the screen shows for a remote session.
+the screen shows for a remote session. Claude Code's transcript never gets a
+command that was interrupted with no message waiting: `shell` then keeps it, as
+`interrupted`, until the next message. Only the web server's memory has it: it
+is gone after a restart of the server.
 
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
 characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. A `moved`

@@ -117,6 +117,11 @@ impl Pane {
         shell::on_screen(&lines)
     }
 
+    /// Whether Claude Code's input box holds a `!` command.
+    pub fn in_shell_mode(&self) -> bool {
+        commands::in_shell_mode(&self.near())
+    }
+
     fn near(&self) -> String {
         self.screen(&self.plain, STATE_BACK).join("\n")
     }

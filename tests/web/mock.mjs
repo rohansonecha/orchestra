@@ -396,7 +396,7 @@ function turn(id) {
 function runShell(id, command) {
   const th = threads.get(id);
   const output = 'Open https://example.com/device?code=1\nCode: ABCD-1234';
-  th.shell = { command, output };
+  th.shell = { command, output, running: true, interrupted: false };
   setStatus(id, 'working');
   later(3000, () => {
     th.shell = null;

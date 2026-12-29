@@ -154,7 +154,7 @@ function backTo(box, { el, into, space }) {
 
 function Thread({ data, onSentRef }) {
   const { chat, earlier, live, shell, activity, queued } = data;
-  const running = shell ? shell.command : null;
+  const running = shell && shell.running ? shell.command : null;
   const outbox = useMemo(() => undelivered(data.outbox, data.items, running === null ? queued : [...queued, '!' + running]),
     [data.outbox, data.items, queued, running]);
   // A question that is still open is asked over the composer, not here too.
@@ -250,7 +250,7 @@ function Thread({ data, onSentRef }) {
   };
 
   // The status is from the list of chats, which comes later than the chat itself.
-  const busy = !!shell || chat.status === 'working' || chat.status === 'starting';
+  const busy = running !== null || chat.status === 'working' || chat.status === 'starting';
   const list = useMemo(() => items.map((it, i) => html`<${Item} key=${it.id} item=${it} end=${i === items.length - 1} />`), [items]);
   return html`<div class="thread-box">
     <div class="thread" ref=${box} tabindex="-1" onScroll=${onScroll} onWheel=${mark} onTouchMove=${mark} onKeyDown=${mark} onPointerDown=${mark} onClick=${onClick}>
@@ -258,7 +258,8 @@ function Thread({ data, onSentRef }) {
         ${earlier > 0 && html`<div class="earlier"><${Button} size="small" kind="quiet" busy=${loading} onClick=${more}>${earlier} earlier ${earlier === 1 ? 'message' : 'messages'}<//></div>`}
         ${!items.length && !shell && !busy && !queued.length && !outbox.length && html`<${EmptyState} icon="chat" title="Nothing here yet" text="Write the first message below." />`}
         ${list}
-        ${shell && html`<${Shell} command=${shell.command} output=${shell.output} />`}
+        ${shell && html`<${Shell} command=${shell.command} output=${shell.output} />
+          ${shell.interrupted && html`<div class="note"><span>Interrupted</span></div>`}`}
         ${live && html`<div class="msg agent live"><${Markdown} text=${live} /></div>`}
         <div class="activity" aria-live="polite">${busy && html`<span class="working-mark" /><span class="ellipsis">${chat.status === 'starting' ? 'Starting…' : activity || 'Working…'}</span>`}</div>
         ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${(chat.status === 'ready' || chat.status === 'failing') && !chat.switching} queued=${queued} outbox=${outbox} />`}
