@@ -398,7 +398,14 @@ function connect() {
 /** Ask for the state and the chats on screen now, without the event stream. */
 export async function refresh() {
   const before = events;
-  const jobs = [apiGet('state').then(s => { if (events === before) gotState(s); })];
+  const jobs = [apiGet('state').then(s => {
+    if (events !== before) return;
+    const old = values.state;
+    gotState(s);
+    // The stream sends a state only when it differs from the last one it sent.
+    // That is now not the page's: a change back to it would never come.
+    if (source && old && values.state !== old) connect();
+  })];
   for (const id of shownChats()) {
     jobs.push(apiGet(path('chats', id)).then(c => { if (events === before || !values.chats[id]) gotChat(c); }, e => {
       if (e.status && values.openChats.includes(id) && !values.chats[id]) store.set({ chatErrors: { ...values.chatErrors, [id]: e.message } });
