@@ -155,7 +155,7 @@ sidebar and on its agent's tab until it is sent or edited.
       "card": {"title", "note", "agent", "kind": "command|file|diff|text|plan|", "path", "body", "reasons": [],
           "left": 60|null, "back": false, "cut": false}} | null,
   "queued": ["text"],                                     // the agent takes these at its next step
-  "outbox": [{"id","kind":"reply|notice|moved|command","text","state":"sending|failed|held","error","at"}]   // at: when the last try to send it began
+  "outbox": [{"id","kind":"reply|notice|moved|command","text","state":"sending|failed|held|queued","error","at"}]   // at: when the last try to send it began
 }
 ```
 
@@ -194,7 +194,10 @@ characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. A `moved`
 message waited in the agent's queue when the chat switched to another agent, or
 when pi or Codex ended; a `command` from Claude Code's queue is always `failed`,
 and `resend` answers 409. A message queued in a busy pi or Codex is not in
-`outbox` while its agent runs, and shows as `held` once it does not. Images:
+`outbox` while its agent runs, and shows as `held` once it does not. A message
+that Claude Code queued without its text (during a `!` command or `/compact`) is
+in `outbox` as `queued` until its text is in the conversation, and as `held`
+once its agent does not run. Images:
 `POST /api/uploads` (JPEG body, header `X-Orchestra-Page: 1`) answers `{id}`.
 
 ### Models
