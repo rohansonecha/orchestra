@@ -26,7 +26,8 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  A text entered while $HOME/fake-busy exists gets a `user` row
                  and no answer: it stays at work, and what is entered then
                  goes in its queue. The texts `ask run`, `ask bare` and `ask form` open a prompt
-                 with options (see `ask`)
+                 with options (see `ask`). A text that starts with `!` is run
+                 (see `shell`)
   busy           `box`, but the row is a `queue-operation` enqueue
   local          `box`, but as while a `!` command runs: Enter writes an `enqueue`
                  row without the text; the box says that messages wait. Once
@@ -56,12 +57,15 @@ $HOME/fake-entered.
 import codecs
 import datetime
 import glob
+import html
 import json
 import os
 import re
 import select
+import shlex
 import subprocess
 import sys
+import textwrap
 import threading
 import time
 import tty
@@ -333,6 +337,58 @@ def ask(sid, text):
     write_answer(sid, f"answered {key}")
 
 
+def shell(sid, command):
+    """Runs a `!` command as Claude Code does: its output goes in a file, the
+    screen shows the last lines of it, and the transcript gets the command and
+    its output only when it ends."""
+    folder = f"{HOME}/claude-tmp/tasks"
+    os.makedirs(folder, exist_ok=True)
+    path = f"{folder}/{len(os.listdir(folder)) + 1}.output"
+    width = os.get_terminal_size().columns
+    # Its next lines are indented.
+    lines = textwrap.wrap(command, width - 3, break_on_hyphens=False)
+    lines = [f"!  {lines[0]}", *(f"  {l}" for l in lines[1:])]
+    with open(path, "wb") as out:
+        run = subprocess.Popen(
+            ["bash", "-c", f"eval {shlex.quote(command)} < /dev/null"],
+            stdout=out,
+            stderr=subprocess.STDOUT,
+        )
+
+    def output():
+        with open(path, errors="replace") as f:
+            return f.read().rstrip("\n")
+
+    start = time.time()
+    while run.poll() is None:
+        said = output().split("\n") if output() else []
+        secs = f"({int(time.time() - start)}s)"
+        more = len(said) - 3
+        shown = [l[: width - 6] for l in said[-3:]]
+        shown.append(f"… +{more} lines {secs}" if more > 0 else secs)
+        if not said:
+            shown = ["Running…"]
+        # Without the frames before it, which tmux keeps and orchestra reads too.
+        sys.stdout.write("\x1b[3J")
+        draw(
+            *lines,
+            f"  ⎿  {shown[0]}",
+            *(f"     {l}" for l in shown[1:]),
+            "     (ctrl+b twice to run in background)",
+            "",
+            RULE,
+            "❯ ",
+            RULE,
+            "  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt",
+        )
+        time.sleep(0.5)
+    write_user(sid, f"<bash-input> {command}</bash-input>")
+    said = html.escape(output(), quote=False) or "(Bash completed with no output)"
+    write_user(sid, f"<bash-stdout>{said}</bash-stdout><bash-stderr></bash-stderr>")
+    write_answer(sid, "Command done")
+    sys.stdout.write("\x1b[2J\x1b[3J")
+
+
 def entered(text):
     with open(f"{HOME}/fake-entered", "a") as f:
         f.write(text + "\n")
@@ -410,6 +466,8 @@ def box(sid, mode, typed):
                 pass
             elif mode == "busy" or working:
                 write(sid, type="queue-operation", operation="enqueue", content=text)
+            elif mode == "chat" and text.startswith("!") and text[1:].strip():
+                shell(sid, text[1:].strip())
             elif mode == "chat" and os.path.exists(f"{HOME}/fake-busy"):
                 write_user(sid, text)
                 working = True

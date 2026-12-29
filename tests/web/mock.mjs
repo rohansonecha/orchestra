@@ -66,7 +66,7 @@ let spaces = [
 
 let chats = [];
 let tasks = [];
-const threads = new Map(); // chat id: {items, live, activity, prompt, queued, outbox}
+const threads = new Map(); // chat id: {items, live, shell, activity, prompt, queued, outbox}
 
 function chat(id, over = {}) {
   const model = over.model || 'claude:opus';
@@ -76,7 +76,7 @@ function chat(id, over = {}) {
     last_activity: ago(3), cwd: '/root/orchestra/.orchestra/worktrees/' + id, remote: null, ...over,
   };
   chats.push(c);
-  threads.set(id, { items: [], live: null, activity: null, prompt: null, queued: [], outbox: [] });
+  threads.set(id, { items: [], live: null, shell: null, activity: null, prompt: null, queued: [], outbox: [] });
   return c;
 }
 
@@ -309,7 +309,7 @@ function chatBody(id, limit = 150) {
   const all = t.long ? OLDER.concat(t.items) : t.items;
   const items = all.slice(-limit);
   return { chat: c, task: taskOf(c.task_id) || null, earlier: all.length - items.length, items,
-    live: t.live, activity: t.activity, prompt: c.status === 'waiting' ? t.prompt : null, queued: t.queued, outbox: t.outbox };
+    live: t.live, shell: t.shell, activity: t.activity, prompt: c.status === 'waiting' ? t.prompt : null, queued: t.queued, outbox: t.outbox };
 }
 
 // ---- events ----
@@ -392,6 +392,19 @@ function turn(id) {
   setTimeout(go, 400);
 }
 
+/** A `!` command: its output while it runs, then an item. */
+function runShell(id, command) {
+  const th = threads.get(id);
+  const output = 'Open https://example.com/device?code=1\nCode: ABCD-1234';
+  th.shell = { command, output };
+  setStatus(id, 'working');
+  later(3000, () => {
+    th.shell = null;
+    th.items.push({ id: randomUUID(), type: 'shell', command, output: `${output}\nSigned in`, at: now() });
+    setStatus(id, 'ready');
+  });
+}
+
 const taken = new Map(); // msg_id: answer. A message is taken once.
 function once(id, make) {
   if (id && taken.has(id)) return taken.get(id);
@@ -409,6 +422,7 @@ function message(id, b) {
     if (/please fail/.test(text)) { row.state = 'failed'; row.error = 'the agent did not take it in 30 s'; return; }
     later(700, () => { th.outbox = th.outbox.filter(o => o !== row); }); // the real one goes late too
     if (chatOf(id).status === 'working') th.queued.push(text);
+    else if (/^!\s*\S/.test(text)) runShell(id, text.slice(1).trim());
     else { th.items.push(say('user', text)); turn(id); }
   });
 }

@@ -45,6 +45,12 @@ assert.deepEqual(ids(undelivered([s1, s2, q1], old)), ['r', 's'], 'one queued ro
 assert.deepEqual(ids(undelivered([s1, q1], [...old, user('7', 'plum')])), [], 'taken in while both rows are there');
 assert.deepEqual(ids(undelivered([at('t', 'plum', 106), q1], old)), ['t', 's'], 'sent again later');
 
+const shell = { id: '3', type: 'shell', command: 'ls -la', output: '' };
+undelivered([row('sh1', '! ls -la')], old);
+assert.deepEqual(ids(undelivered([row('sh1', '! ls -la')], [...old, shell])), [], 'a command that ended');
+assert.deepEqual(ids(undelivered([row('sh2', '! ls -la')], old, ['!ls -la'])), [], 'a command that runs');
+assert.deepEqual(ids(undelivered([row('sh3', '! ls')], old, ['!ls -la'])), ['sh3'], 'another command');
+
 const groups = [
   { label: 'Claude Code', models: [{ spec: 'claude', label: 'Default' }, { spec: 'claude:opus', label: 'opus' }] },
   { label: 'Codex', models: [{ spec: 'codex', label: 'Default' }] },

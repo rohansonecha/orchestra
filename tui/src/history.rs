@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use crate::commands::squash;
 use crate::import::{claude_user_text, codex_content_text, codex_user_text, strip_tagged};
 use crate::message::Message;
-use crate::session::Backend;
+use crate::session::{self, Backend};
 
 /// Per tool-result text cap when translating.
 const TOOL_OUTPUT_MAX: usize = 4000;
@@ -749,6 +749,30 @@ fn shorten(block: &mut Block, max: usize) {
     }
 }
 
+/// The row of a `!` command's output with what is between its tags as a
+/// terminal leaves it. The tags are cut off first: a `\r` would take the one
+/// on its line away.
+fn plain_command_output(row: &str) -> String {
+    const TAGS: [&str; 4] = [
+        "<bash-stdout>",
+        "</bash-stdout>",
+        "<bash-stderr>",
+        "</bash-stderr>",
+    ];
+    let mut out = String::new();
+    let mut rest = row;
+    while let Some((at, tag)) = TAGS
+        .iter()
+        .filter_map(|tag| Some((rest.find(tag)?, tag)))
+        .min()
+    {
+        out.push_str(&session::plain_output(&rest[..at]));
+        out.push_str(tag);
+        rest = &rest[at + tag.len()..];
+    }
+    out + &session::plain_output(rest)
+}
+
 /// Reads a Claude Code transcript.
 pub struct ClaudeLog {
     pub log: Log,
@@ -782,6 +806,8 @@ impl ClaudeLog {
     fn user_text(&self, t: String) -> String {
         match self.reader {
             Reader::Agent => t,
+            // A command's output: without colours, and of a progress bar its end.
+            Reader::Human if t.starts_with("<bash-std") => plain_command_output(&t),
             Reader::Human => Message::from_transcript(&t).plain().trim().to_string(),
         }
     }
@@ -1191,12 +1217,16 @@ pub fn claude_last_queue_op(path: &Path) -> Option<String> {
 }
 
 /// Whether the user typed this text of an `enqueue` (it is not a task
-/// notification or agent message, which also pass through the queue).
+/// notification or agent message, which also pass through the queue, nor a
+/// `!` command that ran or the note of an interrupt, which Claude Code queues
+/// itself when a message waited at an interrupt).
 fn is_typed(text: &str) -> bool {
     !(text.is_empty()
         || text.starts_with("<task-notification")
         || text.starts_with("<agent-message")
-        || text.starts_with("<system"))
+        || text.starts_with("<system")
+        || text.starts_with("<bash-")
+        || text.starts_with(CLAUDE_INTERRUPT))
 }
 
 /// The text of a message the user typed while Claude Code was mid-turn
@@ -2851,6 +2881,45 @@ mod tests {
             user_row(note, 3),
         ];
         assert_eq!(pending_after(&rows), ["a"]);
+    }
+
+    #[test]
+    fn a_commands_output_is_plain() {
+        let read = |reader, text: &str| {
+            let mut log = ClaudeLog::new(reader, None);
+            log.line(&user_row(text, 1), 0);
+            match &log.log.msgs[0].blocks[0] {
+                Block::Text(t) => t.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let end = "</bash-stdout><bash-stderr></bash-stderr>";
+        for (output, plain) in [
+            ("\u{1b}[31mred\u{1b}[0m\n10%\r100%", "red\n100%"),
+            ("10%\r100%", "100%"),
+            ("100%\r", "100%"),
+        ] {
+            let row = format!("<bash-stdout>{output}{end}");
+            let want = format!("<bash-stdout>{plain}{end}");
+            assert_eq!(read(Reader::Human, &row), want);
+            assert_eq!(read(Reader::Agent, &row), row);
+        }
+    }
+
+    #[test]
+    fn an_interrupted_command_is_not_queued() {
+        let own = [
+            "<bash-input>ls</bash-input>",
+            "[Request interrupted by user]",
+        ];
+        let mut rows: Vec<Value> = own
+            .iter()
+            .map(|t| queue_row("enqueue", Some(t), 1))
+            .collect();
+        assert!(pending_after(&rows).is_empty());
+        rows.push(queue_row("enqueue", Some("say hi"), 1));
+        rows.extend(own.iter().map(|t| queue_row("remove", Some(t), 2)));
+        assert_eq!(pending_after(&rows), ["say hi"]);
     }
 
     #[test]

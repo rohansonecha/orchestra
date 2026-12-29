@@ -519,6 +519,34 @@ try {
     await gone(page.locator('.pendings .msg'));
   });
 
+  await step('a "!" command shows its output while it runs', async () => {
+    const command = 'seq -f "line %g" 9; echo "Open https://example.com/device?code=1"; seq 9; while [ ! -e ~/shell-go ]; do sleep 0.2; done; echo finished';
+    const out = page.locator('.shell-out');
+    const once = async () => {
+      assert.equal(await out.count(), 1);
+      assert.equal(await mine('! seq -f').count(), 1);
+    };
+    await box().fill(`! ${command}`);
+    await send();
+    const link = out.locator('a[href="https://example.com/device?code=1"]');
+    await link.scrollIntoViewIfNeeded();
+    await show(link);
+    await show(out.filter({ hasText: 'line 1' }));
+    await gone(page.locator('.pendings .msg'));
+    await once();
+    await shot('a command runs');
+    writeFileSync(`${HOME}/shell-go`, '');
+    const ended = async () => {
+      await show(out.filter({ hasText: 'finished' }));
+      await show(page.locator('.thread .msg.agent', { hasText: 'Command done' }));
+      await once();
+      assert.equal(await page.getByText('<bash-').count(), 0);
+    };
+    await ended();
+    await page.reload();
+    await ended();
+  });
+
   await step('a prompt without options', async () => {
     const terminal = () => page.getByLabel('Terminal', { exact: true }).or(page.getByRole('button', { name: 'Terminal', exact: true }))
       .or(page.getByRole('menuitem', { name: 'Terminal', exact: true }));

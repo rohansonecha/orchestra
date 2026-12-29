@@ -16,6 +16,7 @@ pub mod events;
 pub mod gate;
 mod pane;
 pub mod push;
+mod shell;
 pub mod spaces;
 pub mod state;
 mod tools;

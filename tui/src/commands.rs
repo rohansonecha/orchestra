@@ -2034,6 +2034,11 @@ fn pane_reply(name: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The process of session `name`'s pane.
+pub(crate) fn pane_pid(name: &str) -> Option<u32> {
+    parse_pane_line(&pane_reply(name)?).map(|(pid, ..)| pid)
+}
+
 /// `PaneProcs` from a `pane_reply` line and /proc; None without a pane pid.
 pub(crate) fn procs_from_reply(reply: &str) -> Option<PaneProcs> {
     let (pid, dead, created, session_id) = parse_pane_line(reply)?;
