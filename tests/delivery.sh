@@ -7,13 +7,13 @@
 #   bash tests/delivery.sh            every part
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
-#                                     marks, suspend, broken, stall, stop,
-#                                     queued, switched, switched_held,
+#                                     rebuilt, marks, suspend, broken, stall,
+#                                     stop, queued, switched, switched_held,
 #                                     switched_twice, memory)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued switched switched_held switched_twice memory"
+PARTS="send refused unconfirmed phone images first board notices rebuilt marks suspend broken stall stop queued switched switched_held switched_twice memory"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -83,7 +83,7 @@ check() { # check <name> <got> <want>
 }
 # Notices are sent by the watcher: its log says why one was not.
 watch_log() {
-    [ "$part" = notices ] || return 0
+    [ "$part" = notices ] || [ "$part" = rebuilt ] || return 0
     echo "  --- watch.log at $(date '+%F %T') ---"
     tail -20 "$HOME/.orchestra/logs/watch.log" 2>/dev/null || true
 }
@@ -454,6 +454,33 @@ test_notices() {
     until_true 45 outbox_is "state='failed'" 1 || true
     check "notice: kept when its sender is killed" "$(outbox "select state, kind from outbox")" "failed|notice"
     outbox "delete from outbox; delete from project_leads;"
+    tmux kill-session -t =orchestra-watch 2>/dev/null || true
+}
+
+test_rebuilt() {
+    echo "--- a new build while the watcher sends a notice ---"
+    local log="$HOME/.orchestra/logs/watch.log"
+    cp "$BIN" "$HOME/orchestra"
+    local BIN="$HOME/orchestra" # its file is replaced below
+    reset box; "$BIN" resume fake > /dev/null
+    tmux has-session -t =orchestra-watch 2>/dev/null ||
+        tmux new-session -d -s orchestra-watch "exec '$BIN' watch"
+    watcher_logged() { grep -qF -- "$1" "$log" 2>/dev/null; }
+    until_true 15 watcher_logged "started (pid" || true
+    sleep 2
+    stop_pid "$(agent_pid)" # so that the send takes a while
+    outbox "insert into outbox (id, session_id, kind, text, state, created_at) values ('rebuilt', '$ID', 'notice', 'news during a build', 'held', $(date +%s));"
+    until_true 15 outbox_is "state='sending'" 1 || true
+    check "the watcher sends it" "$(outbox "select state from outbox")" sending
+    cp "$BIN" "$BIN.new"; mv "$BIN.new" "$BIN"
+    sleep 15 # three passes
+    check "no restart while it is sent" "$(count "binary changed; re-exec" "$log")" 0
+    thaw
+    until_true 30 outbox_is "1=1" 0 || true
+    check "told once" "$(count "news during a build" "$TRANSCRIPT")" 1
+    check "no row left" "$(outbox "select state, error from outbox")" ""
+    until_true 30 watcher_logged "binary changed; re-exec" || true
+    check "then it restarts, once" "$(count "binary changed; re-exec" "$log")" 1
     tmux kill-session -t =orchestra-watch 2>/dev/null || true
 }
 

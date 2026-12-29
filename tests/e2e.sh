@@ -1,7 +1,7 @@
 #!/bin/bash
 # tests/e2e.sh — every shell test, all at the same time. They mostly wait, and
 # each has its own temp HOME and tmux server (tests/lib/tmux-isolation.sh).
-# Uses the debug build, or BIN.
+# Tests a copy of the debug build, or of BIN.
 #   bash tests/e2e.sh
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -48,6 +48,10 @@ for part in $parts; do TESTS+=("delivery $part"); done
 LOGS="$(orch_test_mktemp)"
 mkdir "$LOGS/tmp" # the tests' temp dirs
 trap 'rm -rf "$LOGS" || true' EXIT
+# The tests run a copy: a build by another session meanwhile would change
+# what they test, and make `orchestra watch` and `serve` restart.
+cp "$BIN" "$LOGS/orchestra"
+BIN="$LOGS/orchestra"
 # Each test cleans up when it is told to end; then end what is left.
 interrupted() {
     trap '' INT TERM
