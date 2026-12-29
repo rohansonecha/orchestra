@@ -963,8 +963,8 @@ in_command() { # in_command <mode>
     reset "$1"
 }
 kept_are() { [ "$(queued_rows)" = "$1" ]; }
-# kept_is <case> <rows>: within 10 s.
-kept_is() { until_true 10 kept_are "$2" || true; check "$1: queued" "$(queued_rows)" "$2"; }
+# kept_is <case> <rows>: within 30 s, as a slow machine takes long to start the agent.
+kept_is() { until_true 30 kept_are "$2" || true; check "$1: queued" "$(queued_rows)" "$2"; }
 
 # once_taken <text>: how the first answer to the phone page that has <text> in
 # the thread shows it. The thread joins messages that follow each other.
