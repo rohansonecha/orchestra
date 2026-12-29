@@ -8,12 +8,12 @@
 #   bash tests/delivery.sh send phone only these (send, refused, unconfirmed,
 #                                     phone, images, first, board, notices,
 #                                     marks, suspend, broken, stall, stop,
-#                                     queued, switched, switched_held,
+#                                     queued, local, switched, switched_held,
 #                                     switched_twice, memory)
 #   bash tests/delivery.sh --list     the names of the parts
 set -euo pipefail
 # Every part; each can run alone, and at the same time as the others.
-PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued switched switched_held switched_twice memory"
+PARTS="send refused unconfirmed phone images first board notices marks suspend broken stall stop queued local switched switched_held switched_twice memory"
 [ "${1:-}" != --list ] || { echo "$PARTS"; exit 0; }
 TESTS="$(cd "$(dirname "$0")" && pwd)"
 BIN="${BIN:-$TESTS/../tui/target/debug/orchestra}"
@@ -108,7 +108,7 @@ reset() {
     stop_fake
     echo "$1" > "$HOME/fake-mode"
     rm -f "$HOME/menu-answered" "$HOME/fake-entered" "$HOME/fake-approved" \
-        "$HOME/offer-closed" "$HOME/offer-installed"
+        "$HOME/offer-closed" "$HOME/offer-installed" "$HOME/fake-local-done"
     cat > "$STATE" <<EOF
 {"name":"fake","prompt":"old","worktree_path":"$WORK","created_at":1,"last_activity":1,"state":"Completed","id":"$ID","external_id":"$ID","backend":"claude"}
 EOF
@@ -929,6 +929,70 @@ test_queued() {
     wait "$mending"
     check "broken start: it failed first" "$(has "session=fake  try=1/3" "$(cat "$log")")" yes
     check "broken start: sent again once" "$(settled_rows "through a broken start")" 1
+}
+# An empty outbox; the next message starts the fake in mode $1.
+in_command() { # in_command <mode>
+    outbox "delete from outbox" 2>/dev/null || true
+    reset "$1"
+}
+kept_are() { [ "$(queued_rows)" = "$1" ]; }
+# kept_is <case> <rows>: within 10 s.
+kept_is() { until_true 10 kept_are "$2" || true; check "$1: queued" "$(queued_rows)" "$2"; }
+
+# Claude Code's transcript has no text of a message sent during a `!` command.
+test_local() {
+    echo "--- a message during a command of Claude Code's own ---"
+    local two="moved|queued|one a moved|queued|two a"
+    start_serve
+
+    in_command local
+    reply "one a" local-msg-a1 > /dev/null
+    # Sent together, either could start the agent first.
+    until_true 10 outbox_is "state='queued'" 1 || true
+    reply "two a" local-msg-a2 > /dev/null
+    kept_is a "$two"
+    check "a: the chat lists both as queued" \
+        "$(api "http://127.0.0.1:$PORT/api/v2/chats/$ID" | python3 -c '
+import json, sys
+print(*(m["state"] + ":" + m["text"] for m in json.load(sys.stdin)["outbox"]))')" "queued:one a queued:two a"
+
+    # Longer than a send waits for the text.
+    sleep 16
+    check "b: still queued" "$(queued_rows) $(user_rows "one a")" "$two 0"
+    touch "$HOME/fake-local-done"
+    check "b: no row left" "$(rows_left)" ""
+    check "b: each once" "$(user_rows "one a") $(user_rows "two a")" "1 1"
+
+    in_command local-new
+    reply "one c" local-msg-c > /dev/null
+    kept_is c "moved|queued|one c"
+    touch "$HOME/fake-local-done"
+    check "c: no row left" "$(rows_left)" ""
+    check "c: once" "$(user_rows "one c")" 1
+
+    in_command local
+    reply "one d" local-msg-d > /dev/null
+    kept_is d "moved|queued|one d"
+    stop_fake; echo box > "$HOME/fake-mode"
+    "$BIN" resume fake > /dev/null
+    until_true 30 user_rows_are 1 "one d" || true
+    check "d: no row left" "$(rows_left)" ""
+    check "d: once" "$(user_rows "one d")" 1
+
+    in_command local
+    reply "one e" local-msg-e > /dev/null
+    kept_is e "moved|queued|one e"
+    switch_to e pi
+    until_true 30 agent_rows_are 1 pi user "one e" || true
+    check "e: no row left" "$(rows_left)" ""
+    check "e: pi has it once" "$(agent_rows pi user "one e")" 1
+    until_true 30 chat_field_is switching None || true
+
+    in_command busy
+    reply "one f" local-msg-f > /dev/null
+    until_true 10 arrived "one f" || true
+    until_true 10 outbox_is "1=1" 0 || true
+    check "f: queued with its text: no row" "$(queued_rows) $(count "one f" "$TRANSCRIPT")" " 1"
 }
 # agent_rows <pi|codex|claude> <user|assistant> <text>...: the rows of that role
 # in the files of that agent that hold every <text>; of Claude Code in the file

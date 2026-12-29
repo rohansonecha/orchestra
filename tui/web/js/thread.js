@@ -182,7 +182,7 @@ export const Pending = memo(function Pending({ id, ready, queued, outbox }) {
         <button type="button" onClick=${() => act(m, 'discard')}>Discard</button></div>`}</div>`)}
     ${label && html`<div class="pending-label">${label}</div>`}</div>`;
   return html`<div class="pendings">
-    ${group('Queued: the agent reads it at its next step', queued, 'queued')}
+    ${group('Queued: the agent reads it at its next step', [...queued, ...by('queued')], 'queued')}
     ${group('Waiting until the agent runs again', by('held'), 'held')}
     ${group('', by('failed'), 'failed')}
     ${group('Sending…', by('sending'), 'sending')}

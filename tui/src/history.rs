@@ -979,6 +979,39 @@ pub fn user_row_text(row: &Value) -> Option<String> {
     }
 }
 
+/// What a row of Claude Code's transcript says about messages typed into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Told {
+    /// It has this text, in its conversation or by name in its queue.
+    Has(String),
+    /// Up put all of its queue back into the input box.
+    TakenBack,
+}
+
+/// `Told` of one row of Claude Code's transcript; None when it says nothing.
+pub fn claude_row(row: &Value) -> Option<Told> {
+    let field = |k: &str| row.get(k).and_then(Value::as_str);
+    match (field("type")?, field("operation")) {
+        ("user", _) => prompt_text(row).map(Told::Has),
+        ("queue-operation", Some("enqueue")) => {
+            let text = field("content").filter(|t| !t.trim().is_empty())?;
+            Some(Told::Has(text.into()))
+        }
+        ("queue-operation", Some("popAll")) => Some(Told::TakenBack),
+        ("attachment", _) => queued_prompt(row).map(Told::Has),
+        _ => None,
+    }
+}
+
+/// Whether the row puts a message in Claude Code's queue without its text, as
+/// for one sent while a `!` command or `/compact` runs.
+pub fn queued_without_text(row: &Value) -> bool {
+    let field = |k: &str| row.get(k).and_then(Value::as_str);
+    field("type") == Some("queue-operation")
+        && field("operation") == Some("enqueue")
+        && field("content").is_none_or(|t| t.trim().is_empty())
+}
+
 /// The prompt that sends `texts` again: one message, a blank line between
 /// them. Several never start with a command, which would take the rest as its
 /// arguments.
@@ -2239,6 +2272,60 @@ pub fn handoff_note(from: &str, to: &str) -> Vec<Msg> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_row_reads_what_was_typed() {
+        let row = |row: &str| serde_json::from_str::<Value>(row).unwrap();
+        let has = |text: &str| Some(Told::Has(text.into()));
+        for (text, want) in [
+            (
+                r#"{"type":"user","message":{"role":"user","content":"a"},"promptSource":"queued"}"#,
+                has("a"),
+            ),
+            (
+                r#"{"type":"queue-operation","operation":"enqueue","content":"b"}"#,
+                has("b"),
+            ),
+            (r#"{"type":"queue-operation","operation":"enqueue"}"#, None),
+            (
+                r#"{"type":"queue-operation","operation":"enqueue","content":" "}"#,
+                None,
+            ),
+            (
+                r#"{"type":"queue-operation","operation":"popAll"}"#,
+                Some(Told::TakenBack),
+            ),
+            (r#"{"type":"queue-operation","operation":"dequeue"}"#, None),
+            (
+                r#"{"type":"attachment","attachment":{"type":"queued_command","prompt":"c"}}"#,
+                has("c"),
+            ),
+            (
+                r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"d"}]}}"#,
+                None,
+            ),
+            (
+                r#"{"type":"user","isMeta":true,"message":{"role":"user","content":"e"}}"#,
+                None,
+            ),
+            (
+                r#"{"type":"assistant","message":{"role":"assistant","content":"f"}}"#,
+                None,
+            ),
+        ] {
+            assert_eq!(claude_row(&row(text)), want, "{text}");
+        }
+        for (text, want) in [
+            (r#"{"type":"queue-operation","operation":"enqueue"}"#, true),
+            (
+                r#"{"type":"queue-operation","operation":"enqueue","content":"b"}"#,
+                false,
+            ),
+            (r#"{"type":"queue-operation","operation":"dequeue"}"#, false),
+        ] {
+            assert_eq!(queued_without_text(&row(text)), want, "{text}");
+        }
+    }
 
     #[test]
     fn user_row_text_reads_pi_and_codex() {

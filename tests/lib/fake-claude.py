@@ -28,6 +28,12 @@ Draws what Claude Code draws and writes the transcript rows it writes, as
                  goes in its queue. The texts `ask run`, `ask bare` and `ask form` open a prompt
                  with options (see `ask`)
   busy           `box`, but the row is a `queue-operation` enqueue
+  local          `box`, but as while a `!` command runs: Enter writes an `enqueue`
+                 row without the text; the box says that messages wait. Once
+                 $HOME/fake-local-done exists, each gets a `dequeue` and its
+                 `user` row, and it is `box`
+  local-new      `local`, but the `enqueue` rows are written only when the
+                 command ends, as in a chat without a transcript
   drop           `box`, but the text is cleared and nothing is written
   panel          `box`, but Enter draws a panel over the box, writes nothing
   slow-enter     `box`, but the first Enter is ignored
@@ -56,6 +62,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 import tty
 
@@ -346,14 +353,46 @@ def take_prompt(sid, argv):
 def box(sid, mode, typed):
     # `text` goes in the transcript, `shown` on the screen.
     text, shown, enters, pastes, working = "", "", 0, 0, False
+    # A `!` command runs; what was entered meanwhile.
+    local, waiting = mode in ("local", "local-new"), []
+    lock = threading.RLock()  # for these two and the screen
 
     def show():
+        with lock:
+            redraw()
+
+    def redraw():
+        placeholder = "Press up to edit queued messages" if waiting and not shown else ""
         first, *rest = shown.split("\n")
         top = "The agent exited right after starting." if mode == "quotes" else "hello"
-        draw(top, "", RULE, f"❯ {first}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on" + (" · esc to interrupt" if working else ""))
+        draw(top, "", RULE, f"❯ {first or placeholder}", *(f"  {r}" for r in rest), RULE, "  ⏵⏵ auto mode on" + (" · esc to interrupt" if working or local else ""))
+
+    def waits(message):
+        with lock:
+            if local:
+                waiting.append(message)
+                if mode == "local":
+                    write(sid, type="queue-operation", operation="enqueue")
+            return local
+
+    def command_ends():
+        nonlocal local
+        while not os.path.exists(f"{HOME}/fake-local-done"):
+            time.sleep(0.1)
+        with lock:
+            local = False
+            for _ in waiting if mode == "local-new" else []:
+                write(sid, type="queue-operation", operation="enqueue")
+            for message in waiting:
+                write(sid, type="queue-operation", operation="dequeue")
+                write_user(sid, message)
+            waiting.clear()
+            show()
 
     show()
     take_prompt(sid, sys.argv)
+    if local:
+        threading.Thread(target=command_ends, daemon=True).start()
     if mode == "stalled":
         # Not from the start: orchestra waits a few seconds before it types.
         select.select([0], [], [])
@@ -367,7 +406,9 @@ def box(sid, mode, typed):
             if mode == "panel":
                 draw("hello", RULE, "  Usage", "  Total cost: $0.00", "  esc to cancel")
                 continue
-            if mode == "busy" or working:
+            if waits(text):
+                pass
+            elif mode == "busy" or working:
                 write(sid, type="queue-operation", operation="enqueue", content=text)
             elif mode == "chat" and os.path.exists(f"{HOME}/fake-busy"):
                 write_user(sid, text)

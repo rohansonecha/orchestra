@@ -35,6 +35,16 @@ assert.deepEqual(ids(undelivered([at('j', 'x', 100)], [{ ...user('9', 'x'), at: 
 assert.deepEqual(ids(undelivered([row('k', 'go on')], old, ['go on'])), [], 'the agent has it in its queue');
 assert.deepEqual(ids(undelivered([row('l', 'go on'), row('m', 'go on')], old, ['go on'])), ['m'], 'one queued text is one message');
 
+const q = at('n', 'apple', 105, 'queued');
+assert.deepEqual(ids(undelivered([q], old)), ['n'], 'in the queue: it stays while nothing has its text');
+assert.deepEqual(ids(undelivered([q], [...old, user('6', 'apple')])), [], 'taken in: its row goes a moment later');
+assert.deepEqual(ids(undelivered([at('o', 'pear', 105, 'queued')], old, ['pear'])), [], 'the agent lists it itself');
+const s1 = at('p', 'plum', 100), s2 = at('r', 'plum', 101), q1 = at('s', 'plum', 105, 'queued');
+assert.deepEqual(ids(undelivered([s1, q1], old)), ['s'], 'queued now: no longer being sent');
+assert.deepEqual(ids(undelivered([s1, s2, q1], old)), ['r', 's'], 'one queued row is one message');
+assert.deepEqual(ids(undelivered([s1, q1], [...old, user('7', 'plum')])), [], 'taken in while both rows are there');
+assert.deepEqual(ids(undelivered([at('t', 'plum', 106), q1], old)), ['t', 's'], 'sent again later');
+
 const groups = [
   { label: 'Claude Code', models: [{ spec: 'claude', label: 'Default' }, { spec: 'claude:opus', label: 'opus' }] },
   { label: 'Codex', models: [{ spec: 'codex', label: 'Default' }] },

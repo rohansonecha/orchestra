@@ -3148,6 +3148,13 @@ impl App {
         }
     }
 
+    /// Whether the agent of session `sid` has messages in its queue that only
+    /// the outbox knows.
+    fn agent_queue_row(&self, sid: &str) -> bool {
+        let rows = self.outbox.get(sid);
+        rows.is_some_and(|rows| rows.iter().any(|r| r.state == outbox::QUEUED))
+    }
+
     /// Whether the selected task's agent is working with messages queued
     /// for it (Claude Code's queue, pi/Codex on-screen queue, or replies
     /// still being delivered).
@@ -3163,6 +3170,7 @@ impl App {
             return false;
         }
         !act.queued.is_empty()
+            || self.agent_queue_row(&s.id)
             || self.sending.get(&s.name).is_some_and(|l| !l.is_empty())
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
                 lines
@@ -3173,8 +3181,8 @@ impl App {
 
     /// Whether the agent the chat shows has messages queued for it that Up
     /// can take back: undelivered replies (typed here, or failed from the
-    /// phone), pi/Codex's on-screen queue, or Claude Code's transcript queue
-    /// (as cached for the chat).
+    /// phone), pi/Codex's on-screen queue, or Claude Code's queue (from its
+    /// transcript, as cached for the chat, or from the outbox).
     pub(crate) fn rhs_has_queued(&self) -> bool {
         let Some(idx) = self.rhs_session() else {
             return false;
@@ -3189,6 +3197,7 @@ impl App {
             .activity
             .get(&s.name)
             .is_some_and(|a| !a.queued.is_empty())
+            || self.agent_queue_row(&s.id)
             || self.preview_cache.get(&s.id).is_some_and(|(_, lines)| {
                 lines
                     .iter()
@@ -3238,6 +3247,11 @@ impl App {
             let me = session::this_process();
             let own = !me.is_empty() && row.owner == me && row.kind != outbox::MOVED;
             if row.state == outbox::SENDING && own {
+                continue;
+            }
+            if row.state == outbox::QUEUED {
+                // Its message can be in the thread before the row goes.
+                kanban_view::add_queued(&mut lines, vec![row.message().plain()]);
                 continue;
             }
             lines.push(if row.state == outbox::FAILED {
@@ -3362,6 +3376,7 @@ impl App {
             self.activity
                 .get(&name)
                 .is_some_and(|a| !a.queued.is_empty())
+                || self.agent_queue_row(&sid)
                 || self.preview_cache.get(&sid).is_some_and(|(_, l)| {
                     l.iter().any(|l| l.kind == kanban_view::PreviewKind::Queued)
                 });
@@ -9341,6 +9356,31 @@ pub(crate) mod tests {
         assert_eq!(app.outbox[&sid].len(), 3);
         assert!(!app.rhs_has_queued());
         assert!(app.status_message.starts_with("Took back"));
+    }
+
+    #[test]
+    fn a_message_in_claudes_queue_is_drawn_once() {
+        use kanban_view::PreviewKind;
+        let (mut app, _) = task_with_workers();
+        let idx = app.rhs_session().unwrap();
+        let sid = app.sessions[idx].id.clone();
+        let row = OutRow::new("q1".into(), &sid, outbox::MOVED, "apple", outbox::QUEUED);
+        app.outbox.insert(sid.clone(), vec![row]);
+        let drawn = |app: &mut App, text: &str| {
+            let line = PreviewLine {
+                kind: PreviewKind::UserText,
+                text: text.into(),
+            };
+            app.preview_cache.insert(sid.clone(), (None, vec![line]));
+            let lines = app.rhs_chat_lines(idx).into_iter();
+            lines
+                .filter(|l| l.text == "apple")
+                .map(|l| l.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(drawn(&mut app, "earlier"), [PreviewKind::Queued]);
+        assert!(app.rhs_has_queued());
+        assert_eq!(drawn(&mut app, "apple"), [PreviewKind::UserText]);
     }
 
     #[test]
