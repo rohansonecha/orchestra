@@ -283,7 +283,9 @@ pub fn create_on(
     if sess.title.is_none() {
         let sess_name = sess.name.clone();
         let p = prompt.to_string();
+        let work = crate::handover::work();
         std::thread::spawn(move || {
+            let _work = work;
             if let Some(title) = classify::short_title(&p) {
                 set_title_if_unset(&sess_name, title);
             }

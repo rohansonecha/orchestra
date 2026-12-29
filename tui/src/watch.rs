@@ -6,7 +6,7 @@
 // A single-row lease in the DB keeps it to one process. Every 5 s it reads
 // every open task's documents, decides with docwatch::decide, and sends
 // (resuming a stopped session first). When the binary is rebuilt it
-// re-execs itself. Once a day it also syncs Sail's model list (sail.rs).
+// switches to it (handover.rs). Once a day it also syncs Sail's model list (sail.rs).
 // Every tick it ends the artifacts whose task is over (artifact.rs) and
 // checks ~/.orchestra/env (env_backup.rs). Every 10 s it notifies Rohan's
 // devices of what needs him (push/) and saves the thread ids of new Codex
@@ -26,6 +26,7 @@ use crate::commands::{self, SendError};
 use crate::db::{Db, Member, TaskRecord};
 use crate::docs;
 use crate::docwatch::{self, Agent, Decision, Doc, WaitState};
+use crate::handover::Service;
 use crate::history;
 use crate::lead;
 use crate::message::Message;
@@ -117,8 +118,7 @@ const LEASE_TRIES: u64 = 8;
 
 /// The watcher's loop. Exits when another watcher holds the lease.
 pub fn run() -> anyhow::Result<()> {
-    let exe = std::env::current_exe()?;
-    let built = mtime(&exe);
+    let mut service = Service::start("watch")?;
     let mut db = Db::open_default().map_err(|e| {
         log(&format!("{e}; exiting"));
         anyhow::Error::msg(e)
@@ -153,7 +153,13 @@ pub fn run() -> anyhow::Result<()> {
         // Then no cleanup and no work on the Sailboxes starts in this pass:
         // the restart waits for them, and work started in every pass would
         // put it off for ever.
-        let changed = mtime(&exe) != built;
+        let changed = service.poll();
+        // Before this pass starts anything: what the last one started has had
+        // TICK_SECS to end.
+        if changed && !halfway(now) {
+            log("binary changed; re-exec");
+            service.exec(&[]);
+        }
         match db.take_watcher_lease(std::process::id(), now) {
             Ok(true) => {
                 refused = 0;
@@ -209,23 +215,18 @@ pub fn run() -> anyhow::Result<()> {
             log("a cleanup has run for over 10 minutes");
         }
         was_stuck = stuck;
-        if changed && !halfway(now) {
-            log("binary changed; re-exec");
-            use std::os::unix::process::CommandExt;
-            let e = std::process::Command::new(&exe).arg("watch").exec();
-            // Exit: the session ends and the next `ensure` starts afresh.
-            log(&format!("re-exec failed: {e}; exiting"));
-            return Ok(());
-        }
         std::thread::sleep(Duration::from_secs(TICK_SECS));
     }
 }
 
-/// A cleanup, a notification or work on the Sailboxes is running and does not
-/// hang: an exit or exec would end its thread halfway.
+/// A cleanup, a notification, a message being sent or work on the Sailboxes
+/// is running and does not hang: an exit or exec would end its thread halfway.
 fn halfway(now: u64) -> bool {
     let cleaning = crate::cleanup::busy() && !crate::cleanup::stuck(now);
-    cleaning || crate::push::busy(now) || crate::remote::upkeep::busy(now)
+    cleaning
+        || crate::push::busy(now)
+        || crate::remote::upkeep::busy(now)
+        || crate::handover::busy(None)
 }
 
 /// How long Claude Code gets to redraw after a declined recommendation.
@@ -412,7 +413,9 @@ pub fn tick(db: &Db, now: u64) {
     stopped_sessions(db, &phases, now);
     for (s, pending) in sends {
         set_delivering(&s.name, true);
+        let work = crate::handover::work();
         std::thread::spawn(move || {
+            let _work = work;
             let name = s.name.clone();
             deliver(s, pending);
             set_delivering(&name, false);
@@ -515,10 +518,14 @@ fn owed_replies(db: &Db, phases: &crate::phases::Phases, now: u64) {
             last.as_ref().map(|(s, at)| (s.as_str(), *at)),
         );
         log(&format!("{short} owed reply forwarded to {}", lead_s.name));
-        std::thread::spawn(move || match outbox::notify_stored(&lead_s, &text) {
-            Told::Sent => {}
-            Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
-            Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
+        let work = crate::handover::work();
+        std::thread::spawn(move || {
+            let _work = work;
+            match outbox::notify_stored(&lead_s, &text) {
+                Told::Sent => {}
+                Told::Held => log(&format!("owed reply held for {}", lead_s.name)),
+                Told::Failed(e) => log(&format!("owed reply to {}: {e}", lead_s.name)),
+            }
         });
     }
 }
@@ -660,10 +667,14 @@ fn tell_once(
         "{short} {} is stopped ({name}); told {}",
         s.name, lead_s.name
     ));
-    std::thread::spawn(move || match outbox::notify_stored(&lead_s, &notice) {
-        Told::Sent => {}
-        Told::Held => log(&format!("notice held for {}", lead_s.name)),
-        Told::Failed(e) => log(&format!("notice to {}: {e}", lead_s.name)),
+    let work = crate::handover::work();
+    std::thread::spawn(move || {
+        let _work = work;
+        match outbox::notify_stored(&lead_s, &notice) {
+            Told::Sent => {}
+            Told::Held => log(&format!("notice held for {}", lead_s.name)),
+            Told::Failed(e) => log(&format!("notice to {}: {e}", lead_s.name)),
+        }
     });
 }
 

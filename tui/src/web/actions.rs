@@ -388,7 +388,9 @@ fn switch_chat(id: &str, v: &Value) -> Answer {
     }
     begin_switch(id, label.clone())?;
     let id = id.to_string();
+    let work = crate::handover::work();
     std::thread::spawn(move || {
+        let _work = work;
         let work = std::panic::AssertUnwindSafe(|| run_switch(s, &target));
         let done = std::panic::catch_unwind(work)
             .unwrap_or_else(|_| Err("orchestra crashed while switching".into()));

@@ -736,7 +736,7 @@ pub fn moved_first(sess: &mut Session) {
             deliver_moved(sess, row);
             continue;
         }
-        settle_dead(&db);
+        settle_dead(&db, false);
         if Instant::now() >= deadline {
             break;
         }
@@ -858,7 +858,9 @@ pub fn notify_stored(sess: &Session, text: &str) -> Told {
 
 /// `notify_stored` on its own thread, for callers that must not wait.
 pub fn notify_on_thread((sess, text): (Session, String)) {
+    let work = crate::handover::work();
     std::thread::spawn(move || {
+        let _work = work;
         if let Told::Failed(e) = notify_stored(&sess, &text) {
             crate::watch::log(&format!("notice to {}: {e}", sess.name));
         }
@@ -866,13 +868,15 @@ pub fn notify_on_thread((sess, text): (Session, String)) {
 }
 
 /// Fail every row whose sender no longer runs. Rows of no known sender are
-/// left to `tick`.
-pub fn settle_dead(db: &Db) {
+/// left to `tick`. `own`: also the rows of this very process, left by the
+/// build before a switch (handover.rs).
+pub fn settle_dead(db: &Db, own: bool) {
     for row in db.outbox_rows().iter().filter(|r| r.state == SENDING) {
         let Some((pid, start)) = row.owner.split_once(' ') else {
             continue;
         };
-        if pid.parse().is_ok_and(|pid| session::pid_alive(pid, start)) {
+        let left = own && row.owner == session::this_process();
+        if !left && pid.parse().is_ok_and(|pid| session::pid_alive(pid, start)) {
             continue;
         }
         let _ = db.outbox_fail_owned(
@@ -959,7 +963,9 @@ fn look_at_queues(rows: &[OutRow]) {
         let Some(settling) = Settling::begin(id) else {
             continue;
         };
+        let work = crate::handover::work();
         std::thread::spawn(move || {
+            let _work = work;
             let _settling = settling;
             match Db::open_default() {
                 Ok(db) => look_at_queue(&db, &sess),
@@ -973,7 +979,7 @@ fn look_at_queues(rows: &[OutRow]) {
 /// can take them now, settle queued messages, and settle rows nobody works on
 /// any more.
 pub fn tick(db: &Db, now: u64) {
-    settle_dead(db);
+    settle_dead(db, false);
     let _ = db.outbox_forget(now.saturating_sub(KEEP_SECS));
     let mut held: Vec<(String, Vec<OutRow>)> = Vec::new();
     let rows = db.outbox_rows();
@@ -1021,9 +1027,13 @@ pub fn tick(db: &Db, now: u64) {
     db.sync("held notices");
     for (mut sess, rows) in claimed {
         // Moved messages first: `send_held` does the same before its own.
-        std::thread::spawn(move || match rows.is_empty() {
-            true => moved_first(&mut sess),
-            false => send_held(sess, rows),
+        let work = crate::handover::work();
+        std::thread::spawn(move || {
+            let _work = work;
+            match rows.is_empty() {
+                true => moved_first(&mut sess),
+                false => send_held(sess, rows),
+            }
         });
     }
 }
@@ -1099,7 +1109,7 @@ mod tests {
         add("dead", &format!("{} 1", u32::MAX));
         add("reused pid", &format!("{pid} 1"));
         add("unknown", "");
-        settle_dead(&db);
+        settle_dead(&db, false);
         for (id, state) in [
             ("live", SENDING),
             ("dead", FAILED),
@@ -1110,6 +1120,22 @@ mod tests {
         }
         let error = db.outbox_row("dead").unwrap().error;
         assert!(error.starts_with("the program sending it stopped"));
+    }
+
+    #[test]
+    fn a_switch_fails_what_the_build_before_was_sending() {
+        let me = session::this_process();
+        if me.is_empty() {
+            return; // macOS
+        }
+        let db = Db::open_in_memory().unwrap();
+        let mut row = OutRow::new("own".into(), "gone", REPLY, "t", SENDING);
+        row.owner = me.into();
+        db.outbox_add(&row).unwrap();
+        for (own, state) in [(false, SENDING), (true, FAILED)] {
+            settle_dead(&db, own);
+            assert_eq!(db.outbox_row("own").unwrap().state, state, "{own}");
+        }
     }
 
     #[test]

@@ -46,6 +46,7 @@ mod docs;
 mod docwatch;
 mod env_backup;
 mod folder;
+mod handover;
 mod health;
 mod history;
 mod idle;
@@ -501,6 +502,14 @@ fn main() -> anyhow::Result<()> {
                 println!("{}", tmux::socket().unwrap_or_else(|| "default".into()));
                 std::process::exit(0);
             }
+            // Run by a server on a new build before it switches (handover.rs).
+            "check-build" => {
+                if let Err(e) = handover::check_build() {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+                std::process::exit(0);
+            }
             "spawn" => {
                 let a: Vec<String> = std::env::args().skip(2).collect();
                 if let Err(e) = spawn::run_cli(&a) {
@@ -868,9 +877,10 @@ fn restore_terminal() {
     .ok();
 }
 
-/// Pull latest code and rebuild the binary, then restart `orchestra serve`
-/// and `orchestra watch` if they run in tmux. Agent sessions are separate
-/// tmux sessions and survive; the user restarts the TUI.
+/// Pull latest code and rebuild the binary. `orchestra serve` and `orchestra
+/// watch` then switch to it by themselves (handover.rs); this waits for them
+/// and says how it went. Agent sessions are separate tmux sessions and
+/// survive; the user restarts the TUI.
 fn upgrade() -> anyhow::Result<()> {
     println!("Upgrading orchestra...");
 
@@ -897,119 +907,24 @@ fn upgrade() -> anyhow::Result<()> {
     }
 
     println!("\nOrchestra upgraded successfully.");
-    for name in restart_background_services() {
-        println!("Restarted {name} on the new build.");
+    let binary = checkout.join("tui/target/release/orchestra");
+    let (said, mut well) = handover::report(&binary, handover::REPORT_TIME);
+    for line in said {
+        println!("{line}");
+    }
+    let port = web::auth::port();
+    // Where none ever ran, another program may have the default port.
+    let served = web::auth::has_served() && !handover::serve_recorded();
+    if served && std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+        well = false;
+        println!("The web server on port {port} runs an old build that cannot switch by itself. Stop it and start `orchestra serve` again, this once.");
     }
     println!("Your sessions are preserved in tmux — they are unaffected.");
     println!("Run 'orchestra' to start the TUI with the new version.");
+    if !well {
+        std::process::exit(1);
+    }
     Ok(())
-}
-
-/// tmux sessions that run orchestra's background processes. `upgrade`
-/// restarts them so they stop running the old build.
-const BACKGROUND_SERVICES: [&str; 2] = ["orchestra-serve", "orchestra-watch"];
-
-/// A lock that the watcher holds while it works, so that a restart does not
-/// end that work halfway: tried every `every`, 1200 times. None when it stays
-/// held or cannot be read; the restart then goes ahead.
-fn watcher_lock<T>(
-    what: &str,
-    mut try_lock: impl FnMut() -> Result<Option<T>, String>,
-    every: std::time::Duration,
-) -> Option<T> {
-    for i in 0..1200 {
-        if let Some(lock) = try_lock().ok()? {
-            return Some(lock);
-        }
-        if i == 0 {
-            println!("Waiting for orchestra watch to finish {what} (at most 10 minutes)...");
-        }
-        std::thread::sleep(every);
-    }
-    None
-}
-
-/// The first of the two PATHs that has tmux: that of a service's pane, else
-/// that of the tmux server.
-fn service_path(pane: Option<String>, server: Option<String>) -> Option<String> {
-    let has_tmux = |path: &String| std::env::split_paths(path).any(|d| d.join("tmux").is_file());
-    pane.filter(has_tmux).or(server.filter(has_tmux))
-}
-
-/// The PATH that the process of a pane was started with; None without /proc
-/// (macOS).
-fn pane_path(target: &str) -> Option<String> {
-    let format = "#{pane_dead} #{pane_pid}";
-    let out = crate::tmux::cmd(["display-message", "-p", "-t", target, format])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    // A dead pane keeps its pid, which another process may have now.
-    let (dead, pid) = text.trim().split_once(' ')?;
-    if dead == "1" {
-        return None;
-    }
-    let pid: u32 = pid.parse().ok()?;
-    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let path = env
-        .split(|b| *b == 0)
-        .find_map(|e| e.strip_prefix(b"PATH="))?;
-    String::from_utf8(path.to_vec()).ok()
-}
-
-/// The PATH in the tmux server's global environment.
-fn server_path() -> Option<String> {
-    let out = crate::tmux::cmd(["show-environment", "-g", "PATH"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8(out.stdout).ok()?;
-    Some(text.strip_prefix("PATH=")?.trim().to_string())
-}
-
-/// Restart each background service that runs in tmux, with the command and
-/// the PATH its pane was started with (`respawn-pane -k` without a command
-/// reuses it).
-/// Returns the sessions it restarted.
-fn restart_background_services() -> Vec<&'static str> {
-    BACKGROUND_SERVICES
-        .into_iter()
-        .filter(|name| {
-            let target = format!("={name}");
-            let running = crate::tmux::cmd(["has-session", "-t", &target])
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !running {
-                return false;
-            }
-            let half_second = std::time::Duration::from_millis(500);
-            let works: &[(&str, &str)] = if *name == "orchestra-watch" {
-                &[
-                    ("a cleanup", "tidy"),
-                    ("work on a Sailbox", remote::upkeep::LOCK),
-                ]
-            } else {
-                &[]
-            };
-            // Held until the pane has been respawned.
-            let _locks: Vec<_> = works
-                .iter()
-                .filter_map(|(what, lock)| watcher_lock(what, || lead::try_lock(lock), half_second))
-                .collect();
-            let pane = format!("{target}:");
-            let mut respawn = crate::tmux::cmd(["respawn-pane", "-k", "-t", &pane]);
-            // tmux gives the new process the PATH of the client that asks,
-            // and ignores `-e PATH=`.
-            if let Some(path) = service_path(pane_path(&pane), server_path()) {
-                respawn.env("PATH", path);
-            }
-            let ok = respawn.status().is_ok_and(|s| s.success());
-            if !ok {
-                eprintln!("Could not restart {name}; restart it by hand.");
-            }
-            ok
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -1032,52 +947,6 @@ mod tests {
         ] {
             assert_eq!(address(args).unwrap_err(), SERVE_USAGE, "{args:?}");
         }
-    }
-
-    #[test]
-    fn a_restart_waits_for_a_cleanup_but_not_forever() {
-        let lock = |free_at: u32| {
-            let mut tries = 0;
-            let got = watcher_lock(
-                "a test",
-                || {
-                    tries += 1;
-                    Ok((tries >= free_at).then_some(()))
-                },
-                std::time::Duration::ZERO,
-            );
-            (got, tries)
-        };
-        assert_eq!(lock(1), (Some(()), 1));
-        assert_eq!(lock(3), (Some(()), 3));
-        assert_eq!(lock(5000), (None, 1200));
-        let broken = || Err::<Option<()>, _>("no such directory".to_string());
-        assert_eq!(
-            watcher_lock("a test", broken, std::time::Duration::ZERO),
-            None
-        );
-    }
-
-    #[test]
-    fn a_restart_keeps_the_path_of_the_pane() {
-        let tmp = tempfile::tempdir().unwrap();
-        let folder = |name: &str, tmux: bool| {
-            let dir = tmp.path().join(name);
-            std::fs::create_dir_all(&dir).unwrap();
-            if tmux {
-                std::fs::write(dir.join("tmux"), "").unwrap();
-            }
-            dir.to_string_lossy().into_owned()
-        };
-        let none = folder("none", false);
-        let pane = format!("{none}:{}", folder("pane", true));
-        let server = folder("server", true);
-        let some = |s: &String| Some(s.clone());
-        assert_eq!(service_path(some(&pane), some(&server)), some(&pane));
-        assert_eq!(service_path(some(&none), some(&server)), some(&server));
-        assert_eq!(service_path(None, some(&server)), some(&server));
-        assert_eq!(service_path(some(&none), some(&none)), None);
-        assert_eq!(service_path(None, None), None);
     }
 
     #[test]

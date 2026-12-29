@@ -452,6 +452,11 @@ pub fn listening(port: u16) {
     }
 }
 
+/// Whether a server ever ran in this home.
+pub fn has_served() -> bool {
+    port_file().exists()
+}
+
 pub fn port() -> u16 {
     std::fs::read_to_string(port_file())
         .ok()
@@ -505,9 +510,8 @@ fn ports_in(serve: &Value) -> Vec<u16> {
 /// Put the gate of a space on the tailnet, at the same port, when orchestra
 /// itself is there. The answer tells Rohan what is left to do, if anything.
 pub fn expose(port: u16) -> Option<String> {
-    // Without the file no server ran in this home: a test's home must not
-    // change what the real machine serves.
-    if !port_file().exists() {
+    // A test's home must not change what the real machine serves.
+    if !has_served() {
         return None;
     }
     served_address(self::port())?;

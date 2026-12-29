@@ -6,19 +6,21 @@
 // websockets work. Each app has an origin of its own that way: its page cannot
 // use orchestra's API.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Error, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::os::fd::RawFd;
 use std::sync::{mpsc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::auth::{self, Access};
 use super::spaces::{self, Space};
 use super::{Req, Resp};
+use crate::handover::{self, Work};
 use crate::serve::{self, Head};
 
-/// The ports with a listener.
-static LISTENING: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+/// The ports with a listener, and its descriptor.
+static LISTENING: Mutex<Option<HashMap<u16, RawFd>>> = Mutex::new(None);
 
 /// Tailscale adds it to what comes from the public internet.
 const FUNNEL: &str = "tailscale-funnel-request";
@@ -28,21 +30,37 @@ const CSP: &str = "content-security-policy";
 /// How long an app may go on answering a client that has closed its side.
 const ANSWER_TIME: Duration = Duration::from_secs(60);
 
+/// How long a switch waits for a request to a space.
+const REQUEST_WORK: Duration = Duration::from_secs(60);
+/// The same for a websocket or an event stream, which may never end.
+const STREAM_WORK: Duration = Duration::from_secs(2);
+
 type Check<'a> = &'a dyn Fn(&Req, bool) -> Result<Access, Resp>;
 
 // ---------------------------------------------------------------------------
 // The listeners
 // ---------------------------------------------------------------------------
 
-/// Listen for every space, also for one added or removed later.
-pub fn start() {
+/// Listen for every space, also for one added or removed later. `passed`: the
+/// listeners of the build before a switch (handover.rs).
+pub fn start(passed: Vec<TcpListener>) {
+    for listener in passed {
+        if let Ok(address) = listener.local_addr() {
+            adopt(address.port(), listener);
+        }
+    }
     std::thread::spawn(|| loop {
         sync();
         std::thread::sleep(Duration::from_secs(2));
     });
 }
 
-fn with_ports<T>(f: impl FnOnce(&mut HashSet<u16>) -> T) -> T {
+/// The descriptors of the listeners.
+pub fn fds() -> Vec<RawFd> {
+    with_ports(|ports| ports.values().copied().collect())
+}
+
+fn with_ports<T>(f: impl FnOnce(&mut HashMap<u16, RawFd>) -> T) -> T {
     let mut ports: MutexGuard<_> = LISTENING.lock().unwrap_or_else(|e| e.into_inner());
     f(ports.get_or_insert_default())
 }
@@ -53,20 +71,20 @@ fn sync() {
         return;
     };
     let listening = with_ports(|ports| ports.clone());
-    for s in spaces.iter().filter(|s| !listening.contains(&s.port)) {
+    for s in spaces.iter().filter(|s| !listening.contains_key(&s.port)) {
         match TcpListener::bind(("127.0.0.1", s.port)) {
             Ok(listener) => adopt(s.port, listener),
             Err(e) => {
                 let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
                 // One just added holds its port for a moment itself.
-                if !failed.contains(&s.port) && !with_ports(|ports| ports.contains(&s.port)) {
+                if !failed.contains(&s.port) && !with_ports(|ports| ports.contains_key(&s.port)) {
                     eprintln!("space {}: port {}: {e}", s.id, s.port);
                     failed.push(s.port);
                 }
             }
         }
     }
-    for port in listening {
+    for port in listening.keys().copied() {
         if !spaces.iter().any(|s| s.port == port) {
             // Wakes its loop, which finds no space and ends.
             let _ = TcpStream::connect(("127.0.0.1", port));
@@ -76,9 +94,10 @@ fn sync() {
 
 /// Answer on `listener` until no space has `port`.
 pub fn adopt(port: u16, listener: TcpListener) {
-    with_ports(|ports| ports.insert(port));
+    with_ports(|ports| ports.insert(port, handover::fd_of(&listener)));
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
+            let work = handover::gate_connection();
             let Ok(spaces) = spaces::load() else {
                 continue;
             };
@@ -86,11 +105,14 @@ pub fn adopt(port: u16, listener: TcpListener) {
                 break;
             };
             std::thread::spawn(move || {
-                let _ = handle(stream, &space, &auth::space_access, ANSWER_TIME);
+                let _ = handle(stream, &space, &auth::space_access, ANSWER_TIME, &work);
             });
         }
-        drop(listener);
-        with_ports(|ports| ports.remove(&port));
+        // In this order, so that `fds` never gives a closed descriptor.
+        with_ports(|ports| {
+            ports.remove(&port);
+            drop(listener);
+        });
     });
 }
 
@@ -98,7 +120,13 @@ pub fn adopt(port: u16, listener: TcpListener) {
 // One connection
 // ---------------------------------------------------------------------------
 
-fn handle(client: TcpStream, space: &Space, check: Check, limit: Duration) -> std::io::Result<()> {
+fn handle(
+    client: TcpStream,
+    space: &Space,
+    check: Check,
+    limit: Duration,
+    work: &Work,
+) -> std::io::Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(10)))?;
     client.set_nodelay(true)?;
     let mut from_client = BufReader::new(client.try_clone()?);
@@ -114,6 +142,7 @@ fn handle(client: TcpStream, space: &Space, check: Check, limit: Duration) -> st
         && req
             .header("connection")
             .is_some_and(|c| c.to_ascii_lowercase().contains("upgrade"));
+    work.asked(if upgrade { STREAM_WORK } else { REQUEST_WORK });
     let access = match check(&req, upgrade) {
         Ok(access) => access,
         Err(refused) => return refuse(client, from_client, &refused),
@@ -149,7 +178,12 @@ fn handle(client: TcpStream, space: &Space, check: Check, limit: Duration) -> st
     });
     let mut from_app = BufReader::new(&app);
     let passed = match answer_head(&mut from_app) {
-        Ok(head) => pass_answer(&head, from_app, &client, &to),
+        Ok(head) => {
+            if is_event_stream(&head) {
+                work.at_most(STREAM_WORK);
+            }
+            pass_answer(&head, from_app, &client, &to)
+        }
         // Nothing went to the client yet, so it can still be told.
         Err(_) => {
             let refused = if upgrade {
@@ -267,6 +301,17 @@ fn pass_answer(
     client.write_all(&latin1(&response_head(raw, to, &ancestors())))?;
     std::io::copy(&mut from_app, &mut client)?;
     Ok(())
+}
+
+fn is_event_stream(head: &str) -> bool {
+    head.lines()
+        .filter_map(|l| l.split_once(':'))
+        .any(|(k, v)| {
+            k.eq_ignore_ascii_case("content-type")
+                && v.trim()
+                    .to_ascii_lowercase()
+                    .starts_with("text/event-stream")
+        })
 }
 
 fn status(head: &str) -> u16 {
@@ -763,8 +808,30 @@ mod tests {
             client.read_to_end(&mut answer).unwrap();
             answer
         });
-        let _ = handle(gate.accept().unwrap().0, space, check, LIMIT);
+        let _ = handle(
+            gate.accept().unwrap().0,
+            space,
+            check,
+            LIMIT,
+            &handover::gate_connection(),
+        );
         reading.join().unwrap()
+    }
+
+    #[test]
+    fn an_event_stream_is_told_by_its_type() {
+        for (head, is) in [
+            (
+                "HTTP/1.1 200 OK\r\ncontent-type: Text/Event-Stream; charset=utf-8\r\n\r\n",
+                true,
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX: text/event-stream\r\n\r\n",
+                false,
+            ),
+        ] {
+            assert_eq!(is_event_stream(head), is, "{head}");
+        }
     }
 
     const LIMIT: Duration = Duration::from_secs(20);
@@ -858,7 +925,7 @@ mod tests {
             let stream = gate.accept().unwrap().0;
             let (done, ended) = mpsc::channel();
             std::thread::spawn(move || {
-                let _ = handle(stream, &space, ANYONE, limit);
+                let _ = handle(stream, &space, ANYONE, limit, &handover::gate_connection());
                 let _ = done.send(());
             });
             // The app stays silent from here on, and never closes.

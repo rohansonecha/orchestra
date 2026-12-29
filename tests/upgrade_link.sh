@@ -21,7 +21,7 @@ REAL="$W/real/orchestra/tui/target/release/orchestra" # another install
 NEW="$H/orchestra/tui/target/release/orchestra"       # what the upgrade builds
 OLD="$NEW-tui"                                        # its name before
 LINK="$W/sysbin/orchestra"
-mkdir -p "$(dirname "$REAL")" "$H/orchestra/tui" "$H/.cargo" "$W/fake" "$W/sysbin"
+mkdir -p "$(dirname "$REAL")" "$H/orchestra/tui" "$H/.cargo" "$H/.orchestra" "$W/fake" "$W/sysbin"
 touch "$REAL" "$H/.cargo/env"
 for cmd in git cargo; do
     printf '#!/bin/sh\nexit 0\n' > "$W/fake/$cmd"
@@ -44,6 +44,7 @@ check() { # check <case> <link> <target it must have> [text the output must have
 rc=0
 ln -s "$OLD" "$LINK"
 out="$(upgrade)" || rc=$?
+[ "$rc" = 1 ] && rc=0 || rc="$rc, not 1" # there is nothing to run
 check "no new binary: the link stays" "$LINK" "$OLD" "links left as they were"
 
 mkdir -p "$(dirname "$NEW")"
@@ -63,6 +64,39 @@ rm "$LINK"
 out="$(upgrade)" || rc=$?
 check "no link: none is made" "$LINK" ""
 [ ! -e "$LINK" ] || { failed=1; echo "FAIL a file was made at $LINK"; }
+
+# A program that is no orchestra: on the port of a server that ran here once,
+# and on the default port. That one is taken only in CI; on a developer's
+# machine the real server has it.
+listen() { # listen <port>: 0 picks one
+    rm -f "$W/port"
+    python3 -c "
+import socket, sys, time
+s = socket.socket(); s.bind(('127.0.0.1', int(sys.argv[1]))); s.listen(50)
+print(s.getsockname()[1], flush=True)
+time.sleep(60)" "$1" > "$W/port" &
+    for _ in $(seq 50); do [ ! -s "$W/port" ] || return 0; sleep 0.1; done
+    return 1
+}
+OLD_SERVER="runs an old build that cannot switch by itself"
+listen 0
+cp "$W/port" "$H/.orchestra/web-port"
+rc=0
+out="$(upgrade)" || rc=$?
+if [ "$rc" = 1 ] && [[ "$out" == *"$OLD_SERVER"* ]]; then
+    echo "PASS an old web server is reported"
+else
+    failed=1; echo "FAIL an old web server is reported: exit $rc:"; echo "$out"
+fi
+rm "$H/.orchestra/web-port"
+[ "${GITHUB_ACTIONS:-}" != true ] || listen 8420
+rc=0
+out="$(upgrade)" || rc=$?
+if [ "$rc" = 0 ] && [[ "$out" != *"$OLD_SERVER"* ]]; then
+    echo "PASS where none ever ran, the default port is left alone"
+else
+    failed=1; echo "FAIL where none ever ran, the default port is left alone: exit $rc:"; echo "$out"
+fi
 
 # Not on a developer's machine: if this ever fails, it has replaced the real
 # command. ORCHESTRA_TMUX_SOCKET stays set, so the real tmux server is not used.

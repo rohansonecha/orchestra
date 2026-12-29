@@ -18,8 +18,8 @@ export BIN
 W="$HOME"
 H="$W/home" # HOME of the commands
 RAN="$W/ran"
-mkdir -p "$H/orchestra/tui" "$H/.cargo" "$W/fake"
-touch "$H/.cargo/env"
+mkdir -p "$H/orchestra/tui/target/release" "$H/.cargo" "$W/fake"
+touch "$H/.cargo/env" "$H/orchestra/tui/target/release/orchestra"
 for cmd in git cargo claude codex pi; do
     printf '#!/bin/sh\necho %s >> "%s"\n' "$cmd" "$RAN" > "$W/fake/$cmd"
     chmod +x "$W/fake/$cmd"
