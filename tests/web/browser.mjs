@@ -1071,11 +1071,10 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
   });
 
   await step('an artifact beside the chat', async () => {
-    writeFileSync(`${HOME}/page.html`, '<title>Sales</title><h1>Chart one</h1><button onclick="this.textContent=\'clicked\'">press</button>');
+    writeFileSync(`${HOME}/page.html`, '<title>Sales of every team in the last twelve months</title><h1>Chart one</h1><button onclick="this.textContent=\'clicked\'">press</button>');
     writeFileSync(`${HOME}/costs.html`, '<title>Costs</title><h1>Chart two</h1>');
-    for (const file of ['page.html', 'costs.html']) {
-      await promisify(execFile)(BIN, ['artifact', 'publish', `${HOME}/${file}`], { env: { ...process.env, CLAUDE_CODE_SESSION_ID: A } });
-    }
+    const publish = file => promisify(execFile)(BIN, ['artifact', 'publish', `${HOME}/${file}`], { env: { ...process.env, CLAUDE_CODE_SESSION_ID: A } });
+    await publish('page.html');
     // The page may frame only https://*.sail.box: give the fake such an address.
     let gate;
     await page.route('**/api/v2/artifacts/*/open', async route => {
@@ -1087,12 +1086,21 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
       await route.fulfill({ response: await route.fetch({ url: gate + new URL(route.request().url()).pathname }) });
     });
     const chip = title => page.locator('.chat-head .chip', { hasText: title });
+    const inSight = title => until(`the chip of ${title} is in sight`, () => chip(title).evaluate(el => {
+      const c = el.getBoundingClientRect(), row = el.closest('.head-tabs').getBoundingClientRect();
+      return c.left >= row.left && c.right <= row.right;
+    }));
     await chip('Sales').click();
     assert.equal(await button('Show the artifact').count(), 0);
     const frame = page.locator('.art-frames iframe:not(.loading)').contentFrame();
     await show(frame.getByRole('heading', { name: 'Chart one' }));
     await frame.getByRole('button').click();
     await show(frame.getByRole('button', { name: 'clicked' }));
+    await publish('costs.html');
+    if (!phone) {
+      await chip('Costs').waitFor({ state: 'attached' });
+      await inSight('Sales'); // the new name pushes it on
+    }
     await shot('an artifact open');
     await button(phone ? 'Chat' : 'Close', page.locator('.art-head')).click();
     await gone(page.locator('.art-panel'));
@@ -1114,6 +1122,11 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await gone(page.locator('.art-panel'));
     await until('the address is that of the chat', async () => await address() === `#/chat/${A}`);
     assert.equal(await page.locator('.chat-head .chip[aria-pressed="true"]').count(), 0);
+    await chip('Sales').click();
+    await show(page.locator('.pane.split'));
+    await inSight('Sales');
+    await chip('Sales').click();
+    await gone(page.locator('.art-panel'));
     await page.goBack();
     assert.ok(!(await address()).startsWith('#/artifact/'), 'Back does not open it again');
     await page.goForward();

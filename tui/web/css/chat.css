@@ -17,7 +17,7 @@
 .model-btn .icon { color: var(--dim); }
 .model-choice { width: 330px; max-width: 100%; }
 .model-task { padding: 10px 10px 7px; margin: 4px 4px 0; border-top: 1px solid var(--border); font-size: 13px; }
-.head-tabs { display: flex; align-items: center; gap: 14px; padding: 0 20px 8px; overflow-x: auto; scrollbar-width: none; }
+.head-tabs { display: flex; align-items: center; gap: 14px; padding: 0 20px 8px; overflow-x: auto; scroll-padding: 0 20px; scrollbar-width: none; }
 .head-tabs::-webkit-scrollbar { display: none; }
 .tabs { display: flex; gap: 2px; flex: none; }
 .tabs a { display: inline-flex; align-items: center; gap: 7px; min-height: 28px; padding: 0 10px; border-radius: 8px; font-size: 13px; font-weight: 520; color: var(--muted); text-decoration: none; white-space: nowrap; }
@@ -164,7 +164,7 @@
   .head-title { flex-direction: column; align-items: stretch; gap: 0; padding: 5px 0 5px 5px; }
   .head-title h1 { font-size: 16px; } .title-input { font-size: 16px; }
   .model-btn { max-width: 112px; min-height: 34px; margin: 0; }
-  .head-tabs { padding: 0 12px 8px; gap: 10px; } .tabs + .chips:not(:empty) { padding-left: 10px; } .tabs a { min-height: 34px; } .chip { min-height: 32px; }
+  .head-tabs { padding: 0 12px 8px; scroll-padding: 0 12px; gap: 10px; } .tabs + .chips:not(:empty) { padding-left: 10px; } .tabs a { min-height: 34px; } .chip { min-height: 32px; }
   .model-choice { width: auto; display: flex; flex-direction: column; min-height: 0; } .model-task { flex: none; } .model-task { padding: 14px 6px 10px; margin: 4px 10px 0; }
   .thread { scrollbar-gutter: auto; } .thread-in { padding: 18px 16px 10px; } .bubble { max-width: 88%; }
   .dock { padding: 0 10px max(10px, var(--safe-b)); } .kb .dock { padding-bottom: 8px; }
@@ -181,6 +181,6 @@
 /* Several chats beside each other: `pane` is the width of one. */
 @container pane (max-width: 520px) {
   .head-sub { display: none; } .head-row { padding: 0 8px 0 12px; } .model-btn { max-width: 104px; }
-  .head-tabs { padding: 0 12px 8px; }
+  .head-tabs { padding: 0 12px 8px; scroll-padding: 0 12px; }
   .thread { scrollbar-gutter: auto; } .thread-in { padding: 16px 16px 8px; } .dock { padding: 0 10px 10px; }
 }

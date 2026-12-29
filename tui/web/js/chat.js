@@ -90,6 +90,10 @@ function Header({ chat, task, state, artifacts, artifactOpen, onArtifact, before
     ];
   };
   const label = chat.switching ? `${chat.switching}…` : chat.model_label;
+  // The panel makes the header narrower, and new names push this one on: it stays in sight.
+  const openChip = useRef(null);
+  const openAt = artifacts.findIndex(a => a.id === artifactOpen);
+  useLayoutEffect(() => { if (openAt >= 0) openChip.current.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }, [artifactOpen, openAt]);
   return html`<header class="chat-head">
     <div class="head-row">
       ${before}
@@ -118,7 +122,7 @@ function Header({ chat, task, state, artifacts, artifactOpen, onArtifact, before
         ${docs.map(d => html`<button type="button" key=${d.key} class=${cx('chip', d.key === waiting && 'due')} onClick=${() => toDoc(d)}
           title=${d.status ? `${d.status.state} · waiting for ${d.status.waiting_for}` : ''}><${Icon} name="doc" size=${14} />${d.label}</button>`)}
         ${artifacts.map(a => html`<button type="button" key=${a.id} class=${cx('chip', a.id === artifactOpen && 'on')} aria-pressed=${a.id === artifactOpen}
-          title=${a.title} onClick=${() => onArtifact(a.id)}>
+          ref=${a.id === artifactOpen ? openChip : null} title=${a.title} onClick=${() => onArtifact(a.id)}>
           ${a.status === 'publishing' ? html`<${Spinner} size=${12} />` : html`<${Icon} name=${a.status === 'error' ? 'warning' : a.kind === 'app' ? 'app' : 'page'} size=${14} />`}
           <span class="ellipsis">${a.title}</span></button>`)}
       </div>
