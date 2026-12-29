@@ -141,6 +141,14 @@ Phases can change while you work; `orchestra phase list` shows the current table
 7. After the merge, move the task into that phase with
    `orchestra task move <its key>` (it is refused without the merge approval)
    and tell Rohan in one line.
+   A PR of orchestra's own repository first needs an install:
+   - Run `orchestra upgrade`, check what the task asks to check, then move the card.
+   - If you may not run it, do not try another way. Run
+     `orchestra project notify "merged, needs orchestra upgrade: <PR>"`, leave the
+     card where it is and end your turn.
+   - `[orchestra] Installed: <PR> …` means that a build with your PR runs
+     (orchestra resumes you for it). Check what the task asks to check, move the
+     card, and tell Rohan in one line.
 
 Report what you did after each step in two or three lines. Everything except
 the two approval points you do on your own; on autopilot, those too.

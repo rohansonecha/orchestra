@@ -9,6 +9,7 @@ use crate::config::Config;
 use crate::db::{Db, Mode, RohanMessage, TaskRecord, WorkerBrief};
 use crate::docs::{self, DocSpec};
 use crate::docwatch::{Wait, WaitState};
+use crate::install_wait::{InstallState, InstallWait};
 use crate::message::Message;
 use crate::outbox::{self, Told};
 use crate::paths;
@@ -1222,7 +1223,7 @@ fn parent_commit(db: &Db, task: &TaskRecord) -> Result<String, String> {
 
 /// Whether `a` and `b` are in worktrees of one repository. Not `repo::detect`:
 /// it may use the network.
-fn same_repo(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_repo(a: &Path, b: &Path) -> bool {
     let common = |dir: &Path| {
         repo::git(
             dir,
@@ -1266,6 +1267,24 @@ fn doc_state(path: &Path, missing: String) -> String {
             st.state, st.waiting_for, st.round
         ),
         None => "no status line".into(),
+    }
+}
+
+/// What `orchestra task status` says about the task's wait for a build.
+fn install_line(w: &InstallWait) -> Option<String> {
+    let pr = format!("{} (commit {})", w.url, w.short_commit());
+    match w.state {
+        InstallState::Waiting => Some(format!(
+            "Install: waits for a build with {pr}; you get an [orchestra] notice when it runs\n"
+        )),
+        InstallState::Told => Some(format!(
+            "Install: {pr} is in the build that runs; told {}\n",
+            local_time(w.at)
+        )),
+        InstallState::Failed => Some(format!(
+            "Install: {pr} is in the build that runs, but the orchestrator could not be told\n"
+        )),
+        InstallState::Closed => None,
     }
 }
 
@@ -1319,6 +1338,9 @@ pub fn status_text(db: &Db, task: &TaskRecord) -> String {
             "Stuck: {file} has waited for the {} with no answer after one reminder\n",
             role.as_str()
         ));
+    }
+    if let Some(line) = db.install_wait(&task.id).as_ref().and_then(install_line) {
+        out.push_str(&line);
     }
     out.push_str(&format!(
         "\nDocuments  {}/\n",
@@ -2790,6 +2812,39 @@ mod tests {
                 "accept needs a document and a case or issue id"
             );
         }
+    }
+
+    #[test]
+    fn install_line_per_state() {
+        let line = |state| {
+            install_line(&InstallWait {
+                url: "https://github.com/o/r/pull/1".into(),
+                commit: "0123456789abcdef".into(),
+                merged_at: "2026-10-01T10:00:00Z".into(),
+                state,
+                tries: 0,
+                at: 900,
+            })
+        };
+        let pr = "https://github.com/o/r/pull/1 (commit 0123456789ab)";
+        assert_eq!(
+            line(InstallState::Waiting).unwrap(),
+            format!("Install: waits for a build with {pr}; you get an [orchestra] notice when it runs\n")
+        );
+        assert_eq!(
+            line(InstallState::Told).unwrap(),
+            format!(
+                "Install: {pr} is in the build that runs; told {}\n",
+                local_time(900)
+            )
+        );
+        assert_eq!(
+            line(InstallState::Failed).unwrap(),
+            format!(
+                "Install: {pr} is in the build that runs, but the orchestrator could not be told\n"
+            )
+        );
+        assert_eq!(line(InstallState::Closed), None);
     }
 
     #[test]

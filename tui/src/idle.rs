@@ -17,10 +17,12 @@ use crate::app::{has_background_work, PaneState};
 use crate::cleanup::{self, StopFacts};
 use crate::config::Config;
 use crate::db::Db;
+use crate::install_wait::InstallState;
 use crate::paths;
 use crate::session::{self, ClaudeProc, Session, StopReason};
 use crate::spawn;
 use crate::switch;
+use crate::task::Role;
 
 /// When each running session (by id) was last seen in use, in unix seconds.
 /// Kept in memory: after a restart of the watcher every session gets the
@@ -121,14 +123,25 @@ fn look(
     }
 }
 
-/// A document of its open task waits on the session.
+/// A document of its open task waits on the session, or the task waits for a
+/// build of orchestra and the session is its orchestrator (install_wait.rs).
 fn waited_on(db: &Db, id: &str) -> bool {
     let Some((task, role)) = db.task_for_session(id) else {
         return false;
     };
     let briefs = db.worker_briefs(&task.id);
     !db.phases().is_last(&task.phase)
-        && cleanup::member_docs(&paths::task_dir(&task.id), &briefs, id, role).waited_on
+        && (waits_for_install(db, &task.id, role)
+            || cleanup::member_docs(&paths::task_dir(&task.id), &briefs, id, role).waited_on)
+}
+
+/// Whether the session with `role` gets a notice when a build with the task's
+/// merged PR runs.
+fn waits_for_install(db: &Db, task_id: &str, role: Role) -> bool {
+    role == Role::Orchestrator
+        && db
+            .install_wait(task_id)
+            .is_some_and(|w| w.state == InstallState::Waiting)
 }
 
 /// One small file per chat the web GUI showed: its mtime says when.
@@ -174,6 +187,8 @@ fn modified(file: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::classify::IngestKind;
+    use crate::install_wait::InstallWait;
 
     const NOW: u64 = 100_000;
     const AFTER: u64 = 1800;
@@ -256,6 +271,32 @@ mod tests {
         assert_eq!(idle(with(|l| l.stop.waited_on = true)), None);
         assert_eq!(idle(with(|l| l.failing = true)), None);
         assert_eq!(idle(with(|l| l.tmux_use = None)), None);
+    }
+
+    #[test]
+    fn an_orchestrator_waiting_for_an_install_is_kept() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_task("s", "default", IngestKind::Feature, "review", None)
+            .unwrap()
+            .id;
+        assert!(!waits_for_install(&db, &id, Role::Orchestrator));
+        let set = |state| {
+            let w = InstallWait {
+                url: "u".into(),
+                commit: "c".into(),
+                merged_at: "m".into(),
+                state,
+                tries: 0,
+                at: 1,
+            };
+            db.set_install_wait(&id, &w).unwrap();
+        };
+        set(InstallState::Waiting);
+        assert!(waits_for_install(&db, &id, Role::Orchestrator));
+        assert!(!waits_for_install(&db, &id, Role::Implementer));
+        set(InstallState::Told);
+        assert!(!waits_for_install(&db, &id, Role::Orchestrator));
     }
 
     #[test]
