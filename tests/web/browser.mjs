@@ -1072,7 +1072,10 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
 
   await step('an artifact beside the chat', async () => {
     writeFileSync(`${HOME}/page.html`, '<title>Sales</title><h1>Chart one</h1><button onclick="this.textContent=\'clicked\'">press</button>');
-    await promisify(execFile)(BIN, ['artifact', 'publish', `${HOME}/page.html`], { env: { ...process.env, CLAUDE_CODE_SESSION_ID: A } });
+    writeFileSync(`${HOME}/costs.html`, '<title>Costs</title><h1>Chart two</h1>');
+    for (const file of ['page.html', 'costs.html']) {
+      await promisify(execFile)(BIN, ['artifact', 'publish', `${HOME}/${file}`], { env: { ...process.env, CLAUDE_CODE_SESSION_ID: A } });
+    }
     // The page may frame only https://*.sail.box: give the fake such an address.
     let gate;
     await page.route('**/api/v2/artifacts/*/open', async route => {
@@ -1083,7 +1086,9 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await context.route('https://test.sail.box/**', async route => {
       await route.fulfill({ response: await route.fetch({ url: gate + new URL(route.request().url()).pathname }) });
     });
-    await page.locator('.chat-head .chip', { hasText: 'Sales' }).click();
+    const chip = title => page.locator('.chat-head .chip', { hasText: title });
+    await chip('Sales').click();
+    assert.equal(await button('Show the artifact').count(), 0);
     const frame = page.locator('.art-frames iframe:not(.loading)').contentFrame();
     await show(frame.getByRole('heading', { name: 'Chart one' }));
     await frame.getByRole('button').click();
@@ -1092,6 +1097,27 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
     await button(phone ? 'Chat' : 'Close', page.locator('.art-head')).click();
     await gone(page.locator('.art-panel'));
     await show(answer('still there?'));
+    if (phone) return;
+    const pressed = (title, on) => show(chip(title).and(page.locator(`[aria-pressed="${on}"]`)));
+    const address = () => page.evaluate(() => location.hash);
+    await chip('Sales').click();
+    await show(page.locator('.pane.split'));
+    await show(frame.getByRole('heading', { name: 'Chart one' }));
+    await pressed('Sales', true);
+    await chip('Costs').click();
+    await show(frame.getByRole('heading', { name: 'Chart two' }));
+    assert.equal(await page.locator('.art-panel').count(), 1);
+    await pressed('Costs', true);
+    await pressed('Sales', false);
+    await shot('another artifact');
+    await chip('Costs').click();
+    await gone(page.locator('.art-panel'));
+    await until('the address is that of the chat', async () => await address() === `#/chat/${A}`);
+    assert.equal(await page.locator('.chat-head .chip[aria-pressed="true"]').count(), 0);
+    await page.goBack();
+    assert.ok(!(await address()).startsWith('#/artifact/'), 'Back does not open it again');
+    await page.goForward();
+    await until('the chat is back', async () => await address() === `#/chat/${A}`);
   });
 
   await step('the projects open one by one', async () => {
@@ -1292,6 +1318,14 @@ db.execute("COMMIT")`, `${HOME}/.orchestra/orchestra.db`], { stdio: ['ignore', '
       assert.equal(await area.locator('.pane.covered').count(), 1);
       assert.equal(await panes.count(), 4);
       await both('a document in a pane');
+      await pane('Alpha task').locator('.chat-head .chip', { hasText: 'Sales' }).click();
+      await show(pane('Alpha task').and(page.locator('.covered')).locator('.art-panel'));
+      await show(pane('Beta task').and(page.locator('.covered')).locator('.doc-page'));
+      assert.equal(await area.locator('.pane.covered').count(), 2);
+      await button('Close', pane('Alpha task').locator('.art-head')).click();
+      await gone(pane('Alpha task').and(page.locator('.covered')));
+      assert.equal(await area.locator('.pane.covered').count(), 1);
+      await show(pane('Beta task').and(page.locator('.covered')));
       await button('Close', pane('Beta task').locator('.pn-head')).click();
       await gone(area.locator('.pane.covered'));
       for (const [title, left] of [['Delta task', 3], [LEAD, 2], ['Beta task', 1]]) {

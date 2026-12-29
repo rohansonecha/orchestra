@@ -359,6 +359,8 @@ you", or by its agent's tab in a header; a pane by its header.
   the focus to its pane; another chat replaces the one in focus.
 - A document or an artifact covers the chat of its pane. With a single chat it
   stands beside it.
+- The name of an artifact in the chat's header opens it, switches to it, or
+  closes it when it is the one shown.
 - The browser keeps the layout as `orchestra.panes`: in session storage for the
   tab, and in local storage for the next new tab.
 - A phone shows only the pane in focus.

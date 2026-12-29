@@ -67,9 +67,6 @@ function panelOf(hash) {
     : { file: 'docs.js', name: 'DocView', task: a, doc: b || 'plan', key: 'doc' };
 }
 
-// The last artifact of each chat, for the button that shows it again.
-const lastArtifact = new Map();
-
 /** Write in the pane in focus at once; a phone's keyboard would jump up. */
 function focusBox() {
   const box = !isTouch() && document.querySelector('.pane.focused .stage-chat:not([inert]) .dock textarea');
@@ -83,7 +80,6 @@ function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
   const split = !many && !usePhone() && wide;
   const [share, setShare] = useState(() => clamp(Number(local.get(SHARE, 0.5)) || 0.5, 0.2, 0.8));
   const panel = hash && panelOf(hash);
-  if (panel && panel.key === 'artifact') lastArtifact.set(chat, panel.id);
   // Back when the panel was opened from what is under it, so that Back does
   // not open it again afterwards. Not with several panes: other chats can have
   // been visited since.
@@ -91,11 +87,10 @@ function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
     if (!many && previousRoute() === chatHref(chat)) history.back();
     else navigate(chatHref(chat), { replace: true });
   };
-  const onPanel = artifacts => {
-    if (panel && panel.key === 'artifact') { close(); return; }
-    const last = lastArtifact.get(chat);
-    const a = artifacts.find(x => x.id === last) || [...artifacts].sort((x, y) => y.updated_at - x.updated_at)[0];
-    if (a) navigate(`#/artifact/${enc(a.id)}`);
+  // Another one takes the place of the one shown, for Back too.
+  const onArtifact = artifact => {
+    if (panel && panel.id === artifact) close();
+    else navigate(`#/artifact/${enc(artifact)}`, { replace: !!panel });
   };
   useLayoutEffect(() => { el.current.style.setProperty('--share', String(share)); }, []);
   // Opened or focused from the sidebar: write at once.
@@ -119,7 +114,7 @@ function Pane({ pane: { id, chat, panel: hash }, focused, many, before }) {
   return html`<section class=${cx('pane', focused && 'focused', panel && (split ? 'split' : 'covered'))} data-pane=${id} data-chat=${chat} ref=${el}
     onPointerDownCapture=${take} onFocusIn=${take}>
     <div class="stage-chat" inert=${covered}><${ChatView} key="chat" id=${chat} before=${before} autofocus=${focused}
-      panelOpen=${!!panel && panel.key === 'artifact'} docOpen=${panel && panel.key === 'doc' ? panel.doc : null} onPanel=${onPanel}
+      artifactOpen=${panel && panel.key === 'artifact' ? panel.id : null} docOpen=${panel && panel.key === 'doc' ? panel.doc : null} onArtifact=${onArtifact}
       onClose=${many ? closeSelf : null} /></div>
     ${panel && split && html`<${Divider} pane=${el} share=${share} setShare=${setShare} />`}
     ${panel && html`<aside class="stage-panel" key="panel"><${View} view=${panel} onClose=${close} /></aside>`}
