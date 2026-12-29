@@ -64,17 +64,17 @@ const Under = ({ text, at }) => html`<div class="under">
 
 // ---- `!` commands ----
 
-/** A command Rohan ran in the agent's shell mode, and its output. While it
- *  runs, the end of the output stays in sight unless the reader left it. */
-export function Shell({ command, output, at, running }) {
+/** A command Rohan ran in the agent's shell mode, and its output. The end of
+ *  the output is in sight, also as it grows, unless the reader left it. */
+export function Shell({ command, output, at }) {
   const box = useRef(null);
   const height = useRef(0); // of the output before this change
   useLayoutEffect(() => {
     const el = box.current;
-    if (!running || !el) return;
+    if (!el) return;
     if (height.current - el.scrollTop - el.clientHeight <= 24) el.scrollTop = el.scrollHeight;
     height.current = el.scrollHeight;
-  }, [output, running]);
+  }, [output]);
   const text = `! ${command}`;
   return html`<div class="msg user"><div class="bubble"><div class="user-text mono">${text}</div></div><${Under} text=${text} at=${at} /></div>
     ${output && html`<pre class="shell-out" tabindex="0" ref=${box}>${linked(output)}</pre>`}`;

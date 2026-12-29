@@ -306,11 +306,11 @@ const saidIn = item => (item.type === 'user' ? said(item.text) : item.type === '
 
 /** `outbox` without the rows being sent, or in the agent's queue, that the
  *  agent has already: a message of the user (or a `!` command, an item of its
- *  own type) with the same text, newer than the row, or one in `queued`. An equal text from before does not count ("yes",
- *  sent twice), nor one that another row took. Newer: it came after the row was
- *  first seen, or its time says so, as when the page sees both for the first
- *  time at once. A message that the agent queued has a moment two rows: the one
- *  being sent is left out. */
+ *  own type) with the same text, newer than the row, or one in `queued`. An
+ *  equal text from before does not count ("yes", sent twice), nor one that
+ *  another row took. Newer: it came after the row was first seen, or its time
+ *  says so, as when the page sees both for the first time at once. A message
+ *  that the agent queued has a moment two rows: the one being sent is left out. */
 export function undelivered(outbox, items, queued = []) {
   const taken = new Set();
   const waiting = queued.map(said);

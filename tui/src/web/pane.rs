@@ -110,7 +110,8 @@ impl Pane {
 
     /// The `!` command that Claude Code runs now.
     pub fn shell(&self) -> Option<Shell> {
-        let text = self.near();
+        // Claude Code draws a non-breaking space after `⎿`.
+        let text = self.near().replace('\u{a0}', " ");
         let mut lines = app::split_agent_list(&text).0;
         lines.truncate(input_rule(&lines)?);
         shell::on_screen(&lines)
@@ -1505,7 +1506,7 @@ RULE
         let screen = "● Old answer.
 
 !  ./login.sh 40
-  ⎿  2. Enter this one-time code (expires in 15 minutes)
+  ⎿ \u{a0}2. Enter this one-time code (expires in 15 minutes)
         ABCD-12345
 
      Device codes are a common phishing target. Never share this code.

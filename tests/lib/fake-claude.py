@@ -372,7 +372,7 @@ def shell(sid, command):
         sys.stdout.write("\x1b[3J")
         draw(
             *lines,
-            f"  ⎿  {shown[0]}",
+            f"  ⎿ \u00a0{shown[0]}",
             *(f"     {l}" for l in shown[1:]),
             "     (ctrl+b twice to run in background)",
             "",

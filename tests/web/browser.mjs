@@ -534,6 +534,7 @@ try {
     await show(out.filter({ hasText: 'line 1' }));
     await gone(page.locator('.pendings .msg'));
     await once();
+    await show(page.locator('.activity', { hasText: 'Working…' }));
     await shot('a command runs');
     writeFileSync(`${HOME}/shell-go`, '');
     const ended = async () => {
@@ -541,6 +542,7 @@ try {
       await show(page.locator('.thread .msg.agent', { hasText: 'Command done' }));
       await once();
       assert.equal(await page.getByText('<bash-').count(), 0);
+      assert.ok(await out.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 2), 'the output is at its end');
     };
     await ended();
     await page.reload();
