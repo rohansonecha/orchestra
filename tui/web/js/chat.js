@@ -71,7 +71,7 @@ function ModelChoice({ chat, task, close }) {
 /** Only with several chats on screen. */
 const PaneClose = ({ onClose }) => onClose && html`<${IconButton} icon="close" class="pane-close" label="Close" onClick=${onClose} />`;
 
-function Header({ chat, task, state, artifacts, panelOpen, onPanel, before, onClose }) {
+function Header({ chat, task, state, artifacts, artifactOpen, onArtifact, before, onClose }) {
   const phone = usePhone();
   const phase = task && phaseOf(state, task.phase);
   const box = chat.remote && BOX[chat.remote.state];
@@ -90,6 +90,10 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before, onCl
     ];
   };
   const label = chat.switching ? `${chat.switching}…` : chat.model_label;
+  // The panel makes the header narrower, and new names push this one on: it stays in sight.
+  const openChip = useRef(null);
+  const openAt = artifacts.findIndex(a => a.id === artifactOpen);
+  useLayoutEffect(() => { if (openAt >= 0) openChip.current.scrollIntoView({ block: 'nearest', inline: 'nearest' }); }, [artifactOpen, openAt]);
   return html`<header class="chat-head">
     <div class="head-row">
       ${before}
@@ -107,8 +111,6 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before, onCl
           title=${chat.switching ? `Switching to ${chat.switching}` : `Model: ${chat.model}`}>
           ${chat.switching && html`<${Spinner} size=${12} />`}<span class="ellipsis">${label}</span><${Icon} name="chevron-down" size=${14} /></button>`}>
           ${close => html`<${ModelChoice} chat=${chat} task=${task} close=${close} />`}<//>
-        ${!phone && artifacts.length > 0 && html`<${IconButton} icon="artifact" active=${panelOpen}
-          label=${panelOpen ? 'Hide the artifact' : 'Show the artifact'} onClick=${onPanel} />`}
         <${Menu} title=${chatTitle(chat, task)} align="end" items=${more} trigger=${html`<${IconButton} icon="more" label="More" />`} />
         <${PaneClose} onClose=${onClose} />
       </div>
@@ -119,7 +121,8 @@ function Header({ chat, task, state, artifacts, panelOpen, onPanel, before, onCl
       <div class="chips">
         ${docs.map(d => html`<button type="button" key=${d.key} class=${cx('chip', d.key === waiting && 'due')} onClick=${() => toDoc(d)}
           title=${d.status ? `${d.status.state} · waiting for ${d.status.waiting_for}` : ''}><${Icon} name="doc" size=${14} />${d.label}</button>`)}
-        ${artifacts.map(a => html`<button type="button" key=${a.id} class="chip" title=${a.title} onClick=${() => navigate(`#/artifact/${enc(a.id)}`)}>
+        ${artifacts.map(a => html`<button type="button" key=${a.id} class=${cx('chip', a.id === artifactOpen && 'on')} aria-pressed=${a.id === artifactOpen}
+          ref=${a.id === artifactOpen ? openChip : null} title=${a.title} onClick=${() => onArtifact(a.id)}>
           ${a.status === 'publishing' ? html`<${Spinner} size=${12} />` : html`<${Icon} name=${a.status === 'error' ? 'warning' : a.kind === 'app' ? 'app' : 'page'} size=${14} />`}
           <span class="ellipsis">${a.title}</span></button>`)}
       </div>
@@ -432,8 +435,9 @@ function Bars({ data, state, onReply, docOpen }) {
 // ---- the page ----
 
 /** `docOpen`: the document beside the chat, which has its own Approve.
+ *  `artifactOpen`: the id of the artifact beside the chat.
  *  `onClose`: closes the chat's pane, null when it is the only one. */
-export function ChatView({ id, before, panelOpen, docOpen, onPanel, autofocus, onClose }) {
+export function ChatView({ id, before, artifactOpen, docOpen, onArtifact, autofocus, onClose }) {
   const state = useStore(s => s.state);
   const loaded = useStore(s => s.chats[id] || null);
   const error = useStore(s => s.chatErrors[id]);
@@ -460,8 +464,8 @@ export function ChatView({ id, before, panelOpen, docOpen, onPanel, autofocus, o
   // A task's own agent is not "the orchestrator": the sidebar's one is the project's.
   const to = chat.role === 'session' ? '' : chat.role === 'orchestrator' ? ' the agent' : ` the ${chat.role === 'lead' ? 'orchestrator' : chat.role}`;
   return html`<div class="chat">
-    <${Header} chat=${chat} task=${task} state=${state} artifacts=${artifacts} before=${before} panelOpen=${panelOpen}
-      onPanel=${() => onPanel(artifacts)} onClose=${onClose} />
+    <${Header} chat=${chat} task=${task} state=${state} artifacts=${artifacts} before=${before} artifactOpen=${artifactOpen}
+      onArtifact=${onArtifact} onClose=${onClose} />
     ${data ? html`<${ThreadMemo} key=${id} data=${data} onSentRef=${onSentRef} />`
       : error ? html`<${EmptyState} icon="warning" title="Could not load this chat" text=${error} action=${html`<${Button} onClick=${refresh}>Try again<//>`} />`
       : html`<${Loading} />`}
