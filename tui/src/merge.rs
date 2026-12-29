@@ -10,9 +10,11 @@ use serde::Deserialize;
 
 use crate::db::{Acceptance, Db, Mode, TaskRecord};
 use crate::docs::{self, DocSpec};
+use crate::install_wait::{self, MergedPr};
 use crate::paths;
 use crate::phases::Phases;
 use crate::repo;
+use crate::session;
 use crate::spawn;
 use crate::task::{self, ApprovalPoint, Caller, Role};
 
@@ -497,6 +499,14 @@ struct Pr {
     review_decision: Option<String>,
     mergeable: String,
     status_check_rollup: Option<Vec<Check>>,
+    /// Both once it is merged.
+    merge_commit: Option<MergeCommit>,
+    merged_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeCommit {
+    oid: String,
 }
 
 /// GitHub sends a `CheckRun` (name, status, conclusion) or a
@@ -511,7 +521,7 @@ struct Check {
     state: Option<String>,
 }
 
-const PR_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,mergeable,statusCheckRollup";
+const PR_FIELDS: &str = "number,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,mergeable,statusCheckRollup,mergeCommit,mergedAt";
 
 #[derive(Debug, PartialEq, Eq)]
 enum CheckResult {
@@ -609,10 +619,10 @@ fn has_ci(worktree: &Path) -> bool {
 }
 
 /// Runs `gh` in a folder; returns its stdout, or its trimmed stderr as the error.
-type Gh<'a> = &'a dyn Fn(&Path, &[&str]) -> Result<String, String>;
+pub(crate) type Gh<'a> = &'a dyn Fn(&Path, &[&str]) -> Result<String, String>;
 
 /// The real `Gh`.
-fn run_gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn run_gh(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("gh")
         .args(args)
         .current_dir(dir)
@@ -678,13 +688,23 @@ fn find_pr(worktrees: &[(PathBuf, String)], number: u64, gh: Gh) -> Result<(Path
     ))
 }
 
-/// Check the PR and squash-merge exactly the commit checked. Returns its url.
+/// A PR that `merge_pr` merged.
+#[derive(Debug)]
+struct Merged {
+    url: String,
+    /// The worktree it was merged from.
+    dir: PathBuf,
+    /// None when GitHub did not give its merge commit.
+    pr: Option<MergedPr>,
+}
+
+/// Check the PR and squash-merge exactly the commit checked.
 fn merge_pr(
     worktrees: &[(PathBuf, String)],
     number: u64,
     head: &str,
     gh: Gh,
-) -> Result<String, String> {
+) -> Result<Merged, String> {
     let (dir, pr) = find_pr(worktrees, number, gh)?;
     check_pr(&pr, head, has_ci(&dir))?;
     check_base(&dir, &pr, gh)?;
@@ -709,11 +729,57 @@ fn merge_pr(
             "GitHub accepted the merge of PR #{number} but has not merged it yet; check it before moving the card"
         ));
     }
-    Ok(pr.url)
+    let merged = after.merge_commit.zip(after.merged_at);
+    Ok(Merged {
+        pr: merged.map(|(commit, merged_at)| MergedPr {
+            url: pr.url.clone(),
+            commit: commit.oid,
+            merged_at,
+        }),
+        url: pr.url,
+        dir,
+    })
+}
+
+/// The PR from `branch` that was merged last, in the repo at `dir`.
+pub(crate) fn merged_pr(dir: &Path, branch: &str, gh: Gh) -> Result<Option<MergedPr>, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        url: String,
+        is_cross_repository: bool,
+        merge_commit: Option<MergeCommit>,
+        merged_at: String,
+    }
+    let json = gh(
+        dir,
+        &[
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "merged",
+            "--limit",
+            "20",
+            "--json",
+            "url,isCrossRepository,mergeCommit,mergedAt",
+        ],
+    )?;
+    let rows: Vec<Row> = serde_json::from_str(&json).map_err(|e| format!("gh pr list: {e}"))?;
+    let merged = rows.into_iter().filter(|r| !r.is_cross_repository);
+    let merged = merged.filter_map(|r| {
+        Some(MergedPr {
+            url: r.url,
+            commit: r.merge_commit?.oid,
+            merged_at: r.merged_at,
+        })
+    });
+    Ok(merged.max_by(|a, b| a.merged_at.cmp(&b.merged_at)))
 }
 
 /// The worktree and checked-out branch of each session of the task.
-fn worktrees_of(db: &Db, task_id: &str) -> Vec<(PathBuf, String)> {
+pub(crate) fn worktrees_of(db: &Db, task_id: &str) -> Vec<(PathBuf, String)> {
     let mut out: Vec<(PathBuf, String)> = Vec::new();
     for m in db.members_of(task_id) {
         let Some(s) = spawn::find_session(&m.session_id) else {
@@ -730,6 +796,23 @@ fn worktrees_of(db: &Db, task_id: &str) -> Vec<(PathBuf, String)> {
         }
     }
     out
+}
+
+/// What `run` adds for a PR of orchestra's own repository; `recorded` says
+/// whether the task now waits for the build.
+fn install_lines(url: &str, recorded: Result<(), String>) -> String {
+    match recorded {
+        Ok(()) => format!(
+            "\nThis is orchestra's own repository: the change works once a build with it runs. \
+             Run orchestra upgrade. If you may not, tell the project orchestrator \
+             (orchestra project notify \"merged, needs orchestra upgrade: {url}\"), leave the \
+             card where it is and end your turn: you get an [orchestra] notice when the build runs."
+        ),
+        Err(why) => format!(
+            "\nThis is orchestra's own repository: run orchestra upgrade. The wait for the build \
+             was not recorded: {why}."
+        ),
+    }
 }
 
 /// `orchestra task merge <number> --head <head>`; returns what to print.
@@ -749,13 +832,23 @@ pub fn run(
             .map_err(|e| format!("review.md: {e}"))?;
         check_reviewed_commit(&review, head)?;
     }
-    let url = merge_pr(&worktrees_of(db, &task.id), number, head, &run_gh)?;
+    let merged = merge_pr(&worktrees_of(db, &task.id), number, head, &run_gh)?;
+    let url = &merged.url;
     let point = ApprovalPoint::Merge.as_str();
     if db.unused_approval(&task.id, point).is_none() {
         db.record_approval(&task.id, point, &task::autopilot_said(&mode, caller), false)
             .map_err(|e| format!("merged {url}, but the approval was not recorded: {e}"))?;
     }
     let mut out = format!("Merged {url}.");
+    if install_wait::is_own_repo(&merged.dir) {
+        let recorded = match &merged.pr {
+            Some(pr) => install_wait::record(db, &task.id, pr, session::unix_now())
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            None => Err("GitHub did not give its merge commit".into()),
+        };
+        out.push_str(&install_lines(url, recorded));
+    }
     if !accepted.is_empty() {
         out.push_str("\nNot passed or not resolved, but accepted by Rohan (tell him so when you report the merge):");
     }
@@ -1583,7 +1676,7 @@ mod tests {
 
     /// Merge PR 65 with a fake gh that says it is `after` once merged.
     /// Returns the result and the merge calls made.
-    fn merge_with(after: &str) -> (Result<String, String>, Vec<Call>) {
+    fn merge_with(after: &str) -> (Result<Merged, String>, Vec<Call>) {
         let merges = RefCell::new(Vec::new());
         let gh = |dir: &Path, args: &[&str]| {
             if args[1] == "merge" {
@@ -1602,7 +1695,12 @@ mod tests {
             } else {
                 after
             };
-            Ok(pr_json(json!({"state": state})).to_string())
+            let merged = json!({
+                "state": state,
+                "mergeCommit": {"oid": "fedcba"},
+                "mergedAt": "2026-10-01T10:00:00Z",
+            });
+            Ok(pr_json(merged).to_string())
         };
         let result = merge_pr(&worktrees(), 65, "abc1234", &gh);
         (result, merges.into_inner())
@@ -1611,7 +1709,18 @@ mod tests {
     #[test]
     fn merges_the_commit_it_checked() {
         let (result, merges) = merge_with("MERGED");
-        assert_eq!(result.unwrap(), "https://github.com/o/r/pull/65");
+        let merged = result.unwrap();
+        let url = "https://github.com/o/r/pull/65";
+        assert_eq!(merged.url, url);
+        assert_eq!(merged.dir, Path::new("/w"));
+        assert_eq!(
+            merged.pr,
+            Some(MergedPr {
+                url: url.into(),
+                commit: "fedcba".into(),
+                merged_at: "2026-10-01T10:00:00Z".into(),
+            })
+        );
         assert_eq!(merges.len(), 1);
         assert_eq!(merges[0].0, Path::new("/w"));
         assert_eq!(
@@ -1631,6 +1740,48 @@ mod tests {
         let worktrees = [(tmp.path().to_path_buf(), "fix/x".to_string())];
         let e = merge_pr(&worktrees, 65, "abc1234", &gh).unwrap_err();
         assert!(e.contains("has no checks yet"), "{e}");
+    }
+
+    #[test]
+    fn merged_pr_takes_the_newest() {
+        let ask = |json: &str| {
+            let gh = |dir: &Path, args: &[&str]| {
+                assert_eq!(dir, Path::new("/w"));
+                assert_eq!(args[..4], ["pr", "list", "--head", "fix/x"]);
+                Ok(json.to_string())
+            };
+            merged_pr(Path::new("/w"), "fix/x", &gh)
+        };
+        let pr = |n: u32, day: u32, fork: bool| {
+            json!({
+                "url": format!("u{n}"),
+                "isCrossRepository": fork,
+                "mergeCommit": {"oid": format!("c{n}")},
+                "mergedAt": format!("2026-10-0{day}T10:00:00Z"),
+            })
+        };
+        let mut no_commit = pr(4, 5, false);
+        no_commit["mergeCommit"] = Value::Null;
+        let all = json!([pr(1, 1, false), pr(2, 3, false), pr(3, 4, true), no_commit]);
+        assert_eq!(
+            ask(&all.to_string()).unwrap(),
+            Some(MergedPr {
+                url: "u2".into(),
+                commit: "c2".into(),
+                merged_at: "2026-10-03T10:00:00Z".into(),
+            })
+        );
+        assert_eq!(ask("[]"), Ok(None));
+        assert!(ask("{").unwrap_err().starts_with("gh pr list: "));
+    }
+
+    #[test]
+    fn a_pr_of_orchestra_says_that_it_needs_an_install() {
+        let lines = install_lines("u1", Ok(()));
+        assert!(lines.contains("needs orchestra upgrade: u1\")"), "{lines}");
+        assert!(!lines.contains("not recorded"), "{lines}");
+        let lines = install_lines("u1", Err("disk full".into()));
+        assert!(lines.ends_with("was not recorded: disk full."), "{lines}");
     }
 
     #[test]

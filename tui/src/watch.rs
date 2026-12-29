@@ -12,7 +12,8 @@
 // devices of what needs him (push/) and saves the thread ids of new Codex
 // sessions (codex_server.rs). Every 15 s it stops finished
 // workers, cleans up a Done task (cleanup.rs) and stops idle sessions
-// (idle.rs).
+// (idle.rs). It tells a task when the build that its merged PR waited for
+// runs (install_wait.rs).
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -130,6 +131,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut was_stuck = false;
     let mut lost = false;
     let mut env_backup = crate::env_backup::EnvBackup::default();
+    let mut installs = crate::install_wait::Installs::default();
     loop {
         // Writes to a lost file would be seen by nobody.
         if db.file_lost() {
@@ -176,6 +178,10 @@ pub fn run() -> anyhow::Result<()> {
                     });
                 }
                 tick(&db, now);
+                // A new build is about to replace this one.
+                if !changed {
+                    installs.tick(&db, now);
+                }
                 crate::outbox::tick(&db, now);
                 crate::sail::tick(&db, now);
                 crate::artifact::tick(&db, now);
@@ -248,7 +254,7 @@ fn state_past_offer(
 }
 
 /// What a role's session is doing.
-fn agent(s: Option<&Session>) -> Agent {
+pub(crate) fn agent(s: Option<&Session>) -> Agent {
     let Some(s) = s else { return Agent::Missing };
     if !commands::agent_alive(&s.name) {
         return Agent::Stopped;
@@ -277,7 +283,7 @@ fn unix_secs(t: SystemTime) -> u64 {
 /// alone until it ends, so it never types into a session being resumed.
 static DELIVERING: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
-fn delivering(name: &str) -> bool {
+pub(crate) fn delivering(name: &str) -> bool {
     DELIVERING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -285,7 +291,7 @@ fn delivering(name: &str) -> bool {
         .is_some_and(|set| set.contains(name))
 }
 
-fn set_delivering(name: &str, on: bool) {
+pub(crate) fn set_delivering(name: &str, on: bool) {
     let mut g = DELIVERING.lock().unwrap_or_else(|e| e.into_inner());
     let set = g.get_or_insert_with(HashSet::new);
     if on {

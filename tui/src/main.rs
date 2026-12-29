@@ -51,6 +51,7 @@ mod health;
 mod history;
 mod idle;
 mod import;
+mod install_wait;
 mod kanban_view;
 mod keyboard;
 mod keys;
@@ -912,6 +913,7 @@ fn upgrade() -> anyhow::Result<()> {
     for line in said {
         println!("{line}");
     }
+    watch::ensure();
     let port = web::auth::port();
     // Where none ever ran, another program may have the default port.
     let served = web::auth::has_served() && !handover::serve_recorded();
@@ -919,6 +921,7 @@ fn upgrade() -> anyhow::Result<()> {
         well = false;
         println!("The web server on port {port} runs an old build that cannot switch by itself. Stop it and start `orchestra serve` again, this once.");
     }
+    println!("Tasks that waited for this build are told once orchestra watch runs it.");
     println!("Your sessions are preserved in tmux — they are unaffected.");
     println!("Run 'orchestra' to start the TUI with the new version.");
     if !well {

@@ -14,6 +14,7 @@ use rusqlite::{
 use crate::artifact::Artifact;
 use crate::classify::IngestKind;
 use crate::docwatch::{Wait, WaitState};
+use crate::install_wait::{InstallState, InstallWait};
 use crate::outbox::{IfGone, OutRow};
 use crate::paths;
 use crate::phases::{target_spec, Phase, Phases};
@@ -363,6 +364,18 @@ CREATE TABLE IF NOT EXISTS push_items (
     seen_at INTEGER NOT NULL,
     sent_at INTEGER NOT NULL DEFAULT 0,
     gone_at INTEGER NOT NULL DEFAULT 0
+);
+-- A task's merged PR of orchestra's own repository, until a build with it
+-- runs and the task's orchestrator was told (install_wait.rs). state:
+-- InstallState; tries: failed sends; at: when the row last changed.
+CREATE TABLE IF NOT EXISTS install_waits (
+    task_id     TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    url         TEXT NOT NULL,
+    merge_commit TEXT NOT NULL,
+    merged_at   TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    tries       INTEGER NOT NULL DEFAULT 0,
+    at          INTEGER NOT NULL
 );
 ";
 
@@ -2633,6 +2646,53 @@ impl Db {
         );
     }
 
+    /// The task's row in install_waits (install_wait.rs).
+    pub fn install_wait(&self, task_id: &str) -> Option<InstallWait> {
+        let mut found = self.install_waits_where("task_id = ?1", task_id);
+        found.pop().map(|(_, w)| w)
+    }
+
+    /// The tasks whose row has `state`; empty on an error.
+    pub fn install_waits(&self, state: InstallState) -> Vec<(String, InstallWait)> {
+        self.install_waits_where("state = ?1", state.as_str())
+    }
+
+    fn install_waits_where(&self, filter: &str, value: &str) -> Vec<(String, InstallWait)> {
+        let Ok(mut stmt) = self.conn.prepare(&format!(
+            "SELECT task_id, url, merge_commit, merged_at, state, tries, at FROM install_waits
+             WHERE {filter} ORDER BY task_id"
+        )) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map(params![value], |r| {
+            let state = InstallState::parse(&r.get::<_, String>(4)?);
+            let wait = state.map(|state| {
+                Ok::<_, rusqlite::Error>(InstallWait {
+                    url: r.get(1)?,
+                    commit: r.get(2)?,
+                    merged_at: r.get(3)?,
+                    state,
+                    tries: r.get(5)?,
+                    at: r.get::<_, i64>(6)? as u64,
+                })
+            });
+            Ok((r.get::<_, String>(0)?, wait.transpose()?))
+        });
+        rows.into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|(id, w)| Some((id, w?)))
+            .collect()
+    }
+
+    pub fn set_install_wait(&self, task_id: &str, w: &InstallWait) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO install_waits (task_id, url, merge_commit, merged_at, state, tries, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![task_id, w.url, w.commit, w.merged_at, w.state.as_str(), w.tries, w.at as i64],
+        )?;
+        Ok(())
+    }
+
     /// Record the session a brief was handed to, in place of an earlier one
     /// of the same role.
     pub fn set_worker_brief(&self, task_id: &str, b: &WorkerBrief) -> rusqlite::Result<()> {
@@ -3664,6 +3724,39 @@ mod tests {
         db.clear_doc_wait("t1", "review");
         assert!(db.doc_wait("t1", "review").is_none());
         assert!(db.stuck_docs().is_empty());
+    }
+
+    #[test]
+    fn install_waits_round_trip() {
+        let mut db = Db::open_in_memory().unwrap();
+        let id = db
+            .create_task("s", "default", IngestKind::Feature, "review", None)
+            .unwrap()
+            .id;
+        assert!(db.install_wait(&id).is_none());
+        let w = InstallWait {
+            url: "https://github.com/o/r/pull/1".into(),
+            commit: "abc".into(),
+            merged_at: "2026-10-01T10:00:00Z".into(),
+            state: InstallState::Waiting,
+            tries: 2,
+            at: 5,
+        };
+        db.set_install_wait(&id, &w).unwrap();
+        assert_eq!(db.install_wait(&id), Some(w.clone()));
+        assert_eq!(
+            db.install_waits(InstallState::Waiting),
+            [(id.clone(), w.clone())]
+        );
+        let told = InstallWait {
+            state: InstallState::Told,
+            ..w
+        };
+        db.set_install_wait(&id, &told).unwrap();
+        assert!(db.install_waits(InstallState::Waiting).is_empty());
+        assert_eq!(db.install_wait(&id), Some(told));
+        db.delete_task(&id).unwrap();
+        assert!(db.install_wait(&id).is_none());
     }
 
     #[test]
