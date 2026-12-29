@@ -2,6 +2,7 @@
 // that answer it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -202,6 +203,22 @@ struct Kept {
     body: Option<(Instant, usize, Arc<Body>)>,
     live: Live,
     shell: shell::Running,
+    /// The transcript that `shell` belongs to.
+    path: Option<PathBuf>,
+}
+
+impl Kept {
+    /// The agent writes to `path` now. In another conversation, as after
+    /// `/clear`, a command from before has no place.
+    fn is_at(&mut self, path: Option<PathBuf>) {
+        if path.is_none() || path == self.path {
+            return;
+        }
+        if self.path.is_some() {
+            self.shell = shell::Running::default();
+        }
+        self.path = path;
+    }
 }
 
 /// The texts on their way to the transcript, between two looks. Claude Code
@@ -388,6 +405,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     if kept.transcript.follow(sess) {
         kept.version += 1;
     }
+    kept.is_at(kept.transcript.path().map(Path::to_path_buf));
     let key = (kept.version, limit, status == "stopped");
     let thread = match &kept.thread {
         Some((k, t)) if *k == key => t.clone(),
@@ -1159,6 +1177,32 @@ mod tests {
             (&json!("prompt"), &json!("first"))
         );
         assert_eq!(answer(r#"{"answers":{"x":{"answers":["A","B"]}}}"#), "A\nB");
+    }
+
+    #[test]
+    fn a_stopped_command_goes_with_its_conversation() {
+        let ends = "─".repeat(30);
+        let screen = format!("! ls\n  ⎿  a\n     (3s)\n\n{ends}\n❯ \n{ends}\n");
+        let shell = Pane::sized(&screen, 80, 24).shell();
+        assert!(shell.is_some());
+        let look = shell::Look {
+            is_idle: true,
+            done: 0,
+            asks: 1,
+        };
+        let mut kept = Kept::default();
+        kept.shell.see(shell, look, LATE);
+        for (path, stays) in [
+            (None, true),
+            (Some("/a.jsonl"), true),
+            (Some("/a.jsonl"), true),
+            (None, true),
+            (Some("/b.jsonl"), false),
+        ] {
+            kept.is_at(path.map(PathBuf::from));
+            let is_there = kept.shell.see(None, look, LATE).is_some();
+            assert_eq!(is_there, stays, "{path:?}");
+        }
     }
 
     #[test]

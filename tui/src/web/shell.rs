@@ -217,6 +217,11 @@ impl Running {
             self.0 = None;
             return None;
         }
+        let is_older = |s: &Seen| look.done < s.done || look.asks < s.asks;
+        if self.0.as_ref().is_some_and(is_older) {
+            // The conversation started over.
+            self.0 = None;
+        }
         match (now, &mut self.0) {
             (Some(now), Some(seen)) if seen.shell.command == now.command && !seen.interrupted => {
                 if now.whole || !seen.shell.whole {
@@ -416,6 +421,13 @@ mod tests {
         let mut r = interrupted();
         let again = r.see(Some(cut.clone()), works, KEEP);
         assert_eq!(again, shown(&cut, true, false));
+        // The conversation started over.
+        for (done, asks) in [(2, 4), (1, 5), (0, 1)] {
+            assert_eq!(interrupted().see(None, look(true, done, asks), KEEP), None);
+        }
+        let mut r = interrupted();
+        let new = r.see(Some(cut.clone()), look(false, 0, 0), KEEP);
+        assert_eq!(new, shown(&cut, true, false));
         // Interrupted with a message in the queue: the transcript has it.
         assert_eq!(interrupted().see(None, look(true, 3, 6), KEEP), None);
     }
