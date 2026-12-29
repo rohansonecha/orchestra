@@ -4,7 +4,7 @@
 
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
@@ -219,6 +219,11 @@ impl Transcript {
         changed
     }
 
+    /// The file that the agent writes to now.
+    pub fn path(&self) -> Option<&Path> {
+        self.files.last().map(|f| f.path.as_path())
+    }
+
     /// What the user sent that Claude Code has not taken in yet.
     pub fn queued(&self) -> Vec<String> {
         match self.files.last().map(|f| &f.log) {
@@ -238,7 +243,6 @@ mod tests {
     use crate::history::{self, Block, Msg, COMPACTED};
     use serde_json::json;
     use std::io::Write;
-    use std::path::Path;
 
     fn seg(path: &Path, backend: Backend, seed: usize) -> Segment {
         Segment {

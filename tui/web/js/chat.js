@@ -6,7 +6,7 @@ import { chatById, isDone, loadEarlier, navigate, phaseOf, refresh, useStore, un
 import { Markdown } from './md.js';
 import { ModelPicker } from './modelpicker.js';
 import { ComposerBox, UnsentMark } from './composer.js';
-import { Item, Pending } from './thread.js';
+import { Item, Pending, Shell } from './thread.js';
 import { chatHref, chatMenu, interrupt, resumeChat, run, setModel, taskMenu, useApproval } from './actions.js';
 import { Badge, Button, EmptyState, Icon, IconButton, Menu, Spinner, StatusDot, Toggle, cx, local, memo, toast, usePhone, useTick } from './ui.js';
 
@@ -153,8 +153,10 @@ function backTo(box, { el, into, space }) {
 }
 
 function Thread({ data, onSentRef }) {
-  const { chat, earlier, live, activity, queued } = data;
-  const outbox = useMemo(() => undelivered(data.outbox, data.items, queued), [data.outbox, data.items, queued]);
+  const { chat, earlier, live, shell, activity, queued } = data;
+  const running = shell && shell.running ? shell.command : null;
+  const outbox = useMemo(() => undelivered(data.outbox, data.items, running === null ? queued : [...queued, '!' + running]),
+    [data.outbox, data.items, queued, running]);
   // A question that is still open is asked over the composer, not here too.
   const asked = chat.status === 'waiting' && !!data.prompt && data.prompt.options.length > 0;
   const items = useMemo(() => (asked ? data.items.filter(i => i.type !== 'question' || i.answer != null) : data.items), [data.items, asked]);
@@ -167,7 +169,7 @@ function Thread({ data, onSentRef }) {
   const [fresh, setFresh] = useState(false); // and something came since
   const [loading, setLoading] = useState(false);
   const first = items.length ? items[0].id : null;
-  const last = `${items.length ? items[items.length - 1].id : ''}/${live ? 'live' : ''}/${queued.length + outbox.length}`;
+  const last = `${items.length ? items[items.length - 1].id : ''}/${live ? 'live' : ''}/${shell ? `shell ${shell.output.length}` : ''}/${queued.length + outbox.length}`;
 
   const toEnd = smooth => {
     const el = box.current;
@@ -247,14 +249,17 @@ function Thread({ data, onSentRef }) {
     requestAnimationFrame(() => requestAnimationFrame(onScroll));
   };
 
-  const busy = chat.status === 'working' || chat.status === 'starting';
+  // The status is from the list of chats, which comes later than the chat itself.
+  const busy = running !== null || chat.status === 'working' || chat.status === 'starting';
   const list = useMemo(() => items.map((it, i) => html`<${Item} key=${it.id} item=${it} end=${i === items.length - 1} />`), [items]);
   return html`<div class="thread-box">
     <div class="thread" ref=${box} tabindex="-1" onScroll=${onScroll} onWheel=${mark} onTouchMove=${mark} onKeyDown=${mark} onPointerDown=${mark} onClick=${onClick}>
       <div class="thread-in" ref=${inner} role="log" aria-label="Messages" aria-live="off">
         ${earlier > 0 && html`<div class="earlier"><${Button} size="small" kind="quiet" busy=${loading} onClick=${more}>${earlier} earlier ${earlier === 1 ? 'message' : 'messages'}<//></div>`}
-        ${!items.length && !busy && !queued.length && !outbox.length && html`<${EmptyState} icon="chat" title="Nothing here yet" text="Write the first message below." />`}
+        ${!items.length && !shell && !busy && !queued.length && !outbox.length && html`<${EmptyState} icon="chat" title="Nothing here yet" text="Write the first message below." />`}
         ${list}
+        ${shell && html`<${Shell} command=${shell.command} output=${shell.output} />
+          ${shell.interrupted && html`<div class="note"><span>Interrupted</span></div>`}`}
         ${live && html`<div class="msg agent live"><${Markdown} text=${live} /></div>`}
         <div class="activity" aria-live="polite">${busy && html`<span class="working-mark" /><span class="ellipsis">${chat.status === 'starting' ? 'Starting…' : activity || 'Working…'}</span>`}</div>
         ${(queued.length > 0 || outbox.length > 0) && html`<${Pending} id=${id} ready=${(chat.status === 'ready' || chat.status === 'failing') && !chat.switching} queued=${queued} outbox=${outbox} />`}

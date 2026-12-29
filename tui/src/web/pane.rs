@@ -7,6 +7,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use serde_json::{json, Value};
 
 use super::ask::Card;
+use super::shell::{self, Shell};
 use crate::app::{self, PaneState};
 use crate::commands;
 use crate::session::Backend;
@@ -105,6 +106,20 @@ impl Pane {
     /// Messages waiting in pi or Codex, which show them on the screen only.
     pub fn queued(&self) -> Vec<String> {
         app::screen_queue(&self.near())
+    }
+
+    /// The `!` command that Claude Code runs now.
+    pub fn shell(&self) -> Option<Shell> {
+        // Claude Code draws a non-breaking space after `⎿`.
+        let text = self.near().replace('\u{a0}', " ");
+        let mut lines = app::split_agent_list(&text).0;
+        lines.truncate(input_rule(&lines)?);
+        shell::on_screen(&lines)
+    }
+
+    /// Whether Claude Code's input box holds a `!` command.
+    pub fn in_shell_mode(&self) -> bool {
+        commands::in_shell_mode(&self.near())
     }
 
     fn near(&self) -> String {
@@ -919,11 +934,15 @@ pub(super) fn without_countdown(text: &str) -> String {
     words.join(" ")
 }
 
-/// The time left, in seconds: "1:02", "59s" or "1m 2s".
+/// The time left, in seconds.
 pub fn seconds_left(text: &str) -> Option<u32> {
     let words: Vec<&str> = text.split_whitespace().collect();
     let (from, to) = countdown(&words)?;
-    let time = words[from..to].join(" ");
+    seconds(&words[from..to].join(" "))
+}
+
+/// A time in seconds: "1:02", "1:00:00", "59s", "1m 2s" or "1d 2h 3m".
+pub fn seconds(time: &str) -> Option<u32> {
     let time = time.trim_end_matches([',', '.']);
     if time.contains(':') {
         let parts: Vec<u32> = time
@@ -940,12 +959,17 @@ pub fn seconds_left(text: &str) -> Option<u32> {
             _ => None,
         };
     }
-    let unit = |w: &str, unit: char| w.strip_suffix(unit)?.parse::<u32>().ok();
-    match time.split(' ').collect::<Vec<_>>()[..] {
-        [one] => unit(one, 's').or_else(|| unit(one, 'm')?.checked_mul(60)),
-        [m, s] => unit(m, 'm')?.checked_mul(60)?.checked_add(unit(s, 's')?),
-        _ => None,
+    let mut units = [('d', 86400), ('h', 3600), ('m', 60), ('s', 1)].into_iter();
+    let mut all: u32 = 0;
+    for w in time.split(' ') {
+        // Each unit only after the larger ones.
+        let (n, secs) = units.find_map(|(unit, secs)| Some((w.strip_suffix(unit)?, secs)))?;
+        if !n.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        all = all.checked_add(n.parse::<u32>().ok()?.checked_mul(secs)?)?;
     }
+    Some(all)
 }
 
 /// A line that says how much of a long prompt is out of sight: "↑ 34 more
@@ -1461,6 +1485,48 @@ RULE
             assert_eq!(left(time), None, "{time}");
         }
         assert_eq!(seconds_left("sleep 1:02"), None);
+    }
+
+    #[test]
+    fn a_time() {
+        for (time, secs) in [
+            ("59s", 59),
+            ("1m", 60),
+            ("1m 2s", 62),
+            ("1:02", 62),
+            ("1:00:00", 3600),
+            ("1h 2m", 3720),
+            ("1h 2m 3s", 3723),
+            ("1d 2h 3m", 93780),
+        ] {
+            assert_eq!(seconds(time), Some(secs), "{time}");
+        }
+        for time in ["", "3", "s", "2m 1h", "3s ago"] {
+            assert_eq!(seconds(time), None, "{time}");
+        }
+    }
+
+    #[test]
+    fn a_command_in_shell_mode() {
+        let screen = "● Old answer.
+
+!  ./login.sh 40
+  ⎿ \u{a0}2. Enter this one-time code (expires in 15 minutes)
+        ABCD-12345
+
+     Device codes are a common phishing target. Never share this code.
+     … +9 lines (2s)
+     (ctrl+b twice to run in background)
+
+RULE
+❯ 
+RULE
+  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt
+";
+        let p = pane(screen);
+        assert_eq!(p.state(), PaneState::Working);
+        assert_eq!(p.shell().unwrap().command, "./login.sh 40");
+        assert_eq!(claude("● Text.").shell(), None);
     }
 
     /// Claude Code's screen after a prompt, `turn` being what it drew.

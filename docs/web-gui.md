@@ -17,6 +17,7 @@ old API at `/api/` and the GUI's API at `/api/v2/`.
 | `tui/src/web/chat.rs` | one chat: items, keys |
 | `tui/src/web/transcript.rs` | follows a session's transcripts as they grow |
 | `tui/src/web/pane.rs` | reads an agent's screen: state, menu, the reply being written |
+| `tui/src/web/shell.rs` | the `!` command that Claude Code runs now, and its output |
 | `tui/src/web/push.rs` | `/push`: the devices that get notifications |
 | `tui/src/push/` | when to notify (`mod.rs`), encryption and signing (`crypto.rs`), sending (`send.rs`) |
 | `tui/src/question.rs` | what an orchestrator asked with `orchestra project ask`, and whether it is answered |
@@ -147,9 +148,11 @@ sidebar and on its agent's tab until it is sent or edited.
         "is_error": false}]},
     {"id", "type": "question", "questions": [{"question", "options": [{"label","description"}]}],
         "answer": "<text>"|null},
+    {"id", "type": "shell", "command", "output": "<text>"|null, "at"},   // a `!` command; null: it was interrupted
     {"id", "type": "note", "text"}                          // e.g. conversation compacted
   ],
   "live": "text the agent is writing now, not yet in items"|null,
+  "shell": {"command", "output", "running", "interrupted"}|null,   // a `!` command of Claude Code, not yet in items
   "activity": "cargo test · 4 steps"|null,
   "prompt": {"id", "text", "options": [{"key": "1", "label", "description": ""}],   // never null while status is waiting
       "card": {"title", "note", "agent", "kind": "command|file|diff|text|plan|", "path", "body", "reasons": [],
@@ -188,6 +191,14 @@ without borders and with wrapped lines joined. It is empty when `options` is.
 An input counts only when it makes what the screen shows (white space aside).
 When two different ones fit, the card is the screen's: Claude Code asks for
 read-only calls of one message at once. Of plans only an agent's newest counts.
+
+`shell.output` is the end of the command's output file, at most 16 KiB, or what
+the screen shows for a remote session. Claude Code's transcript never gets a
+command that was interrupted with no message waiting: `shell` then keeps it, as
+`interrupted`, until the next message or a new conversation (`/clear`). When
+another `!` command waited, the stopped one goes as soon as that one is in the
+transcript. Only the web server's memory has it: it is gone after a restart of
+the server.
 
 `tools` items hold consecutive calls. `input` and `output` are cut at 4000
 characters each. Outbox: `POST /api/outbox/<id>/resend|discard`. A `moved`

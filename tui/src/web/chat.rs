@@ -2,6 +2,7 @@
 // that answer it.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use serde_json::{json, Map, Value};
 use super::ask::Card;
 use super::pane::{self, Pane, Writing};
 use super::transcript::Transcript;
-use super::{ask, state, tools, Req, Resp};
+use super::{ask, shell, state, tools, Req, Resp};
 use crate::app::PaneState;
 use crate::commands::{self, Keys};
 use crate::db::Db;
@@ -201,6 +202,23 @@ struct Kept {
     thread: Option<(ThreadKey, Arc<Thread>)>,
     body: Option<(Instant, usize, Arc<Body>)>,
     live: Live,
+    shell: shell::Running,
+    /// The transcript that `shell` belongs to.
+    path: Option<PathBuf>,
+}
+
+impl Kept {
+    /// The agent writes to `path` now. In another conversation, as after
+    /// `/clear`, a command from before has no place.
+    fn is_at(&mut self, path: Option<PathBuf>) {
+        if path.is_none() || path == self.path {
+            return;
+        }
+        if self.path.is_some() {
+            self.shell = shell::Running::default();
+        }
+        self.path = path;
+    }
 }
 
 /// The texts on their way to the transcript, between two looks. Claude Code
@@ -387,6 +405,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
     if kept.transcript.follow(sess) {
         kept.version += 1;
     }
+    kept.is_at(kept.transcript.path().map(Path::to_path_buf));
     let key = (kept.version, limit, status == "stopped");
     let thread = match &kept.thread {
         Some((k, t)) if *k == key => t.clone(),
@@ -402,6 +421,27 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
             t
         }
     };
+    let shell = match (&pane, sess.backend, state) {
+        (Some(p), Backend::Claude, PaneState::Working) => p.shell(),
+        _ => None,
+    };
+    // A remote command's file is on its Sailbox.
+    let shell = shell.map(|s| match sess.remote {
+        true => s,
+        false => shell::read(&sess.name, s),
+    });
+    if pane.is_none() {
+        kept.shell = shell::Running::default();
+    }
+    let shell = kept.shell.see(
+        shell,
+        shell::Look {
+            is_idle: state == PaneState::Idle,
+            done: thread.shells,
+            asks: thread.asks,
+        },
+        LATE,
+    );
     let working = status == "working";
     let mut queued = kept.transcript.queued();
     if let (Some(p), Backend::Pi | Backend::Codex) = (&pane, sess.backend) {
@@ -425,6 +465,7 @@ fn read(sess: &mut Session, limit: usize, kept: &mut Kept) -> Body {
         "chat": chat,
         "task": task,
         "live": pane.and_then(|p| live(&p, sess.backend, state, &thread, &mut kept.live)),
+        "shell": shell.map(|s| s.json()),
         "activity": thread.activity.as_ref().filter(|_| working),
         "prompt": prompt,
         "queued": queued,
@@ -530,8 +571,10 @@ struct Thread {
     images: Vec<String>,
     /// The user's last message.
     asked: Option<String>,
-    /// How many messages the user wrote in all.
+    /// How many messages and `!` commands the user wrote in all.
     asks: usize,
+    /// How many `!` commands.
+    shells: usize,
     /// The agent's text is the last thing in it.
     ends_with_reply: bool,
 }
@@ -539,6 +582,13 @@ struct Thread {
 /// An item before it is written.
 enum Draft<'a> {
     User(String, Mark, &'a str),
+    /// A `!` command; no output: it was interrupted.
+    Shell {
+        id: String,
+        at: Mark,
+        command: &'a str,
+        output: Option<String>,
+    },
     Reply(String, Mark, &'a str),
     Note(String, &'static str),
     Question(String, &'a str, &'a Value),
@@ -592,7 +642,11 @@ fn thread(logs: &[(&Log, &Held)], sess: &Session, limit: usize, stopped: bool) -
         asked,
         asks: drafts
             .iter()
-            .filter(|d| matches!(d, Draft::User(..)))
+            .filter(|d| matches!(d, Draft::User(..) | Draft::Shell { .. }))
+            .count(),
+        shells: drafts
+            .iter()
+            .filter(|d| matches!(d, Draft::Shell { .. }))
             .count(),
         images,
         ends_with_reply: matches!(drafts.last(), Some(Draft::Reply(..))),
@@ -624,11 +678,11 @@ fn drafts<'a>(logs: &[(&'a Log, &'a Held)]) -> (Vec<Draft<'a>>, Results<'a>, usi
                     out.push(Draft::Reply(id, *mark, t.trim()))
                 }
                 Block::Text(t) => {
-                    asked_at = out.len();
-                    out.push(match note(t.trim()) {
-                        Some(note) => Draft::Note(id, note),
-                        None => Draft::User(id, *mark, t.trim()),
-                    });
+                    let at = out.len();
+                    take_in(&mut out, id, *mark, t.trim());
+                    if out.len() > at {
+                        asked_at = at;
+                    }
                 }
                 Block::Call { id: call, tool } => match (question(tool), out.last_mut()) {
                     (Some(q), _) => out.push(Draft::Question(id, call, q)),
@@ -645,10 +699,57 @@ fn drafts<'a>(logs: &[(&'a Log, &'a Held)]) -> (Vec<Draft<'a>>, Results<'a>, usi
             }
         }
         for (mark, t) in held.iter() {
-            out.push(Draft::User(name(mark), *mark, t));
+            take_in(&mut out, name(mark), *mark, t.trim());
         }
     }
     (out, results, asked_at)
+}
+
+/// Adds the text of a user's row. A command's output goes to its command.
+fn take_in<'a>(out: &mut Vec<Draft<'a>>, id: String, at: Mark, text: &'a str) {
+    let command = text
+        .strip_prefix("<bash-input>")
+        .and_then(|t| t.strip_suffix("</bash-input>"));
+    if let Some(command) = command {
+        out.push(Draft::Shell {
+            id,
+            at,
+            command: command.trim(),
+            output: None,
+        });
+        return;
+    }
+    if text.starts_with("<bash-stdout>") || text.starts_with("<bash-stderr>") {
+        let waits = out.iter_mut().rev().find_map(|d| match d {
+            Draft::Shell { output, .. } if output.is_none() => Some(output),
+            _ => None,
+        });
+        if let Some(output) = waits {
+            *output = Some(shell_output(text));
+            return;
+        }
+    }
+    out.push(match note(text) {
+        Some(note) => Draft::Note(id, note),
+        None => Draft::User(id, at, text),
+    });
+}
+
+/// The output in `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>`.
+fn shell_output(row: &str) -> String {
+    let part = |tag: &str| {
+        let (_, rest) = row.split_once(&format!("<{tag}>"))?;
+        let (text, _) = rest.split_once(&format!("</{tag}>"))?;
+        let text = text.trim_end();
+        (!text.is_empty() && text != "(Bash completed with no output)").then_some(text)
+    };
+    let parts: Vec<&str> = ["bash-stdout", "bash-stderr"]
+        .into_iter()
+        .filter_map(part)
+        .collect();
+    let text = parts.join("\n");
+    let text = text.replace("&lt;", "<").replace("&gt;", ">");
+    text.replace("&amp;", "&")
 }
 
 /// What stands for something that is not a message of Rohan's.
@@ -676,6 +777,15 @@ fn question(tool: &Tool) -> Option<&Value> {
 fn item(draft: &Draft, results: &Results, over: bool, sess: &Session) -> Item {
     match draft {
         Draft::User(id, m, t) => said_by_user(id, t, m.at, sess),
+        Draft::Shell {
+            id,
+            at,
+            command,
+            output,
+        } => written(
+            id,
+            json!({"type": "shell", "command": command, "output": output, "at": at.at}),
+        ),
         Draft::Reply(id, m, t) => written(id, json!({"type": "assistant", "text": t, "at": m.at})),
         Draft::Note(id, t) => written(id, json!({"type": "note", "text": t})),
         Draft::Question(id, call, args) => {
@@ -922,12 +1032,31 @@ pub fn interrupt(id: &str) -> Resp {
     let stopped = if has_queue {
         commands::interrupt_and_send_queued(&sess.name, sess.backend)
     } else {
-        commands::interrupt(&sess.name)
+        let runs_command = sess.backend == Backend::Claude
+            && Pane::read(&sess.name).is_some_and(|p| p.shell().is_some());
+        commands::interrupt_then(&sess.name, || {
+            if runs_command {
+                wait_for_command_in_box(&sess.name);
+            }
+        })
     };
     match stopped {
         Ok(()) => Resp::json(&json!({ "ok": true })),
         Err(e) => not_sent(&sess, &e),
     }
+}
+
+/// Claude Code puts an interrupted `!` command back in its input box, a moment
+/// after it left the screen. A message typed before that would be added to it.
+fn wait_for_command_in_box(name: &str) {
+    let wait = |secs, is_over: fn(&Pane) -> bool| {
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end && !Pane::read(name).is_none_or(|p| is_over(&p)) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait(2, |p| p.shell().is_none());
+    wait(1, Pane::in_shell_mode);
 }
 
 #[cfg(test)]
@@ -1048,6 +1177,68 @@ mod tests {
             (&json!("prompt"), &json!("first"))
         );
         assert_eq!(answer(r#"{"answers":{"x":{"answers":["A","B"]}}}"#), "A\nB");
+    }
+
+    #[test]
+    fn a_stopped_command_goes_with_its_conversation() {
+        let ends = "─".repeat(30);
+        let screen = format!("! ls\n  ⎿  a\n     (3s)\n\n{ends}\n❯ \n{ends}\n");
+        let shell = Pane::sized(&screen, 80, 24).shell();
+        assert!(shell.is_some());
+        let look = shell::Look {
+            is_idle: true,
+            done: 0,
+            asks: 1,
+        };
+        let mut kept = Kept::default();
+        kept.shell.see(shell, look, LATE);
+        for (path, stays) in [
+            (None, true),
+            (Some("/a.jsonl"), true),
+            (Some("/a.jsonl"), true),
+            (None, true),
+            (Some("/b.jsonl"), false),
+        ] {
+            kept.is_at(path.map(PathBuf::from));
+            let is_there = kept.shell.see(None, look, LATE).is_some();
+            assert_eq!(is_there, stays, "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_shell_command_is_one_item() {
+        let input = "<bash-input> ls -la</bash-input>";
+        let output = "<bash-stdout>\u{1b}[31m&lt;b&gt; &amp;\u{1b}[0m</bash-stdout><bash-stderr>oh</bash-stderr>";
+        let none =
+            "<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>";
+        let interrupted = "[Request interrupted by user]";
+        let typed = |t: &str| row("user", json!(t));
+        let queued = |t: &str| {
+            json!({"type": "attachment",
+                "attachment": {"type": "queued_command", "prompt": t, "commandMode": "prompt"}})
+        };
+        let rows: [&dyn Fn(&str) -> Value; 2] = [&typed, &queued];
+        for row in rows {
+            let read = |texts: &[&str]| {
+                let rows: Vec<Value> = texts.iter().map(|t| row(t)).collect();
+                read_rows(&rows, 150, false)
+            };
+            let t = read(&[input, output]);
+            let v = values(&t);
+            assert_eq!(v.len(), 1, "{v:?}");
+            assert_eq!(v[0]["type"], "shell");
+            assert_eq!(v[0]["command"], "ls -la");
+            assert_eq!(v[0]["output"], "<b> &\noh");
+            assert_eq!((t.shells, t.asks), (1, 1));
+            assert_eq!(values(&read(&[input, none]))[0]["output"], "");
+            let v = values(&read(&[input, interrupted]));
+            assert_eq!(
+                (&v[0]["type"], &v[0]["output"]),
+                (&json!("shell"), &Value::Null)
+            );
+            assert_eq!(v[1]["text"], "Interrupted");
+            assert_eq!(values(&read(&[output]))[0]["type"], "user");
+        }
     }
 
     #[test]

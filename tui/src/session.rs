@@ -1236,6 +1236,19 @@ pub fn at_input_start(line: &str, cursor_x: usize) -> bool {
         .all(|c| c.is_whitespace() || matches!(c, '❯' | '>' | '›' | '│' | '┃' | '|'))
 }
 
+/// An output as a terminal leaves it: without colours, and of a line that was
+/// written over (a progress bar) only its last state.
+pub(crate) fn plain_output(s: &str) -> String {
+    let output = strip_ansi(s);
+    let lines: Vec<&str> = output
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .map(|l| l.rsplit('\r').next().unwrap_or(l))
+        .skip_while(|l| l.trim().is_empty())
+        .collect();
+    lines.join("\n").trim_end().to_string()
+}
+
 /// Strip ANSI CSI (`\x1b[...<final>`) and OSC (`\x1b]...\x07`/`\x1b\\`) escapes.
 pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -3967,6 +3980,14 @@ mod tests {
         assert!(!tmux_alive(long));
         // tmux leaves the private server's socket file behind.
         let _ = std::fs::remove_file(String::from_utf8_lossy(&socket).trim());
+    }
+
+    #[test]
+    fn plain_text() {
+        assert_eq!(plain_output("\u{1b}[31mred\u{1b}[0m\n"), "red");
+        assert_eq!(plain_output("10%\r20%\r100%"), "100%");
+        assert_eq!(plain_output("a\r\nb"), "a\nb");
+        assert_eq!(plain_output("\n \n  a\n\nb \n\n"), "  a\n\nb");
     }
 
     #[test]

@@ -416,6 +416,12 @@ fn input_box(screen: &str) -> Option<String> {
     Some(lines[a + 1..b].join("\n"))
 }
 
+/// Whether Claude Code's input box is in shell mode: `!` stands there in place
+/// of `❯`, and Enter runs its text as a command.
+pub(crate) fn in_shell_mode(screen: &str) -> bool {
+    input_box(&strip_codes(screen)).is_some_and(|b| b.trim_start().starts_with('!'))
+}
+
 /// Whether `text` is still sitting unsent in the input box on `screen`.
 /// None when the screen has no recognisable box.
 fn still_in_box(screen: &str, text: &str) -> Option<bool> {
@@ -718,6 +724,11 @@ fn did_not_wake(e: String) -> String {
 /// Stop what a session's agent is doing: Esc, the interrupt key of both
 /// Claude Code and pi.
 pub fn interrupt(name: &str) -> Result<(), String> {
+    interrupt_then(name, || ())
+}
+
+/// `interrupt`, then `wait`; no message is typed before it returns.
+pub fn interrupt_then(name: &str, wait: impl FnOnce()) -> Result<(), String> {
     wake_for_keys(name)?;
     let _guard = send_lock(name);
     let ok = crate::tmux::output(["send-keys", "-t", &pane_target(name), "Escape"])
@@ -725,6 +736,7 @@ pub fn interrupt(name: &str) -> Result<(), String> {
         .status
         .success();
     if ok {
+        wait();
         Ok(())
     } else {
         Err(format!("no tmux session named {name}"))
@@ -1513,6 +1525,38 @@ fn unsent(target: &str, text: &str) -> bool {
         .is_some_and(|screen| still_in_box(&screen, text) == Some(true) && !may_hold_menu(&screen))
 }
 
+/// How long to try to clear a shell command from the input box.
+const SHELL_MODE_WAIT: Duration = Duration::from_secs(3);
+
+/// Clears Claude Code's input box on `screen_e` (`capture_e`) when it is in
+/// shell mode, where a message would run as a command: Claude Code puts a `!`
+/// command back there when it is interrupted. Returns the screen to type on.
+/// The caller holds the send lock.
+fn leave_shell_mode(name: &str, target: &str, screen_e: String) -> Result<String, SendError> {
+    if !in_shell_mode(&screen_e) {
+        return Ok(screen_e);
+    }
+    let end = Instant::now() + SHELL_MODE_WAIT;
+    while Instant::now() < end {
+        // C-u clears one line, BSpace the line break before it. In an empty
+        // box BSpace ends shell mode.
+        for key in ["C-u", "BSpace"] {
+            if press(target, &[key]) != Typed::Yes {
+                return Err(SendError::NotTyped(format!("could not type into {name}")));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let screen = capture_e_at(target).unwrap_or_default();
+        if !in_shell_mode(&screen) && read_screen(&screen, Backend::Claude) == Screen::Box {
+            return Ok(screen);
+        }
+    }
+    Err(SendError::NotTyped(format!(
+        "not sent: a shell command stands in {name}'s input box; clear it there"
+    )))
+}
+
 /// Type `message` and press Enter until the box no longer holds it, at most
 /// five times. The box may still hold it then: the caller finds out whether
 /// the agent took it. The caller holds the send lock and has claimed the send.
@@ -1729,6 +1773,12 @@ fn send_checked_now(
             }
             std::thread::sleep(Duration::from_millis(500));
             continue;
+        };
+        let shown = match shown {
+            Shown::Box(screen) if backend == Backend::Claude => {
+                Shown::Box(leave_shell_mode(name, &pane.target, screen)?)
+            }
+            shown => shown,
         };
         if !claim_send(state, SEND_TYPING) {
             return Err(SendError::Cancelled);
@@ -2032,6 +2082,11 @@ fn pane_reply(name: &str) -> Option<String> {
     ])
     .ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The process of session `name`'s pane.
+pub(crate) fn pane_pid(name: &str) -> Option<u32> {
+    parse_pane_line(&pane_reply(name)?).map(|(pid, ..)| pid)
 }
 
 /// `PaneProcs` from a `pane_reply` line and /proc; None without a pane pid.
@@ -3233,6 +3288,29 @@ mod tests {
         );
         assert_eq!(still_in_box(SENT, "that ends here, at last"), Some(false));
         assert_eq!(still_in_box("that ends here, at last", "at last"), None);
+    }
+
+    #[test]
+    fn a_box_in_shell_mode() {
+        let rule = "─".repeat(30);
+        let is = |input: &str| {
+            in_shell_mode(&format!(
+                "! ls\n  ⎿  a\n{rule}\n{input}\n{rule}\n  ⏵⏵ auto mode on\n"
+            ))
+        };
+        for input in [
+            "!\u{a0} ./login.sh 43",
+            "\x1b[38;5;211m!\u{a0} \x1b[39mls",
+            "! ls",
+            "!\u{a0}",
+            "!\u{a0} ./login.sh 44\n  echo \"two\"",
+        ] {
+            assert!(is(input), "{input}");
+        }
+        for input in ["❯\u{a0}", "❯ wait! stop", "❯ !ls", "❯ look:\n  ! ls", ""] {
+            assert!(!is(input), "{input}");
+        }
+        assert!(!in_shell_mode("! ls\n"));
     }
 
     #[test]

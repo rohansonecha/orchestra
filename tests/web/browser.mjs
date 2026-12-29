@@ -519,6 +519,61 @@ try {
     await gone(page.locator('.pendings .msg'));
   });
 
+  await step('a "!" command shows its output while it runs', async () => {
+    const command = 'seq -f "line %g" 9; echo "Open https://example.com/device?code=1"; seq 9; while [ ! -e ~/shell-go ]; do sleep 0.2; done; echo finished';
+    const out = page.locator('.shell-out');
+    const once = async () => {
+      assert.equal(await out.count(), 1);
+      assert.equal(await mine('! seq -f').count(), 1);
+    };
+    await box().fill(`! ${command}`);
+    await send();
+    const link = out.locator('a[href="https://example.com/device?code=1"]');
+    await link.scrollIntoViewIfNeeded();
+    await show(link);
+    await show(out.filter({ hasText: 'line 1' }));
+    await gone(page.locator('.pendings .msg'));
+    await once();
+    await show(page.locator('.activity', { hasText: 'Working…' }));
+    await shot('a command runs');
+    writeFileSync(`${HOME}/shell-go`, '');
+    const ended = async () => {
+      await show(out.filter({ hasText: 'finished' }));
+      await show(page.locator('.thread .msg.agent', { hasText: 'Command done' }));
+      await once();
+      assert.equal(await page.getByText('<bash-').count(), 0);
+      assert.ok(await out.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight < 2), 'the output is at its end');
+    };
+    await ended();
+    await page.reload();
+    await ended();
+  });
+  await step('a message after a stopped "!" command is not part of it', async () => {
+    const out = page.locator('.shell-out', { hasText: 'Waiting for the code' });
+    const activity = page.locator('.activity', { hasText: 'Working…' });
+    const interrupted = page.locator('.thread .note', { hasText: 'Interrupted' });
+    await box().fill('! echo "Waiting for the code"; while :; do sleep 0.2; done');
+    await send();
+    await show(out);
+    await show(activity);
+    await button('Stop the agent').click();
+    await activity.waitFor({ state: 'detached', timeout: 5000 });
+    await show(interrupted);
+    await shot('a stopped command');
+    // Longer than a command that only left the screen is kept.
+    const end = Date.now() + 11000;
+    while (Date.now() < end) {
+      assert.deepEqual([await out.count(), await interrupted.count(), await activity.count()], [1, 1, 0]);
+      await new Promise(r => setTimeout(r, 500));
+    }
+    await box().fill('say hi');
+    await send();
+    await show(answer('say hi'));
+    await gone(out);
+    await gone(interrupted);
+    assert.equal(await page.locator('.shell-out, .msg.user .mono', { hasText: 'say hi' }).count(), 0);
+  });
+
   await step('a prompt without options', async () => {
     const terminal = () => page.getByLabel('Terminal', { exact: true }).or(page.getByRole('button', { name: 'Terminal', exact: true }))
       .or(page.getByRole('menuitem', { name: 'Terminal', exact: true }));

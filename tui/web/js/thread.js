@@ -1,6 +1,6 @@
 // thread.js — The messages of a chat. Every item is drawn again only when it
 // changed: store.js keeps unchanged items the same object.
-import { html, useEffect, useState } from '../vendor/preact-htm.js';
+import { html, useEffect, useLayoutEffect, useRef, useState } from '../vendor/preact-htm.js';
 import { Markdown, docLink } from './md.js';
 import { Icon, IconButton, Modal, Spinner, copyText, cx, memo, toast } from './ui.js';
 import { outbox as outboxAct, path, post } from './api.js';
@@ -61,6 +61,24 @@ const copy = async text => toast(await copyText(text) ? 'Copied' : 'Could not co
 const Under = ({ text, at }) => html`<div class="under">
   <${IconButton} icon="copy" label="Copy message" size=${15} onClick=${() => copy(text)} />
   ${at ? html`<time>${time(at)}</time>` : null}</div>`;
+
+// ---- `!` commands ----
+
+/** A command Rohan ran in the agent's shell mode, and its output. The end of
+ *  the output is in sight, also as it grows, unless the reader left it. */
+export function Shell({ command, output, at }) {
+  const box = useRef(null);
+  const height = useRef(0); // of the output before this change
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    if (height.current - el.scrollTop - el.clientHeight <= 24) el.scrollTop = el.scrollHeight;
+    height.current = el.scrollHeight;
+  }, [output]);
+  const text = `! ${command}`;
+  return html`<div class="msg user"><div class="bubble"><div class="user-text mono">${text}</div></div><${Under} text=${text} at=${at} /></div>
+    ${output && html`<pre class="shell-out" tabindex="0" ref=${box}>${linked(output)}</pre>`}`;
+}
 
 // ---- tools ----
 
@@ -148,6 +166,7 @@ function Question({ item }) {
 export const Item = memo(function Item({ item, end }) {
   switch (item.type) {
     case 'user': return html`<div class="msg user"><div class="bubble"><${UserText} text=${item.text} images=${item.images} /></div><${Under} text=${item.text} at=${item.at} /></div>`;
+    case 'shell': return html`<${Shell} command=${item.command} output=${item.output} at=${item.at} />`;
     case 'assistant': return html`<div class=${cx('msg agent', end && 'end')}><${Markdown} text=${item.text} /><${Under} text=${item.text} at=${item.at} /></div>`;
     case 'tools': return html`<${Tools} item=${item} />`;
     case 'question': return html`<${Question} item=${item} />`;
