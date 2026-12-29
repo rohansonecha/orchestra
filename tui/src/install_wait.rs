@@ -3,20 +3,23 @@
 // `orchestra task merge` records the wait. `Installs::tick`, called by
 // `orchestra watch`, finds the PRs merged another way, and tells the task's
 // orchestrator (resuming it when stopped) once the build has its PR.
-// db install_waits holds one row per task.
+// After three failed sends the project's orchestrator is told instead, and
+// the next build tries again. db install_waits holds one row per task.
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicU8;
 use std::sync::mpsc::{self, TryRecvError};
 
 use crate::commands::{self, SendError};
 use crate::db::Db;
 use crate::docwatch::{self, Agent};
+use crate::lead;
 use crate::merge::{self, Gh};
 use crate::message::Message;
+use crate::outbox::{self, Told};
 use crate::paths;
-use crate::repo;
 use crate::session::{self, Session};
 use crate::task::{self, ApprovalPoint};
 use crate::watch::{self, log};
@@ -26,7 +29,7 @@ use crate::watch::{self, log};
 const MAX_LOOKS: u32 = 5;
 /// Seconds between two of these looks.
 const LOOK_AGAIN_SECS: u64 = 300;
-/// Failed sends before orchestra gives up.
+/// Failed sends before the project's orchestrator is told instead.
 const MAX_TRIES: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +39,7 @@ pub enum InstallState {
     Told,
     /// The task was over before the build ran.
     Closed,
-    /// The notice could not be sent.
+    /// The notice could not be sent; the next start of the watcher tries again.
     Failed,
 }
 
@@ -126,9 +129,22 @@ fn built_from() -> Option<&'static str> {
 }
 
 /// Whether `commit` is in the build made from `built`, by the history in
-/// `checkout`.
-fn includes(checkout: &Path, built: &str, commit: &str) -> bool {
-    repo::git(checkout, &["merge-base", "--is-ancestor", commit, built]).is_some()
+/// `checkout`. None when git could not say: it did not run, or the checkout
+/// does not have the commit, as before the pull.
+fn includes(checkout: &Path, built: &str, commit: &str) -> Option<bool> {
+    let status = Command::new("git")
+        .args(["merge-base", "--is-ancestor", commit, built])
+        .current_dir(checkout)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
 }
 
 fn notice(w: &InstallWait, built: &str) -> String {
@@ -139,6 +155,15 @@ fn notice(w: &InstallWait, built: &str) -> String {
          orchestra project notify.",
         w.url,
         w.short_commit()
+    )
+}
+
+/// What the project's orchestrator is told when `session`, the orchestrator
+/// of the task `title`, could not be.
+fn failed_notice(title: &str, short: &str, url: &str, session: &str, error: &str) -> String {
+    format!(
+        "[orchestra] {title} ({short}): {url} is in the orchestra build that now runs, but its \
+         orchestrator {session} could not be told: {error}. Tell it, or move the card."
     )
 }
 
@@ -231,6 +256,10 @@ pub struct Installs {
     /// Merge commits known to be in this build, or not: neither changes while
     /// it runs.
     included: HashMap<String, bool>,
+    /// Merge commits that git could not say this of, and when to ask again.
+    ask_again: HashMap<String, u64>,
+    /// The notices that failed in an earlier run of the watcher wait again.
+    retried: bool,
     /// Looks at GitHub so far.
     looks: u32,
     next_look: u64,
@@ -241,14 +270,22 @@ pub struct Installs {
 impl Installs {
     pub fn tick(&mut self, db: &Db, now: u64) {
         self.look(now);
-        let waits = db.install_waits();
-        if waits.is_empty() {
+        // A task that could not be read must not look like one that is over.
+        let Ok(tasks) = db.try_load_tasks() else {
             return;
+        };
+        let phases = db.phases();
+        let is_open = |id: &str| tasks.get(id).is_some_and(|t| !phases.is_last(&t.phase));
+        if !self.retried {
+            self.retried = true;
+            retry_failed(db, is_open, now);
         }
-        let (phases, tasks) = (db.phases(), db.load_tasks());
+        let waits = db.install_waits(InstallState::Waiting);
         for (id, w) in waits {
-            let open = tasks.get(&id).is_some_and(|t| !phases.is_last(&t.phase));
-            let built = built_from().filter(|b| open && self.includes(b, &w.commit));
+            let open = is_open(&id);
+            let checkout = paths::orchestra_checkout();
+            let built =
+                built_from().filter(|b| open && self.includes(&checkout, b, &w.commit, now));
             let session = built.and_then(|_| task::orchestrator_session(db, &id));
             if session.as_ref().is_some_and(|s| watch::delivering(&s.name)) {
                 continue; // told after the running delivery ends
@@ -278,13 +315,26 @@ impl Installs {
         }
     }
 
-    fn includes(&mut self, built: &str, commit: &str) -> bool {
+    /// `includes`, remembered. False while git cannot say.
+    fn includes(&mut self, checkout: &Path, built: &str, commit: &str, now: u64) -> bool {
         if let Some(known) = self.included.get(commit) {
             return *known;
         }
-        let included = includes(&paths::orchestra_checkout(), built, commit);
-        self.included.insert(commit.to_string(), included);
-        included
+        if self.ask_again.get(commit).is_some_and(|at| now < *at) {
+            return false;
+        }
+        if let Some(included) = includes(checkout, built, commit) {
+            self.included.insert(commit.to_string(), included);
+            return included;
+        }
+        let again = now + docwatch::RETRY_SECS;
+        if self.ask_again.insert(commit.to_string(), again).is_none() {
+            log(&format!(
+                "git cannot say whether {commit} is in this build; asking again every {} s",
+                docwatch::RETRY_SECS
+            ));
+        }
+        false
     }
 
     /// Ask GitHub for merged PRs that nobody recorded, in a thread: after a
@@ -319,6 +369,27 @@ impl Installs {
     }
 }
 
+/// Let the open tasks whose notice failed wait again: this build tries anew.
+fn retry_failed(db: &Db, is_open: impl Fn(&str) -> bool, now: u64) {
+    for (id, w) in db.install_waits(InstallState::Failed) {
+        if !is_open(&id) {
+            continue;
+        }
+        let waiting = InstallWait {
+            state: InstallState::Waiting,
+            tries: 0,
+            at: now,
+            ..w
+        };
+        if let Err(e) = db.set_install_wait(&id, &waiting) {
+            log(&format!(
+                "{} failed install notice not tried again: {e}",
+                task::short_id(&id)
+            ));
+        }
+    }
+}
+
 /// Send the notice to the task's orchestrator `s`, in a thread.
 fn tell(db: &Db, id: String, w: InstallWait, mut s: Session, built: &str, now: u64) {
     let short = task::short_id(&id);
@@ -349,24 +420,47 @@ fn tell(db: &Db, id: String, w: InstallWait, mut s: Session, built: &str, now: u
             Err(SendError::Unconfirmed(e)) => log(&format!("sent to {name} but not taken: {e}")),
             Err(e) => {
                 log(&format!("could not send to {name}: {e}"));
-                send_failed(&id, &told);
+                send_failed(&id, &told, &name, &e.to_string());
             }
         }
         watch::set_delivering(&name, false);
     });
 }
 
-/// Count a failed send in the task's row, unless a newer PR has replaced it.
-fn send_failed(id: &str, told: &InstallWait) {
-    let recorded = Db::open_default().and_then(|db| {
-        if db.install_wait(id).as_ref() != Some(told) {
-            return Ok(());
-        }
-        db.set_install_wait(id, &after_failure(told, session::unix_now()))
-            .map_err(|e| e.to_string())
-    });
-    if let Err(e) = recorded {
-        log(&format!("failed install notice not recorded: {e}"));
+/// Count a failed send to `session` in the task's row, unless a newer PR has
+/// replaced it. After the last try the project's orchestrator is told.
+fn send_failed(id: &str, told: &InstallWait, session: &str, error: &str) {
+    let db = match Db::open_default() {
+        Ok(db) => db,
+        Err(e) => return log(&format!("failed install notice not recorded: {e}")),
+    };
+    if db.install_wait(id).as_ref() != Some(told) {
+        return;
+    }
+    let failed = after_failure(told, session::unix_now());
+    if let Err(e) = db.set_install_wait(id, &failed) {
+        return log(&format!("failed install notice not recorded: {e}"));
+    }
+    if failed.state == InstallState::Failed {
+        tell_lead(&db, id, &failed.url, session, error);
+    }
+}
+
+/// Tell the project's orchestrator that the task's own could not be told.
+fn tell_lead(db: &Db, id: &str, url: &str, session: &str, error: &str) {
+    let Some(t) = db.task(id) else { return };
+    let short = task::short_id(id);
+    let Some(lead_s) = lead::session(db, &t.project) else {
+        return log(&format!(
+            "{short} failed install notice: {} has no orchestrator",
+            t.project
+        ));
+    };
+    let text = failed_notice(&lead::task_title(db, &t), &short, url, session, error);
+    match outbox::notify_stored(&lead_s, &text) {
+        Told::Sent => log(&format!("{short} told {} instead", lead_s.name)),
+        Told::Held => log(&format!("notice held for {}", lead_s.name)),
+        Told::Failed(e) => log(&format!("notice to {}: {e}", lead_s.name)),
     }
 }
 
@@ -478,13 +572,53 @@ mod tests {
         sh(dir, &["init", "-q"]);
         let commit = |name: &str| {
             sh(dir, &["commit", "-q", "--allow-empty", "-m", name]);
-            repo::git(dir, &["rev-parse", "HEAD"]).unwrap()
+            crate::repo::git(dir, &["rev-parse", "HEAD"]).unwrap()
         };
         let (a, b) = (commit("a"), commit("b"));
-        assert!(includes(dir, &b, &a));
-        assert!(includes(dir, &b, &b));
-        assert!(!includes(dir, &a, &b));
-        assert!(!includes(dir, &b, &"1".repeat(40)));
+        assert_eq!(includes(dir, &b, &a), Some(true));
+        assert_eq!(includes(dir, &b, &b), Some(true));
+        assert_eq!(includes(dir, &a, &b), Some(false));
+        assert_eq!(includes(dir, &b, &"1".repeat(40)), None);
+        let gone = dir.join("gone");
+        assert_eq!(includes(&gone, &b, &a), None);
+
+        // Only an answer is remembered; without one git is asked again later.
+        let mut installs = Installs::default();
+        let retry = docwatch::RETRY_SECS;
+        assert!(!installs.includes(&gone, &b, &a, NOW));
+        assert!(installs.included.is_empty());
+        assert!(!installs.includes(dir, &b, &a, NOW + retry - 1));
+        assert!(installs.includes(dir, &b, &a, NOW + retry));
+        assert!(installs.includes(&gone, &b, &a, NOW + retry));
+    }
+
+    #[test]
+    fn a_new_watcher_tries_failed_notices_again() {
+        let mut db = Db::open_in_memory().unwrap();
+        let mut failed = |session: &str| {
+            let kind = IngestKind::Feature;
+            let task = db.create_task(session, "default", kind, "review", None);
+            let id = task.unwrap().id;
+            let w = InstallWait {
+                state: InstallState::Failed,
+                ..wait(3, 5)
+            };
+            db.set_install_wait(&id, &w).unwrap();
+            id
+        };
+        let (open, over) = (failed("a"), failed("b"));
+        retry_failed(&db, |id| id == open, NOW);
+        assert_eq!(db.install_wait(&open), Some(wait(0, NOW)));
+        assert_eq!(db.install_wait(&over).unwrap().state, InstallState::Failed);
+    }
+
+    #[test]
+    fn the_projects_orchestrator_is_told_of_a_failure() {
+        assert_eq!(
+            failed_notice("Fix x", "01a2bf49-c426", "u1", "fix-x", "it did not start"),
+            "[orchestra] Fix x (01a2bf49-c426): u1 is in the orchestra build that now runs, but \
+             its orchestrator fix-x could not be told: it did not start. Tell it, or move the card."
+        );
     }
 
     #[test]

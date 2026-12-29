@@ -2652,9 +2652,9 @@ impl Db {
         found.pop().map(|(_, w)| w)
     }
 
-    /// The tasks that wait for a build; empty on an error.
-    pub fn install_waits(&self) -> Vec<(String, InstallWait)> {
-        self.install_waits_where("state = ?1", InstallState::Waiting.as_str())
+    /// The tasks whose row has `state`; empty on an error.
+    pub fn install_waits(&self, state: InstallState) -> Vec<(String, InstallWait)> {
+        self.install_waits_where("state = ?1", state.as_str())
     }
 
     fn install_waits_where(&self, filter: &str, value: &str) -> Vec<(String, InstallWait)> {
@@ -3744,13 +3744,16 @@ mod tests {
         };
         db.set_install_wait(&id, &w).unwrap();
         assert_eq!(db.install_wait(&id), Some(w.clone()));
-        assert_eq!(db.install_waits(), [(id.clone(), w.clone())]);
+        assert_eq!(
+            db.install_waits(InstallState::Waiting),
+            [(id.clone(), w.clone())]
+        );
         let told = InstallWait {
             state: InstallState::Told,
             ..w
         };
         db.set_install_wait(&id, &told).unwrap();
-        assert!(db.install_waits().is_empty());
+        assert!(db.install_waits(InstallState::Waiting).is_empty());
         assert_eq!(db.install_wait(&id), Some(told));
         db.delete_task(&id).unwrap();
         assert!(db.install_wait(&id).is_none());

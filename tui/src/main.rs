@@ -921,7 +921,7 @@ fn upgrade() -> anyhow::Result<()> {
         well = false;
         println!("The web server on port {port} runs an old build that cannot switch by itself. Stop it and start `orchestra serve` again, this once.");
     }
-    println!("Tasks that waited for this build are told by orchestra watch.");
+    println!("Tasks that waited for this build are told once orchestra watch runs it.");
     println!("Your sessions are preserved in tmux — they are unaffected.");
     println!("Run 'orchestra' to start the TUI with the new version.");
     if !well {

@@ -3,7 +3,7 @@
 # replaced, also on a machine that has made Sailboxes, where it looks after
 # them on every pass, and while a message waits in an agent's queue. And
 # `orchestra upgrade` leaves the watcher's work on a Sailbox alone: it switches
-# when that is done.
+# when that is done. Without a watcher, `orchestra upgrade` starts one.
 # Runs on private tmux servers and temp HOMEs (tests/lib/tmux-isolation.sh).
 # Takes about 30 seconds.
 set -euo pipefail
@@ -95,5 +95,14 @@ check "the upgrade ends well once that work has" wait "$UPGRADE"
 check "and says so" grep -q "orchestra watch (pid .* runs the new build" "$HOME/upgraded"
 check "the watcher switched" within 15 logged upgrade "started (pid" 2
 check "as the same process, with the PATH it had" [ "$(pid_of_watch) $(path_of_watch)" = "$BEFORE" ]
+
+echo "--- orchestra upgrade starts a watcher when none runs ---"
+tmux kill-session -t =orchestra-watch
+check "the upgrade ends well without a watcher" \
+    eval 'HOME="$U" PATH="$U/bin:$PATH" "$NEW" upgrade > "$HOME/upgraded" 2>&1'
+check "and says when waiting tasks are told" \
+    grep -qx "Tasks that waited for this build are told once orchestra watch runs it." "$HOME/upgraded"
+check "a watcher runs" within 15 logged upgrade "started (pid" 3
+check "from the new build" [ "$(readlink "/proc/$(pid_of_watch)/exe")" = "$NEW" ]
 
 echo "watch_reexec: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]

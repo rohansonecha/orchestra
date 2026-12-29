@@ -3,7 +3,7 @@
 # repository is in the build that runs is told once, by `orchestra watch`,
 # which resumes its orchestrator; also when only GitHub knows of the merge. A
 # task that waits for a later build is not told, and its orchestrator is not
-# stopped for being idle.
+# stopped for being idle. When the orchestrator cannot be told, the project's is.
 # Runs the real binary against a fake Claude Code (tests/lib/fake-claude.py)
 # and a fake gh, on a private tmux server and a temp HOME
 # (tests/lib/tmux-isolation.sh). Takes about a minute.
@@ -59,6 +59,7 @@ git -C "$HOME/orchestra" worktree add -q -b fix/looped "$HOME/looped" "$BUILT"
 mkdir -p "$HOME/bin" "$HOME/proj" "$STATE"
 cat > "$HOME/bin/claude" <<SH
 #!/bin/bash
+[[ "\$*" != *5b5b5b5b* ]] || { echo "cannot start"; exit 1; }
 exec -a claude python3 "$DIR/lib/fake-claude.py" "\$@"
 SH
 cat > "$HOME/bin/gh" <<SH
@@ -76,11 +77,12 @@ printf 'PATH=%q\n' "$PATH" > "$STATE/env"
 echo box > "$HOME/fake-mode"
 "$BIN" phase list > /dev/null # creates the database
 
-declare -A N=([merged]=1 [later]=2 [closed]=3 [looped]=4 [free]=5)
+declare -A N=([merged]=1 [later]=2 [closed]=3 [looped]=4 [free]=5 [broken]=6 [boss]=7)
 task_id() { echo "${N[$1]}0000000-aaaa-4aaa-8aaa-aaaaaaaaaaaa"; }
 # A stopped orchestrator with an old conversation, and its task.
 task() { # task <name> <phase> <worktree>
     local id="${N[$1]}1111111-bbbb-4bbb-8bbb-bbbbbbbbbbbb" folder
+    [ "$1" != broken ] || id="5b5b5b5b-bbbb-4bbb-8bbb-bbbbbbbbbbbb" # its agent does not start
     folder="$HOME/.claude/projects/$(sed 's#[^A-Za-z0-9-]#-#g' <<<"$3")"
     mkdir -p "$STATE/sessions/$1" "$folder"
     cat > "$STATE/sessions/$1/state.json" <<JSON
@@ -105,6 +107,14 @@ task closed done "$HOME/proj"; waits closed "$BUILT"
 task looped review "$HOME/looped"
 sql "insert into approvals (task_id, point, said, created_at) values ('$(task_id looped)', 'merge', 'ok', 1)"
 task free review "$HOME/proj"
+# Its notice failed twice before.
+task broken review "$HOME/proj"; waits broken "$BUILT"
+sql "update install_waits set tries = 2 where task_id = '$(task_id broken)'"
+# The project's orchestrator, which has no task.
+task boss review "$HOME/proj"
+sql "delete from tasks where id = '$(task_id boss)';
+     insert into project_leads (project, session_id, repo, created_at)
+         values ('default', '71111111-bbbb-4bbb-8bbb-bbbbbbbbbbbb', '$HOME/proj', 1)"
 for s in later free; do "$BIN" resume "$s" > /dev/null; done
 check "later and free run, merged and looped do not" \
     eval 'runs later && runs free && ! runs merged && ! runs looped'
@@ -120,6 +130,11 @@ check "looped: GitHub was asked for its branch" grep -q "^pr list --head fix/loo
 check "merged: status says so" status_says merged "is in the build that runs; told"
 TOLD=$SECONDS
 
+echo "--- the orchestrator cannot be told ---"
+boss_told() { [ "$(grep -cE "^\[orchestra\] .*$PRS/6 is in the orchestra build that now runs, but its orchestrator broken could not be told: " "$ENTERED" || true)" = 1 ]; }
+check "broken: the project's orchestrator is told" within 60 boss_told
+check "broken: its row says failed" row_is broken failed
+
 echo "--- the build does not have it, or the task is over ---"
 check "later: status says what it waits for" status_says later "Install: waits for a build with $PRS/2"
 check "closed: its row is closed" within 10 row_is closed closed
@@ -134,5 +149,6 @@ check "later: not told" told 2 0
 check "closed: not told" told 3 0
 check "merged: told once" told 1 1
 check "looped: told once" told 4 1
+check "broken: the project's orchestrator is told once" boss_told
 
 echo "install_notice: $PASS passed, $FAIL failed"; [ "$FAIL" -eq 0 ]
